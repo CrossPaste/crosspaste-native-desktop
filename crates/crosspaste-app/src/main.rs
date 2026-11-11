@@ -1,4 +1,12 @@
+mod config;
+mod device;
+mod metadata;
+mod paths;
+mod persist;
+
 use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
@@ -13,6 +21,14 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let bootstrap = match bootstrap() {
+        Ok(bootstrap) => bootstrap,
+        Err(e) => {
+            tracing::error!("CrossPaste failed to bootstrap: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -20,8 +36,37 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run_headless());
+    runtime.block_on(run_headless(bootstrap));
     ExitCode::SUCCESS
+}
+
+/// What startup resolved before any service runs (Kotlin `CrossPaste.bootstrap`).
+struct Bootstrap {
+    user_dir: PathBuf,
+    data_dir: PathBuf,
+    app_instance_id: String,
+}
+
+fn bootstrap() -> io::Result<Bootstrap> {
+    let user_dir = paths::user_dir()?;
+    std::fs::create_dir_all(&user_dir)?;
+    let config_persist = persist::OneFilePersist::new(user_dir.join(config::CONFIG_FILE_NAME));
+    let metadata_persist =
+        persist::OneFilePersist::new(user_dir.join(metadata::METADATA_FILE_NAME));
+
+    metadata::migrate_app_instance_id_if_needed(&metadata_persist, &config_persist)?;
+    let app_instance_id = metadata::load_or_create_app_instance_id(
+        &metadata_persist,
+        device::create_app_instance_id,
+    )?;
+    let storage_config = config::load_storage_config(&config_persist);
+    let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &storage_config));
+
+    Ok(Bootstrap {
+        user_dir,
+        data_dir,
+        app_instance_id,
+    })
 }
 
 /// Same switch as the Kotlin desktop: `args.contains("--headless")`.
@@ -51,9 +96,12 @@ fn init_logging() {
     }
 }
 
-async fn run_headless() {
+async fn run_headless(bootstrap: Bootstrap) {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        app_instance_id = %bootstrap.app_instance_id,
+        user_dir = %bootstrap.user_dir.display(),
+        data_dir = %bootstrap.data_dir.display(),
         "CrossPaste started in headless mode"
     );
     shutdown_signal().await;
