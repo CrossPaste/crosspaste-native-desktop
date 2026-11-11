@@ -1,5 +1,7 @@
 //! Startup steps that run before any service (Kotlin `CrossPaste.bootstrap` and
-//! `DesktopBootstrap.preClassLoad`): user directory, identity, storage config, data dir.
+//! `DesktopBootstrap.preClassLoad`): user directory, identity, storage config, data dir, and
+//! the device key pair. Kotlin creates the key pair lazily, after the single-instance lock is
+//! acquired; Rust has no lock yet, and the lock must come before this step when it lands.
 
 use std::fs;
 use std::io;
@@ -10,16 +12,23 @@ use crate::device;
 use crate::metadata::{self, METADATA_FILE_NAME};
 use crate::paths;
 use crate::persist::OneFilePersist;
+use crate::secure_store::{self, Protector, SECURE_DATA_FILE_NAME};
+use crosspaste_crypto::SecureKeyPair;
 
 /// What startup resolved.
 pub struct Bootstrap {
     pub user_dir: PathBuf,
     pub data_dir: PathBuf,
     pub app_instance_id: String,
+    pub secure_key_pair: SecureKeyPair,
 }
 
 pub fn bootstrap() -> io::Result<Bootstrap> {
-    bootstrap_in(paths::user_dir()?, device::create_app_instance_id)
+    bootstrap_in(
+        paths::user_dir()?,
+        device::create_app_instance_id,
+        secure_store::platform_protector,
+    )
 }
 
 /// Same order as Kotlin: the legacy id is migrated before the identity is read, so a
@@ -27,6 +36,7 @@ pub fn bootstrap() -> io::Result<Bootstrap> {
 fn bootstrap_in(
     user_dir: PathBuf,
     create_id: impl FnOnce() -> io::Result<String>,
+    protector: impl FnOnce(&str) -> io::Result<Box<dyn Protector>>,
 ) -> io::Result<Bootstrap> {
     create_dir(&user_dir)?;
     let config_persist = OneFilePersist::new(user_dir.join(CONFIG_FILE_NAME));
@@ -38,10 +48,17 @@ fn bootstrap_in(
     let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &storage_config));
     create_dir(&data_dir)?;
 
+    // The keychain item is named after the appInstanceId, so it must be resolved first.
+    let secure_persist =
+        OneFilePersist::new(secure_store::encrypt_dir(&user_dir).join(SECURE_DATA_FILE_NAME));
+    let secure_key_pair =
+        secure_store::load_or_create(&secure_persist, protector(&app_instance_id)?.as_ref())?;
+
     Ok(Bootstrap {
         user_dir,
         data_dir,
         app_instance_id,
+        secure_key_pair,
     })
 }
 
@@ -62,6 +79,10 @@ mod tests {
         panic!("a new identity must not be generated")
     }
 
+    fn plain(_: &str) -> io::Result<Box<dyn Protector>> {
+        Ok(Box::new(secure_store::PlainProtector))
+    }
+
     fn write(dir: &Path, name: &str, content: &str) {
         fs::write(dir.join(name), content).unwrap();
     }
@@ -75,7 +96,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let user_dir = root.path().join("CrossPaste");
 
-        let bootstrap = bootstrap_in(user_dir.clone(), generated).unwrap();
+        let bootstrap = bootstrap_in(user_dir.clone(), generated, plain).unwrap();
 
         assert_eq!(bootstrap.app_instance_id, "generated-id");
         assert_eq!(
@@ -91,11 +112,13 @@ mod tests {
     fn second_start_reuses_the_identity() {
         let root = tempfile::tempdir().unwrap();
         let user_dir = root.path().to_path_buf();
-        bootstrap_in(user_dir.clone(), generated).unwrap();
+        bootstrap_in(user_dir.clone(), generated, plain).unwrap();
 
-        let second = bootstrap_in(user_dir.clone(), must_not_generate).unwrap();
+        let first_key = fs::read(user_dir.join("encrypt").join(SECURE_DATA_FILE_NAME)).unwrap();
+        let second = bootstrap_in(user_dir.clone(), must_not_generate, plain).unwrap();
 
         assert_eq!(second.app_instance_id, "generated-id");
+        assert_eq!(second.secure_key_pair.to_bytes(), first_key);
     }
 
     #[test]
@@ -108,7 +131,7 @@ mod tests {
             r#"{"appInstanceId":"legacy-id","language":"en"}"#,
         );
 
-        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate).unwrap();
+        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate, plain).unwrap();
 
         assert_eq!(bootstrap.app_instance_id, "legacy-id");
         assert_eq!(
@@ -133,7 +156,7 @@ mod tests {
             r#"{"appInstanceId":"legacy-id"}"#,
         );
 
-        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate).unwrap();
+        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate, plain).unwrap();
 
         assert_eq!(bootstrap.app_instance_id, "legacy-id");
         assert_eq!(read(&user_dir, ".metadata.corrupt"), "{ broken");
@@ -146,11 +169,11 @@ mod tests {
         write(&user_dir, METADATA_FILE_NAME, "{ broken");
         write(&user_dir, CONFIG_FILE_NAME, r#"{"language":"en"}"#);
 
-        let bootstrap = bootstrap_in(user_dir.clone(), generated).unwrap();
+        let bootstrap = bootstrap_in(user_dir.clone(), generated, plain).unwrap();
 
         assert_eq!(bootstrap.app_instance_id, "generated-id");
         assert_eq!(read(&user_dir, ".metadata.corrupt"), "{ broken");
-        let again = bootstrap_in(user_dir, must_not_generate).unwrap();
+        let again = bootstrap_in(user_dir, must_not_generate, plain).unwrap();
         assert_eq!(again.app_instance_id, "generated-id");
     }
 
@@ -160,7 +183,7 @@ mod tests {
         let user_dir = root.path().to_path_buf();
         fs::create_dir(user_dir.join(METADATA_FILE_NAME)).unwrap();
 
-        let error = bootstrap_in(user_dir.clone(), must_not_generate)
+        let error = bootstrap_in(user_dir.clone(), must_not_generate, plain)
             .err()
             .unwrap();
 
@@ -181,7 +204,7 @@ mod tests {
         );
         write(&user_dir, CONFIG_FILE_NAME, &config);
 
-        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate).unwrap();
+        let bootstrap = bootstrap_in(user_dir.clone(), must_not_generate, plain).unwrap();
 
         assert_eq!(bootstrap.data_dir, user_dir.join("data"));
         assert!(!live.exists());

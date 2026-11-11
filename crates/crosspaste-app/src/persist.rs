@@ -1,7 +1,7 @@
 //! Port of `OneFilePersist`: one JSON file, written atomically, moved aside when corrupt.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,11 +55,21 @@ impl OneFilePersist {
     /// Writes to a same-directory temp file, then renames it into place, so a crash or a
     /// full disk never leaves a truncated file at the target path.
     pub fn save_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_atomically(bytes, false)
+    }
+
+    /// Like [`Self::save_bytes`], but on Unix the file is readable by its owner only (0600)
+    /// from the moment it is created.
+    pub fn save_private_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        self.write_atomically(bytes, true)
+    }
+
+    fn write_atomically(&self, bytes: &[u8], private: bool) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| self.context(e, "create the parent of"))?;
         }
         let temp = self.sibling(&format!(".{:x}.tmp", temp_suffix()));
-        let result = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &self.path));
+        let result = write_new(&temp, bytes, private).and_then(|()| fs::rename(&temp, &self.path));
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
@@ -90,6 +100,19 @@ impl OneFilePersist {
         name.push(suffix);
         PathBuf::from(name)
     }
+}
+
+fn write_new(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    options.open(path)?.write_all(bytes)
 }
 
 /// Unique enough to keep concurrent writers of the same path off each other's temp file.
