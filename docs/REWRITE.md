@@ -14,7 +14,8 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 
 | Layer | Crate / choice |
 |---|---|
-| Protocol objects, paste model, codecs | `crosspaste-core` (this crate) |
+| Application binary (`crosspaste`), service wiring, queries/commands for the UI | `crosspaste-app` |
+| Protocol objects, paste model, codecs | `crosspaste-core` |
 | Crypto, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage | rusqlite, reusing the legacy schema |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
@@ -94,6 +95,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **Sets are `Vec`s.** Kotlin `Set` fields (`SyncPasteData.labels`, `WsAuthChallenge.capabilities`) keep wire order but are not de-duplicated on decode.
 - **Number literals inside `extraInfo` are normalized.** Kotlin keeps the original literal text (`1.50`); serde_json re-renders it (`1.5`). Integers are unaffected.
 - **`create::url` with a non-primitive `title`** ignores the title for `size`; Kotlin throws.
+- **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
 
@@ -102,7 +104,7 @@ Each phase has a gate that must pass before the next one starts.
 | # | Phase | Scope | Gate | Status |
 |---|---|---|---|---|
 | — | Protocol objects and utilities | `crosspaste-core` (see the map above) | Golden fixtures pass | ✅ |
-| 0 | Workspace skeleton | Split into core / crypto / storage / net / platform / app / ui crates; shared error type (thiserror), tracing, tokio; `--headless` binary; `tools/interop` skeleton | A Rust process starts a headless service and logs | ⬜ |
+| 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
 | 1 | Paths, config, `AppMetadata` | `~/.crosspaste` layout, lenient config JSON read, `.corrupt` quarantine, `AppMetadata` migration (recover the existing `appInstanceId`) | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ⬜ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (objc2), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ⬜ |
 | 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | ⬜ |
