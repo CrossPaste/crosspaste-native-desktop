@@ -27,10 +27,11 @@ pub fn hash128_x64(key: &[u8], seed: u32) -> (u64, u64) {
     let mut h1 = u64::from(seed);
     let mut h2 = u64::from(seed);
 
-    let mut blocks = key.chunks_exact(16);
-    for block in &mut blocks {
-        let k1 = u64::from_le_bytes(block[0..8].try_into().unwrap());
-        let k2 = u64::from_le_bytes(block[8..16].try_into().unwrap());
+    let (blocks, tail) = key.as_chunks::<16>();
+    for block in blocks {
+        let (k1, k2) = block.split_at(8);
+        let k1 = u64::from_le_bytes(k1.try_into().unwrap());
+        let k2 = u64::from_le_bytes(k2.try_into().unwrap());
 
         h1 ^= mix_k1(k1);
         h1 = h1.rotate_left(27).wrapping_add(h2);
@@ -41,7 +42,6 @@ pub fn hash128_x64(key: &[u8], seed: u32) -> (u64, u64) {
         h2 = h2.wrapping_mul(M).wrapping_add(N2);
     }
 
-    let tail = blocks.remainder();
     if tail.len() > 8 {
         let k2 = tail[8..]
             .iter()

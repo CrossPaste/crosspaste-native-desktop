@@ -12,6 +12,7 @@ A native Rust rewrite of CrossPaste Desktop. The Kotlin original lives at `~/cro
 - When porting a Kotlin type, update the map in `docs/REWRITE.md`. Record any deliberate behavior difference under "Known, intentional divergences".
 - Struct field order is wire order. Do not reorder fields of serialized types.
 - Port the Kotlin tests that cover logic (not just serialization) as Rust unit tests.
+- **macOS is verified locally, not in CI.** GitHub's macOS runners are too expensive for this project; the maintainer runs macOS builds and behaviour on a real Mac. Never suggest adding macOS runners to CI, and never treat their absence as a review blocker. By the same token, verify platform-specific code by running it here (or with a local `cargo check`/`cargo clippy --target <triple> --all-targets`), not by asking for a new CI job.
 
 ## Commands
 
