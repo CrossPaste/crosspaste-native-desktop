@@ -7,6 +7,9 @@ mod metadata;
 mod pairing;
 mod paths;
 mod persist;
+// Wired into the composition module with the pairing server.
+#[allow(dead_code)]
+mod secure;
 mod secure_store;
 
 use std::ffi::OsString;
