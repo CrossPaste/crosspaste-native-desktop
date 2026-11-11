@@ -15,7 +15,7 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 | Layer | Crate / choice |
 |---|---|
 | Protocol objects, paste model, codecs | `crosspaste-core` (this crate) |
-| Crypto, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-GCM), matching the Kotlin key schedule |
+| Crypto, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage | rusqlite, reusing the legacy schema |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
 | UI | Slint; HTML editing in an on-demand system WebView (wry) |
