@@ -54,6 +54,7 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | Secure key pair storage and serialization | `core/.../secure/SecureKeyPair*.kt` | ⬜ |
 | Message cipher, peer authentication | `core/.../secure/SecureMessageCipher.kt`, `PeerAuthenticator.kt` | ⬜ |
 | Pairing v3 (canonical codec, transcript, key schedule, SPAKE2 P-256, engines) | `core/.../pairing/v3/*` | ⬜ |
+| Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |
 | Sync info HTTP header codec | `app/.../net/SyncInfoHeaderCodec.kt` | ⬜ |
 | Database (legacy schema, migrations, DAOs) | `shared/.../*.sq` | ⬜ |
@@ -96,10 +97,43 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 
 ## Steps
 
-1. ✅ Protocol objects and utilities (this crate).
-2. ⬜ Crypto, secure storage, pairing v3. Gate: pair with a Kotlin desktop end to end.
-3. ⬜ Storage: read the legacy database without re-pairing.
-4. ⬜ Networking: HTTP/WS sync, mDNS. Gate: headless interop tests against the Kotlin desktop.
-5. ⬜ Platform layers, then UI, then packaging.
+Each phase has a gate that must pass before the next one starts.
 
-The full plan, cost estimates, and risks are in the maintainer notes (not tracked).
+| # | Phase | Scope | Gate | Status |
+|---|---|---|---|---|
+| — | Protocol objects and utilities | `crosspaste-core` (see the map above) | Golden fixtures pass | ✅ |
+| 0 | Workspace skeleton | Split into core / crypto / storage / net / platform / app / ui crates; shared error type (thiserror), tracing, tokio; `--headless` binary; `tools/interop` skeleton | A Rust process starts a headless service and logs | ⬜ |
+| 1 | Paths, config, `AppMetadata` | `~/.crosspaste` layout, lenient config JSON read, `.corrupt` quarantine, `AppMetadata` migration (recover the existing `appInstanceId`) | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ⬜ |
+| 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (objc2), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ⬜ |
+| 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | ⬜ |
+| 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
+| 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
+| 6 | Platform | macOS first: NSPasteboard read/write, changeCount, type detection, tray, global hotkey, single instance, launch at login; then Windows and Linux | Copying in a real app stores the item (verified headless too); selecting pastes it | ⬜ |
+| 7 | UI (Slint) | Talks only to `crosspaste-app` queries/commands, never to net/storage directly. Order: list/search → detail → settings → pairing/devices → tray | End to end usable | ⬜ |
+
+Why this order:
+
+- **Identity before pairing.** The pairing sign key and the handshake crypt key both come from the identity. Peers recognize this device by `appInstanceId` + signing public key, so changing either forces a re-pair.
+- **Paths/config before crypto.** The key store is addressed by `appInstanceId` (Keychain service `crosspaste-<env>-<appInstanceId>`), so the existing ID must be recovered first.
+- **Pairing needs a minimal server early.** The v3 routes are pulled out ahead of the full networking phase; this is the only exception to strict bottom-up order.
+- **Storage before sync.** Pull cursors, pending receives, and trusted peers live in the database.
+- **UI last**, so it is not dragged along by service APIs that are still changing.
+
+### Decisions
+
+- **Reuse the existing identity.** The Rust app reads the Kotlin `appInstanceId`, `secure.data`, and the platform key store. No new identity, no forced re-pair.
+- **Pairing v3 only for the first release.** v2 (SAS) fallback for older mobile apps and the browser extension is deferred; those clients pair with the Rust desktop once they ship v3.
+- **Develop against a copy of the legacy database, never the live one.** Reads and writes go to the gitignored copy; breaking it is fine, re-copy it.
+- **The schema stays identical to Kotlin's until migration is complete.** Same tables, columns, indexes, FTS setup, and `user_version`. Schema changes are allowed only after the Rust app has fully replaced the Kotlin desktop for existing users.
+- **Extend golden fixtures to crypto.** The Kotlin generator also emits `secure.data` samples, key DER (to settle PKCS#8/SPKI vs SEC1 by bytes, not by guessing), CBC vectors, HMAC vectors, and SPAKE2 intermediates (scalar `w` reduction, M/N point encoding). Phase 2 and 3 gates run offline against these.
+
+### Development database
+
+During development the Rust app uses a snapshot of a real Kotlin database under `.dev-data/` (gitignored), laid out like the Kotlin data directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
+
+```
+mkdir -p .dev-data/data
+sqlite3 "$HOME/Library/Application Support/CrossPaste/data/crosspaste.db" ".backup '.dev-data/data/crosspaste.db'"
+```
+
+The full cost estimates and risks are in the maintainer notes (not tracked).
