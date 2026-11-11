@@ -107,7 +107,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **`create::url` with a non-primitive `title`** ignores the title for `size`; Kotlin throws.
 - **`appConfig.json` is read partially and never written.** Rust reads only the storage fields, so a file Kotlin rejects for an unrelated bad field still yields its storage path in Rust, and a corrupt file is not quarantined (Kotlin quarantines it before saving defaults). Revisit when Rust starts saving the config.
 - **No `~/.local/shard` → `~/.local/share` migration on Linux.** In Kotlin it never runs in practice: the new directory is created earlier in startup, so the "old exists, new missing" condition does not hold.
-- **The machine id for a new `appInstanceId` is read with system tools**: `ioreg` on macOS instead of IOKit (same `IOPlatformUUID`), `reg query` on Windows (no console window) instead of the registry API. Failures fall back to a random UUID as in Kotlin, with a warning. Replace them with direct API calls in phase 6.
+- **The machine id for a new `appInstanceId` is read with system tools**: `ioreg` on macOS instead of IOKit (same `IOPlatformUUID`), `reg query` on Windows (no console window) instead of the registry API. A missing machine id, or a failed system-tool call on macOS/Windows, falls back to a random UUID with a warning; an unreadable `/etc/machine-id` fails startup, as in Kotlin. Replace the tools with direct API calls in phase 6.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps

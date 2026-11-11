@@ -17,19 +17,17 @@ pub fn user_dir() -> io::Result<PathBuf> {
     Ok(platform_user_dir(&home_dir()?))
 }
 
-/// `USERPROFILE` on Windows, `HOME` elsewhere. An empty value is rejected: it would
-/// turn every path into one relative to the working directory.
+/// Like Kotlin's `user.home`: `HOME` / `USERPROFILE`, else the account's profile
+/// directory (passwd entry on Unix, `GetUserProfileDirectory` on Windows).
 fn home_dir() -> io::Result<PathBuf> {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(var)
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("home directory not found: {var} is not set"),
-            )
-        })
+    non_empty_home(std::env::home_dir())
+}
+
+/// Guard: current std already skips an empty `HOME` and uses the passwd entry, but an
+/// empty value must never make every path relative to the working directory.
+fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
+    home.filter(|home| !home.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not found"))
 }
 
 fn dev_data_dir() -> PathBuf {
@@ -94,6 +92,16 @@ mod tests {
         assert!(dir.ends_with(".dev-data"));
         assert!(dir.parent().unwrap().join("Cargo.toml").exists());
         assert!(dir.parent().unwrap().join("crates").is_dir());
+    }
+
+    #[test]
+    fn empty_or_missing_home_is_rejected() {
+        assert!(non_empty_home(None).is_err());
+        assert!(non_empty_home(Some(PathBuf::new())).is_err());
+        assert_eq!(
+            non_empty_home(Some(PathBuf::from("/home/u"))).unwrap(),
+            Path::new("/home/u")
+        );
     }
 
     #[cfg(target_os = "macos")]
