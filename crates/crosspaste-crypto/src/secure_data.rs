@@ -22,7 +22,8 @@ pub fn key_to_string(key: &AesKey) -> String {
     STANDARD.encode(key)
 }
 
-/// Kotlin: `stringToSecretKey`.
+/// Kotlin: `stringToSecretKey`. Only 32-byte keys are accepted; Kotlin also takes 16 and 24
+/// (see "Known, intentional divergences").
 pub fn key_from_string(encoded: &str) -> Result<AesKey, Error> {
     let bytes = STANDARD.decode(encoded).map_err(|_| Error::InvalidAesKey)?;
     bytes.try_into().map_err(|_| Error::InvalidAesKey)

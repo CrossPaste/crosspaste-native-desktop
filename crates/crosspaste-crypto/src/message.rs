@@ -10,6 +10,7 @@
 use hmac::{Hmac, KeyInit, Mac};
 use p256::{PublicKey, SecretKey};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::{Error, aes_cbc};
 
@@ -26,12 +27,13 @@ pub struct SecureMessageProcessor {
 
 impl SecureMessageProcessor {
     pub fn new(private_key: &SecretKey, peer_public_key: &PublicKey) -> Self {
+        // `SharedSecret` zeroizes itself on drop; `extracted` is zeroized like Kotlin's `fill(0)`.
         let shared = private_key.diffie_hellman(peer_public_key);
-        let secret: [u8; 32] = (*shared.raw_secret_bytes()).into();
-        let extracted = hmac_sha256(HKDF_SALT, &[&secret]);
-        let authentication_key = hmac_sha256(&extracted, &[HKDF_INFO, &[1]]);
+        let secret = shared.raw_secret_bytes().as_slice();
+        let extracted = Zeroizing::new(hmac_sha256(HKDF_SALT, &[secret]));
+        let authentication_key = hmac_sha256(extracted.as_slice(), &[HKDF_INFO, &[1]]);
         Self {
-            cipher_key: secret,
+            cipher_key: secret.try_into().expect("P-256 shared secret is 32 bytes"),
             authentication_key,
         }
     }
