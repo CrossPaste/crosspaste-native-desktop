@@ -79,12 +79,26 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 
 Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInfo with an uncompressed point (91 bytes); private keys are PKCS#8 wrapping a SEC1 `ECPrivateKey` with the scalar padded to 32 bytes and no embedded public key (67 bytes), as the JDK writes them. Rust writes exactly that and reads any PKCS#8 P-256 key.
 
+### Phase 3: pairing v3 (`crosspaste-crypto::pairing`)
+
+| Kotlin (crosspaste-desktop) | Rust (`crosspaste-crypto`) | Status |
+|---|---|---|
+| `core/.../pairing/v3/PairingV3.kt` (constants), `PakeRole` | `pairing` (constants), `pairing::PakeRole` | ✅ (durations and policy limits come with the session store) |
+| `core/.../pairing/v3/CanonicalWriter.kt` | `pairing::CanonicalWriter` | ✅ |
+| `core/.../pairing/v3/PairingTranscript.kt`, `PairingTranscriptCodec.kt` | `pairing::{PairingTranscript, transcript_codec}` | ✅ |
+| `core/.../pairing/v3/PairingPinGenerator.kt` | `pairing::pin_generator` | ✅ |
+| `core/.../pairing/v3/PairingKeyFingerprint.kt` | `pairing::key_fingerprint` | ✅ |
+| `core/.../pairing/v3/PairingKeySchedule.kt` (HKDF, session keys, confirmation/commit MACs) | `pairing::{key_schedule, PairingSessionKeys}` | ✅ |
+| `Spake2P256.kt`, `PakeEcOps.kt`, `PakeProvider.kt` | — | ⬜ |
+| `PairingV3InitiatorEngine.kt`, app `PairingProtocolV3Service`, `PairingSessionStore`, … | — | ⬜ |
+
+The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
+
 ### Next steps
 
 | Area | Kotlin | Status |
 |---|---|---|
 | Streaming MurmurHash3 for file hashing | `MurmurHash3` streaming API, desktop `FileUtils` | ⬜ |
-| Pairing v3 (canonical codec, transcript, key schedule, SPAKE2 P-256, engines) | `core/.../pairing/v3/*` | ⬜ |
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |
 | Sync info HTTP header codec | `app/.../net/SyncInfoHeaderCodec.kt` | ⬜ |
@@ -154,7 +168,7 @@ Each phase has a gate that must pass before the next one starts.
 | 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
 | 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (security-framework), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ✅ (macOS on real data; Windows/Linux to check on real machines) |
-| 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | ⬜ |
+| 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | 🚧 (pure logic and key schedule done) |
 | 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
 | 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
 | 6 | Platform | macOS first: NSPasteboard read/write, changeCount, type detection, tray, global hotkey, single instance (taken before the key pair is loaded), launch at login; then Windows and Linux | Copying in a real app stores the item (verified headless too); selecting pastes it | ⬜ |

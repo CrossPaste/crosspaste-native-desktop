@@ -11,10 +11,12 @@ description = "Identity key pairs, message encryption and peer authentication fo
 aes = "0.9"
 base64.workspace = true
 cbc = { version = "0.2", features = ["alloc"] }
+crosspaste-core = { path = "../crosspaste-core" }
 getrandom = "0.4"
 hmac = "0.13"
 p256 = { version = "0.14", default-features = false, features = ["ecdh", "pkcs8", "std"] }
 sha2 = "0.11"
+subtle = "2"
 zeroize = "1"
 
 [dev-dependencies]
