@@ -1,3 +1,10 @@
+mod bootstrap;
+mod config;
+mod device;
+mod metadata;
+mod paths;
+mod persist;
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -13,6 +20,14 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let bootstrap = match bootstrap::bootstrap() {
+        Ok(bootstrap) => bootstrap,
+        Err(e) => {
+            tracing::error!("CrossPaste failed to bootstrap: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -20,7 +35,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run_headless());
+    runtime.block_on(run_headless(bootstrap));
     ExitCode::SUCCESS
 }
 
@@ -51,9 +66,12 @@ fn init_logging() {
     }
 }
 
-async fn run_headless() {
+async fn run_headless(bootstrap: bootstrap::Bootstrap) {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        app_instance_id = %bootstrap.app_instance_id,
+        user_dir = %bootstrap.user_dir.display(),
+        data_dir = %bootstrap.data_dir.display(),
         "CrossPaste started in headless mode"
     );
     shutdown_signal().await;
