@@ -92,7 +92,9 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `core/.../pairing/v3/PakeProvider.kt` (`PakeRole`) | `pairing::PakeRole` | ✅ |
 | `core/.../pairing/v3/Spake2P256.kt` (`Spake2P256`, `Spake2PakeProvider`, session), `PakeProvider.kt` (`PakeContext`, `PakeException`) | `pairing::spake2::{Spake2PakeProvider, Spake2Session, PakeContext, PakeError}` | ✅ |
 | `PakeEcOps.kt`, `OpenSslPakeEcOps.kt` (per-platform EC backends) | — (RustCrypto `p256` arithmetic used directly; one backend, so no trait) | ✅ |
-| `PairingV3InitiatorEngine.kt`, app `PairingProtocolV3Service`, `PairingSessionStore`, … | — | ⬜ |
+| `core/.../utils/CryptographyUtils.kt` (`signData`, `verifyData`: ECDSA P-256, SHA-256, DER) | `signature::{sign_data, verify_data}` | ✅ |
+| `core/.../pairing/v3/PairingV3InitiatorEngine.kt` | `pairing::initiator_engine::PairingV3InitiatorEngine` | ✅ |
+| app `PairingProtocolV3Service`, `PairingSessionStore`, `PairingRateLimiter`, `PairingAcceptanceWindow`, `PairingReceiptCache`, … | — | ⬜ |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
 
@@ -123,6 +125,8 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 - `keyPairs`: `SecureKeyPair` containers and each key's DER. `shortScalar` has a crypt private scalar below 2^248, pinning how the JDK pads it.
 - `messages`: ciphertexts and authentication codes from `SecureMessageProcessor` (sender `from`, receiver `to`). Rust decrypts them, and re-encrypts with Kotlin's IV to the same bytes.
 - `secureData`: a `secure.data` payload and its base64 Keychain password.
+- `signatures`: ECDSA signatures by `a`'s sign key, four per plaintext; the JDK does not normalize S, so some are high-S.
+- `pairingIntent`: a `PairingIntentV3` built and signed by the Kotlin `PairingV3InitiatorEngine` with key pair `a`.
 
 `crates/crosspaste-crypto/tests/fixtures/kotlin_pake_golden.json` holds pairing v3 SPAKE2 runs of the Kotlin production provider over OpenSSL (checked in `pairing/spake2.rs`): PIN and PIN context, the derived `w` on each side, the fixed ephemeral scalars, both shares, and Ke on each side, including a case where the two PINs differ.
 
@@ -160,6 +164,8 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **The key pair is loaded at bootstrap, before any single-instance lock.** Kotlin creates `SecureStore` lazily, after `AppLaunchState.acquiredLock`. Rust has no lock yet; the add-only keychain write keeps concurrent first starts from ending up with a keychain key that does not match the saved file, but two processes may still briefly hold different key pairs. When the single-instance lock lands (phase 6), it must be taken before `secure_store::load_or_create`.
 - **An unrecoverable `secure.data` is moved to `secure.data.corrupt`** instead of deleted, and the new file is created owner-only (0600) on macOS and Linux. Kotlin sets 0600 only on Linux, after writing.
 - **Debug builds read the `PRODUCTION` keychain item but never write it.** They try `crosspaste-PRODUCTION-<id>` first, then `crosspaste-DEVELOPMENT-<id>`, and write only the `DEVELOPMENT` item, so a debug build can never replace the installed app's key. A denied item does not stop the search; startup fails only if no item decrypts the file. Kotlin uses the single item of its `appEnv`.
+- **ECDSA signatures use RFC 6979 deterministic nonces** where the JDK uses random ones. Both verify on either side; Rust verification accepts high-S signatures, as the JDK does.
+- **The intent display name is truncated to 128 UTF-16 units without splitting a character.** Kotlin `take(128)` can split a surrogate pair; the Kotlin acceptor checks the same 128-unit limit, so both pass it.
 - **The SPAKE2 PIN is encoded as UTF-8.** Kotlin takes the low byte of each UTF-16 char. The two agree for the digits a PIN is made of; they differ only for non-ASCII input, which never authenticates against a real PIN either way.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
@@ -173,7 +179,7 @@ Each phase has a gate that must pass before the next one starts.
 | 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
 | 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (security-framework), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ✅ (macOS on real data; Windows/Linux to check on real machines) |
-| 3 | Pairing v3 | Pure logic and key schedule first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`, `KeySchedule`), then `Spake2P256` + `PakeEcOps` (p256), then both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | 🚧 (pure logic, key schedule, and SPAKE2 done) |
+| 3 | Pairing v3 | Pure logic and key schedule first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`, `KeySchedule`), then `Spake2P256` + `PakeEcOps` (p256), then both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | 🚧 (pure logic, key schedule, SPAKE2, and the initiator engine done) |
 | 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
 | 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
 | 6 | Platform | macOS first: NSPasteboard read/write, changeCount, type detection, tray, global hotkey, single instance (taken before the key pair is loaded), launch at login; then Windows and Linux | Copying in a real app stores the item (verified headless too); selecting pastes it | ⬜ |

@@ -5,6 +5,7 @@
 //! apps (Kotlin `PairingV3`); changing one breaks interoperability.
 
 mod canonical;
+pub mod initiator_engine;
 pub mod key_fingerprint;
 pub mod key_schedule;
 pub mod pin_generator;
@@ -16,6 +17,7 @@ pub mod transcript_codec;
 mod golden_vectors;
 
 pub use canonical::CanonicalWriter;
+pub use initiator_engine::{InitiatorError, PairingV3InitiatorEngine};
 pub use key_schedule::PairingSessionKeys;
 pub use spake2::{PakeContext, PakeError, Spake2PakeProvider, Spake2Session};
 pub use transcript::PairingTranscript;
