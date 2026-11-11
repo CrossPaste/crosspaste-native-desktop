@@ -7,18 +7,16 @@
 //! - Authentication: HMAC-SHA256 keyed by an HKDF-style derivation of the same secret, over a
 //!   domain prefix followed by the message.
 
-use hmac::{Hmac, KeyInit, Mac};
+use hmac::Mac;
 use p256::{PublicKey, SecretKey};
-use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::mac::{hmac_sha256, new_mac};
 use crate::{Error, aes_cbc};
 
 const HKDF_SALT: &[u8] = b"crosspaste-peer-auth-hkdf-v1";
 const HKDF_INFO: &[u8] = b"crosspaste-peer-auth-key-v1";
 const AUTHENTICATION_DOMAIN: &[u8] = b"crosspaste-peer-auth-message-v1";
-
-type HmacSha256 = Hmac<Sha256>;
 
 pub struct SecureMessageProcessor {
     cipher_key: [u8; aes_cbc::KEY_LEN],
@@ -61,18 +59,6 @@ impl SecureMessageProcessor {
     pub(crate) fn encrypt_with_iv(&self, iv: &[u8; 16], data: &[u8]) -> Vec<u8> {
         aes_cbc::encrypt_with_iv(&self.cipher_key, iv, data)
     }
-}
-
-fn new_mac(key: &[u8], parts: &[&[u8]]) -> HmacSha256 {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    for part in parts {
-        mac.update(part);
-    }
-    mac
-}
-
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    new_mac(key, parts).finalize().into_bytes().into()
 }
 
 #[cfg(test)]

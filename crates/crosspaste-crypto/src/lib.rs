@@ -9,7 +9,9 @@ mod aes_cbc;
 #[cfg(test)]
 mod golden;
 pub mod key_pair;
+mod mac;
 pub mod message;
+pub mod pairing;
 pub mod secure_data;
 
 pub use key_pair::{EcKeyPair, SecureKeyPair};

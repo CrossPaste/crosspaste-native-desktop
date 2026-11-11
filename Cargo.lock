@@ -177,11 +177,13 @@ dependencies = [
  "aes",
  "base64",
  "cbc",
+ "crosspaste-core",
  "getrandom",
  "hmac",
  "p256",
  "serde_json",
  "sha2",
+ "subtle",
  "zeroize",
 ]
 
