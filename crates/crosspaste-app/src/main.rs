@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::process::ExitCode;
 
 use tracing_subscriber::EnvFilter;
@@ -7,9 +8,7 @@ const HEADLESS_FLAG: &str = "--headless";
 fn main() -> ExitCode {
     init_logging();
 
-    // Same switch as the Kotlin desktop: `args.contains("--headless")`.
-    let headless = std::env::args().any(|arg| arg == HEADLESS_FLAG);
-    if !headless {
+    if !is_headless(std::env::args_os()) {
         tracing::error!("the UI is not implemented yet; run with {HEADLESS_FLAG}");
         return ExitCode::FAILURE;
     }
@@ -25,9 +24,31 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Same switch as the Kotlin desktop: `args.contains("--headless")`.
+/// Uses `OsString` so a non-UTF-8 argument cannot panic.
+fn is_headless(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == HEADLESS_FLAG)
+}
+
+/// Logs go to stderr so stdout stays free for CLI output.
 fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    let (filter, invalid) = match EnvFilter::try_from_default_env() {
+        Ok(filter) => (filter, None),
+        Err(e) => {
+            let invalid = std::env::var_os(EnvFilter::DEFAULT_ENV).map(|_| e);
+            (EnvFilter::new("info"), invalid)
+        }
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+    if let Some(e) = invalid {
+        tracing::warn!(
+            "invalid {}, falling back to info: {e}",
+            EnvFilter::DEFAULT_ENV
+        );
+    }
 }
 
 async fn run_headless() {
@@ -66,5 +87,39 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn headless_flag_anywhere_in_args() {
+        assert!(is_headless(args(&["crosspaste", "--headless"])));
+        assert!(is_headless(args(&["crosspaste", "x", "--headless", "y"])));
+    }
+
+    #[test]
+    fn no_headless_flag() {
+        assert!(!is_headless(args(&["crosspaste"])));
+        assert!(!is_headless(args(&[
+            "crosspaste",
+            "--headless=true",
+            "headless"
+        ])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_argument_does_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff, 0xfe]);
+        assert!(is_headless(vec![bad.clone(), OsString::from("--headless")]));
+        assert!(!is_headless(vec![bad]));
     }
 }

@@ -6,6 +6,16 @@ A native rewrite of [CrossPaste Desktop](https://github.com/CrossPaste/crosspast
 
 Early exploration. Not usable yet.
 
+## Run
+
+There is no UI yet. Start the headless service (logs go to stderr; set `RUST_LOG` to change the level):
+
+```
+cargo run -p crosspaste-app -- --headless
+```
+
+See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress.
+
 ## Direction
 
 - Rust core (sync protocol, encryption, pairing, storage, discovery)
