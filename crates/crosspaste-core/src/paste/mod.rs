@@ -107,3 +107,41 @@ pub mod properties {
     /// Forces received files into the remote download directory.
     pub const SYNC_TO_DOWNLOAD: &str = "syncToDownload";
 }
+
+/// Ported from Kotlin `PasteTypeTest`.
+#[cfg(test)]
+mod tests {
+    use super::PasteType;
+
+    #[test]
+    fn from_code_resolves_every_persisted_code() {
+        // Codes are persisted and sent over the wire; the mapping itself is the contract.
+        let expected = [
+            (0, PasteType::TEXT),
+            (1, PasteType::URL),
+            (2, PasteType::HTML),
+            (3, PasteType::FILE),
+            (4, PasteType::IMAGE),
+            (5, PasteType::RTF),
+            (6, PasteType::COLOR),
+        ];
+        for (code, paste_type) in expected {
+            assert_eq!(PasteType::from_code(code), paste_type, "code {code}");
+        }
+        assert_eq!(PasteType::ALL.len(), expected.len());
+    }
+
+    #[test]
+    fn from_code_falls_back_to_invalid() {
+        assert!(PasteType::from_code(999).is_invalid());
+        assert!(PasteType::from_code(-2).is_invalid());
+    }
+
+    #[test]
+    fn priorities_are_unique() {
+        let mut priorities: Vec<i32> = PasteType::ALL.iter().map(|t| t.priority).collect();
+        priorities.sort();
+        priorities.dedup();
+        assert_eq!(priorities.len(), PasteType::ALL.len());
+    }
+}

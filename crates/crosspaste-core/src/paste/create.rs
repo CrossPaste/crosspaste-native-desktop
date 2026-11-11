@@ -110,3 +110,33 @@ pub fn files(
         extra_info,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn extra(value: serde_json::Value) -> Option<ExtraInfo> {
+        value.as_object().cloned()
+    }
+
+    #[test]
+    fn empty_text_hashes_to_empty_string() {
+        let item = text(vec![], String::new(), None);
+        assert_eq!(item.hash, "");
+        assert_eq!(item.size, 0);
+    }
+
+    #[test]
+    fn url_size_counts_title_utf8_bytes() {
+        let item = url(vec![], "https://a.b", extra(json!({ "title": "标题😀" })));
+        assert_eq!(item.size, 11 + 6 + 4);
+    }
+
+    #[test]
+    fn url_size_ignores_null_title() {
+        let item = url(vec![], "https://a.b", extra(json!({ "title": null })));
+        assert_eq!(item.size, 11);
+    }
+}

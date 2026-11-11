@@ -243,3 +243,63 @@ fn extra_info_from(obj: &Map<String, Value>) -> Option<ExtraInfo> {
         _ => None,
     }
 }
+
+/// Ported from Kotlin `PasteStoredCodecTest`.
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::paste::create;
+
+    const UNKNOWN_ITEM: &str = r#"{"type":999,"hash":"future"}"#;
+
+    fn text_item(text: &str) -> PasteItem {
+        PasteItem::Text(create::text(vec![], text.into(), None))
+    }
+
+    #[test]
+    fn collection_roundtrip_keeps_every_item() {
+        let original = PasteCollection {
+            paste_items: vec![text_item("first"), text_item("second")],
+        };
+        let restored = PasteCollection::from_stored_json(&original.to_stored_json()).unwrap();
+        assert_eq!(restored, original);
+        assert!(restored.paste_items[0].identifiers().is_empty());
+    }
+
+    #[test]
+    fn collection_rejects_unknown_item_type_atomically() {
+        let stored = json!([text_item("known").to_stored_json(), UNKNOWN_ITEM]).to_string();
+        assert_eq!(PasteCollection::from_stored_json(&stored), None);
+    }
+
+    #[test]
+    fn paste_data_rejects_unknown_appear_item() {
+        let stored = json!({
+            "appInstanceId": "compatibility-test",
+            "favorite": false,
+            "pasteAppearItem": UNKNOWN_ITEM,
+            "pasteCollection": "[]",
+            "pasteType": 999,
+            "size": 0,
+            "hash": "future",
+        })
+        .to_string();
+        assert_eq!(PasteData::from_stored_json(&stored), None);
+    }
+
+    #[test]
+    fn tolerant_collection_skips_bad_items() {
+        let known = text_item("known");
+        let stored = json!([known.to_stored_json(), UNKNOWN_ITEM, "not-json"]).to_string();
+        let collection = PasteCollection::from_stored_json_tolerant(&stored);
+        assert_eq!(collection.paste_items, vec![known]);
+    }
+
+    #[test]
+    fn tolerant_collection_is_empty_on_corrupt_json() {
+        let collection = PasteCollection::from_stored_json_tolerant("not-json");
+        assert!(collection.paste_items.is_empty());
+    }
+}

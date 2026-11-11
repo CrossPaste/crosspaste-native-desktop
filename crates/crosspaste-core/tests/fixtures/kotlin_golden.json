@@ -31,6 +31,18 @@
             "output": "{\"type\":\"html\",\"identifiers\":[],\"hash\":\"85a6489a21ff4ec1b5e31ab166c2bfb5\",\"html\":\"<i>x</i>\",\"size\":8,\"extraInfo\":null}"
         },
         {
+            "name": "paste_item_html_extra_unordered",
+            "type": "PasteItem",
+            "input": "{\"type\":\"html\",\"identifiers\":[\"html\"],\"hash\":\"c51b61387e2d93b7faed3c9da7ad44ad\",\"html\":\"<u>u</u>\",\"size\":8,\"extraInfo\":\"{\\\"z\\\":1,\\\"a\\\":2,\\\"name\\\":\\\"x\\\"}\"}",
+            "output": "{\"type\":\"html\",\"identifiers\":[\"html\"],\"hash\":\"c51b61387e2d93b7faed3c9da7ad44ad\",\"html\":\"<u>u</u>\",\"size\":8,\"extraInfo\":\"{\\\"z\\\":1,\\\"a\\\":2,\\\"name\\\":\\\"x\\\"}\"}"
+        },
+        {
+            "name": "paste_item_text_extra_unordered",
+            "type": "PasteItem",
+            "input": "{\"type\":\"text\",\"identifiers\":[\"text\"],\"hash\":\"50406c3084b924f6815f01b56bdc852f\",\"size\":1,\"text\":\"t\",\"extraInfo\":{\"z\":1,\"a\":2}}",
+            "output": "{\"type\":\"text\",\"identifiers\":[\"text\"],\"hash\":\"50406c3084b924f6815f01b56bdc852f\",\"size\":1,\"text\":\"t\",\"extraInfo\":{\"z\":1,\"a\":2}}"
+        },
+        {
             "name": "paste_item_rtf",
             "type": "PasteItem",
             "input": "{\"type\":\"rtf\",\"identifiers\":[\"rtf\"],\"hash\":\"407a567cdd69af2d1b129db647965090\",\"rtf\":\"{\\\\rtf1\\\\ansi Hello}\",\"size\":18,\"extraInfo\":\"{\\\"background\\\":255}\"}",
@@ -471,6 +483,18 @@
             "output": "{\"type\":2,\"identifiers\":\"\",\"hash\":\"85a6489a21ff4ec1b5e31ab166c2bfb5\",\"size\":8,\"html\":\"<i>x</i>\"}"
         },
         {
+            "name": "stored_item_html_extra_unordered",
+            "type": "PasteItem",
+            "input": "{\"type\":2,\"identifiers\":\"html\",\"hash\":\"c51b61387e2d93b7faed3c9da7ad44ad\",\"size\":8,\"html\":\"<u>u</u>\",\"extraInfo\":{\"z\":1,\"a\":2,\"name\":\"x\"}}",
+            "output": "{\"type\":2,\"identifiers\":\"html\",\"hash\":\"c51b61387e2d93b7faed3c9da7ad44ad\",\"size\":8,\"html\":\"<u>u</u>\",\"extraInfo\":{\"z\":1,\"a\":2,\"name\":\"x\"}}"
+        },
+        {
+            "name": "stored_item_text_extra_unordered",
+            "type": "PasteItem",
+            "input": "{\"type\":0,\"identifiers\":\"text\",\"hash\":\"50406c3084b924f6815f01b56bdc852f\",\"size\":1,\"text\":\"t\",\"extraInfo\":{\"z\":1,\"a\":2}}",
+            "output": "{\"type\":0,\"identifiers\":\"text\",\"hash\":\"50406c3084b924f6815f01b56bdc852f\",\"size\":1,\"text\":\"t\",\"extraInfo\":{\"z\":1,\"a\":2}}"
+        },
+        {
             "name": "stored_item_rtf",
             "type": "PasteItem",
             "input": "{\"type\":5,\"identifiers\":\"rtf\",\"hash\":\"407a567cdd69af2d1b129db647965090\",\"size\":18,\"rtf\":\"{\\\\rtf1\\\\ansi Hello}\",\"extraInfo\":{\"background\":255}}",
@@ -511,6 +535,12 @@
             "type": "PasteItem",
             "input": "{\"type\":\"6\",\"identifiers\":\"c\",\"hash\":\"-1\",\"size\":8,\"color\":\"-1\"}",
             "output": "{\"type\":6,\"identifiers\":\"c\",\"hash\":\"-1\",\"size\":8,\"color\":-1}"
+        },
+        {
+            "name": "stored_item_files_wrong_count",
+            "type": "PasteItem",
+            "input": "{\"type\":3,\"identifiers\":\"files\",\"count\":99,\"hash\":\"1ef7f6c66e769a571e9df613bc7396c1\",\"size\":1264,\"relativePathList\":[\"inst/2026-11-11/1/report.pdf\",\"inst/2026-11-11/1/photos\"],\"fileInfoTreeMap\":{\"report.pdf\":{\"type\":\"file\",\"size\":1234,\"hash\":\"aa11\"},\"photos\":{\"type\":\"dir\",\"tree\":{\"b.png\":{\"type\":\"file\",\"size\":20,\"hash\":\"bb22\"},\"a.png\":{\"type\":\"file\",\"size\":10,\"hash\":\"cc33\"}},\"size\":30,\"hash\":\"dd44\"}},\"extraInfo\":{\"syncToDownload\":true}}",
+            "output": "{\"type\":3,\"identifiers\":\"files\",\"count\":3,\"hash\":\"1ef7f6c66e769a571e9df613bc7396c1\",\"size\":1264,\"relativePathList\":[\"inst/2026-11-11/1/report.pdf\",\"inst/2026-11-11/1/photos\"],\"fileInfoTreeMap\":{\"report.pdf\":{\"type\":\"file\",\"size\":1234,\"hash\":\"aa11\"},\"photos\":{\"type\":\"dir\",\"tree\":{\"b.png\":{\"type\":\"file\",\"size\":20,\"hash\":\"bb22\"},\"a.png\":{\"type\":\"file\",\"size\":10,\"hash\":\"cc33\"}},\"size\":30,\"hash\":\"dd44\"}},\"extraInfo\":{\"syncToDownload\":true}}"
         },
         {
             "name": "stored_paste_data",

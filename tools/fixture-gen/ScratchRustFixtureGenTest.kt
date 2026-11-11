@@ -154,6 +154,26 @@ class ScratchRustFixtureGenTest {
                     },
                 ),
             "html_no_extra" to createHtmlPasteItem(html = "<i>x</i>"),
+            // Non-alphabetical extraInfo keys pin key order (serde_json `preserve_order`).
+            "html_extra_unordered" to
+                createHtmlPasteItem(
+                    listOf("html"),
+                    "<u>u</u>",
+                    buildJsonObject {
+                        put("z", 1)
+                        put("a", 2)
+                        put("name", "x")
+                    },
+                ),
+            "text_extra_unordered" to
+                createTextPasteItem(
+                    listOf("text"),
+                    "t",
+                    buildJsonObject {
+                        put("z", 1)
+                        put("a", 2)
+                    },
+                ),
             "rtf" to createRtfPasteItem(listOf("rtf"), "{\\rtf1\\ansi Hello}", buildJsonObject { put("background", 255) }),
             "color" to createColorPasteItem(listOf("color"), -16744448),
             "files" to
@@ -338,7 +358,10 @@ class ScratchRustFixtureGenTest {
                 "stored_item_extra_string" to """{"type":2,"identifiers":"a,b","hash":"h","size":1,"html":"x","extraInfo":"{\"background\":5}"}""",
                 "stored_item_type_string" to """{"type":"6","identifiers":"c","hash":"-1","size":8,"color":"-1"}""",
             )
-        tolerantItems.forEach { (name, input) ->
+        // The stored count is not trusted: decoding recomputes it from the file tree.
+        val filesStored = json.parseToJsonElement(items().toMap()["files"]!!.toStoredJson()) as JsonObject
+        val wrongCount = JsonObject(filesStored + ("count" to JsonPrimitive(99))).toString()
+        (tolerantItems + ("stored_item_files_wrong_count" to wrongCount)).forEach { (name, input) ->
             stored += entry(name, "PasteItem", input, PasteItem.fromStoredJson(input)!!.toStoredJson())
         }
         val itemMap = items().toMap()
