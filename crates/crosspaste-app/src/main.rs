@@ -61,6 +61,7 @@ fn bootstrap() -> io::Result<Bootstrap> {
     )?;
     let storage_config = config::load_storage_config(&config_persist);
     let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &storage_config));
+    std::fs::create_dir_all(&data_dir)?;
 
     Ok(Bootstrap {
         user_dir,

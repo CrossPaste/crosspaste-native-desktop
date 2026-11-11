@@ -6,6 +6,7 @@
 //! fail startup instead of rotating the identity.
 
 use std::io;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +44,8 @@ pub fn migrate_app_instance_id_if_needed(
                 };
                 let backup = metadata.quarantine()?;
                 tracing::error!(
-                    "app metadata is corrupt ({e}); backed it up to {backup:?} and restored the legacy appInstanceId"
+                    "app metadata is corrupt ({e}); backed it up to {} and restored the legacy appInstanceId",
+                    describe_backup(backup.as_deref())
                 );
                 metadata.save(&AppMetadata {
                     app_instance_id: legacy_id,
@@ -75,10 +77,14 @@ fn read_legacy_app_instance_id(legacy_config: &OneFilePersist) -> Option<String>
     }
 }
 
+fn describe_backup(path: Option<&Path>) -> String {
+    path.map(|p| p.display().to_string()).unwrap_or_default()
+}
+
 /// Reads the stored identity, or creates one with `create_id` when there is none.
 pub fn load_or_create_app_instance_id(
     metadata: &OneFilePersist,
-    create_id: impl FnOnce() -> String,
+    create_id: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<String> {
     let existing = match metadata.read::<AppMetadata>() {
         Ok(existing) => existing,
@@ -86,8 +92,9 @@ pub fn load_or_create_app_instance_id(
         Err(ReadError::Corrupt(e)) => {
             let backup = metadata.quarantine()?;
             tracing::error!(
-                "app metadata is corrupt ({e}); backed it up to {backup:?} and generating a new \
-                 appInstanceId. Previously paired devices will see this device as a new peer."
+                "app metadata is corrupt ({e}); backed it up to {} and generating a new \
+                 appInstanceId. Previously paired devices will see this device as a new peer.",
+                describe_backup(backup.as_deref())
             );
             None
         }
@@ -96,7 +103,7 @@ pub fn load_or_create_app_instance_id(
         return Ok(existing.app_instance_id);
     }
     let created = AppMetadata {
-        app_instance_id: create_id(),
+        app_instance_id: create_id()?,
     };
     metadata.save(&created)?;
     Ok(created.app_instance_id)
@@ -105,7 +112,6 @@ pub fn load_or_create_app_instance_id(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
 
     use super::*;
 
@@ -127,11 +133,11 @@ mod tests {
         }
     }
 
-    fn generated() -> String {
-        "generated-id".to_string()
+    fn generated() -> io::Result<String> {
+        Ok("generated-id".to_string())
     }
 
-    fn must_not_generate() -> String {
+    fn must_not_generate() -> io::Result<String> {
         panic!("a new identity must not be generated")
     }
 
@@ -213,6 +219,15 @@ mod tests {
         assert!(load_or_create_app_instance_id(&persist, must_not_generate).is_err());
         assert!(!dir.path().join(".metadata.corrupt").exists());
         assert!(path.is_dir());
+    }
+
+    #[test]
+    fn machine_id_read_failure_fails_instead_of_creating_an_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = metadata_in(dir.path());
+        let failing = || Err(io::Error::other("unreadable machine id"));
+        assert!(load_or_create_app_instance_id(&persist, failing).is_err());
+        assert!(!persist.exists());
     }
 
     // DesktopAppMetadataMigrationTest

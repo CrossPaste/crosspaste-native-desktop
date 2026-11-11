@@ -107,7 +107,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **`create::url` with a non-primitive `title`** ignores the title for `size`; Kotlin throws.
 - **`appConfig.json` is read partially and never written.** Rust reads only the storage fields, so a file Kotlin rejects for an unrelated bad field still yields its storage path in Rust, and a corrupt file is not quarantined (Kotlin quarantines it before saving defaults). Revisit when Rust starts saving the config.
 - **No `~/.local/shard` → `~/.local/share` migration on Linux.** In Kotlin it never runs in practice: the new directory is created earlier in startup, so the "old exists, new missing" condition does not hold.
-- **The macOS machine id is read with `ioreg`** instead of IOKit; the value (`IOPlatformUUID`) is the same. Windows reads `MachineGuid` with `reg query`.
+- **The machine id for a new `appInstanceId` is read with system tools**: `ioreg` on macOS instead of IOKit (same `IOPlatformUUID`), `reg query` on Windows (no console window) instead of the registry API. Failures fall back to a random UUID as in Kotlin, with a warning. Replace them with direct API calls in phase 6.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
@@ -144,7 +144,7 @@ Why this order:
 
 ### Development database
 
-Debug builds always use `.dev-data/` (gitignored) at the repository root as the user directory; release builds use the platform directory. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
+Debug builds always use `.dev-data/` (gitignored) at the repository root as both the user directory and the storage root: a custom `storagePath` in the snapshot's `appConfig.json` is ignored with a warning, because it would point at the installed app's live data. Release builds use the platform directory and honor `storagePath`. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
 
 ```
 src="$HOME/Library/Application Support/CrossPaste"

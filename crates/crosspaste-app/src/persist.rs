@@ -39,7 +39,7 @@ impl OneFilePersist {
         if !self.exists() {
             return Ok(None);
         }
-        let bytes = fs::read(&self.path).map_err(ReadError::Io)?;
+        let bytes = fs::read(&self.path).map_err(|e| ReadError::Io(self.context(e, "read")))?;
         // okio `readUtf8` replaces malformed bytes instead of failing.
         let text = String::from_utf8_lossy(&bytes);
         serde_json::from_str(&text)
@@ -56,14 +56,14 @@ impl OneFilePersist {
     /// full disk never leaves a truncated file at the target path.
     pub fn save_bytes(&self, bytes: &[u8]) -> io::Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::create_dir_all(parent).map_err(|e| self.context(e, "create the parent of"))?;
         }
         let temp = self.sibling(&format!(".{:x}.tmp", temp_suffix()));
         let result = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &self.path));
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
-        result
+        result.map_err(|e| self.context(e, "write"))
     }
 
     /// Moves the file aside to `<name>.corrupt`, replacing an older backup.
@@ -73,8 +73,16 @@ impl OneFilePersist {
             return Ok(None);
         }
         let target = self.sibling(".corrupt");
-        fs::rename(&self.path, &target)?;
+        fs::rename(&self.path, &target).map_err(|e| self.context(e, "quarantine"))?;
         Ok(Some(target))
+    }
+
+    /// Keeps the error kind, adds which file failed.
+    fn context(&self, e: io::Error, action: &str) -> io::Error {
+        io::Error::new(
+            e.kind(),
+            format!("failed to {action} {}: {e}", self.path.display()),
+        )
     }
 
     fn sibling(&self, suffix: &str) -> PathBuf {

@@ -1,41 +1,77 @@
 //! Port of `DeviceUtils.createAppInstanceId` (desktop): a stable per-machine id, or a
 //! random UUID when the platform does not provide one.
 
-pub fn create_app_instance_id() -> String {
-    machine_id().unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+use std::io;
+
+/// Fails only when the machine id exists but cannot be read (Linux), as Kotlin does:
+/// silently falling back would rotate the identity.
+pub fn create_app_instance_id() -> io::Result<String> {
+    match machine_id()? {
+        Some(id) => Ok(id),
+        None => {
+            tracing::warn!("no machine id available; using a random appInstanceId");
+            Ok(uuid::Uuid::new_v4().to_string())
+        }
+    }
 }
 
 /// IOPlatformUUID. Kotlin reads it through IOKit; `ioreg` returns the same value.
+/// Like Kotlin, a failure falls back to a random id.
 #[cfg(target_os = "macos")]
-fn machine_id() -> Option<String> {
+fn machine_id() -> io::Result<Option<String>> {
     let output = std::process::Command::new("/usr/sbin/ioreg")
         .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-        .output()
-        .ok()?;
-    parse_ioreg_platform_uuid(&String::from_utf8_lossy(&output.stdout))
+        .output();
+    Ok(match output {
+        Ok(output) => parse_ioreg_platform_uuid(&String::from_utf8_lossy(&output.stdout)),
+        Err(e) => {
+            tracing::warn!("failed to run ioreg: {e}");
+            None
+        }
+    })
 }
 
-/// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid.
+/// HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid. Like Kotlin, a failure falls
+/// back to a random id.
 #[cfg(windows)]
-fn machine_id() -> Option<String> {
-    let output = std::process::Command::new("reg")
+fn machine_id() -> io::Result<Option<String>> {
+    use std::os::windows::process::CommandExt;
+    // No console window flashes when a GUI process runs a console program.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let reg = std::path::Path::new(&system_root).join(r"System32\reg.exe");
+    let output = std::process::Command::new(reg)
         .args([
             "query",
             r"HKLM\SOFTWARE\Microsoft\Cryptography",
             "/v",
             "MachineGuid",
         ])
-        .output()
-        .ok()?;
-    parse_reg_machine_guid(&String::from_utf8_lossy(&output.stdout))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    Ok(match output {
+        Ok(output) => parse_reg_machine_guid(&String::from_utf8_lossy(&output.stdout)),
+        Err(e) => {
+            tracing::warn!("failed to query MachineGuid: {e}");
+            None
+        }
+    })
 }
 
-/// `/etc/machine-id`, trimmed. Like Kotlin, an existing file is used even if empty.
+/// `/etc/machine-id`, trimmed. Like Kotlin, only a missing file falls back to a random
+/// id; an existing file is used even if empty, and a read error fails.
 #[cfg(not(any(target_os = "macos", windows)))]
-fn machine_id() -> Option<String> {
-    std::fs::read_to_string("/etc/machine-id")
-        .ok()
-        .map(|id| id.trim().to_string())
+fn machine_id() -> io::Result<Option<String>> {
+    const MACHINE_ID: &str = "/etc/machine-id";
+    match std::fs::read_to_string(MACHINE_ID) {
+        Ok(id) => Ok(Some(id.trim().to_string())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("failed to read {MACHINE_ID}: {e}"),
+        )),
+    }
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

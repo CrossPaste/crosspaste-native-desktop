@@ -14,9 +14,22 @@ pub fn user_dir() -> io::Result<PathBuf> {
     if cfg!(debug_assertions) {
         return Ok(dev_data_dir());
     }
-    let home = std::env::home_dir()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not found"))?;
-    Ok(platform_user_dir(&home))
+    Ok(platform_user_dir(&home_dir()?))
+}
+
+/// `USERPROFILE` on Windows, `HOME` elsewhere. An empty value is rejected: it would
+/// turn every path into one relative to the working directory.
+fn home_dir() -> io::Result<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("home directory not found: {var} is not set"),
+            )
+        })
 }
 
 fn dev_data_dir() -> PathBuf {
@@ -39,9 +52,26 @@ fn platform_user_dir(home: &Path) -> PathBuf {
     }
 }
 
-/// Root of stored paste data (`data`, `images`, `files`, ...). The default storage
-/// path is the user directory on every desktop platform.
+/// Root of stored paste data (`data`, `images`, `files`, ...).
+///
+/// Debug builds ignore a custom storage path: the snapshot's config may point at the
+/// live data of the installed app, which development must never touch.
 pub fn storage_root(user_dir: &Path, config: &StorageConfig) -> PathBuf {
+    if cfg!(debug_assertions) {
+        if !config.use_default_storage_path {
+            tracing::warn!(
+                "debug build: ignoring the configured storage path {} and using {}",
+                config.storage_path,
+                user_dir.display()
+            );
+        }
+        return user_dir.to_path_buf();
+    }
+    configured_storage_root(user_dir, config)
+}
+
+/// The default storage path is the user directory on every desktop platform.
+fn configured_storage_root(user_dir: &Path, config: &StorageConfig) -> PathBuf {
     if config.use_default_storage_path {
         user_dir.to_path_buf()
     } else {
@@ -80,14 +110,28 @@ mod tests {
     }
 
     #[test]
-    fn storage_root_follows_config() {
+    fn configured_storage_root_follows_config() {
         let user = Path::new("/u");
-        assert_eq!(storage_root(user, &StorageConfig::default()), user);
+        assert_eq!(
+            configured_storage_root(user, &StorageConfig::default()),
+            user
+        );
         let custom = StorageConfig {
             use_default_storage_path: false,
             storage_path: "/mnt/cp".to_string(),
         };
-        assert_eq!(storage_root(user, &custom), Path::new("/mnt/cp"));
+        assert_eq!(configured_storage_root(user, &custom), Path::new("/mnt/cp"));
         assert_eq!(data_dir(Path::new("/mnt/cp")), Path::new("/mnt/cp/data"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_build_storage_root_stays_in_the_user_dir() {
+        let user = Path::new("/u");
+        let custom = StorageConfig {
+            use_default_storage_path: false,
+            storage_path: "/live/data".to_string(),
+        };
+        assert_eq!(storage_root(user, &custom), user);
     }
 }

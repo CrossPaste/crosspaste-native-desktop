@@ -1,7 +1,8 @@
 //! Read-only view of `appConfig.json` (Kotlin `DesktopAppConfig`).
 //!
-//! Only the fields the Rust app uses so far are read. The file is never written yet,
-//! so a corrupt file is not quarantined here: defaults are used, as Kotlin does.
+//! Only the fields the Rust app uses so far are read. This phase never writes the file,
+//! so a corrupt file is not quarantined yet and defaults are used; see "Known,
+//! intentional divergences" in docs/REWRITE.md.
 
 use serde::Deserialize;
 
