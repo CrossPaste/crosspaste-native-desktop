@@ -240,4 +240,8 @@ fn url_create_trims_like_kotlin() {
         expected.extra_info.clone(),
     );
     assert_eq!(rebuilt, expected);
+
+    // U+0085 (NEL) is Unicode White_Space but not JVM whitespace: Kotlin keeps it.
+    let with_nel = format!("\u{85}{}\u{85}", expected.url);
+    assert_eq!(create::url(vec![], &with_nel, None).url, with_nel);
 }
