@@ -52,6 +52,11 @@ import com.crosspaste.platform.Platform
 import com.crosspaste.presist.DirFileInfoTree
 import com.crosspaste.presist.FileInfoTree
 import com.crosspaste.presist.SingleFileInfoTree
+import com.crosspaste.secure.SecureKeyPair
+import com.crosspaste.secure.SecureKeyPairSerializer
+import com.crosspaste.secure.SecureMessageProcessor
+import com.crosspaste.utils.CryptographyUtils
+import com.crosspaste.utils.EncryptUtils
 import com.crosspaste.utils.TxtRecordUtils
 import com.crosspaste.utils.getCodecsUtils
 import com.crosspaste.utils.getJsonUtils
@@ -64,7 +69,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.security.KeyFactory
+import java.security.interfaces.ECPrivateKey
+import java.security.spec.PKCS8EncodedKeySpec
 import kotlin.test.Test
 
 /**
@@ -440,4 +449,94 @@ class ScratchRustFixtureGenTest {
         File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
         println("wrote ${wire.size} wire, ${stored.size} stored cases to $out")
     }
+
+    // ---- crypto fixtures (separate output: crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json) ----
+
+    private val keySerializer = SecureKeyPairSerializer()
+
+    private suspend fun keyPairJson(
+        name: String,
+        keyPair: SecureKeyPair,
+    ): JsonObject =
+        buildJsonObject {
+            put("name", name)
+            put("secureKeyPair", codecs.base64Encode(keySerializer.encodeSecureKeyPair(keyPair)))
+            put("signPublicKey", codecs.base64Encode(keySerializer.encodeSignPublicKey(keyPair.signKeyPair.publicKey)))
+            put("signPrivateKey", codecs.base64Encode(keySerializer.encodeSignPrivateKey(keyPair.signKeyPair.privateKey)))
+            put("cryptPublicKey", codecs.base64Encode(keySerializer.encodeCryptPublicKey(keyPair.cryptKeyPair.publicKey)))
+            put("cryptPrivateKey", codecs.base64Encode(keySerializer.encodeCryptPrivateKey(keyPair.cryptKeyPair.privateKey)))
+        }
+
+    /** A key pair whose crypt private scalar is shorter than 32 bytes, to pin the JDK DER encoding of that case. */
+    private suspend fun shortScalarKeyPair(): SecureKeyPair {
+        val keyFactory = KeyFactory.getInstance("EC")
+        repeat(100_000) {
+            val keyPair = CryptographyUtils.generateSecureKeyPair()
+            val der = keySerializer.encodeCryptPrivateKey(keyPair.cryptKeyPair.privateKey)
+            val s = (keyFactory.generatePrivate(PKCS8EncodedKeySpec(der)) as ECPrivateKey).s
+            if (s.bitLength() <= 248) return keyPair
+        }
+        error("no short scalar found")
+    }
+
+    private fun plaintexts(): List<ByteArray> =
+        listOf(
+            ByteArray(0),
+            bytes(15, 11),
+            bytes(16, 13),
+            bytes(17, 17),
+            "encrypted ws paste push 中文".encodeToByteArray(),
+            bytes(1000, 19),
+        )
+
+    @Test
+    fun generateCrypto() =
+        runBlocking {
+            val out = System.getenv("CROSSPASTE_CRYPTO_FIXTURE_OUT") ?: return@runBlocking
+            val a = CryptographyUtils.generateSecureKeyPair()
+            val b = CryptographyUtils.generateSecureKeyPair()
+            val short = shortScalarKeyPair()
+            val keyPairs = listOf("a" to a, "b" to b, "shortScalar" to short)
+
+            // Encrypted with a's crypt private key and b's crypt public key.
+            val processor = SecureMessageProcessor(a.cryptKeyPair.privateKey, b.cryptKeyPair.publicKey)
+            val shortProcessor = SecureMessageProcessor(short.cryptKeyPair.privateKey, b.cryptKeyPair.publicKey)
+
+            val aesKey = EncryptUtils.generateAESKey()
+            val secureData = EncryptUtils.encryptData(aesKey, keySerializer.encodeSecureKeyPair(a))
+
+            val root =
+                buildJsonObject {
+                    put("keyPairs", JsonArray(keyPairs.map { (n, k) -> keyPairJson(n, k) }))
+                    put(
+                        "messages",
+                        buildJsonArray {
+                            listOf("a" to processor, "shortScalar" to shortProcessor).forEach { (from, p) ->
+                                plaintexts().forEach { plain ->
+                                    add(
+                                        buildJsonObject {
+                                            put("from", from)
+                                            put("to", "b")
+                                            put("plain", codecs.base64Encode(plain))
+                                            put("cipher", codecs.base64Encode(p.encrypt(plain)))
+                                            put("authCode", codecs.base64Encode(p.authenticationCode(plain)))
+                                        },
+                                    )
+                                }
+                            }
+                        },
+                    )
+                    put(
+                        "secureData",
+                        buildJsonObject {
+                            put("keyPair", "a")
+                            put("password", EncryptUtils.secretKeyToString(aesKey))
+                            put("data", codecs.base64Encode(secureData))
+                        },
+                    )
+                }
+            val pretty = Json { prettyPrint = true }
+            File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+            println("wrote crypto fixtures to $out")
+        }
 }
