@@ -8,12 +8,16 @@
 
 use zeroize::{Zeroize, Zeroizing};
 
+use super::key_schedule::hmac_sha256;
 use super::{PIN_LENGTH, PIN_SECRET_SIZE};
-use crate::mac;
 
 const PIN_SPACE: u64 = 1_000_000;
 const REJECTION_BOUND: u64 = (1 << 32) / PIN_SPACE * PIN_SPACE;
 
+/// # Panics
+///
+/// If `secret` is not [`PIN_SECRET_SIZE`] bytes. The secret is generated locally by the
+/// acceptor for each token generation and never comes from the network.
 pub fn derive_pin(secret: &[u8], pin_context: &[u8]) -> Zeroizing<String> {
     assert_eq!(
         secret.len(),
@@ -22,7 +26,7 @@ pub fn derive_pin(secret: &[u8], pin_context: &[u8]) -> Zeroizing<String> {
     );
     let mut counter: u32 = 0;
     loop {
-        let mut material = mac::hmac_sha256(secret, &[pin_context, &counter.to_be_bytes()]);
+        let mut material = hmac_sha256(secret, &[pin_context, &counter.to_be_bytes()].concat());
         let pin = uniform_decimal6(&material);
         material.zeroize();
         if let Some(pin) = pin {
@@ -108,6 +112,12 @@ mod tests {
         assert_eq!(pin1.len(), PIN_LENGTH);
         assert_eq!(pin1, pin2);
         assert!(pin1.bytes().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    #[should_panic(expected = "pin secret must be 32 bytes")]
+    fn derive_pin_rejects_wrong_secret_length() {
+        derive_pin(&[0; 31], &context(1));
     }
 
     #[test]

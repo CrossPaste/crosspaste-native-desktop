@@ -15,8 +15,12 @@ pub fn of(sign_public_key: &[u8]) -> String {
         .collect()
 }
 
+/// The first [`DISPLAY_LENGTH`] characters (Kotlin `take`), or the whole string if shorter.
 pub fn display(fingerprint: &str) -> &str {
-    fingerprint.get(..DISPLAY_LENGTH).unwrap_or(fingerprint)
+    match fingerprint.char_indices().nth(DISPLAY_LENGTH) {
+        Some((end, _)) => &fingerprint[..end],
+        None => fingerprint,
+    }
 }
 
 #[cfg(test)]
@@ -42,5 +46,11 @@ mod tests {
         let shown = display(&fingerprint);
         assert_eq!(shown.len(), DISPLAY_LENGTH);
         assert!(fingerprint.starts_with(shown));
+    }
+
+    #[test]
+    fn display_counts_characters_like_kotlin_take() {
+        assert_eq!(display("äöüßéèêëxyz"), "äöüßéèêë");
+        assert_eq!(display("abc"), "abc");
     }
 }

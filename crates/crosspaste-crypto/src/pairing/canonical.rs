@@ -108,6 +108,21 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_domain_and_string_lengths_are_utf8_bytes() {
+        let encoded = CanonicalWriter::new("é").string(0, "日").build();
+        assert_eq!(
+            encoded,
+            [
+                &[0, 0, 0, 2][..],
+                "é".as_bytes(),
+                &[0, 0, 0, 0, 3],
+                "日".as_bytes()
+            ]
+            .concat()
+        );
+    }
+
+    #[test]
     fn negative_int_is_twos_complement() {
         let encoded = CanonicalWriter::new("").int(0, -1).build();
         assert_eq!(&encoded[9..], &[0xFF; 4]);

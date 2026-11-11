@@ -34,7 +34,7 @@ impl Drop for PairingSessionKeys {
     }
 }
 
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac::hmac_sha256(key, &[data])
 }
 
@@ -52,13 +52,14 @@ pub(crate) fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Vec<u8> {
         "invalid HKDF output length: {length}"
     );
     let mut output = Vec::with_capacity(length);
-    let mut previous: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
+    // T(0) is empty; every later T(i) overwrites the same zeroized buffer.
+    let mut previous = Zeroizing::new([0u8; HASH_SIZE]);
     let mut block_index: u8 = 1;
     while output.len() < length {
-        let block = mac::hmac_sha256(prk, &[&previous, info, &[block_index]]);
+        let previous_block: &[u8] = if block_index == 1 { &[] } else { &*previous };
+        *previous = mac::hmac_sha256(prk, &[previous_block, info, &[block_index]]);
         let take = (length - output.len()).min(HASH_SIZE);
-        output.extend_from_slice(&block[..take]);
-        *previous = block.to_vec();
+        output.extend_from_slice(&previous[..take]);
         block_index = block_index.wrapping_add(1);
     }
     output
@@ -202,6 +203,33 @@ mod tests {
         assert!(constant_time_equals(&a, &[0x01; 32]));
         assert!(!constant_time_equals(&a, &c));
         assert!(!constant_time_equals(&a, &[0x01; 31]));
+    }
+
+    #[test]
+    fn hkdf_expand_length_bounds() {
+        let prk = [0x01; 32];
+        assert_eq!(hkdf_expand(&prk, b"info", 1).len(), 1);
+        assert_eq!(
+            hkdf_expand(&prk, b"info", 255 * HASH_SIZE).len(),
+            255 * HASH_SIZE
+        );
+        // The first block of a long output equals a one-block output.
+        assert_eq!(
+            hkdf_expand(&prk, b"info", 64)[..32],
+            hkdf_expand(&prk, b"info", 32)[..]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid HKDF output length")]
+    fn hkdf_expand_rejects_zero_length() {
+        hkdf_expand(&[0x01; 32], &[], 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid HKDF output length")]
+    fn hkdf_expand_rejects_too_long() {
+        hkdf_expand(&[0x01; 32], &[], 255 * HASH_SIZE + 1);
     }
 
     // RFC 5869 Appendix A (Kotlin `HkdfTest`).
