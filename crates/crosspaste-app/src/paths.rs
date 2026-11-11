@@ -96,17 +96,31 @@ mod tests {
         assert!(dir.parent().unwrap().join("crates").is_dir());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn platform_user_dir_matches_kotlin() {
-        let home = Path::new("/home/u");
-        let expected = if cfg!(target_os = "macos") {
-            "/home/u/Library/Application Support/CrossPaste"
-        } else if cfg!(windows) {
-            "/home/u/.crosspaste"
-        } else {
-            "/home/u/.local/share/.crosspaste"
-        };
-        assert_eq!(platform_user_dir(home), PathBuf::from(expected));
+        assert_eq!(
+            platform_user_dir(Path::new("/Users/u")),
+            Path::new("/Users/u/Library/Application Support/CrossPaste")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn platform_user_dir_matches_kotlin() {
+        assert_eq!(
+            platform_user_dir(Path::new(r"C:\Users\u")),
+            Path::new(r"C:\Users\u\.crosspaste")
+        );
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    fn platform_user_dir_matches_kotlin() {
+        assert_eq!(
+            platform_user_dir(Path::new("/home/u")),
+            Path::new("/home/u/.local/share/.crosspaste")
+        );
     }
 
     #[test]
