@@ -16,7 +16,8 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 |---|---|
 | Application binary (`crosspaste`), service wiring, queries/commands for the UI | `crosspaste-app` |
 | Protocol objects, paste model, codecs | `crosspaste-core` |
-| Crypto, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
+| Crypto (identity keys, message cipher, peer authentication) | `crosspaste-crypto` |
+| Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage | rusqlite, reusing the legacy schema |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
 | UI | Slint; HTML editing in an on-demand system WebView (wry) |
@@ -57,13 +58,23 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | `app/.../path/DesktopAppPathProvider.kt`, `DesktopUserDataPathProvider.kt`, `UserDataPathProvider.getUserDataPath` | `paths` | ✅ (user dir, storage root, `data` dir only) |
 | `app/.../config/DesktopAppConfig.kt`, `DesktopConfigManager.kt` | `config::StorageConfig` | 🚧 (read-only, `useDefaultStoragePath` and `storagePath` only) |
 
+### Phase 2: identity and crypto (`crosspaste-crypto`)
+
+| Kotlin (crosspaste-desktop) | Rust (`crosspaste-crypto`) | Status |
+|---|---|---|
+| `core/.../secure/SecureKeyPair.kt`, `SecureKeyPairSerializer.kt`, `CryptographyUtils.generateSecureKeyPair` | `key_pair::{SecureKeyPair, EcKeyPair}` | ✅ |
+| `app/.../secure/SecureMessageProcessor.kt`, `core/.../secure/SecureMessageCipher.kt`, `PeerAuthenticator.kt` | `message::SecureMessageProcessor` | ✅ |
+| `app/.../utils/EncryptUtils.kt` (`secure.data` on macOS) | `secure_data` | ✅ |
+| `app/.../secure/*SecureStoreFactory.kt`, `MacosKeychainHelper`, `WindowDapiHelper` | — | ⬜ |
+| `GeneralSecureStore` (per-peer processor cache over `SecureIO`) | — | ⬜ (needs storage, phase 4) |
+
+Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInfo with an uncompressed point (91 bytes); private keys are PKCS#8 wrapping a SEC1 `ECPrivateKey` with the scalar padded to 32 bytes and no embedded public key (67 bytes), as the JDK writes them. Rust writes exactly that and reads any PKCS#8 P-256 key.
+
 ### Next steps
 
 | Area | Kotlin | Status |
 |---|---|---|
 | Streaming MurmurHash3 for file hashing | `MurmurHash3` streaming API, desktop `FileUtils` | ⬜ |
-| Secure key pair storage and serialization | `core/.../secure/SecureKeyPair*.kt` | ⬜ |
-| Message cipher, peer authentication | `core/.../secure/SecureMessageCipher.kt`, `PeerAuthenticator.kt` | ⬜ |
 | Pairing v3 (canonical codec, transcript, key schedule, SPAKE2 P-256, engines) | `core/.../pairing/v3/*` | ⬜ |
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |
@@ -82,6 +93,12 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 - `hashes`, `hashArrays`: content hash vectors (all tail lengths 0 to 40, Unicode, large input).
 - `txtRecords`: mDNS TXT chunking.
 
+`crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json` holds crypto output (checked by `crates/crosspaste-crypto/src/golden.rs`):
+
+- `keyPairs`: `SecureKeyPair` containers and each key's DER. `shortScalar` has a crypt private scalar below 2^248, pinning how the JDK pads it.
+- `messages`: ciphertexts and authentication codes from `SecureMessageProcessor` (sender `from`, receiver `to`). Rust decrypts them, and re-encrypts with Kotlin's IV to the same bytes.
+- `secureData`: a `secure.data` payload and its base64 Keychain password.
+
 To regenerate (after the Kotlin side changes, or to add cases):
 
 1. Copy `tools/fixture-gen/ScratchRustFixtureGenTest.kt` into crosspaste-desktop at `app/src/desktopTest/kotlin/com/crosspaste/rustfixture/` (do not commit it there).
@@ -90,6 +107,7 @@ To regenerate (after the Kotlin side changes, or to add cases):
    CROSSPASTE_FIXTURE_OUT=<this repo>/crates/crosspaste-core/tests/fixtures/kotlin_golden.json \
      ./gradlew app:desktopTest --tests "com.crosspaste.rustfixture.*" --rerun
    ```
+   For the crypto fixtures, run the `generateCrypto` test with `CROSSPASTE_CRYPTO_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json`. Keys and IVs are random, so every run rewrites the whole file.
 3. Copy the generator back here if you changed it, then run `cargo test`.
 
 ## Known, intentional divergences
@@ -108,6 +126,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **`appConfig.json` is read partially and never written.** Rust reads only the storage fields, so a file Kotlin rejects for an unrelated bad field still yields its storage path in Rust, and a corrupt file is not quarantined (Kotlin quarantines it before saving defaults). Revisit when Rust starts saving the config.
 - **No `~/.local/shard` → `~/.local/share` migration on Linux.** In Kotlin it never runs in practice: the new directory is created earlier in startup, so the "old exists, new missing" condition does not hold.
 - **The machine id for a new `appInstanceId` is read with system tools**: `ioreg` on macOS instead of IOKit (same `IOPlatformUUID`), `reg query` on Windows (no console window) instead of the registry API. A missing machine id, or a failed system-tool call on macOS/Windows, falls back to a random UUID with a warning; an unreadable `/etc/machine-id` fails startup, as in Kotlin. Replace the tools with direct API calls in phase 6.
+- **Stricter key decoding in `secure.data`.** The Keychain AES key must be 32 bytes (Kotlin's `stringToSecretKey` also takes 16 or 24, but Kotlin only ever generates 32). A PKCS#8 private key whose embedded public key does not match its scalar is rejected (the JDK ignores the embedded key; Kotlin never writes one). Either only happens with a tampered file, where the startup recovery path regenerates the identity and peers must re-pair.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
@@ -119,7 +138,7 @@ Each phase has a gate that must pass before the next one starts.
 | — | Protocol objects and utilities | `crosspaste-core` (see the map above) | Golden fixtures pass | ✅ |
 | 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
 | 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
-| 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (objc2), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ⬜ |
+| 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (objc2), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | 🚧 (crypto done; key store next) |
 | 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | ⬜ |
 | 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
 | 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
