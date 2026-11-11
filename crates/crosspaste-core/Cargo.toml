@@ -2,6 +2,7 @@
 name = "crosspaste-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Protocol data objects, paste model and codecs shared by CrossPaste Native Desktop"
