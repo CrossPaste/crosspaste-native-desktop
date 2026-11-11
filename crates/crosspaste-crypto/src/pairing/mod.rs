@@ -8,6 +8,7 @@ mod canonical;
 pub mod key_fingerprint;
 pub mod key_schedule;
 pub mod pin_generator;
+pub mod spake2;
 mod transcript;
 pub mod transcript_codec;
 
@@ -16,6 +17,7 @@ mod golden_vectors;
 
 pub use canonical::CanonicalWriter;
 pub use key_schedule::PairingSessionKeys;
+pub use spake2::{PakeContext, PakeError, Spake2PakeProvider, Spake2Session};
 pub use transcript::PairingTranscript;
 
 pub const PROTOCOL_VERSION: i32 = 3;

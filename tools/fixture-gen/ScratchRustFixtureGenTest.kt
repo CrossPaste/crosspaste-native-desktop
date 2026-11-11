@@ -36,6 +36,13 @@ import com.crosspaste.net.clientapi.FailResponse
 import com.crosspaste.net.ws.WsAuthChallenge
 import com.crosspaste.net.ws.WsAuthProof
 import com.crosspaste.net.ws.WsEnvelopeHeader
+import com.crosspaste.pairing.v3.OpenSslPakeEcOps
+import com.crosspaste.pairing.v3.PairingTranscriptCodec
+import com.crosspaste.pairing.v3.PairingV3
+import com.crosspaste.pairing.v3.PakeContext
+import com.crosspaste.pairing.v3.PakeEcOps
+import com.crosspaste.pairing.v3.PakeRole
+import com.crosspaste.pairing.v3.Spake2PakeProvider
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.PasteTag
@@ -538,5 +545,90 @@ class ScratchRustFixtureGenTest {
             val pretty = Json { prettyPrint = true }
             File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
             println("wrote crypto fixtures to $out")
+        }
+
+    /**
+     * Pairing v3 SPAKE2 vectors driven through the production provider: PIN to `w`, both
+     * shares, and Ke. The ephemeral scalars are fixed, so the output is deterministic.
+     */
+    private class FixedScalarEcOps(
+        private val delegate: PakeEcOps,
+        private val scalar: ByteArray,
+    ) : PakeEcOps by delegate {
+        var lastW: ByteArray? = null
+
+        override fun randomScalar(): ByteArray = scalar.copyOf()
+
+        override fun reduceScalar(wideBigEndian: ByteArray): ByteArray =
+            delegate.reduceScalar(wideBigEndian).also { lastW = it.copyOf() }
+    }
+
+    private fun ByteArray.hex(): String = joinToString("") { b -> (b.toInt() and 0xFF).toString(16).padStart(2, '0') }
+
+    @Test
+    fun generatePake() =
+        runBlocking {
+            val out = System.getenv("CROSSPASTE_PAKE_FIXTURE_OUT") ?: return@runBlocking
+            val ec = OpenSslPakeEcOps.load()
+            val x = ByteArray(32) { (it + 1).toByte() }
+            val y = ByteArray(32) { (0x80 + it).toByte() }
+            val cases =
+                listOf(
+                    Triple("620632", "620632", 1L),
+                    Triple("000000", "000000", 1L),
+                    Triple("999999", "999999", 7L),
+                    Triple("123456", "654321", 1L),
+                )
+            val root =
+                buildJsonObject {
+                    put(
+                        "spake2",
+                        buildJsonArray {
+                            cases.forEach { (initiatorPin, acceptorPin, generation) ->
+                                val sessionId = ByteArray(PairingV3.SESSION_ID_SIZE) { 0x55 }
+                                val pinContext =
+                                    PairingTranscriptCodec.encodePinContext(
+                                        sessionId = sessionId,
+                                        tokenGeneration = generation,
+                                        acceptorAppInstanceId = "acceptor-app",
+                                        initiatorAppInstanceId = "initiator-app",
+                                        acceptorSignPublicKey = ByteArray(32) { 0x66 },
+                                        acceptorCryptPublicKey = ByteArray(32) { 0x77 },
+                                        initiatorSignPublicKey = ByteArray(32) { 0x11 },
+                                        initiatorCryptPublicKey = ByteArray(32) { 0x22 },
+                                    )
+                                val context = PakeContext(sessionId, "initiator-app", "acceptor-app", pinContext)
+                                val initiatorOps = FixedScalarEcOps(ec, x)
+                                val acceptorOps = FixedScalarEcOps(ec, y)
+                                val initiator =
+                                    Spake2PakeProvider(initiatorOps)
+                                        .createSession(PakeRole.INITIATOR, initiatorPin.toCharArray(), context)
+                                val acceptor =
+                                    Spake2PakeProvider(acceptorOps)
+                                        .createSession(PakeRole.ACCEPTOR, acceptorPin.toCharArray(), context)
+                                val pa = initiator.localShare()
+                                val pb = acceptor.localShare()
+                                add(
+                                    buildJsonObject {
+                                        put("initiatorPin", initiatorPin)
+                                        put("acceptorPin", acceptorPin)
+                                        put("pinContext", pinContext.hex())
+                                        put("initiatorW", initiatorOps.lastW!!.hex())
+                                        put("acceptorW", acceptorOps.lastW!!.hex())
+                                        put("x", x.hex())
+                                        put("y", y.hex())
+                                        put("pA", pa.hex())
+                                        put("pB", pb.hex())
+                                        put("initiatorKe", initiator.deriveSharedSecret(pb).hex())
+                                        put("acceptorKe", acceptor.deriveSharedSecret(pa).hex())
+                                    },
+                                )
+                            }
+                        },
+                    )
+                }
+            val pretty = Json { prettyPrint = true }
+            File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+            println("wrote pake fixtures to $out")
         }
 }
