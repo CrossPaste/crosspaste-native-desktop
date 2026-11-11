@@ -12,6 +12,9 @@ name = "crosspaste"
 path = "src/main.rs"
 
 [dependencies]
+base64 = { workspace = true }
+crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-platform = { path = "../crosspaste-platform" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
