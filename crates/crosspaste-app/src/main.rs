@@ -4,10 +4,13 @@ mod device;
 mod metadata;
 mod paths;
 mod persist;
+mod secure_store;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use tracing_subscriber::EnvFilter;
 
 const HEADLESS_FLAG: &str = "--headless";
@@ -72,6 +75,8 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) {
         app_instance_id = %bootstrap.app_instance_id,
         user_dir = %bootstrap.user_dir.display(),
         data_dir = %bootstrap.data_dir.display(),
+        sign_public_key = STANDARD.encode(bootstrap.secure_key_pair.sign_public_key_bytes()),
+        crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
         "CrossPaste started in headless mode"
     );
     shutdown_signal().await;

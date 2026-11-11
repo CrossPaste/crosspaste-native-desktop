@@ -30,6 +30,15 @@ fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not found"))
 }
 
+/// Kotlin `AppInfo.userName`: the last component of `user.home`. Names the keychain account.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn home_dir_name() -> io::Result<String> {
+    let home = home_dir()?;
+    home.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory has no name"))
+}
+
 fn dev_data_dir() -> PathBuf {
     // crates/crosspaste-app -> repository root
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
