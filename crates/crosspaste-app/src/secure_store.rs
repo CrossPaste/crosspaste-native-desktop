@@ -138,7 +138,8 @@ pub mod keychain {
     pub trait Keychain {
         /// `Ok(None)` only when the item does not exist.
         fn get(&self, service: &str, account: &str) -> io::Result<Option<String>>;
-        fn set(&self, service: &str, account: &str, password: &str) -> io::Result<()>;
+        /// `Ok(false)` when the item already exists; it is left unchanged.
+        fn add(&self, service: &str, account: &str, password: &str) -> io::Result<bool>;
     }
 
     #[cfg(target_os = "macos")]
@@ -150,8 +151,8 @@ pub mod keychain {
             crosspaste_platform::keychain::get_password(service, account)
         }
 
-        fn set(&self, service: &str, account: &str, password: &str) -> io::Result<()> {
-            crosspaste_platform::keychain::set_password(service, account, password)
+        fn add(&self, service: &str, account: &str, password: &str) -> io::Result<bool> {
+            crosspaste_platform::keychain::add_password(service, account, password)
         }
     }
 
@@ -190,53 +191,80 @@ pub mod keychain {
             }
         }
 
-        fn key(&self, service: &str) -> io::Result<Option<secure_data::AesKey>> {
-            let Some(password) = self.keychain.get(service, &self.account)? else {
-                return Ok(None);
-            };
-            tracing::info!("Found password in keychain by {service} {}", self.account);
-            match secure_data::key_from_string(&password) {
-                Ok(key) => Ok(Some(key)),
-                Err(e) => {
-                    tracing::error!("Keychain item {service} holds an {e}");
-                    Ok(None)
-                }
+        fn password(&self, service: &str) -> io::Result<Option<String>> {
+            let password = self.keychain.get(service, &self.account)?;
+            if password.is_some() {
+                tracing::info!("Found password in keychain by {service} {}", self.account);
+            }
+            Ok(password)
+        }
+
+        /// Called when the write item was missing. Another process may add it between that read
+        /// and this add; the add then fails as a duplicate and both use the stored key.
+        fn create_key(&self) -> io::Result<secure_data::AesKey> {
+            tracing::info!(
+                "Not found password in keychain by {} {}",
+                self.write_service,
+                self.account
+            );
+            let key = secure_data::generate_key();
+            let password = secure_data::key_to_string(&key);
+            if self
+                .keychain
+                .add(&self.write_service, &self.account, &password)?
+            {
+                return Ok(key);
+            }
+            match self.password(&self.write_service)? {
+                Some(password) => parse_key(&self.write_service, &password),
+                None => Err(io::Error::other(format!(
+                    "keychain item {} exists but cannot be found",
+                    self.write_service
+                ))),
             }
         }
     }
 
+    fn parse_key(service: &str, password: &str) -> io::Result<secure_data::AesKey> {
+        secure_data::key_from_string(password).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("keychain item {service} holds an {e}"),
+            )
+        })
+    }
+
     impl<K: Keychain> Protector for KeychainProtector<K> {
+        /// A service that cannot be read does not stop the search, but if no service decrypts
+        /// the data, that failure is returned rather than `None`: the item might hold the key.
         fn unprotect(&self, data: &[u8]) -> io::Result<Option<Vec<u8>>> {
+            let mut failure = None;
             for service in &self.read_services {
-                if let Some(key) = self.key(service)? {
-                    match secure_data::decrypt(&key, data) {
-                        Ok(plain) => return Ok(Some(plain)),
-                        Err(e) => tracing::warn!("Decrypt secureKeyPair with {service}: {e}"),
+                let password = match self.password(service) {
+                    Ok(Some(password)) => password,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        tracing::warn!("{e}");
+                        failure = Some(e);
+                        continue;
                     }
+                };
+                let decrypted = parse_key(service, &password)
+                    .and_then(|key| secure_data::decrypt(&key, data).map_err(io::Error::other));
+                match decrypted {
+                    Ok(plain) => return Ok(Some(plain)),
+                    Err(e) => tracing::warn!("Decrypt secureKeyPair with {service}: {e}"),
                 }
             }
-            Ok(None)
+            failure.map_or(Ok(None), Err)
         }
 
-        /// Reuses the existing key, as Kotlin does; creates one only when the item is missing
-        /// or unusable.
+        /// Reuses the stored key, as Kotlin does. An item holding an invalid key is an error, as
+        /// in Kotlin (`stringToSecretKey` throws); it is never overwritten.
         fn protect(&self, data: &[u8]) -> io::Result<Vec<u8>> {
-            let key = match self.key(&self.write_service)? {
-                Some(key) => key,
-                None => {
-                    tracing::info!(
-                        "Not found password in keychain by {} {}",
-                        self.write_service,
-                        self.account
-                    );
-                    let key = secure_data::generate_key();
-                    self.keychain.set(
-                        &self.write_service,
-                        &self.account,
-                        &secure_data::key_to_string(&key),
-                    )?;
-                    key
-                }
+            let key = match self.password(&self.write_service)? {
+                Some(password) => parse_key(&self.write_service, &password)?,
+                None => self.create_key()?,
             };
             Ok(secure_data::encrypt(&key, data))
         }
@@ -247,6 +275,8 @@ pub mod keychain {
 mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
+
+    use crosspaste_crypto::secure_data;
 
     use super::keychain::{Keychain, KeychainProtector, service};
     use super::*;
@@ -303,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn undecodable_file_is_quarantined_and_replaced() {
+    fn decrypted_but_undecodable_file_is_quarantined_and_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let persist = persist(dir.path());
         persist.save_bytes(b"garbage").unwrap();
@@ -337,25 +367,75 @@ mod tests {
         assert_eq!(fs::read(persist.path()).unwrap(), b"protected");
     }
 
+    /// Protects fine but cannot store anything, like a keychain write failure.
+    struct FailingWrite;
+
+    impl Protector for FailingWrite {
+        fn unprotect(&self, _: &[u8]) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+
+        fn protect(&self, _: &[u8]) -> io::Result<Vec<u8>> {
+            Err(io::Error::other("keychain write failed"))
+        }
+    }
+
+    #[test]
+    fn failed_protect_saves_nothing_and_the_next_start_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = persist(dir.path());
+
+        assert!(load_or_create(&persist, &FailingWrite).is_err());
+        assert!(!persist.exists());
+
+        let key_pair = load_or_create(&persist, &PlainProtector).unwrap();
+        assert_eq!(fs::read(persist.path()).unwrap(), key_pair.to_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_stores_the_key_pair_unencrypted() {
+        let protector = platform_protector("id").unwrap();
+        assert_eq!(protector.protect(b"key pair").unwrap(), b"key pair");
+        assert_eq!(
+            protector.unprotect(b"key pair").unwrap().unwrap(),
+            b"key pair"
+        );
+    }
+
     #[derive(Default)]
     struct FakeKeychain {
         items: RefCell<HashMap<String, String>>,
-        denied: bool,
+        denied: Vec<String>,
+        /// Simulates another process adding this item between our read and our add.
+        added_by_another: Option<(String, String)>,
     }
 
     impl Keychain for &FakeKeychain {
         fn get(&self, service: &str, _: &str) -> io::Result<Option<String>> {
-            if self.denied {
+            if self.denied.iter().any(|d| d == service) {
                 return Err(io::Error::other("denied"));
             }
             Ok(self.items.borrow().get(service).cloned())
         }
 
-        fn set(&self, service: &str, _: &str, password: &str) -> io::Result<()> {
-            self.items
-                .borrow_mut()
-                .insert(service.to_string(), password.to_string());
-            Ok(())
+        fn add(&self, service: &str, _: &str, password: &str) -> io::Result<bool> {
+            if self.denied.iter().any(|d| d == service) {
+                return Err(io::Error::other("denied"));
+            }
+            if let Some((other_service, other_password)) = &self.added_by_another
+                && other_service == service
+            {
+                self.items
+                    .borrow_mut()
+                    .insert(service.to_string(), other_password.clone());
+            }
+            let mut items = self.items.borrow_mut();
+            if items.contains_key(service) {
+                return Ok(false);
+            }
+            items.insert(service.to_string(), password.to_string());
+            Ok(true)
         }
     }
 
@@ -366,6 +446,15 @@ mod tests {
             "PRODUCTION"
         };
         service(env, "id")
+    }
+
+    fn stored_key(keychain: &FakeKeychain, service: &str) -> secure_data::AesKey {
+        let key = secure_data::generate_key();
+        keychain
+            .items
+            .borrow_mut()
+            .insert(service.to_string(), secure_data::key_to_string(&key));
+        key
     }
 
     #[test]
@@ -384,6 +473,20 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_creator_converges_on_the_stored_key() {
+        let winner = secure_data::generate_key();
+        let keychain = FakeKeychain {
+            added_by_another: Some((write_service(), secure_data::key_to_string(&winner))),
+            ..Default::default()
+        };
+        let protector = KeychainProtector::new("id", "user".into(), &keychain);
+
+        let data = protector.protect(b"key pair").unwrap();
+
+        assert_eq!(secure_data::decrypt(&winner, &data).unwrap(), b"key pair");
+    }
+
+    #[test]
     fn keychain_without_the_item_is_unrecoverable() {
         let keychain = FakeKeychain::default();
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
@@ -391,9 +494,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_stored_key_is_an_error_and_is_kept() {
+        let keychain = FakeKeychain::default();
+        keychain
+            .items
+            .borrow_mut()
+            .insert(write_service(), "not a key".into());
+        let protector = KeychainProtector::new("id", "user".into(), &keychain);
+
+        assert_eq!(protector.unprotect(&[0; 48]).unwrap(), None);
+        assert!(protector.protect(b"x").is_err());
+        assert_eq!(keychain.items.borrow()[&write_service()], "not a key");
+    }
+
+    #[test]
     fn keychain_access_denied_is_an_error() {
         let keychain = FakeKeychain {
-            denied: true,
+            denied: vec![service("PRODUCTION", "id"), service("DEVELOPMENT", "id")],
             ..Default::default()
         };
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
@@ -404,16 +521,29 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn debug_build_falls_back_to_development_when_production_is_denied() {
+        let keychain = FakeKeychain {
+            denied: vec![service("PRODUCTION", "id")],
+            ..Default::default()
+        };
+        let key = stored_key(&keychain, &service("DEVELOPMENT", "id"));
+        let data = secure_data::encrypt(&key, b"debug key pair");
+        let protector = KeychainProtector::new("id", "user".into(), &keychain);
+
+        assert_eq!(
+            protector.unprotect(&data).unwrap().unwrap(),
+            b"debug key pair"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     fn debug_build_reads_production_but_never_writes_it() {
         let keychain = FakeKeychain::default();
         let production = service("PRODUCTION", "id");
-        let key = crosspaste_crypto::secure_data::generate_key();
-        let password = crosspaste_crypto::secure_data::key_to_string(&key);
-        keychain
-            .items
-            .borrow_mut()
-            .insert(production.clone(), password.clone());
-        let data = crosspaste_crypto::secure_data::encrypt(&key, b"installed app key pair");
+        let key = stored_key(&keychain, &production);
+        let password = keychain.items.borrow()[&production].clone();
+        let data = secure_data::encrypt(&key, b"installed app key pair");
         let protector = KeychainProtector::new("id", "user".into(), &keychain);
 
         assert_eq!(

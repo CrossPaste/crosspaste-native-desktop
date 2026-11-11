@@ -189,6 +189,7 @@ dependencies = [
 name = "crosspaste-platform"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "security-framework",
  "windows-sys",
 ]

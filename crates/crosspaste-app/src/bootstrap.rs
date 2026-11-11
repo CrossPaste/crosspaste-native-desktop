@@ -1,6 +1,7 @@
 //! Startup steps that run before any service (Kotlin `CrossPaste.bootstrap` and
 //! `DesktopBootstrap.preClassLoad`): user directory, identity, storage config, data dir, and
-//! the device key pair (Kotlin builds it eagerly when the DI graph starts).
+//! the device key pair. Kotlin creates the key pair lazily, after the single-instance lock is
+//! acquired; Rust has no lock yet, and the lock must come before this step when it lands.
 
 use std::fs;
 use std::io;

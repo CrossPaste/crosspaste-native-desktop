@@ -70,7 +70,10 @@ fn empty_blob() -> CRYPT_INTEGER_BLOB {
 
 /// Copies a DPAPI output blob and releases it with `LocalFree`.
 fn take(blob: CRYPT_INTEGER_BLOB) -> Vec<u8> {
-    // SAFETY: DPAPI returned `cbData` bytes at `pbData`, allocated with `LocalAlloc`.
+    if blob.pbData.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: DPAPI returned `cbData` bytes at a non-null `pbData`, allocated with `LocalAlloc`.
     unsafe {
         let bytes = std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec();
         LocalFree(blob.pbData.cast());
