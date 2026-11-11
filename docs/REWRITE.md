@@ -33,7 +33,7 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | `core/.../utils/CodecsUtils.kt`, `StringUtils.appendHex` | `codec::{hash, hash_str, hash_strings, base64_*}` | ✅ |
 | `core/.../serializer/Base64ByteArraySerializer.kt` | `codec::{base64_bytes, base64_bytes_opt}` | ✅ |
 | `core/.../paste/PasteType.kt`, `PasteState.kt`, `item/PasteItemProperties.kt` | `paste::{PasteType, paste_state, properties}` | ✅ |
-| `core/.../paste/item/*PasteItem.kt` + `HtmlPasteItemSerializer`, `RtfPasteItemSerializer` | `paste::item` | ✅ |
+| `core/.../paste/item/*PasteItem.kt` + `HtmlPasteItemSerializer`, `RtfPasteItemSerializer` | `paste::item` | ✅ (wire/stored formats and accessors; `copy`, `updateExtraInfo`, `applyRenameMap` are in Next steps) |
 | `core/.../paste/item/CreatePasteItemHelper.kt`, `utils/UrlNormalizer.kt` | `paste::create` | ✅ |
 | `core/.../presist/FileInfoTree.kt` | `paste::FileInfoTree` | ✅ |
 | `core/.../paste/PasteData.kt`, `PasteCollection.kt`, `serializer/PasteDataSerializer.kt` | `paste::{PasteData, PasteCollection}` | ✅ |
@@ -57,6 +57,7 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |
 | Sync info HTTP header codec | `app/.../net/SyncInfoHeaderCodec.kt` | ⬜ |
 | Database (legacy schema, migrations, DAOs) | `shared/.../*.sq` | ⬜ |
+| Item updates: `copy(extraInfo)`, `copy(update)`, `updateExtraInfo`, `applyRenameMap` + `PasteFiles.computeRenamedFileData`; port the `copy` tests in `CreatePasteItemHelperTest` with them | `core/.../paste/item/*PasteItem.kt`, `PasteFiles.kt` | ⬜ (when UI/sync needs them) |
 | Paste coordinates and file binding | `PasteCoordinate`, `PasteItem.bind` | ⬜ (needs storage paths) |
 | UI-only helpers (color hex/rgba, preview text, relative time, i18n dates) | `PasteColor`, `PasteText`, `DateUtils`, `I18nDateTimeFormat` | ⬜ (with the UI layer) |
 
@@ -84,6 +85,11 @@ To regenerate (after the Kotlin side changes, or to add cases):
 These do not affect interoperability. Revisit them only if a real peer depends on them.
 
 - **More lenient decoding.** A nullable field with no Kotlin default (e.g. `SyncPasteData.source`) decodes as `None` when missing; Kotlin rejects the message.
+- **Explicit `null` for `PasteData.pasteAppearItem`** decodes as `None`; Kotlin's non-null serializer rejects it.
+- **Non-primitive values where a string is expected decode as `None` instead of failing.** Kotlin's `jsonPrimitive` throws. Affected:
+  - stored `PasteData.source`: Rust keeps the row with `source = None`; Kotlin drops the whole row.
+  - stored files/images `basePath`: Rust keeps the item with `base_path = None`; Kotlin drops the item.
+  - `extraInfo.name`, `marketingPath`, `title` accessors: `None`; Kotlin throws.
 - **Sets are `Vec`s.** Kotlin `Set` fields (`SyncPasteData.labels`, `WsAuthChallenge.capabilities`) keep wire order but are not de-duplicated on decode.
 - **Number literals inside `extraInfo` are normalized.** Kotlin keeps the original literal text (`1.50`); serde_json re-renders it (`1.5`). Integers are unaffected.
 - **`create::url` with a non-primitive `title`** ignores the title for `size`; Kotlin throws.

@@ -22,6 +22,8 @@ impl PasteTag {
         0xFF8E_8E93,
     ];
 
+    /// Negative sort orders wrap around; Kotlin indexes with `%` and would throw. Sort orders
+    /// are never negative in practice.
     pub fn color_for(sort_order: i64) -> i64 {
         Self::COLORS[sort_order.rem_euclid(Self::COLORS.len() as i64) as usize]
     }
