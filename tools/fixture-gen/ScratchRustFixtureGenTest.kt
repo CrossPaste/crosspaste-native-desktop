@@ -1,0 +1,443 @@
+package com.crosspaste.rustfixture
+
+import com.crosspaste.app.AppInfo
+import com.crosspaste.db.sync.HostInfo
+import com.crosspaste.dto.notice.OversizePasteNotice
+import com.crosspaste.dto.pairing.v3.PairingCancelV3
+import com.crosspaste.dto.pairing.v3.PairingCommitAckV3
+import com.crosspaste.dto.pairing.v3.PairingCommitV3
+import com.crosspaste.dto.pairing.v3.PairingErrorV3
+import com.crosspaste.dto.pairing.v3.PairingIntentV3
+import com.crosspaste.dto.pairing.v3.PairingOfferV3
+import com.crosspaste.dto.pairing.v3.PairingProofResponseV3
+import com.crosspaste.dto.pairing.v3.PairingProofV3
+import com.crosspaste.dto.pairing.v3.PairingV3ErrorCode
+import com.crosspaste.dto.paste.SyncPasteCollection
+import com.crosspaste.dto.paste.SyncPasteData
+import com.crosspaste.dto.paste.SyncPasteLabel
+import com.crosspaste.dto.pull.PullFileRequest
+import com.crosspaste.dto.pull.WsPullFileRequest
+import com.crosspaste.dto.push.PushCompleteResponse
+import com.crosspaste.dto.push.PushPrepareResponse
+import com.crosspaste.dto.secure.KeyExchangeRequest
+import com.crosspaste.dto.secure.KeyExchangeResponse
+import com.crosspaste.dto.secure.PairingRequest
+import com.crosspaste.dto.secure.PairingResponse
+import com.crosspaste.dto.secure.TrustConfirmRequest
+import com.crosspaste.dto.secure.TrustConfirmResponse
+import com.crosspaste.dto.secure.TrustRequest
+import com.crosspaste.dto.secure.TrustResponse
+import com.crosspaste.dto.sync.AuthenticatedControlRequest
+import com.crosspaste.dto.sync.ControlChallenge
+import com.crosspaste.dto.sync.ControlOperation
+import com.crosspaste.dto.sync.EndpointInfo
+import com.crosspaste.dto.sync.SyncInfo
+import com.crosspaste.net.clientapi.FailResponse
+import com.crosspaste.net.ws.WsAuthChallenge
+import com.crosspaste.net.ws.WsAuthProof
+import com.crosspaste.net.ws.WsEnvelopeHeader
+import com.crosspaste.paste.PasteCollection
+import com.crosspaste.paste.PasteData
+import com.crosspaste.paste.PasteTag
+import com.crosspaste.paste.PasteType
+import com.crosspaste.paste.item.CreatePasteItemHelper.createColorPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createFilesPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createHtmlPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createImagesPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createRtfPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createTextPasteItem
+import com.crosspaste.paste.item.CreatePasteItemHelper.createUrlPasteItem
+import com.crosspaste.paste.item.PasteItem
+import com.crosspaste.platform.Platform
+import com.crosspaste.presist.DirFileInfoTree
+import com.crosspaste.presist.FileInfoTree
+import com.crosspaste.presist.SingleFileInfoTree
+import com.crosspaste.utils.TxtRecordUtils
+import com.crosspaste.utils.getCodecsUtils
+import com.crosspaste.utils.getJsonUtils
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import kotlin.test.Test
+
+/**
+ * Generates golden fixtures for the Rust rewrite (crosspaste-native-desktop).
+ * Scratch file: not committed to this repo; a copy lives in the Rust repo under tools/fixture-gen.
+ *
+ * Run: CROSSPASTE_FIXTURE_OUT=<path>/fixtures.json ./gradlew app:desktopTest --tests "com.crosspaste.rustfixture.*"
+ */
+class ScratchRustFixtureGenTest {
+
+    private val jsonUtils = getJsonUtils()
+    private val json = jsonUtils.JSON
+    private val codecs = getCodecsUtils()
+
+    private val wire = mutableListOf<JsonObject>()
+    private val stored = mutableListOf<JsonObject>()
+
+    private fun bytes(
+        len: Int,
+        seed: Int,
+    ) = ByteArray(len) { ((it * 31 + seed) and 0xff).toByte() }
+
+    private fun <T> case(
+        name: String,
+        type: String,
+        ser: KSerializer<T>,
+        value: T,
+    ) {
+        val out = json.encodeToString(ser, value)
+        wire += entry(name, type, out, out)
+    }
+
+    private fun <T> tolerant(
+        name: String,
+        type: String,
+        ser: KSerializer<T>,
+        input: String,
+    ) {
+        val out = json.encodeToString(ser, json.decodeFromString(ser, input))
+        wire += entry(name, type, input, out)
+    }
+
+    private fun entry(
+        name: String,
+        type: String,
+        input: String,
+        output: String,
+    ) = buildJsonObject {
+        put("name", name)
+        put("type", type)
+        put("input", input)
+        put("output", output)
+    }
+
+    private val tricky = "line1\nline2\t\"quoted\" \\ back \u0001\u001f\u007f é 中文 😀  "
+
+    private fun items(): List<Pair<String, PasteItem>> {
+        val tree: Map<String, FileInfoTree> =
+            linkedMapOf(
+                "report.pdf" to SingleFileInfoTree(1234, "aa11"),
+                "photos" to
+                    DirFileInfoTree(
+                        linkedMapOf(
+                            "b.png" to SingleFileInfoTree(20, "bb22"),
+                            "a.png" to SingleFileInfoTree(10, "cc33"),
+                        ),
+                        30,
+                        "dd44",
+                    ),
+            )
+        return listOf(
+            "text" to createTextPasteItem(listOf("public.utf8-plain-text", "text"), tricky),
+            "text_no_ids" to createTextPasteItem(text = "hello"),
+            "url" to
+                createUrlPasteItem(
+                    listOf("url"),
+                    "  https://crosspaste.com/路径?q=1  ",
+                    buildJsonObject { put("title", "CrossPaste 标题") },
+                ),
+            "html" to
+                createHtmlPasteItem(
+                    listOf("html"),
+                    "<p style=\"color:red\">Hi <b>中文</b></p>",
+                    buildJsonObject {
+                        put("background", -16777216)
+                        put("name", "my html")
+                    },
+                ),
+            "html_no_extra" to createHtmlPasteItem(html = "<i>x</i>"),
+            // Non-alphabetical extraInfo keys pin key order (serde_json `preserve_order`).
+            "html_extra_unordered" to
+                createHtmlPasteItem(
+                    listOf("html"),
+                    "<u>u</u>",
+                    buildJsonObject {
+                        put("z", 1)
+                        put("a", 2)
+                        put("name", "x")
+                    },
+                ),
+            "text_extra_unordered" to
+                createTextPasteItem(
+                    listOf("text"),
+                    "t",
+                    buildJsonObject {
+                        put("z", 1)
+                        put("a", 2)
+                    },
+                ),
+            "rtf" to createRtfPasteItem(listOf("rtf"), "{\\rtf1\\ansi Hello}", buildJsonObject { put("background", 255) }),
+            "color" to createColorPasteItem(listOf("color"), -16744448),
+            "files" to
+                createFilesPasteItem(
+                    listOf("files"),
+                    null,
+                    listOf("inst/2026-11-11/1/report.pdf", "inst/2026-11-11/1/photos"),
+                    tree,
+                    buildJsonObject { put("syncToDownload", true) },
+                ),
+            "images" to
+                createImagesPasteItem(
+                    listOf("image/png"),
+                    "/tmp/base",
+                    listOf("a.png"),
+                    linkedMapOf("a.png" to SingleFileInfoTree(10, "cc33")),
+                ),
+        )
+    }
+
+    private fun addWireCases() {
+        val items = items()
+        items.forEach { (name, item) -> case("paste_item_$name", "PasteItem", PasteItem.serializer(), item) }
+        tolerant(
+            "paste_item_html_extra_object",
+            "PasteItem",
+            PasteItem.serializer(),
+            """{"type":"html","identifiers":["html"],"hash":"h","html":"<b>x</b>","size":8,"extraInfo":{"background":1},"unknown":5}""",
+        )
+        tolerant(
+            "paste_item_rtf_extra_bad_string",
+            "PasteItem",
+            PasteItem.serializer(),
+            """{"type":"rtf","identifiers":[],"hash":"h","rtf":"r","size":1,"extraInfo":"not json"}""",
+        )
+        tolerant(
+            "paste_item_text_unknown_key",
+            "PasteItem",
+            PasteItem.serializer(),
+            """{"type":"text","identifiers":["a"],"hash":"h","size":1,"text":"t","future":{"x":[1,2]}}""",
+        )
+
+        val itemMap = items.toMap()
+        val pasteData =
+            PasteData(
+                id = 42,
+                appInstanceId = "app-1",
+                favorite = true,
+                pasteAppearItem = itemMap["html"],
+                pasteCollection = PasteCollection(listOf(itemMap["text"]!!, itemMap["files"]!!)),
+                pasteType = PasteType.HTML_TYPE.type,
+                source = "Safari",
+                size = 999,
+                hash = "abc",
+            )
+        case("paste_data_full", "PasteData", PasteData.serializer(), pasteData)
+        case(
+            "paste_data_minimal",
+            "PasteData",
+            PasteData.serializer(),
+            PasteData(appInstanceId = "app-2", pasteCollection = PasteCollection(listOf()), pasteType = 0, size = 0, hash = ""),
+        )
+        tolerant(
+            "paste_data_missing_fields",
+            "PasteData",
+            PasteData.serializer(),
+            """{"appInstanceId":"x","pasteType":1,"size":3,"hash":"h","extra":true}""",
+        )
+        case("paste_data_list", "PasteDataList", ListSerializer(PasteData.serializer()), listOf(pasteData))
+
+        case(
+            "sync_paste_data",
+            "SyncPasteData",
+            SyncPasteData.serializer(),
+            SyncPasteData(
+                id = "sid",
+                appInstanceId = "app-1",
+                pasteId = 7,
+                pasteType = 0,
+                source = null,
+                size = 5,
+                hash = "h",
+                favorite = false,
+                pasteAppearItem = itemMap["text_no_ids"],
+                pasteCollection = SyncPasteCollection(listOf(itemMap["color"]!!)),
+                labels = linkedSetOf(SyncPasteLabel("l2", -65536, "Work"), SyncPasteLabel("l1", 255, "个人")),
+            ),
+        )
+        case("paste_tag", "PasteTag", PasteTag.serializer(), PasteTag(3, "tag", 0xFFFF3B30, 4))
+
+        case("oversize_file", "OversizePasteNotice", OversizePasteNotice.serializer(), OversizePasteNotice(OversizePasteNotice.Reason.FILE_TOO_LARGE, "big.iso", 5_000_000_000, 1_073_741_824))
+        case("oversize_total", "OversizePasteNotice", OversizePasteNotice.serializer(), OversizePasteNotice(OversizePasteNotice.Reason.TOTAL_TOO_LARGE, null, 10, 5))
+
+        case("pairing_cancel_v3", "PairingCancelV3", PairingCancelV3.serializer(), PairingCancelV3(bytes(16, 1)))
+        case("pairing_commit_ack_v3", "PairingCommitAckV3", PairingCommitAckV3.serializer(), PairingCommitAckV3(bytes(16, 2), bytes(32, 3), bytes(32, 4)))
+        case("pairing_commit_v3", "PairingCommitV3", PairingCommitV3.serializer(), PairingCommitV3(bytes(16, 5), bytes(32, 6), bytes(32, 7)))
+        PairingV3ErrorCode.entries.forEach {
+            case("pairing_error_v3_${it.name.lowercase()}", "PairingErrorV3", PairingErrorV3.serializer(), PairingErrorV3(it))
+        }
+        tolerant("pairing_error_v3_unknown_key", "PairingErrorV3", PairingErrorV3.serializer(), """{"code":"PAIRING_REJECTED","detail":"x"}""")
+        case(
+            "pairing_intent_v3",
+            "PairingIntentV3",
+            PairingIntentV3.serializer(),
+            PairingIntentV3(3, bytes(16, 8), "init-id", "target-id", "张三的 MacBook", bytes(65, 9), bytes(65, 10), bytes(32, 11), listOf("P256-SPAKE2-HKDF-SHA256", "x"), bytes(71, 12)),
+        )
+        case(
+            "pairing_offer_v3",
+            "PairingOfferV3",
+            PairingOfferV3.serializer(),
+            PairingOfferV3(3, "P256-SPAKE2-HKDF-SHA256", bytes(16, 13), bytes(32, 14), 2, 1_762_000_000_000, "init-id", "acc-id", bytes(65, 15), bytes(65, 16), bytes(32, 17), bytes(65, 18), bytes(70, 19)),
+        )
+        case("pairing_proof_v3", "PairingProofV3", PairingProofV3.serializer(), PairingProofV3(bytes(16, 20), 2, bytes(65, 21), bytes(32, 22), bytes(32, 23), bytes(72, 24)))
+        case("pairing_proof_response_v3", "PairingProofResponseV3", PairingProofResponseV3.serializer(), PairingProofResponseV3(bytes(16, 25), bytes(32, 26), bytes(32, 27), bytes(1, 28)))
+
+        case("pull_file_request", "PullFileRequest", PullFileRequest.serializer(), PullFileRequest(9_000_000_000, 3))
+        case("ws_pull_chunk", "WsPullFileRequest", WsPullFileRequest.serializer(), WsPullFileRequest.ChunkRequest(1, 2))
+        case("ws_pull_whole", "WsPullFileRequest", WsPullFileRequest.serializer(), WsPullFileRequest.WholeFileRequest(5, "hh", "a.txt", "dir/a.txt"))
+        tolerant("ws_pull_whole_defaults", "WsPullFileRequest", WsPullFileRequest.serializer(), """{"mode":"whole","fileName":"a.txt"}""")
+
+        case("push_complete", "PushCompleteResponse", PushCompleteResponse.serializer(), PushCompleteResponse(listOf(1, 5)))
+        case("push_prepare", "PushPrepareResponse", PushPrepareResponse.serializer(), PushPrepareResponse(1, 3, 1048576, "tok", true))
+        tolerant("push_prepare_no_need_icon", "PushPrepareResponse", PushPrepareResponse.serializer(), """{"pasteId":1,"chunkCount":0,"chunkSize":0,"sessionToken":"t"}""")
+
+        case("key_exchange_request", "KeyExchangeRequest", KeyExchangeRequest.serializer(), KeyExchangeRequest(bytes(65, 30), bytes(65, 31), 1_762_000_000_001, bytes(64, 32)))
+        case("key_exchange_response", "KeyExchangeResponse", KeyExchangeResponse.serializer(), KeyExchangeResponse(bytes(65, 33), bytes(65, 34), 1_762_000_000_002, bytes(64, 35)))
+        val pairingRequest = PairingRequest(bytes(65, 36), bytes(65, 37), 123456, 1_762_000_000_003)
+        val pairingResponse = PairingResponse(bytes(65, 38), bytes(65, 39), 1_762_000_000_004)
+        case("pairing_request", "PairingRequest", PairingRequest.serializer(), pairingRequest)
+        case("pairing_response", "PairingResponse", PairingResponse.serializer(), pairingResponse)
+        case("trust_request", "TrustRequest", TrustRequest.serializer(), TrustRequest(pairingRequest, bytes(64, 40)))
+        case("trust_response", "TrustResponse", TrustResponse.serializer(), TrustResponse(pairingResponse, bytes(64, 41)))
+        case("trust_confirm_request", "TrustConfirmRequest", TrustConfirmRequest.serializer(), TrustConfirmRequest(5, bytes(64, 42)))
+        case("trust_confirm_response", "TrustConfirmResponse", TrustConfirmResponse.serializer(), TrustConfirmResponse(6, bytes(0, 43)))
+
+        case("control_challenge", "ControlChallenge", ControlChallenge.serializer(), ControlChallenge(bytes(16, 44), bytes(32, 45)))
+        ControlOperation.entries.forEach {
+            case("control_request_${it.name.lowercase()}", "AuthenticatedControlRequest", AuthenticatedControlRequest.serializer(), AuthenticatedControlRequest(bytes(16, 46), bytes(32, 47), "target", it))
+        }
+
+        val syncInfo = syncInfo()
+        case("sync_info", "SyncInfo", SyncInfo.serializer(), syncInfo)
+        case("endpoint_info", "EndpointInfo", EndpointInfo.serializer(), syncInfo.endpointInfo)
+        case("app_info_no_pairing_version", "AppInfo", AppInfo.serializer(), AppInfo("id", "2.3.1", "Unknown", "user"))
+        tolerant("host_info_no_last_seen", "HostInfo", HostInfo.serializer(), """{"networkPrefixLength":24,"hostAddress":"10.0.0.2"}""")
+
+        case(
+            "ws_envelope_header_full",
+            "WsEnvelopeHeader",
+            WsEnvelopeHeader.serializer(),
+            WsEnvelopeHeader("paste_push", true, true, "req", "sess", 9, bytes(32, 48), 3, listOf("a", "b")),
+        )
+        case("ws_envelope_header_minimal", "WsEnvelopeHeader", WsEnvelopeHeader.serializer(), WsEnvelopeHeader("heartbeat"))
+        tolerant("ws_envelope_header_legacy", "WsEnvelopeHeader", WsEnvelopeHeader.serializer(), """{"type":"sync_info","hasPayload":true}""")
+        case("ws_auth_challenge", "WsAuthChallenge", WsAuthChallenge.serializer(), WsAuthChallenge("sess", bytes(32, 49), 3, linkedSetOf("paste_push_ack")))
+        tolerant("ws_auth_challenge_legacy", "WsAuthChallenge", WsAuthChallenge.serializer(), """{"sessionId":"s","nonce":"AAEC"}""")
+        case("ws_auth_proof", "WsAuthProof", WsAuthProof.serializer(), WsAuthProof(bytes(32, 50), null, emptySet()))
+        case("fail_response", "FailResponse", FailResponse.serializer(), FailResponse(2001, "msg"))
+        tolerant("fail_response_no_message", "FailResponse", FailResponse.serializer(), """{"errorCode":1}""")
+    }
+
+    private fun syncInfo() =
+        SyncInfo(
+            AppInfo("app-1", "2.3.1", "2767", "geek", 3),
+            EndpointInfo(
+                "device-1",
+                "Geek 的 Mac",
+                Platform("Macos", "aarch64", 64, "27.2"),
+                listOf(HostInfo(24, "192.168.0.10", 1_762_000_000_000), HostInfo(64, "fe80::1", 0)),
+                13129,
+            ),
+        )
+
+    private fun addStoredCases() {
+        items().forEach { (name, item) ->
+            val out = item.toStoredJson()
+            stored += entry("stored_item_$name", "PasteItem", out, out)
+        }
+        val tolerantItems =
+            listOf(
+                "stored_item_empty_ids" to """{"type":0,"identifiers":"","hash":"h","size":1,"text":"t"}""",
+                "stored_item_extra_string" to """{"type":2,"identifiers":"a,b","hash":"h","size":1,"html":"x","extraInfo":"{\"background\":5}"}""",
+                "stored_item_type_string" to """{"type":"6","identifiers":"c","hash":"-1","size":8,"color":"-1"}""",
+            )
+        // The stored count is not trusted: decoding recomputes it from the file tree.
+        val filesStored = json.parseToJsonElement(items().toMap()["files"]!!.toStoredJson()) as JsonObject
+        val wrongCount = JsonObject(filesStored + ("count" to JsonPrimitive(99))).toString()
+        (tolerantItems + ("stored_item_files_wrong_count" to wrongCount)).forEach { (name, input) ->
+            stored += entry(name, "PasteItem", input, PasteItem.fromStoredJson(input)!!.toStoredJson())
+        }
+        val itemMap = items().toMap()
+        val pasteData =
+            PasteData(
+                appInstanceId = "app-1",
+                favorite = true,
+                pasteAppearItem = itemMap["url"],
+                pasteCollection = PasteCollection(listOf(itemMap["images"]!!)),
+                pasteType = PasteType.URL_TYPE.type,
+                source = "Chrome",
+                size = 10,
+                hash = "h",
+            )
+        stored += entry("stored_paste_data", "PasteData", pasteData.toStoredJson(), pasteData.toStoredJson())
+        val noAppear = pasteData.copy(pasteAppearItem = null, source = null)
+        stored += entry("stored_paste_data_no_appear", "PasteData", noAppear.toStoredJson(), noAppear.toStoredJson())
+    }
+
+    private fun hashes(): JsonArray =
+        buildJsonArray {
+            for (len in 0..40) {
+                val b = bytes(len, 7)
+                add(buildJsonObject { put("base64", codecs.base64Encode(b)); put("hash", codecs.hash(b)) })
+            }
+            listOf(bytes(1000, 3), "hello".encodeToByteArray(), tricky.encodeToByteArray()).forEach { b ->
+                add(buildJsonObject { put("base64", codecs.base64Encode(b)); put("hash", codecs.hash(b)) })
+            }
+        }
+
+    private fun hashArrays(): JsonArray =
+        buildJsonArray {
+            listOf(
+                arrayOf(),
+                arrayOf("a"),
+                arrayOf("a", "b", "c"),
+                arrayOf("", "x"),
+                arrayOf("中文", "😀", tricky),
+            ).forEach { arr ->
+                add(
+                    buildJsonObject {
+                        put("items", JsonArray(arr.map { JsonPrimitive(it) }))
+                        put("hash", codecs.hashByArray(arr))
+                    },
+                )
+            }
+        }
+
+    private fun txtRecords(): JsonArray =
+        buildJsonArray {
+            listOf(16, 128).forEach { chunk ->
+                val dict = TxtRecordUtils.encodeToTxtRecordDict(syncInfo(), chunk)
+                add(
+                    buildJsonObject {
+                        put("chunkSize", chunk)
+                        put("dict", JsonObject(dict.mapValues { JsonPrimitive(it.value) }))
+                    },
+                )
+            }
+        }
+
+    @Test
+    fun generate() {
+        val out = System.getenv("CROSSPASTE_FIXTURE_OUT") ?: return
+        addWireCases()
+        addStoredCases()
+        val root =
+            buildJsonObject {
+                put("wire", JsonArray(wire))
+                put("stored", JsonArray(stored))
+                put("hashes", hashes())
+                put("hashArrays", hashArrays())
+                put("txtRecords", txtRecords())
+            }
+        val pretty = Json { prettyPrint = true }
+        File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+        println("wrote ${wire.size} wire, ${stored.size} stored cases to $out")
+    }
+}
