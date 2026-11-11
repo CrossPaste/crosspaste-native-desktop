@@ -47,6 +47,16 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | `app/.../net/clientapi/ClientApiResult.kt` (`FailResponse`) | `net::fail` | ✅ |
 | `app/.../utils/TxtRecordUtils.kt` | `net::txt_record` | ✅ |
 
+### Phase 1: paths, config, identity (`crosspaste-app`)
+
+| Kotlin (crosspaste-desktop) | Rust (`crosspaste-app`) | Status |
+|---|---|---|
+| `shared/.../presist/OneFilePersist.kt` | `persist::OneFilePersist` | ✅ |
+| `shared/.../config/AppMetadata.kt`, `AppMetadataRepository.kt`, `app/.../config/DesktopAppMetadataMigration.kt` (`migrateAppInstanceIdIfNeeded`) | `metadata` | ✅ |
+| `DeviceUtils.createAppInstanceId` (desktop) | `device::create_app_instance_id` | ✅ |
+| `app/.../path/DesktopAppPathProvider.kt`, `DesktopUserDataPathProvider.kt`, `UserDataPathProvider.getUserDataPath` | `paths` | ✅ (user dir, storage root, `data` dir only) |
+| `app/.../config/DesktopAppConfig.kt`, `DesktopConfigManager.kt` | `config::StorageConfig` | 🚧 (read-only, `useDefaultStoragePath` and `storagePath` only) |
+
 ### Next steps
 
 | Area | Kotlin | Status |
@@ -95,6 +105,9 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **Sets are `Vec`s.** Kotlin `Set` fields (`SyncPasteData.labels`, `WsAuthChallenge.capabilities`) keep wire order but are not de-duplicated on decode.
 - **Number literals inside `extraInfo` are normalized.** Kotlin keeps the original literal text (`1.50`); serde_json re-renders it (`1.5`). Integers are unaffected.
 - **`create::url` with a non-primitive `title`** ignores the title for `size`; Kotlin throws.
+- **`appConfig.json` is read partially and never written.** Rust reads only the storage fields, so a file Kotlin rejects for an unrelated bad field still yields its storage path in Rust, and a corrupt file is not quarantined (Kotlin quarantines it before saving defaults). Revisit when Rust starts saving the config.
+- **No `~/.local/shard` → `~/.local/share` migration on Linux.** In Kotlin it never runs in practice: the new directory is created earlier in startup, so the "old exists, new missing" condition does not hold.
+- **The machine id for a new `appInstanceId` is read with system tools**: `ioreg` on macOS instead of IOKit (same `IOPlatformUUID`), `reg query` on Windows (no console window) instead of the registry API. A missing machine id, or a failed system-tool call on macOS/Windows, falls back to a random UUID with a warning; an unreadable `/etc/machine-id` fails startup, as in Kotlin. Replace the tools with direct API calls in phase 6.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
@@ -105,7 +118,7 @@ Each phase has a gate that must pass before the next one starts.
 |---|---|---|---|---|
 | — | Protocol objects and utilities | `crosspaste-core` (see the map above) | Golden fixtures pass | ✅ |
 | 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
-| 1 | Paths, config, `AppMetadata` | `~/.crosspaste` layout, lenient config JSON read, `.corrupt` quarantine, `AppMetadata` migration (recover the existing `appInstanceId`) | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ⬜ |
+| 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (objc2), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ⬜ |
 | 3 | Pairing v3 | Pure logic first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`), then `Spake2P256` + `PakeEcOps` (p256), then key schedule and both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | ⬜ |
 | 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
@@ -131,11 +144,15 @@ Why this order:
 
 ### Development database
 
-During development the Rust app uses a snapshot of a real Kotlin database under `.dev-data/` (gitignored), laid out like the Kotlin data directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
+Debug builds always use `.dev-data/` (gitignored) at the repository root as both the user directory and the storage root: a custom `storagePath` in the snapshot's `appConfig.json` is ignored with a warning, because it would point at the installed app's live data. Release builds use the platform directory and honor `storagePath`. It holds a snapshot of real Kotlin data, laid out like the Kotlin user directory. The installed Kotlin app is at schema `user_version` 8. To (re)create the snapshot on macOS (`.backup` is safe while CrossPaste is running):
 
 ```
+src="$HOME/Library/Application Support/CrossPaste"
 mkdir -p .dev-data/data
-sqlite3 "$HOME/Library/Application Support/CrossPaste/data/crosspaste.db" ".backup '.dev-data/data/crosspaste.db'"
+cp "$src/.metadata" "$src/appConfig.json" .dev-data/
+sqlite3 "$src/data/crosspaste.db" ".backup '.dev-data/data/crosspaste.db'"
 ```
+
+The Kotlin app names the Keychain entry after its environment (`crosspaste-PRODUCTION-<appInstanceId>`), so phase 2 must look up the production entry even from a debug build.
 
 The full cost estimates and risks are in the maintainer notes (not tracked).
