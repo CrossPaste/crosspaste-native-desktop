@@ -57,4 +57,19 @@ mod tests {
         signature[last] ^= 1;
         assert!(!verify_data(&key.public, &signature, b"payload"));
     }
+
+    #[test]
+    fn structurally_malformed_signatures_are_rejected() {
+        let key = EcKeyPair::generate();
+        let raw: Signature = SigningKey::from(&key.secret).sign(b"payload");
+        // A bare r||s (the P1363 form) is not DER.
+        assert!(!verify_data(&key.public, &raw.to_bytes(), b"payload"));
+        // r = 0 or s = 0, DER-encoded.
+        for zeroed in [
+            [0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01],
+            [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x00],
+        ] {
+            assert!(!verify_data(&key.public, &zeroed, b"payload"));
+        }
+    }
 }

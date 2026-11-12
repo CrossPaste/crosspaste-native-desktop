@@ -236,7 +236,8 @@ impl PairingV3InitiatorEngine {
         Ok(())
     }
 
-    /// Runs SPAKE2 with the user-entered PIN and builds the proof.
+    /// Runs SPAKE2 with the user-entered PIN and builds the proof. The engine keeps no copy of
+    /// `pin`; clearing the caller's buffer is the caller's job.
     pub fn build_proof(&mut self, pin: &str) -> Result<PairingProofV3, InitiatorError> {
         if self.phase != Phase::OfferAccepted {
             return Err(InitiatorError::InvalidState(
@@ -826,6 +827,39 @@ mod tests {
                 PairingV3ErrorCode::PairingIdentityInvalid
             ))
         );
+        // Out-of-range sizes are refused before any decoding.
+        for tamper in [
+            (|o: &mut PairingOfferV3| o.acceptor_sign_public_key.clear()) as fn(&mut _),
+            |o| o.acceptor_crypt_public_key = vec![1; MAX_KEY_SIZE + 1],
+            |o| o.signature = vec![1; MAX_SIGNATURE_SIZE + 1],
+            |o| o.signature.clear(),
+        ] {
+            assert_eq!(
+                refused(tamper),
+                Err(InitiatorError::Refused(
+                    PairingV3ErrorCode::PairingIdentityInvalid
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn signed_offer_with_an_off_curve_share_fails_the_pake() {
+        let mut engine = new_engine(&keys());
+        let mut acceptor = ScriptedAcceptor::new(SecureKeyPair::generate());
+        let mut offer =
+            acceptor.handle_intent(&engine.create_intent(ACCEPTOR_ID, "Desktop").unwrap());
+        // Canonical shape (0x04 prefix, 65 bytes) but not a curve point, properly signed.
+        offer.acceptor_pake_share = [&[0x04][..], &[0xFF; 64][..]].concat();
+        offer.signature = sign_data(
+            &acceptor.key_pair.sign.secret,
+            &encode_offer_signature_payload(&offer),
+        );
+        engine.accept_offer(offer).unwrap();
+        assert!(matches!(
+            engine.build_proof(&acceptor.displayed_pin),
+            Err(InitiatorError::Pake(_))
+        ));
     }
 
     #[test]
@@ -939,6 +973,38 @@ mod tests {
             Err(InitiatorError::InvalidState(_))
         ));
         assert!(engine.build_cancel().is_none());
+        assert!(matches!(
+            engine.build_commit(),
+            Err(InitiatorError::InvalidState(_))
+        ));
+
+        let mut fresh = new_engine(&keys());
+        let mut acceptor = ScriptedAcceptor::new(SecureKeyPair::generate());
+        let offer = acceptor.handle_intent(&engine.intent().unwrap().clone());
+        assert!(matches!(
+            fresh.accept_offer(offer),
+            Err(InitiatorError::InvalidState(_))
+        ));
+
+        let (mut engine, acceptor) = offer_accepted();
+        assert!(matches!(
+            engine.build_commit(),
+            Err(InitiatorError::InvalidState(_))
+        ));
+        let proof = engine.build_proof(&acceptor.displayed_pin).unwrap();
+        assert!(matches!(
+            engine.build_commit(),
+            Err(InitiatorError::InvalidState(_))
+        ));
+        let ack = PairingCommitAckV3 {
+            session_id: proof.session_id.clone(),
+            transcript_hash: proof.transcript_hash.clone(),
+            receipt_mac: vec![0; 32],
+        };
+        assert!(matches!(
+            engine.verify_commit_ack(&ack),
+            Err(InitiatorError::InvalidState(_))
+        ));
 
         let (mut engine, _acceptor) = offer_accepted();
         assert!(engine.build_cancel().is_some());
