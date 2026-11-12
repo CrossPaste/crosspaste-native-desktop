@@ -13,11 +13,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          # Lint macOS and Windows code paths from the Linux runner (no linking needed).
-          targets: aarch64-apple-darwin, x86_64-pc-windows-msvc
+          # Cross targets lint the platform-specific code paths from the Linux runner.
+          # Windows uses `-gnu`, not `-msvc`: linting a target still has to *build* that
+          # target's dependency graph, and `rusqlite`/`bundled` compiles SQLite from C, which
+          # needs a C compiler for the target. mingw runs on Linux, MSVC does not.
+          targets: aarch64-apple-darwin, x86_64-pc-windows-gnu
+      - name: Install the mingw-w64 C compiler for the Windows cross lint
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-targets --target aarch64-apple-darwin -- -D warnings
-      - run: cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+      # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
+      # Lint the crate that carries the `#[cfg(target_os = "macos")]` modules; the macOS code
+      # in other crates is verified on a real Mac, not in CI (see CLAUDE.md).
+      - run: cargo clippy --all-targets -p crosspaste-platform --target aarch64-apple-darwin -- -D warnings
+      - run: cargo clippy --all-targets --target x86_64-pc-windows-gnu -- -D warnings
       - run: cargo test

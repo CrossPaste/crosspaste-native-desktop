@@ -25,7 +25,7 @@ This repository rewrites [crosspaste-desktop](https://github.com/CrossPaste/cros
 | Protocol objects, paste model, codecs | `crosspaste-core` |
 | Crypto (identity keys, message cipher, peer authentication) | `crosspaste-crypto` |
 | Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
-| Storage | rusqlite, reusing the legacy schema |
+| Storage: the legacy schema, migrations, DAOs | `crosspaste-storage` (rusqlite, bundled SQLite with FTS5) |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
 | UI | Slint; HTML editing in an on-demand system WebView (wry) |
 | OS integration (keychain, DPAPI, later clipboard, tray, hotkeys) | `crosspaste-platform` |
@@ -118,9 +118,21 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `app/.../net/PasteServer.kt`, `DesktopPasteServer.kt`, `DesktopServerFactory.kt` | `crosspaste-app::net::server::PasteServer` (axum, IPv4 on every interface like the Ktor CIO connector) | ✅ |
 | `app/.../app/DesktopAppInfoFactory.kt` | `crosspaste-app::app_info_factory` | ✅ (revision is always `Unknown`) |
 | `DesktopModule.kt` and its Koin modules, `CrossPaste.startApplication` / `shutdownAllServices` | `crosspaste-app::app_module::AppModule` | 🚧 (the pairing services and the paste server so far) |
-| `app/.../secure/GeneralSecureStore.kt` (with the single-implementation `SecureStore` interface), `shared/.../db/secure/SecureIO.kt` | `crosspaste-app::secure::{SecureStore, SecureIo, MemorySecureIo}` | 🚧 (in-memory `SecureIo` until the database lands in phase 4; `get_message_processor` comes with sync) |
+| `app/.../secure/GeneralSecureStore.kt` (with the single-implementation `SecureStore` interface) | `crosspaste-app::secure::SecureStore` | 🚧 (`get_message_processor` comes with sync) |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
+
+### Phase 4: storage (`crosspaste-storage`)
+
+| Kotlin (crosspaste-desktop) | Rust (`crosspaste-storage`) | Status |
+|---|---|---|
+| SQLDelight `Database.Schema` (the `CREATE` statements of the six `.sq` files, `migrations/1.sqm` to `7.sqm`) | `schema::{create, migrate, VERSION}` | ✅ (statement text and `sqlite_master` order match `kotlin_schema.json`) |
+| `app/.../db/DesktopDriverFactory.kt`, `HikariSqliteDriver.kt` (`getVersion`/`setVersion`), `shared/.../db/DriverFactory.kt` (`createDatabase`), test `TestDriverFactory.kt` | `database::{Database, immediate}` (`open`, `open_in_memory`) | ✅ (one connection, not a pool: see divergences) |
+| `shared/.../db/secure/SqlSecureDao.kt` (with the `SecureIO` interface, whose only other implementation is the test `MemorySecureIO`) | `secure::SqlSecureDao` | ✅ |
+| `shared/.../db/paste/*` (`SqlPasteDao`, `SqlPasteTagDao`, search) | — | ⬜ |
+| `shared/.../db/task/*` (`SqlTaskDao`, extra infos) | — | ⬜ |
+| `shared/.../db/sync/*` (`SqlSyncRuntimeInfoDao`, `SyncRuntimeInfo`) | — | ⬜ |
+| `shared/.../db/plugin/PluginStateDao.kt` | — | ⬜ |
 
 ### Next steps
 
@@ -130,7 +142,6 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |
 | Sync info HTTP header codec | `app/.../net/SyncInfoHeaderCodec.kt` | ⬜ |
-| Database (legacy schema, migrations, DAOs) | `shared/.../*.sq` | ⬜ |
 | Item updates: `copy(extraInfo)`, `copy(update)`, `updateExtraInfo`, `applyRenameMap` + `PasteFiles.computeRenamedFileData`; port the `copy` tests in `CreatePasteItemHelperTest` with them | `core/.../paste/item/*PasteItem.kt`, `PasteFiles.kt` | ⬜ (when UI/sync needs them) |
 | Paste coordinates and file binding | `PasteCoordinate`, `PasteItem.bind` | ⬜ (needs storage paths) |
 | UI-only helpers (color hex/rgba, preview text, relative time, i18n dates) | `PasteColor`, `PasteText`, `DateUtils`, `I18nDateTimeFormat` | ⬜ (with the UI layer) |
@@ -143,6 +154,8 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 - `stored`: the same for the legacy database/import JSON.
 - `hashes`, `hashArrays`: content hash vectors (all tail lengths 0 to 40, Unicode, large input).
 - `txtRecords`: mDNS TXT chunking.
+
+`crates/crosspaste-storage/tests/fixtures/kotlin_schema.json` holds the `sqlite_master` rows (in `rowid` order) and `user_version` of a new database created by the Kotlin `DesktopDriverFactory` (checked by `crates/crosspaste-storage/tests/schema_golden.rs`).
 
 `crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json` holds crypto output (checked by `crates/crosspaste-crypto/src/golden.rs`):
 
@@ -162,7 +175,7 @@ To regenerate (after the Kotlin side changes, or to add cases):
    CROSSPASTE_FIXTURE_OUT=<this repo>/crates/crosspaste-core/tests/fixtures/kotlin_golden.json \
      ./gradlew app:desktopTest --tests "com.crosspaste.rustfixture.*" --rerun
    ```
-   For the crypto fixtures, run the `generateCrypto` test with `CROSSPASTE_CRYPTO_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json`. Keys and IVs are random, so every run rewrites the whole file. For the SPAKE2 fixtures, run the `generatePake` test with `CROSSPASTE_PAKE_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_pake_golden.json`; its scalars are fixed, so the output is stable.
+   For the crypto fixtures, run the `generateCrypto` test with `CROSSPASTE_CRYPTO_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json`. Keys and IVs are random, so every run rewrites the whole file. For the SPAKE2 fixtures, run the `generatePake` test with `CROSSPASTE_PAKE_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_pake_golden.json`; its scalars are fixed, so the output is stable. For the schema fixture, run the `generateSchema` test with `CROSSPASTE_SCHEMA_FIXTURE_OUT=<this repo>/crates/crosspaste-storage/tests/fixtures/kotlin_schema.json`.
 3. Copy the generator back here if you changed it, then run `cargo test`.
 
 ## Known, intentional divergences
@@ -191,7 +204,6 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **ECDSA signatures use RFC 6979 deterministic nonces** where the JDK uses random ones. Both verify on either side; Rust verification accepts high-S signatures, as the JDK does.
 - **The intent display name is truncated to 128 UTF-16 units without splitting a character.** Kotlin `take(128)` can split a surrogate pair; the Kotlin acceptor checks the same 128-unit limit, so both pass it.
 - **Pairing session secrets are released, not zeroed in place.** Kotlin's store zeroes the PIN, session keys, and PAKE state in place on a terminal transition or a failed proof, even while other code still holds them. Rust shares them by `Arc`; the store drops its references at the same points, and each value zeroizes itself when its last holder drops it (normally at the end of the request that read it).
-- **Trusted peer keys are kept in memory until phase 4.** `MemorySecureIo` stands in for the database-backed `SecureIO`, so a pairing completed by the Rust app is forgotten when it exits. Replace it with the database implementation before the app is used for real.
 - **A failure to build a PIN generation refuses the intent with `PAIRING_INVALID_STATE`.** Kotlin lets the `PakeException` escape (a 500). It cannot happen for an intent that passed validation.
 - **The SPAKE2 PIN is encoded as UTF-8.** Kotlin takes the low byte of each UTF-16 char. The two agree for the digits a PIN is made of; they differ only for non-ASCII input, which never authenticates against a real PIN either way.
 - **The pairing commit does not advertise this device's address yet.** Kotlin's `PairingV3ClientApi` adds a sync-info header (built by `SyncInfoAdvertiser`) to the commit, so an acceptor that never sees this device's mDNS can still reach it. Rust sends the plain commit, as Kotlin does on platforms without an advertiser, until `SyncInfoHeaderCodec` lands (phase 5); until then the Kotlin acceptor learns the Rust device's address from mDNS only.
@@ -199,9 +211,10 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **A failed DNS lookup is `ConnectionRefused`** (reqwest counts resolution as part of connecting); Kotlin reports `UnknownError`. Peers are addressed by IP from mDNS, and pairing treats both as `NetworkError`.
 - **A trust-store write failure after a valid receipt reports `UnknownError`.** Kotlin reports the last transport failure of the commit loop if an earlier attempt failed, even though a later one succeeded. Both are `NetworkError { commit_pending: true }`, which is all the UI looks at.
 - **A port that falls back is not saved.** When the configured port is taken, Kotlin serves on a random port and writes it to `appConfig.json`; Rust serves on the random port but never writes the config. Peers learn the port from mDNS either way.
-- **A completed pairing does not register the peer for sync yet.** Kotlin's commit route calls `trustSyncInfo` (from nearby devices or the commit's sync-info header); that comes with the sync engine. The trusted key is still saved, though only in memory until the database lands (see the `MemorySecureIo` entry), so a restart forgets the pairing.
+- **A completed pairing does not register the peer for sync yet.** Kotlin's commit route calls `trustSyncInfo` (from nearby devices or the commit's sync-info header); that comes with the sync engine. The trusted key is still saved in the database.
 - **A route that panics drops the connection** instead of answering 500 with `UNKNOWN_ERROR` (Kotlin's `StatusPages` catch-all); the client sees a transport failure either way.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
+- **One database connection instead of a pool.** Kotlin opens up to ten pooled connections (HikariCP); Rust shares one behind a mutex, with the same pragmas (WAL, `synchronous=NORMAL`, `busy_timeout=10000`, `BEGIN IMMEDIATE`) and foreign keys explicitly off, as sqlite-jdbc leaves them (the bundled SQLite turns them on by default). Revisit if a long read is seen to stall writes.
 
 ## Steps
 
@@ -214,7 +227,7 @@ Each phase has a gate that must pass before the next one starts.
 | 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (security-framework), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ✅ (macOS on real data; Windows/Linux to check on real machines) |
 | 3 | Pairing v3 | Pure logic and key schedule first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`, `KeySchedule`), then `Spake2P256` + `PakeEcOps` (p256), then both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair end to end with a peer running a Kotlin v3 implementation, in both roles | 🚧 (vectors pass. Initiator role: 2026-11-12, `crosspaste pair` paired with CrossPaste Android 2.3.1 (`pairingVersion` 3) on a Pixel 8a. Still to run: against a Kotlin desktop (needs a second machine: on one Mac both apps share the machine-derived `appInstanceId`), and the acceptor role, which needs mDNS so a Kotlin initiator can find this device (phase 5)) |
-| 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
+| 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | 🚧 (schema, migrations, and the secure DAO; bundled SQLite has FTS5. A new database matches Kotlin's `sqlite_master`; the dev copy opens without migrating and its trusted keys read back) |
 | 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
 | 6 | Platform | The macOS bundle must declare `NSLocalNetworkUsageDescription` (and its Bonjour services): without the Local Network permission, macOS answers every LAN connection with `EHOSTUNREACH`. macOS first: NSPasteboard read/write, changeCount, type detection, tray, global hotkey, single instance (taken before the key pair is loaded), launch at login; then Windows and Linux | Copying in a real app stores the item (verified headless too); selecting pastes it | ⬜ |
 | 7 | UI (Slint) | Talks only to `crosspaste-app` queries/commands, never to net/storage directly. Order: list/search → detail → settings → pairing/devices → tray | End to end usable | ⬜ |

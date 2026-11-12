@@ -21,7 +21,9 @@ use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
-use crate::secure::{MemorySecureIo, SecureStore};
+use crate::secure::SecureStore;
+use crosspaste_storage::secure::SqlSecureDao;
+use crosspaste_storage::{DB_NAME, Database};
 
 /// The services this run created.
 pub struct AppModule {
@@ -31,16 +33,20 @@ pub struct AppModule {
 }
 
 impl AppModule {
-    pub fn new(bootstrap: Bootstrap) -> Self {
+    /// Fails only when the database cannot be opened, created, or migrated.
+    pub fn new(bootstrap: Bootstrap) -> Result<Self, crosspaste_storage::Error> {
         let clock = system_clock();
+
+        // SQL module
+        let database = Arc::new(Database::open(&bootstrap.data_dir.join(DB_NAME))?);
 
         // App module
         let app_info = create_app_info(bootstrap.app_instance_id);
 
-        // Security module. Trusted peer keys live in memory until the database lands.
+        // Security module
         let secure_store = Arc::new(SecureStore::new(
             Arc::new(bootstrap.secure_key_pair),
-            Arc::new(MemorySecureIo::default()),
+            Arc::new(SqlSecureDao::new(database)),
         ));
 
         // Network module: client
@@ -71,11 +77,11 @@ impl AppModule {
             server_module(pairing_protocol_v3_service.clone()),
         );
 
-        Self {
+        Ok(Self {
             pairing_protocol_v3_service,
             sync_client_api,
             paste_server,
-        }
+        })
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
@@ -108,13 +114,15 @@ mod tests {
     /// shutdown. No platform key store is touched: the key pair is generated here.
     #[tokio::test]
     async fn starts_serves_and_shuts_down() {
+        let data_dir = tempfile::tempdir().unwrap();
         let app = AppModule::new(Bootstrap {
             user_dir: PathBuf::from("unused"),
-            data_dir: PathBuf::from("unused"),
+            data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
             port: 0,
-        });
+        })
+        .unwrap();
         let port = app.start().await.unwrap();
         assert_ne!(port, 0);
 
