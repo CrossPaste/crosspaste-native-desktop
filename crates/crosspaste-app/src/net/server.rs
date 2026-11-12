@@ -1,8 +1,8 @@
 //! Ports of Kotlin `DefaultServerModule.installModules` ([`server_module`]) and
 //! `PasteServer` / `DesktopPasteServer` ([`PasteServer`]).
 //!
-//! Only the pairing v3 routes exist so far; the sync, paste, pull, push, and WebSocket routes
-//! come with sync (phase 5).
+//! The pairing v3 routes and the liveness half of the sync routes so far; the rest of the sync
+//! routes, the paste, pull, and push routes, and WebSockets come with the sync engine.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -14,11 +14,12 @@ use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::net::plugin::server_encryption::server_encryption;
 use crate::net::routing::pairing_v3::pairing_v3_routing;
+use crate::net::routing::sync::{SyncRouting, sync_routing};
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
@@ -32,8 +33,10 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 pub fn server_module(
     pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     secure_store: Arc<SecureStore>,
+    sync: Arc<SyncRouting>,
 ) -> Router {
     Router::new()
+        .merge(sync_routing(sync))
         .merge(pairing_v3_routing(pairing_protocol_v3_service))
         .layer(middleware::from_fn_with_state(
             secure_store,
@@ -60,14 +63,17 @@ struct Running {
 pub struct PasteServer {
     configured_port: i32,
     router: Router,
+    /// Kotlin `portFlow`: the bound port, published once the server listens.
+    port: watch::Sender<u16>,
     running: Mutex<Option<Running>>,
 }
 
 impl PasteServer {
-    pub fn new(configured_port: i32, router: Router) -> Self {
+    pub fn new(configured_port: i32, router: Router, port: watch::Sender<u16>) -> Self {
         Self {
             configured_port,
             router,
+            port,
             running: Mutex::default(),
         }
     }
@@ -89,6 +95,7 @@ impl PasteServer {
             result => result?,
         };
         let port = listener.local_addr()?.port();
+        self.port.send_replace(port);
         let (shutdown, shutdown_signal) = oneshot::channel();
         let service = self
             .router
@@ -174,7 +181,13 @@ mod tests {
         let (service, secure_io, key_pair) =
             service(ACCEPTOR_ID, Options::default(), http_transport(ACCEPTOR_ID));
         let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
-        let server = PasteServer::new(0, server_module(service.clone(), secure_store));
+        let sync =
+            crate::net::routing::sync::test_support::fixture(ACCEPTOR_ID, secure_store.clone());
+        let server = PasteServer::new(
+            0,
+            server_module(service.clone(), secure_store, sync.routing),
+            sync.port,
+        );
         let port = server.start().await.unwrap();
         Acceptor {
             server,
@@ -349,15 +362,17 @@ mod tests {
     async fn taken_port_falls_back_to_a_random_one() {
         let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
         let taken_port = taken.local_addr().unwrap().port();
-        let server = PasteServer::new(i32::from(taken_port), Router::new());
+        let (port_sender, published) = watch::channel(0);
+        let server = PasteServer::new(i32::from(taken_port), Router::new(), port_sender);
         let port = server.start().await.unwrap();
         assert_ne!(port, taken_port);
+        assert_eq!(*published.borrow(), port, "the bound port is published");
         server.stop().await;
     }
 
     #[tokio::test]
     async fn invalid_port_fails_startup() {
-        let error = PasteServer::new(70_000, Router::new())
+        let error = PasteServer::new(70_000, Router::new(), watch::channel(0).0)
             .start()
             .await
             .unwrap_err();

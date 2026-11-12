@@ -20,6 +20,9 @@ crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
 # Streams the encrypted records of a binary response (already in the tree through axum).
 futures-util = { version = "0.3", default-features = false }
+# This machine's interface addresses (also what mdns-sd uses). `link-local` keeps 169.254.x.x
+# addresses, which the JDK lists too (on a running interface; see `network_interface`).
+if-addrs = { version = "0.15", features = ["link-local"] }
 # Plain HTTP on the LAN only: no TLS, no system proxy (Ktor CIO uses neither).
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { workspace = true }

@@ -11,18 +11,25 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
+use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
 use crate::net::client_api::sync::SyncClientApi;
+use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
+use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
+use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
 use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
 use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
+use crate::platform_utils::platform;
 use crate::secure::SecureStore;
+use crate::sync::sync_manager::SyncManager;
 use crosspaste_storage::secure::SqlSecureDao;
+use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use crosspaste_storage::{DB_NAME, Database};
 
 /// The services this run created.
@@ -39,15 +46,34 @@ impl AppModule {
 
         // SQL module
         let database = Arc::new(Database::open(&bootstrap.data_dir.join(DB_NAME))?);
+        let sync_runtime_info_dao = Arc::new(SqlSyncRuntimeInfoDao::new(database.clone()));
 
-        // App module
+        // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
+        // paste server; here the server publishes it on this channel once it listens.
         let app_info = create_app_info(bootstrap.app_instance_id);
+        let (server_port, server_port_receiver) = tokio::sync::watch::channel(0);
+        let endpoint_info_factory =
+            EndpointInfoFactory::new(server_port_receiver, platform().clone());
 
         // Security module
         let secure_store = Arc::new(SecureStore::new(
             Arc::new(bootstrap.secure_key_pair),
             Arc::new(SqlSecureDao::new(database)),
         ));
+
+        // Network module: discovery and self-description
+        let network_interface_service =
+            Arc::new(NetworkInterfaceService::new(DiscoverySelection {
+                enable_discovery: bootstrap.config.enable_discovery,
+                use_network_interfaces: bootstrap.config.use_network_interfaces.clone(),
+            }));
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            app_info.clone(),
+            endpoint_info_factory,
+        ));
+
+        // Sync module
+        let sync_manager = Arc::new(SyncManager::new(sync_runtime_info_dao));
 
         // Network module: client
         let paste_client = Arc::new(PasteClient::new(
@@ -61,7 +87,7 @@ impl AppModule {
         // snapshot for the process, derived from the advertised pairing version.
         let pairing_v3_enabled = PAIRING_VERSION >= PROTOCOL_VERSION;
         let pairing_protocol_v3_service = Arc::new(PairingProtocolV3Service::new(
-            app_info,
+            app_info.clone(),
             pairing_v3_client_api,
             Arc::new(Spake2PakeProvider::new()),
             Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
@@ -75,9 +101,21 @@ impl AppModule {
         ));
 
         // Network module: server
+        let sync_routing = Arc::new(SyncRouting {
+            app_info,
+            network_interface_service,
+            secure_store: secure_store.clone(),
+            sync_info_factory,
+            sync_manager,
+        });
         let paste_server = PasteServer::new(
-            bootstrap.port,
-            server_module(pairing_protocol_v3_service.clone(), secure_store),
+            bootstrap.config.port,
+            server_module(
+                pairing_protocol_v3_service.clone(),
+                secure_store,
+                sync_routing,
+            ),
+            server_port,
         );
 
         Ok(Self {
@@ -111,6 +149,8 @@ mod tests {
 
     use crosspaste_crypto::SecureKeyPair;
 
+    use crate::config::AppConfig;
+
     use super::*;
 
     /// A started module serves the pairing routes on the port it reports, and stops serving on
@@ -123,7 +163,10 @@ mod tests {
             data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
-            port: 0,
+            config: AppConfig {
+                port: 0,
+                ..AppConfig::default()
+            },
         })
         .unwrap();
         let port = app.start().await.unwrap();

@@ -1,5 +1,5 @@
-//! Port of `DeviceUtils.createAppInstanceId` (desktop): a stable per-machine id, or a
-//! random UUID when the platform does not provide one.
+//! Port of the desktop `DeviceUtils`: a stable per-machine id (`createAppInstanceId`,
+//! `getDeviceId`) and the name the user gave this computer (`getDeviceName`).
 
 use std::io;
 
@@ -13,6 +13,77 @@ pub fn create_app_instance_id() -> io::Result<String> {
             Ok(uuid::Uuid::new_v4().to_string())
         }
     }
+}
+
+/// Kotlin `getDeviceId`: the machine id, or `Unknown`. Sent to peers in `EndpointInfo`.
+pub fn device_id() -> String {
+    match machine_id() {
+        Ok(Some(id)) => id,
+        Ok(None) => "Unknown".into(),
+        Err(e) => {
+            tracing::warn!("{e}");
+            "Unknown".into()
+        }
+    }
+}
+
+/// Kotlin `getDeviceName`, which peers show for this device: the macOS computer name
+/// (`Host.current().localizedName`, which is what `scutil` reports).
+#[cfg(target_os = "macos")]
+pub fn device_name() -> String {
+    let output = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if name.is_empty() {
+                "Unknown".into()
+            } else {
+                name
+            }
+        }
+        Ok(_) => "Unknown".into(),
+        Err(e) => {
+            tracing::warn!("failed to run scutil: {e}");
+            "Unknown".into()
+        }
+    }
+}
+
+/// Kotlin `getDeviceName`: `GetComputerName`, the NetBIOS name, which Windows also sets as
+/// `COMPUTERNAME`.
+#[cfg(windows)]
+pub fn device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Unknown".into())
+}
+
+/// Kotlin `getDeviceName`: `/etc/hostname` unless it is `localhost`, then the `HOSTNAME` or
+/// `COMPUTERNAME` variable, then the kernel host name (Kotlin asks the resolver).
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn device_name() -> String {
+    let usable = |name: String| {
+        let name = name.trim().to_string();
+        (!name.is_empty() && name != "localhost").then_some(name)
+    };
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .and_then(usable)
+        .or_else(|| {
+            std::env::var("HOSTNAME")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .ok()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .and_then(usable)
+        })
+        .unwrap_or_else(|| "Linux Device".into())
 }
 
 /// IOPlatformUUID. Kotlin reads it through IOKit; `ioreg` returns the same value.
@@ -35,6 +106,15 @@ fn machine_id() -> io::Result<Option<String>> {
 /// back to a random id.
 #[cfg(windows)]
 fn machine_id() -> io::Result<Option<String>> {
+    Ok(reg_query(
+        r"HKLM\SOFTWARE\Microsoft\Cryptography",
+        "MachineGuid",
+    ))
+}
+
+/// A registry string value, read with `reg query` (no console window).
+#[cfg(windows)]
+pub(crate) fn reg_query(key: &str, value: &str) -> Option<String> {
     use std::os::windows::process::CommandExt;
     // No console window flashes when a GUI process runs a console program.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -42,21 +122,16 @@ fn machine_id() -> io::Result<Option<String>> {
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let reg = std::path::Path::new(&system_root).join(r"System32\reg.exe");
     let output = std::process::Command::new(reg)
-        .args([
-            "query",
-            r"HKLM\SOFTWARE\Microsoft\Cryptography",
-            "/v",
-            "MachineGuid",
-        ])
+        .args(["query", key, "/v", value])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
-    Ok(match output {
-        Ok(output) => parse_reg_machine_guid(&String::from_utf8_lossy(&output.stdout)),
+    match output {
+        Ok(output) => parse_reg_value(&String::from_utf8_lossy(&output.stdout), value),
         Err(e) => {
-            tracing::warn!("failed to query MachineGuid: {e}");
+            tracing::warn!("failed to query {value}: {e}");
             None
         }
-    })
+    }
 }
 
 /// `/etc/machine-id`, trimmed. Like Kotlin, only a missing file falls back to a random
@@ -84,10 +159,10 @@ fn parse_ioreg_platform_uuid(output: &str) -> Option<String> {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_reg_machine_guid(output: &str) -> Option<String> {
+fn parse_reg_value(output: &str, value: &str) -> Option<String> {
     output
         .lines()
-        .find(|line| line.trim_start().starts_with("MachineGuid"))
+        .find(|line| line.split_whitespace().next() == Some(value))
         .and_then(|line| line.split_whitespace().nth(2))
         .map(str::to_string)
         .filter(|id| !id.is_empty())
@@ -115,10 +190,10 @@ mod tests {
     fn parses_reg_machine_guid() {
         let output = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    3f2504e0-4f89-11d3-9a0c-0305e82c3301\r\n\r\n";
         assert_eq!(
-            parse_reg_machine_guid(output).as_deref(),
+            parse_reg_value(output, "MachineGuid").as_deref(),
             Some("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
         );
-        assert_eq!(parse_reg_machine_guid(""), None);
+        assert_eq!(parse_reg_value("", "MachineGuid"), None);
     }
 
     #[test]

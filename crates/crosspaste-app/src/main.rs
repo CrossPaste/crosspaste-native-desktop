@@ -3,6 +3,7 @@ mod app_module;
 mod bootstrap;
 mod config;
 mod device;
+mod endpoint_info_factory;
 mod metadata;
 // The client side (pairing initiator) is driven by the UI, which does not exist yet.
 #[allow(dead_code)]
@@ -13,10 +14,12 @@ mod pair_command;
 mod pairing;
 mod paths;
 mod persist;
+mod platform_utils;
 // Trusted-key queries come with sync.
 #[allow(dead_code)]
 mod secure;
 mod secure_store;
+mod sync;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
