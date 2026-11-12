@@ -91,11 +91,17 @@ async fn limit_request(request: Request) -> Result<Request, Refusal> {
     if declared_length.is_some_and(|length| length > max_bytes) {
         return Err(Refusal::TooLarge(max_bytes));
     }
+    let bytes = read_limited(body, max_bytes).await?;
+    Ok(Request::from_parts(parts, Body::from(bytes)))
+}
+
+/// The body, refused once it passes `max_bytes` (whether or not a Content-Length said so).
+async fn read_limited(body: Body, max_bytes: i64) -> Result<Vec<u8>, Refusal> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(frame) = stream.next().await {
         let frame = frame.map_err(|e| {
-            tracing::warn!("Encrypted request body unreadable: {e}");
+            tracing::warn!("Request body unreadable: {e}");
             Refusal::Unreadable
         })?;
         if (bytes.len() + frame.len()) as i64 > max_bytes {
@@ -103,7 +109,7 @@ async fn limit_request(request: Request) -> Result<Request, Refusal> {
         }
         bytes.extend_from_slice(&frame);
     }
-    Ok(Request::from_parts(parts, Body::from(bytes)))
+    Ok(bytes)
 }
 
 /// Why an encrypted request body is refused before the route runs.
@@ -142,41 +148,53 @@ pub enum ReceiveError {
     /// The body does not decrypt with the peer's key, an empty body included (Kotlin
     /// `DECRYPT_FAIL`): the two devices' keys have diverged.
     DecryptFail,
+    /// Over the route's limit.
+    TooLarge,
     Unreadable,
 }
 
 /// Kotlin `call.receive` behind the decrypt plugin: the request body, decrypted when the
 /// request is secure. Routes decode it with `receive_json`.
+///
+/// As an extractor it reads the body before the route runs. A route with checks that must
+/// come first (or that must not read the body at all when they fail) takes the `Request` and
+/// calls [`receive_body`] after them.
 pub struct ReceivedBody(pub Result<Bytes, ReceiveError>);
 
 impl<S: Send + Sync> FromRequest<S> for ReceivedBody {
     type Rejection = Infallible;
 
     async fn from_request(request: Request, _state: &S) -> Result<Self, Infallible> {
-        let secure_peer = request.extensions().get::<SecurePeer>().cloned();
-        let path = request.uri().path().to_owned();
-        // A secure body is already bounded by the middleware. Kotlin sets no limit on a plain
-        // one either.
-        let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
-            Ok(body) => body,
-            Err(e) => {
-                tracing::warn!("Request body unreadable: {path}: {e}");
-                return Ok(Self(Err(ReceiveError::Unreadable)));
-            }
-        };
-        let Some(SecurePeer { processor }) = secure_peer else {
-            return Ok(Self(Ok(body)));
-        };
-        let Some(processor) = processor else {
-            return Ok(Self(Err(ReceiveError::EncryptFail)));
-        };
-        let decrypted = processor.decrypt(&body).map(Bytes::from).map_err(|_| {
-            // Expected when the peers' keys have diverged: the peer re-pairs on DECRYPT_FAIL.
-            tracing::warn!("Decrypt fail: {path}");
-            ReceiveError::DecryptFail
-        });
-        Ok(Self(decrypted))
+        Ok(Self(receive_body(request).await))
     }
+}
+
+/// The body of `request`, decrypted when it is secure. A plain body is bounded by the same
+/// per-route limit as an encrypted one (Kotlin sets none); a secure one was bounded by the
+/// middleware already.
+pub async fn receive_body(request: Request) -> Result<Bytes, ReceiveError> {
+    let secure_peer = request.extensions().get::<SecurePeer>().cloned();
+    let path = request.uri().path().to_owned();
+    let max_bytes = request_ciphertext_limit(&path);
+    let body =
+        read_limited(request.into_body(), max_bytes)
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::TooLarge(_) => {
+                    tracing::warn!("Request body over {max_bytes} bytes: {path}");
+                    ReceiveError::TooLarge
+                }
+                Refusal::Unreadable => ReceiveError::Unreadable,
+            })?;
+    let Some(SecurePeer { processor }) = secure_peer else {
+        return Ok(Bytes::from(body));
+    };
+    let processor = processor.ok_or(ReceiveError::EncryptFail)?;
+    processor.decrypt(&body).map(Bytes::from).map_err(|_| {
+        // Expected when the peers' keys have diverged: the peer re-pairs on DECRYPT_FAIL.
+        tracing::warn!("Decrypt fail: {path}");
+        ReceiveError::DecryptFail
+    })
 }
 
 async fn encrypt_response(response: Response, processor: Arc<SecureMessageProcessor>) -> Response {
@@ -234,7 +252,7 @@ mod tests {
         fail_response(match error {
             ReceiveError::EncryptFail => StandardErrorCode::ENCRYPT_FAIL,
             ReceiveError::DecryptFail => StandardErrorCode::DECRYPT_FAIL,
-            ReceiveError::Unreadable => StandardErrorCode::UNKNOWN_ERROR,
+            ReceiveError::TooLarge | ReceiveError::Unreadable => StandardErrorCode::UNKNOWN_ERROR,
         })
     }
 
@@ -566,6 +584,25 @@ mod tests {
             refused == too_large || refused == ClientApiError::UnknownError,
             "{refused:?}"
         );
+    }
+
+    /// A plain body read by a route is bounded by the same route limit.
+    #[tokio::test]
+    async fn plain_bodies_are_bounded_too() {
+        let frames = (0..17).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 64 * 1024])));
+        let request = Request::post("/echo")
+            .header(HEADER_APP_INSTANCE_ID, CLIENT_ID)
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap();
+        let response = router(Arc::new(SecureStore::in_memory()))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: FailResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error_code, StandardErrorCode::UNKNOWN_ERROR.code());
     }
 
     /// Without a Content-Length the limit is enforced while reading.

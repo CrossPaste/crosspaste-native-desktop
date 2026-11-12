@@ -48,7 +48,8 @@ const VIRTUAL_NIC_NAME_PREFIXES: &[&str] = &[
     "vmnet",
     "vmware", // VMware
     "vboxnet",
-    "vbox", // VirtualBox
+    "vbox",
+    "virtualbox", // VirtualBox (on Windows, "VirtualBox Host-Only Network")
     "docker",
     "br-",
     "veth",      // Docker
@@ -102,7 +103,9 @@ pub struct DiscoverySelection {
 type Enumerate = Box<dyn Fn() -> Vec<NetworkInterfaceInfo> + Send + Sync>;
 
 pub struct NetworkInterfaceService {
-    selection: DiscoverySelection,
+    enable_discovery: bool,
+    /// `useNetworkInterfaces`, parsed once.
+    chosen: Vec<String>,
     enumerate: Enumerate,
     /// The last diagnostics logged, so a repeated enumeration logs nothing.
     last_logged: Mutex<Vec<String>>,
@@ -114,8 +117,13 @@ impl NetworkInterfaceService {
     }
 
     pub(crate) fn with_enumerate(selection: DiscoverySelection, enumerate: Enumerate) -> Self {
+        let chosen = serde_json::from_str(&selection.use_network_interfaces).unwrap_or_else(|e| {
+            tracing::warn!("useNetworkInterfaces is not a JSON list of names: {e}");
+            Vec::new()
+        });
         Self {
-            selection,
+            enable_discovery: selection.enable_discovery,
+            chosen,
             enumerate,
             last_logged: Mutex::default(),
         }
@@ -157,18 +165,13 @@ impl NetworkInterfaceService {
     /// discovery is off; the chosen interfaces when any is up; otherwise the preferred one.
     /// Kotlin saves an automatic first choice to the config; Rust never writes the config.
     pub fn get_current_use_network_interfaces(&self) -> Vec<NetworkInterfaceInfo> {
-        if !self.selection.enable_discovery {
+        if !self.enable_discovery {
             return Vec::new();
         }
-        let chosen: Vec<String> = serde_json::from_str(&self.selection.use_network_interfaces)
-            .unwrap_or_else(|e| {
-                tracing::warn!("useNetworkInterfaces is not a JSON list of names: {e}");
-                Vec::new()
-            });
         let all = self.get_all_network_interface_info();
         let selected: Vec<_> = all
             .iter()
-            .filter(|info| chosen.contains(&info.name))
+            .filter(|info| self.chosen.contains(&info.name))
             .cloned()
             .collect();
         if selected.is_empty() {
@@ -203,7 +206,9 @@ impl NetworkInterfaceService {
 }
 
 /// Kotlin `getAllNetworkInterfaceInfo` over `if-addrs`: every IPv4 address on an interface
-/// that is running and not loopback (JDK `isUp`, `isLoopback`).
+/// that is running and not loopback. `if-addrs` checks `IFF_RUNNING` where the JDK's `isUp`
+/// checks `IFF_UP`, so an interface that is up without a link (say, a disconnected cable
+/// still holding a 169.254 address) is listed by Kotlin and skipped here.
 fn system_interfaces() -> Vec<NetworkInterfaceInfo> {
     let interfaces = match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces,
@@ -344,6 +349,7 @@ mod tests {
             "vmnet8",
             "VMware Network Adapter",
             "vboxnet0",
+            "VirtualBox Host-Only Network",
             "docker0",
             "br-1234",
             "veth12",
