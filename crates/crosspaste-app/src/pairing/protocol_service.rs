@@ -29,6 +29,7 @@ use crosspaste_crypto::pairing::{
     PairingTranscript, PakeContext, PakeError, PakeRole, REQUEST_ID_SIZE, SESSION_ID_SIZE,
     Spake2PakeProvider, Spake2Session, key_fingerprint,
 };
+use crosspaste_crypto::random_bytes;
 use crosspaste_crypto::signature::{sign_data, verify_data};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -44,7 +45,8 @@ use super::session_store::{
     PairingSessionCreateResult, PairingSessionStore, PairingSessionTransitionResult,
 };
 use super::{
-    Clock, DEFAULT_GENERATION_GRACE_MILLIS, DEFAULT_PIN_LIFETIME_MILLIS, DEFAULT_SESSION_TTL_MILLIS,
+    Clock, DEFAULT_GENERATION_GRACE_MILLIS, DEFAULT_PIN_LIFETIME_MILLIS,
+    DEFAULT_SESSION_TTL_MILLIS, lock,
 };
 use crate::secure::SecureStore;
 
@@ -707,11 +709,7 @@ impl PairingProtocolV3Service {
     }
 
     fn runtime(&self, session_id: &str) -> Option<Arc<AcceptorRuntime>> {
-        self.acceptor_runtimes
-            .lock()
-            .expect("runtime lock poisoned")
-            .get(session_id)
-            .cloned()
+        lock(&self.acceptor_runtimes).get(session_id).cloned()
     }
 
     fn start_acceptor_runtime(self: &Arc<Self>, session_id: &str, offer: PairingOfferV3) {
@@ -720,16 +718,13 @@ impl PairingProtocolV3Service {
             rotation_nudge: Notify::new(),
             rotation_task: Mutex::default(),
         });
-        self.acceptor_runtimes
-            .lock()
-            .expect("runtime lock poisoned")
-            .insert(session_id.to_owned(), runtime.clone());
+        lock(&self.acceptor_runtimes).insert(session_id.to_owned(), runtime.clone());
         let task = tokio::spawn(rotation_loop(Arc::downgrade(self), session_id.to_owned()));
-        *runtime.rotation_task.lock().expect("runtime lock poisoned") = Some(task);
+        *lock(&runtime.rotation_task) = Some(task);
     }
 
     /// One rotation step. `None` ends the loop.
-    async fn rotate_once(&self, session_id: &str) -> Option<()> {
+    async fn rotate_once(&self, session_id: &str) -> Option<RotationStep> {
         let session = self.session_store.get(session_id)?;
         if !matches!(session.state, PinAvailable | PakeNegotiating) {
             return None;
@@ -739,11 +734,7 @@ impl PairingProtocolV3Service {
         let due_at = session.pin_expires_at.max(session.generation_frozen_until);
         if now < due_at {
             let wait = Duration::from_millis((due_at - now) as u64);
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = runtime.rotation_nudge.notified() => {}
-            }
-            return Some(());
+            return Some(RotationStep::Wait(wait, runtime));
         }
         let material = self
             .prepare_generation(
@@ -771,18 +762,17 @@ impl PairingProtocolV3Service {
                     short_id(session_id),
                     rotated.token_generation
                 );
-                Some(())
+                Some(RotationStep::Again)
             }
-            PairingRotateResult::Frozen | PairingRotateResult::StaleGeneration => Some(()),
+            PairingRotateResult::Frozen | PairingRotateResult::StaleGeneration => {
+                Some(RotationStep::Again)
+            }
             PairingRotateResult::InvalidState(_) | PairingRotateResult::NotFound => None,
         }
     }
 
     fn ensure_maintenance(self: &Arc<Self>) {
-        let mut task = self
-            .maintenance_task
-            .lock()
-            .expect("maintenance lock poisoned");
+        let mut task = lock(&self.maintenance_task);
         if task.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
@@ -797,10 +787,7 @@ impl PairingProtocolV3Service {
         self.session_store.prune_terminal(TERMINAL_RETENTION_MILLIS);
         // Stop only under the lock, re-checking emptiness: a session created after an
         // unlocked check saw this task as running and did not start a new one.
-        let mut task = self
-            .maintenance_task
-            .lock()
-            .expect("maintenance lock poisoned");
+        let mut task = lock(&self.maintenance_task);
         if self.session_store.is_empty() {
             *task = None;
             return false;
@@ -809,17 +796,8 @@ impl PairingProtocolV3Service {
     }
 
     fn cleanup_runtime(&self, session_id: &str) {
-        let runtime = self
-            .acceptor_runtimes
-            .lock()
-            .expect("runtime lock poisoned")
-            .remove(session_id);
-        if let Some(task) = runtime.and_then(|r| {
-            r.rotation_task
-                .lock()
-                .expect("runtime lock poisoned")
-                .take()
-        }) {
+        let runtime = lock(&self.acceptor_runtimes).remove(session_id);
+        if let Some(task) = runtime.and_then(|r| lock(&r.rotation_task).take()) {
             task.abort();
         }
     }
@@ -935,12 +913,46 @@ impl PairingProtocolV3Service {
 
 /// Runs until the session leaves the PIN states, its runtime is cleaned up (which aborts this
 /// task), or the service is dropped.
-async fn rotation_loop(service: Weak<PairingProtocolV3Service>, session_id: String) {
-    while let Some(service) = service.upgrade() {
-        if service.rotate_once(&session_id).await.is_none() {
-            break;
+impl Drop for PairingProtocolV3Service {
+    /// Background tasks hold only `Weak` references; abort them so none outlives the service.
+    fn drop(&mut self) {
+        for runtime in lock(&self.acceptor_runtimes).values() {
+            if let Some(task) = lock(&runtime.rotation_task).take() {
+                task.abort();
+            }
+        }
+        if let Some(task) = lock(&self.maintenance_task).take() {
+            task.abort();
         }
     }
+}
+
+async fn rotation_loop(service: Weak<PairingProtocolV3Service>, session_id: String) {
+    loop {
+        let Some(strong) = service.upgrade() else {
+            return;
+        };
+        let step = strong.rotate_once(&session_id).await;
+        // Wait without keeping the service alive.
+        drop(strong);
+        match step {
+            None => return,
+            Some(RotationStep::Again) => {}
+            Some(RotationStep::Wait(wait, runtime)) => {
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = runtime.rotation_nudge.notified() => {}
+                }
+            }
+        }
+    }
+}
+
+enum RotationStep {
+    /// Re-check at once.
+    Again,
+    /// Sleep until the PIN is due, or until a failed proof nudges the runtime.
+    Wait(Duration, Arc<AcceptorRuntime>),
 }
 
 async fn maintenance_loop(service: Weak<PairingProtocolV3Service>) {
@@ -998,12 +1010,6 @@ fn state_refusal_code(state: PairingSessionState) -> PairingV3ErrorCode {
 
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
-}
-
-fn random_bytes(len: usize) -> Vec<u8> {
-    let mut bytes = vec![0; len];
-    getrandom::fill(&mut bytes).expect("system random source is available");
-    bytes
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1370,6 +1376,104 @@ mod tests {
         forged.commit_mac[0] ^= 1;
         assert_eq!(h.commit(&forged).await, Err(PairingSessionConsumed));
         assert!(engine.verify_commit_ack(&retry).unwrap());
+    }
+
+    /// A proof built with the right PIN, then tampered: every security check must reject it
+    /// through the failure funnel (generation dies and rotates), like a wrong PIN.
+    async fn tampered_proof_is_rejected(tamper: impl FnOnce(&mut PairingProofV3)) {
+        let h = harness(Options::default());
+        let (mut engine, _, offer) = h.offered().await;
+        let mut proof = engine.build_proof(&h.pin(&offer)).unwrap();
+        tamper(&mut proof);
+        assert_eq!(h.proof(&proof).await, Err(PairingProofInvalid));
+        h.wait_for(&offer, |s| s.token_generation == 2 && s.pin.is_some())
+            .await;
+        assert_eq!(h.session(&offer).state, PinAvailable);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_with_a_foreign_transcript_hash_is_rejected() {
+        tampered_proof_is_rejected(|p| p.transcript_hash[0] ^= 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_with_a_tampered_key_confirmation_is_rejected() {
+        tampered_proof_is_rejected(|p| p.initiator_key_confirmation[0] ^= 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_signed_by_a_foreign_identity_is_rejected() {
+        tampered_proof_is_rejected(|p| {
+            p.initiator_identity_signature = sign_data(
+                &SecureKeyPair::generate().sign.secret,
+                &identity_signature_payload(PakeRole::Initiator, &p.transcript_hash),
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_with_an_off_curve_share_is_rejected() {
+        tampered_proof_is_rejected(|p| p.initiator_pake_share[1..].fill(0xFF)).await;
+    }
+
+    #[tokio::test]
+    async fn compressed_proof_share_is_rejected_at_the_wire_boundary() {
+        let h = harness(Options {
+            max_proof_failures: 1,
+            ..Options::default()
+        });
+        let (mut engine, _, offer) = h.offered().await;
+        let mut proof = engine.build_proof(&h.pin(&offer)).unwrap();
+        proof.initiator_pake_share[0] = 0x02;
+        proof.initiator_pake_share.truncate(33);
+        assert_eq!(h.proof(&proof).await, Err(PairingProofInvalid));
+        // Refused by shape before any budget is spent.
+        let session = h.session(&offer);
+        assert_eq!((session.state, session.token_generation), (PinAvailable, 1));
+        assert!(!h.service.acceptance_window().is_locked());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_replay_after_the_session_is_pruned_resolves_from_the_receipt_cache() {
+        let h = harness(Options::default());
+        let (mut engine, _, offer) = h.offered().await;
+        let proof = engine.build_proof(&h.pin(&offer)).unwrap();
+        assert!(
+            engine
+                .verify_proof_response(&h.proof(&proof).await.unwrap())
+                .unwrap()
+        );
+        let commit = engine.build_commit().unwrap();
+        let ack = h.commit(&commit).await.unwrap();
+        assert!(h.service.dismiss_session(&hex(&offer.session_id)));
+        assert!(
+            h.service
+                .session_store()
+                .get(&hex(&offer.session_id))
+                .is_none()
+        );
+
+        assert_eq!(h.commit(&commit).await, Ok(ack));
+        assert_eq!(
+            h.service.handle_commit(&commit, "someone-else").await,
+            Err(PairingSessionNotFound)
+        );
+        let mut forged = commit.clone();
+        forged.commit_mac[0] ^= 1;
+        assert_eq!(h.commit(&forged).await, Err(PairingSessionConsumed));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_service_stops_its_background_tasks() {
+        let h = harness(Options::default());
+        let (_, _, offer) = h.offered().await;
+        let weak = Arc::downgrade(&h.service);
+        let store = h.service.session_store().clone();
+        drop(h);
+        // Nothing but the caller kept the service alive: no task holds it while waiting.
+        assert!(weak.upgrade().is_none());
+        assert!(store.get(&hex(&offer.session_id)).is_some());
     }
 
     #[tokio::test]

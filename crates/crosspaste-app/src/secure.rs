@@ -3,6 +3,8 @@
 //! keys.
 //!
 //! `get_message_processor` (the per-peer processor cache) comes with the sync engine.
+//!
+//! Not to be confused with [`crate::secure_store`], which loads the key pair from disk at startup.
 
 use std::collections::HashMap;
 use std::error::Error;

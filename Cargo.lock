@@ -152,7 +152,6 @@ dependencies = [
  "crosspaste-core",
  "crosspaste-crypto",
  "crosspaste-platform",
- "getrandom",
  "serde",
  "serde_json",
  "tempfile",
