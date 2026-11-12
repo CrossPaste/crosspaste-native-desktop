@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,26 @@ pub struct HostInfo {
 impl HostInfo {
     /// Cap on retained addresses per peer: covers several interfaces plus a little history.
     pub const MAX_RECENT: usize = 8;
+
+    /// Kotlin `HostInfo.filter` (`HostInfoFilter`): whether `host` is an IP literal on this
+    /// address's subnet. The prefix length is clamped to the address width; a host name, or
+    /// a host of the other IP family, never matches.
+    pub fn filter(&self, host: &str) -> bool {
+        let (Some(own), Some(other)) = (ip_literal(&self.host_address), ip_literal(host)) else {
+            return false;
+        };
+        let (own, other) = match (own, other) {
+            (IpAddr::V4(own), IpAddr::V4(other)) => {
+                (own.octets().to_vec(), other.octets().to_vec())
+            }
+            (IpAddr::V6(own), IpAddr::V6(other)) => {
+                (own.octets().to_vec(), other.octets().to_vec())
+            }
+            _ => return false,
+        };
+        let prefix_length = i32::from(self.network_prefix_length).clamp(0, own.len() as i32 * 8);
+        same_prefix(&own, &other, prefix_length as usize)
+    }
 
     /// Merges freshly advertised `incoming` addresses into `existing`, newest first.
     ///
@@ -142,6 +163,31 @@ impl SyncInfo {
     }
 }
 
+/// Kotlin `looksLikeIpLiteral` then resolution: only digits and dots (IPv4) or hex digits
+/// and colons (IPv6) are tried, so a name is never resolved.
+fn ip_literal(host: &str) -> Option<IpAddr> {
+    let ipv4 = host.contains('.') && host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let ipv6 = host.contains(':') && host.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
+    if ipv4 || ipv6 {
+        host.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn same_prefix(a: &[u8], b: &[u8], prefix_length: usize) -> bool {
+    let full_bytes = prefix_length / 8;
+    let remaining_bits = prefix_length % 8;
+    if a[..full_bytes] != b[..full_bytes] {
+        return false;
+    }
+    if remaining_bits == 0 {
+        return true;
+    }
+    let mask = 0xFFu8 << (8 - remaining_bits);
+    a[full_bytes] & mask == b[full_bytes] & mask
+}
+
 #[cfg(test)]
 mod tests {
     use super::HostInfo;
@@ -160,6 +206,90 @@ mod tests {
 
     fn addresses(hosts: &[HostInfo]) -> Vec<&str> {
         hosts.iter().map(|h| h.host_address.as_str()).collect()
+    }
+
+    /// Kotlin `HostInfoFilterTest`.
+    fn on_subnet(address: &str, prefix_length: i16, host: &str) -> bool {
+        HostInfo {
+            network_prefix_length: prefix_length,
+            host_address: address.into(),
+            last_seen: 0,
+        }
+        .filter(host)
+    }
+
+    #[test]
+    fn filter_matches_ipv4_subnets() {
+        let own = "192.168.1.100";
+        for host in ["192.168.1.1", "192.168.1.50", "192.168.1.255", own] {
+            assert!(on_subnet(own, 24, host), "{host}");
+        }
+        for host in ["192.168.2.1", "10.0.0.1", "172.16.0.1", "1.1.1.1"] {
+            assert!(!on_subnet(own, 24, host), "{host}");
+        }
+        for host in ["192.168.1.1", "192.168.255.255", "192.168.0.1"] {
+            assert!(on_subnet(own, 16, host), "{host}");
+        }
+        for host in ["192.167.1.1", "192.169.1.1", "10.0.1.1"] {
+            assert!(!on_subnet(own, 16, host), "{host}");
+        }
+        for host in [
+            "192.168.1.100",
+            "192.168.1.101",
+            "192.168.1.102",
+            "192.168.1.103",
+        ] {
+            assert!(on_subnet(own, 30, host), "{host}");
+        }
+        for host in ["192.168.1.104", "192.168.1.99", "192.168.1.1"] {
+            assert!(!on_subnet(own, 30, host), "{host}");
+        }
+    }
+
+    #[test]
+    fn filter_matches_ipv6_subnets() {
+        let own = "2001:db8:85a3::8a2e:370:7334";
+        for host in [
+            "2001:db8:85a3::1",
+            "2001:db8:85a3::ffff",
+            "2001:db8:85a3:0:1234:5678:9abc:def0",
+        ] {
+            assert!(on_subnet(own, 64, host), "{host}");
+        }
+        for host in ["2001:db8:85a4::1", "2001:db8:85a2::1", "fe80::1", "::1"] {
+            assert!(!on_subnet(own, 64, host), "{host}");
+        }
+        assert!(on_subnet(own, 128, own));
+        assert!(!on_subnet(own, 128, "2001:db8:85a3::8a2e:370:7335"));
+    }
+
+    #[test]
+    fn filter_refuses_mixed_families_and_non_literals() {
+        assert!(!on_subnet("192.168.1.100", 24, "2001:db8:85a3::1"));
+        assert!(!on_subnet("2001:db8:85a3::1", 64, "192.168.1.1"));
+        for host in [
+            "invalid-ip",
+            "999.999.999.999",
+            "192.168.1",
+            "192.168.1.1.1",
+            "",
+        ] {
+            assert!(!on_subnet("192.168.1.100", 24, host), "{host}");
+        }
+        assert!(!on_subnet("invalid-ip", 24, "192.168.1.1"));
+        assert!(!on_subnet("invalid-ip", 24, "invalid-ip"));
+    }
+
+    #[test]
+    fn filter_clamps_the_prefix_length() {
+        for host in ["192.168.1.1", "10.0.0.1", "172.16.0.1", "1.1.1.1"] {
+            assert!(on_subnet("192.168.1.100", 0, host), "{host}");
+        }
+        assert!(on_subnet("192.168.1.100", -5, "10.0.0.1"));
+        assert!(on_subnet("192.168.1.100", 32, "192.168.1.100"));
+        assert!(!on_subnet("192.168.1.100", 32, "192.168.1.101"));
+        assert!(on_subnet("192.168.1.100", 50, "192.168.1.100"));
+        assert!(!on_subnet("192.168.1.100", 50, "192.168.1.101"));
     }
 
     #[test]

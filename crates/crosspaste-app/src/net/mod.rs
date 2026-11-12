@@ -2,11 +2,14 @@
 //! routes), `utils/ResponseUtils`, and `utils/HostAndPort` in crosspaste-desktop.
 
 pub mod client_api;
+pub mod network_interface;
 pub mod paste_client;
 pub mod plugin;
 pub mod response;
 pub mod routing;
 pub mod server;
+pub mod sync_api;
+pub mod sync_info_factory;
 
 use std::fmt;
 

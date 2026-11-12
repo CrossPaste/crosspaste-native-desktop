@@ -298,7 +298,11 @@ mod tests {
         let client_store = Arc::new(SecureStore::in_memory());
         trust(&server_store, CLIENT_ID, client_store.secure_key_pair());
         trust(&client_store, SERVER_ID, server_store.secure_key_pair());
-        let server = PasteServer::new(0, router(server_store.clone()));
+        let server = PasteServer::new(
+            0,
+            router(server_store.clone()),
+            tokio::sync::watch::channel(0).0,
+        );
         let port = server.start().await.unwrap();
         Peers {
             server,
