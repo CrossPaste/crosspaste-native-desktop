@@ -1,0 +1,183 @@
+//! Port of Kotlin `UserDataPathProvider` (with `PathProvider`), the parts that find and delete
+//! a paste's files: the storage roots, `deletePasteDirectories`, `FileUtils.createPasteRelativePath`,
+//! and `isInside`. Placing received files, icons, and temp files come with sync.
+//!
+//! Kotlin reads the storage root from the config on every call; here it is fixed when the
+//! provider is created, since Rust does not change the config at runtime yet. Kotlin's
+//! `resolve` creates the root directory it returns (`autoCreate`); this one never does, because
+//! only deleting uses it so far (see "Deleting a paste never creates directories" in
+//! `docs/REWRITE.md`).
+
+use std::path::{Path, PathBuf};
+
+use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
+use crosspaste_core::time::local_ymd;
+
+/// Kotlin `AppFileType`, the variants with a directory of their own under the storage root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFileType {
+    File,
+    Image,
+    Data,
+    Html,
+    OpenGraph,
+    Rtf,
+    Icon,
+    Favicon,
+    FileExtIcon,
+    Video,
+    Temp,
+    Marketing,
+    Plugin,
+}
+
+impl AppFileType {
+    fn dir_name(self) -> &'static str {
+        match self {
+            AppFileType::File => "files",
+            AppFileType::Image => "images",
+            AppFileType::Data => "data",
+            AppFileType::Html => "html",
+            AppFileType::OpenGraph => "opengraph",
+            AppFileType::Rtf => "rtf",
+            AppFileType::Icon => "icons",
+            AppFileType::Favicon => "favicon",
+            AppFileType::FileExtIcon => "file_ext_icons",
+            AppFileType::Video => "videos",
+            AppFileType::Temp => "temp",
+            AppFileType::Marketing => "marketing",
+            AppFileType::Plugin => "plugins",
+        }
+    }
+}
+
+/// The roots that lay files out per paste (`<appInstanceId>/<date>/<id>`).
+const PASTE_DIRECTORY_FILE_TYPES: [AppFileType; 3] = [
+    AppFileType::File,
+    AppFileType::Image,
+    AppFileType::OpenGraph,
+];
+
+pub struct UserDataPathProvider {
+    storage_root: PathBuf,
+}
+
+impl UserDataPathProvider {
+    /// `storage_root` is Kotlin `getUserDataPath()` (`crosspaste-app::paths::storage_root`).
+    pub fn new(storage_root: PathBuf) -> Self {
+        Self { storage_root }
+    }
+
+    /// The directory of `app_file_type` under the storage root (not created).
+    pub fn resolve(&self, app_file_type: AppFileType) -> PathBuf {
+        self.storage_root.join(app_file_type.dir_name())
+    }
+
+    /// Deletes the managed-storage directories a paste owns: `<appInstanceId>/<date>/<id>`
+    /// under each root that lays files out per paste. Paste ids are AUTOINCREMENT, so such a
+    /// directory never holds another paste's files. This reclaims what deleting the listed
+    /// files leaves behind: files of a copy that failed partway (its row still holds
+    /// placeholder items), the FILE-side directory of files moved to IMAGE, and derived files
+    /// older versions wrote next to an image.
+    ///
+    /// Only for deleting a whole paste: a plugin dropping one item must not take the directory
+    /// its sibling items live in.
+    pub fn delete_paste_directories(&self, paste_data: &PasteData) {
+        if paste_data.id <= 0 {
+            return;
+        }
+        let id = paste_data.id.to_string();
+        let coordinate_dir = Path::new(&create_paste_relative_path(
+            &paste_data.paste_coordinate(),
+            "_",
+        ))
+        .parent()
+        .map(Path::to_path_buf);
+        // The date in stored paths can differ from the coordinate's (updateCreateTime)
+        let stored_dirs = paste_data
+            .appear_items()
+            .filter_map(|item| match item {
+                PasteItem::Files(files) | PasteItem::Images(files) if files.base_path.is_none() => {
+                    Some(&files.relative_path_list)
+                }
+                _ => None,
+            })
+            .flatten()
+            .map(|path| stored_path_segments(path))
+            .filter(|segments| segments.len() > 3 && segments[2] == id)
+            .map(|segments| segments[..3].iter().collect::<PathBuf>());
+        let mut paste_dirs: Vec<PathBuf> = Vec::new();
+        for dir in coordinate_dir.into_iter().chain(stored_dirs) {
+            if !paste_dirs.contains(&dir) {
+                paste_dirs.push(dir);
+            }
+        }
+        for app_file_type in PASTE_DIRECTORY_FILE_TYPES {
+            let root = self.resolve(app_file_type);
+            if !root.exists() {
+                continue;
+            }
+            for paste_dir in &paste_dirs {
+                if paste_dir
+                    .iter()
+                    .any(|segment| segment == ".." || segment == ".")
+                {
+                    continue;
+                }
+                let target_dir = root.join(paste_dir);
+                if !target_dir.exists() {
+                    continue;
+                }
+                if is_inside(&target_dir, &root)
+                    && let Err(e) = std::fs::remove_dir_all(&target_dir)
+                {
+                    tracing::warn!(
+                        "Failed to delete paste directory {} under {app_file_type:?}: {e}",
+                        paste_dir.display()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Kotlin `FileUtils.createPasteRelativePath`: `<appInstanceId>/<yyyy-MM-dd>/<id>/<fileName>`,
+/// with the date of the paste's creation in the system time zone.
+pub fn create_paste_relative_path(coordinate: &PasteCoordinate, file_name: &str) -> String {
+    [
+        coordinate.app_instance_id.as_str(),
+        &local_ymd(coordinate.create_time),
+        &coordinate.id.to_string(),
+        file_name,
+    ]
+    .iter()
+    .collect::<PathBuf>()
+    .to_string_lossy()
+    .into_owned()
+}
+
+/// A stored relative path as okio reads it: `/` and `\` both separate segments on every
+/// platform, so a path stored on Windows resolves on macOS and Linux too.
+pub(crate) fn stored_path_segments(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Kotlin `isInside`: whether `child` is `parent` or under it, comparing canonical paths (or
+/// the paths themselves when they cannot be canonicalized), case-insensitively.
+fn is_inside(child: &Path, parent: &Path) -> bool {
+    let canonical_child = with_trailing_separator(child).to_lowercase();
+    let canonical_parent = with_trailing_separator(parent).to_lowercase();
+    canonical_child.starts_with(&canonical_parent)
+}
+
+fn with_trailing_separator(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy().into_owned();
+    if text.ends_with(std::path::MAIN_SEPARATOR) {
+        text
+    } else {
+        text + std::path::MAIN_SEPARATOR_STR
+    }
+}

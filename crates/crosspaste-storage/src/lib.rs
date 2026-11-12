@@ -4,6 +4,7 @@
 
 pub mod database;
 pub mod paste;
+pub mod path;
 pub mod schema;
 pub mod secure;
 pub mod task;

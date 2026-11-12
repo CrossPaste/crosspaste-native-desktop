@@ -59,7 +59,25 @@ impl Default for PasteData {
     }
 }
 
+/// Kotlin `PasteCoordinate`: what names a paste's directories in managed storage
+/// (`<appInstanceId>/<yyyy-MM-dd>/<id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteCoordinate {
+    pub id: i64,
+    pub app_instance_id: String,
+    pub create_time: i64,
+}
+
 impl PasteData {
+    /// Kotlin `getPasteCoordinate()`.
+    pub fn paste_coordinate(&self) -> PasteCoordinate {
+        PasteCoordinate {
+            id: self.id,
+            app_instance_id: self.app_instance_id.clone(),
+            create_time: self.create_time,
+        }
+    }
+
     pub fn paste_type(&self) -> PasteType {
         PasteType::from_code(self.paste_type)
     }
