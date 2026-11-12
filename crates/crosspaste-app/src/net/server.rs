@@ -2,7 +2,7 @@
 //! `PasteServer` / `DesktopPasteServer` ([`PasteServer`]).
 //!
 //! Only the pairing v3 routes exist so far; the sync, paste, pull, push, and WebSocket routes
-//! and the encrypt/decrypt plugins come with sync (phase 5).
+//! come with sync (phase 5).
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -17,18 +17,28 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+use crate::net::plugin::server_encryption::server_encryption;
 use crate::net::routing::pairing_v3::pairing_v3_routing;
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
+use crate::secure::SecureStore;
 
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
 /// grace period plus timeout).
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Every route the paste server serves.
-pub fn server_module(pairing_protocol_v3_service: Arc<PairingProtocolV3Service>) -> Router {
+/// Every route the paste server serves, behind the body encryption (Kotlin's
+/// `ServerEncryptPlugin` and `ServerDecryptPlugin`, installed for every route).
+pub fn server_module(
+    pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
+    secure_store: Arc<SecureStore>,
+) -> Router {
     Router::new()
         .merge(pairing_v3_routing(pairing_protocol_v3_service))
+        .layer(middleware::from_fn_with_state(
+            secure_store,
+            server_encryption,
+        ))
         .layer(middleware::from_fn(log_request))
 }
 
@@ -148,6 +158,7 @@ mod tests {
     fn http_transport(app_instance_id: &str) -> Arc<PairingV3ClientApi> {
         Arc::new(PairingV3ClientApi::new(Arc::new(PasteClient::new(
             app_instance_id.into(),
+            Arc::new(SecureStore::in_memory()),
         ))))
     }
 
@@ -160,9 +171,10 @@ mod tests {
     }
 
     async fn acceptor() -> Acceptor {
-        let (service, secure_io, _) =
+        let (service, secure_io, key_pair) =
             service(ACCEPTOR_ID, Options::default(), http_transport(ACCEPTOR_ID));
-        let server = PasteServer::new(0, server_module(service.clone()));
+        let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
+        let server = PasteServer::new(0, server_module(service.clone(), secure_store));
         let port = server.start().await.unwrap();
         Acceptor {
             server,
