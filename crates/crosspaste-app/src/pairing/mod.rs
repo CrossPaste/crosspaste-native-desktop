@@ -1,7 +1,8 @@
-//! Acceptor-side pairing v3 services: ports of `app/.../pairing/v3/*` in crosspaste-desktop.
+//! Pairing v3 services (both roles): ports of `app/.../pairing/v3/*` in crosspaste-desktop.
 //! The protocol primitives and the initiator engine live in `crosspaste_crypto::pairing`.
 
 pub mod acceptance_window;
+pub mod error_mapping;
 pub mod protocol_service;
 pub mod rate_limiter;
 pub mod receipt_cache;
