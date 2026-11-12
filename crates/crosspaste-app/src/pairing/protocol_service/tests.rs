@@ -8,11 +8,10 @@ use super::*;
 use crate::pairing::test_support::{
     ACCEPTOR_ID, INITIATOR_ID, Options, PeerTransport, pair, service,
 };
-use crate::secure::{MemorySecureIo, SecureIo};
 
 struct Harness {
     service: Arc<PairingProtocolV3Service>,
-    secure_io: Arc<MemorySecureIo>,
+    secure_io: Arc<crosspaste_storage::secure::SqlSecureDao>,
 }
 
 fn harness(options: Options) -> Harness {

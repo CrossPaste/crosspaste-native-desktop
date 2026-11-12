@@ -1,6 +1,8 @@
 package com.crosspaste.rustfixture
 
+import com.crosspaste.app.AppFileType
 import com.crosspaste.app.AppInfo
+import com.crosspaste.db.DesktopDriverFactory
 import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.notice.OversizePasteNotice
 import com.crosspaste.dto.pairing.v3.PairingCancelV3
@@ -44,6 +46,7 @@ import com.crosspaste.pairing.v3.PakeContext
 import com.crosspaste.pairing.v3.PakeEcOps
 import com.crosspaste.pairing.v3.PakeRole
 import com.crosspaste.pairing.v3.Spake2PakeProvider
+import com.crosspaste.path.UserDataPathProvider
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.PasteTag
@@ -77,7 +80,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import io.mockk.every
+import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
+import okio.Path.Companion.toOkioPath
+import app.cash.sqldelight.db.QueryResult
+import java.nio.file.Files
 import java.io.File
 import java.security.KeyFactory
 import java.security.interfaces.ECPrivateKey
@@ -657,4 +665,54 @@ class ScratchRustFixtureGenTest {
             File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
             println("wrote pake fixtures to $out")
         }
+    // ---- schema fixture (separate output: crates/crosspaste-storage/tests/fixtures/kotlin_schema.json) ----
+
+    @Test
+    fun generateSchema() {
+        val out = System.getenv("CROSSPASTE_SCHEMA_FIXTURE_OUT") ?: return
+        val dbPath = Files.createTempDirectory("crosspaste-schema").resolve("crosspaste.db")
+        val userDataPathProvider = mockk<UserDataPathProvider>()
+        every { userDataPathProvider.resolve("crosspaste.db", AppFileType.DATA) } returns dbPath.toOkioPath()
+        val factory = DesktopDriverFactory(userDataPathProvider)
+        val driver = factory.createDriver()
+        try {
+            val userVersion =
+                driver
+                    .executeQuery(null, "PRAGMA user_version", { c ->
+                        c.next()
+                        QueryResult.Value(c.getLong(0)!!)
+                    }, 0)
+                    .value
+            val objects =
+                driver
+                    .executeQuery(
+                        null,
+                        "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid",
+                        { c ->
+                            val rows = mutableListOf<JsonObject>()
+                            while (c.next().value) {
+                                rows +=
+                                    buildJsonObject {
+                                        put("type", c.getString(0))
+                                        put("name", c.getString(1))
+                                        put("tblName", c.getString(2))
+                                        put("sql", c.getString(3))
+                                    }
+                            }
+                            QueryResult.Value(rows)
+                        },
+                        0,
+                    ).value
+            val root =
+                buildJsonObject {
+                    put("userVersion", userVersion)
+                    put("sqliteMaster", JsonArray(objects))
+                }
+            val pretty = Json { prettyPrint = true }
+            File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+            println("wrote ${objects.size} schema objects to $out")
+        } finally {
+            factory.closeDriver()
+        }
+    }
 }
