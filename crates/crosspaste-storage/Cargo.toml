@@ -10,6 +10,8 @@ description = "CrossPaste database: the legacy Kotlin schema, its migrations, an
 [dependencies]
 # `bundled`: one SQLite build on every platform, with FTS5 (the paste search index needs it).
 rusqlite = { version = "0.42", features = ["bundled"] }
+crosspaste-core = { path = "../crosspaste-core" }
+tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

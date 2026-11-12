@@ -245,3 +245,20 @@ fn url_create_trims_like_kotlin() {
     let with_nel = format!("\u{85}{}\u{85}", expected.url);
     assert_eq!(create::url(vec![], &with_nel, None).url, with_nel);
 }
+
+/// Search index words for non-CJK text match Kotlin's ICU4J segmentation. CJK and Hangul
+/// differ by design (see "Known, intentional divergences" in `docs/REWRITE.md`).
+#[test]
+fn search_terms_and_content_match_kotlin() {
+    use crosspaste_core::paste::search_content::{create_search_content, create_search_terms};
+    for case in cases("searchTerms") {
+        let input = str_of(case, "input");
+        let terms: Vec<String> = serde_json::from_value(case["terms"].clone()).unwrap();
+        assert_eq!(create_search_terms(input), terms, "terms of {input:?}");
+        assert_eq!(
+            create_search_content(Some("Source App"), [input]),
+            str_of(case, "content"),
+            "content of {input:?}"
+        );
+    }
+}

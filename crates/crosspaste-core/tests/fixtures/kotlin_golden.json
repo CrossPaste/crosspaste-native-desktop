@@ -821,5 +821,156 @@
                 "4": "dEFkZHJlc3MiOiJmZTgwOjoxIiwibGFzdFNlZW4iOjB9XSwicG9ydCI6MTMxMjl9fQ=="
             }
         }
+    ],
+    "searchTerms": [
+        {
+            "input": "Hello, world! hello",
+            "terms": [
+                "Hello",
+                "world",
+                "hello"
+            ],
+            "content": "Source App Hello world hello"
+        },
+        {
+            "input": "mail foo@bar.com today",
+            "terms": [
+                "mail",
+                "foo",
+                "bar.com",
+                "today"
+            ],
+            "content": "Source App mail foo bar.com today"
+        },
+        {
+            "input": "https://example.com/path?q=1&r=two#frag",
+            "terms": [
+                "https",
+                "example.com",
+                "path",
+                "q",
+                "1",
+                "r",
+                "two",
+                "frag"
+            ],
+            "content": "Source App https example.com path q 1 r two frag"
+        },
+        {
+            "input": "version 2.1.0.2271 costs $3.14 or 1,000.50",
+            "terms": [
+                "version",
+                "2.1.0.2271",
+                "costs",
+                "3.14",
+                "or",
+                "1,000.50"
+            ],
+            "content": "Source App version 2.1.0.2271 costs 3.14 or 1,000.50"
+        },
+        {
+            "input": "don't stop c++ a-b say\"hi\" snake_case camelCase",
+            "terms": [
+                "don't",
+                "stop",
+                "c",
+                "a",
+                "b",
+                "say",
+                "hi",
+                "snake_case",
+                "camelCase"
+            ],
+            "content": "Source App don't stop c a b say hi snake_case camelCase"
+        },
+        {
+            "input": "  leading\ttabs\nand\r\nnewlines  ",
+            "terms": [
+                "leading",
+                "tabs",
+                "and",
+                "newlines"
+            ],
+            "content": "Source App leading tabs and newlines"
+        },
+        {
+            "input": "emoji 😀 rocket🚀 ok",
+            "terms": [
+                "emoji",
+                "rocket",
+                "ok"
+            ],
+            "content": "Source App emoji rocket ok"
+        },
+        {
+            "input": "superscript x² and ½ and Ⅻ",
+            "terms": [
+                "superscript",
+                "x",
+                "and"
+            ],
+            "content": "Source App superscript x and"
+        },
+        {
+            "input": "Straße ÉCOLE naïve café",
+            "terms": [
+                "Straße",
+                "ÉCOLE",
+                "naïve",
+                "café"
+            ],
+            "content": "Source App Straße ÉCOLE naïve café"
+        },
+        {
+            "input": "Привет мир Γειά σου",
+            "terms": [
+                "Привет",
+                "мир",
+                "Γειά",
+                "σου"
+            ],
+            "content": "Source App Привет мир Γειά σου"
+        },
+        {
+            "input": "مرحبا بالعالم שלום",
+            "terms": [
+                "مرحبا",
+                "بالعالم",
+                "שלום"
+            ],
+            "content": "Source App مرحبا بالعالم שלום"
+        },
+        {
+            "input": "/Users/geekcat/crosspaste/release-2.1.0.zip",
+            "terms": [
+                "Users",
+                "geekcat",
+                "crosspaste",
+                "release",
+                "2.1.0",
+                "zip"
+            ],
+            "content": "Source App Users geekcat crosspaste release 2.1.0 zip"
+        },
+        {
+            "input": "#tag @mention 100% ~tilde",
+            "terms": [
+                "tag",
+                "mention",
+                "100",
+                "tilde"
+            ],
+            "content": "Source App tag mention 100 tilde"
+        },
+        {
+            "input": "",
+            "terms": [],
+            "content": "Source App"
+        },
+        {
+            "input": "...!!!",
+            "terms": [],
+            "content": "Source App"
+        }
     ]
 }
