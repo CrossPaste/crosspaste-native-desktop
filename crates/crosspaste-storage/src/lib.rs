@@ -6,6 +6,7 @@ pub mod database;
 pub mod paste;
 pub mod schema;
 pub mod secure;
+pub mod task;
 
 pub use database::{DB_NAME, Database};
 pub use rusqlite::Error;

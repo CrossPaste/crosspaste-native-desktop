@@ -2,9 +2,11 @@
 //! interfaces, which have no other implementation.
 //!
 //! Ported so far: reading, creating, and editing rows, the list and search queries, the size
-//! and cleanup lookups, and the state and time updates. Still in Kotlin only:
-//! - deleting rows (`markDelete*`, `cutPasteData`, `deletePasteData`, `markDeleteByCleanTime`):
-//!   they queue tasks and clear files;
+//! and cleanup lookups, the state and time updates, and marking rows deleted (`markDelete*`,
+//! `cutPasteData`, `markDeleteByCleanTime`). Those queue tasks in the same transaction; Kotlin
+//! submits them to the task executor, and until that is ported they return the task ids. Still
+//! in Kotlin only:
+//! - `deletePasteData`, which also clears the paste's files (needs `UserDataPathProvider`);
 //! - the pull cursors and pending receives, export, and `getPasteResourceInfo`.
 //!
 //! The `Flow` variants (`getPasteDataFlow`, `searchPasteDataFlow`,
@@ -19,13 +21,17 @@ use crosspaste_core::paste::{
 };
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension, Result, Row, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
+use crate::task::TaskBuilder;
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
+
+/// Kotlin `markDeleteBatchNum`: rows marked deleted per transaction.
+const MARK_DELETE_BATCH_NUM: i64 = 50;
 
 /// The `WHERE` filters shared by `simpleSearch`, `simpleSearchAsc`, and `complexSearch`.
 const SEARCH_FILTERS: &str = "CASE WHEN :appInstanceId IS NOT NULL
@@ -450,6 +456,115 @@ LIMIT :limit",
         Ok(())
     }
 
+    /// Kotlin `markAllDeleteExceptTagged`: marks every untagged row deleted, in batches.
+    /// Returns the queued delete tasks.
+    pub fn mark_all_delete_except_tagged(&self) -> Result<Vec<i64>> {
+        self.batch_mark_delete(
+            "SELECT id FROM PasteDataEntity
+WHERE pasteState != -1
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+ORDER BY createTime DESC
+LIMIT ?1",
+            params![MARK_DELETE_BATCH_NUM],
+        )
+    }
+
+    /// Kotlin `markDeleteByCleanTime`: marks deleted, in batches, the untagged loaded rows
+    /// created before `clean_time` (of `paste_type` only, if given). Rows still loading are
+    /// left alone: deleting one mid-receive orphans the files written after it. Returns the
+    /// queued delete tasks.
+    pub fn mark_delete_by_clean_time(
+        &self,
+        clean_time: i64,
+        paste_type: Option<i32>,
+    ) -> Result<Vec<i64>> {
+        self.batch_mark_delete(
+            "SELECT id
+FROM PasteDataEntity
+WHERE createTime < ?1
+  AND pasteState = 1
+  AND (?2 IS NULL OR pasteType = ?2)
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+ORDER BY createTime ASC
+LIMIT ?3",
+            params![clean_time, paste_type, MARK_DELETE_BATCH_NUM],
+        )
+    }
+
+    /// Kotlin `batchMarkDelete`: one transaction per batch of ids `query` selects, until it
+    /// selects none. The query must not select rows already marked deleted.
+    fn batch_mark_delete(
+        &self,
+        query: &str,
+        params: impl rusqlite::Params + Copy,
+    ) -> Result<Vec<i64>> {
+        let mut task_ids = Vec::new();
+        loop {
+            let mut conn = self.database.connection();
+            let tx = immediate(&mut conn)?;
+            let ids: Vec<i64> = tx
+                .prepare(query)?
+                .query_map(params, |row| row.get(0))?
+                .collect::<Result<_>>()?;
+            if ids.is_empty() {
+                return Ok(task_ids);
+            }
+            settle_deleted_receipts(&tx, &ids)?;
+            mark_delete_paste_data(&tx, &ids)?;
+            let mut builder = TaskBuilder::new(&tx);
+            builder.add_delete_paste_tasks(&ids)?;
+            task_ids.extend(builder.into_tasks());
+            tx.commit()?;
+        }
+    }
+
+    /// Kotlin `markDeletePasteData`: the user deleted the row. It is marked deleted, a receive
+    /// it was the landing row of is settled (so the remote paste is not pulled again), and its
+    /// delete task is queued. Returns the queued task.
+    pub fn mark_delete_paste_data(&self, id: i64) -> Result<Vec<i64>> {
+        self.mark_delete(id, true)
+    }
+
+    /// Kotlin `markDeleteFailedReceive`: as `mark_delete_paste_data`, but the pending receive
+    /// stays, so a failed receive may be retried.
+    pub fn mark_delete_failed_receive(&self, id: i64) -> Result<Vec<i64>> {
+        self.mark_delete(id, false)
+    }
+
+    fn mark_delete(&self, id: i64, settle_receipt: bool) -> Result<Vec<i64>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        if settle_receipt {
+            settle_deleted_receipts(&tx, &[id])?;
+        }
+        mark_delete_paste_data(&tx, &[id])?;
+        let mut builder = TaskBuilder::new(&tx);
+        builder.add_delete_paste_tasks(&[id])?;
+        let task_ids = builder.into_tasks();
+        tx.commit()?;
+        Ok(task_ids)
+    }
+
+    /// Kotlin `cutPasteData`: as `mark_delete_paste_data`, but the delete runs only after
+    /// `delay_millis`. Returns the queued task.
+    pub fn cut_paste_data(&self, id: i64, delay_millis: i64) -> Result<Vec<i64>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        settle_deleted_receipts(&tx, &[id])?;
+        mark_delete_paste_data(&tx, &[id])?;
+        let mut builder = TaskBuilder::new(&tx);
+        builder.add_delayed_delete_paste_task(id, delay_millis)?;
+        let task_ids = builder.into_tasks();
+        tx.commit()?;
+        Ok(task_ids)
+    }
+
     /// Kotlin `searchPasteData`. Without search terms the list walks the `createTime` index
     /// (`simpleSearch` / `simpleSearchAsc`); with terms the FTS index drives the query
     /// (`complexSearch`).
@@ -574,6 +689,43 @@ LIMIT :number"
     }
 }
 
+/// Kotlin `markDeletePasteData` (the query).
+fn mark_delete_paste_data(conn: &Connection, ids: &[i64]) -> Result<()> {
+    let sql = format!(
+        "UPDATE PasteDataEntity\nSET pasteState = -1\nWHERE id IN {}",
+        in_list(1, ids.len())
+    );
+    conn.execute(&sql, params_from_iter(ids))?;
+    Ok(())
+}
+
+/// Kotlin `settleDeletedReceipts`: a deleted row that was the landing row of a pending receive
+/// completes that receive and moves the device's remote cursor past it, so the paste is not
+/// pulled again.
+fn settle_deleted_receipts(conn: &Connection, ids: &[i64]) -> Result<()> {
+    let sql = format!(
+        "SELECT appInstanceId, remotePasteId FROM PastePendingReceiveEntity WHERE localPasteId IN {}",
+        in_list(1, ids.len())
+    );
+    let receipts: Vec<(String, i64)> = conn
+        .prepare(&sql)?
+        .query_map(params_from_iter(ids), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_>>()?;
+    for (app_instance_id, remote_paste_id) in receipts {
+        conn.execute(
+            "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, ?)
+ON CONFLICT(appInstanceId) DO UPDATE SET
+    remotePasteId = MAX(PasteRemoteCursorEntity.remotePasteId, excluded.remotePasteId)",
+            params![app_instance_id, remote_paste_id],
+        )?;
+        conn.execute(
+            "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
+            params![app_instance_id, remote_paste_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// The search text a new or moved row gets: the source app and the appear item's words.
 fn search_content(paste_data: &PasteData) -> String {
     let item_content = paste_data
@@ -657,6 +809,7 @@ mod tests {
     use super::test_support::{insert, insert_text, text_paste};
     use super::*;
     use crate::paste::SqlPasteTagDao;
+    use crate::task::{PasteTask, PasteTaskExtraInfo, SqlTaskDao, task_status, task_type};
 
     struct Fixture {
         database: Arc<Database>,
@@ -969,13 +1122,19 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_tag_unlinks_its_pastes_from_the_tagged_size() {
+    fn deleting_a_tag_unlinks_its_pastes_so_cleanup_can_reclaim_them() {
         let f = fixture();
-        let id = f.insert_text("hello world");
+        let paste = text_paste("hello world");
+        let id = f.insert(paste.clone());
         let tag = f.tags.create_paste_tag("to_delete", 0xFF0000).unwrap();
         f.tags.switch_pin_paste_tag(id, tag).unwrap();
         f.tags.delete_paste_tag(tag).unwrap();
         assert_eq!(f.dao.get_size(false).unwrap(), 0);
+
+        f.dao
+            .mark_delete_by_clean_time(paste.create_time + 1, None)
+            .unwrap();
+        assert_eq!(f.dao.get_no_delete_paste_data(id).unwrap(), None);
     }
 
     #[test]
@@ -1472,5 +1631,231 @@ mod tests {
                 )
                 .unwrap()
         );
+    }
+
+    // --- Marking rows deleted ---
+
+    fn task(f: &Fixture, task_id: i64) -> PasteTask {
+        SqlTaskDao::new(f.database.clone())
+            .get_task(task_id)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn reserve_receive(f: &Fixture, app_instance_id: &str, remote_id: i64, local_id: i64) {
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId) VALUES (?, ?, ?)",
+                params![app_instance_id, remote_id, local_id],
+            )
+            .unwrap();
+    }
+
+    fn pending_receives(f: &Fixture) -> Vec<(String, i64)> {
+        let conn = f.database.connection();
+        let mut statement = conn
+            .prepare("SELECT appInstanceId, remotePasteId FROM PastePendingReceiveEntity ORDER BY remotePasteId")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap()
+    }
+
+    fn remote_cursor(f: &Fixture, app_instance_id: &str) -> Option<i64> {
+        f.database
+            .connection()
+            .query_row(
+                "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
+                [app_instance_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    #[test]
+    fn mark_delete_marks_the_row_and_queues_its_delete_task() {
+        let f = fixture();
+        let id = f.insert_text("hello world");
+        assert!(f.dao.get_no_delete_paste_data(id).unwrap().is_some());
+
+        let task_ids = f.dao.mark_delete_paste_data(id).unwrap();
+
+        assert_eq!(f.dao.get_no_delete_paste_data(id).unwrap(), None);
+        let deleted = f.dao.get_delete_paste_data(id).unwrap().unwrap();
+        assert_eq!(deleted.paste_state, paste_state::DELETED);
+        let [task_id] = task_ids[..] else {
+            panic!("one task expected: {task_ids:?}");
+        };
+        let task = task(&f, task_id);
+        assert_eq!(task.paste_data_id, Some(id));
+        assert_eq!(task.task_type, task_type::DELETE_PASTE_TASK);
+        assert_eq!(task.status, task_status::PREPARING);
+        assert_eq!(
+            task.extra_info,
+            r#"{"type":"base","executionHistories":[]}"#
+        );
+    }
+
+    #[test]
+    fn mark_delete_settles_the_receive_the_row_landed_but_a_failed_receive_does_not() {
+        let f = fixture();
+        let deleted = f.insert_text("deleted by the user");
+        let failed = f.insert_text("failed receive");
+        reserve_receive(&f, "remote", 7, deleted);
+        reserve_receive(&f, "remote", 9, failed);
+
+        let task_ids = f.dao.mark_delete_failed_receive(failed).unwrap();
+        let [task_id] = task_ids[..] else {
+            panic!("one task expected: {task_ids:?}");
+        };
+        let task = task(&f, task_id);
+        assert_eq!(task.paste_data_id, Some(failed));
+        assert_eq!(task.task_type, task_type::DELETE_PASTE_TASK);
+        assert_eq!(remote_cursor(&f, "remote"), None);
+        assert_eq!(pending_receives(&f).len(), 2);
+
+        f.dao.mark_delete_paste_data(deleted).unwrap();
+        assert_eq!(remote_cursor(&f, "remote"), Some(7));
+        assert_eq!(pending_receives(&f), [("remote".to_string(), 9)]);
+        assert!(f.dao.get_delete_paste_data(failed).unwrap().is_some());
+    }
+
+    #[test]
+    fn settling_never_moves_a_remote_cursor_backwards() {
+        let f = fixture();
+        f.database
+            .connection()
+            .execute(
+                "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES ('remote', 20)",
+                [],
+            )
+            .unwrap();
+        let id = f.insert_text("old receive");
+        reserve_receive(&f, "remote", 5, id);
+
+        f.dao.mark_delete_paste_data(id).unwrap();
+
+        assert_eq!(remote_cursor(&f, "remote"), Some(20));
+        assert!(pending_receives(&f).is_empty());
+    }
+
+    #[test]
+    fn cut_queues_a_delayed_delete() {
+        let f = fixture();
+        let id = f.insert_text("cut me");
+        let before = now_epoch_millis();
+
+        let task_ids = f.dao.cut_paste_data(id, 60_000).unwrap();
+
+        assert!(f.dao.get_delete_paste_data(id).unwrap().is_some());
+        let [task_id] = task_ids[..] else {
+            panic!("one task expected: {task_ids:?}");
+        };
+        let task = task(&f, task_id);
+        assert_eq!(task.paste_data_id, Some(id));
+        assert_eq!(task.task_type, task_type::DELAYED_DELETE_PASTE_TASK);
+        let PasteTaskExtraInfo::DelayedDelete(info) =
+            PasteTaskExtraInfo::from_json(&task.extra_info).unwrap()
+        else {
+            panic!("delayed delete expected: {}", task.extra_info);
+        };
+        assert!(info.execute_after >= before + 60_000);
+        assert!(info.execute_after <= now_epoch_millis() + 60_000);
+    }
+
+    #[test]
+    fn mark_all_except_tagged_spans_batches_and_keeps_tagged_rows() {
+        let f = fixture();
+        let ids: Vec<i64> = (0..MARK_DELETE_BATCH_NUM + 3)
+            .map(|i| f.insert_text(&format!("paste {i}")))
+            .collect();
+        let tagged = ids[10];
+        let tag = f.tags.create_paste_tag("keep", 0).unwrap();
+        f.tags.switch_pin_paste_tag(tagged, tag).unwrap();
+
+        let task_ids = f.dao.mark_all_delete_except_tagged().unwrap();
+
+        assert_eq!(task_ids.len(), ids.len() - 1);
+        assert_eq!(f.dao.get_active_count().unwrap(), 1);
+        assert!(f.dao.get_no_delete_paste_data(tagged).unwrap().is_some());
+        let mut task_paste_ids: Vec<i64> = task_ids
+            .iter()
+            .map(|&t| task(&f, t).paste_data_id.unwrap())
+            .collect();
+        task_paste_ids.sort_unstable();
+        let mut expected: Vec<i64> = ids.iter().copied().filter(|&id| id != tagged).collect();
+        expected.sort_unstable();
+        assert_eq!(task_paste_ids, expected);
+    }
+
+    /// Clearing the history ends the downloads of the rows it deletes (Kotlin
+    /// `PastePullCursorManagerTest`, "clear history terminates pending downloads").
+    #[test]
+    fn mark_all_except_tagged_settles_the_receives_of_every_batch() {
+        let f = fixture();
+        let ids: Vec<i64> = (0..MARK_DELETE_BATCH_NUM + 3)
+            .map(|i| f.insert_text(&format!("paste {i}")))
+            .collect();
+        // 53 rows take two batches; receives sit on the first and last rows inserted.
+        reserve_receive(&f, "remote", 100, ids[0]);
+        reserve_receive(&f, "remote", 300, ids[ids.len() - 1]);
+        reserve_receive(&f, "other", 5, ids[1]);
+        let tagged = ids[2];
+        reserve_receive(&f, "remote", 400, tagged);
+        let tag = f.tags.create_paste_tag("keep", 0).unwrap();
+        f.tags.switch_pin_paste_tag(tagged, tag).unwrap();
+
+        f.dao.mark_all_delete_except_tagged().unwrap();
+
+        assert_eq!(remote_cursor(&f, "remote"), Some(300));
+        assert_eq!(remote_cursor(&f, "other"), Some(5));
+        assert_eq!(pending_receives(&f), [("remote".to_string(), 400)]);
+    }
+
+    #[test]
+    fn cleanup_by_time_leaves_rows_that_are_still_loading() {
+        let f = fixture();
+        let loaded = f.insert_text("loaded");
+        let loading = f.insert_with_state("loading", paste_state::LOADING);
+
+        f.dao
+            .mark_delete_by_clean_time(now_epoch_millis() + 1_000, None)
+            .unwrap();
+
+        assert_eq!(f.dao.get_no_delete_paste_data(loaded).unwrap(), None);
+        assert!(f.dao.get_loading_paste_data(loading).unwrap().is_some());
+    }
+
+    #[test]
+    fn cleanup_by_time_respects_the_time_the_type_and_tags() {
+        let f = fixture();
+        let old = f.insert_at("old", 1_000);
+        let new = f.insert_at("new", 3_000);
+        let old_url = f.insert(PasteData {
+            paste_type: PasteType::URL.code,
+            create_time: 1_000,
+            ..text_paste("old url")
+        });
+        let old_tagged = f.insert_at("old tagged", 1_000);
+        let tag = f.tags.create_paste_tag("keep", 0).unwrap();
+        f.tags.switch_pin_paste_tag(old_tagged, tag).unwrap();
+
+        let task_ids = f
+            .dao
+            .mark_delete_by_clean_time(2_000, Some(PasteType::TEXT.code))
+            .unwrap();
+        assert_eq!(task_ids.len(), 1);
+        assert_eq!(f.dao.get_no_delete_paste_data(old).unwrap(), None);
+        for kept in [new, old_url, old_tagged] {
+            assert!(f.dao.get_no_delete_paste_data(kept).unwrap().is_some());
+        }
+
+        f.dao.mark_delete_by_clean_time(2_000, None).unwrap();
+        assert_eq!(f.dao.get_no_delete_paste_data(old_url).unwrap(), None);
+        assert!(f.dao.get_no_delete_paste_data(new).unwrap().is_some());
     }
 }
