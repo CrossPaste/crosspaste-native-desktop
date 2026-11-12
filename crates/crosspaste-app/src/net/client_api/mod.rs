@@ -6,6 +6,7 @@
 //! `DecryptFail` come with the encrypted sync requests.
 
 pub mod pairing_v3;
+pub mod sync;
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::fail::FailResponse;
@@ -89,13 +90,25 @@ async fn discard_body(response: Response) {
 /// Kotlin `safeApiCall`'s exception mapping.
 fn classify(error: reqwest::Error) -> ClientApiError {
     if error.is_timeout() {
-        tracing::warn!("request timeout: {error}");
+        tracing::warn!("request timeout: {}", error_chain(&error));
         ClientApiError::RequestTimeout
     } else if error.is_connect() {
-        tracing::error!("request error: {error}");
+        tracing::error!("request error: {}", error_chain(&error));
         ClientApiError::ConnectionRefused
     } else {
-        tracing::error!("request error: {error}");
+        tracing::error!("request error: {}", error_chain(&error));
         ClientApiError::UnknownError
     }
+}
+
+/// The error and its causes: reqwest's own message hides why a request failed.
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut chain = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        chain.push_str(": ");
+        chain.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    chain
 }

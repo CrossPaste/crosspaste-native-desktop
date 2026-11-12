@@ -48,4 +48,12 @@ impl PasteClient {
             .send()
             .await
     }
+
+    pub async fn get(&self, url: &str) -> reqwest::Result<reqwest::Response> {
+        self.client
+            .get(url)
+            .header(HEADER_APP_INSTANCE_ID, &self.app_instance_id)
+            .send()
+            .await
+    }
 }

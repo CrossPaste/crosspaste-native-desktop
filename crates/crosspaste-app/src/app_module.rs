@@ -12,6 +12,7 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+use crate::net::client_api::sync::SyncClientApi;
 use crate::net::paste_client::PasteClient;
 use crate::net::server::{PasteServer, server_module};
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
@@ -22,8 +23,10 @@ use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
 use crate::secure::{MemorySecureIo, SecureStore};
 
-/// The services this run created. The paste server's routes hold the pairing services.
+/// The services this run created.
 pub struct AppModule {
+    pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
+    pub sync_client_api: SyncClientApi,
     paste_server: PasteServer,
 }
 
@@ -42,7 +45,8 @@ impl AppModule {
 
         // Network module: client
         let paste_client = Arc::new(PasteClient::new(app_info.app_instance_id.clone()));
-        let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client));
+        let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
+        let sync_client_api = SyncClientApi::new(paste_client);
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -62,10 +66,16 @@ impl AppModule {
         ));
 
         // Network module: server
-        let paste_server =
-            PasteServer::new(bootstrap.port, server_module(pairing_protocol_v3_service));
+        let paste_server = PasteServer::new(
+            bootstrap.port,
+            server_module(pairing_protocol_v3_service.clone()),
+        );
 
-        Self { paste_server }
+        Self {
+            pairing_protocol_v3_service,
+            sync_client_api,
+            paste_server,
+        }
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
