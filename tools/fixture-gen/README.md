@@ -5,4 +5,5 @@
 - `generate` writes `crates/crosspaste-core/tests/fixtures/kotlin_golden.json` (`CROSSPASTE_FIXTURE_OUT`), including the `searchTerms` cases.
 - `generateCrypto` writes `crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json` (`CROSSPASTE_CRYPTO_FIXTURE_OUT`). Keys and IVs are random, so every run changes the whole file.
 - `generateSchema` writes `crates/crosspaste-storage/tests/fixtures/kotlin_schema.json` (`CROSSPASTE_SCHEMA_FIXTURE_OUT`): `sqlite_master` and `user_version` of a new Kotlin database.
+- `generateTask` writes `crates/crosspaste-storage/tests/fixtures/kotlin_task_golden.json` (`CROSSPASTE_TASK_FIXTURE_OUT`): task extra infos as `SqlTaskDao` stores them.
 - `checkDevDatabase` is not a fixture: it runs the Kotlin paste and tag DAOs on a copy of a real database (`CROSSPASTE_DEV_DB`, `CROSSPASTE_DEV_APP_INSTANCE_ID`) and writes the results to `CROSSPASTE_DEV_DB_CHECK_OUT`, outside the repository, for `crates/crosspaste-storage/tests/dev_database.rs` to compare.
