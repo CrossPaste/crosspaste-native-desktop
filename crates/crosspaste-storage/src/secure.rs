@@ -103,6 +103,25 @@ mod tests {
         );
     }
 
+    /// What the database is for: a key saved by one run is read by the next, so a restart
+    /// does not forget a paired peer.
+    #[test]
+    fn keys_survive_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::DB_NAME);
+        {
+            let dao = SqlSecureDao::new(Arc::new(Database::open(&path).unwrap()));
+            dao.save_crypt_public_key("peer", &[7; 91]).unwrap();
+        }
+
+        let dao = SqlSecureDao::new(Arc::new(Database::open(&path).unwrap()));
+        assert!(dao.exist_crypt_public_key("peer").unwrap());
+        assert_eq!(
+            dao.serialized_public_key("peer").unwrap(),
+            Some(vec![7; 91])
+        );
+    }
+
     #[test]
     fn exists_only_after_save() {
         let dao = dao();

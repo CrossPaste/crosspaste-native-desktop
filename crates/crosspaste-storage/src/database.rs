@@ -146,6 +146,63 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// A database left by an older Kotlin build (version 6 here, so `6.sqm` and `7.sqm` are
+    /// pending) is migrated on open, and the rows it already holds survive.
+    #[test]
+    fn opening_an_older_database_runs_the_pending_migrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_NAME);
+        {
+            let db = Database::open(&path).unwrap();
+            db.connection()
+                .execute_batch(
+                    "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('kept', 1, 2);
+                     DROP INDEX IdxPasteDataInstanceStateId;
+                     DROP TABLE PastePendingReceiveEntity;
+                     DROP TABLE PasteRemoteCursorEntity;
+                     DROP TABLE PluginStateEntity;
+                     PRAGMA user_version = 6;",
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        let conn = db.connection();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        let tag: String = conn
+            .query_row("SELECT name FROM TagEntity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tag, "kept");
+        // The objects of 6.sqm and 7.sqm exist again.
+        conn.execute(
+            "INSERT INTO PluginStateEntity(id, version, enabled, source, installedAt) \
+             VALUES ('p', '1', 0, 'local', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES ('a', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId) \
+             VALUES ('a', 1, NULL)",
+            [],
+        )
+        .unwrap();
+        let _: String = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE name = 'IdxPasteDataInstanceStateId'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    }
+
     /// A read-then-write transaction must take the write lock up front: with SQLite's default
     /// DEFERRED begin, a commit from another connection between the read and the write fails
     /// the write with `SQLITE_BUSY_SNAPSHOT`, which `busy_timeout` does not retry.
