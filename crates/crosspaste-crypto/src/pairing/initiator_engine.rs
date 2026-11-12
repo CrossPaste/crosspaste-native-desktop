@@ -43,6 +43,7 @@ use super::{
 };
 use crate::SecureKeyPair;
 use crate::key_pair::decode_public_key;
+use crate::random_bytes;
 use crate::signature::{sign_data, verify_data};
 
 /// Frozen as empty until the first capability negotiation ships (matches the desktop service).
@@ -478,12 +479,6 @@ fn take_utf16(s: &str, max: usize) -> &str {
         }
     }
     s
-}
-
-fn random_bytes(len: usize) -> Vec<u8> {
-    let mut bytes = vec![0; len];
-    getrandom::fill(&mut bytes).expect("system random source is available");
-    bytes
 }
 
 #[cfg(test)]

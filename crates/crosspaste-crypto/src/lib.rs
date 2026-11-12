@@ -20,6 +20,14 @@ pub use message::SecureMessageProcessor;
 
 use std::fmt;
 
+/// `len` bytes from the system random source. Panics if the OS has none, like every other
+/// random draw in this crate (Kotlin throws there too).
+pub fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    getrandom::fill(&mut bytes).expect("system random source is available");
+    bytes
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// A length-prefixed segment of a key container is missing or overruns the input.

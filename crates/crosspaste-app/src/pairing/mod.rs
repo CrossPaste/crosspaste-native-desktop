@@ -2,6 +2,7 @@
 //! The protocol primitives and the initiator engine live in `crosspaste_crypto::pairing`.
 
 pub mod acceptance_window;
+pub mod protocol_service;
 pub mod rate_limiter;
 pub mod receipt_cache;
 pub mod session;

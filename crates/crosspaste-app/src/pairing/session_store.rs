@@ -180,6 +180,11 @@ impl PairingSessionStore {
             .map(|slot| slot.session.clone())
     }
 
+    /// True when the store holds no session card, active or terminal.
+    pub fn is_empty(&self) -> bool {
+        self.lock().sessions.is_empty()
+    }
+
     pub fn active_sessions(&self) -> Vec<PairingSession> {
         let mut active: Vec<_> = self
             .lock()
