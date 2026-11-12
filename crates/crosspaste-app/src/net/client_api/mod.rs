@@ -6,6 +6,7 @@
 //! `DecryptFail` come with the encrypted sync requests.
 
 pub mod pairing_v3;
+pub mod sync;
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::fail::FailResponse;

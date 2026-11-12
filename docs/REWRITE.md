@@ -108,7 +108,9 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `shared/.../exception/StandardErrorCode.kt` (with `ErrorType`) | `crosspaste-core::exception` | ✅ |
 | `app/.../net/clientapi/ClientApiResult.kt` (`request`, `safeApiCall`; `SuccessResult` → `Ok`, the rest → `ClientApiError`) | `crosspaste-app::net::client_api` | 🚧 (`EncryptFail`/`DecryptFail` come with the encrypted sync requests; the platform `ExceptionHandler` is replaced by reqwest's own timeout/connect classification) |
 | `app/.../net/clientapi/PairingV3Transport.kt`, `PairingV3ClientApi.kt` | `crosspaste-app::net::client_api::pairing_v3` | ✅ (commit without the sync-info header, see divergences) |
-| `app/.../net/PasteClient.kt` | `crosspaste-app::net::paste_client` (reqwest, no TLS, no proxy) | 🚧 (JSON `post` only; encrypt/decrypt plugins, `postBinary`, `get` come with sync) |
+| `app/.../net/PasteClient.kt` | `crosspaste-app::net::paste_client` (reqwest, no TLS, no proxy) | 🚧 (JSON `post` and `get`; encrypt/decrypt plugins and `postBinary` come with sync) |
+| `app/.../net/clientapi/SyncClientApi.kt` | `crosspaste-app::net::client_api::sync` | 🚧 (`syncInfo`, `showPairingCode`) |
+| `app/.../ui/devices/PairingV3UiController.kt` (initiator flow), `cli/CliPairingService.kt` | `crosspaste-app::pair_command` (`crosspaste pair <host>[:port]`) | interim: a development command to check pairing against a Kotlin desktop; replaced by the UI and the CLI port |
 | `app/.../utils/HostAndPort.kt`, `RequestUtils.buildUrl` | `crosspaste-app::net::HostAndPort` | ✅ |
 | `app/.../net/routing/PairingV3Routing.kt` | `crosspaste-app::net::routing::pairing_v3` | ✅ (the v2 pieces and the commit's `trustSyncInfo` are deferred, see divergences) |
 | `app/.../utils/ResponseUtils.kt` (server half: `successResponse`, `failResponse`, `getAppInstanceId`), Ktor JSON `receive` | `crosspaste-app::net::response` (`getAppInstanceId` is the `AppInstanceId` extractor) | 🚧 (binary responses come with pull) |
