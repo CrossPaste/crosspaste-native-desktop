@@ -1,0 +1,362 @@
+//! Ports of Kotlin `DefaultServerModule.installModules` ([`server_module`]) and
+//! `PasteServer` / `DesktopPasteServer` ([`PasteServer`]).
+//!
+//! Only the pairing v3 routes exist so far; the sync, paste, pull, push, and WebSocket routes
+//! and the encrypt/decrypt plugins come with sync (phase 5).
+
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::net::routing::pairing_v3::pairing_v3_routing;
+use crate::pairing::lock;
+use crate::pairing::protocol_service::PairingProtocolV3Service;
+
+/// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
+/// grace period plus timeout).
+const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Every route the paste server serves.
+pub fn server_module(pairing_protocol_v3_service: Arc<PairingProtocolV3Service>) -> Router {
+    Router::new()
+        .merge(pairing_v3_routing(pairing_protocol_v3_service))
+        .layer(middleware::from_fn(log_request))
+}
+
+async fn log_request(request: Request, next: Next) -> Response {
+    tracing::debug!(
+        "Received request: {} {} {:?}",
+        request.method(),
+        request.uri(),
+        request.headers().get(axum::http::header::CONTENT_TYPE)
+    );
+    next.run(request).await
+}
+
+struct Running {
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+pub struct PasteServer {
+    configured_port: i32,
+    router: Router,
+    running: Mutex<Option<Running>>,
+}
+
+impl PasteServer {
+    pub fn new(configured_port: i32, router: Router) -> Self {
+        Self {
+            configured_port,
+            router,
+            running: Mutex::default(),
+        }
+    }
+
+    /// Binds every IPv4 interface on the configured port, or on a random port when that one
+    /// is taken, and serves in the background. Returns the bound port.
+    pub async fn start(&self) -> io::Result<u16> {
+        let configured_port = u16::try_from(self.configured_port).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid server port {}", self.configured_port),
+            )
+        })?;
+        let listener = match bind(configured_port).await {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                tracing::warn!("Port {configured_port} is already in use, retrying on random port");
+                bind(0).await?
+            }
+            result => result?,
+        };
+        let port = listener.local_addr()?.port();
+        let (shutdown, shutdown_signal) = oneshot::channel();
+        let service = self
+            .router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let task = tokio::spawn(async move {
+            let served = axum::serve(listener, service)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_signal.await;
+                })
+                .await;
+            if let Err(e) = served {
+                tracing::error!("paste server failed: {e}");
+            }
+        });
+        let previous = lock(&self.running).replace(Running { shutdown, task });
+        debug_assert!(previous.is_none(), "the paste server was started twice");
+        tracing::info!("Server started at port {port}");
+        Ok(port)
+    }
+
+    /// Stops accepting connections and waits briefly for in-flight requests.
+    pub async fn stop(&self) {
+        let Some(mut running) = lock(&self.running).take() else {
+            return;
+        };
+        let _ = running.shutdown.send(());
+        if tokio::time::timeout(STOP_TIMEOUT, &mut running.task)
+            .await
+            .is_err()
+        {
+            running.task.abort();
+        }
+        tracing::info!("Server stopped");
+    }
+}
+
+async fn bind(port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::dto::pairing_v3::{PairingIntentV3, PairingOfferV3};
+    use crosspaste_core::exception::StandardErrorCode;
+    use crosspaste_core::net::fail::FailResponse;
+    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_crypto::pairing::{PairingV3InitiatorEngine, Spake2PakeProvider};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::net::HostAndPort;
+    use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+    use crate::net::paste_client::PasteClient;
+    use crate::pairing::protocol_service::PairingV3PinResult;
+    use crate::pairing::protocol_service::PairingV3StartResult;
+    use crate::pairing::test_support::{Options, service};
+    use crate::secure::{MemorySecureIo, SecureIo};
+
+    const ACCEPTOR_ID: &str = "acceptor-app";
+    const INITIATOR_ID: &str = "initiator-app";
+
+    fn http_transport(app_instance_id: &str) -> Arc<PairingV3ClientApi> {
+        Arc::new(PairingV3ClientApi::new(Arc::new(PasteClient::new(
+            app_instance_id.into(),
+        ))))
+    }
+
+    /// An acceptor behind a running paste server on a random port.
+    struct Acceptor {
+        server: PasteServer,
+        service: Arc<PairingProtocolV3Service>,
+        secure_io: Arc<MemorySecureIo>,
+        to: HostAndPort,
+    }
+
+    async fn acceptor() -> Acceptor {
+        let (service, secure_io, _) =
+            service(ACCEPTOR_ID, Options::default(), http_transport(ACCEPTOR_ID));
+        let server = PasteServer::new(0, server_module(service.clone()));
+        let port = server.start().await.unwrap();
+        Acceptor {
+            server,
+            service,
+            secure_io,
+            to: HostAndPort::new("127.0.0.1", port),
+        }
+    }
+
+    impl Acceptor {
+        fn displayed_pin(&self) -> String {
+            let cards = self.service.session_store().subscribe_ui_sessions();
+            let card = cards.borrow().iter().find_map(|card| card.pin.clone());
+            card.expect("no PIN on screen")
+        }
+
+        /// Posts `body` as is, with the caller header when given.
+        async fn post(
+            &self,
+            endpoint: &str,
+            caller: Option<&str>,
+            content_type: &str,
+            body: String,
+        ) -> (u16, String) {
+            let mut request = reqwest::Client::new()
+                .post(self.to.url(&format!("sync/pairing/v3/{endpoint}")))
+                .header("content-type", content_type)
+                .body(body);
+            if let Some(caller) = caller {
+                request = request.header("appInstanceId", caller);
+            }
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.text().await.unwrap())
+        }
+
+        async fn post_json(&self, endpoint: &str, body: &Value) -> (u16, String) {
+            self.post(
+                endpoint,
+                Some(INITIATOR_ID),
+                "application/json",
+                body.to_string(),
+            )
+            .await
+        }
+    }
+
+    /// What a refused request receives.
+    fn fail(code: StandardErrorCode) -> (u16, String) {
+        let body = FailResponse {
+            error_code: code.code(),
+            message: code.name().into(),
+        };
+        (400, serde_json::to_string(&body).unwrap())
+    }
+
+    fn signed_intent() -> PairingIntentV3 {
+        let mut engine = PairingV3InitiatorEngine::new(
+            INITIATOR_ID.into(),
+            Arc::new(SecureKeyPair::generate()),
+            Arc::new(Spake2PakeProvider::new()),
+        );
+        engine.create_intent(ACCEPTOR_ID, "Phone").unwrap()
+    }
+
+    #[tokio::test]
+    async fn initiator_pairs_with_the_acceptor_over_http() {
+        let acceptor = acceptor().await;
+        let (initiator, initiator_io, _) = service(
+            INITIATOR_ID,
+            Options::default(),
+            http_transport(INITIATOR_ID),
+        );
+
+        let started = initiator
+            .start_pairing(ACCEPTOR_ID, "Acceptor", &acceptor.to)
+            .await;
+        let PairingV3StartResult::Started { session_id, .. } = started else {
+            panic!("not started: {started:?}");
+        };
+        let result = initiator
+            .submit_pin(&session_id, &acceptor.displayed_pin(), &acceptor.to)
+            .await;
+
+        assert_eq!(
+            result,
+            PairingV3PinResult::Paired {
+                peer_app_instance_id: ACCEPTOR_ID.into()
+            }
+        );
+        assert!(
+            acceptor
+                .secure_io
+                .exist_crypt_public_key(INITIATOR_ID)
+                .unwrap()
+        );
+        assert!(initiator_io.exist_crypt_public_key(ACCEPTOR_ID).unwrap());
+    }
+
+    #[tokio::test]
+    async fn unknown_intent_fields_are_ignored() {
+        let acceptor = acceptor().await;
+        let mut intent = serde_json::to_value(signed_intent()).unwrap();
+        intent["fieldFromTheFuture"] = json!({"nested": [1, 2]});
+
+        let (status, body) = acceptor.post_json("intent", &intent).await;
+        assert_eq!(status, 200, "{body}");
+        let offer: PairingOfferV3 = serde_json::from_str(&body).unwrap();
+        assert_eq!(offer.initiator_app_instance_id, INITIATOR_ID);
+    }
+
+    #[tokio::test]
+    async fn refusals_carry_the_pairing_error_code() {
+        let acceptor = acceptor().await;
+        acceptor.service.acceptance_window().close();
+        let intent = serde_json::to_value(signed_intent()).unwrap();
+        assert_eq!(
+            acceptor.post_json("intent", &intent).await,
+            fail(StandardErrorCode::PAIRING_DISABLED)
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_are_refused_per_endpoint() {
+        let acceptor = acceptor().await;
+        let cases = [
+            ("intent", StandardErrorCode::PAIRING_IDENTITY_INVALID),
+            ("proof", StandardErrorCode::PAIRING_PROOF_INVALID),
+            ("commit", StandardErrorCode::PAIRING_PROOF_INVALID),
+            ("cancel", StandardErrorCode::PAIRING_SESSION_NOT_FOUND),
+        ];
+        for (endpoint, code) in cases {
+            let caller = Some(INITIATOR_ID);
+            let broken = acceptor
+                .post(endpoint, caller, "application/json", "{".into())
+                .await;
+            assert_eq!(broken, fail(code), "{endpoint}");
+            let not_json = acceptor
+                .post(endpoint, caller, "text/plain", "{}".into())
+                .await;
+            assert_eq!(not_json, fail(code), "{endpoint}");
+            let anonymous = acceptor
+                .post(endpoint, None, "application/json", "{}".into())
+                .await;
+            assert_eq!(
+                anonymous,
+                fail(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID),
+                "{endpoint}"
+            );
+        }
+        let unknown = acceptor
+            .post(
+                "nothing",
+                Some(INITIATOR_ID),
+                "application/json",
+                "{}".into(),
+            )
+            .await;
+        assert_eq!(unknown.0, 404);
+    }
+
+    #[tokio::test]
+    async fn cancel_answers_with_an_empty_success() {
+        let acceptor = acceptor().await;
+        let cancel = json!({"sessionId": "AAAAAAAAAAAAAAAAAAAAAA=="});
+        assert_eq!(
+            acceptor.post_json("cancel", &cancel).await,
+            (200, String::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn taken_port_falls_back_to_a_random_one() {
+        let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+        let server = PasteServer::new(i32::from(taken_port), Router::new());
+        let port = server.start().await.unwrap();
+        assert_ne!(port, taken_port);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_port_fails_startup() {
+        let error = PasteServer::new(70_000, Router::new())
+            .start()
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test]
+    async fn stopped_server_refuses_connections() {
+        let acceptor = acceptor().await;
+        acceptor.server.stop().await;
+        let error = reqwest::Client::new()
+            .post(acceptor.to.url("sync/pairing/v3/cancel"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect(), "{error}");
+    }
+}

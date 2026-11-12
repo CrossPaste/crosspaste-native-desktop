@@ -1,5 +1,5 @@
 //! Startup steps that run before any service (Kotlin `CrossPaste.bootstrap` and
-//! `DesktopBootstrap.preClassLoad`): user directory, identity, storage config, data dir, and
+//! `DesktopBootstrap.preClassLoad`): user directory, identity, app config, data dir, and
 //! the device key pair. Kotlin creates the key pair lazily, after the single-instance lock is
 //! acquired; Rust has no lock yet, and the lock must come before this step when it lands.
 
@@ -21,6 +21,8 @@ pub struct Bootstrap {
     pub data_dir: PathBuf,
     pub app_instance_id: String,
     pub secure_key_pair: SecureKeyPair,
+    /// The configured paste server port (`appConfig.json`).
+    pub port: i32,
 }
 
 pub fn bootstrap() -> io::Result<Bootstrap> {
@@ -44,8 +46,8 @@ fn bootstrap_in(
 
     metadata::migrate_app_instance_id_if_needed(&metadata_persist, &config_persist)?;
     let app_instance_id = metadata::load_or_create_app_instance_id(&metadata_persist, create_id)?;
-    let storage_config = config::load_storage_config(&config_persist);
-    let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &storage_config));
+    let app_config = config::load_app_config(&config_persist);
+    let data_dir = paths::data_dir(&paths::storage_root(&user_dir, &app_config));
     create_dir(&data_dir)?;
 
     // The keychain item is named after the appInstanceId, so it must be resolved first.
@@ -59,6 +61,7 @@ fn bootstrap_in(
         data_dir,
         app_instance_id,
         secure_key_pair,
+        port: app_config.port,
     })
 }
 

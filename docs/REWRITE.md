@@ -64,7 +64,7 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | `shared/.../config/AppMetadata.kt`, `AppMetadataRepository.kt`, `app/.../config/DesktopAppMetadataMigration.kt` (`migrateAppInstanceIdIfNeeded`) | `metadata` | ✅ |
 | `DeviceUtils.createAppInstanceId` (desktop) | `device::create_app_instance_id` | ✅ |
 | `app/.../path/DesktopAppPathProvider.kt`, `DesktopUserDataPathProvider.kt`, `UserDataPathProvider.getUserDataPath` | `paths` | ✅ (user dir, storage root, `data` dir only) |
-| `app/.../config/DesktopAppConfig.kt`, `DesktopConfigManager.kt` | `config::StorageConfig` | 🚧 (read-only, `useDefaultStoragePath` and `storagePath` only) |
+| `app/.../config/DesktopAppConfig.kt`, `DesktopConfigManager.kt` | `config::AppConfig` | 🚧 (read-only: `useDefaultStoragePath`, `storagePath`, `port`) |
 
 ### Phase 2: identity and crypto (`crosspaste-crypto`)
 
@@ -101,7 +101,7 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `core/.../pairing/v3/PairingV3.kt` (policy durations and limits) | `crosspaste-app::pairing` (constants) | ✅ |
 | `app/.../pairing/v3/PairingProtocolV3Service.kt` (both roles, rotation and maintenance tasks), `PairingProtocolV3Results.kt` (`PairingV3ServerResult` → `Result<T, PairingV3ErrorCode>`; the initiator result types keep their names) | `crosspaste-app::pairing::protocol_service` | ✅ |
 | `app/.../pairing/v3/PairingV3TelemetryObserver.kt` | — | not ported: the desktop wiring uses the no-op observer |
-| `app/.../pairing/v3/PairingCapabilityFlag.kt` | the `is_pairing_v3_enabled` closure of `PairingProtocolV3Service::new` | 🚧 (the composition module builds it with the pairing server) |
+| `app/.../pairing/v3/PairingCapabilityFlag.kt` | the `is_pairing_v3_enabled` closure that `app_module` passes to `PairingProtocolV3Service::new` | ✅ |
 | `app/.../pairing/v3/PairingVersionCoordinator.kt` | — | ⬜ (with the v2 fallback: it only serializes legacy trust against v3 session creation) |
 | `app/.../pairing/v3/UnavailablePakeProvider.kt` | — | not ported: the Rust SPAKE2 provider is available on every target |
 | `app/.../pairing/v3/PairingV3ErrorMapping.kt` | `crosspaste-app::pairing::error_mapping` | ✅ |
@@ -110,6 +110,12 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `app/.../net/clientapi/PairingV3Transport.kt`, `PairingV3ClientApi.kt` | `crosspaste-app::net::client_api::pairing_v3` | ✅ (commit without the sync-info header, see divergences) |
 | `app/.../net/PasteClient.kt` | `crosspaste-app::net::paste_client` (reqwest, no TLS, no proxy) | 🚧 (JSON `post` only; encrypt/decrypt plugins, `postBinary`, `get` come with sync) |
 | `app/.../utils/HostAndPort.kt`, `RequestUtils.buildUrl` | `crosspaste-app::net::HostAndPort` | ✅ |
+| `app/.../net/routing/PairingV3Routing.kt` | `crosspaste-app::net::routing::pairing_v3` | ✅ (the v2 pieces and the commit's `trustSyncInfo` are deferred, see divergences) |
+| `app/.../utils/ResponseUtils.kt` (server half: `successResponse`, `failResponse`, `getAppInstanceId`), Ktor JSON `receive` | `crosspaste-app::net::response` (`getAppInstanceId` is the `AppInstanceId` extractor) | 🚧 (binary responses come with pull) |
+| `app/.../net/DefaultServerModule.kt` (`installModules`) | `crosspaste-app::net::server::server_module` | 🚧 (pairing v3 routes only; the other routes, the encrypt/decrypt plugins, and WebSockets come with sync) |
+| `app/.../net/PasteServer.kt`, `DesktopPasteServer.kt`, `DesktopServerFactory.kt` | `crosspaste-app::net::server::PasteServer` (axum, IPv4 on every interface like the Ktor CIO connector) | ✅ |
+| `app/.../app/DesktopAppInfoFactory.kt` | `crosspaste-app::app_info_factory` | ✅ (revision is always `Unknown`) |
+| `DesktopModule.kt` and its Koin modules, `CrossPaste.startApplication` / `shutdownAllServices` | `crosspaste-app::app_module::AppModule` | 🚧 (the pairing services and the paste server so far) |
 | `app/.../secure/GeneralSecureStore.kt` (with the single-implementation `SecureStore` interface), `shared/.../db/secure/SecureIO.kt` | `crosspaste-app::secure::{SecureStore, SecureIo, MemorySecureIo}` | 🚧 (in-memory `SecureIo` until the database lands in phase 4; `get_message_processor` comes with sync) |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
@@ -190,6 +196,9 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **A 200 response is decoded as JSON whatever its `Content-Type`.** Kotlin's client fails (`NoTransformationFoundException` → `UnknownError`) when the type is not JSON; Rust fails only when the body does not decode, also as `UnknownError`. Every CrossPaste server answers `application/json`.
 - **A failed DNS lookup is `ConnectionRefused`** (reqwest counts resolution as part of connecting); Kotlin reports `UnknownError`. Peers are addressed by IP from mDNS, and pairing treats both as `NetworkError`.
 - **A trust-store write failure after a valid receipt reports `UnknownError`.** Kotlin reports the last transport failure of the commit loop if an earlier attempt failed, even though a later one succeeded. Both are `NetworkError { commit_pending: true }`, which is all the UI looks at.
+- **A port that falls back is not saved.** When the configured port is taken, Kotlin serves on a random port and writes it to `appConfig.json`; Rust serves on the random port but never writes the config. Peers learn the port from mDNS either way.
+- **A completed pairing does not register the peer for sync yet.** Kotlin's commit route calls `trustSyncInfo` (from nearby devices or the commit's sync-info header); that comes with the sync engine. The trusted key is still saved.
+- **A route that panics drops the connection** instead of answering 500 with `UNKNOWN_ERROR` (Kotlin's `StatusPages` catch-all); the client sees a transport failure either way.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
@@ -202,7 +211,7 @@ Each phase has a gate that must pass before the next one starts.
 | 0 | Application skeleton | `crosspaste-app` binary with tokio, tracing (stderr), `--headless`. Other crates (crypto, storage, net, platform, ui) and `tools/interop` are added by the phase that brings their first code | A Rust process starts a headless service and logs | ✅ |
 | 1 | Paths, config, `AppMetadata` | User directory per platform, storage root from config, `.metadata` with legacy migration and `.corrupt` quarantine, new identity from the machine id. Debug builds use `.dev-data/` | On a real Kotlin data directory, the `appInstanceId` read matches the Kotlin log | ✅ |
 | 2 | Identity and crypto | `SecureKeyPair` container (BE-int32 length-prefixed DER sign + crypt key pairs), ECDH → AES-256-CBC, HMAC-SHA256 / HKDF domain strings, `secure.data` (`IV(16) ‖ AES-256-CBC(keyPair)`); key store: macOS Keychain (security-framework), Windows DPAPI, Linux plaintext file (0600) | Decrypt a Kotlin `secure.data`; public keys match what Kotlin reports; CBC round-trips both ways; `PeerAuthenticator` MACs equal Kotlin byte for byte | ✅ (macOS on real data; Windows/Linux to check on real machines) |
-| 3 | Pairing v3 | Pure logic and key schedule first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`, `KeySchedule`), then `Spake2P256` + `PakeEcOps` (p256), then both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | 🚧 (pure logic, key schedule, SPAKE2, the initiator engine, both service roles, and the HTTP client done; the axum routes and composition next) |
+| 3 | Pairing v3 | Pure logic and key schedule first (`CanonicalWriter`, `TranscriptCodec`, `Transcript`, `PinGenerator`, `KeyFingerprint`, `KeySchedule`), then `Spake2P256` + `PakeEcOps` (p256), then both engines; a minimal axum server for `/sync/pairing/v3/{intent,offer,proof,commit,cancel}` | RFC 9382 vectors and Kotlin golden vectors pass; pair with a Kotlin desktop end to end | 🚧 (everything ported and wired into the headless app; the end-to-end pairing with a Kotlin desktop is still to run) |
 | 4 | Storage | rusqlite port of the six `.sq` schemas and migrations, read and write, against a local copy of a real Kotlin database (see [Development database](#development-database)); confirm bundled SQLite has FTS5 | On the copy, the paste list, favorites, tags, and search match the Kotlin UI; the schema stays identical to Kotlin's | ⬜ |
 | 5 | Sync engine | HTTP incremental pull → push (chunks + complete) → WebSocket (envelope, auth challenge/proof, relay) → mDNS, heartbeat, sync info → file/icon/large-file storage | Text/image/file sync both ways between Rust and Kotlin; reconnect catches up; legacy DB intact | ⬜ |
 | 6 | Platform | macOS first: NSPasteboard read/write, changeCount, type detection, tray, global hotkey, single instance (taken before the key pair is loaded), launch at login; then Windows and Linux | Copying in a real app stores the item (verified headless too); selecting pastes it | ⬜ |

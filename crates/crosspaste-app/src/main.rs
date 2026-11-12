@@ -1,16 +1,18 @@
+mod app_info_factory;
+mod app_module;
 mod bootstrap;
 mod config;
 mod device;
 mod metadata;
-// Wired into the composition module with the pairing server.
+// The client side (pairing initiator) is driven by the UI, which does not exist yet.
 #[allow(dead_code)]
 mod net;
-// Wired into the composition module with the pairing server.
+// The initiator role and the acceptance window controls are driven by the UI.
 #[allow(dead_code)]
 mod pairing;
 mod paths;
 mod persist;
-// Wired into the composition module with the pairing server.
+// Trusted-key queries come with sync.
 #[allow(dead_code)]
 mod secure;
 mod secure_store;
@@ -47,8 +49,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run_headless(bootstrap));
-    ExitCode::SUCCESS
+    runtime.block_on(run_headless(bootstrap))
 }
 
 /// Same switch as the Kotlin desktop: `args.contains("--headless")`.
@@ -78,7 +79,7 @@ fn init_logging() {
     }
 }
 
-async fn run_headless(bootstrap: bootstrap::Bootstrap) {
+async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         app_instance_id = %bootstrap.app_instance_id,
@@ -86,10 +87,25 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) {
         data_dir = %bootstrap.data_dir.display(),
         sign_public_key = STANDARD.encode(bootstrap.secure_key_pair.sign_public_key_bytes()),
         crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
-        "CrossPaste started in headless mode"
+        "CrossPaste starting in headless mode"
     );
+    let app = match app_module::AppModule::new(bootstrap) {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("CrossPaste failed to create its services: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = app.start().await {
+        tracing::error!("CrossPaste failed to start: {e}");
+        app.shutdown().await;
+        return ExitCode::FAILURE;
+    }
+    tracing::info!("CrossPaste started in headless mode");
     shutdown_signal().await;
+    app.shutdown().await;
     tracing::info!("CrossPaste stopped");
+    ExitCode::SUCCESS
 }
 
 async fn shutdown_signal() {

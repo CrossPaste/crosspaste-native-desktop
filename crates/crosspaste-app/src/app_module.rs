@@ -1,0 +1,86 @@
+//! The composition module (Kotlin `DesktopModule` and its Koin modules): wires every
+//! long-lived service, grouped like the Kotlin modules, and owns the start and shutdown orders.
+//!
+//! Construction order: `bootstrap` has already resolved the identity and key pair (Kotlin's
+//! pre-Koin startup); everything below only reads them.
+
+use std::io;
+use std::sync::Arc;
+
+use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
+
+use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
+use crate::bootstrap::Bootstrap;
+use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+use crate::net::paste_client::PasteClient;
+use crate::net::server::{PasteServer, server_module};
+use crate::pairing::acceptance_window::PairingAcceptanceWindow;
+use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
+use crate::pairing::rate_limiter::PairingRateLimiter;
+use crate::pairing::receipt_cache::PairingReceiptCache;
+use crate::pairing::session_store::PairingSessionStore;
+use crate::pairing::system_clock;
+use crate::secure::{MemorySecureIo, SecureStore};
+
+/// The services this run created. The paste server's routes hold the pairing services.
+pub struct AppModule {
+    paste_server: PasteServer,
+}
+
+impl AppModule {
+    pub fn new(bootstrap: Bootstrap) -> io::Result<Self> {
+        let clock = system_clock();
+
+        // App module
+        let app_info = create_app_info(bootstrap.app_instance_id)?;
+
+        // Security module. Trusted peer keys live in memory until the database lands.
+        let secure_store = Arc::new(SecureStore::new(
+            Arc::new(bootstrap.secure_key_pair),
+            Arc::new(MemorySecureIo::default()),
+        ));
+
+        // Network module: client
+        let paste_client = Arc::new(PasteClient::new(app_info.app_instance_id.clone()));
+        let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client));
+
+        // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
+        // snapshot for the process, derived from the advertised pairing version.
+        let pairing_v3_enabled = PAIRING_VERSION >= PROTOCOL_VERSION;
+        let pairing_protocol_v3_service = Arc::new(PairingProtocolV3Service::new(
+            app_info,
+            pairing_v3_client_api,
+            Arc::new(Spake2PakeProvider::new()),
+            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
+            Arc::new(PairingRateLimiter::with_defaults(clock.clone())),
+            secure_store.clone(),
+            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
+            Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone())),
+            Arc::new(move || pairing_v3_enabled),
+            PairingV3Timings::default(),
+            clock,
+        ));
+
+        // Network module: server
+        let paste_server =
+            PasteServer::new(bootstrap.port, server_module(pairing_protocol_v3_service));
+
+        Ok(Self { paste_server })
+    }
+
+    /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
+    /// paste server, CLI server, mDNS, clean scheduler; only the paste server exists so far.
+    /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
+    /// running without it).
+    pub async fn start(&self) -> io::Result<()> {
+        self.paste_server.start().await?;
+        Ok(())
+    }
+
+    /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
+    /// paste server, CLI server, MCP server, pull trigger, sync manager; only the paste server
+    /// exists so far.
+    pub async fn shutdown(&self) {
+        self.paste_server.stop().await;
+    }
+}

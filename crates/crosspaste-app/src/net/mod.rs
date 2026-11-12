@@ -1,8 +1,11 @@
-//! HTTP client side of the network layer: ports of `app/.../net/PasteClient.kt`,
-//! `net/clientapi/*`, and `utils/HostAndPort` in crosspaste-desktop.
+//! The network layer: ports of `app/.../net/*` (client APIs, paste client, paste server and
+//! routes), `utils/ResponseUtils`, and `utils/HostAndPort` in crosspaste-desktop.
 
 pub mod client_api;
 pub mod paste_client;
+pub mod response;
+pub mod routing;
+pub mod server;
 
 use std::fmt;
 
