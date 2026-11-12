@@ -10,10 +10,8 @@ use std::sync::Mutex;
 
 use tokio::sync::watch;
 
-use super::{Clock, lock, publish_latest};
+use super::{Clock, MAX_ACCEPTOR_PROOF_FAILURES, lock, publish_latest};
 
-/// Kotlin `PairingV3.MAX_ACCEPTOR_PROOF_FAILURES`.
-pub const MAX_ACCEPTOR_PROOF_FAILURES: u32 = 10;
 /// Kotlin `DEFAULT_WINDOW_DURATION` (5 minutes).
 pub const DEFAULT_WINDOW_DURATION_MILLIS: i64 = 5 * 60 * 1000;
 

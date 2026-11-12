@@ -4,11 +4,29 @@
 pub mod acceptance_window;
 pub mod rate_limiter;
 pub mod receipt_cache;
+pub mod session;
 pub mod session_state;
+pub mod session_store;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::watch;
+
+// Acceptor policy defaults (Kotlin `PairingV3`). The protocol allows endpoints to tune them.
+
+pub const DEFAULT_PIN_LIFETIME_MILLIS: i64 = 30 * 1000;
+pub const DEFAULT_GENERATION_GRACE_MILLIS: i64 = 15 * 1000;
+pub const DEFAULT_SESSION_TTL_MILLIS: i64 = 10 * 60 * 1000;
+pub const DEFAULT_RECEIPT_TTL_MILLIS: i64 = 10 * 60 * 1000;
+/// How long a consumed intent stays replay-blocked; outlives the session TTL so a replayed
+/// completed or rejected intent cannot open a fresh session with a new PIN.
+pub const DEFAULT_INTENT_TOMBSTONE_TTL_MILLIS: i64 = 30 * 60 * 1000;
+pub const DEFAULT_MAX_ACTIVE_INCOMING_SESSIONS: usize = 4;
+pub const DEFAULT_MAX_INTENT_TOMBSTONES: usize = 64;
+/// Hard protocol rule, not tunable: one failed proof invalidates the generation.
+pub const MAX_PROOF_ATTEMPTS_PER_GENERATION: u32 = 1;
+/// Cumulative proof-failure budget of one acceptance window, across peers and generations.
+pub const MAX_ACCEPTOR_PROOF_FAILURES: u32 = 10;
 
 /// Epoch milliseconds, injected like Kotlin's `nowEpochMillis: () -> Long` so tests can move
 /// time.

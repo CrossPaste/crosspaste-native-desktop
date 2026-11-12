@@ -10,11 +10,9 @@ use std::sync::Mutex;
 
 use crosspaste_core::dto::pairing_v3::PairingCommitAckV3;
 
-use super::Clock;
+use super::{Clock, DEFAULT_RECEIPT_TTL_MILLIS};
 
 pub const DEFAULT_MAX_ENTRIES: usize = 32;
-/// Kotlin `PairingV3.DEFAULT_RECEIPT_TTL` (10 minutes).
-pub const DEFAULT_RECEIPT_TTL_MILLIS: i64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
