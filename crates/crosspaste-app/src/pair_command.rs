@@ -3,8 +3,8 @@
 //! the UI exists. It follows Kotlin `PairingV3UiController` (`startPairing`, `submitPin`,
 //! `recover`) and is replaced by the port of the Kotlin CLI (`CliPairingService`).
 //!
-//! The trusted key is written to `crosspaste.db`, so the pairing survives the command exiting
-//! and a later run trusts the peer, as the Kotlin app does.
+//! The trusted key is written to `crosspaste.db`, so it outlives the command; registering the
+//! peer for sync comes with the sync engine.
 
 use std::io::{self, BufRead, Write};
 
