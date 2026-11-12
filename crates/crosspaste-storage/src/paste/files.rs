@@ -305,8 +305,17 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         let outside_file = write(outside.path(), "a.txt");
         let absolute = outside_file.to_string_lossy().into_owned();
+        let item = files_item(std::slice::from_ref(&absolute), None);
 
-        clear_paste_item(&files_item(&[absolute], None), true, &provider);
+        // Kotlin's okio resolve would return the absolute path itself; Rust re-roots it
+        let rerooted = stored_path_segments(&absolute)
+            .into_iter()
+            .fold(storage.path().join("files"), |path, segment| {
+                path.join(segment)
+            });
+        assert_eq!(get_file_paths(&item, &provider), [rerooted]);
+
+        clear_paste_item(&item, true, &provider);
 
         assert!(
             outside_file.exists(),
