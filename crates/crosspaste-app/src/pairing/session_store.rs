@@ -26,7 +26,7 @@ use super::session::{PairingSession, PairingSessionUiState};
 use super::session_state::PairingSessionState::{self, *};
 use super::{
     Clock, DEFAULT_INTENT_TOMBSTONE_TTL_MILLIS, DEFAULT_MAX_ACTIVE_INCOMING_SESSIONS,
-    DEFAULT_MAX_INTENT_TOMBSTONES, MAX_PROOF_ATTEMPTS_PER_GENERATION,
+    DEFAULT_MAX_INTENT_TOMBSTONES, MAX_PROOF_ATTEMPTS_PER_GENERATION, publish_latest,
 };
 
 const NON_TERMINAL_STATES: [PairingSessionState; 5] = [
@@ -128,6 +128,8 @@ struct Inner {
     /// Consumed-intent index by intent hash hex, with the time recorded. Independent of the
     /// session map: dismissing a terminal card must not erase the replay record.
     consumed_intents: HashMap<String, i64>,
+    /// Bumped on every change to `sessions`, for [`publish_latest`].
+    version: u64,
 }
 
 pub struct PairingSessionStore {
@@ -264,7 +266,9 @@ impl PairingSessionStore {
                 session: session.clone(),
             },
         );
-        self.publish(&inner);
+        inner.version += 1;
+        drop(inner);
+        self.publish();
         PairingSessionCreateResult::Created(session)
     }
 
@@ -567,7 +571,9 @@ impl PairingSessionStore {
         match inner.sessions.get(session_id) {
             Some(slot) if !slot.session.is_active() => {
                 inner.sessions.remove(session_id);
-                self.publish(&inner);
+                inner.version += 1;
+                drop(inner);
+                self.publish();
                 true
             }
             _ => false,
@@ -583,12 +589,14 @@ impl PairingSessionStore {
             slot.session.is_active() || now - slot.session.created_at < retention_millis
         });
         if inner.sessions.len() != before {
-            self.publish(&inner);
+            inner.version += 1;
+            drop(inner);
+            self.publish();
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().expect("session store lock poisoned")
+        super::lock(&self.inner)
     }
 
     fn gate(&self, session_id: &str) -> Option<Gate> {
@@ -610,6 +618,10 @@ impl PairingSessionStore {
     /// Atomic commit. Writes nothing when the slot was removed (or replaced) meanwhile: a
     /// commit never resurrects a detached session.
     fn commit(&self, session_id: &str, gate: &Gate, updated: PairingSession) -> bool {
+        debug_assert_eq!(
+            updated.session_id, session_id,
+            "a transition changed the id"
+        );
         let mut inner = self.lock();
         let Some(slot) = inner
             .sessions
@@ -625,7 +637,9 @@ impl PairingSessionStore {
         if let Some(intent_hash_hex) = tombstone {
             self.record_tombstone(&mut inner, intent_hash_hex);
         }
-        self.publish(&inner);
+        inner.version += 1;
+        drop(inner);
+        self.publish();
         true
     }
 
@@ -652,15 +666,24 @@ impl PairingSessionStore {
             .retain(|_, recorded_at| *recorded_at > cutoff);
     }
 
-    fn publish(&self, inner: &Inner) {
-        let mut sessions: Vec<&PairingSession> =
-            inner.sessions.values().map(|slot| &slot.session).collect();
-        sessions.sort_by(|a, b| (a.created_at, &a.session_id).cmp(&(b.created_at, &b.session_id)));
-        self.ui_sessions.send_replace(
-            sessions
-                .into_iter()
-                .map(PairingSession::to_ui_state)
-                .collect(),
+    /// Publishes the UI list after the caller released the store lock.
+    fn publish(&self) {
+        publish_latest(
+            &self.ui_sessions,
+            || {
+                let inner = self.lock();
+                let mut sessions: Vec<&PairingSession> =
+                    inner.sessions.values().map(|slot| &slot.session).collect();
+                sessions.sort_by(|a, b| {
+                    (a.created_at, &a.session_id).cmp(&(b.created_at, &b.session_id))
+                });
+                let ui = sessions
+                    .into_iter()
+                    .map(PairingSession::to_ui_state)
+                    .collect();
+                (ui, inner.version)
+            },
+            || self.lock().version,
         );
     }
 }
@@ -849,6 +872,23 @@ mod tests {
         f.created(f.session("c"));
         assert_eq!(f.store.active_sessions().len(), 2);
         assert_eq!(f.store.subscribe_ui_sessions().borrow().len(), 2);
+    }
+
+    #[test]
+    fn creating_while_the_ui_list_is_borrowed_elsewhere_does_not_deadlock() {
+        let f = Fixture::new();
+        let ui = f.store.subscribe_ui_sessions();
+        std::thread::scope(|scope| {
+            let borrowed = ui.borrow();
+            let writer = scope.spawn(|| f.created(f.session("b")));
+            // The writer waits on the watch without holding the store lock.
+            while f.store.get("b").is_none() {
+                std::thread::yield_now();
+            }
+            drop(borrowed);
+            writer.join().unwrap();
+        });
+        assert_eq!(ui.borrow().len(), 1);
     }
 
     #[test]
