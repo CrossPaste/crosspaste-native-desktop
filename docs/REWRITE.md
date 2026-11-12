@@ -98,7 +98,8 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `app/.../pairing/v3/PairingRateLimiter.kt` (with `PairingAttemptSource`) | `crosspaste-app::pairing::rate_limiter` | ✅ |
 | `app/.../pairing/v3/PairingReceiptCache.kt` | `crosspaste-app::pairing::receipt_cache` | ✅ |
 | `app/.../pairing/v3/PairingAcceptanceWindow.kt` (with `WindowOpenSource`) | `crosspaste-app::pairing::acceptance_window` | ✅ (a `ProofAttempt` releases its reservation on drop; the UI flows are one `watch` channel) |
-| `app/.../pairing/v3/PairingSession.kt`, `PairingSessionStore.kt` | — | ⬜ |
+| `app/.../pairing/v3/PairingSession.kt` (with `PairingSessionUiState`), `PairingSessionStore.kt` (with its result types) | `crosspaste-app::pairing::{session, session_store}` | ✅ |
+| `core/.../pairing/v3/PairingV3.kt` (policy durations and limits) | `crosspaste-app::pairing` (constants) | ✅ |
 | `app/.../pairing/v3/PairingProtocolV3Service.kt`, `PairingV3ErrorMapping.kt`, `PairingV3TelemetryObserver.kt` | — | ⬜ |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
@@ -171,6 +172,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **Debug builds read the `PRODUCTION` keychain item but never write it.** They try `crosspaste-PRODUCTION-<id>` first, then `crosspaste-DEVELOPMENT-<id>`, and write only the `DEVELOPMENT` item, so a debug build can never replace the installed app's key. A denied item does not stop the search; startup fails only if no item decrypts the file. Kotlin uses the single item of its `appEnv`.
 - **ECDSA signatures use RFC 6979 deterministic nonces** where the JDK uses random ones. Both verify on either side; Rust verification accepts high-S signatures, as the JDK does.
 - **The intent display name is truncated to 128 UTF-16 units without splitting a character.** Kotlin `take(128)` can split a surrogate pair; the Kotlin acceptor checks the same 128-unit limit, so both pass it.
+- **Pairing session secrets are released, not zeroed in place.** Kotlin's store zeroes the PIN, session keys, and PAKE state in place on a terminal transition or a failed proof, even while other code still holds them. Rust shares them by `Arc`; the store drops its references at the same points, and each value zeroizes itself when its last holder drops it (normally at the end of the request that read it).
 - **The SPAKE2 PIN is encoded as UTF-8.** Kotlin takes the low byte of each UTF-16 char. The two agree for the digits a PIN is made of; they differ only for non-ASCII input, which never authenticates against a real PIN either way.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
