@@ -5,8 +5,10 @@
 pub mod database;
 pub mod paste;
 pub mod path;
+pub mod plugin;
 pub mod schema;
 pub mod secure;
+pub mod sync;
 pub mod task;
 
 pub use database::{DB_NAME, Database};
