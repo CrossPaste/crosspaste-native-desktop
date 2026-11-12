@@ -1,10 +1,8 @@
 //! Port of Kotlin `SqlPasteDao` (`PasteDatabase.sq`), with its `PasteDao` and `SearchPasteData`
 //! interfaces, which have no other implementation.
 //!
-//! Ported so far: reading rows, the list and search queries, the size and cleanup lookups, and
-//! the state and time updates. Still in Kotlin only:
-//! - creating and editing rows (`createPasteData`, `updateFilePath`, `updatePasteContent`,
-//!   `updatePasteAppearItemIfUnchanged`): they need the item reader's search text;
+//! Ported so far: reading, creating, and editing rows, the list and search queries, the size
+//! and cleanup lookups, and the state and time updates. Still in Kotlin only:
 //! - deleting rows (`markDelete*`, `cutPasteData`, `deletePasteData`, `markDeleteByCleanTime`):
 //!   they queue tasks and clear files;
 //! - the pull cursors and pending receives, export, and `getPasteResourceInfo`.
@@ -15,13 +13,17 @@
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, PasteType, paste_state};
+use crosspaste_core::paste::search_content::create_search_content;
+use crosspaste_core::paste::{
+    PasteCollection, PasteData, PasteItem, PasteType, paste_state, reader,
+};
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Result, Row, params, params_from_iter};
 
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
+use crate::database::immediate;
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
@@ -80,6 +82,137 @@ pub struct SqlPasteDao {
 impl SqlPasteDao {
     pub fn new(app_info: AppInfo, database: Arc<Database>) -> Self {
         Self { app_info, database }
+    }
+
+    /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
+    /// search text is made from the source app and the appear item.
+    pub fn create_paste_data(
+        &self,
+        paste_data: &PasteData,
+        paste_state: Option<i32>,
+    ) -> Result<i64> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute(
+            "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                paste_data.app_instance_id,
+                paste_data.favorite,
+                paste_data.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
+                paste_data.paste_collection.to_stored_json(),
+                paste_data.paste_type,
+                paste_data.source,
+                paste_data.size,
+                paste_data.hash,
+                paste_data.create_time,
+                search_content(paste_data),
+                paste_state.unwrap_or(paste_data.paste_state),
+                paste_data.remote,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
+    /// files moved, by id.
+    pub fn update_file_path(&self, paste_data: &PasteData) -> Result<()> {
+        self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteSearchContent = :pasteSearchContent
+WHERE id = :id",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_data.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
+                ":pasteCollection": paste_data.paste_collection.to_stored_json(),
+                ":pasteSearchContent": search_content(paste_data),
+                ":id": paste_data.id,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the appear item and the collection of a loaded row in one guarded statement.
+    /// `expected_hash` is the content hash the editor started from; `expected_paste_data`
+    /// holds the stored values read before the edit, so a write that raced the read is
+    /// refused too. `false` on any conflict, a deleted or loading row, or a row without an
+    /// appear item.
+    pub fn update_paste_content(
+        &self,
+        expected_paste_data: &PasteData,
+        paste_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        let Some(expected_item) = &expected_paste_data.paste_appear_item else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem AND
+    pasteCollection = :expectedPasteCollection",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": expected_paste_data.id,
+                ":expectedHash": expected_hash,
+                ":expectedPasteAppearItem": expected_item.to_stored_json(),
+                ":expectedPasteCollection": expected_paste_data.paste_collection.to_stored_json(),
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Replaces the appear item of a loaded row only while the stored item is still exactly
+    /// the one in `expected_paste_data`: stricter than a hash check, since metadata such as a
+    /// title or name is not part of every item hash.
+    pub fn update_paste_appear_item_if_unchanged(
+        &self,
+        expected_paste_data: &PasteData,
+        paste_item: &PasteItem,
+        paste_search_content: &str,
+        added_size: i64,
+    ) -> Result<bool> {
+        let Some(expected_item) = &expected_paste_data.paste_appear_item else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": expected_paste_data.id,
+                ":expectedHash": expected_paste_data.hash,
+                ":expectedPasteAppearItem": expected_item.to_stored_json(),
+            },
+        )?;
+        Ok(changed > 0)
     }
 
     /// Kotlin `getNoDeletePasteData`: a loading or loaded row.
@@ -441,6 +574,15 @@ LIMIT :number"
     }
 }
 
+/// The search text a new or moved row gets: the source app and the appear item's words.
+fn search_content(paste_data: &PasteData) -> String {
+    let item_content = paste_data
+        .paste_appear_item
+        .as_ref()
+        .and_then(reader::get_search_content);
+    create_search_content(paste_data.source.as_deref(), item_content.as_deref())
+}
+
 /// Kotlin `PasteData.mapper`, over the columns of `SELECT *` in table order. An appear item
 /// that does not decode becomes `None` (logged); a collection keeps the items that decode.
 fn paste_data_from_row(row: &Row) -> Result<PasteData> {
@@ -470,7 +612,6 @@ fn paste_data_from_row(row: &Row) -> Result<PasteData> {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crosspaste_core::paste::search_content::create_search_content;
     use crosspaste_core::paste::{PasteItem, create};
 
     use super::*;
@@ -490,37 +631,20 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Stands in for `createPasteData` (part of a later port): writes the row with the
-    /// `createPasteDataEntity` statement and the search text of a text item.
-    pub fn insert(database: &Database, paste: &PasteData) -> i64 {
-        let text = match &paste.paste_appear_item {
-            Some(PasteItem::Text(item)) => item.text.to_lowercase(),
-            _ => String::new(),
+    pub fn insert(database: &Arc<Database>, paste: &PasteData) -> i64 {
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
         };
-        let conn = database.connection();
-        conn.execute(
-            "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                paste.app_instance_id,
-                paste.favorite,
-                paste.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
-                paste.paste_collection.to_stored_json(),
-                paste.paste_type,
-                paste.source,
-                paste.size,
-                paste.hash,
-                paste.create_time,
-                create_search_content(paste.source.as_deref(), [text.as_str()]),
-                paste.paste_state,
-                paste.remote,
-            ],
-        )
-        .unwrap();
-        conn.last_insert_rowid()
+        SqlPasteDao::new(app_info, database.clone())
+            .create_paste_data(paste, None)
+            .unwrap()
     }
 
-    pub fn insert_text(database: &Database, text: &str) -> i64 {
+    pub fn insert_text(database: &Arc<Database>, text: &str) -> i64 {
         insert(database, &text_paste(text))
     }
 }
@@ -1088,5 +1212,265 @@ mod tests {
         // Updating with the identical content does not rebuild the FTS row
         assert_eq!(changes_of(&|| set_search_content("replaced words")), 1);
         assert_eq!(f.search(terms(&["replaced"])), [id]);
+    }
+
+    #[test]
+    fn create_returns_new_ids_and_applies_the_state_override() {
+        let f = fixture();
+        let paste = text_paste("first");
+        let first = f.dao.create_paste_data(&paste, None).unwrap();
+        let second = f
+            .dao
+            .create_paste_data(&paste, Some(paste_state::LOADING))
+            .unwrap();
+        assert!(first > 0 && second > first);
+        assert!(f.dao.get_loaded_paste_data(first).unwrap().is_some());
+        assert!(f.dao.get_loading_paste_data(second).unwrap().is_some());
+    }
+
+    #[test]
+    fn create_indexes_the_source_and_the_item_words() {
+        let f = fixture();
+        let id = f
+            .dao
+            .create_paste_data(
+                &PasteData {
+                    source: Some("Safari".into()),
+                    ..text_paste("Hello, World")
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            f.dao
+                .get_no_delete_paste_data(id)
+                .unwrap()
+                .unwrap()
+                .paste_search_content
+                .as_deref(),
+            Some("Safari hello world")
+        );
+    }
+
+    #[test]
+    fn update_file_path_rewrites_items_and_search_text() {
+        let f = fixture();
+        let id = f.insert_text("before");
+        let moved = PasteData {
+            id,
+            ..text_paste("after")
+        };
+        f.dao.update_file_path(&moved).unwrap();
+        let read = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        assert_eq!(read.paste_appear_item, moved.paste_appear_item);
+        assert_eq!(f.search(terms(&["after"])), [id]);
+        assert!(f.search(terms(&["before"])).is_empty());
+    }
+
+    fn text_item(text: &str) -> PasteItem {
+        PasteItem::Text(create::text(vec!["text/plain".into()], text.into(), None))
+    }
+
+    #[test]
+    fn appear_item_update_changes_the_item_and_hash() {
+        let f = fixture();
+        let id = f.insert_text("original");
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        let new_item = text_item("updated");
+
+        assert!(
+            f.dao
+                .update_paste_appear_item_if_unchanged(
+                    &expected,
+                    &new_item,
+                    "updated",
+                    new_item.size() - expected.size
+                )
+                .unwrap()
+        );
+        let read = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        assert_eq!(read.hash, new_item.hash());
+        assert_eq!(read.size, new_item.size());
+        assert_eq!(f.search(terms(&["updated"])), [id]);
+    }
+
+    #[test]
+    fn content_update_replaces_item_and_collection_when_the_hash_matches() {
+        let f = fixture();
+        let paste = text_paste("original");
+        let id = f.insert(paste.clone());
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        let new_item = text_item("edited");
+
+        assert!(
+            f.dao
+                .update_paste_content(
+                    &expected,
+                    &new_item,
+                    &PasteCollection {
+                        paste_items: vec![text_item("edited-flavor")],
+                    },
+                    "edited",
+                    new_item.size() - paste.size,
+                    &paste.hash,
+                )
+                .unwrap()
+        );
+        let read = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        assert_eq!(read.hash, new_item.hash());
+        assert_eq!(read.paste_collection.paste_items.len(), 1);
+    }
+
+    #[test]
+    fn content_update_refuses_a_stale_hash_and_leaves_the_row_untouched() {
+        let f = fixture();
+        let paste = text_paste("original");
+        let id = f.insert(paste.clone());
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+
+        assert!(
+            !f.dao
+                .update_paste_content(
+                    &expected,
+                    &text_item("edited"),
+                    &PasteCollection::default(),
+                    "edited",
+                    0,
+                    "stale-hash",
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            f.dao.get_no_delete_paste_data(id).unwrap().unwrap().hash,
+            paste.hash
+        );
+    }
+
+    #[test]
+    fn content_update_refuses_rows_that_are_deleted_or_still_loading() {
+        let f = fixture();
+        let deleted = text_paste("gone");
+        let deleted_id = f.insert(deleted.clone());
+        f.dao
+            .update_paste_state(deleted_id, paste_state::DELETED)
+            .unwrap();
+        let loading = PasteData {
+            paste_state: paste_state::LOADING,
+            ..text_paste("loading")
+        };
+        let loading_id = f.insert(loading.clone());
+
+        for expected in [
+            PasteData {
+                id: deleted_id,
+                ..deleted
+            },
+            PasteData {
+                id: loading_id,
+                ..loading
+            },
+        ] {
+            assert!(
+                !f.dao
+                    .update_paste_content(
+                        &expected,
+                        &text_item("edited"),
+                        &PasteCollection::default(),
+                        "edited",
+                        0,
+                        &expected.hash,
+                    )
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_cas_rejects_a_stale_item_even_when_its_hash_is_unchanged() {
+        let f = fixture();
+        let url = "https://example.com";
+        let url_item = |title: Option<&str>| {
+            let extra_info = title.map(|t| {
+                let mut info = crosspaste_core::paste::ExtraInfo::new();
+                info.insert("title".into(), serde_json::Value::from(t));
+                info
+            });
+            PasteItem::Url(create::url(Vec::new(), url, extra_info))
+        };
+        let item = url_item(None);
+        let id = f.insert(PasteData {
+            paste_type: PasteType::URL.code,
+            size: item.size(),
+            hash: item.hash().to_owned(),
+            paste_appear_item: Some(item),
+            ..text_paste("")
+        });
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+
+        let first = url_item(Some("first"));
+        assert!(
+            f.dao
+                .update_paste_appear_item_if_unchanged(&expected, &first, "first", 0)
+                .unwrap()
+        );
+        let second = url_item(Some("second"));
+        assert_eq!(first.hash(), second.hash());
+        assert!(
+            !f.dao
+                .update_paste_appear_item_if_unchanged(&expected, &second, "second", 0)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn content_cas_rejects_a_stale_collection_when_item_and_hash_are_unchanged() {
+        let f = fixture();
+        let id = f.insert_text("original");
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        let item = expected.paste_appear_item.clone().unwrap();
+        let update = |flavor: &str| {
+            f.dao
+                .update_paste_content(
+                    &expected,
+                    &item,
+                    &PasteCollection {
+                        paste_items: vec![text_item(flavor)],
+                    },
+                    "original",
+                    0,
+                    &expected.hash,
+                )
+                .unwrap()
+        };
+        assert!(update("first flavor"));
+        assert!(!update("second flavor"));
+    }
+
+    #[test]
+    fn guarded_updates_refuse_a_row_without_an_appear_item() {
+        let f = fixture();
+        let id = f.insert(PasteData {
+            paste_appear_item: None,
+            ..text_paste("")
+        });
+        let expected = f.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+        let item = text_item("x");
+        assert!(
+            !f.dao
+                .update_paste_appear_item_if_unchanged(&expected, &item, "x", 0)
+                .unwrap()
+        );
+        assert!(
+            !f.dao
+                .update_paste_content(
+                    &expected,
+                    &item,
+                    &PasteCollection::default(),
+                    "x",
+                    0,
+                    &expected.hash
+                )
+                .unwrap()
+        );
     }
 }
