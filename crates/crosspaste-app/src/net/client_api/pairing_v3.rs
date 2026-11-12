@@ -14,7 +14,7 @@ use crosspaste_core::dto::pairing_v3::{
 
 use super::{ClientApiResult, request_json, request_unit};
 use crate::net::HostAndPort;
-use crate::net::paste_client::PasteClient;
+use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, PasteResponse};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -62,9 +62,11 @@ impl PairingV3ClientApi {
         message: &T,
         to: &HostAndPort,
         endpoint: &str,
-    ) -> reqwest::Result<reqwest::Response> {
+    ) -> ClientApiResult<PasteResponse> {
         let url = to.url(&format!("sync/pairing/v3/{endpoint}"));
-        self.paste_client.post(message, &url).await
+        self.paste_client
+            .post(message, None, &url, DEFAULT_TIMEOUT)
+            .await
     }
 }
 
@@ -74,7 +76,7 @@ impl PairingV3Transport for PairingV3ClientApi {
         intent: &'a PairingIntentV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
-        Box::pin(async move { request_json(self.post(intent, to, "intent").await).await })
+        Box::pin(async move { request_json(self.post(intent, to, "intent").await) })
     }
 
     fn send_proof<'a>(
@@ -82,7 +84,7 @@ impl PairingV3Transport for PairingV3ClientApi {
         proof: &'a PairingProofV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
-        Box::pin(async move { request_json(self.post(proof, to, "proof").await).await })
+        Box::pin(async move { request_json(self.post(proof, to, "proof").await) })
     }
 
     fn send_commit<'a>(
@@ -90,7 +92,7 @@ impl PairingV3Transport for PairingV3ClientApi {
         commit: &'a PairingCommitV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
-        Box::pin(async move { request_json(self.post(commit, to, "commit").await).await })
+        Box::pin(async move { request_json(self.post(commit, to, "commit").await) })
     }
 
     fn send_cancel<'a>(
@@ -98,7 +100,7 @@ impl PairingV3Transport for PairingV3ClientApi {
         cancel: &'a PairingCancelV3,
         to: &'a HostAndPort,
     ) -> BoxFuture<'a, ClientApiResult<()>> {
-        Box::pin(async move { request_unit(self.post(cancel, to, "cancel").await).await })
+        Box::pin(async move { request_unit(self.post(cancel, to, "cancel").await) })
     }
 }
 
@@ -113,6 +115,7 @@ mod tests {
     use super::*;
     use crate::net::client_api::ClientApiError;
     use crate::pairing::error_mapping::pairing_v3_error_code_of;
+    use crate::secure::SecureStore;
     use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 
     /// One request as the server saw it.
@@ -179,7 +182,10 @@ mod tests {
     }
 
     fn api() -> PairingV3ClientApi {
-        PairingV3ClientApi::new(Arc::new(PasteClient::new("initiator-app".into())))
+        PairingV3ClientApi::new(Arc::new(PasteClient::new(
+            "initiator-app".into(),
+            Arc::new(SecureStore::in_memory()),
+        )))
     }
 
     fn cancel() -> PairingCancelV3 {

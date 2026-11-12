@@ -31,9 +31,14 @@ pub fn fail_response(code: StandardErrorCode) -> Response {
         ErrorType::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorType::UserError => StatusCode::UNPROCESSABLE_ENTITY,
     };
+    fail_response_with(status, code, code.name())
+}
+
+/// Kotlin `failResponse(call, errorCode, message, statusOverride)`.
+pub fn fail_response_with(status: StatusCode, code: StandardErrorCode, message: &str) -> Response {
     let body = FailResponse {
         error_code: code.code(),
-        message: code.name().into(),
+        message: message.into(),
     };
     (status, Json(body)).into_response()
 }
@@ -59,18 +64,23 @@ impl<S: Sync> FromRequestParts<S> for AppInstanceId {
 /// `application/json` or does not decode. Unknown keys are ignored, as Kotlin's JSON is
 /// configured.
 pub fn receive_json<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Option<T> {
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    if !has_content_type(headers, "application/json") {
         tracing::warn!("rejected a request body that is not application/json");
         return None;
     }
     serde_json::from_slice(body)
         .inspect_err(|e| tracing::warn!("rejected a malformed request body: {e}"))
         .ok()
+}
+
+/// Ktor `contentType().match(...)`: whether the `Content-Type` is `essence`, whatever its
+/// parameters.
+pub fn has_content_type(headers: &HeaderMap, essence: &str) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(essence))
 }
 
 #[cfg(test)]

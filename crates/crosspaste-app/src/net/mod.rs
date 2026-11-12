@@ -3,6 +3,7 @@
 
 pub mod client_api;
 pub mod paste_client;
+pub mod plugin;
 pub mod response;
 pub mod routing;
 pub mod server;

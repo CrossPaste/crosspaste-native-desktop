@@ -1,0 +1,259 @@
+//! Port of Kotlin `EncryptedHttpBody.kt` (`EncryptedHttpResourceLimits`, the JSON and chunked
+//! response decoders) and of the record framing in `ServerEncryptPluginFactory`.
+//!
+//! An encrypted JSON body is one `IV ‖ AES-256-CBC` message. An encrypted binary
+//! (`application/octet-stream`) response is a sequence of records, each `len (BE i32) ‖
+//! message`, so the server can encrypt a file as it streams it.
+
+use std::fmt;
+
+use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE};
+use crosspaste_core::paste::file_transfer_limits::{MAX_CHUNK_SIZE, MAX_ICON_SIZE};
+use crosspaste_crypto::SecureMessageProcessor;
+
+/// One CBC padding block plus the IV.
+const MAX_CIPHER_OVERHEAD: i64 = 16 * 2;
+
+pub const MAX_JSON_RESPONSE_PLAINTEXT_SIZE: i64 = WS_MAX_PAYLOAD_SIZE;
+pub const MAX_JSON_RESPONSE_CIPHERTEXT_SIZE: i64 =
+    MAX_JSON_RESPONSE_PLAINTEXT_SIZE + MAX_CIPHER_OVERHEAD;
+pub const MAX_BINARY_RESPONSE_PLAINTEXT_SIZE: i64 = MAX_CHUNK_SIZE;
+pub const MAX_BINARY_RECORD_CIPHERTEXT_SIZE: i64 = MAX_CHUNK_SIZE + MAX_CIPHER_OVERHEAD;
+
+/// Kotlin `EncryptResponse.ENCRYPT_CHUNK_SIZE`: the most plaintext one binary record holds.
+const ENCRYPT_CHUNK_SIZE: usize = 256 * 1024;
+
+const RECORD_LENGTH_SIZE: usize = size_of::<i32>();
+
+/// The largest encrypted request body a route accepts. Routes with bodies larger than a
+/// control frame are listed here.
+pub fn request_ciphertext_limit(path: &str) -> i64 {
+    let plaintext_limit = if path == "/sync/paste" {
+        WS_MAX_PAYLOAD_SIZE
+    } else if path == "/sync/file/push" {
+        MAX_CHUNK_SIZE
+    } else if path.starts_with("/sync/icon/push/") {
+        MAX_ICON_SIZE
+    } else {
+        WS_MAX_FRAME_SIZE
+    };
+    plaintext_limit + MAX_CIPHER_OVERHEAD
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EncryptedBodyError {
+    /// Kotlin `EncryptedPayloadException`: a body or record over its limit, or cut short.
+    Payload(String),
+    /// The peer's key does not decrypt the body (Kotlin `DECRYPT_FAIL`).
+    Decrypt,
+}
+
+impl fmt::Display for EncryptedBodyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Payload(message) => f.write_str(message),
+            Self::Decrypt => f.write_str("decrypt fail"),
+        }
+    }
+}
+
+pub fn too_large(description: &str, max_bytes: i64) -> EncryptedBodyError {
+    EncryptedBodyError::Payload(format!("{description} exceeds {max_bytes} bytes"))
+}
+
+/// Kotlin `decryptJsonResponse`, after the ciphertext has been read within
+/// [`MAX_JSON_RESPONSE_CIPHERTEXT_SIZE`].
+pub fn decrypt_json_response(
+    processor: &SecureMessageProcessor,
+    encrypted: &[u8],
+) -> Result<Vec<u8>, EncryptedBodyError> {
+    let decrypted = processor
+        .decrypt(encrypted)
+        .map_err(|_| EncryptedBodyError::Decrypt)?;
+    if decrypted.len() as i64 > MAX_JSON_RESPONSE_PLAINTEXT_SIZE {
+        return Err(too_large(
+            "decrypted JSON response",
+            MAX_JSON_RESPONSE_PLAINTEXT_SIZE,
+        ));
+    }
+    Ok(decrypted)
+}
+
+/// The server half of a binary response: `plaintext` as records of at most
+/// [`ENCRYPT_CHUNK_SIZE`] bytes each. Empty input gives no record.
+pub fn encrypt_records(processor: &SecureMessageProcessor, plaintext: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in plaintext.chunks(ENCRYPT_CHUNK_SIZE) {
+        let encrypted = processor.encrypt(chunk);
+        let length = i32::try_from(encrypted.len()).expect("a record is at most 256 KiB");
+        out.extend_from_slice(&length.to_be_bytes());
+        out.extend_from_slice(&encrypted);
+    }
+    out
+}
+
+/// Kotlin `decryptChunkedResponse`, fed as the body arrives so that at most one record is
+/// buffered.
+pub struct ChunkedResponseDecoder<'a> {
+    processor: &'a SecureMessageProcessor,
+    pending: Vec<u8>,
+    plaintext: Vec<u8>,
+}
+
+impl<'a> ChunkedResponseDecoder<'a> {
+    pub fn new(processor: &'a SecureMessageProcessor) -> Self {
+        Self {
+            processor,
+            pending: Vec::new(),
+            plaintext: Vec::new(),
+        }
+    }
+
+    /// Decrypts every record `bytes` completes.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), EncryptedBodyError> {
+        self.pending.extend_from_slice(bytes);
+        let mut consumed = 0;
+        while let Some(record) = self.next_record(consumed)? {
+            let decrypted = self
+                .processor
+                .decrypt(record)
+                .map_err(|_| EncryptedBodyError::Decrypt)?;
+            consumed += RECORD_LENGTH_SIZE + record.len();
+            if decrypted.len() as i64
+                > MAX_BINARY_RESPONSE_PLAINTEXT_SIZE - self.plaintext.len() as i64
+            {
+                return Err(too_large(
+                    "decrypted binary response",
+                    MAX_BINARY_RESPONSE_PLAINTEXT_SIZE,
+                ));
+            }
+            self.plaintext.extend_from_slice(&decrypted);
+        }
+        self.pending.drain(..consumed);
+        Ok(())
+    }
+
+    /// The record starting at `offset` of the pending bytes, once all of it has arrived.
+    fn next_record(&self, offset: usize) -> Result<Option<&[u8]>, EncryptedBodyError> {
+        let rest = &self.pending[offset..];
+        let Some(length) = rest.first_chunk::<RECORD_LENGTH_SIZE>() else {
+            return Ok(None);
+        };
+        let size = i32::from_be_bytes(*length);
+        if size <= 0 || i64::from(size) > MAX_BINARY_RECORD_CIPHERTEXT_SIZE {
+            return Err(EncryptedBodyError::Payload(format!(
+                "encrypted binary record size {size} is outside 1..{MAX_BINARY_RECORD_CIPHERTEXT_SIZE}"
+            )));
+        }
+        let end = RECORD_LENGTH_SIZE + size as usize;
+        Ok(rest.get(RECORD_LENGTH_SIZE..end))
+    }
+
+    /// The whole plaintext, once the body has ended.
+    pub fn finish(self) -> Result<Vec<u8>, EncryptedBodyError> {
+        match self.pending.len() {
+            0 => Ok(self.plaintext),
+            n if n < RECORD_LENGTH_SIZE => Err(EncryptedBodyError::Payload(
+                "truncated encrypted binary record length".into(),
+            )),
+            _ => Err(EncryptedBodyError::Payload(
+                "truncated encrypted binary record".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_crypto::SecureKeyPair;
+
+    use super::*;
+
+    fn processor() -> SecureMessageProcessor {
+        let ours = SecureKeyPair::generate();
+        let theirs = SecureKeyPair::generate();
+        SecureMessageProcessor::new(&ours.crypt.secret, &theirs.crypt.public)
+    }
+
+    fn decode_in_pieces(
+        processor: &SecureMessageProcessor,
+        body: &[u8],
+        piece: usize,
+    ) -> Result<Vec<u8>, EncryptedBodyError> {
+        let mut decoder = ChunkedResponseDecoder::new(processor);
+        for bytes in body.chunks(piece) {
+            decoder.push(bytes)?;
+        }
+        decoder.finish()
+    }
+
+    #[test]
+    fn records_round_trip_however_the_body_is_split() {
+        let processor = processor();
+        let plaintext: Vec<u8> = (0..ENCRYPT_CHUNK_SIZE * 2 + 5).map(|i| i as u8).collect();
+        let body = encrypt_records(&processor, &plaintext);
+        // Three records: two full chunks and the 5-byte tail.
+        let first_length = i32::from_be_bytes(body[..4].try_into().unwrap());
+        assert_eq!(first_length as usize, 16 + ENCRYPT_CHUNK_SIZE + 16);
+
+        for piece in [1, 3, 4, 1000, body.len()] {
+            assert_eq!(
+                decode_in_pieces(&processor, &body, piece).unwrap(),
+                plaintext
+            );
+        }
+        assert!(encrypt_records(&processor, &[]).is_empty());
+        assert_eq!(decode_in_pieces(&processor, &[], 1).unwrap(), b"");
+    }
+
+    #[test]
+    fn malformed_records_are_refused() {
+        let processor = processor();
+        let body = encrypt_records(&processor, b"hello");
+
+        let truncated = decode_in_pieces(&processor, &body[..body.len() - 1], 7);
+        assert!(matches!(truncated, Err(EncryptedBodyError::Payload(_))));
+        let truncated_length = decode_in_pieces(&processor, &body[..2], 7);
+        assert!(matches!(
+            truncated_length,
+            Err(EncryptedBodyError::Payload(_))
+        ));
+
+        for size in [0, -1, MAX_BINARY_RECORD_CIPHERTEXT_SIZE as i32 + 1] {
+            let result = decode_in_pieces(&processor, &size.to_be_bytes(), 4);
+            assert!(
+                matches!(result, Err(EncryptedBodyError::Payload(_))),
+                "{size}"
+            );
+        }
+
+        let other_key = encrypt_records(&self::processor(), b"hello");
+        assert_eq!(
+            decode_in_pieces(&processor, &other_key, 64),
+            Err(EncryptedBodyError::Decrypt)
+        );
+    }
+
+    #[test]
+    fn json_responses_decrypt_whole() {
+        let processor = processor();
+        let encrypted = processor.encrypt(br#"{"a":1}"#);
+        assert_eq!(
+            decrypt_json_response(&processor, &encrypted).unwrap(),
+            br#"{"a":1}"#
+        );
+        assert_eq!(
+            decrypt_json_response(&self::processor(), &encrypted),
+            Err(EncryptedBodyError::Decrypt)
+        );
+    }
+
+    #[test]
+    fn request_limits_follow_the_route() {
+        let limit = |path| request_ciphertext_limit(path) - MAX_CIPHER_OVERHEAD;
+        assert_eq!(limit("/sync/paste"), WS_MAX_PAYLOAD_SIZE);
+        assert_eq!(limit("/sync/file/push"), MAX_CHUNK_SIZE);
+        assert_eq!(limit("/sync/icon/push/abc"), MAX_ICON_SIZE);
+        assert_eq!(limit("/sync/heartbeat/syncInfo"), WS_MAX_FRAME_SIZE);
+    }
+}
