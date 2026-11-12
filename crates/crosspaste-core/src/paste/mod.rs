@@ -4,6 +4,7 @@ pub mod create;
 pub mod file_info_tree;
 pub mod item;
 pub mod paste_data;
+pub mod reader;
 pub mod search_content;
 pub mod stored;
 pub mod tag;

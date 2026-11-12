@@ -1,0 +1,75 @@
+//! Port of Kotlin `DefaultPasteItemReader` (with the `PasteItemReader` interface, which has no
+//! other desktop implementation): the plain text, search text, and summary of a paste item.
+//! `getPreviewHtml` and `getRaw` come with the UI.
+
+use super::{ColorPasteItem, FilesPasteItem, PasteItem};
+use crate::{html, rtf};
+
+/// Plain text: markup parsed for HTML and RTF (empty when it does not parse), the value for
+/// text, URLs, and colors, and the file names for files and images.
+pub fn get_text(item: &PasteItem) -> String {
+    match item {
+        PasteItem::Html(item) => html::get_html_text(&item.html).unwrap_or_default(),
+        PasteItem::Rtf(item) => rtf::get_text(&item.rtf).unwrap_or_default(),
+        PasteItem::Text(item) => item.text.clone(),
+        PasteItem::Url(item) => item.url.clone(),
+        PasteItem::Color(item) => to_hex_string(item),
+        PasteItem::Files(item) | PasteItem::Images(item) => file_names(item),
+    }
+}
+
+/// The words the search index stores for the item, lowercased except for colors. `None` when
+/// HTML or RTF does not parse.
+pub fn get_search_content(item: &PasteItem) -> Option<String> {
+    match item {
+        PasteItem::Html(item) => html::get_html_text(&item.html).map(|t| t.to_lowercase()),
+        PasteItem::Rtf(item) => rtf::get_text(&item.rtf).map(|t| t.to_lowercase()),
+        PasteItem::Text(item) => Some(item.text.to_lowercase()),
+        PasteItem::Url(item) => Some(item.url.to_lowercase()),
+        PasteItem::Color(item) => Some(to_hex_string(item)),
+        PasteItem::Files(item) | PasteItem::Images(item) => Some(
+            item.file_info_tree_map
+                .keys()
+                .map(|name| name.to_lowercase())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+    }
+}
+
+pub fn get_summary(item: &PasteItem) -> String {
+    get_text(item)
+}
+
+/// Kotlin `PasteColor.toHexString`: `#RRGGBBAA`, uppercase.
+pub fn to_hex_string(item: &ColorPasteItem) -> String {
+    let [alpha, red, green, blue] = item.color.to_be_bytes();
+    format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}")
+}
+
+fn file_names(item: &FilesPasteItem) -> String {
+    item.relative_path_list
+        .iter()
+        .map(|path| path.rsplit('/').next().unwrap_or(path))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paste::create;
+
+    #[test]
+    fn color_hex_puts_alpha_last() {
+        let item = create::color(Vec::new(), 0x80FF_8000_u32 as i32, None);
+        assert_eq!(to_hex_string(&item), "#FF800080");
+    }
+
+    #[test]
+    fn text_search_content_is_lowercased() {
+        let item = PasteItem::Text(create::text(Vec::new(), "Hello World".into(), None));
+        assert_eq!(get_search_content(&item).as_deref(), Some("hello world"));
+        assert_eq!(get_summary(&item), "Hello World");
+    }
+}
