@@ -19,3 +19,16 @@ pub fn is_kotlin_whitespace(c: char) -> bool {
 pub fn kotlin_trim(text: &str) -> &str {
     text.trim_matches(is_kotlin_whitespace)
 }
+
+/// Kotlin `String.take(max)`: the longest prefix of `s` that is at most `max` UTF-16 code units,
+/// except that it never splits a character (Kotlin may split a surrogate pair).
+pub fn take_utf16(s: &str, max: usize) -> &str {
+    let mut units = 0;
+    for (index, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            return &s[..index];
+        }
+    }
+    s
+}

@@ -27,6 +27,7 @@ use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
     PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
 };
+use crosspaste_core::text::take_utf16;
 
 use super::key_schedule::{
     PairingSessionKeys, acceptor_confirmation, commit_mac, constant_time_equals,
@@ -466,19 +467,6 @@ fn validate_offer(
 
 fn is_canonical_pake_share(share: &[u8]) -> bool {
     share.len() == PAKE_SHARE_SIZE && share[0] == PAKE_SHARE_UNCOMPRESSED_PREFIX
-}
-
-/// The longest prefix of `s` that is at most `max` UTF-16 code units, never splitting a
-/// character. Kotlin `take` counts the same units (but may split a surrogate pair).
-fn take_utf16(s: &str, max: usize) -> &str {
-    let mut units = 0;
-    for (index, c) in s.char_indices() {
-        units += c.len_utf16();
-        if units > max {
-            return &s[..index];
-        }
-    }
-    s
 }
 
 #[cfg(test)]

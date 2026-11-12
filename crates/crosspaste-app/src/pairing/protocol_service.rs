@@ -1,9 +1,18 @@
-//! Port of Kotlin `PairingProtocolV3Service` (acceptor role; the initiator role follows) and
-//! `PairingV3ServerResult`, which becomes `Result<T, PairingV3ErrorCode>`: `Err` carries the
-//! wire error code exactly as the peer must see it.
+//! Port of Kotlin `PairingProtocolV3Service` and `PairingProtocolV3Results`.
 //!
-//! Every proof-stage rejection (wrong PIN, transcript, confirmation, or identity mismatch, and a
-//! malformed share) collapses to `PairingProofInvalid` and spends the same budgets.
+//! Acceptor role (server side): `handle_intent`, `handle_proof`, `handle_commit`,
+//! `handle_cancel` back the `/sync/pairing/v3/...` endpoints; the service rotates PIN
+//! generations and expires sessions. Kotlin `PairingV3ServerResult` becomes
+//! `Result<T, PairingV3ErrorCode>`: `Err` carries the wire error code exactly as the peer must
+//! see it. Every proof-stage rejection (wrong PIN, transcript, confirmation, or identity
+//! mismatch, and a malformed share) collapses to `PairingProofInvalid` and spends the same
+//! budgets.
+//!
+//! Initiator role (client side): `start_pairing`, then the user enters the PIN, then
+//! `submit_pin`; `refresh_offer` adopts a rotated generation and `retry_commit` finishes an
+//! interrupted commit.
+//!
+//! Neither role adopts a transcript hash from the peer: each recomputes it from its own session.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -14,6 +23,7 @@ use crosspaste_core::dto::pairing_v3::{
     PairingCancelV3, PairingCommitAckV3, PairingCommitV3, PairingIntentV3, PairingOfferV3,
     PairingProofResponseV3, PairingProofV3, PairingV3ErrorCode,
 };
+use crosspaste_core::text::take_utf16;
 use crosspaste_crypto::key_pair::decode_public_key;
 use crosspaste_crypto::pairing::key_schedule::{
     acceptor_confirmation, commit_mac, constant_time_equals, derive_session_keys,
@@ -25,9 +35,9 @@ use crosspaste_crypto::pairing::transcript_codec::{
     intent_hash, offer_hash, transcript_hash,
 };
 use crosspaste_crypto::pairing::{
-    NONCE_SIZE, PAKE_SHARE_SIZE, PAKE_SHARE_UNCOMPRESSED_PREFIX, PIN_SECRET_SIZE, PROTOCOL_VERSION,
-    PairingTranscript, PakeContext, PakeError, PakeRole, REQUEST_ID_SIZE, SESSION_ID_SIZE,
-    Spake2PakeProvider, Spake2Session, key_fingerprint,
+    NONCE_SIZE, PAKE_SHARE_SIZE, PAKE_SHARE_UNCOMPRESSED_PREFIX, PIN_LENGTH, PIN_SECRET_SIZE,
+    PROTOCOL_VERSION, PairingTranscript, PakeContext, PakeError, PakeRole, REQUEST_ID_SIZE,
+    SESSION_ID_SIZE, Spake2PakeProvider, Spake2Session, key_fingerprint,
 };
 use crosspaste_crypto::random_bytes;
 use crosspaste_crypto::signature::{sign_data, verify_data};
@@ -36,6 +46,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::acceptance_window::{PairingAcceptanceWindow, ProofAttempt};
+use super::error_mapping::pairing_v3_error_code_of;
 use super::rate_limiter::{PairingAttemptSource, PairingRateLimiter};
 use super::receipt_cache::{Lookup, PairingReceiptCache, Record};
 use super::session::PairingSession;
@@ -48,6 +59,9 @@ use super::{
     Clock, DEFAULT_GENERATION_GRACE_MILLIS, DEFAULT_PIN_LIFETIME_MILLIS,
     DEFAULT_SESSION_TTL_MILLIS, lock,
 };
+use crate::net::HostAndPort;
+use crate::net::client_api::pairing_v3::PairingV3Transport;
+use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::secure::SecureStore;
 
 use PairingV3ErrorCode::*;
@@ -55,6 +69,8 @@ use PairingV3ErrorCode::*;
 /// Frozen as empty until the first capability negotiation ships.
 const NEGOTIATED_CAPABILITIES: [String; 0] = [];
 const MAX_SESSION_ID_COLLISION_RETRIES: u32 = 3;
+const COMMIT_ATTEMPTS: u32 = 3;
+const COMMIT_RETRY_DELAY: Duration = Duration::from_millis(300);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 const TERMINAL_RETENTION_MILLIS: i64 = 5 * 60 * 1000;
 const HASH_SIZE: usize = 32;
@@ -120,8 +136,59 @@ impl GenerationMaterial {
     }
 }
 
+/// Outcome of the initiator-side intent → offer exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3StartResult {
+    /// The session is created locally and waits for the user-entered PIN.
+    Started {
+        session_id: String,
+        token_generation: i64,
+        pin_expires_at: i64,
+        peer_key_fingerprint_display: String,
+    },
+    Refused(PairingV3ErrorCode),
+    /// Transport failure without a v3 error code; the caller may retry.
+    NetworkError(ClientApiError),
+}
+
+/// Outcome of the initiator-side proof → commit sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3PinResult {
+    /// Both peers committed; the peer's crypt key is persisted locally.
+    Paired {
+        peer_app_instance_id: String,
+    },
+    Refused(PairingV3ErrorCode),
+    /// Transport failure. With `commit_pending` the session holds a verified transcript in
+    /// `Committing` and `retry_commit` can finish without a new PIN. Otherwise the proof
+    /// response was lost: the acceptor may have verified the proof, so this session cannot be
+    /// proven again and the caller must cancel it and start a fresh one.
+    NetworkError {
+        failure: ClientApiError,
+        commit_pending: bool,
+    },
+}
+
+/// Outcome of re-fetching the acceptor's current offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3RefreshResult {
+    Refreshed {
+        token_generation: i64,
+        pin_expires_at: i64,
+    },
+    Refused(PairingV3ErrorCode),
+    NetworkError(ClientApiError),
+}
+
+struct InitiatorRuntime {
+    /// Kept for a byte-identical resend: a changed intent would open a second session.
+    intent: PairingIntentV3,
+    intent_hash: [u8; 32],
+}
+
 pub struct PairingProtocolV3Service {
     app_info: AppInfo,
+    transport: Arc<dyn PairingV3Transport>,
     pake_provider: Arc<Spake2PakeProvider>,
     receipt_cache: Arc<PairingReceiptCache>,
     rate_limiter: Arc<PairingRateLimiter>,
@@ -132,6 +199,7 @@ pub struct PairingProtocolV3Service {
     timings: PairingV3Timings,
     now_epoch_millis: Clock,
     acceptor_runtimes: Mutex<HashMap<String, Arc<AcceptorRuntime>>>,
+    initiator_runtimes: Mutex<HashMap<String, Arc<InitiatorRuntime>>>,
     maintenance_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -139,6 +207,7 @@ impl PairingProtocolV3Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         app_info: AppInfo,
+        transport: Arc<dyn PairingV3Transport>,
         pake_provider: Arc<Spake2PakeProvider>,
         receipt_cache: Arc<PairingReceiptCache>,
         rate_limiter: Arc<PairingRateLimiter>,
@@ -151,6 +220,7 @@ impl PairingProtocolV3Service {
     ) -> Self {
         Self {
             app_info,
+            transport,
             pake_provider,
             receipt_cache,
             rate_limiter,
@@ -161,6 +231,7 @@ impl PairingProtocolV3Service {
             timings,
             now_epoch_millis,
             acceptor_runtimes: Mutex::default(),
+            initiator_runtimes: Mutex::default(),
             maintenance_task: Mutex::default(),
         }
     }
@@ -640,6 +711,494 @@ impl PairingProtocolV3Service {
         self.session_store.remove_terminal(session_id)
     }
 
+    // Initiator role
+
+    pub async fn start_pairing(
+        self: &Arc<Self>,
+        target_app_instance_id: &str,
+        target_display_name: &str,
+        to: &HostAndPort,
+    ) -> PairingV3StartResult {
+        if !(self.is_pairing_v3_enabled)() {
+            return PairingV3StartResult::Refused(PairingVersionUnsupported);
+        }
+        if target_app_instance_id.is_empty()
+            || target_app_instance_id == self.app_info.app_instance_id
+        {
+            return PairingV3StartResult::Refused(PairingIdentityInvalid);
+        }
+        let intent = self.create_intent(target_app_instance_id);
+        let intent_hash = intent_hash(&intent);
+        let offer = match self.transport.send_intent(&intent, to).await {
+            Ok(offer) => offer,
+            Err(failure) => {
+                return match refusal_code(&failure) {
+                    Some(code) => PairingV3StartResult::Refused(code),
+                    None => PairingV3StartResult::NetworkError(failure),
+                };
+            }
+        };
+        if let Err(code) = validate_offer(&intent, &intent_hash, &offer) {
+            return PairingV3StartResult::Refused(code);
+        }
+        let session_id = hex(&offer.session_id);
+        let now = (self.now_epoch_millis)();
+        let session = PairingSession {
+            session_id: session_id.clone(),
+            session_id_bytes: offer.session_id.clone(),
+            role: PakeRole::Initiator,
+            request_id: hex(&intent.request_id),
+            peer_app_instance_id: target_app_instance_id.to_owned(),
+            peer_display_name: target_display_name.to_owned(),
+            peer_sign_public_key: offer.acceptor_sign_public_key.clone(),
+            peer_crypt_public_key: offer.acceptor_crypt_public_key.clone(),
+            peer_key_fingerprint: key_fingerprint::of(&offer.acceptor_sign_public_key),
+            local_nonce: intent.initiator_nonce.clone(),
+            peer_nonce: offer.acceptor_nonce.clone(),
+            selected_ciphersuite: offer.selected_ciphersuite.clone(),
+            negotiated_capabilities: NEGOTIATED_CAPABILITIES.to_vec(),
+            intent_hash: Some(intent_hash.to_vec()),
+            offer_hash: Some(offer_hash(&offer).to_vec()),
+            local_pake_share: None,
+            peer_pake_share: Some(offer.acceptor_pake_share.clone()),
+            token_generation: offer.token_generation,
+            pin: None,
+            pin_expires_at: self.local_pin_expiry(now),
+            generation_frozen_until: 0,
+            proof_attempts: 0,
+            pake_session: None,
+            session_keys: None,
+            transcript_hash: None,
+            state: PinAvailable,
+            created_at: now,
+            expires_at: now + self.timings.session_ttl_millis,
+        };
+        let PairingSessionCreateResult::Created(session) = self.session_store.create(session)
+        else {
+            return PairingV3StartResult::Refused(PairingInvalidState);
+        };
+        let runtime = Arc::new(InitiatorRuntime {
+            intent,
+            intent_hash,
+        });
+        lock(&self.initiator_runtimes).insert(session_id.clone(), runtime);
+        self.ensure_maintenance();
+        PairingV3StartResult::Started {
+            session_id,
+            token_generation: session.token_generation,
+            pin_expires_at: session.pin_expires_at,
+            peer_key_fingerprint_display: key_fingerprint::display(&session.peer_key_fingerprint)
+                .to_owned(),
+        }
+    }
+
+    fn create_intent(&self, target_app_instance_id: &str) -> PairingIntentV3 {
+        let key_pair = self.secure_store.secure_key_pair();
+        let mut intent = PairingIntentV3 {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: random_bytes(REQUEST_ID_SIZE),
+            initiator_app_instance_id: self.app_info.app_instance_id.clone(),
+            target_app_instance_id: target_app_instance_id.to_owned(),
+            initiator_display_name: take_utf16(&self.app_info.user_name, MAX_DISPLAY_NAME_LENGTH)
+                .to_owned(),
+            initiator_sign_public_key: key_pair.sign_public_key_bytes(),
+            initiator_crypt_public_key: key_pair.crypt_public_key_bytes(),
+            initiator_nonce: random_bytes(NONCE_SIZE),
+            supported_ciphersuites: vec![self.pake_provider.ciphersuite().to_owned()],
+            signature: Vec::new(),
+        };
+        intent.signature = sign_data(
+            &key_pair.sign.secret,
+            &encode_intent_signature_payload(&intent),
+        );
+        intent
+    }
+
+    /// Runs PAKE with the user-entered PIN, proves it to the acceptor, verifies the acceptor's
+    /// proof, and commits.
+    pub async fn submit_pin(
+        &self,
+        session_id: &str,
+        pin: &str,
+        to: &HostAndPort,
+    ) -> PairingV3PinResult {
+        let Some(session) = self
+            .session_store
+            .get(session_id)
+            .filter(|s| s.role == PakeRole::Initiator)
+        else {
+            return PairingV3PinResult::Refused(PairingSessionNotFound);
+        };
+        if pin.len() != PIN_LENGTH || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            return PairingV3PinResult::Refused(PairingProofInvalid);
+        }
+        let Some(peer_share) = session.peer_pake_share.clone() else {
+            return PairingV3PinResult::Refused(PairingInvalidState);
+        };
+        let Ok(pake_session) = self.create_initiator_pake_session(&session, pin) else {
+            return PairingV3PinResult::Refused(PairingInvalidState);
+        };
+        let pake_session = Arc::new(pake_session);
+        let local_share = pake_session.local_share().to_vec();
+        let attached = self
+            .session_store
+            .transition(session_id, &[PinAvailable], |current| PairingSession {
+                pin: Some(Zeroizing::new(pin.to_owned())),
+                pake_session: Some(pake_session.clone()),
+                local_pake_share: Some(local_share.clone()),
+                ..current.clone()
+            })
+            .await;
+        if !matches!(attached, PairingSessionTransitionResult::Success(_)) {
+            return PairingV3PinResult::Refused(PairingInvalidState);
+        }
+        let negotiating = match self
+            .session_store
+            .begin_proof(
+                session_id,
+                session.token_generation,
+                self.timings.generation_grace_millis,
+            )
+            .await
+        {
+            PairingBeginProofResult::Proceed(session) => session,
+            PairingBeginProofResult::WrongGeneration
+            | PairingBeginProofResult::PinExpired
+            | PairingBeginProofResult::GenerationNotReady
+            | PairingBeginProofResult::AttemptsExhausted => {
+                return PairingV3PinResult::Refused(PairingPinExpired);
+            }
+            PairingBeginProofResult::InvalidState(_) => {
+                return PairingV3PinResult::Refused(PairingInvalidState);
+            }
+            PairingBeginProofResult::NotFound => {
+                return PairingV3PinResult::Refused(PairingSessionNotFound);
+            }
+        };
+        let Ok(shared_secret) = pake_session.derive_shared_secret(&peer_share) else {
+            self.session_store.record_proof_failure(session_id).await;
+            return PairingV3PinResult::Refused(PairingProofInvalid);
+        };
+        let hash = transcript_hash(&self.build_transcript(&negotiating, &local_share, &peer_share));
+        let keys = derive_session_keys(&hash, shared_secret.as_slice());
+        drop(shared_secret);
+        let proof = PairingProofV3 {
+            session_id: session.session_id_bytes.clone(),
+            token_generation: session.token_generation,
+            initiator_pake_share: local_share,
+            transcript_hash: hash.to_vec(),
+            initiator_key_confirmation: initiator_confirmation(&keys, &hash).to_vec(),
+            initiator_identity_signature: sign_data(
+                &self.secure_store.secure_key_pair().sign.secret,
+                &identity_signature_payload(PakeRole::Initiator, &hash),
+            ),
+        };
+        // Any failure here retires this generation locally. Without a v3 error code the outcome
+        // is ambiguous (the acceptor may have verified the proof before the response was lost),
+        // so the caller restarts with a fresh session instead of refreshing this one.
+        let response = match self.transport.send_proof(&proof, to).await {
+            Ok(response) => response,
+            Err(failure) => {
+                self.session_store.record_proof_failure(session_id).await;
+                return match refusal_code(&failure) {
+                    Some(code) => PairingV3PinResult::Refused(code),
+                    None => PairingV3PinResult::NetworkError {
+                        failure,
+                        commit_pending: false,
+                    },
+                };
+            }
+        };
+        let response_valid = response.session_id == session.session_id_bytes
+            && response.transcript_hash == hash
+            && constant_time_equals(
+                &acceptor_confirmation(&keys, &hash),
+                &response.acceptor_key_confirmation,
+            )
+            && decode_public_key(&session.peer_sign_public_key).is_ok_and(|key| {
+                verify_data(
+                    &key,
+                    &response.acceptor_identity_signature,
+                    &identity_signature_payload(PakeRole::Acceptor, &hash),
+                )
+            });
+        if !response_valid {
+            // The acceptor (or a MITM) failed mutual confirmation: hard failure.
+            self.session_store.fail(session_id).await;
+            self.cleanup_runtime(session_id);
+            return PairingV3PinResult::Refused(PairingProofInvalid);
+        }
+        let confirmed = self
+            .session_store
+            .complete_proof(
+                session_id,
+                session.token_generation,
+                hash.to_vec(),
+                keys,
+                peer_share,
+            )
+            .await;
+        if !matches!(confirmed, PairingCompleteProofResult::Confirmed(_)) {
+            return PairingV3PinResult::Refused(PairingPinExpired);
+        }
+        self.perform_commit(session_id, to).await
+    }
+
+    fn create_initiator_pake_session(
+        &self,
+        session: &PairingSession,
+        pin: &str,
+    ) -> Result<Spake2Session, PakeError> {
+        let key_pair = self.secure_store.secure_key_pair();
+        let pin_context = encode_pin_context(
+            &session.session_id_bytes,
+            session.token_generation,
+            &session.peer_app_instance_id,
+            &self.app_info.app_instance_id,
+            &session.peer_sign_public_key,
+            &session.peer_crypt_public_key,
+            &key_pair.sign_public_key_bytes(),
+            &key_pair.crypt_public_key_bytes(),
+        );
+        let context = PakeContext::new(
+            &session.session_id_bytes,
+            self.app_info.app_instance_id.clone(),
+            session.peer_app_instance_id.clone(),
+            pin_context,
+        )?;
+        self.pake_provider
+            .create_session(PakeRole::Initiator, pin, &context)
+    }
+
+    /// Completes an interrupted commit. The session must hold a verified transcript
+    /// (`PeerConfirmed` or `Committing`); the commit bytes are deterministic, so a retry is
+    /// byte-identical and the acceptor answers with the original receipt.
+    pub async fn retry_commit(&self, session_id: &str, to: &HostAndPort) -> PairingV3PinResult {
+        self.perform_commit(session_id, to).await
+    }
+
+    async fn perform_commit(&self, session_id: &str, to: &HostAndPort) -> PairingV3PinResult {
+        let Some(session) = self
+            .session_store
+            .get(session_id)
+            .filter(|s| s.role == PakeRole::Initiator)
+        else {
+            return PairingV3PinResult::Refused(PairingSessionNotFound);
+        };
+        let (PeerConfirmed | Committing, Some(keys), Some(transcript_hash)) = (
+            session.state,
+            &session.session_keys,
+            &session.transcript_hash,
+        ) else {
+            return PairingV3PinResult::Refused(PairingInvalidState);
+        };
+        if session.state == PeerConfirmed
+            && !matches!(
+                self.session_store.begin_commit(session_id).await,
+                PairingSessionTransitionResult::Success(_)
+            )
+        {
+            return PairingV3PinResult::Refused(PairingInvalidState);
+        }
+        let commit = PairingCommitV3 {
+            session_id: session.session_id_bytes.clone(),
+            transcript_hash: transcript_hash.clone(),
+            commit_mac: commit_mac(keys, transcript_hash).to_vec(),
+        };
+        let ack = match self.send_commit(&commit, to).await {
+            Ok(ack) => ack,
+            Err(failure) => {
+                return match refusal_code(&failure) {
+                    Some(code) => PairingV3PinResult::Refused(code),
+                    None => PairingV3PinResult::NetworkError {
+                        failure,
+                        commit_pending: true,
+                    },
+                };
+            }
+        };
+        let ack_valid = ack.session_id == session.session_id_bytes
+            && ack.transcript_hash == *transcript_hash
+            && constant_time_equals(&receipt_mac(keys, transcript_hash), &ack.receipt_mac);
+        if !ack_valid {
+            self.session_store.fail(session_id).await;
+            self.cleanup_runtime(session_id);
+            return PairingV3PinResult::Refused(PairingProofInvalid);
+        }
+        let mut persistence_failed = false;
+        let completed = self
+            .session_store
+            .complete_trust(session_id, async |_| {
+                match self.secure_store.save_crypt_public_key(
+                    &session.peer_app_instance_id,
+                    &session.peer_crypt_public_key,
+                ) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(
+                            "pairing v3 key persistence failed session={}: {e}",
+                            short_id(session_id)
+                        );
+                        persistence_failed = true;
+                        false
+                    }
+                }
+            })
+            .await;
+        if persistence_failed {
+            return PairingV3PinResult::NetworkError {
+                failure: ClientApiError::UnknownError,
+                commit_pending: true,
+            };
+        }
+        if !matches!(completed, PairingSessionTransitionResult::Success(_)) {
+            let code = match self.session_store.get(session_id).map(|s| s.state) {
+                Some(state @ (Rejected | Cancelled | Expired)) => state_refusal_code(state),
+                _ => PairingInvalidState,
+            };
+            return PairingV3PinResult::Refused(code);
+        }
+        self.cleanup_runtime(session_id);
+        tracing::info!(
+            "pairing v3 session completed session={}",
+            short_id(session_id)
+        );
+        PairingV3PinResult::Paired {
+            peer_app_instance_id: session.peer_app_instance_id,
+        }
+    }
+
+    /// Sends the commit, retrying a transient transport failure a bounded number of times:
+    /// the commit bytes are deterministic, so a retry is safe and idempotent. A peer answer
+    /// (an error code included) ends the loop.
+    async fn send_commit(
+        &self,
+        commit: &PairingCommitV3,
+        to: &HostAndPort,
+    ) -> ClientApiResult<PairingCommitAckV3> {
+        let mut attempt = 1;
+        loop {
+            match self.transport.send_commit(commit, to).await {
+                Err(failure @ ClientApiError::Failure(_)) => return Err(failure),
+                Err(failure) if attempt < COMMIT_ATTEMPTS => {
+                    tracing::debug!("pairing v3 commit attempt {attempt} failed: {failure:?}");
+                    attempt += 1;
+                    tokio::time::sleep(COMMIT_RETRY_DELAY).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Re-fetches the acceptor's current offer by resending the byte-identical intent and
+    /// adopts its generation (rotated PIN, fresh PAKE share). Used after `PairingPinExpired` or
+    /// `PairingProofInvalid`, where the acceptor is known to have invalidated the generation.
+    /// Not for a lost proof response: the acceptor may have accepted that proof, and the intent
+    /// would then return the same session with no provable generation left.
+    pub async fn refresh_offer(
+        &self,
+        session_id: &str,
+        to: &HostAndPort,
+    ) -> PairingV3RefreshResult {
+        let Some(runtime) = lock(&self.initiator_runtimes).get(session_id).cloned() else {
+            return PairingV3RefreshResult::Refused(PairingSessionNotFound);
+        };
+        let Some(session) = self
+            .session_store
+            .get(session_id)
+            .filter(|s| s.role == PakeRole::Initiator)
+        else {
+            return PairingV3RefreshResult::Refused(PairingSessionNotFound);
+        };
+        if !matches!(session.state, PinAvailable | PakeNegotiating) {
+            return PairingV3RefreshResult::Refused(PairingInvalidState);
+        }
+        let offer = match self.transport.send_intent(&runtime.intent, to).await {
+            Ok(offer) => offer,
+            Err(failure) => {
+                let Some(code) = refusal_code(&failure) else {
+                    return PairingV3RefreshResult::NetworkError(failure);
+                };
+                if matches!(
+                    code,
+                    PairingSessionConsumed
+                        | PairingSessionNotFound
+                        | PairingRejected
+                        | PairingCancelled
+                ) {
+                    self.session_store.fail(session_id).await;
+                    self.cleanup_runtime(session_id);
+                }
+                return PairingV3RefreshResult::Refused(code);
+            }
+        };
+        if let Err(code) = validate_offer(&runtime.intent, &runtime.intent_hash, &offer) {
+            return PairingV3RefreshResult::Refused(code);
+        }
+        if offer.session_id != session.session_id_bytes {
+            // The acceptor no longer knows this session and opened a new one; adopting it
+            // silently would detach the store from the runtime intent.
+            return PairingV3RefreshResult::Refused(PairingTranscriptMismatch);
+        }
+        let offer_hash = offer_hash(&offer).to_vec();
+        let pin_expires_at = self.local_pin_expiry((self.now_epoch_millis)());
+        let adopted = self
+            .session_store
+            .transition(session_id, &[PinAvailable, PakeNegotiating], |current| {
+                PairingSession {
+                    state: PinAvailable,
+                    token_generation: offer.token_generation,
+                    pin_expires_at,
+                    generation_frozen_until: 0,
+                    proof_attempts: 0,
+                    local_pake_share: None,
+                    peer_pake_share: Some(offer.acceptor_pake_share.clone()),
+                    offer_hash: Some(offer_hash),
+                    transcript_hash: None,
+                    ..current.clone().clear_secrets()
+                }
+            })
+            .await;
+        match adopted {
+            PairingSessionTransitionResult::Success(session) => PairingV3RefreshResult::Refreshed {
+                token_generation: session.token_generation,
+                pin_expires_at: session.pin_expires_at,
+            },
+            _ => PairingV3RefreshResult::Refused(PairingInvalidState),
+        }
+    }
+
+    /// Initiator-side cancel: aborts locally and, given the peer address, notifies the acceptor
+    /// best-effort.
+    pub async fn cancel_session(&self, session_id: &str, to: Option<&HostAndPort>) -> bool {
+        let Some(session) = self.session_store.get(session_id) else {
+            return false;
+        };
+        let cancelled = matches!(
+            self.session_store.cancel(session_id).await,
+            PairingSessionTransitionResult::Success(_)
+        );
+        if cancelled {
+            self.cleanup_runtime(session_id);
+            if let Some(to) = to {
+                let cancel = PairingCancelV3 {
+                    session_id: session.session_id_bytes,
+                };
+                if let Err(failure) = self.transport.send_cancel(&cancel, to).await {
+                    tracing::debug!("pairing v3 cancel notification failed: {failure:?}");
+                }
+            }
+        }
+        cancelled
+    }
+
+    /// The acceptor's `pin_expires_at` is on its own, possibly skewed, clock. Locally it only
+    /// feeds the countdown and local hygiene gates, so the initiator projects its own full PIN
+    /// lifetime; the acceptor stays the enforcement point for real expiry.
+    fn local_pin_expiry(&self, now: i64) -> i64 {
+        now + self.timings.pin_lifetime_millis
+    }
+
     // Shared internals
 
     #[allow(clippy::too_many_arguments)]
@@ -800,6 +1359,7 @@ impl PairingProtocolV3Service {
         if let Some(task) = runtime.and_then(|r| lock(&r.rotation_task).take()) {
             task.abort();
         }
+        lock(&self.initiator_runtimes).remove(session_id);
     }
 
     /// The single funnel for every acceptor-side proof rejection. Each spends the same budgets:
@@ -998,6 +1558,57 @@ fn is_canonical_pake_share(share: &[u8]) -> bool {
     share.len() == PAKE_SHARE_SIZE && share[0] == PAKE_SHARE_UNCOMPRESSED_PREFIX
 }
 
+/// The v3 error code the acceptor answered with, if any. Without one the failure is a
+/// transport failure.
+fn refusal_code(failure: &ClientApiError) -> Option<PairingV3ErrorCode> {
+    failure.error_code().and_then(pairing_v3_error_code_of)
+}
+
+/// The initiator's checks of an offer against the intent it answers.
+fn validate_offer(
+    intent: &PairingIntentV3,
+    intent_hash: &[u8; 32],
+    offer: &PairingOfferV3,
+) -> Result<(), PairingV3ErrorCode> {
+    if offer.protocol_version != PROTOCOL_VERSION {
+        return Err(PairingVersionUnsupported);
+    }
+    if !intent
+        .supported_ciphersuites
+        .contains(&offer.selected_ciphersuite)
+    {
+        return Err(PairingCiphersuiteUnsupported);
+    }
+    if offer.session_id.len() != SESSION_ID_SIZE
+        || offer.acceptor_nonce.len() != NONCE_SIZE
+        || offer.token_generation < 1
+        || !is_canonical_pake_share(&offer.acceptor_pake_share)
+        || offer.request_hash != intent_hash
+        || offer.initiator_app_instance_id != intent.initiator_app_instance_id
+        || offer.acceptor_app_instance_id != intent.target_app_instance_id
+    {
+        return Err(PairingTranscriptMismatch);
+    }
+    if !(1..=MAX_KEY_SIZE).contains(&offer.acceptor_sign_public_key.len())
+        || !(1..=MAX_KEY_SIZE).contains(&offer.acceptor_crypt_public_key.len())
+        || !(1..=MAX_SIGNATURE_SIZE).contains(&offer.signature.len())
+    {
+        return Err(PairingIdentityInvalid);
+    }
+    let signature_valid = decode_public_key(&offer.acceptor_crypt_public_key).is_ok()
+        && decode_public_key(&offer.acceptor_sign_public_key).is_ok_and(|key| {
+            verify_data(
+                &key,
+                &offer.signature,
+                &encode_offer_signature_payload(offer),
+            )
+        });
+    if !signature_valid {
+        return Err(PairingIdentityInvalid);
+    }
+    Ok(())
+}
+
 fn state_refusal_code(state: PairingSessionState) -> PairingV3ErrorCode {
     match state {
         Rejected => PairingRejected,
@@ -1021,498 +1632,4 @@ fn short_id(session_id: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Instant;
-
-    use crosspaste_crypto::SecureKeyPair;
-    use crosspaste_crypto::pairing::PairingV3InitiatorEngine;
-
-    use super::*;
-    use crate::pairing::acceptance_window::WindowOpenSource;
-    use crate::pairing::rate_limiter::{DEFAULT_MAX_GLOBAL, DEFAULT_WINDOW_MILLIS};
-    use crate::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
-    use crate::secure::{MemorySecureIo, SecureIo};
-
-    const ACCEPTOR_ID: &str = "acceptor-app";
-    const INITIATOR_ID: &str = "initiator-app";
-
-    struct Harness {
-        service: Arc<PairingProtocolV3Service>,
-        secure_io: Arc<MemorySecureIo>,
-    }
-
-    struct Options {
-        timings: PairingV3Timings,
-        max_proof_failures: u32,
-        max_attempts_per_key: usize,
-        v3_enabled: bool,
-    }
-
-    impl Default for Options {
-        fn default() -> Self {
-            Self {
-                timings: PairingV3Timings::default(),
-                max_proof_failures: MAX_ACCEPTOR_PROOF_FAILURES,
-                max_attempts_per_key: 10,
-                v3_enabled: true,
-            }
-        }
-    }
-
-    fn harness(options: Options) -> Harness {
-        let clock = system_clock();
-        let secure_io = Arc::new(MemorySecureIo::default());
-        let window = Arc::new(PairingAcceptanceWindow::new(
-            options.max_proof_failures,
-            clock.clone(),
-        ));
-        window.open(WindowOpenSource::Local, 60_000);
-        let enabled = options.v3_enabled;
-        let service = Arc::new(PairingProtocolV3Service::new(
-            AppInfo {
-                app_instance_id: ACCEPTOR_ID.into(),
-                app_version: "1.0.0".into(),
-                app_revision: "Unknown".into(),
-                user_name: "Acceptor".into(),
-                pairing_version: Some(3),
-            },
-            Arc::new(Spake2PakeProvider::new()),
-            Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
-            Arc::new(PairingRateLimiter::new(
-                options.max_attempts_per_key,
-                DEFAULT_MAX_GLOBAL,
-                DEFAULT_WINDOW_MILLIS,
-                clock.clone(),
-            )),
-            Arc::new(SecureStore::new(
-                Arc::new(SecureKeyPair::generate()),
-                secure_io.clone(),
-            )),
-            Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-            window,
-            Arc::new(move || enabled),
-            options.timings,
-            clock,
-        ));
-        Harness { service, secure_io }
-    }
-
-    fn initiator() -> (PairingV3InitiatorEngine, Arc<SecureKeyPair>) {
-        let keys = Arc::new(SecureKeyPair::generate());
-        let engine = PairingV3InitiatorEngine::new(
-            INITIATOR_ID.into(),
-            keys.clone(),
-            Arc::new(Spake2PakeProvider::new()),
-        );
-        (engine, keys)
-    }
-
-    impl Harness {
-        async fn intent(
-            &self,
-            intent: &PairingIntentV3,
-        ) -> Result<PairingOfferV3, PairingV3ErrorCode> {
-            self.service
-                .handle_intent(intent, INITIATOR_ID, Some("10.0.0.2"))
-                .await
-        }
-
-        async fn proof(
-            &self,
-            proof: &PairingProofV3,
-        ) -> Result<PairingProofResponseV3, PairingV3ErrorCode> {
-            self.service
-                .handle_proof(proof, INITIATOR_ID, Some("10.0.0.2"))
-                .await
-        }
-
-        async fn commit(
-            &self,
-            commit: &PairingCommitV3,
-        ) -> Result<PairingCommitAckV3, PairingV3ErrorCode> {
-            self.service.handle_commit(commit, INITIATOR_ID).await
-        }
-
-        fn session(&self, offer: &PairingOfferV3) -> PairingSession {
-            self.service
-                .session_store()
-                .get(&hex(&offer.session_id))
-                .unwrap()
-        }
-
-        /// The PIN the acceptor displays for the offer's session.
-        fn pin(&self, offer: &PairingOfferV3) -> String {
-            self.session(offer).pin.unwrap().to_string()
-        }
-
-        /// An engine whose intent was answered with an accepted offer.
-        async fn offered(&self) -> (PairingV3InitiatorEngine, Arc<SecureKeyPair>, PairingOfferV3) {
-            let (mut engine, keys) = initiator();
-            let intent = engine.create_intent(ACCEPTOR_ID, "Phone").unwrap();
-            let offer = self.intent(&intent).await.unwrap();
-            engine.accept_offer(offer.clone()).unwrap();
-            (engine, keys, offer)
-        }
-
-        async fn wait_for(&self, offer: &PairingOfferV3, done: impl Fn(&PairingSession) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !done(&self.session(offer)) {
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out: {:?}",
-                    self.session(offer)
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-    }
-
-    async fn complete(
-        h: &Harness,
-        engine: &mut PairingV3InitiatorEngine,
-        pin: &str,
-    ) -> PairingCommitAckV3 {
-        let proof = engine.build_proof(pin).unwrap();
-        let response = h.proof(&proof).await.unwrap();
-        assert!(engine.verify_proof_response(&response).unwrap());
-        let ack = h.commit(&engine.build_commit().unwrap()).await.unwrap();
-        assert!(engine.verify_commit_ack(&ack).unwrap());
-        ack
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pairs_with_the_initiator_engine_and_trusts_its_key() {
-        let h = harness(Options::default());
-        let (mut engine, keys, offer) = h.offered().await;
-        assert_eq!(h.session(&offer).state, PinAvailable);
-
-        let pin = h.pin(&offer);
-        complete(&h, &mut engine, &pin).await;
-
-        assert_eq!(h.session(&offer).state, Trusted);
-        assert_eq!(
-            h.secure_io.serialized_public_key(INITIATOR_ID).unwrap(),
-            Some(keys.crypt_public_key_bytes())
-        );
-        assert_eq!(
-            engine.acceptor_crypt_public_key().unwrap(),
-            h.service
-                .secure_store
-                .secure_key_pair()
-                .crypt_public_key_bytes()
-        );
-    }
-
-    #[tokio::test]
-    async fn intent_refusals() {
-        let h = harness(Options::default());
-        let (mut engine, _) = initiator();
-        let intent = engine.create_intent(ACCEPTOR_ID, "Phone").unwrap();
-
-        assert_eq!(
-            h.service.handle_intent(&intent, "someone-else", None).await,
-            Err(PairingIdentityInvalid)
-        );
-        let mut tampered = intent.clone();
-        tampered.initiator_display_name.push('!');
-        assert_eq!(h.intent(&tampered).await, Err(PairingIdentityInvalid));
-        let mut wrong_target = intent.clone();
-        wrong_target.target_app_instance_id = "other".into();
-        assert_eq!(h.intent(&wrong_target).await, Err(PairingIdentityInvalid));
-        let mut suites = intent.clone();
-        suites.supported_ciphersuites = vec!["OTHER".into()];
-        assert_eq!(h.intent(&suites).await, Err(PairingCiphersuiteUnsupported));
-        let mut version = intent.clone();
-        version.protocol_version = 2;
-        assert_eq!(h.intent(&version).await, Err(PairingVersionUnsupported));
-
-        h.service.acceptance_window().close();
-        assert_eq!(h.intent(&intent).await, Err(PairingDisabled));
-
-        let disabled = harness(Options {
-            v3_enabled: false,
-            ..Options::default()
-        });
-        assert_eq!(
-            disabled.intent(&intent).await,
-            Err(PairingVersionUnsupported)
-        );
-    }
-
-    #[tokio::test]
-    async fn intent_retry_returns_the_same_offer() {
-        let h = harness(Options::default());
-        let (mut engine, _) = initiator();
-        let intent = engine.create_intent(ACCEPTOR_ID, "Phone").unwrap();
-        let first = h.intent(&intent).await.unwrap();
-        let second = h.intent(&intent).await.unwrap();
-        assert_eq!(first, second);
-        assert_eq!(h.service.session_store().active_sessions().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn fresh_intent_from_the_same_peer_replaces_the_stale_session() {
-        let h = harness(Options::default());
-        let keys = Arc::new(SecureKeyPair::generate());
-        let provider = Arc::new(Spake2PakeProvider::new());
-        let mut first =
-            PairingV3InitiatorEngine::new(INITIATOR_ID.into(), keys.clone(), provider.clone());
-        let mut second = PairingV3InitiatorEngine::new(INITIATOR_ID.into(), keys, provider);
-        let old = h
-            .intent(&first.create_intent(ACCEPTOR_ID, "Phone").unwrap())
-            .await
-            .unwrap();
-        let new = h
-            .intent(&second.create_intent(ACCEPTOR_ID, "Phone").unwrap())
-            .await
-            .unwrap();
-        assert_ne!(old.session_id, new.session_id);
-        assert_eq!(h.session(&old).state, Cancelled);
-        assert_eq!(h.session(&new).state, PinAvailable);
-    }
-
-    #[tokio::test]
-    async fn rate_limited_per_peer() {
-        let h = harness(Options {
-            max_attempts_per_key: 1,
-            ..Options::default()
-        });
-        let (mut engine, _) = initiator();
-        h.intent(&engine.create_intent(ACCEPTOR_ID, "Phone").unwrap())
-            .await
-            .unwrap();
-        let (mut other, _) = initiator();
-        assert_eq!(
-            h.intent(&other.create_intent(ACCEPTOR_ID, "Phone").unwrap())
-                .await,
-            Err(PairingRateLimited),
-            "same app instance id and address"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wrong_pin_rotates_the_generation_and_the_new_pin_pairs() {
-        let h = harness(Options::default());
-        let (mut engine, _, offer) = h.offered().await;
-        let pin = h.pin(&offer);
-        let wrong = if pin == "000000" { "000001" } else { "000000" };
-
-        let proof = engine.build_proof(wrong).unwrap();
-        assert_eq!(h.proof(&proof).await, Err(PairingProofInvalid));
-
-        // The failure nudges the rotation task: generation 2 appears without waiting for expiry.
-        h.wait_for(&offer, |s| s.token_generation == 2 && s.pin.is_some())
-            .await;
-        let resent = engine.intent().unwrap().clone();
-        let rotated = h.intent(&resent).await.unwrap();
-        assert_eq!(rotated.session_id, offer.session_id);
-        assert_eq!(rotated.token_generation, 2);
-        engine.accept_offer(rotated.clone()).unwrap();
-        complete(&h, &mut engine, &h.pin(&rotated)).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proof_for_a_dead_generation_is_refused() {
-        let h = harness(Options::default());
-        let (mut engine, _, offer) = h.offered().await;
-        let wrong = if h.pin(&offer) == "000000" {
-            "000001"
-        } else {
-            "000000"
-        };
-        assert_eq!(
-            h.proof(&engine.build_proof(wrong).unwrap()).await,
-            Err(PairingProofInvalid)
-        );
-        // Generation 1 died with the failure: no second guess against it is evaluated.
-        engine.accept_offer(offer.clone()).unwrap();
-        let retry = engine.build_proof("111111").unwrap();
-        assert_eq!(h.proof(&retry).await, Err(PairingPinExpired));
-    }
-
-    #[tokio::test]
-    async fn failure_budget_locks_the_window() {
-        let h = harness(Options {
-            max_proof_failures: 1,
-            ..Options::default()
-        });
-        let (mut engine, _, offer) = h.offered().await;
-        let wrong = if h.pin(&offer) == "000000" {
-            "000001"
-        } else {
-            "000000"
-        };
-        assert_eq!(
-            h.proof(&engine.build_proof(wrong).unwrap()).await,
-            Err(PairingProofInvalid)
-        );
-        assert!(h.service.acceptance_window().is_locked());
-
-        let (mut next, _) = initiator();
-        assert_eq!(
-            h.intent(&next.create_intent(ACCEPTOR_ID, "Phone").unwrap())
-                .await,
-            Err(PairingDisabled)
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn byte_identical_commit_retry_gets_the_same_receipt() {
-        let h = harness(Options::default());
-        let (mut engine, _, offer) = h.offered().await;
-        let proof = engine.build_proof(&h.pin(&offer)).unwrap();
-        let response = h.proof(&proof).await.unwrap();
-        assert!(engine.verify_proof_response(&response).unwrap());
-        let commit = engine.build_commit().unwrap();
-
-        let first = h.commit(&commit).await.unwrap();
-        let retry = h.commit(&commit).await.unwrap();
-        assert_eq!(first, retry);
-        assert_eq!(
-            h.service.handle_commit(&commit, "someone-else").await,
-            Err(PairingSessionNotFound)
-        );
-        let mut forged = commit.clone();
-        forged.commit_mac[0] ^= 1;
-        assert_eq!(h.commit(&forged).await, Err(PairingSessionConsumed));
-        assert!(engine.verify_commit_ack(&retry).unwrap());
-    }
-
-    /// A proof built with the right PIN, then tampered: every security check must reject it
-    /// through the failure funnel (generation dies and rotates), like a wrong PIN.
-    async fn tampered_proof_is_rejected(tamper: impl FnOnce(&mut PairingProofV3)) {
-        let h = harness(Options::default());
-        let (mut engine, _, offer) = h.offered().await;
-        let mut proof = engine.build_proof(&h.pin(&offer)).unwrap();
-        tamper(&mut proof);
-        assert_eq!(h.proof(&proof).await, Err(PairingProofInvalid));
-        h.wait_for(&offer, |s| s.token_generation == 2 && s.pin.is_some())
-            .await;
-        assert_eq!(h.session(&offer).state, PinAvailable);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proof_with_a_foreign_transcript_hash_is_rejected() {
-        tampered_proof_is_rejected(|p| p.transcript_hash[0] ^= 1).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proof_with_a_tampered_key_confirmation_is_rejected() {
-        tampered_proof_is_rejected(|p| p.initiator_key_confirmation[0] ^= 1).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proof_signed_by_a_foreign_identity_is_rejected() {
-        tampered_proof_is_rejected(|p| {
-            p.initiator_identity_signature = sign_data(
-                &SecureKeyPair::generate().sign.secret,
-                &identity_signature_payload(PakeRole::Initiator, &p.transcript_hash),
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn proof_with_an_off_curve_share_is_rejected() {
-        tampered_proof_is_rejected(|p| p.initiator_pake_share[1..].fill(0xFF)).await;
-    }
-
-    #[tokio::test]
-    async fn compressed_proof_share_is_rejected_at_the_wire_boundary() {
-        let h = harness(Options {
-            max_proof_failures: 1,
-            ..Options::default()
-        });
-        let (mut engine, _, offer) = h.offered().await;
-        let mut proof = engine.build_proof(&h.pin(&offer)).unwrap();
-        proof.initiator_pake_share[0] = 0x02;
-        proof.initiator_pake_share.truncate(33);
-        assert_eq!(h.proof(&proof).await, Err(PairingProofInvalid));
-        // Refused by shape before any budget is spent.
-        let session = h.session(&offer);
-        assert_eq!((session.state, session.token_generation), (PinAvailable, 1));
-        assert!(!h.service.acceptance_window().is_locked());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn commit_replay_after_the_session_is_pruned_resolves_from_the_receipt_cache() {
-        let h = harness(Options::default());
-        let (mut engine, _, offer) = h.offered().await;
-        let proof = engine.build_proof(&h.pin(&offer)).unwrap();
-        assert!(
-            engine
-                .verify_proof_response(&h.proof(&proof).await.unwrap())
-                .unwrap()
-        );
-        let commit = engine.build_commit().unwrap();
-        let ack = h.commit(&commit).await.unwrap();
-        assert!(h.service.dismiss_session(&hex(&offer.session_id)));
-        assert!(
-            h.service
-                .session_store()
-                .get(&hex(&offer.session_id))
-                .is_none()
-        );
-
-        assert_eq!(h.commit(&commit).await, Ok(ack));
-        assert_eq!(
-            h.service.handle_commit(&commit, "someone-else").await,
-            Err(PairingSessionNotFound)
-        );
-        let mut forged = commit.clone();
-        forged.commit_mac[0] ^= 1;
-        assert_eq!(h.commit(&forged).await, Err(PairingSessionConsumed));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_the_service_stops_its_background_tasks() {
-        let h = harness(Options::default());
-        let (_, _, offer) = h.offered().await;
-        let weak = Arc::downgrade(&h.service);
-        let store = h.service.session_store().clone();
-        drop(h);
-        // Nothing but the caller kept the service alive: no task holds it while waiting.
-        assert!(weak.upgrade().is_none());
-        assert!(store.get(&hex(&offer.session_id)).is_some());
-    }
-
-    #[tokio::test]
-    async fn peer_cancel_and_local_reject() {
-        let h = harness(Options::default());
-        let (engine, _, offer) = h.offered().await;
-        let cancel = engine.build_cancel().unwrap();
-        // Another peer cannot cancel it.
-        h.service
-            .handle_cancel(&cancel, "someone-else")
-            .await
-            .unwrap();
-        assert_eq!(h.session(&offer).state, PinAvailable);
-        h.service
-            .handle_cancel(&cancel, INITIATOR_ID)
-            .await
-            .unwrap();
-        assert_eq!(h.session(&offer).state, Cancelled);
-
-        let (_, _, offer) = h.offered().await;
-        assert!(h.service.reject_session(&hex(&offer.session_id)).await);
-        assert_eq!(h.session(&offer).state, Rejected);
-        assert!(!h.service.reject_session(&hex(&offer.session_id)).await);
-        assert!(h.service.dismiss_session(&hex(&offer.session_id)));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expired_pin_rotates_and_expired_session_ends() {
-        let h = harness(Options {
-            timings: PairingV3Timings {
-                pin_lifetime_millis: 100,
-                generation_grace_millis: 50,
-                session_ttl_millis: 600,
-            },
-            ..Options::default()
-        });
-        let (_, _, offer) = h.offered().await;
-        h.wait_for(&offer, |s| s.token_generation >= 2).await;
-        h.wait_for(&offer, |s| s.state == Expired).await;
-        assert!(h.session(&offer).pin.is_none());
-    }
-}
+mod tests;
