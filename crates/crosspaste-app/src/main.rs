@@ -92,7 +92,9 @@ fn pair_target(
 }
 
 async fn run_pair(bootstrap: bootstrap::Bootstrap, to: net::HostAndPort) -> ExitCode {
-    let app = app_module::AppModule::new(bootstrap);
+    let Some(app) = app_module(bootstrap) else {
+        return ExitCode::FAILURE;
+    };
     match pair_command::run_pair(&app, &to).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -100,6 +102,18 @@ async fn run_pair(bootstrap: bootstrap::Bootstrap, to: net::HostAndPort) -> Exit
             ExitCode::FAILURE
         }
     }
+}
+
+fn app_module(bootstrap: bootstrap::Bootstrap) -> Option<app_module::AppModule> {
+    let data_dir = bootstrap.data_dir.clone();
+    app_module::AppModule::new(bootstrap)
+        .inspect_err(|e| {
+            tracing::error!(
+                "CrossPaste failed to open the database in {}: {e}",
+                data_dir.display()
+            )
+        })
+        .ok()
 }
 
 /// Same switch as the Kotlin desktop: `args.contains("--headless")`.
@@ -139,7 +153,9 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
         crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
         "CrossPaste starting in headless mode"
     );
-    let app = app_module::AppModule::new(bootstrap);
+    let Some(app) = app_module(bootstrap) else {
+        return ExitCode::FAILURE;
+    };
     if let Err(e) = app.start().await {
         tracing::error!("CrossPaste failed to start: {e}");
         app.shutdown().await;

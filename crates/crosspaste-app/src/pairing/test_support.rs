@@ -29,7 +29,9 @@ use super::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
 use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::{BoxFuture, PairingV3Transport};
 use crate::net::client_api::{ClientApiError, ClientApiResult};
-use crate::secure::{MemorySecureIo, SecureStore};
+use crate::secure::SecureStore;
+use crosspaste_storage::Database;
+use crosspaste_storage::secure::SqlSecureDao;
 
 pub const ACCEPTOR_ID: &str = "acceptor-app";
 pub const INITIATOR_ID: &str = "initiator-app";
@@ -59,11 +61,13 @@ pub fn service(
     transport: Arc<dyn PairingV3Transport>,
 ) -> (
     Arc<PairingProtocolV3Service>,
-    Arc<MemorySecureIo>,
+    Arc<SqlSecureDao>,
     Arc<SecureKeyPair>,
 ) {
     let clock = system_clock();
-    let secure_io = Arc::new(MemorySecureIo::default());
+    let secure_io = Arc::new(SqlSecureDao::new(Arc::new(
+        Database::open_in_memory().expect("in-memory database"),
+    )));
     let key_pair = Arc::new(SecureKeyPair::generate());
     let window = Arc::new(PairingAcceptanceWindow::new(
         options.max_proof_failures,
@@ -202,10 +206,10 @@ impl PairingV3Transport for PeerTransport {
 /// An initiator service wired to an acceptor service.
 pub struct Pair {
     pub acceptor: Arc<PairingProtocolV3Service>,
-    pub acceptor_io: Arc<MemorySecureIo>,
+    pub acceptor_io: Arc<SqlSecureDao>,
     pub acceptor_keys: Arc<SecureKeyPair>,
     pub initiator: Arc<PairingProtocolV3Service>,
-    pub initiator_io: Arc<MemorySecureIo>,
+    pub initiator_io: Arc<SqlSecureDao>,
     pub initiator_keys: Arc<SecureKeyPair>,
     pub transport: Arc<PeerTransport>,
     pub to: HostAndPort,

@@ -136,7 +136,6 @@ mod tests {
     use crate::pairing::protocol_service::PairingV3PinResult;
     use crate::pairing::protocol_service::PairingV3StartResult;
     use crate::pairing::test_support::{Options, service};
-    use crate::secure::{MemorySecureIo, SecureIo};
 
     const ACCEPTOR_ID: &str = "acceptor-app";
     const INITIATOR_ID: &str = "initiator-app";
@@ -156,7 +155,7 @@ mod tests {
     struct Acceptor {
         server: PasteServer,
         service: Arc<PairingProtocolV3Service>,
-        secure_io: Arc<MemorySecureIo>,
+        secure_io: Arc<crosspaste_storage::secure::SqlSecureDao>,
         to: HostAndPort,
     }
 

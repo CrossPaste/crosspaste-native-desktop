@@ -1,0 +1,45 @@
+//! The schema a new Rust database gets must be the one a new Kotlin database gets, down to the
+//! statement text and the order of `sqlite_master` (`tests/fixtures/kotlin_schema.json`, from
+//! the Kotlin `DesktopDriverFactory`; see "Golden fixtures" in `docs/REWRITE.md`).
+
+use crosspaste_storage::{DB_NAME, Database};
+use serde_json::{Value, json};
+
+fn sqlite_master(db: &Database) -> Vec<Value> {
+    let conn = db.connection();
+    let mut statement = conn
+        .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok(json!({
+                "type": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "tblName": row.get::<_, String>(2)?,
+                "sql": row.get::<_, Option<String>>(3)?,
+            }))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn new_database_matches_kotlin_schema() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/kotlin_schema.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join(DB_NAME)).unwrap();
+
+    let user_version: i64 = db
+        .connection()
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(user_version, fixture["userVersion"].as_i64().unwrap());
+
+    let expected = fixture["sqliteMaster"].as_array().unwrap();
+    let actual = sqlite_master(&db);
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "sqlite_master row {index}");
+    }
+    assert_eq!(actual.len(), expected.len());
+}
