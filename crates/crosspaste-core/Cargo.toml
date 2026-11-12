@@ -12,3 +12,6 @@ base64.workspace = true
 indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
+icu_properties = "2"
+icu_segmenter = "2"

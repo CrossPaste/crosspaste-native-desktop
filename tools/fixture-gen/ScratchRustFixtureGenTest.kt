@@ -3,6 +3,11 @@ package com.crosspaste.rustfixture
 import com.crosspaste.app.AppFileType
 import com.crosspaste.app.AppInfo
 import com.crosspaste.db.DesktopDriverFactory
+import com.crosspaste.db.createDatabase
+import com.crosspaste.db.paste.SqlPasteDao
+import com.crosspaste.db.paste.SqlPasteTagDao
+import com.crosspaste.paste.item.DefaultPasteItemReader
+import com.crosspaste.task.TaskSubmitter
 import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.notice.OversizePasteNotice
 import com.crosspaste.dto.pairing.v3.PairingCancelV3
@@ -47,6 +52,7 @@ import com.crosspaste.pairing.v3.PakeEcOps
 import com.crosspaste.pairing.v3.PakeRole
 import com.crosspaste.pairing.v3.Spake2PakeProvider
 import com.crosspaste.path.UserDataPathProvider
+import com.crosspaste.paste.DesktopSearchContentService
 import com.crosspaste.paste.PasteCollection
 import com.crosspaste.paste.PasteData
 import com.crosspaste.paste.PasteTag
@@ -448,6 +454,38 @@ class ScratchRustFixtureGenTest {
             }
         }
 
+    // Search index words. CJK and Hangul inputs are left out on purpose: the Rust segmenter
+    // differs there (see "Known, intentional divergences" in docs/REWRITE.md).
+    private fun searchTerms(): JsonArray =
+        buildJsonArray {
+            val service = DesktopSearchContentService()
+            listOf(
+                "Hello, world! hello",
+                "mail foo@bar.com today",
+                "https://example.com/path?q=1&r=two#frag",
+                "version 2.1.0.2271 costs \$3.14 or 1,000.50",
+                "don't stop c++ a-b say\"hi\" snake_case camelCase",
+                "  leading\ttabs\nand\r\nnewlines  ",
+                "emoji 😀 rocket🚀 ok",
+                "superscript x² and ½ and Ⅻ",
+                "Straße ÉCOLE naïve café",
+                "Привет мир Γειά σου",
+                "مرحبا بالعالم שלום",
+                "/Users/geekcat/crosspaste/release-2.1.0.zip",
+                "#tag @mention 100% ~tilde",
+                "",
+                "...!!!",
+            ).forEach { input ->
+                add(
+                    buildJsonObject {
+                        put("input", input)
+                        put("terms", JsonArray(service.createSearchTerms(input).map { JsonPrimitive(it) }))
+                        put("content", service.createSearchContent("Source App", input))
+                    },
+                )
+            }
+        }
+
     @Test
     fun generate() {
         val out = System.getenv("CROSSPASTE_FIXTURE_OUT") ?: return
@@ -460,6 +498,7 @@ class ScratchRustFixtureGenTest {
                 put("hashes", hashes())
                 put("hashArrays", hashArrays())
                 put("txtRecords", txtRecords())
+                put("searchTerms", searchTerms())
             }
         val pretty = Json { prettyPrint = true }
         File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
@@ -715,4 +754,133 @@ class ScratchRustFixtureGenTest {
             factory.closeDriver()
         }
     }
+    // ---- dev database check (not a fixture: the output stays outside the repository) ----
+
+    /**
+     * Runs the paste and tag queries on a copy of a real database, for
+     * `crates/crosspaste-storage/tests/dev_database.rs` to repeat and compare.
+     */
+    @Test
+    fun checkDevDatabase() =
+        runBlocking {
+            val source = System.getenv("CROSSPASTE_DEV_DB") ?: return@runBlocking
+            val out = System.getenv("CROSSPASTE_DEV_DB_CHECK_OUT")!!
+            val appInstanceId = System.getenv("CROSSPASTE_DEV_APP_INSTANCE_ID")!!
+            // Work on a copy: opening migrates an older database and leaves -wal/-shm files.
+            val dbPath = Files.createTempDirectory("crosspaste-dev-check").resolve("crosspaste.db")
+            Files.copy(java.nio.file.Path.of(source), dbPath)
+            java.nio.file.Path.of("$source-wal").takeIf { Files.exists(it) }?.let {
+                Files.copy(it, java.nio.file.Path.of("$dbPath-wal"))
+            }
+            val userDataPathProvider = mockk<UserDataPathProvider>(relaxed = true)
+            every { userDataPathProvider.resolve("crosspaste.db", AppFileType.DATA) } returns
+                dbPath.toOkioPath()
+            val factory = DesktopDriverFactory(userDataPathProvider)
+            val database = createDatabase(factory)
+            val searchContentService = DesktopSearchContentService()
+            val pasteDao =
+                SqlPasteDao(
+                    appInfo = AppInfo(appInstanceId, "1.0.0", "Unknown", "user"),
+                    database = database,
+                    pasteItemReader = DefaultPasteItemReader(),
+                    searchContentService = searchContentService,
+                    taskSubmitter = mockk<TaskSubmitter>(relaxed = true),
+                    userDataPathProvider = userDataPathProvider,
+                )
+            val tagDao = SqlPasteTagDao(database)
+            val tags = tagDao.getAllTagsBlock()
+            data class Search(
+                val name: String,
+                val query: String? = null,
+                val local: Boolean? = null,
+                val types: List<Int> = listOf(),
+                val sort: Boolean = true,
+                val tag: Long? = null,
+                val limit: Int = 5000,
+            )
+            val searches =
+                buildList {
+                    add(Search("list_desc_50", limit = 50))
+                    add(Search("list_asc_50", sort = false, limit = 50))
+                    add(Search("list_all"))
+                    add(Search("local", local = true))
+                    add(Search("remote", local = false))
+                    (-1..6).forEach { add(Search("type_$it", types = listOf(it))) }
+                    add(Search("types_text_url", types = listOf(0, 1)))
+                    tags.forEach { add(Search("tag_${it.id}", tag = it.id)) }
+                    listOf(
+                        "crosspaste", "release", "geekcat", "https", "github.com", "2.1.0", "foo",
+                        "android studio", "kotlin multiplatform", "Google Chrome", "zip",
+                        "同步", "配对", "测试", "代码", "用户", "一个", "没有", "的", "クリップ", "복사",
+                    ).forEach { query ->
+                        add(Search("q_$query", query = query))
+                        add(Search("q_${query}_asc", query = query, sort = false))
+                    }
+                    add(Search("q_crosspaste_local", query = "crosspaste", local = true))
+                    add(Search("q_crosspaste_text", query = "crosspaste", types = listOf(0)))
+                    tags.forEach { add(Search("q_crosspaste_tag_${it.id}", query = "crosspaste", tag = it.id)) }
+                }
+            val root =
+                buildJsonObject {
+                    put("appInstanceId", appInstanceId)
+                    put(
+                        "tags",
+                        JsonArray(
+                            tags.map {
+                                buildJsonObject {
+                                    put("id", it.id)
+                                    put("name", it.name)
+                                    put("color", it.color)
+                                    put("sortOrder", it.sortOrder)
+                                }
+                            },
+                        ),
+                    )
+                    put("activeCount", pasteDao.getActiveCount())
+                    put("size", pasteDao.getSize(true))
+                    put("taggedSize", pasteDao.getSize(false))
+                    put("minCreateTime", pasteDao.getMinPasteDataCreateTime())
+                    put("distinctSources", JsonArray(pasteDao.getDistinctSources().map { JsonPrimitive(it) }))
+                    put(
+                        "searches",
+                        JsonArray(
+                            searches.map { search ->
+                                val terms = search.query?.let { searchContentService.createSearchTerms(it) } ?: listOf()
+                                val results =
+                                    pasteDao.searchPasteData(
+                                        searchTerms = terms,
+                                        local = search.local,
+                                        pasteTypeList = search.types,
+                                        sort = search.sort,
+                                        tag = search.tag,
+                                        limit = search.limit,
+                                    )
+                                buildJsonObject {
+                                    put("name", search.name)
+                                    search.query?.let { put("query", it) }
+                                    put("terms", JsonArray(terms.map { JsonPrimitive(it) }))
+                                    search.local?.let { put("local", it) }
+                                    put("types", JsonArray(search.types.map { JsonPrimitive(it) }))
+                                    put("sort", search.sort)
+                                    search.tag?.let { put("tag", it) }
+                                    put("limit", search.limit)
+                                    put("ids", JsonArray(results.map { JsonPrimitive(it.id) }))
+                                    put(
+                                        "tagsOfFirst",
+                                        JsonArray(
+                                            results.take(20).map { paste ->
+                                                JsonArray(tagDao.getPasteTagsBlock(paste.id).map { JsonPrimitive(it) })
+                                            },
+                                        ),
+                                    )
+                                }
+                            },
+                        ),
+                    )
+                }
+            factory.closeDriver()
+            val pretty = Json { prettyPrint = true }
+            File(out).writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+            println("wrote ${searches.size} searches to $out")
+        }
 }

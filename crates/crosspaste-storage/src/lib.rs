@@ -3,6 +3,7 @@
 //! desktop for existing users (see `docs/REWRITE.md`).
 
 pub mod database;
+pub mod paste;
 pub mod schema;
 pub mod secure;
 
