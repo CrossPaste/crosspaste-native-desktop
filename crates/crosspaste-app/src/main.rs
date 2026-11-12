@@ -84,6 +84,9 @@ fn pair_target(
         )
     };
     let target = args.next().ok_or_else(usage)?;
+    if args.next().is_some() {
+        return Err(usage());
+    }
     let target = target.to_str().ok_or_else(usage)?;
     pair_command::parse_target(target).map(Some)
 }
@@ -212,6 +215,7 @@ mod tests {
             Ok(Some(net::HostAndPort::new("10.0.0.5", 13200)))
         );
         assert!(pair_target(args(&["crosspaste", "pair"])).is_err());
+        assert!(pair_target(args(&["crosspaste", "pair", "h", "extra"])).is_err());
     }
 
     #[cfg(unix)]
