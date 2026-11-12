@@ -36,12 +36,12 @@ impl SqlSyncRuntimeInfoDao {
         let conn = self.database.connection();
         let mut statement =
             conn.prepare("SELECT * FROM SyncRuntimeInfoEntity ORDER BY createTime DESC")?;
-        statement.query_map([], |row| self.from_row(row))?.collect()
+        statement.query_map([], |row| self.mapper(row))?.collect()
     }
 
     pub fn get_sync_runtime_info(&self, app_instance_id: &str) -> Result<Option<SyncRuntimeInfo>> {
         get_in(&self.database.connection(), app_instance_id, |row| {
-            self.from_row(row)
+            self.mapper(row)
         })
     }
 
@@ -133,7 +133,7 @@ WHERE appInstanceId = ?",
         let app_info = &sync_info.app_info;
         let endpoint_info = &sync_info.endpoint_info;
         let platform = &endpoint_info.platform;
-        let existing = get_in(&tx, &app_info.app_instance_id, |row| self.from_row(row))?;
+        let existing = get_in(&tx, &app_info.app_instance_id, |row| self.mapper(row))?;
 
         if let Some(existing) = existing {
             // Recency-ordered, capacity-capped merge (LRU) instead of an unbounded union
@@ -262,7 +262,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 
     /// Kotlin `SyncRuntimeInfo.mapper`, over the columns of `SELECT *` in table order. The
     /// integer columns narrow as Kotlin's `toInt`/`toShort` do.
-    fn from_row(&self, row: &Row) -> Result<SyncRuntimeInfo> {
+    fn mapper(&self, row: &Row) -> Result<SyncRuntimeInfo> {
         let app_instance_id: String = row.get(0)?;
         let host_info_list =
             self.decode_host_info_list(&app_instance_id, &row.get::<_, String>(9)?);
