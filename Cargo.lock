@@ -149,6 +149,7 @@ name = "crosspaste-app"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "crosspaste-core",
  "crosspaste-crypto",
  "crosspaste-platform",
  "serde",
