@@ -15,6 +15,7 @@ use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde_json::{Value, json};
 
 fn env(name: &str) -> String {
@@ -242,4 +243,48 @@ fn check_stored_json_round_trip(database: &Database) {
         checked += 1;
     }
     println!("stored JSON: {checked} rows serialize back to the stored text");
+}
+
+/// Reads every device of the dev copy through the DAO, and requires each stored host list to
+/// serialize back to exactly its stored text (the DAO rewrites it on every change). Needs only
+/// `CROSSPASTE_DEV_DB`.
+#[test]
+#[ignore = "needs a local copy of a real database"]
+fn sync_runtime_infos_read_back_on_the_dev_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crosspaste.db");
+    copy_database(&env("CROSSPASTE_DEV_DB"), &path);
+    let database = Arc::new(Database::open(&path).unwrap());
+
+    let stored: Vec<(String, String)> = {
+        let conn = database.connection();
+        let mut statement = conn
+            .prepare(
+                "SELECT appInstanceId, hostInfo FROM SyncRuntimeInfoEntity ORDER BY appInstanceId",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // Rows can share a createTime, so pair them by id rather than by the DAO's order
+    let mut devices = SqlSyncRuntimeInfoDao::new(database)
+        .get_all_sync_runtime_infos()
+        .unwrap();
+    devices.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
+
+    assert!(!devices.is_empty(), "the dev copy has no devices");
+    assert_eq!(devices.len(), stored.len());
+    for (device, (app_instance_id, host_info)) in devices.iter().zip(&stored) {
+        assert_eq!(&device.app_instance_id, app_instance_id);
+        // A row that fails to decode reads as `[]`, which only matches a stored `[]`
+        assert_eq!(
+            &serde_json::to_string(&device.host_info_list).unwrap(),
+            host_info,
+            "{app_instance_id}"
+        );
+    }
+    println!("sync runtime infos: {} devices read back", devices.len());
 }
