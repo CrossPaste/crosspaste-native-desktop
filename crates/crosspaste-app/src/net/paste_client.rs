@@ -52,6 +52,7 @@ pub struct Target<'a> {
 pub struct PasteResponse {
     pub url: String,
     pub status: StatusCode,
+    pub headers: HeaderMap,
     pub body: Vec<u8>,
 }
 
@@ -100,7 +101,19 @@ impl PasteClient {
         url: &str,
         timeout: Duration,
     ) -> ClientApiResult<PasteResponse> {
-        let request = self.client.get(url).timeout(timeout);
+        self.get_with_headers(target, HeaderMap::new(), url, timeout)
+            .await
+    }
+
+    /// A GET with extra request headers (Kotlin's `headersBuilder`).
+    pub async fn get_with_headers(
+        &self,
+        target: Option<Target<'_>>,
+        headers: HeaderMap,
+        url: &str,
+        timeout: Duration,
+    ) -> ClientApiResult<PasteResponse> {
+        let request = self.client.get(url).headers(headers).timeout(timeout);
         self.send(request, None, target).await
     }
 
@@ -129,11 +142,17 @@ impl PasteClient {
         let response = request.send().await.map_err(classify)?;
         let url = response.url().to_string();
         let status = response.status();
+        let headers = response.headers().clone();
         let body = match processor {
             Some(processor) if status.is_success() => read_decrypted(response, &processor).await?,
             _ => response.bytes().await.map_err(classify)?.to_vec(),
         };
-        Ok(PasteResponse { url, status, body })
+        Ok(PasteResponse {
+            url,
+            status,
+            headers,
+            body,
+        })
     }
 
     fn message_processor(

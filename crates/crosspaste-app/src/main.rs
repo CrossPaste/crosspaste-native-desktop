@@ -19,6 +19,9 @@ mod platform_utils;
 #[allow(dead_code)]
 mod secure;
 mod secure_store;
+mod striped_mutex;
+// The handler queries and manual resolves are driven by the UI, mDNS, and sync.
+#[allow(dead_code)]
 mod sync;
 
 use std::ffi::OsString;

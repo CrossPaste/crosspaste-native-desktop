@@ -9,7 +9,9 @@ pub mod response;
 pub mod routing;
 pub mod server;
 pub mod sync_api;
+pub mod sync_info_advertiser;
 pub mod sync_info_factory;
+pub mod telnet_helper;
 
 use std::fmt;
 

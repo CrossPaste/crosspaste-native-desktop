@@ -7,7 +7,7 @@
 mod sync_runtime_info;
 mod sync_runtime_info_dao;
 
-pub use sync_runtime_info::SyncRuntimeInfo;
+pub use sync_runtime_info::{SyncRuntimeInfo, host_info_list_equal};
 pub use sync_runtime_info_dao::SqlSyncRuntimeInfoDao;
 
 /// Kotlin `SyncState`.
