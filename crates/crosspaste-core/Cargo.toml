@@ -15,3 +15,7 @@ serde_json.workspace = true
 # Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
 icu_properties = "2"
 icu_segmenter = "2"
+# HTML text for search and summaries (Kotlin uses ksoup).
+scraper = "0.29"
+# The `\fcharset` code pages of RTF text (Kotlin uses the JDK charsets).
+encoding_rs = "0.8"

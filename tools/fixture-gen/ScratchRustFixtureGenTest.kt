@@ -7,6 +7,8 @@ import com.crosspaste.db.createDatabase
 import com.crosspaste.db.paste.SqlPasteDao
 import com.crosspaste.db.paste.SqlPasteTagDao
 import com.crosspaste.paste.item.DefaultPasteItemReader
+import com.crosspaste.utils.DesktopRtfUtils
+import com.crosspaste.utils.HtmlUtils
 import com.crosspaste.task.TaskSubmitter
 import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.notice.OversizePasteNotice
@@ -486,6 +488,80 @@ class ScratchRustFixtureGenTest {
             }
         }
 
+    private val htmlInputs =
+        listOf(
+            "<p>Hello <b>world</b></p>",
+            "<html><head><title>T</title><meta charset=\"utf-8\"></head><body><p>a</p>\n<p>b</p></body></html>",
+            "line1<br>line2<br/>line3",
+            "<div>x &amp; y &lt;z&gt; &nbsp;nbsp &copy; &#20013;</div>",
+            "<script>var a = 1;</script><style>p{}</style><p>visible</p><noscript>ns</noscript>",
+            "<ul><li>one</li><li>two</li></ul><table><tr><td>c1</td><td>c2</td></tr></table>",
+            "<pre>  keep\n  spaces  </pre>",
+            "literal \\n backslash-n and a\\<b>n</b>",
+            "<p>中文 段落</p><p>第二段</p>",
+            "<!-- comment --><textarea>ta</textarea><title>in body</title>",
+            "plain text without tags",
+            "",
+            "<p></p><br>",
+            "<meta charset=\"utf-8\"><span style=\"color:red\">Word</span><o:p></o:p>",
+            "<a href=\"https://e.com\">link</a> tail",
+            "<frameset><frame src=\"a.html\"></frameset>",
+            "<noscript><p>ns para</p></noscript>after",
+            "<svg><text>svg text</text></svg><math><mi>x</mi></math>",
+        )
+
+    private val rtfInputs =
+        listOf(
+            "{\\rtf1\\ansi\\deff0 {\\fonttbl {\\f0 Times;}}\\f0 Hello \\b bold\\b0  world\\par next}",
+            "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n{\\colortbl;\\red255\\green255\\blue255;}\n\\pard\\tx560\\pardirnatural\\partightenfactor0\n\n\\f0\\fs24 \\cf0 Line one\\\nLine two}",
+            "{\\rtf1\\ansi caf\\'e9 \\'93quoted\\'94 tab\\tab end}",
+            "{\\rtf1\\ansi\\uc1 \\u20013?\\u25991? done}",
+            "{\\rtf1\\ansi {\\*\\generator Riched20;}{\\info{\\title T}}body\\line two}",
+            "{\\rtf1\\ansi escaped \\{ braces \\} and \\\\ slash}",
+            "{\\rtf1\\ansi {\\stylesheet{\\s0 Normal;}}para1\\par\\par para3\\par}",
+            "not rtf at all",
+            "",
+            "{\\rtf1\\ansi\\ansicpg936\\deff0{\\fonttbl{\\f0\\fnil\\fcharset134 SimSun;}{\\f1\\fswiss\\fcharset0 Arial;}}\\f0\\'d6\\'d0\\'ce\\'c4\\f1  abc\\par\\f0\\'d6\\f1 x\\par}",
+            "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\\f0 \\'93smart\\'94 \\'85 end}",
+            "{\\rtf1\\ansi\\uc0 \\u20013\\u25991 \\uc2 \\u26085??x\\u-3913? done}",
+            "{\\rtf1\\ansi raw 中文 utf8 é}",
+            "{\\rtf1\\ansi a{\\*\\unknowndest hidden}b{\\field{\\*\\fldinst HYPERLINK x}{\\fldrslt shown}}c{\\pict\\pngblip 89504e47}d}",
+            "{\\rtf1\\ansi before\\bin3 xyzafter}",
+            "{\\rtf1\\ansi{\\fonttbl{\\f0\\fcharset134 S;}{\\f1\\fcharset0 A;}}\\deff1\\f0\\plain \\'d6\\'d0}",
+            "{\\rtf1\\ansi unterminated {\\b group",
+            "{\\rtf1\\ansi a}}",
+            "lead text{\\rtf1\\ansi body}trailing",
+            "{\\rtf1\\mac caf\\'8e \\'d2q\\'d3}",
+            "{\\rtf1\\ansi c1\\cell c2\\cell\\row r2\\par\\pard\\plain plain\\~nb\\-soft\\_hy\\emdash\\bullet}",
+            "{\\rtf1\\ansi{\\stylesheet{\\s0\\f0 Normal;}{\\*\\cs10\\additive Default;}}{\\info{\\author me}}text\\'zz\\'4}",
+            "{\\rtf1\\ansi\\pard\\par\\par}",
+            "{\\rtf1\\ansi first}{\\rtf1\\ansi second}",
+        )
+
+    private fun htmlTexts(): JsonArray =
+        buildJsonArray {
+            htmlInputs.forEach { input ->
+                add(
+                    buildJsonObject {
+                        put("input", input)
+                        put("text", HtmlUtils.getHtmlText(input))
+                    },
+                )
+            }
+        }
+
+    private fun rtfTexts(): JsonArray =
+        buildJsonArray {
+            rtfInputs.forEach { input ->
+                add(
+                    buildJsonObject {
+                        put("input", input)
+                        put("text", DesktopRtfUtils.getText(input))
+                    },
+                )
+            }
+        }
+
     @Test
     fun generate() {
         val out = System.getenv("CROSSPASTE_FIXTURE_OUT") ?: return
@@ -499,6 +575,8 @@ class ScratchRustFixtureGenTest {
                 put("hashArrays", hashArrays())
                 put("txtRecords", txtRecords())
                 put("searchTerms", searchTerms())
+                put("htmlTexts", htmlTexts())
+                put("rtfTexts", rtfTexts())
             }
         val pretty = Json { prettyPrint = true }
         File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
@@ -841,6 +919,33 @@ class ScratchRustFixtureGenTest {
                     put("taggedSize", pasteDao.getSize(false))
                     put("minCreateTime", pasteDao.getMinPasteDataCreateTime())
                     put("distinctSources", JsonArray(pasteDao.getDistinctSources().map { JsonPrimitive(it) }))
+                    val reader = DefaultPasteItemReader()
+                    val readerRows = mutableListOf<JsonObject>()
+                    pasteDao.batchReadPasteData(
+                        readPasteDataList = { id, limit ->
+                            database.pasteDatabaseQueries
+                                .getBatchPasteData(id, limit, com.crosspaste.paste.PasteData::mapper)
+                                .executeAsList()
+                        },
+                        dealPasteData = { paste ->
+                            readerRows +=
+                                buildJsonObject {
+                                    put("id", paste.id)
+                                    put(
+                                        "items",
+                                        JsonArray(
+                                            paste.getPasteAppearItems().map { item ->
+                                                buildJsonObject {
+                                                    put("text", reader.getText(item))
+                                                    put("searchContent", reader.getSearchContent(item))
+                                                }
+                                            },
+                                        ),
+                                    )
+                                }
+                        },
+                    )
+                    put("reader", JsonArray(readerRows))
                     put(
                         "searches",
                         JsonArray(

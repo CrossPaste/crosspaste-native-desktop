@@ -262,3 +262,27 @@ fn search_terms_and_content_match_kotlin() {
         );
     }
 }
+
+#[test]
+fn html_text_matches_kotlin() {
+    for case in cases("htmlTexts") {
+        let input = str_of(case, "input");
+        assert_eq!(
+            crosspaste_core::html::get_html_text(input).as_deref(),
+            case["text"].as_str(),
+            "html {input:?}"
+        );
+    }
+}
+
+#[test]
+fn rtf_text_matches_kotlin() {
+    for case in cases("rtfTexts") {
+        let input = str_of(case, "input");
+        assert_eq!(
+            crosspaste_core::rtf::get_text(input).as_deref(),
+            case["text"].as_str(),
+            "rtf {input:?}"
+        );
+    }
+}

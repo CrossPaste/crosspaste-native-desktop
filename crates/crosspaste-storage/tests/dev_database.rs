@@ -10,8 +10,8 @@
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::paste::PasteItem;
 use crosspaste_core::paste::search_content::{create_search_content, create_search_terms};
+use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use serde_json::{Value, json};
@@ -57,6 +57,7 @@ fn queries_match_kotlin_on_the_dev_database() {
         pairing_version: None,
     };
     report_search_content(&database);
+    check_stored_json_round_trip(&database);
     let dao = SqlPasteDao::new(app_info, database.clone());
     let tag_dao = SqlPasteTagDao::new(database);
 
@@ -83,6 +84,30 @@ fn queries_match_kotlin_on_the_dev_database() {
     sources.sort();
     kotlin_sources.sort();
     assert_eq!(sources, kotlin_sources);
+
+    // The item reader on every row: text and search text of the appear item and each
+    // collection item.
+    let rows = dao.get_paste_data_list(i64::MAX).unwrap();
+    let kotlin_rows = kotlin["reader"].as_array().unwrap();
+    assert_eq!(rows.len(), kotlin_rows.len());
+    let mut items_checked = 0;
+    for kotlin_row in kotlin_rows {
+        let id = kotlin_row["id"].as_i64().unwrap();
+        let paste = rows.iter().find(|p| p.id == id).unwrap();
+        let expected = kotlin_row["items"].as_array().unwrap();
+        let items: Vec<&PasteItem> = paste.appear_items().collect();
+        assert_eq!(items.len(), expected.len(), "row {id} items");
+        for (item, expected) in items.into_iter().zip(expected) {
+            assert_eq!(reader::get_text(item), expected["text"], "row {id} text");
+            assert_eq!(
+                reader::get_search_content(item).as_deref(),
+                expected["searchContent"].as_str(),
+                "row {id} search content"
+            );
+            items_checked += 1;
+        }
+    }
+    println!("reader: {items_checked} items of {} rows match", rows.len());
 
     let (mut same_terms, mut term_divergences) = (0, Vec::new());
     for case in kotlin["searches"].as_array().unwrap() {
@@ -183,4 +208,35 @@ fn report_search_content(database: &Database) {
         "search text: {same} rows as Kotlin wrote them, {} differ (ids {differ:?})",
         differ.len()
     );
+}
+
+/// The guarded edits (`update_paste_content`, `update_paste_appear_item_if_unchanged`) compare
+/// the stored JSON with the expected row serialized again, so every stored item and collection
+/// must serialize back to exactly the text Kotlin wrote, or the row could never be edited.
+fn check_stored_json_round_trip(database: &Database) {
+    let conn = database.connection();
+    let mut statement = conn
+        .prepare("SELECT id, pasteAppearItem, pasteCollection FROM PasteDataEntity WHERE pasteState != -1")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap();
+    let mut checked = 0;
+    for row in rows {
+        let (id, item, collection) = row.unwrap();
+        if let Some(item) = item {
+            let decoded = PasteItem::from_stored_json(&item).unwrap();
+            assert_eq!(decoded.to_stored_json(), item, "row {id} appear item");
+        }
+        let decoded = PasteCollection::from_stored_json(&collection).unwrap();
+        assert_eq!(decoded.to_stored_json(), collection, "row {id} collection");
+        checked += 1;
+    }
+    println!("stored JSON: {checked} rows serialize back to the stored text");
 }
