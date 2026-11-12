@@ -23,19 +23,11 @@ mod tests {
 
     #[test]
     fn local_ymd_formats_the_local_date() {
-        // Noon UTC is the same date in every zone from UTC-12 to UTC+11.
-        let date = local_ymd(1_709_294_400_000); // 2024-03-01T12:00:00Z
+        // 2024-03-01T12:00:00Z: 2024-03-01 from UTC-12 to UTC+11, 2024-03-02 in UTC+12 to +14.
+        let date = local_ymd(1_709_294_400_000);
         assert!(
-            ["2024-02-29", "2024-03-01", "2024-03-02"].contains(&date.as_str()),
+            ["2024-03-01", "2024-03-02"].contains(&date.as_str()),
             "{date}"
-        );
-        assert_eq!(
-            Local
-                .timestamp_millis_opt(1_709_294_400_000)
-                .unwrap()
-                .format("%Y-%m-%d")
-                .to_string(),
-            date
         );
     }
 }

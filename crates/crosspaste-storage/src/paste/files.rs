@@ -5,19 +5,22 @@
 //! Binding items to a coordinate and the rendering-path lookups for display come with sync and
 //! the UI.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
 use crate::path::{
-    AppFileType, UserDataPathProvider, create_paste_relative_path, stored_path_segments,
+    AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
+    stored_path_segments,
 };
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 
 /// Kotlin `PasteData.clear`: deletes every file the paste owns in managed storage. Files under
-/// a `basePath` belong to the user and stay. Failures are ignored, as in Kotlin.
+/// a `basePath` belong to the user and stay, and nothing outside the managed roots is deleted
+/// (see "Deleting a paste only deletes inside the managed roots" in `docs/REWRITE.md`).
+/// Failures are ignored, as in Kotlin.
 pub fn clear_paste_data(paste_data: &PasteData, provider: &UserDataPathProvider) {
     if let Some(item @ PasteItem::Url(_)) = &paste_data.paste_appear_item {
         clear_rendering_files(item, &paste_data.paste_coordinate(), provider);
@@ -38,8 +41,9 @@ pub fn clear_paste_item(item: &PasteItem, clear_resource: bool, provider: &UserD
         && clear_resource
         && files.base_path.is_none()
     {
+        let root = provider.resolve(app_file_type(item));
         for path in get_file_paths(item, provider) {
-            delete_file(&path);
+            delete_file_under(&path, &root);
         }
     }
 }
@@ -63,10 +67,9 @@ pub fn clear_rendering_files(
         &format!("openGraphImage-{}.png", item.hash()),
     );
     let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
+    let root = provider.resolve(AppFileType::OpenGraph);
     for path in [content_addressed, legacy] {
-        if path.exists() {
-            delete_file(&path);
-        }
+        delete_file_under(&path, &root);
     }
 }
 
@@ -110,20 +113,11 @@ pub fn get_file_paths(item: &PasteItem, provider: &UserDataPathProvider) -> Vec<
         .collect()
 }
 
-/// Kotlin `FileUtils.deleteFile`: a directory goes with its contents. A missing path is not an
-/// error; any failure is ignored by the callers.
-fn delete_file(path: &Path) {
-    let _ = if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    };
-}
-
 /// Ports of Kotlin `PasteDirectoryCleanupTest`, and the URL preview images.
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use crosspaste_core::paste::{FileInfoTree, PasteCollection, create, paste_state};
     use serde_json::json;
@@ -147,7 +141,10 @@ mod tests {
         let tree = relative_paths
             .iter()
             .map(|path| {
-                let name = stored_path_segments(path).last().unwrap().to_string();
+                let name = stored_path_segments(path)
+                    .last()
+                    .unwrap_or(&"_")
+                    .to_string();
                 (
                     name,
                     FileInfoTree::File {
@@ -283,10 +280,11 @@ mod tests {
     fn path_traversal_in_stored_paths_does_not_delete_outside_managed_storage() {
         let base = tempfile::tempdir().unwrap();
         let storage = base.path().join("storage");
-        fs::create_dir_all(&storage).unwrap();
+        fs::create_dir_all(storage.join("files")).unwrap();
         let provider = UserDataPathProvider::new(storage);
         // files/../../7 resolves to base/7, outside managed storage
         let outside_file = write(base.path(), "7/keep.txt");
+        let listed_outside = write(base.path(), "7/a.txt");
 
         clear_paste_data(&files_paste(7, DAY, &["../../7/a.txt".into()]), &provider);
 
@@ -294,6 +292,87 @@ mod tests {
             outside_file.exists(),
             "files outside managed storage must stay"
         );
+        assert!(
+            listed_outside.exists(),
+            "a listed file outside managed storage must stay"
+        );
+    }
+
+    #[test]
+    fn an_absolute_stored_path_stays_under_the_root() {
+        let (storage, provider) = setup();
+        fs::create_dir_all(storage.path().join("files")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = write(outside.path(), "a.txt");
+        let absolute = outside_file.to_string_lossy().into_owned();
+
+        clear_paste_item(&files_item(&[absolute], None), true, &provider);
+
+        assert!(
+            outside_file.exists(),
+            "Kotlin would delete it; Rust keeps it"
+        );
+    }
+
+    #[test]
+    fn a_stored_path_naming_the_root_deletes_nothing() {
+        let (storage, provider) = setup();
+        let other = write(
+            &storage.path().join("files"),
+            &relative_path(8, DAY, "a.txt"),
+        );
+
+        for stored in ["", ".", "app/.."] {
+            clear_paste_item(&files_item(&[stored.into()], None), true, &provider);
+        }
+
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn collection_items_are_cleared_too() {
+        let (storage, provider) = setup();
+        let files = storage.path().join("files");
+        // Under another paste's id, so only the item cleanup (not the directory one) reaches it
+        let foreign = relative_path(99, DAY, "a.txt");
+        let foreign_file = write(&files, &foreign);
+        let own = relative_path(7, DAY, "b.txt");
+        let own_file = write(&files, &own);
+        let mut paste = paste_data(
+            7,
+            DAY,
+            PasteItem::Text(create::text(Vec::new(), "text".into(), None)),
+        );
+        paste.paste_collection.paste_items = vec![files_item(&[foreign, own], None)];
+
+        clear_paste_data(&paste, &provider);
+
+        assert!(!foreign_file.exists());
+        assert!(!own_file.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn a_url_hash_cannot_climb_out_of_the_opengraph_root() {
+        let base = tempfile::tempdir().unwrap();
+        let storage = base.path().join("storage");
+        let provider = UserDataPathProvider::new(storage.clone());
+        let mut url = create::url(Vec::new(), "https://crosspaste.com", None);
+        url.hash = "x/../../../../../../victim".into();
+        // The directory the path climbs out of must exist for the OS to resolve `..`
+        let start = storage
+            .join("opengraph")
+            .join(relative_path(7, DAY, "openGraphImage-x"));
+        fs::create_dir_all(&start).unwrap();
+        let victim = write(base.path(), "victim.png");
+        let url = PasteItem::Url(url);
+
+        clear_rendering_files(
+            &url,
+            &paste_data(7, DAY, url.clone()).paste_coordinate(),
+            &provider,
+        );
+
+        assert!(victim.exists());
     }
 
     #[test]

@@ -164,6 +164,22 @@ pub(crate) fn stored_path_segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Deletes `path` (a directory with its contents) only when it lies strictly under `root`,
+/// after resolving `..` and symbolic links. Paths stored in rows can come from other devices,
+/// so a stored path that is absolute, climbs out with `..`, names a drive, or names the root
+/// itself deletes nothing. A missing path is not an error; any failure is ignored, as Kotlin's
+/// `FileUtils.deleteFile` is by its callers.
+pub(crate) fn delete_file_under(path: &Path, root: &Path) {
+    if !path.exists() || !is_inside(path, root) || is_inside(root, path) {
+        return;
+    }
+    let _ = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+}
+
 /// Kotlin `isInside`: whether `child` is `parent` or under it, comparing canonical paths (or
 /// the paths themselves when they cannot be canonicalized), case-insensitively.
 fn is_inside(child: &Path, parent: &Path) -> bool {
