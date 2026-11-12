@@ -516,6 +516,13 @@ class ScratchRustFixtureGenTest {
             "a<textarea>\n\nx</textarea>",
             "<p>a\r\nb</p>",
             "<svg><style>p{}</style></svg>",
+            "<svg><script>x</script>y</svg>",
+            "<svg><script><p>a</p></script>y</svg>",
+            "<p>x</p><noscript><svg><script>s</script></svg>y</noscript>z",
+            "<math><annotation-xml encoding=\"text/html\"><script>x</script></annotation-xml>y</math>",
+            "a<iframe>if</iframe>b<xmp>x&lt;</xmp>c<noembed>ne</noembed>d<noframes>nf</noframes>e",
+            "<math><script>ms</script><style>mst</style></math><svg><style>ss</style></svg>",
+            "<p>a\rb</p>",
         )
 
     private val rtfInputs =
@@ -552,6 +559,13 @@ class ScratchRustFixtureGenTest {
             """{\rtf1\ansi a{\*\keep hidden}b}""",
             """{\rtf1\ansi \u55357? lone}""",
             """{\rtf1\ansi \u55357?\u56832? pair}""",
+            """{\rtf1\ansi a{\*\saveformat hidden}b}""",
+            """{\rtf1\ansi a{\*\defformat hidden}b}""",
+            """{\rtf1\ansi a{\*\widowctrl1 hidden}b}""",
+            """{\rtf1\ansi a{\*\defformat1 hidden}b}""",
+            """{\rtf1\ansi a{\*\qc1 hidden}b}""",
+            """{\rtf1\ansi a{\*\b1 hidden}b}""",
+            """{\rtf1\ansi a{\*\li1 hidden}b}""",
         )
 
     private fun htmlTexts(): JsonArray =

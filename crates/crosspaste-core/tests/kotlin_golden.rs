@@ -268,8 +268,12 @@ fn search_terms_and_content_match_kotlin() {
 const HTML_DIVERGENCES: &[(&str, &str)] = &[
     // html5ever drops the line break after `<textarea>` in each parse; ksoup never does.
     ("a<textarea>\n\nx</textarea>", "ax"),
-    // html5ever normalizes CR LF to LF; ksoup keeps the CR.
+    // html5ever normalizes CR LF and a lone CR to LF; ksoup keeps the CR.
     ("<p>a\r\nb</p>", "a\nb"),
+    ("<p>a\rb</p>", "a\nb"),
+    // ksoup reads SVG `<script>` content as raw data; html5ever parses it as markup, and
+    // `<p>` breaks out of the SVG into the body.
+    ("<svg><script><p>a</p></script>y</svg>", "ay"),
 ];
 
 const RTF_DIVERGENCES: &[(&str, &str)] = &[

@@ -4,7 +4,7 @@
 //! The rest of `HtmlUtils` (preview truncation, rich-text sanitizing, charset meta) comes with
 //! the UI.
 
-use ego_tree::NodeId;
+use ego_tree::{NodeId, NodeRef};
 use html5ever::driver::{self, ParseOpts};
 use html5ever::tendril::TendrilSink;
 use html5ever::tree_builder::TreeBuilderOpts;
@@ -23,7 +23,7 @@ use crate::text::kotlin_trim;
 /// Both parses matter: the second one drops a line break right after `<pre>` again, so a
 /// leading `<br>` or blank line in a `<pre>` disappears, as in Kotlin. A backslash-n typed in
 /// the text becomes a line break too, but not one split across elements (`a\<b>n</b>`). Script
-/// and style contents (HTML ones, not SVG's) are data, not text, and are dropped.
+/// contents and the like are data, not text, and are dropped (see [`is_data_element`]).
 ///
 /// Kotlin returns `null` only when ksoup throws, which the HTML5 parser never does here, so
 /// this always returns `Some`.
@@ -46,9 +46,7 @@ pub fn get_html_text(html: &str) -> Option<String> {
     let mut text = String::new();
     for node in fragment.root_element().descendants() {
         if let Node::Text(t) = node.value()
-            && !node
-                .parent()
-                .is_some_and(|p| is_html_data_element(p.value()))
+            && !node.ancestors().any(is_data_element)
         {
             text.push_str(t);
         }
@@ -136,9 +134,55 @@ fn parse_body_fragment(html: &str) -> Html {
     .one(html)
 }
 
-/// HTML `<script>` and `<style>` hold data nodes in ksoup, which `Safelist.none()` drops.
-fn is_html_data_element(node: &Node) -> bool {
-    matches!(node, Node::Element(e) if e.name.ns == ns!(html) && matches!(e.name(), "script" | "style"))
+/// Whether ksoup holds the element's content as data, which `Safelist.none()` drops with the
+/// whole subtree: HTML `script`, `style`, `iframe`, `noembed`, `noframes`, and `xmp`, and SVG
+/// `script` (ksoup's `TagSet`). SVG and MathML `style` and MathML `script` hold text.
+fn is_data_element(node: NodeRef<Node>) -> bool {
+    let Node::Element(element) = node.value() else {
+        return false;
+    };
+    let name = element.name();
+    if element.name.ns == ns!(svg) {
+        return name == "script";
+    }
+    is_html_like(node)
+        && matches!(
+            name,
+            "script" | "style" | "iframe" | "noembed" | "noframes" | "xmp"
+        )
+}
+
+/// An HTML element, or a MathML one inside `<annotation-xml encoding="text/html">` (or
+/// `application/xhtml+xml`): an HTML integration point, where ksoup parses HTML but html5ever
+/// keeps MathML elements.
+fn is_html_like(node: NodeRef<Node>) -> bool {
+    let Node::Element(element) = node.value() else {
+        return false;
+    };
+    if element.name.ns == ns!(html) {
+        return true;
+    }
+    if element.name.ns != ns!(mathml) {
+        return false;
+    }
+    for ancestor in node.ancestors() {
+        let Node::Element(a) = ancestor.value() else {
+            continue;
+        };
+        if a.name.ns == ns!(html) {
+            return false;
+        }
+        if a.name.ns == ns!(mathml)
+            && a.name() == "annotation-xml"
+            && a.attr("encoding").is_some_and(|e| {
+                e.eq_ignore_ascii_case("text/html")
+                    || e.eq_ignore_ascii_case("application/xhtml+xml")
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

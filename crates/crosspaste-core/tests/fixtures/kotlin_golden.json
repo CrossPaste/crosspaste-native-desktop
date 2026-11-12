@@ -1077,6 +1077,34 @@
         {
             "input": "<svg><style>p{}</style></svg>",
             "text": "p{}"
+        },
+        {
+            "input": "<svg><script>x</script>y</svg>",
+            "text": "y"
+        },
+        {
+            "input": "<svg><script><p>a</p></script>y</svg>",
+            "text": "y"
+        },
+        {
+            "input": "<p>x</p><noscript><svg><script>s</script></svg>y</noscript>z",
+            "text": "xyz"
+        },
+        {
+            "input": "<math><annotation-xml encoding=\"text/html\"><script>x</script></annotation-xml>y</math>",
+            "text": "y"
+        },
+        {
+            "input": "a<iframe>if</iframe>b<xmp>x&lt;</xmp>c<noembed>ne</noembed>d<noframes>nf</noframes>e",
+            "text": "abcde"
+        },
+        {
+            "input": "<math><script>ms</script><style>mst</style></math><svg><style>ss</style></svg>",
+            "text": "msmstss"
+        },
+        {
+            "input": "<p>a\rb</p>",
+            "text": "a\rb"
         }
     ],
     "rtfTexts": [
@@ -1207,6 +1235,34 @@
         {
             "input": "{\\rtf1\\ansi \\u55357?\\u56832? pair}",
             "text": "😀 pair\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\saveformat hidden}b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\defformat hidden}b}",
+            "text": "ahiddenb\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\widowctrl1 hidden}b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\defformat1 hidden}b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\qc1 hidden}b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\b1 hidden}b}",
+            "text": "ahiddenb\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\li1 hidden}b}",
+            "text": "ahiddenb\n"
         }
     ]
 }

@@ -796,7 +796,7 @@ impl RtfReader {
                     "cs" => self.character_styles,
                     "ds" => self.section_styles,
                     "fc" | "cf" | "cb" | "fs" | "sl" | "tx" | "tb" => true,
-                    _ => is_attribute_keyword(keyword),
+                    _ => is_parameterized_attribute_keyword(keyword),
                 }
             }
         }
@@ -812,50 +812,60 @@ impl RtfReader {
     }
 }
 
-/// The attributes Swing's `RTFAttributes` tracks. Only consulted after `\*`, where an
-/// unrecognized keyword drops the group.
+/// The attributes Swing's `RTFAttributes` tracks, by RTF name. Only consulted after `\*`,
+/// where an unrecognized keyword drops the group.
 fn is_attribute_keyword(keyword: &str) -> bool {
+    is_parameterized_attribute_keyword(keyword)
+        || matches!(
+            keyword,
+            "defformat"
+                | "landscape"
+                | "nowidctlpar"
+                | "qc"
+                | "qj"
+                | "ql"
+                | "qr"
+                | "tldot"
+                | "tleq"
+                | "tlhyph"
+                | "tlth"
+                | "tlul"
+                | "tqc"
+                | "tqdec"
+                | "tqr"
+                | "widctlpar"
+                | "widowctrl"
+        )
+}
+
+/// The attributes that also accept a parameter: Swing's boolean and numeric attributes. Its
+/// assertive attributes (alignment, tab kinds, `widowctrl`, ...) refuse one.
+fn is_parameterized_attribute_keyword(keyword: &str) -> bool {
     matches!(
         keyword,
+        // Boolean
         "b" | "caps"
-            | "defformat"
             | "deleted"
+            | "i"
+            | "outl"
+            | "scaps"
+            | "shad"
+            | "strike"
+            | "ul"
+            | "v"
+            // Numeric
             | "fi"
             | "gutter"
-            | "i"
-            | "landscape"
             | "li"
             | "margb"
             | "margl"
             | "margr"
             | "margt"
-            | "nowidctlpar"
-            | "outl"
             | "paperh"
             | "paperw"
-            | "qc"
-            | "qj"
-            | "ql"
-            | "qr"
             | "ri"
             | "sa"
-            | "saveformat"
             | "sb"
-            | "scaps"
-            | "shad"
-            | "strike"
-            | "tldot"
-            | "tleq"
-            | "tlhyph"
-            | "tlth"
-            | "tlul"
-            | "tqc"
-            | "tqdec"
-            | "tqr"
-            | "ul"
-            | "v"
-            | "widctlpar"
-            | "widowctrl"
     )
 }
 
