@@ -1,21 +1,14 @@
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
-
-use crosspaste_core::net::fail::FailResponse;
 
 use crosspaste_crypto::SecureKeyPair;
 use crosspaste_crypto::pairing::PairingV3InitiatorEngine;
 
 use super::*;
-use crate::net::client_api::pairing_v3::BoxFuture;
-use crate::pairing::error_mapping::to_standard_error_code;
-use crate::pairing::session::PairingSessionUiState;
-use crate::pairing::test_support::{Options, service};
+use crate::pairing::test_support::{
+    ACCEPTOR_ID, INITIATOR_ID, Options, PeerTransport, pair, service,
+};
 use crate::secure::{MemorySecureIo, SecureIo};
-
-const ACCEPTOR_ID: &str = "acceptor-app";
-const INITIATOR_ID: &str = "initiator-app";
 
 struct Harness {
     service: Arc<PairingProtocolV3Service>,
@@ -445,208 +438,6 @@ async fn expired_pin_rotates_and_expired_session_ends() {
 
 // Initiator role, against an acceptor service in the same process
 
-/// Routes the initiator's calls into the acceptor service as the HTTP routes do, with switches
-/// to lose or alter traffic. Without a peer every call is refused.
-#[derive(Default)]
-struct PeerTransport {
-    peer: OnceLock<Arc<PairingProtocolV3Service>>,
-    unreachable: AtomicBool,
-    /// The proof reaches the acceptor, but its response is lost.
-    drop_proof_response: AtomicBool,
-    /// How many upcoming commits fail in transport before reaching the acceptor.
-    failing_commits: AtomicU32,
-    commits_sent: AtomicU32,
-    tamper_offer: Mutex<Option<fn(&mut PairingOfferV3)>>,
-    tamper_ack: AtomicBool,
-}
-
-impl PeerTransport {
-    fn peer(&self) -> ClientApiResult<&Arc<PairingProtocolV3Service>> {
-        match self.peer.get() {
-            Some(peer) if !self.unreachable.load(Ordering::SeqCst) => Ok(peer),
-            _ => Err(ClientApiError::ConnectionRefused),
-        }
-    }
-}
-
-/// What the route answers for a refused step.
-fn wire<T>(result: Result<T, PairingV3ErrorCode>) -> ClientApiResult<T> {
-    result.map_err(|code| {
-        let standard = to_standard_error_code(code);
-        ClientApiError::Failure(FailResponse {
-            error_code: standard.code(),
-            message: standard.name().into(),
-        })
-    })
-}
-
-impl PairingV3Transport for PeerTransport {
-    fn send_intent<'a>(
-        &'a self,
-        intent: &'a PairingIntentV3,
-        _to: &'a HostAndPort,
-    ) -> BoxFuture<'a, ClientApiResult<PairingOfferV3>> {
-        Box::pin(async move {
-            let mut offer = wire(
-                self.peer()?
-                    .handle_intent(intent, INITIATOR_ID, Some("10.0.0.2"))
-                    .await,
-            )?;
-            if let Some(tamper) = *lock(&self.tamper_offer) {
-                tamper(&mut offer);
-            }
-            Ok(offer)
-        })
-    }
-
-    fn send_proof<'a>(
-        &'a self,
-        proof: &'a PairingProofV3,
-        _to: &'a HostAndPort,
-    ) -> BoxFuture<'a, ClientApiResult<PairingProofResponseV3>> {
-        Box::pin(async move {
-            let response = wire(
-                self.peer()?
-                    .handle_proof(proof, INITIATOR_ID, Some("10.0.0.2"))
-                    .await,
-            );
-            if self.drop_proof_response.load(Ordering::SeqCst) {
-                return Err(ClientApiError::UnknownError);
-            }
-            response
-        })
-    }
-
-    fn send_commit<'a>(
-        &'a self,
-        commit: &'a PairingCommitV3,
-        _to: &'a HostAndPort,
-    ) -> BoxFuture<'a, ClientApiResult<PairingCommitAckV3>> {
-        Box::pin(async move {
-            self.commits_sent.fetch_add(1, Ordering::SeqCst);
-            let failing = self.failing_commits.load(Ordering::SeqCst);
-            if failing > 0 {
-                self.failing_commits.store(failing - 1, Ordering::SeqCst);
-                return Err(ClientApiError::RequestTimeout);
-            }
-            let mut ack = wire(self.peer()?.handle_commit(commit, INITIATOR_ID).await)?;
-            if self.tamper_ack.load(Ordering::SeqCst) {
-                ack.receipt_mac[0] ^= 1;
-            }
-            Ok(ack)
-        })
-    }
-
-    fn send_cancel<'a>(
-        &'a self,
-        cancel: &'a PairingCancelV3,
-        _to: &'a HostAndPort,
-    ) -> BoxFuture<'a, ClientApiResult<()>> {
-        Box::pin(async move { wire(self.peer()?.handle_cancel(cancel, INITIATOR_ID).await) })
-    }
-}
-
-/// An initiator service wired to an acceptor service.
-struct Pair {
-    acceptor: Harness,
-    acceptor_keys: Arc<SecureKeyPair>,
-    initiator: Arc<PairingProtocolV3Service>,
-    initiator_io: Arc<MemorySecureIo>,
-    initiator_keys: Arc<SecureKeyPair>,
-    transport: Arc<PeerTransport>,
-    to: HostAndPort,
-}
-
-fn pair(acceptor_options: Options) -> Pair {
-    let (acceptor, secure_io, acceptor_keys) = service(
-        ACCEPTOR_ID,
-        acceptor_options,
-        Arc::new(PeerTransport::default()),
-    );
-    let transport = Arc::new(PeerTransport::default());
-    let _ = transport.peer.set(acceptor.clone());
-    let (initiator, initiator_io, initiator_keys) =
-        service(INITIATOR_ID, Options::default(), transport.clone());
-    Pair {
-        acceptor: Harness {
-            service: acceptor,
-            secure_io,
-        },
-        acceptor_keys,
-        initiator,
-        initiator_io,
-        initiator_keys,
-        transport,
-        to: HostAndPort::new("10.0.0.1", 13129),
-    }
-}
-
-impl Pair {
-    async fn start(&self) -> PairingV3StartResult {
-        self.initiator
-            .start_pairing(ACCEPTOR_ID, "Acceptor", &self.to)
-            .await
-    }
-
-    /// Starts a session and returns its id and token generation.
-    async fn started(&self) -> (String, i64) {
-        match self.start().await {
-            PairingV3StartResult::Started {
-                session_id,
-                token_generation,
-                ..
-            } => (session_id, token_generation),
-            other => panic!("not started: {other:?}"),
-        }
-    }
-
-    async fn submit(&self, session_id: &str, pin: &str) -> PairingV3PinResult {
-        self.initiator.submit_pin(session_id, pin, &self.to).await
-    }
-
-    /// The acceptor's active card for the initiator, else its latest one.
-    fn acceptor_card(&self) -> Option<PairingSessionUiState> {
-        let store = self.acceptor.service.session_store();
-        let cards: Vec<_> = store
-            .subscribe_ui_sessions()
-            .borrow()
-            .iter()
-            .filter(|card| card.peer_app_instance_id == INITIATOR_ID)
-            .cloned()
-            .collect();
-        cards
-            .iter()
-            .find(|card| !card.state.is_terminal())
-            .or(cards.last())
-            .cloned()
-    }
-
-    fn displayed_pin(&self) -> String {
-        let card = self.acceptor_card().expect("no acceptor card");
-        card.pin.expect("the acceptor card shows no PIN")
-    }
-
-    fn initiator_state(&self, session_id: &str) -> PairingSessionState {
-        self.initiator
-            .session_store()
-            .get(session_id)
-            .unwrap()
-            .state
-    }
-
-    async fn wait_for_acceptor(&self, done: impl Fn(&PairingSessionUiState) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !self.acceptor_card().is_some_and(|card| done(&card)) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out: {:?}",
-                self.acceptor_card()
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
 fn paired() -> PairingV3PinResult {
     PairingV3PinResult::Paired {
         peer_app_instance_id: ACCEPTOR_ID.into(),
@@ -660,10 +451,7 @@ async fn initiator_pairs_and_both_sides_trust_the_other_key() {
     assert_eq!(p.submit(&session_id, &p.displayed_pin()).await, paired());
 
     assert_eq!(
-        p.acceptor
-            .secure_io
-            .serialized_public_key(INITIATOR_ID)
-            .unwrap(),
+        p.acceptor_io.serialized_public_key(INITIATOR_ID).unwrap(),
         Some(p.initiator_keys.crypt_public_key_bytes())
     );
     assert_eq!(
@@ -748,12 +536,7 @@ async fn lost_proof_response_is_recovered_by_restarting_the_session() {
     let (second, _) = p.started().await;
     assert_ne!(first, second);
     assert_eq!(p.submit(&second, &p.displayed_pin()).await, paired());
-    assert!(
-        p.acceptor
-            .secure_io
-            .exist_crypt_public_key(INITIATOR_ID)
-            .unwrap()
-    );
+    assert!(p.acceptor_io.exist_crypt_public_key(INITIATOR_ID).unwrap());
 }
 
 #[tokio::test]
@@ -842,7 +625,7 @@ async fn start_refusals() {
     );
     p.transport.unreachable.store(false, Ordering::SeqCst);
 
-    p.acceptor.service.acceptance_window().close();
+    p.acceptor.acceptance_window().close();
     assert_eq!(p.start().await, refused(PairingDisabled));
 
     let (disabled, _, _) = service(
@@ -923,7 +706,7 @@ async fn refresh_after_the_acceptor_dropped_the_session_fails_it_locally() {
     let p = pair(Options::default());
     let (session_id, _) = p.started().await;
     let acceptor_session = p.acceptor_card().unwrap().session_id;
-    assert!(p.acceptor.service.reject_session(&acceptor_session).await);
+    assert!(p.acceptor.reject_session(&acceptor_session).await);
 
     // The rejected intent is consumed: resending it is refused, and the local session ends.
     assert_eq!(

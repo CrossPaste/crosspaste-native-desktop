@@ -8,6 +8,7 @@ mod metadata;
 #[allow(dead_code)]
 mod net;
 // The initiator role and the acceptance window controls are driven by the UI.
+mod pair_command;
 #[allow(dead_code)]
 mod pairing;
 mod paths;
@@ -29,8 +30,18 @@ const HEADLESS_FLAG: &str = "--headless";
 fn main() -> ExitCode {
     init_logging();
 
-    if !is_headless(std::env::args_os()) {
-        tracing::error!("the UI is not implemented yet; run with {HEADLESS_FLAG}");
+    let pair_target = match pair_target(std::env::args_os()) {
+        Ok(target) => target,
+        Err(e) => {
+            tracing::error!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if pair_target.is_none() && !is_headless(std::env::args_os()) {
+        tracing::error!(
+            "the UI is not implemented yet; run with {HEADLESS_FLAG}, or `{} <host>[:port]`",
+            pair_command::PAIR_COMMAND
+        );
         return ExitCode::FAILURE;
     }
 
@@ -49,7 +60,46 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(run_headless(bootstrap))
+    match pair_target {
+        Some(to) => runtime.block_on(run_pair(bootstrap, to)),
+        None => runtime.block_on(run_headless(bootstrap)),
+    }
+}
+
+/// `crosspaste pair <host>[:port]` selects the pair command (see `pair_command`).
+fn pair_target(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<Option<net::HostAndPort>, String> {
+    let mut args = args.into_iter().skip(1);
+    if args
+        .next()
+        .is_none_or(|arg| arg != pair_command::PAIR_COMMAND)
+    {
+        return Ok(None);
+    }
+    let usage = || {
+        format!(
+            "usage: crosspaste {} <host>[:port]",
+            pair_command::PAIR_COMMAND
+        )
+    };
+    let target = args.next().ok_or_else(usage)?;
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let target = target.to_str().ok_or_else(usage)?;
+    pair_command::parse_target(target).map(Some)
+}
+
+async fn run_pair(bootstrap: bootstrap::Bootstrap, to: net::HostAndPort) -> ExitCode {
+    let app = app_module::AppModule::new(bootstrap);
+    match pair_command::run_pair(&app, &to).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Same switch as the Kotlin desktop: `args.contains("--headless")`.
@@ -154,6 +204,18 @@ mod tests {
             "--headless=true",
             "headless"
         ])));
+    }
+
+    #[test]
+    fn pair_command_takes_a_target() {
+        assert_eq!(pair_target(args(&["crosspaste", "--headless"])), Ok(None));
+        assert_eq!(pair_target(args(&["crosspaste"])), Ok(None));
+        assert_eq!(
+            pair_target(args(&["crosspaste", "pair", "10.0.0.5:13200"])),
+            Ok(Some(net::HostAndPort::new("10.0.0.5", 13200)))
+        );
+        assert!(pair_target(args(&["crosspaste", "pair"])).is_err());
+        assert!(pair_target(args(&["crosspaste", "pair", "h", "extra"])).is_err());
     }
 
     #[cfg(unix)]
