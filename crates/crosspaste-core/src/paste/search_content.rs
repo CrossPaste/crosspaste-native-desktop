@@ -6,12 +6,14 @@
 //! searched with Rust-made terms, and a term only matches a stored word it prefixes. Kotlin
 //! uses ICU4J's root-locale word `BreakIterator`, which segments Chinese, Japanese, and the
 //! South-East Asian scripts with dictionaries; ICU4X's dictionary segmenter uses the same
-//! rules and dictionaries (checked against `kotlin_golden.json` `searchContent`).
+//! rules and dictionaries (checked against `kotlin_golden.json` `searchTerms`).
 
-use icu_properties::CodePointMapData;
+use std::sync::LazyLock;
+
 use icu_properties::props::GeneralCategory;
-use icu_segmenter::WordSegmenter;
+use icu_properties::{CodePointMapData, CodePointMapDataBorrowed};
 use icu_segmenter::options::WordBreakInvariantOptions;
+use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed};
 
 use crate::text::kotlin_trim;
 
@@ -35,10 +37,16 @@ pub fn create_search_terms(query: &str) -> Vec<String> {
     distinct_non_empty(tokens)
 }
 
+/// Built once: loading the dictionaries is not free, and the data is static.
+static SEGMENTER: LazyLock<WordSegmenterBorrowed<'static>> =
+    LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+
+const GENERAL_CATEGORY: CodePointMapDataBorrowed<'static, GeneralCategory> =
+    CodePointMapData::<GeneralCategory>::new();
+
 /// Kotlin `setTokens`: every word segment, trimmed, that holds a letter or a digit.
 fn push_words(text: &str, tokens: &mut Vec<String>) {
-    let segmenter = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
-    let breaks: Vec<usize> = segmenter.segment_str(text).collect();
+    let breaks: Vec<usize> = SEGMENTER.segment_str(text).collect();
     for pair in breaks.windows(2) {
         let word = kotlin_trim(&text[pair[0]..pair[1]]);
         if !word.is_empty() && word.chars().any(is_letter_or_digit) {
@@ -61,7 +69,7 @@ fn distinct_non_empty(tokens: Vec<String>) -> Vec<String> {
 fn is_letter_or_digit(c: char) -> bool {
     u32::from(c) <= 0xFFFF
         && matches!(
-            CodePointMapData::<GeneralCategory>::new().get(c),
+            GENERAL_CATEGORY.get(c),
             GeneralCategory::UppercaseLetter
                 | GeneralCategory::LowercaseLetter
                 | GeneralCategory::TitlecaseLetter

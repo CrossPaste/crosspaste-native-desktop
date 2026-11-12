@@ -896,6 +896,43 @@ mod tests {
         );
     }
 
+    /// Only rows from the last day are retired as duplicates.
+    #[test]
+    fn same_hash_lookup_ignores_rows_older_than_a_day() {
+        let f = fixture();
+        let paste = text_paste("same");
+        f.insert(PasteData {
+            create_time: now_epoch_millis() - 2 * DAY_MILLIS,
+            ..paste.clone()
+        });
+        let new = f.insert(paste.clone());
+
+        assert!(
+            f.dao
+                .get_same_hash_paste_data_ids(&paste.hash, paste.paste_type, new)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A tagged copy is kept: the user chose to keep that row.
+    #[test]
+    fn same_hash_lookup_ignores_tagged_rows() {
+        let f = fixture();
+        let paste = text_paste("same");
+        let tagged = f.insert(paste.clone());
+        let tag = f.tags.create_paste_tag("keep", 0).unwrap();
+        f.tags.switch_pin_paste_tag(tagged, tag).unwrap();
+        let new = f.insert(paste.clone());
+
+        assert!(
+            f.dao
+                .get_same_hash_paste_data_ids(&paste.hash, paste.paste_type, new)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn same_hash_lookup_from_a_row_already_retired_finds_nothing() {
         let f = fixture();

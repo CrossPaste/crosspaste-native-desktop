@@ -763,12 +763,18 @@ class ScratchRustFixtureGenTest {
     @Test
     fun checkDevDatabase() =
         runBlocking {
-            val dbPath = System.getenv("CROSSPASTE_DEV_DB") ?: return@runBlocking
+            val source = System.getenv("CROSSPASTE_DEV_DB") ?: return@runBlocking
             val out = System.getenv("CROSSPASTE_DEV_DB_CHECK_OUT")!!
             val appInstanceId = System.getenv("CROSSPASTE_DEV_APP_INSTANCE_ID")!!
+            // Work on a copy: opening migrates an older database and leaves -wal/-shm files.
+            val dbPath = Files.createTempDirectory("crosspaste-dev-check").resolve("crosspaste.db")
+            Files.copy(java.nio.file.Path.of(source), dbPath)
+            java.nio.file.Path.of("$source-wal").takeIf { Files.exists(it) }?.let {
+                Files.copy(it, java.nio.file.Path.of("$dbPath-wal"))
+            }
             val userDataPathProvider = mockk<UserDataPathProvider>(relaxed = true)
             every { userDataPathProvider.resolve("crosspaste.db", AppFileType.DATA) } returns
-                java.nio.file.Path.of(dbPath).toOkioPath()
+                dbPath.toOkioPath()
             val factory = DesktopDriverFactory(userDataPathProvider)
             val database = createDatabase(factory)
             val searchContentService = DesktopSearchContentService()

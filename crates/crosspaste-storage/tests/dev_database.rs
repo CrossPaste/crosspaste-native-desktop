@@ -20,6 +20,20 @@ fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
 }
 
+/// Copies the database with its WAL, if it has one, so uncheckpointed writes come along.
+fn copy_database(from: &str, to: &std::path::Path) {
+    std::fs::copy(from, to).unwrap();
+    let wal = format!("{from}-wal");
+    if std::path::Path::new(&wal).exists() {
+        std::fs::copy(&wal, format!("{}-wal", to.display())).unwrap();
+    }
+}
+
+fn sorted_by_id(mut values: Vec<Value>) -> Vec<Value> {
+    values.sort_by_key(|v| v["id"].as_i64());
+    values
+}
+
 fn strings(value: &Value) -> Vec<String> {
     serde_json::from_value(value.clone()).unwrap()
 }
@@ -33,7 +47,7 @@ fn queries_match_kotlin_on_the_dev_database() {
     // Work on a copy: opening must not change the input.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crosspaste.db");
-    std::fs::copy(env("CROSSPASTE_DEV_DB"), &path).unwrap();
+    copy_database(&env("CROSSPASTE_DEV_DB"), &path);
     let database = Arc::new(Database::open(&path).unwrap());
     let app_info = AppInfo {
         app_instance_id: kotlin["appInstanceId"].as_str().unwrap().into(),
@@ -52,7 +66,11 @@ fn queries_match_kotlin_on_the_dev_database() {
         .iter()
         .map(|t| json!({"id": t.id, "name": t.name, "color": t.color, "sortOrder": t.sort_order}))
         .collect();
-    assert_eq!(Value::from(tags), kotlin["tags"]);
+    // Neither side orders ties (tags) or sources at all, so compare them sorted.
+    assert_eq!(
+        sorted_by_id(tags),
+        sorted_by_id(kotlin["tags"].as_array().unwrap().clone())
+    );
     assert_eq!(dao.get_active_count().unwrap(), kotlin["activeCount"]);
     assert_eq!(dao.get_size(true).unwrap(), kotlin["size"]);
     assert_eq!(dao.get_size(false).unwrap(), kotlin["taggedSize"]);
@@ -60,10 +78,11 @@ fn queries_match_kotlin_on_the_dev_database() {
         dao.get_min_paste_data_create_time().unwrap(),
         kotlin["minCreateTime"].as_i64()
     );
-    assert_eq!(
-        dao.get_distinct_sources().unwrap(),
-        strings(&kotlin["distinctSources"])
-    );
+    let mut sources = dao.get_distinct_sources().unwrap();
+    let mut kotlin_sources = strings(&kotlin["distinctSources"]);
+    sources.sort();
+    kotlin_sources.sort();
+    assert_eq!(sources, kotlin_sources);
 
     let (mut same_terms, mut term_divergences) = (0, Vec::new());
     for case in kotlin["searches"].as_array().unwrap() {
