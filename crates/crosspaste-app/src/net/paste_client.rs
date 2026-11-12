@@ -5,6 +5,11 @@
 //! a successful response decrypted: a JSON one whole, an `application/octet-stream` one record
 //! by record. Pairing v3 requests have no target and are never encrypted.
 //!
+//! An encrypted request body is always sent as `application/json`, as Kotlin's encrypt plugin
+//! does even for `postBinary`: a route cannot tell binary from JSON by the request type. A
+//! binary response, on the other hand, must be `application/octet-stream`, or neither side
+//! decrypts it as records.
+//!
 //! Bodies are read whole before they are returned, as Kotlin's decrypt plugin and every Kotlin
 //! caller do; the largest is a 16 MiB file chunk.
 

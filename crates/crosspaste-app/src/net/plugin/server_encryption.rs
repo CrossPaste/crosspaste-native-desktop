@@ -1,14 +1,19 @@
-//! Ports of Kotlin `ServerDecryptionPluginFactory` and `ServerEncryptPluginFactory` as one axum
-//! middleware: a request carrying `appInstanceId` and `secure` has its body decrypted with that
-//! peer's key before the route sees it, and a successful response is encrypted for the peer.
+//! Ports of Kotlin `ServerDecryptionPluginFactory` and `ServerEncryptPluginFactory`: one axum
+//! middleware plus the [`ReceivedBody`] extractor.
 //!
-//! A JSON (or any non-binary) response is encrypted whole; an `application/octet-stream`
-//! response is encrypted as it streams, in length-prefixed records.
+//! For a request carrying `appInstanceId` and `secure`, the middleware looks up the peer's
+//! processor and bounds the body by the route's ciphertext limit. As in Ktor, the body is
+//! decrypted only when the route reads it (Kotlin `call.receive`), so a route's own checks run
+//! first: `/sync/heartbeat` must answer a heartbeat meant for another device with
+//! `NOT_MATCH_APP_INSTANCE_ID`, never with a key error, or the peer would forget that other
+//! device's key. A successful response is encrypted for the peer: an `application/octet-stream`
+//! one as it streams, in length-prefixed records, anything else whole.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -26,46 +31,58 @@ pub async fn server_encryption(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(app_instance_id) = secure_peer(request.headers()) else {
-        return next.run(request).await;
-    };
-    // Kotlin looks the key up only when it first decrypts or encrypts, so a GET from an
-    // untrusted peer runs its route before failing; failing first is simpler and runs nothing.
-    let processor = match secure_store.get_message_processor(&app_instance_id) {
-        Ok(processor) => processor,
-        Err(e) => {
-            tracing::error!("Encrypt fail for {app_instance_id}: {e}");
+    let app_instance_id = match secure_peer(request.headers()) {
+        None => return next.run(request).await,
+        Some(Ok(app_instance_id)) => app_instance_id,
+        Some(Err(())) => {
+            tracing::error!("Encrypt fail: the appInstanceId header is not text");
             return fail_response(StandardErrorCode::ENCRYPT_FAIL);
         }
     };
-    let request = match decrypt_request(request, &processor).await {
+    let processor = secure_store
+        .get_message_processor(&app_instance_id)
+        .inspect_err(|e| tracing::error!("Encrypt fail for {app_instance_id}: {e}"))
+        .ok();
+    let mut request = match limit_request(request).await {
         Ok(request) => request,
         Err(refusal) => return refusal.into_response(),
     };
+    request.extensions_mut().insert(SecurePeer {
+        processor: processor.clone(),
+    });
     let response = next.run(request).await;
     if !response.status().is_success() {
         return response;
     }
+    // Kotlin's `EncryptResponse` throws `ENCRYPT_FAIL` here when the peer has no key.
+    let Some(processor) = processor else {
+        return fail_response(StandardErrorCode::ENCRYPT_FAIL);
+    };
     encrypt_response(response, processor).await
 }
 
-/// The peer a request is encrypted for: both headers must be present, whatever `secure` says.
-fn secure_peer(headers: &HeaderMap) -> Option<String> {
+/// The peer a request is encrypted for, when both headers are present (whatever `secure`
+/// says). An `appInstanceId` that is not text is an error, so `secure` can never be dropped.
+fn secure_peer(headers: &HeaderMap) -> Option<Result<String, ()>> {
     if !headers.contains_key(HEADER_SECURE) {
         return None;
     }
-    let app_instance_id = headers.get(HEADER_APP_INSTANCE_ID)?.to_str().ok()?;
-    Some(app_instance_id.to_owned())
+    let app_instance_id = headers.get(HEADER_APP_INSTANCE_ID)?;
+    Some(app_instance_id.to_str().map(str::to_owned).map_err(drop))
 }
 
-/// Kotlin decrypts only when a route reads the body; a request without one (a GET) passes
-/// through as is.
-async fn decrypt_request(
-    request: Request,
-    processor: &SecureMessageProcessor,
-) -> Result<Request, Refusal> {
+/// What the middleware hands [`ReceivedBody`] for a secure request: `None` when the peer has
+/// no usable key.
+#[derive(Clone)]
+struct SecurePeer {
+    processor: Option<Arc<SecureMessageProcessor>>,
+}
+
+/// Kotlin `readLimitedByteArray` with `validateEncryptedContentLength`: the encrypted body,
+/// buffered within the route's limit.
+async fn limit_request(request: Request) -> Result<Request, Refusal> {
     let max_bytes = request_ciphertext_limit(request.uri().path());
-    let (mut parts, body) = request.into_parts();
+    let (parts, body) = request.into_parts();
     let declared_length = parts
         .headers
         .get(header::CONTENT_LENGTH)
@@ -74,23 +91,6 @@ async fn decrypt_request(
     if declared_length.is_some_and(|length| length > max_bytes) {
         return Err(Refusal::TooLarge(max_bytes));
     }
-    let encrypted = read_limited(body, max_bytes).await?;
-    if encrypted.is_empty() {
-        return Ok(Request::from_parts(parts, Body::empty()));
-    }
-    let decrypted = processor.decrypt(&encrypted).map_err(|_| {
-        // Expected when the peers' keys have diverged: the peer re-pairs on DECRYPT_FAIL.
-        tracing::warn!("Decrypt fail: {}", parts.uri.path());
-        Refusal::Decrypt
-    })?;
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, HeaderValue::from(decrypted.len()));
-    Ok(Request::from_parts(parts, Body::from(decrypted)))
-}
-
-/// Kotlin `readLimitedByteArray`: the body, refused once it passes `max_bytes`.
-async fn read_limited(body: Body, max_bytes: i64) -> Result<Vec<u8>, Refusal> {
     let mut stream = body.into_data_stream();
     let mut bytes = Vec::new();
     while let Some(frame) = stream.next().await {
@@ -103,15 +103,14 @@ async fn read_limited(body: Body, max_bytes: i64) -> Result<Vec<u8>, Refusal> {
         }
         bytes.extend_from_slice(&frame);
     }
-    Ok(bytes)
+    Ok(Request::from_parts(parts, Body::from(bytes)))
 }
 
-/// Why an encrypted request body is refused.
+/// Why an encrypted request body is refused before the route runs.
 enum Refusal {
     /// Kotlin `EncryptedPayloadException`, with the route's limit.
     TooLarge(i64),
     Unreadable,
-    Decrypt,
 }
 
 impl Refusal {
@@ -130,8 +129,53 @@ impl Refusal {
                 )
             }
             Self::Unreadable => fail_response(StandardErrorCode::UNKNOWN_ERROR),
-            Self::Decrypt => fail_response(StandardErrorCode::DECRYPT_FAIL),
         }
+    }
+}
+
+/// Why [`ReceivedBody`] has no body. Kotlin throws a `PasteException` from `receive`, which
+/// each route maps itself (most check `isDecryptFail`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReceiveError {
+    /// The request is secure but the peer has no key (Kotlin `ENCRYPT_FAIL`).
+    EncryptFail,
+    /// The body does not decrypt with the peer's key, an empty body included (Kotlin
+    /// `DECRYPT_FAIL`): the two devices' keys have diverged.
+    DecryptFail,
+    Unreadable,
+}
+
+/// Kotlin `call.receive` behind the decrypt plugin: the request body, decrypted when the
+/// request is secure. Routes decode it with `receive_json`.
+pub struct ReceivedBody(pub Result<Bytes, ReceiveError>);
+
+impl<S: Send + Sync> FromRequest<S> for ReceivedBody {
+    type Rejection = Infallible;
+
+    async fn from_request(request: Request, _state: &S) -> Result<Self, Infallible> {
+        let secure_peer = request.extensions().get::<SecurePeer>().cloned();
+        let path = request.uri().path().to_owned();
+        // A secure body is already bounded by the middleware. Kotlin sets no limit on a plain
+        // one either.
+        let body = match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+            Ok(body) => body,
+            Err(e) => {
+                tracing::warn!("Request body unreadable: {path}: {e}");
+                return Ok(Self(Err(ReceiveError::Unreadable)));
+            }
+        };
+        let Some(SecurePeer { processor }) = secure_peer else {
+            return Ok(Self(Ok(body)));
+        };
+        let Some(processor) = processor else {
+            return Ok(Self(Err(ReceiveError::EncryptFail)));
+        };
+        let decrypted = processor.decrypt(&body).map(Bytes::from).map_err(|_| {
+            // Expected when the peers' keys have diverged: the peer re-pairs on DECRYPT_FAIL.
+            tracing::warn!("Decrypt fail: {path}");
+            ReceiveError::DecryptFail
+        });
+        Ok(Self(decrypted))
     }
 }
 
@@ -166,11 +210,14 @@ mod tests {
     use crosspaste_core::net::fail::FailResponse;
     use crosspaste_crypto::SecureKeyPair;
     use serde_json::{Value, json};
+    use tower::ServiceExt;
 
     use super::*;
     use crate::net::HostAndPort;
     use crate::net::client_api::{ClientApiError, ClientApiResult, request_json};
-    use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
+    use crate::net::paste_client::{
+        DEFAULT_TIMEOUT, HEADER_TARGET_APP_INSTANCE_ID, PasteClient, Target,
+    };
     use crate::net::server::PasteServer;
 
     const SERVER_ID: &str = "server-app";
@@ -182,8 +229,33 @@ mod tests {
         (0..FILE_SIZE).map(|i| (i % 251) as u8).collect()
     }
 
-    async fn echo_json(body: Bytes) -> Response {
-        ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+    /// How Kotlin routes answer a failed `receive`.
+    fn receive_failure(error: ReceiveError) -> Response {
+        fail_response(match error {
+            ReceiveError::EncryptFail => StandardErrorCode::ENCRYPT_FAIL,
+            ReceiveError::DecryptFail => StandardErrorCode::DECRYPT_FAIL,
+            ReceiveError::Unreadable => StandardErrorCode::UNKNOWN_ERROR,
+        })
+    }
+
+    async fn echo_json(ReceivedBody(body): ReceivedBody) -> Response {
+        match body {
+            Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+            Err(error) => receive_failure(error),
+        }
+    }
+
+    /// Kotlin `validateHeartbeat`'s order: the target is checked before the body is read.
+    async fn heartbeat(headers: HeaderMap, body: ReceivedBody) -> Response {
+        let target = headers.get(HEADER_TARGET_APP_INSTANCE_ID);
+        if target.and_then(|value| value.to_str().ok()) != Some(SERVER_ID) {
+            return fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+        }
+        echo_json(body).await
+    }
+
+    async fn info() -> Response {
+        axum::Json(json!({"ok": true})).into_response()
     }
 
     async fn stream_file() -> Response {
@@ -197,6 +269,19 @@ mod tests {
 
     async fn refuse() -> Response {
         fail_response(StandardErrorCode::INVALID_PARAMETER)
+    }
+
+    fn router(server_store: Arc<SecureStore>) -> Router {
+        Router::new()
+            .route("/echo", post(echo_json))
+            .route("/heartbeat", post(heartbeat))
+            .route("/info", get(info))
+            .route("/file", get(stream_file))
+            .route("/refuse", post(refuse))
+            .layer(axum::middleware::from_fn_with_state(
+                server_store,
+                server_encryption,
+            ))
     }
 
     struct Peers {
@@ -213,15 +298,7 @@ mod tests {
         let client_store = Arc::new(SecureStore::in_memory());
         trust(&server_store, CLIENT_ID, client_store.secure_key_pair());
         trust(&client_store, SERVER_ID, server_store.secure_key_pair());
-        let router = Router::new()
-            .route("/echo", post(echo_json))
-            .route("/file", get(stream_file))
-            .route("/refuse", post(refuse))
-            .layer(axum::middleware::from_fn_with_state(
-                server_store.clone(),
-                server_encryption,
-            ));
-        let server = PasteServer::new(0, router);
+        let server = PasteServer::new(0, router(server_store.clone()));
         let port = server.start().await.unwrap();
         Peers {
             server,
@@ -238,18 +315,26 @@ mod tests {
             .unwrap();
     }
 
+    fn secure_to(app_instance_id: &str) -> Option<Target<'_>> {
+        Some(Target {
+            app_instance_id,
+            secure: true,
+        })
+    }
+
     const SECURE: Option<Target> = Some(Target {
         app_instance_id: SERVER_ID,
         secure: true,
     });
 
     impl Peers {
-        async fn echo(
+        async fn post(
             &self,
+            path: &str,
             target: Option<Target<'_>>,
             message: &Value,
         ) -> ClientApiResult<Value> {
-            let url = self.to.url("echo");
+            let url = self.to.url(path);
             request_json(
                 self.client
                     .post(message, target, &url, DEFAULT_TIMEOUT)
@@ -257,12 +342,17 @@ mod tests {
             )
         }
 
+        async fn echo(
+            &self,
+            target: Option<Target<'_>>,
+            message: &Value,
+        ) -> ClientApiResult<Value> {
+            self.post("echo", target, message).await
+        }
+
         /// Sends `body` as is, with the secure headers.
         async fn raw_secure(&self, path: &str, body: Vec<u8>) -> reqwest::Response {
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
+            http()
                 .post(self.to.url(path))
                 .header(HEADER_APP_INSTANCE_ID, CLIENT_ID)
                 .header(HEADER_SECURE, "1")
@@ -274,11 +364,25 @@ mod tests {
         }
     }
 
-    fn failure(code: StandardErrorCode, message: &str) -> ClientApiError {
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn failure(code: StandardErrorCode) -> ClientApiError {
+        failure_with(code, code.name())
+    }
+
+    fn failure_with(code: StandardErrorCode, message: &str) -> ClientApiError {
         ClientApiError::Failure(FailResponse {
             error_code: code.code(),
             message: message.into(),
         })
+    }
+
+    async fn fail_code(response: reqwest::Response) -> (u16, i32) {
+        let status = response.status().as_u16();
+        let body: FailResponse = response.json().await.unwrap();
+        (status, body.error_code)
     }
 
     #[tokio::test]
@@ -290,7 +394,10 @@ mod tests {
         // On the wire the server expects ciphertext and answers with ciphertext.
         let plaintext = serde_json::to_vec(&message).unwrap();
         let response = peers.raw_secure("echo", plaintext.clone()).await;
-        assert_eq!(response.status(), 400);
+        assert_eq!(
+            fail_code(response).await,
+            (400, StandardErrorCode::DECRYPT_FAIL.code())
+        );
         let processor = peers.client_store.get_message_processor(SERVER_ID).unwrap();
         let response = peers
             .raw_secure("echo", processor.encrypt(&plaintext))
@@ -300,6 +407,14 @@ mod tests {
         assert_ne!(encrypted.as_ref(), plaintext.as_slice());
         assert_eq!(processor.decrypt(&encrypted).unwrap(), plaintext);
         peers.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn secure_get_decrypts_a_json_response() {
+        let peers = peers().await;
+        let url = peers.to.url("info");
+        let sent = peers.client.get(SECURE, &url, DEFAULT_TIMEOUT).await;
+        assert_eq!(request_json::<Value>(sent), Ok(json!({"ok": true})));
     }
 
     #[tokio::test]
@@ -333,9 +448,25 @@ mod tests {
     async fn diverged_keys_are_decrypt_fail() {
         let peers = peers().await;
         trust(&peers.client_store, SERVER_ID, &SecureKeyPair::generate());
+        let error = peers.echo(SECURE, &json!({})).await.unwrap_err();
+        // About 1 in 256 wrong keys still pass the PKCS#7 padding check: the route then
+        // answers, and the client cannot decrypt (or decode) the response.
+        assert!(
+            matches!(
+                &error,
+                ClientApiError::DecryptFail | ClientApiError::UnknownError
+            ) || error == failure(StandardErrorCode::DECRYPT_FAIL),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_secure_body_is_decrypt_fail() {
+        let peers = peers().await;
+        let response = peers.raw_secure("echo", Vec::new()).await;
         assert_eq!(
-            peers.echo(SECURE, &json!({})).await,
-            Err(failure(StandardErrorCode::DECRYPT_FAIL, "DECRYPT_FAIL"))
+            fail_code(response).await,
+            (400, StandardErrorCode::DECRYPT_FAIL.code())
         );
     }
 
@@ -350,15 +481,69 @@ mod tests {
             .await;
         assert_eq!(sent.unwrap_err(), ClientApiError::EncryptFail);
 
-        // The server has no key for the client.
+        // The server has no key for the client: reading the body fails, and so does
+        // encrypting the answer of a route that reads none.
         peers
             .server_store
             .delete_crypt_public_key(CLIENT_ID)
             .unwrap();
         let unknown = peers.raw_secure("echo", vec![0; 32]).await;
-        assert_eq!(unknown.status(), 500);
-        let body: FailResponse = unknown.json().await.unwrap();
-        assert_eq!(body.error_code, StandardErrorCode::ENCRYPT_FAIL.code());
+        assert_eq!(
+            fail_code(unknown).await,
+            (500, StandardErrorCode::ENCRYPT_FAIL.code())
+        );
+        let url = peers.to.url("info");
+        let sent = peers.client.get(SECURE, &url, DEFAULT_TIMEOUT).await;
+        assert_eq!(
+            request_json::<Value>(sent),
+            Err(failure(StandardErrorCode::ENCRYPT_FAIL))
+        );
+    }
+
+    /// A heartbeat that reaches the wrong device (its address now belongs to this one) must
+    /// be told so, not that the keys differ: on a key error the peer would forget the key of
+    /// the device it meant to reach.
+    #[tokio::test]
+    async fn route_checks_run_before_the_body_is_decrypted() {
+        let peers = peers().await;
+        trust(
+            &peers.client_store,
+            "other-device",
+            &SecureKeyPair::generate(),
+        );
+        let elsewhere = secure_to("other-device");
+        let not_match = failure(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+        assert_eq!(
+            peers.post("heartbeat", elsewhere, &json!({})).await,
+            Err(not_match.clone())
+        );
+        peers
+            .server_store
+            .delete_crypt_public_key(CLIENT_ID)
+            .unwrap();
+        assert_eq!(
+            peers.post("heartbeat", elsewhere, &json!({})).await,
+            Err(not_match)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secure_request_with_an_unreadable_caller_is_encrypt_fail() {
+        let peers = peers().await;
+        let response = http()
+            .get(peers.to.url("info"))
+            .header(
+                HEADER_APP_INSTANCE_ID,
+                HeaderValue::from_bytes(b"\xff").unwrap(),
+            )
+            .header(HEADER_SECURE, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fail_code(response).await,
+            (500, StandardErrorCode::ENCRYPT_FAIL.code())
+        );
     }
 
     #[tokio::test]
@@ -369,7 +554,7 @@ mod tests {
         // The server answers from the Content-Length without reading the body, so the client,
         // still writing, may see the connection close before it reads the 413.
         let refused = peers.echo(SECURE, &large).await.unwrap_err();
-        let too_large = failure(
+        let too_large = failure_with(
             StandardErrorCode::INVALID_PARAMETER,
             "Encrypted payload exceeds route limit",
         );
@@ -377,6 +562,29 @@ mod tests {
             refused == too_large || refused == ClientApiError::UnknownError,
             "{refused:?}"
         );
+    }
+
+    /// Without a Content-Length the limit is enforced while reading.
+    #[tokio::test]
+    async fn oversized_streamed_requests_are_refused() {
+        let server_store = Arc::new(SecureStore::in_memory());
+        let client_keys = SecureKeyPair::generate();
+        trust(&server_store, CLIENT_ID, &client_keys);
+        let frames = (0..17).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![0u8; 64 * 1024])));
+        let request = Request::post("/echo")
+            .header(HEADER_APP_INSTANCE_ID, CLIENT_ID)
+            .header(HEADER_SECURE, "1")
+            .body(Body::from_stream(futures_util::stream::iter(frames)))
+            .unwrap();
+        assert!(request.headers().get(header::CONTENT_LENGTH).is_none());
+
+        let response = router(server_store).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: FailResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body.error_code, StandardErrorCode::INVALID_PARAMETER.code());
     }
 
     #[tokio::test]
@@ -389,10 +597,7 @@ mod tests {
             .await;
         assert_eq!(
             request_json::<Value>(sent),
-            Err(failure(
-                StandardErrorCode::INVALID_PARAMETER,
-                "INVALID_PARAMETER"
-            ))
+            Err(failure(StandardErrorCode::INVALID_PARAMETER))
         );
     }
 }

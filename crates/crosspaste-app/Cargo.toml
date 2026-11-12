@@ -32,4 +32,6 @@ zeroize = "1"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Drives a router without a socket, for request bodies with no Content-Length.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { workspace = true, features = ["io-util"] }
