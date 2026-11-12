@@ -533,6 +533,29 @@ VALUES (?, '1.0.0', 'testUser', 'device-corrupt', 'CorruptDevice', 'TestOS', 'x6
         );
     }
 
+    /// Only the state differs (CONNECTING to CONNECTED): that alone must write.
+    #[test]
+    fn connect_info_on_the_same_address_marks_the_device_connected() {
+        let dao = dao();
+        dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
+        let connecting = SyncRuntimeInfo {
+            connect_state: sync_state::CONNECTING,
+            connect_host_address: Some("192.168.1.100".into()),
+            connect_network_prefix_length: Some(24),
+            ..stored(&dao)
+        };
+        assert!(dao.update_connect_info(&connecting).unwrap());
+
+        let connect = ConnectInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.1.100".into(),
+        };
+        dao.insert_or_update_sync_info(&sync_info(), Some(&connect))
+            .unwrap();
+
+        assert_eq!(stored(&dao).connect_state, sync_state::CONNECTED);
+    }
+
     #[test]
     fn insert_caps_the_host_list() {
         let dao = dao();
