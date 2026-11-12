@@ -55,7 +55,8 @@ pub(crate) async fn request_json<T: DeserializeOwned>(
 
 /// Kotlin `request(...) { true }`: success only, the body is ignored.
 pub(crate) async fn request_unit(sent: reqwest::Result<Response>) -> ClientApiResult<()> {
-    check_response(sent).await.map(drop)
+    discard_body(check_response(sent).await?).await;
+    Ok(())
 }
 
 async fn check_response(sent: reqwest::Result<Response>) -> ClientApiResult<Response> {
@@ -64,16 +65,25 @@ async fn check_response(sent: reqwest::Result<Response>) -> ClientApiResult<Resp
     tracing::debug!("response status: {} {status}", response.url());
     match status {
         StatusCode::OK => Ok(response),
-        StatusCode::NOT_FOUND => Err(ClientApiError::Failure(FailResponse {
-            error_code: StandardErrorCode::NOT_FOUND_API.code(),
-            message: "Not found Api".into(),
-        })),
+        StatusCode::NOT_FOUND => {
+            discard_body(response).await;
+            Err(ClientApiError::Failure(FailResponse {
+                error_code: StandardErrorCode::NOT_FOUND_API.code(),
+                message: "Not found Api".into(),
+            }))
+        }
         _ => {
             let fail_response: FailResponse = response.json().await.map_err(classify)?;
             tracing::error!("request error: {fail_response:?}");
             Err(ClientApiError::failure(fail_response))
         }
     }
+}
+
+/// Reads an unused body to the end so the connection can go back to the pool. A failure only
+/// costs the reuse, so it is ignored.
+async fn discard_body(response: Response) {
+    let _ = response.bytes().await;
 }
 
 /// Kotlin `safeApiCall`'s exception mapping.

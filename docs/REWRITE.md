@@ -187,7 +187,9 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **A failure to build a PIN generation refuses the intent with `PAIRING_INVALID_STATE`.** Kotlin lets the `PakeException` escape (a 500). It cannot happen for an intent that passed validation.
 - **The SPAKE2 PIN is encoded as UTF-8.** Kotlin takes the low byte of each UTF-16 char. The two agree for the digits a PIN is made of; they differ only for non-ASCII input, which never authenticates against a real PIN either way.
 - **The pairing commit does not advertise this device's address yet.** Kotlin's `PairingV3ClientApi` adds a sync-info header (built by `SyncInfoAdvertiser`) to the commit, so an acceptor that never sees this device's mDNS can still reach it. Rust sends the plain commit, as Kotlin does on platforms without an advertiser, until `SyncInfoHeaderCodec` lands (phase 5); until then the Kotlin acceptor learns the Rust device's address from mDNS only.
-- **A response body that does not decode is `UnknownError`.** Ktor may classify some decode failures as `DecryptFail`; for pairing both are a transport failure (`NetworkError`).
+- **A 200 response is decoded as JSON whatever its `Content-Type`.** Kotlin's client fails (`NoTransformationFoundException` → `UnknownError`) when the type is not JSON; Rust fails only when the body does not decode, also as `UnknownError`. Every CrossPaste server answers `application/json`.
+- **A failed DNS lookup is `ConnectionRefused`** (reqwest counts resolution as part of connecting); Kotlin reports `UnknownError`. Peers are addressed by IP from mDNS, and pairing treats both as `NetworkError`.
+- **A trust-store write failure after a valid receipt reports `UnknownError`.** Kotlin reports the last transport failure of the commit loop if an earlier attempt failed, even though a later one succeeded. Both are `NetworkError { commit_pending: true }`, which is all the UI looks at.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
 ## Steps
