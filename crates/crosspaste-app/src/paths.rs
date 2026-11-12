@@ -4,7 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::config::StorageConfig;
+use crate::config::AppConfig;
 
 /// The user directory: config, identity, logs, keys.
 ///
@@ -31,7 +31,6 @@ fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
 }
 
 /// Kotlin `AppInfo.userName`: the last component of `user.home`. Names the keychain account.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn home_dir_name() -> io::Result<String> {
     let home = home_dir()?;
     home.file_name()
@@ -63,7 +62,7 @@ fn platform_user_dir(home: &Path) -> PathBuf {
 ///
 /// Debug builds ignore a custom storage path: the snapshot's config may point at the
 /// live data of the installed app, which development must never touch.
-pub fn storage_root(user_dir: &Path, config: &StorageConfig) -> PathBuf {
+pub fn storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
     if cfg!(debug_assertions) {
         if !config.use_default_storage_path {
             tracing::warn!(
@@ -78,7 +77,7 @@ pub fn storage_root(user_dir: &Path, config: &StorageConfig) -> PathBuf {
 }
 
 /// The default storage path is the user directory on every desktop platform.
-fn configured_storage_root(user_dir: &Path, config: &StorageConfig) -> PathBuf {
+fn configured_storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
     if config.use_default_storage_path {
         user_dir.to_path_buf()
     } else {
@@ -143,13 +142,11 @@ mod tests {
     #[test]
     fn configured_storage_root_follows_config() {
         let user = Path::new("/u");
-        assert_eq!(
-            configured_storage_root(user, &StorageConfig::default()),
-            user
-        );
-        let custom = StorageConfig {
+        assert_eq!(configured_storage_root(user, &AppConfig::default()), user);
+        let custom = AppConfig {
             use_default_storage_path: false,
             storage_path: "/mnt/cp".to_string(),
+            ..AppConfig::default()
         };
         assert_eq!(configured_storage_root(user, &custom), Path::new("/mnt/cp"));
         assert_eq!(data_dir(Path::new("/mnt/cp")), Path::new("/mnt/cp/data"));
@@ -159,9 +156,10 @@ mod tests {
     #[test]
     fn debug_build_storage_root_stays_in_the_user_dir() {
         let user = Path::new("/u");
-        let custom = StorageConfig {
+        let custom = AppConfig {
             use_default_storage_path: false,
             storage_path: "/live/data".to_string(),
+            ..AppConfig::default()
         };
         assert_eq!(storage_root(user, &custom), user);
     }
