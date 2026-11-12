@@ -1045,6 +1045,38 @@
         {
             "input": "<svg><text>svg text</text></svg><math><mi>x</mi></math>",
             "text": "svg textx"
+        },
+        {
+            "input": "<p>x</p><noscript><p>ns</p></noscript>y",
+            "text": "x\nnsy"
+        },
+        {
+            "input": "x<noscript><img src=\"a\"></noscript>y",
+            "text": "xy"
+        },
+        {
+            "input": "a<pre>\n\ncode</pre>",
+            "text": "acode"
+        },
+        {
+            "input": "a<pre><br>b</pre>",
+            "text": "ab"
+        },
+        {
+            "input": "a<pre>\\ncode</pre>",
+            "text": "acode"
+        },
+        {
+            "input": "a<textarea>\n\nx</textarea>",
+            "text": "a\n\nx"
+        },
+        {
+            "input": "<p>a\r\nb</p>",
+            "text": "a\r\nb"
+        },
+        {
+            "input": "<svg><style>p{}</style></svg>",
+            "text": "p{}"
         }
     ],
     "rtfTexts": [
@@ -1143,6 +1175,38 @@
         {
             "input": "{\\rtf1\\ansi first}{\\rtf1\\ansi second}",
             "text": "first\nsecond\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\rtf1\\ansi b}c}",
+            "text": "ab\nc\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\rtf1\\ansi }b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi {\\*\\cs10 junk}x}",
+            "text": "x\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi{\\stylesheet{\\*\\cs10 Def;}} {\\*\\cs10 junk}x}",
+            "text": " junkx\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\outl hidden}b}",
+            "text": "ahiddenb\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi a{\\*\\keep hidden}b}",
+            "text": "ab\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi \\u55357? lone}",
+            "text": "? lone\n"
+        },
+        {
+            "input": "{\\rtf1\\ansi \\u55357?\\u56832? pair}",
+            "text": "😀 pair\n"
         }
     ]
 }

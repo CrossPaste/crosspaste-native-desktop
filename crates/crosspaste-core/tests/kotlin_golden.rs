@@ -263,13 +263,40 @@ fn search_terms_and_content_match_kotlin() {
     }
 }
 
+/// Inputs where Rust differs by design ("Known, intentional divergences" in
+/// `docs/REWRITE.md`), with the Rust result, so a change in either side is noticed.
+const HTML_DIVERGENCES: &[(&str, &str)] = &[
+    // html5ever drops the line break after `<textarea>` in each parse; ksoup never does.
+    ("a<textarea>\n\nx</textarea>", "ax"),
+    // html5ever normalizes CR LF to LF; ksoup keeps the CR.
+    ("<p>a\r\nb</p>", "a\nb"),
+];
+
+const RTF_DIVERGENCES: &[(&str, &str)] = &[
+    // A lone surrogate cannot live in a Rust string. (Kotlin keeps it in memory; the fixture
+    // shows `?` because writing it as UTF-8 replaces it.)
+    ("{\\rtf1\\ansi \\u55357? lone}", "\u{FFFD} lone\n"),
+];
+
+fn expected_text<'a>(
+    divergences: &[(&str, &'a str)],
+    input: &str,
+    kotlin: &'a Value,
+) -> Option<&'a str> {
+    divergences
+        .iter()
+        .find(|(diverging, _)| *diverging == input)
+        .map(|(_, rust)| *rust)
+        .or_else(|| kotlin.as_str())
+}
+
 #[test]
 fn html_text_matches_kotlin() {
     for case in cases("htmlTexts") {
         let input = str_of(case, "input");
         assert_eq!(
             crosspaste_core::html::get_html_text(input).as_deref(),
-            case["text"].as_str(),
+            expected_text(HTML_DIVERGENCES, input, &case["text"]),
             "html {input:?}"
         );
     }
@@ -281,8 +308,24 @@ fn rtf_text_matches_kotlin() {
         let input = str_of(case, "input");
         assert_eq!(
             crosspaste_core::rtf::get_text(input).as_deref(),
-            case["text"].as_str(),
+            expected_text(RTF_DIVERGENCES, input, &case["text"]),
             "rtf {input:?}"
         );
+    }
+}
+
+/// Every listed divergence must still be in the fixture, or the list has gone stale.
+#[test]
+fn listed_divergences_are_in_the_fixture() {
+    for (section, divergences) in [
+        ("htmlTexts", HTML_DIVERGENCES),
+        ("rtfTexts", RTF_DIVERGENCES),
+    ] {
+        for (input, _) in divergences {
+            assert!(
+                cases(section).iter().any(|c| str_of(c, "input") == *input),
+                "{section} {input:?}"
+            );
+        }
     }
 }

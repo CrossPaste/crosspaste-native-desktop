@@ -508,6 +508,14 @@ class ScratchRustFixtureGenTest {
             "<frameset><frame src=\"a.html\"></frameset>",
             "<noscript><p>ns para</p></noscript>after",
             "<svg><text>svg text</text></svg><math><mi>x</mi></math>",
+            "<p>x</p><noscript><p>ns</p></noscript>y",
+            "x<noscript><img src=\"a\"></noscript>y",
+            "a<pre>\n\ncode</pre>",
+            "a<pre><br>b</pre>",
+            """a<pre>\ncode</pre>""",
+            "a<textarea>\n\nx</textarea>",
+            "<p>a\r\nb</p>",
+            "<svg><style>p{}</style></svg>",
         )
 
     private val rtfInputs =
@@ -536,6 +544,14 @@ class ScratchRustFixtureGenTest {
             "{\\rtf1\\ansi{\\stylesheet{\\s0\\f0 Normal;}{\\*\\cs10\\additive Default;}}{\\info{\\author me}}text\\'zz\\'4}",
             "{\\rtf1\\ansi\\pard\\par\\par}",
             "{\\rtf1\\ansi first}{\\rtf1\\ansi second}",
+            """{\rtf1\ansi a{\rtf1\ansi b}c}""",
+            """{\rtf1\ansi a{\rtf1\ansi }b}""",
+            """{\rtf1\ansi {\*\cs10 junk}x}""",
+            """{\rtf1\ansi{\stylesheet{\*\cs10 Def;}} {\*\cs10 junk}x}""",
+            """{\rtf1\ansi a{\*\outl hidden}b}""",
+            """{\rtf1\ansi a{\*\keep hidden}b}""",
+            """{\rtf1\ansi \u55357? lone}""",
+            """{\rtf1\ansi \u55357?\u56832? pair}""",
         )
 
     private fun htmlTexts(): JsonArray =

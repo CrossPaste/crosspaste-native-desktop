@@ -15,7 +15,7 @@
 
 mod charsets;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use encoding_rs::{DecoderResult, Encoding};
 
@@ -177,6 +177,15 @@ struct Destination {
     kind: DestinationKind,
 }
 
+/// The kind of a style a stylesheet defines (`\s`, `\cs`, `\ds`).
+#[derive(Clone, Copy, PartialEq, Default)]
+enum StyleKind {
+    #[default]
+    Paragraph,
+    Character,
+    Section,
+}
+
 /// The parts of `RTFReader.parserState` that a group restores.
 #[derive(Clone, Default)]
 struct GroupState {
@@ -211,7 +220,17 @@ struct RtfReader {
     saved: Vec<GroupState>,
     destination: Option<Destination>,
     next_destination_id: usize,
-    in_paragraph: bool,
+    /// Document destinations with an open paragraph (Swing: `inParagraph` per destination).
+    open_paragraphs: HashSet<usize>,
+    /// Number and kind of each style being defined, by style destination.
+    styles_being_defined: HashMap<usize, (i32, StyleKind)>,
+    /// The styles of the current stylesheet, by number (`definedStyles`).
+    defined_styles: HashMap<i32, StyleKind>,
+    /// Whether a stylesheet defined styles of each kind; `\s`, `\cs`, and `\ds` are only
+    /// recognized then (Swing's style maps are null until a stylesheet fills them).
+    paragraph_styles: bool,
+    character_styles: bool,
+    section_styles: bool,
     skipping_characters: i32,
     ignore_group_if_unknown_keyword: bool,
     /// Font number to `\fcharset` encoding (`None`: ISO-8859-1).
@@ -239,7 +258,12 @@ impl Default for RtfReader {
             saved: Vec::new(),
             destination: None,
             next_destination_id: 0,
-            in_paragraph: false,
+            open_paragraphs: HashSet::new(),
+            styles_being_defined: HashMap::new(),
+            defined_styles: HashMap::new(),
+            paragraph_styles: false,
+            character_styles: false,
+            section_styles: false,
             skipping_characters: 0,
             ignore_group_if_unknown_keyword: false,
             fcharsets: HashMap::new(),
@@ -513,7 +537,7 @@ impl RtfReader {
         if let Some(destination) = self.destination
             && destination.kind == DestinationKind::Document
         {
-            self.in_paragraph = true;
+            self.open_paragraphs.insert(destination.id);
             self.text.extend_from_slice(text);
         }
         // The font, color, and style tables use their text for names; nothing reaches the
@@ -542,17 +566,36 @@ impl RtfReader {
     }
 
     fn close_destination(&mut self) {
-        if let Some(destination) = self.destination
-            && destination.kind == DestinationKind::Document
-            && self.in_paragraph
-        {
-            self.end_paragraph();
+        let Some(destination) = self.destination else {
+            return;
+        };
+        match destination.kind {
+            DestinationKind::Document if self.open_paragraphs.contains(&destination.id) => {
+                self.end_paragraph(destination.id);
+            }
+            DestinationKind::StyleDefining => {
+                let (number, kind) = self
+                    .styles_being_defined
+                    .remove(&destination.id)
+                    .unwrap_or_default();
+                self.defined_styles.insert(number, kind);
+            }
+            DestinationKind::Stylesheet => {
+                for kind in std::mem::take(&mut self.defined_styles).into_values() {
+                    match kind {
+                        StyleKind::Paragraph => self.paragraph_styles = true,
+                        StyleKind::Character => self.character_styles = true,
+                        StyleKind::Section => self.section_styles = true,
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    fn end_paragraph(&mut self) {
+    fn end_paragraph(&mut self, document: usize) {
         self.text.push(u16::from(b'\n'));
-        self.in_paragraph = false;
+        self.open_paragraphs.remove(&document);
     }
 
     fn new_destination(&mut self, kind: DestinationKind) -> Destination {
@@ -688,7 +731,7 @@ impl RtfReader {
                         // An empty paragraph still ends with a line break.
                         "\r" | "\n" | "par" => {
                             self.flush_pending_lead();
-                            self.end_paragraph();
+                            self.end_paragraph(destination.id);
                             return true;
                         }
                         "sect" => return true,
@@ -696,7 +739,7 @@ impl RtfReader {
                     }
                 }
                 if destination.kind == DestinationKind::StyleDefining
-                    && matches!(keyword, "additive" | "sbasedon" | "snext")
+                    && matches!(keyword, "additive" | "shidden")
                 {
                     return true;
                 }
@@ -733,15 +776,28 @@ impl RtfReader {
                     self.select_font(parameter);
                     return true;
                 }
-                if destination.kind == DestinationKind::StyleDefining
-                    && matches!(keyword, "sbasedon" | "snext" | "s" | "cs" | "ds")
-                {
-                    return true;
+                if destination.kind == DestinationKind::StyleDefining {
+                    let kind = match keyword {
+                        "s" => Some(StyleKind::Paragraph),
+                        "cs" => Some(StyleKind::Character),
+                        "ds" => Some(StyleKind::Section),
+                        "sbasedon" | "snext" => return true,
+                        _ => None,
+                    };
+                    if let Some(kind) = kind {
+                        let number = parameter.clamp(-32767, 32767);
+                        self.styles_being_defined
+                            .insert(destination.id, (number, kind));
+                        return true;
+                    }
                 }
-                matches!(
-                    keyword,
-                    "fc" | "cf" | "cb" | "fs" | "sl" | "tx" | "tb" | "s" | "cs" | "ds"
-                ) || is_attribute_keyword(keyword)
+                match keyword {
+                    "s" => self.paragraph_styles,
+                    "cs" => self.character_styles,
+                    "ds" => self.section_styles,
+                    "fc" | "cf" | "cb" | "fs" | "sl" | "tx" | "tb" => true,
+                    _ => is_attribute_keyword(keyword),
+                }
             }
         }
     }
@@ -756,50 +812,50 @@ impl RtfReader {
     }
 }
 
-/// Character, paragraph, and section attributes Swing tracks (`RTFAttributes`). Only consulted
-/// after `\*`; the list holds the common ones.
+/// The attributes Swing's `RTFAttributes` tracks. Only consulted after `\*`, where an
+/// unrecognized keyword drops the group.
 fn is_attribute_keyword(keyword: &str) -> bool {
     matches!(
         keyword,
-        "b" | "i"
-            | "ul"
-            | "strike"
-            | "sub"
-            | "super"
-            | "caps"
+        "b" | "caps"
+            | "defformat"
             | "deleted"
-            | "v"
-            | "ql"
-            | "qr"
-            | "qc"
-            | "qj"
-            | "li"
-            | "ri"
             | "fi"
-            | "sb"
-            | "sa"
-            | "keep"
-            | "keepn"
-            | "widctlpar"
-            | "nowidctlpar"
-            | "outlinelevel"
+            | "gutter"
+            | "i"
             | "landscape"
+            | "li"
+            | "margb"
             | "margl"
             | "margr"
             | "margt"
-            | "margb"
-            | "paperw"
+            | "nowidctlpar"
+            | "outl"
             | "paperh"
-            | "gutter"
-            | "deftab"
-            | "tqr"
+            | "paperw"
+            | "qc"
+            | "qj"
+            | "ql"
+            | "qr"
+            | "ri"
+            | "sa"
+            | "saveformat"
+            | "sb"
+            | "scaps"
+            | "shad"
+            | "strike"
+            | "tldot"
+            | "tleq"
+            | "tlhyph"
+            | "tlth"
+            | "tlul"
             | "tqc"
             | "tqdec"
-            | "tldot"
-            | "tlhyph"
-            | "tlul"
-            | "tlth"
-            | "tleq"
+            | "tqr"
+            | "ul"
+            | "v"
+            | "widctlpar"
+            | "widowctrl"
     )
 }
 

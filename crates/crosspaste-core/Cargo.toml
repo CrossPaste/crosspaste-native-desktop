@@ -15,7 +15,10 @@ serde_json.workspace = true
 # Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
 icu_properties = "2"
 icu_segmenter = "2"
-# HTML text for search and summaries (Kotlin uses ksoup).
+# HTML text for search and summaries (Kotlin uses ksoup). `html5ever` and `ego-tree` are
+# scraper's own parser and tree, named directly for the parse options and tree edits.
+ego-tree = "0.11"
+html5ever = "0.40"
 scraper = "0.29"
 # The `\fcharset` code pages of RTF text (Kotlin uses the JDK charsets).
 encoding_rs = "0.8"
