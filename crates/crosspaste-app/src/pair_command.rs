@@ -195,10 +195,7 @@ async fn enter_pins(
                 return Ok(());
             }
             PinRecovery::RefreshOffer => {
-                println!(
-                    "{}; enter the new PIN once {peer_name} shows it",
-                    pin_failure(&result)
-                );
+                println!("{}", pin_failure(&result, peer_name));
                 refresh_first = true;
             }
             // Either the commit did not reach the peer or this device could not save the
@@ -219,11 +216,15 @@ async fn enter_pins(
     }
 }
 
-fn pin_failure(result: &PairingV3PinResult) -> &'static str {
+/// What to tell the user before the next PIN. A wrong or expired PIN spent the generation, so
+/// the peer shows a new one; a rate-limited proof never reached the generation, so the same
+/// PIN stays valid.
+fn pin_failure(result: &PairingV3PinResult, peer_name: &str) -> String {
+    let new_pin = format!("enter the new PIN once {peer_name} shows it");
     match result {
-        PairingV3PinResult::Refused(PairingProofInvalid) => "Incorrect PIN",
-        PairingV3PinResult::Refused(PairingPinExpired) => "The PIN expired",
-        _ => "Too many attempts; wait a moment",
+        PairingV3PinResult::Refused(PairingProofInvalid) => format!("Incorrect PIN; {new_pin}"),
+        PairingV3PinResult::Refused(PairingPinExpired) => format!("The PIN expired; {new_pin}"),
+        _ => "Too many attempts; wait a moment, then enter the same PIN again".to_owned(),
     }
 }
 
@@ -326,10 +327,10 @@ mod tests {
         for (result, recovery) in cases {
             assert_eq!(pin_recovery(&result), recovery, "{result:?}");
         }
-        assert_ne!(
-            pin_failure(&PairingV3PinResult::Refused(PairingPinExpired)),
-            pin_failure(&PairingV3PinResult::Refused(PairingProofInvalid))
-        );
+        let message = |code| pin_failure(&PairingV3PinResult::Refused(code), "Phone");
+        assert_ne!(message(PairingPinExpired), message(PairingProofInvalid));
+        assert!(message(PairingProofInvalid).contains("new PIN"));
+        assert!(message(PairingRateLimited).contains("same PIN"));
     }
 
     #[test]
