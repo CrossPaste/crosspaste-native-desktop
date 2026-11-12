@@ -1708,7 +1708,13 @@ mod tests {
         reserve_receive(&f, "remote", 7, deleted);
         reserve_receive(&f, "remote", 9, failed);
 
-        f.dao.mark_delete_failed_receive(failed).unwrap();
+        let task_ids = f.dao.mark_delete_failed_receive(failed).unwrap();
+        let [task_id] = task_ids[..] else {
+            panic!("one task expected: {task_ids:?}");
+        };
+        let task = task(&f, task_id);
+        assert_eq!(task.paste_data_id, Some(failed));
+        assert_eq!(task.task_type, task_type::DELETE_PASTE_TASK);
         assert_eq!(remote_cursor(&f, "remote"), None);
         assert_eq!(pending_receives(&f).len(), 2);
 
@@ -1784,6 +1790,30 @@ mod tests {
         let mut expected: Vec<i64> = ids.iter().copied().filter(|&id| id != tagged).collect();
         expected.sort_unstable();
         assert_eq!(task_paste_ids, expected);
+    }
+
+    /// Clearing the history ends the downloads of the rows it deletes (Kotlin
+    /// `PastePullCursorManagerTest`, "clear history terminates pending downloads").
+    #[test]
+    fn mark_all_except_tagged_settles_the_receives_of_every_batch() {
+        let f = fixture();
+        let ids: Vec<i64> = (0..MARK_DELETE_BATCH_NUM + 3)
+            .map(|i| f.insert_text(&format!("paste {i}")))
+            .collect();
+        // 53 rows take two batches; receives sit on the first and last rows inserted.
+        reserve_receive(&f, "remote", 100, ids[0]);
+        reserve_receive(&f, "remote", 300, ids[ids.len() - 1]);
+        reserve_receive(&f, "other", 5, ids[1]);
+        let tagged = ids[2];
+        reserve_receive(&f, "remote", 400, tagged);
+        let tag = f.tags.create_paste_tag("keep", 0).unwrap();
+        f.tags.switch_pin_paste_tag(tagged, tag).unwrap();
+
+        f.dao.mark_all_delete_except_tagged().unwrap();
+
+        assert_eq!(remote_cursor(&f, "remote"), Some(300));
+        assert_eq!(remote_cursor(&f, "other"), Some(5));
+        assert_eq!(pending_receives(&f), [("remote".to_string(), 400)]);
     }
 
     #[test]
