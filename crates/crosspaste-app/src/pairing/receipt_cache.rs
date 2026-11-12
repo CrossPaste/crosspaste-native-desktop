@@ -1,0 +1,267 @@
+//! Port of Kotlin `PairingReceiptCache`: a bounded cache of authenticated commit receipts for
+//! idempotent commit retries.
+//!
+//! First write wins for the life of the entry: a byte-identical retry gets the original
+//! receipt; a different commit for the same session is a conflict and never overwrites. Every
+//! entry is bound to the committing peer, and record and lookup are each one atomic step.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use crosspaste_core::dto::pairing_v3::PairingCommitAckV3;
+
+use super::Clock;
+
+pub const DEFAULT_MAX_ENTRIES: usize = 32;
+/// Kotlin `PairingV3.DEFAULT_RECEIPT_TTL` (10 minutes).
+pub const DEFAULT_RECEIPT_TTL_MILLIS: i64 = 10 * 60 * 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// This call stored the receipt; the caller's ack is now the canonical one.
+    Inserted(PairingCommitAckV3),
+    /// An identical commit was already recorded: return this original receipt.
+    Hit(PairingCommitAckV3),
+    /// A different commit exists for this session: reject, never overwrite.
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    Hit(PairingCommitAckV3),
+    Conflict,
+    Miss,
+}
+
+struct Entry {
+    peer_app_instance_id: String,
+    commit_mac_hex: String,
+    ack: PairingCommitAckV3,
+    stored_at: i64,
+}
+
+pub struct PairingReceiptCache {
+    ttl_millis: i64,
+    max_entries: usize,
+    now_epoch_millis: Clock,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl PairingReceiptCache {
+    pub fn new(ttl_millis: i64, max_entries: usize, now_epoch_millis: Clock) -> Self {
+        Self {
+            ttl_millis,
+            max_entries,
+            now_epoch_millis,
+            entries: Mutex::default(),
+        }
+    }
+
+    pub fn with_defaults(now_epoch_millis: Clock) -> Self {
+        Self::new(
+            DEFAULT_RECEIPT_TTL_MILLIS,
+            DEFAULT_MAX_ENTRIES,
+            now_epoch_millis,
+        )
+    }
+
+    /// Records the first receipt for a session or resolves a retry. Eviction only makes room
+    /// for new sessions; an existing entry is never replaced.
+    pub fn record_or_lookup(
+        &self,
+        session_id: &str,
+        peer_app_instance_id: &str,
+        commit_mac_hex: &str,
+        ack: &PairingCommitAckV3,
+    ) -> Record {
+        let mut entries = self.lock_and_evict();
+        match entries.get(session_id) {
+            None => {
+                if entries.len() >= self.max_entries
+                    && let Some(oldest) = entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.stored_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest);
+                }
+                entries.insert(
+                    session_id.to_owned(),
+                    Entry {
+                        peer_app_instance_id: peer_app_instance_id.to_owned(),
+                        commit_mac_hex: commit_mac_hex.to_owned(),
+                        ack: ack.clone(),
+                        stored_at: (self.now_epoch_millis)(),
+                    },
+                );
+                Record::Inserted(ack.clone())
+            }
+            Some(existing)
+                if existing.peer_app_instance_id == peer_app_instance_id
+                    && existing.commit_mac_hex == commit_mac_hex =>
+            {
+                Record::Hit(existing.ack.clone())
+            }
+            Some(_) => Record::Conflict,
+        }
+    }
+
+    /// Read-only resolution for retries after the session keys were cleared. A caller other
+    /// than the recorded peer sees a plain miss: the receipt's existence is not disclosed.
+    pub fn lookup(
+        &self,
+        session_id: &str,
+        caller_app_instance_id: &str,
+        commit_mac_hex: &str,
+    ) -> Lookup {
+        let entries = self.lock_and_evict();
+        match entries.get(session_id) {
+            Some(entry) if entry.peer_app_instance_id == caller_app_instance_id => {
+                if entry.commit_mac_hex == commit_mac_hex {
+                    Lookup::Hit(entry.ack.clone())
+                } else {
+                    Lookup::Conflict
+                }
+            }
+            _ => Lookup::Miss,
+        }
+    }
+
+    fn lock_and_evict(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+        let mut entries = super::lock(&self.entries);
+        let cutoff = (self.now_epoch_millis)() - self.ttl_millis;
+        entries.retain(|_, entry| entry.stored_at > cutoff);
+        entries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pairing::test_clock::ManualClock;
+
+    fn cache(clock: &ManualClock, ttl_millis: i64) -> PairingReceiptCache {
+        PairingReceiptCache::new(ttl_millis, 2, clock.clock())
+    }
+
+    fn ack(session_id: &str, marker: u8) -> PairingCommitAckV3 {
+        PairingCommitAckV3 {
+            session_id: session_id.as_bytes().to_vec(),
+            transcript_hash: vec![1; 32],
+            receipt_mac: vec![marker; 32],
+        }
+    }
+
+    #[test]
+    fn first_write_wins_for_identical_retries() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        let original = ack("s1", 2);
+        assert_eq!(
+            cache.record_or_lookup("s1", "peer", "mac-1", &original),
+            Record::Inserted(original.clone())
+        );
+        // A retry with a freshly built ack gets the original receipt back.
+        assert_eq!(
+            cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 9)),
+            Record::Hit(original)
+        );
+    }
+
+    #[test]
+    fn cached_receipt_is_isolated_from_caller_mutation() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        let mut original = ack("s1", 2);
+        let expected = ack("s1", 2);
+        let Record::Inserted(mut inserted) =
+            cache.record_or_lookup("s1", "peer", "mac-1", &original)
+        else {
+            panic!("expected an insert");
+        };
+        original.session_id.fill(0);
+        original.transcript_hash.fill(0);
+        original.receipt_mac.fill(0);
+        inserted.receipt_mac.fill(9);
+
+        let Lookup::Hit(mut first) = cache.lookup("s1", "peer", "mac-1") else {
+            panic!("expected a hit");
+        };
+        assert_eq!(first, expected);
+        first.receipt_mac.fill(8);
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Hit(expected));
+    }
+
+    #[test]
+    fn conflicting_commit_never_overwrites() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        let original = ack("s1", 2);
+        cache.record_or_lookup("s1", "peer", "mac-1", &original);
+        assert_eq!(
+            cache.record_or_lookup("s1", "peer", "mac-other", &ack("s1", 9)),
+            Record::Conflict
+        );
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Hit(original));
+    }
+
+    #[test]
+    fn lookup_resolves_retries_and_conflicts() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        assert!(matches!(
+            cache.lookup("s1", "peer", "mac-1"),
+            Lookup::Hit(_)
+        ));
+        assert_eq!(cache.lookup("s1", "peer", "mac-other"), Lookup::Conflict);
+        assert_eq!(cache.lookup("s2", "peer", "mac-1"), Lookup::Miss);
+    }
+
+    #[test]
+    fn receipt_is_bound_to_the_committing_peer() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        assert_eq!(cache.lookup("s1", "attacker", "mac-1"), Lookup::Miss);
+        assert_eq!(
+            cache.record_or_lookup("s1", "attacker", "mac-1", &ack("s1", 9)),
+            Record::Conflict
+        );
+        assert!(matches!(
+            cache.lookup("s1", "peer", "mac-1"),
+            Lookup::Hit(_)
+        ));
+    }
+
+    #[test]
+    fn ttl_eviction() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 1_000);
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        clock.advance(1_001);
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Miss);
+    }
+
+    #[test]
+    fn bounded_capacity_evicts_oldest_only_for_new_sessions() {
+        let clock = ManualClock::default();
+        let cache = cache(&clock, 600_000);
+        cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 2));
+        clock.advance(1);
+        cache.record_or_lookup("s2", "peer", "mac-2", &ack("s2", 2));
+        clock.advance(1);
+        // A retry for an existing session does not evict anything.
+        cache.record_or_lookup("s2", "peer", "mac-2", &ack("s2", 2));
+        assert!(matches!(
+            cache.lookup("s1", "peer", "mac-1"),
+            Lookup::Hit(_)
+        ));
+        cache.record_or_lookup("s3", "peer", "mac-3", &ack("s3", 2));
+
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Miss);
+        assert!(matches!(
+            cache.lookup("s2", "peer", "mac-2"),
+            Lookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup("s3", "peer", "mac-3"),
+            Lookup::Hit(_)
+        ));
+    }
+}

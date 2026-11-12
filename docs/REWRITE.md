@@ -83,7 +83,7 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 
 | Kotlin (crosspaste-desktop) | Rust (`crosspaste-crypto`) | Status |
 |---|---|---|
-| `core/.../pairing/v3/PairingV3.kt` (constants) | `pairing` (constants) | ✅ (durations and policy limits come with the session store) |
+| `core/.../pairing/v3/PairingV3.kt` (protocol constants) | `pairing` (constants) | ✅ (policy durations and limits: see `crosspaste-app::pairing`) |
 | `core/.../pairing/v3/CanonicalWriter.kt` | `pairing::CanonicalWriter` | ✅ |
 | `core/.../pairing/v3/PairingTranscript.kt`, `PairingTranscriptCodec.kt` | `pairing::{PairingTranscript, transcript_codec}` | ✅ |
 | `core/.../pairing/v3/PairingPinGenerator.kt` | `pairing::pin_generator` | ✅ |
@@ -94,7 +94,12 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `PakeEcOps.kt`, `OpenSslPakeEcOps.kt` (per-platform EC backends) | — (RustCrypto `p256` arithmetic used directly; one backend, so no trait) | ✅ |
 | `core/.../utils/CryptographyUtils.kt` (`signData`, `verifyData`: ECDSA P-256, SHA-256, DER) | `signature::{sign_data, verify_data}` | ✅ |
 | `core/.../pairing/v3/PairingV3InitiatorEngine.kt` | `pairing::initiator_engine::PairingV3InitiatorEngine` | ✅ |
-| app `PairingProtocolV3Service`, `PairingSessionStore`, `PairingRateLimiter`, `PairingAcceptanceWindow`, `PairingReceiptCache`, … | — | ⬜ |
+| `app/.../pairing/v3/PairingSessionState.kt` | `crosspaste-app::pairing::session_state` | ✅ |
+| `app/.../pairing/v3/PairingRateLimiter.kt` (with `PairingAttemptSource`) | `crosspaste-app::pairing::rate_limiter` | ✅ |
+| `app/.../pairing/v3/PairingReceiptCache.kt` | `crosspaste-app::pairing::receipt_cache` | ✅ |
+| `app/.../pairing/v3/PairingAcceptanceWindow.kt` (with `WindowOpenSource`) | `crosspaste-app::pairing::acceptance_window` | ✅ (a `ProofAttempt` releases its reservation on drop; the UI flows are one `watch` channel) |
+| `app/.../pairing/v3/PairingSession.kt`, `PairingSessionStore.kt` | — | ⬜ |
+| `app/.../pairing/v3/PairingProtocolV3Service.kt`, `PairingV3ErrorMapping.kt`, `PairingV3TelemetryObserver.kt` | — | ⬜ |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
 
