@@ -1,6 +1,7 @@
 //! Read-only view of `appConfig.json` (Kotlin `DesktopAppConfig`).
 //!
-//! Only the fields the Rust app uses so far are read (storage location and server port). This phase never writes the file,
+//! Only the fields the Rust app uses so far are read (storage location, server port, and the
+//! network discovery selection). This phase never writes the file,
 //! so a corrupt file is not quarantined yet and defaults are used; see "Known,
 //! intentional divergences" in docs/REWRITE.md.
 
@@ -10,7 +11,7 @@ use crate::persist::OneFilePersist;
 
 pub const CONFIG_FILE_NAME: &str = "appConfig.json";
 
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     #[serde(default = "default_true")]
@@ -20,6 +21,13 @@ pub struct AppConfig {
     /// The paste server port. An `Int` in Kotlin; checked when the server binds it.
     #[serde(default = "default_port")]
     pub port: i32,
+    /// Whether this device is discoverable on the network at all.
+    #[serde(default = "default_true")]
+    pub enable_discovery: bool,
+    /// The interface names the user chose, as a JSON array inside a string (Kotlin stores it
+    /// so); `[]` lets the app pick one.
+    #[serde(default = "default_use_network_interfaces")]
+    pub use_network_interfaces: String,
 }
 
 impl Default for AppConfig {
@@ -28,8 +36,14 @@ impl Default for AppConfig {
             use_default_storage_path: true,
             storage_path: String::new(),
             port: DEFAULT_PORT.into(),
+            enable_discovery: true,
+            use_network_interfaces: default_use_network_interfaces(),
         }
     }
+}
+
+fn default_use_network_interfaces() -> String {
+    "[]".into()
 }
 
 /// Kotlin `DesktopAppConfig.port` default.
@@ -70,7 +84,8 @@ mod tests {
     #[test]
     fn reads_the_used_fields_and_ignores_the_rest() {
         let config = load(
-            br#"{"language":"en","port":13130,"useDefaultStoragePath":false,"storagePath":"/data/cp"}"#,
+            br#"{"language":"en","port":13130,"useDefaultStoragePath":false,"storagePath":"/data/cp",
+                "enableDiscovery":false,"useNetworkInterfaces":"[\"en0\"]"}"#,
         );
         assert_eq!(
             config,
@@ -78,6 +93,8 @@ mod tests {
                 use_default_storage_path: false,
                 storage_path: "/data/cp".to_string(),
                 port: 13130,
+                enable_discovery: false,
+                use_network_interfaces: r#"["en0"]"#.into(),
             }
         );
     }

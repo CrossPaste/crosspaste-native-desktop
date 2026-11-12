@@ -1,0 +1,622 @@
+//! Port of the liveness half of Kotlin `SyncRouting`: `/sync/telnet`, `/sync/heartbeat`,
+//! `/sync/heartbeat/syncInfo`, and `/sync/syncInfo`, which a paired peer polls to stay
+//! connected to this device.
+//!
+//! Not ported yet: the exit and removal notices, the authenticated control routes, and
+//! `showPairingCode` (with the sync manager's device lifecycle), the v1/v2 trust routes
+//! (deferred with the v2 fallback), and `showToken`. The address a peer pushes on
+//! `/sync/telnet` is read but not used until the nearby-device list lands with mDNS.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::exception::StandardErrorCode;
+
+use crate::net::network_interface::NetworkInterfaceService;
+use crate::net::paste_client::{
+    HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
+};
+use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
+use crate::net::response::{AppInstanceId, fail_response, receive_json, success_json};
+use crate::net::sync_api;
+use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::secure::SecureStore;
+use crate::sync::sync_manager::SyncManager;
+
+/// What the routes need (Kotlin passes them to `syncRouting` one by one).
+pub struct SyncRouting {
+    pub app_info: AppInfo,
+    pub network_interface_service: Arc<NetworkInterfaceService>,
+    pub secure_store: Arc<SecureStore>,
+    pub sync_info_factory: Arc<SyncInfoFactory>,
+    pub sync_manager: Arc<SyncManager>,
+}
+
+type Routing = State<Arc<SyncRouting>>;
+
+pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
+    Router::new()
+        .route("/sync/heartbeat", get(heartbeat))
+        .route("/sync/heartbeat/syncInfo", post(heartbeat_sync_info))
+        .route("/sync/syncInfo", get(sync_info))
+        .route("/sync/telnet", get(telnet))
+        .with_state(routing)
+}
+
+/// Kotlin `successResponse(call, syncApi.VERSION)`: the version as a JSON number.
+fn version() -> Response {
+    success_json(sync_api::VERSION)
+}
+
+impl SyncRouting {
+    /// Kotlin `validateHeartbeat`. The target is checked first: a heartbeat meant for a
+    /// device whose address this one now holds must be told so, not that keys differ.
+    fn validate_heartbeat(
+        &self,
+        app_instance_id: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), StandardErrorCode> {
+        let target = headers
+            .get(HEADER_TARGET_APP_INSTANCE_ID)
+            .and_then(|value| value.to_str().ok());
+        if target != Some(self.app_info.app_instance_id.as_str()) {
+            tracing::error!(
+                "heartbeat targetAppInstanceId {target:?} not match {}",
+                self.app_info.app_instance_id
+            );
+            return Err(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+        }
+        match self.secure_store.exist_crypt_public_key(app_instance_id) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                tracing::error!(
+                    "heartbeat appInstanceId {app_instance_id} not exist crypt public key"
+                );
+                Err(StandardErrorCode::DECRYPT_FAIL)
+            }
+            Err(e) => {
+                tracing::error!("heartbeat {app_instance_id}: trusted keys unreadable: {e}");
+                Err(StandardErrorCode::UNKNOWN_ERROR)
+            }
+        }
+    }
+}
+
+async fn heartbeat(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    headers: HeaderMap,
+) -> Response {
+    match routing.validate_heartbeat(&app_instance_id, &headers) {
+        Ok(()) => version(),
+        Err(code) => fail_response(code),
+    }
+}
+
+/// A heartbeat that also tells this device the peer's current addresses. Only an encrypted
+/// one is believed: the decryption is what proves the sender. As in Kotlin, the body is read
+/// only once the heartbeat is valid and encrypted, so an unauthenticated caller cannot make
+/// this device read (or decrypt) anything.
+async fn heartbeat_sync_info(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    request: Request,
+) -> Response {
+    let headers = request.headers().clone();
+    if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
+        return fail_response(code);
+    }
+    if headers.get(HEADER_SECURE).map(HeaderValue::as_bytes) != Some(b"1") {
+        tracing::warn!("Ignoring unauthenticated SyncInfo heartbeat from {app_instance_id}");
+        return version();
+    }
+    let body = match receive_body(request).await {
+        Ok(body) => body,
+        Err(ReceiveError::DecryptFail) => {
+            // A key mismatch is an expected state: the peer re-pairs on DECRYPT_FAIL.
+            tracing::warn!("{app_instance_id} heartbeat fail: decrypt fail");
+            return fail_response(StandardErrorCode::DECRYPT_FAIL);
+        }
+        Err(e) => {
+            tracing::error!("{app_instance_id} heartbeat fail: {e:?}");
+            return fail_response(StandardErrorCode::UNKNOWN_ERROR);
+        }
+    };
+    let Some(mut sync_info) = receive_json::<SyncInfo>(&headers, &body) else {
+        return fail_response(StandardErrorCode::UNKNOWN_ERROR);
+    };
+    if sync_info.app_info.app_instance_id != app_instance_id {
+        tracing::warn!(
+            "Binding mismatched SyncInfo identity to authenticated peer {app_instance_id}"
+        );
+        sync_info.app_info.app_instance_id = app_instance_id.clone();
+    }
+    routing
+        .sync_manager
+        .trust_sync_info(&sync_info, request_host(&headers).as_deref());
+    tracing::info!(
+        "{app_instance_id} heartbeat to {} success",
+        routing.app_info.app_instance_id
+    );
+    version()
+}
+
+/// This device's `SyncInfo`, with the address the caller dialed.
+async fn sync_info(State(routing): Routing, headers: HeaderMap) -> Response {
+    let host = request_host(&headers).unwrap_or_default();
+    let host_info_list = routing.network_interface_service.advertise_host_info(&host);
+    if host_info_list.is_empty() {
+        tracing::debug!("syncInfo request from {host} matched no local network interfaces");
+    }
+    success_json(
+        routing
+            .sync_info_factory
+            .create_sync_info(host_info_list)
+            .await,
+    )
+}
+
+/// Reachability probe: the version, and this device's identity in a header so the prober
+/// can tell a reused address from the device it is looking for.
+async fn telnet(State(routing): Routing) -> Response {
+    let mut response = version();
+    if let Ok(app_instance_id) = HeaderValue::from_str(&routing.app_info.app_instance_id) {
+        response
+            .headers_mut()
+            .insert(HEADER_APP_INSTANCE_ID, app_instance_id);
+    }
+    response.into_response()
+}
+
+/// Ktor `request.host()`: the host the caller dialed (the `Host` header without its port),
+/// which is this device's address on the caller's network.
+fn request_host(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let host = match host.strip_prefix('[') {
+        // [IPv6]:port
+        Some(bracketed) => bracketed.split(']').next()?,
+        None => host.rsplit_once(':').map_or(host, |(host, _port)| host),
+    };
+    Some(host.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crosspaste_storage::Database;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::app_info_factory::create_app_info;
+    use crate::endpoint_info_factory::EndpointInfoFactory;
+    use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceInfo};
+
+    /// The address the tests' fixed interface list gives this device.
+    pub const LOCAL_ADDRESS: &str = "127.0.0.1";
+
+    pub struct Fixture {
+        pub routing: Arc<SyncRouting>,
+        pub sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
+        /// Publish the server's bound port here once it has started.
+        pub port: watch::Sender<u16>,
+    }
+
+    /// The sync routes of `app_instance_id`, over an in-memory database and one fixed
+    /// interface on the loopback address (which the tests dial).
+    pub fn fixture(app_instance_id: &str, secure_store: Arc<SecureStore>) -> Fixture {
+        fixture_with(app_instance_id, secure_store, true)
+    }
+
+    pub fn fixture_with(
+        app_instance_id: &str,
+        secure_store: Arc<SecureStore>,
+        enable_discovery: bool,
+    ) -> Fixture {
+        let dao = Arc::new(SqlSyncRuntimeInfoDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let (port, port_receiver) = watch::channel(0);
+        let app_info = create_app_info(app_instance_id.into());
+        let interfaces = vec![NetworkInterfaceInfo {
+            name: "lo-test".into(),
+            network_prefix_length: 8,
+            host_address: LOCAL_ADDRESS.into(),
+            is_likely_virtual: false,
+        }];
+        let network_interface_service = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(move || interfaces.clone()),
+        );
+        let endpoint_info_factory =
+            EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone());
+        let routing = Arc::new(SyncRouting {
+            app_info: app_info.clone(),
+            network_interface_service: Arc::new(network_interface_service),
+            secure_store,
+            sync_info_factory: Arc::new(SyncInfoFactory::new(app_info, endpoint_info_factory)),
+            sync_manager: Arc::new(SyncManager::new(dao.clone())),
+        });
+        Fixture {
+            routing,
+            sync_runtime_info_dao: dao,
+            port,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::middleware;
+    use crosspaste_core::net::fail::FailResponse;
+    use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_storage::sync::sync_state;
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt;
+
+    use super::test_support::{Fixture, LOCAL_ADDRESS, fixture_with};
+    use super::*;
+    use crate::net::HostAndPort;
+    use crate::net::client_api::{ClientApiError, ClientApiResult, request_json};
+    use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
+    use crate::net::plugin::server_encryption::server_encryption;
+    use crate::net::server::PasteServer;
+
+    const SERVER_ID: &str = "desktop";
+    const PEER_ID: &str = "phone";
+
+    struct Server {
+        _server: PasteServer,
+        fixture: Fixture,
+        server_store: Arc<SecureStore>,
+        peer_store: Arc<SecureStore>,
+        peer: PasteClient,
+        to: HostAndPort,
+        port: u16,
+    }
+
+    /// This device's sync routes behind the encryption layer.
+    fn app(fixture: &Fixture, server_store: &Arc<SecureStore>) -> axum::Router {
+        sync_routing(fixture.routing.clone()).layer(middleware::from_fn_with_state(
+            server_store.clone(),
+            server_encryption,
+        ))
+    }
+
+    /// This device's sync routes, served, and a peer it trusts.
+    async fn server() -> Server {
+        server_with(true).await
+    }
+
+    async fn server_with(enable_discovery: bool) -> Server {
+        let server_store = Arc::new(SecureStore::in_memory());
+        let peer_store = Arc::new(SecureStore::in_memory());
+        trust(&server_store, PEER_ID, peer_store.secure_key_pair());
+        trust(&peer_store, SERVER_ID, server_store.secure_key_pair());
+        let fixture = fixture_with(SERVER_ID, server_store.clone(), enable_discovery);
+        let server = PasteServer::new(0, app(&fixture, &server_store), fixture.port.clone());
+        let port = server.start().await.unwrap();
+        Server {
+            _server: server,
+            fixture,
+            server_store,
+            peer: PasteClient::new(PEER_ID.into(), peer_store.clone()),
+            peer_store,
+            to: HostAndPort::new(LOCAL_ADDRESS, port),
+            port,
+        }
+    }
+
+    fn trust(store: &SecureStore, peer: &str, key_pair: &SecureKeyPair) {
+        store
+            .save_crypt_public_key(peer, &key_pair.crypt_public_key_bytes())
+            .unwrap();
+    }
+
+    fn target(app_instance_id: &str, secure: bool) -> Option<Target<'_>> {
+        Some(Target {
+            app_instance_id,
+            secure,
+        })
+    }
+
+    fn failure(code: StandardErrorCode) -> ClientApiError {
+        ClientApiError::Failure(FailResponse {
+            error_code: code.code(),
+            message: code.name().into(),
+        })
+    }
+
+    /// The peer's own `SyncInfo`, with an address on the loopback network it dials from.
+    fn peer_sync_info(app_instance_id: &str) -> SyncInfo {
+        serde_json::from_value(serde_json::json!({
+            "appInfo": {"appInstanceId": app_instance_id, "appVersion": "2.3.1",
+                        "appRevision": "Unknown", "userName": "geek", "pairingVersion": 3},
+            "endpointInfo": {"deviceId": "pixel", "deviceName": "Pixel 8a",
+                "platform": {"name": "Android", "arch": "aarch64", "bitMode": 64, "version": "16"},
+                "hostInfoList": [{"networkPrefixLength": 24, "hostAddress": "192.168.1.20"},
+                                 {"networkPrefixLength": 8, "hostAddress": "127.0.0.9"}],
+                "port": 13130}
+        }))
+        .unwrap()
+    }
+
+    impl Server {
+        async fn heartbeat(&self, target_id: &str) -> ClientApiResult<i32> {
+            let url = self.to.url("sync/heartbeat");
+            request_json(
+                self.peer
+                    .get(target(target_id, false), &url, DEFAULT_TIMEOUT)
+                    .await,
+            )
+        }
+
+        async fn heartbeat_sync_info(
+            &self,
+            sync_info: &SyncInfo,
+            secure: bool,
+        ) -> ClientApiResult<i32> {
+            let url = self.to.url("sync/heartbeat/syncInfo");
+            let sent = self
+                .peer
+                .post(sync_info, target(SERVER_ID, secure), &url, DEFAULT_TIMEOUT)
+                .await;
+            request_json(sent)
+        }
+    }
+
+    #[tokio::test]
+    async fn telnet_answers_the_version_and_identity() {
+        let server = server().await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(server.to.url("sync/telnet"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["appInstanceId"], SERVER_ID);
+        assert_eq!(response.text().await.unwrap(), "3");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_checks_the_target_before_the_key() {
+        let server = server().await;
+        assert_eq!(server.heartbeat(SERVER_ID).await, Ok(sync_api::VERSION));
+        // Meant for another device at this address: never a key error.
+        assert_eq!(
+            server.heartbeat("other").await,
+            Err(failure(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID))
+        );
+        server
+            .server_store
+            .delete_crypt_public_key(PEER_ID)
+            .unwrap();
+        assert_eq!(
+            server.heartbeat("other").await,
+            Err(failure(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID))
+        );
+        // Not trusted (any more): the peer goes back to pairing.
+        assert_eq!(
+            server.heartbeat(SERVER_ID).await,
+            Err(failure(StandardErrorCode::DECRYPT_FAIL))
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeat_requires_the_caller_id() {
+        let server = server().await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(server.to.url("sync/heartbeat"))
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .send()
+            .await
+            .unwrap();
+        let body: FailResponse = response.json().await.unwrap();
+        assert_eq!(
+            body.error_code,
+            StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID.code()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_sync_info_heartbeat_records_the_peer() {
+        let server = server().await;
+        // The peer claims another identity in the body: the authenticated one wins.
+        let claimed = peer_sync_info("someone-else");
+        assert_eq!(
+            server.heartbeat_sync_info(&claimed, true).await,
+            Ok(sync_api::VERSION)
+        );
+        let dao = &server.fixture.sync_runtime_info_dao;
+        assert!(dao.get_sync_runtime_info("someone-else").unwrap().is_none());
+        let stored = dao.get_sync_runtime_info(PEER_ID).unwrap().unwrap();
+        assert_eq!(stored.device_name, "Pixel 8a");
+        assert_eq!(stored.port, 13130);
+        // Connected on its address in the subnet it reached this device on.
+        assert_eq!(stored.connect_host_address.as_deref(), Some("127.0.0.9"));
+        assert_eq!(stored.connect_state, sync_state::CONNECTED);
+    }
+
+    #[tokio::test]
+    async fn an_unencrypted_sync_info_heartbeat_is_not_believed() {
+        let server = server().await;
+        assert_eq!(
+            server
+                .heartbeat_sync_info(&peer_sync_info(PEER_ID), false)
+                .await,
+            Ok(sync_api::VERSION)
+        );
+        let dao = &server.fixture.sync_runtime_info_dao;
+        assert!(dao.get_sync_runtime_info(PEER_ID).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sync_info_heartbeat_with_diverged_keys_saves_nothing() {
+        let server = server().await;
+        trust(&server.peer_store, SERVER_ID, &SecureKeyPair::generate());
+        // Usually DECRYPT_FAIL; about 1 in 256 wrong keys pass the padding check, and then
+        // the body fails to decode instead. Either way nothing is saved.
+        let result = server
+            .heartbeat_sync_info(&peer_sync_info(PEER_ID), true)
+            .await;
+        assert!(result.is_err());
+        let dao = &server.fixture.sync_runtime_info_dao;
+        assert!(dao.get_sync_runtime_info(PEER_ID).unwrap().is_none());
+    }
+
+    /// A body no key decrypts (its length is not whole AES blocks) is always `DECRYPT_FAIL`.
+    #[tokio::test]
+    async fn an_undecryptable_sync_info_heartbeat_is_decrypt_fail() {
+        let server = server().await;
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(server.to.url("sync/heartbeat/syncInfo"))
+            .header(HEADER_APP_INSTANCE_ID, PEER_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, SERVER_ID)
+            .header(HEADER_SECURE, "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![0u8; 33])
+            .send()
+            .await
+            .unwrap();
+        let body: FailResponse = response.json().await.unwrap();
+        assert_eq!(body.error_code, StandardErrorCode::DECRYPT_FAIL.code());
+        let dao = &server.fixture.sync_runtime_info_dao;
+        assert!(dao.get_sync_runtime_info(PEER_ID).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_sync_info_heartbeat_for_another_device_is_not_match() {
+        let server = server().await;
+        trust(&server.peer_store, "other", &SecureKeyPair::generate());
+        let url = server.to.url("sync/heartbeat/syncInfo");
+        let sent = server
+            .peer
+            .post(
+                &peer_sync_info(PEER_ID),
+                target("other", true),
+                &url,
+                DEFAULT_TIMEOUT,
+            )
+            .await;
+        assert_eq!(
+            request_json::<i32>(sent),
+            Err(failure(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID))
+        );
+    }
+
+    /// A plain sync-info heartbeat whose body records whether anything read it.
+    fn unread_heartbeat(target_id: &str, read: &Arc<AtomicBool>) -> axum::http::Request<Body> {
+        let read = read.clone();
+        let body = futures_util::stream::once(async move {
+            read.store(true, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 4 * 1024 * 1024]))
+        });
+        axum::http::Request::post("/sync/heartbeat/syncInfo")
+            .header(header::HOST, "127.0.0.1:13129")
+            .header(HEADER_APP_INSTANCE_ID, PEER_ID)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, target_id)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(body))
+            .unwrap()
+    }
+
+    async fn error_code(response: Response) -> i32 {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice::<FailResponse>(&body)
+            .unwrap()
+            .error_code
+    }
+
+    /// Kotlin answers an invalid or unencrypted sync-info heartbeat without reading its body;
+    /// an unauthenticated caller must not make this device buffer anything.
+    #[tokio::test]
+    async fn an_invalid_or_plain_sync_info_heartbeat_is_answered_without_reading_it() {
+        let server_store = Arc::new(SecureStore::in_memory());
+        trust(&server_store, PEER_ID, &SecureKeyPair::generate());
+        let fixture = fixture_with(SERVER_ID, server_store.clone(), true);
+
+        let read = Arc::new(AtomicBool::new(false));
+        let response = app(&fixture, &server_store)
+            .oneshot(unread_heartbeat("other", &read))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(response).await,
+            StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID.code()
+        );
+        assert!(!read.load(Ordering::SeqCst));
+
+        let response = app(&fixture, &server_store)
+            .oneshot(unread_heartbeat(SERVER_ID, &read))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!read.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn sync_info_has_no_address_with_discovery_off() {
+        let server = server_with(false).await;
+        let url = server.to.url("sync/syncInfo");
+        let sync_info: SyncInfo =
+            request_json(server.peer.get(None, &url, DEFAULT_TIMEOUT).await).unwrap();
+        assert!(sync_info.endpoint_info.host_info_list.is_empty());
+        assert_eq!(sync_info.endpoint_info.port, i32::from(server.port));
+    }
+
+    #[tokio::test]
+    async fn sync_info_describes_this_device_at_the_dialed_address() {
+        let server = server().await;
+        let url = server.to.url("sync/syncInfo");
+        let sync_info: SyncInfo =
+            request_json(server.peer.get(None, &url, DEFAULT_TIMEOUT).await).unwrap();
+        assert_eq!(sync_info.app_info.app_instance_id, SERVER_ID);
+        assert_eq!(sync_info.endpoint_info.port, i32::from(server.port));
+        let hosts: Vec<_> = sync_info
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|host| host.host_address.as_str())
+            .collect();
+        assert_eq!(hosts, [LOCAL_ADDRESS]);
+        assert_eq!(
+            &sync_info.endpoint_info.platform,
+            crate::platform_utils::platform()
+        );
+    }
+
+    #[test]
+    fn request_host_drops_the_port() {
+        let host = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static(value));
+            request_host(&headers)
+        };
+        assert_eq!(host("192.168.1.5:13129").as_deref(), Some("192.168.1.5"));
+        assert_eq!(host("192.168.1.5").as_deref(), Some("192.168.1.5"));
+        assert_eq!(host("[fe80::1]:13129").as_deref(), Some("fe80::1"));
+        assert_eq!(request_host(&HeaderMap::new()), None);
+    }
+}

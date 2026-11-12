@@ -7,7 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::config::{self, CONFIG_FILE_NAME};
+use crate::config::{self, AppConfig, CONFIG_FILE_NAME};
 use crate::device;
 use crate::metadata::{self, METADATA_FILE_NAME};
 use crate::paths;
@@ -21,8 +21,8 @@ pub struct Bootstrap {
     pub data_dir: PathBuf,
     pub app_instance_id: String,
     pub secure_key_pair: SecureKeyPair,
-    /// The configured paste server port (`appConfig.json`).
-    pub port: i32,
+    /// `appConfig.json`, read once at startup.
+    pub config: AppConfig,
 }
 
 pub fn bootstrap() -> io::Result<Bootstrap> {
@@ -61,7 +61,7 @@ fn bootstrap_in(
         data_dir,
         app_instance_id,
         secure_key_pair,
-        port: app_config.port,
+        config: app_config,
     })
 }
 
