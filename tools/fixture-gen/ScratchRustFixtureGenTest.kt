@@ -10,6 +10,15 @@ import com.crosspaste.paste.item.DefaultPasteItemReader
 import com.crosspaste.utils.DesktopRtfUtils
 import com.crosspaste.utils.HtmlUtils
 import com.crosspaste.task.TaskSubmitter
+import com.crosspaste.db.task.BaseExtraInfo
+import com.crosspaste.db.task.DelayedDeleteExtraInfo
+import com.crosspaste.db.task.ExecutionHistory
+import com.crosspaste.db.task.PasteTaskExtraInfo
+import com.crosspaste.db.task.PullExtraInfo
+import com.crosspaste.db.task.SwitchLanguageInfo
+import com.crosspaste.db.task.SyncExtraInfo
+import com.crosspaste.db.task.TaskStatus
+import com.crosspaste.utils.SharedJsonUtils
 import com.crosspaste.db.sync.HostInfo
 import com.crosspaste.dto.notice.OversizePasteNotice
 import com.crosspaste.dto.pairing.v3.PairingCancelV3
@@ -862,6 +871,87 @@ class ScratchRustFixtureGenTest {
             factory.closeDriver()
         }
     }
+    // ---- task extra infos (crosspaste-storage) ----
+
+    /**
+     * `PasteTaskExtraInfo` as `SqlTaskDao` stores it (`SharedJsonUtils.JSON`, polymorphic over
+     * the sealed interface): `{name, input, output}`, where `output` re-encodes the decoded
+     * `input`.
+     */
+    @Test
+    fun generateTask() {
+        val out = System.getenv("CROSSPASTE_TASK_FIXTURE_OUT") ?: return
+        val taskJson = SharedJsonUtils.JSON
+        val ser = PasteTaskExtraInfo.serializer()
+        val cases = mutableListOf<JsonObject>()
+
+        fun add(
+            name: String,
+            input: String,
+        ) {
+            val output = taskJson.encodeToString(ser, taskJson.decodeFromString(ser, input))
+            cases +=
+                buildJsonObject {
+                    put("name", name)
+                    put("input", input)
+                    put("output", output)
+                }
+        }
+
+        fun value(
+            name: String,
+            info: PasteTaskExtraInfo,
+        ) = add(name, taskJson.encodeToString(ser, info))
+
+        value("base", BaseExtraInfo())
+        value(
+            "base_histories",
+            BaseExtraInfo().apply {
+                executionHistories += ExecutionHistory(1000, 2000, TaskStatus.SUCCESS, "completed")
+                executionHistories += ExecutionHistory(3000, 4000, TaskStatus.FAILURE, null)
+            },
+        )
+        value("sync", SyncExtraInfo(appInstanceId = "app-1"))
+        value(
+            "sync_full",
+            SyncExtraInfo(
+                appInstanceId = "app-1",
+                targetAppInstanceIds = linkedSetOf("t-2", "t-1"),
+                seenAppInstanceIds = linkedSetOf("s-2", "s-1"),
+            ).apply {
+                syncFails += "remote-2"
+                syncFails += "remote-1"
+                executionHistories += ExecutionHistory(1000, 2000, TaskStatus.FAILURE, tricky)
+            },
+        )
+        value("sync_empty_targets", SyncExtraInfo(appInstanceId = "app-1", targetAppInstanceIds = emptySet()))
+        value("pull", PullExtraInfo(id = 42))
+        value(
+            "pull_full",
+            PullExtraInfo(
+                id = Long.MAX_VALUE,
+                seenAppInstanceIds = linkedSetOf("s-1"),
+                writePasteboard = false,
+                historyPull = true,
+            ).apply { pullChunks = intArrayOf(0, 1, 2, 3, Int.MAX_VALUE) },
+        )
+        value("switchLanguage", SwitchLanguageInfo(language = "zh-CN"))
+        value("delayedDelete", DelayedDeleteExtraInfo(executeAfter = 1_700_000_000_000))
+
+        // Decode tolerance: missing defaults, unknown keys, the discriminator not first
+        add("base_minimal", """{"type":"base"}""")
+        add("pull_legacy", """{"type":"pull","id":7,"executionHistories":[],"pullChunks":[1]}""")
+        add("sync_minimal", """{"type":"sync","appInstanceId":"a"}""")
+        add("unknown_keys", """{"type":"base","extra":{"x":[1,2]},"executionHistories":[{"startTime":1,"endTime":2,"status":3,"message":"m","more":true}]}""")
+        add("type_not_first", """{"language":"en","executionHistories":[],"type":"switchLanguage"}""")
+        add("delayed_minimal", """{"type":"delayedDelete","executeAfter":5}""")
+
+        val pretty = Json { prettyPrint = true }
+        val root = buildJsonObject { put("extraInfos", JsonArray(cases)) }
+        File(out).apply { parentFile.mkdirs() }.writeText(pretty.encodeToString(JsonObject.serializer(), root) + "\n")
+        println("wrote ${cases.size} task extra info cases to $out")
+    }
+
     // ---- dev database check (not a fixture: the output stays outside the repository) ----
 
     /**

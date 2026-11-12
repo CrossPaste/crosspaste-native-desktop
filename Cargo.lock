@@ -304,6 +304,7 @@ version = "0.1.0"
 dependencies = [
  "crosspaste-core",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
