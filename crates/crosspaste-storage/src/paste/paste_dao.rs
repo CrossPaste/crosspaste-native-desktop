@@ -754,8 +754,9 @@ mod tests {
     #[test]
     fn search_filters_by_tag_type_and_device() {
         let f = fixture();
-        let tagged = f.insert_text("tagged item");
-        let text = f.insert_text("normal item");
+        // Distinct times: a term search orders by createTime alone, as in Kotlin.
+        let tagged = f.insert_at("tagged item", 1_000);
+        let text = f.insert_at("normal item", 2_000);
         let url_item = create::url(Vec::new(), "https://example.com", None);
         let url = f.insert(PasteData {
             paste_type: PasteType::URL.code,
