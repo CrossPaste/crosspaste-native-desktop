@@ -2,11 +2,11 @@
 //! interfaces, which have no other implementation.
 //!
 //! Ported so far: reading, creating, and editing rows, the list and search queries, the size
-//! and cleanup lookups, the state and time updates, and marking rows deleted (`markDelete*`,
-//! `cutPasteData`, `markDeleteByCleanTime`). Those queue tasks in the same transaction; Kotlin
-//! submits them to the task executor, and until that is ported they return the task ids. Still
-//! in Kotlin only:
-//! - `deletePasteData`, which also clears the paste's files (needs `UserDataPathProvider`);
+//! and cleanup lookups, the state and time updates, marking rows deleted (`markDelete*`,
+//! `cutPasteData`, `markDeleteByCleanTime`), and deleting them with their files
+//! (`deletePasteData`). Marking queues delete tasks in the same transaction; Kotlin submits
+//! them to the task executor, and until that is ported they return the task ids. Still in
+//! Kotlin only:
 //! - the pull cursors and pending receives, export, and `getPasteResourceInfo`.
 //!
 //! The `Flow` variants (`getPasteDataFlow`, `searchPasteDataFlow`,
@@ -23,9 +23,11 @@ use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
+use super::files::clear_paste_data;
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
+use crate::path::UserDataPathProvider;
 use crate::task::TaskBuilder;
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -83,11 +85,20 @@ impl PasteSearch {
 pub struct SqlPasteDao {
     app_info: AppInfo,
     database: Arc<Database>,
+    user_data_path_provider: Arc<UserDataPathProvider>,
 }
 
 impl SqlPasteDao {
-    pub fn new(app_info: AppInfo, database: Arc<Database>) -> Self {
-        Self { app_info, database }
+    pub fn new(
+        app_info: AppInfo,
+        database: Arc<Database>,
+        user_data_path_provider: Arc<UserDataPathProvider>,
+    ) -> Self {
+        Self {
+            app_info,
+            database,
+            user_data_path_provider,
+        }
     }
 
     /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
@@ -565,6 +576,20 @@ LIMIT ?3",
         Ok(task_ids)
     }
 
+    /// Kotlin `deletePasteData`: removes a row already marked deleted, with its files in
+    /// managed storage and its tag links. A row not marked deleted is left alone.
+    pub fn delete_paste_data(&self, id: i64) -> Result<()> {
+        let Some(paste_data) = self.get_delete_paste_data(id)? else {
+            return Ok(());
+        };
+        clear_paste_data(&paste_data, &self.user_data_path_provider);
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
+        tx.execute("DELETE FROM PasteDataEntity\nWHERE id IN (?1)", [id])?;
+        tx.commit()
+    }
+
     /// Kotlin `searchPasteData`. Without search terms the list walks the `createTime` index
     /// (`simpleSearch` / `simpleSearchAsc`); with terms the FTS index drives the query
     /// (`complexSearch`).
@@ -791,9 +816,16 @@ pub(crate) mod test_support {
             user_name: "testUser".into(),
             pairing_version: None,
         };
-        SqlPasteDao::new(app_info, database.clone())
+        SqlPasteDao::new(app_info, database.clone(), unused_storage())
             .create_paste_data(paste, None)
             .unwrap()
+    }
+
+    /// A storage root for daos whose test never touches files.
+    pub fn unused_storage() -> Arc<UserDataPathProvider> {
+        Arc::new(UserDataPathProvider::new(
+            std::env::temp_dir().join("crosspaste-test-unused-storage"),
+        ))
     }
 
     pub fn insert_text(database: &Arc<Database>, text: &str) -> i64 {
@@ -815,6 +847,7 @@ mod tests {
         database: Arc<Database>,
         dao: SqlPasteDao,
         tags: SqlPasteTagDao,
+        storage: tempfile::TempDir,
     }
 
     fn fixture() -> Fixture {
@@ -826,10 +859,13 @@ mod tests {
             user_name: "testUser".into(),
             pairing_version: None,
         };
+        let storage = tempfile::tempdir().unwrap();
+        let provider = Arc::new(UserDataPathProvider::new(storage.path().to_path_buf()));
         Fixture {
-            dao: SqlPasteDao::new(app_info, database.clone()),
+            dao: SqlPasteDao::new(app_info, database.clone(), provider),
             tags: SqlPasteTagDao::new(database.clone()),
             database,
+            storage,
         }
     }
 
@@ -1857,5 +1893,82 @@ mod tests {
         f.dao.mark_delete_by_clean_time(2_000, None).unwrap();
         assert_eq!(f.dao.get_no_delete_paste_data(old_url).unwrap(), None);
         assert!(f.dao.get_no_delete_paste_data(new).unwrap().is_some());
+    }
+
+    // --- Deleting rows ---
+
+    #[test]
+    fn delete_removes_a_deleted_row_with_its_tag_links_and_search_entry() {
+        let f = fixture();
+        let id = f.insert_text("hello world");
+        let tag = f.tags.create_paste_tag("kept", 0xFF0000).unwrap();
+        f.tags.switch_pin_paste_tag(id, tag).unwrap();
+        f.dao.mark_delete_paste_data(id).unwrap();
+
+        f.dao.delete_paste_data(id).unwrap();
+
+        assert!(f.tags.get_paste_tags(id).unwrap().is_empty());
+        assert_eq!(f.dao.get_delete_paste_data(id).unwrap(), None);
+        assert!(f.search(terms(&["hello"])).is_empty());
+        let fts_rows: i64 = f
+            .database
+            .connection()
+            .query_row("SELECT COUNT(*) FROM PasteDataEntityFts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fts_rows, 0);
+    }
+
+    #[test]
+    fn delete_leaves_a_row_not_marked_deleted() {
+        let f = fixture();
+        let id = f.insert_text("still listed");
+
+        f.dao.delete_paste_data(id).unwrap();
+        f.dao.delete_paste_data(id + 1).unwrap();
+
+        assert!(f.dao.get_no_delete_paste_data(id).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_clears_the_files_in_managed_storage() {
+        let f = fixture();
+        let mut paste = text_paste("");
+        let id = f.insert(paste.clone());
+        paste.id = id;
+        let relative_path =
+            crate::path::create_paste_relative_path(&paste.paste_coordinate(), "a.png");
+        let file = f.storage.path().join("images").join(&relative_path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let tree = [(
+            "a.png".to_string(),
+            crosspaste_core::paste::FileInfoTree::File {
+                size: 1,
+                hash: "h".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let item = PasteItem::Images(create::files(
+            Vec::new(),
+            None,
+            vec![relative_path],
+            tree,
+            None,
+        ));
+        f.dao
+            .update_file_path(&PasteData {
+                paste_appear_item: Some(item),
+                ..paste
+            })
+            .unwrap();
+        f.dao.mark_delete_paste_data(id).unwrap();
+
+        f.dao.delete_paste_data(id).unwrap();
+
+        assert!(!file.exists());
+        assert!(!file.parent().unwrap().exists());
     }
 }

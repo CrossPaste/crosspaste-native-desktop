@@ -14,7 +14,7 @@ pub use item::{
     ColorPasteItem, ExtraInfo, FilesPasteItem, HtmlPasteItem, ImagesPasteItem, PasteItem,
     RtfPasteItem, TextPasteItem, UrlPasteItem,
 };
-pub use paste_data::{PasteCollection, PasteData};
+pub use paste_data::{PasteCollection, PasteCoordinate, PasteData};
 pub use tag::PasteTag;
 
 /// Paste type: the wire `type` code, a display priority and a name.

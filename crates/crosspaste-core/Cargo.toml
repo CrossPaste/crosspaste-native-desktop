@@ -12,6 +12,8 @@ base64.workspace = true
 indexmap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The local date that names a paste's storage directory (Kotlin uses kotlinx-datetime).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Word segmentation for the paste search index (Kotlin uses ICU4J's word BreakIterator).
 icu_properties = "2"
 icu_segmenter = "2"

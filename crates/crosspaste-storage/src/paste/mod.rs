@@ -1,6 +1,7 @@
 //! Port of Kotlin `db/paste`: the paste rows (`SqlPasteDao`), the tags (`SqlPasteTagDao`), and
 //! the FTS5 query a search runs (`pasteSearchFtsQuery`).
 
+pub mod files;
 mod paste_dao;
 mod tag_dao;
 
