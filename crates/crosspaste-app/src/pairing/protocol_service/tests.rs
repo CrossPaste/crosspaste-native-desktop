@@ -9,11 +9,9 @@ use crosspaste_crypto::pairing::PairingV3InitiatorEngine;
 
 use super::*;
 use crate::net::client_api::pairing_v3::BoxFuture;
-use crate::pairing::acceptance_window::WindowOpenSource;
 use crate::pairing::error_mapping::to_standard_error_code;
-use crate::pairing::rate_limiter::{DEFAULT_MAX_GLOBAL, DEFAULT_WINDOW_MILLIS};
 use crate::pairing::session::PairingSessionUiState;
-use crate::pairing::{MAX_ACCEPTOR_PROOF_FAILURES, system_clock};
+use crate::pairing::test_support::{Options, service};
 use crate::secure::{MemorySecureIo, SecureIo};
 
 const ACCEPTOR_ID: &str = "acceptor-app";
@@ -24,73 +22,9 @@ struct Harness {
     secure_io: Arc<MemorySecureIo>,
 }
 
-struct Options {
-    timings: PairingV3Timings,
-    max_proof_failures: u32,
-    max_attempts_per_key: usize,
-    v3_enabled: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            timings: PairingV3Timings::default(),
-            max_proof_failures: MAX_ACCEPTOR_PROOF_FAILURES,
-            max_attempts_per_key: 10,
-            v3_enabled: true,
-        }
-    }
-}
-
 fn harness(options: Options) -> Harness {
     let (service, secure_io, _) = service(ACCEPTOR_ID, options, Arc::new(PeerTransport::default()));
     Harness { service, secure_io }
-}
-
-/// One endpoint with an open acceptance window.
-fn service(
-    app_instance_id: &str,
-    options: Options,
-    transport: Arc<dyn PairingV3Transport>,
-) -> (
-    Arc<PairingProtocolV3Service>,
-    Arc<MemorySecureIo>,
-    Arc<SecureKeyPair>,
-) {
-    let clock = system_clock();
-    let secure_io = Arc::new(MemorySecureIo::default());
-    let key_pair = Arc::new(SecureKeyPair::generate());
-    let window = Arc::new(PairingAcceptanceWindow::new(
-        options.max_proof_failures,
-        clock.clone(),
-    ));
-    window.open(WindowOpenSource::Local, 60_000);
-    let enabled = options.v3_enabled;
-    let service = Arc::new(PairingProtocolV3Service::new(
-        AppInfo {
-            app_instance_id: app_instance_id.into(),
-            app_version: "1.0.0".into(),
-            app_revision: "Unknown".into(),
-            user_name: format!("{app_instance_id} user"),
-            pairing_version: Some(3),
-        },
-        transport,
-        Arc::new(Spake2PakeProvider::new()),
-        Arc::new(PairingReceiptCache::with_defaults(clock.clone())),
-        Arc::new(PairingRateLimiter::new(
-            options.max_attempts_per_key,
-            DEFAULT_MAX_GLOBAL,
-            DEFAULT_WINDOW_MILLIS,
-            clock.clone(),
-        )),
-        Arc::new(SecureStore::new(key_pair.clone(), secure_io.clone())),
-        Arc::new(PairingSessionStore::with_defaults(clock.clone())),
-        window,
-        Arc::new(move || enabled),
-        options.timings,
-        clock,
-    ));
-    (service, secure_io, key_pair)
 }
 
 fn initiator() -> (PairingV3InitiatorEngine, Arc<SecureKeyPair>) {
