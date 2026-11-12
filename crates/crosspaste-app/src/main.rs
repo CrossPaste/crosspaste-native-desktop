@@ -4,6 +4,9 @@ mod device;
 mod metadata;
 // Wired into the composition module with the pairing server.
 #[allow(dead_code)]
+mod net;
+// Wired into the composition module with the pairing server.
+#[allow(dead_code)]
 mod pairing;
 mod paths;
 mod persist;

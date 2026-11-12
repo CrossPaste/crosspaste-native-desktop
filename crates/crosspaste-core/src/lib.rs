@@ -8,6 +8,7 @@
 pub mod app_info;
 pub mod codec;
 pub mod dto;
+pub mod exception;
 pub mod net;
 pub mod paste;
 pub mod platform;
