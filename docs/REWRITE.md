@@ -75,7 +75,6 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 | `app/.../utils/EncryptUtils.kt` (`secure.data` on macOS) | `secure_data` | ✅ |
 | `app/.../secure/*SecureStoreFactory.kt` | `crosspaste-app::secure_store` | ✅ (macOS verified on real data; Linux by unit tests in CI; Windows only cross-compiled, to verify on a real machine) |
 | `MacosKeychainHelper` (Swift `getPassword`/`setPassword`), `WindowDapiHelper` | `crosspaste-platform::{keychain, dpapi}` | ✅ |
-| `GeneralSecureStore` (per-peer processor cache over `SecureIO`) | — | ⬜ (needs storage, phase 4) |
 
 Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInfo with an uncompressed point (91 bytes); private keys are PKCS#8 wrapping a SEC1 `ECPrivateKey` with the scalar padded to 32 bytes and no embedded public key (67 bytes), as the JDK writes them. Rust writes exactly that and reads any PKCS#8 P-256 key.
 
@@ -100,7 +99,13 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 | `app/.../pairing/v3/PairingAcceptanceWindow.kt` (with `WindowOpenSource`) | `crosspaste-app::pairing::acceptance_window` | ✅ (a `ProofAttempt` releases its reservation on drop; the UI flows are one `watch` channel) |
 | `app/.../pairing/v3/PairingSession.kt` (with `PairingSessionUiState`), `PairingSessionStore.kt` (with its result types) | `crosspaste-app::pairing::{session, session_store}` | ✅ |
 | `core/.../pairing/v3/PairingV3.kt` (policy durations and limits) | `crosspaste-app::pairing` (constants) | ✅ |
-| `app/.../pairing/v3/PairingProtocolV3Service.kt`, `PairingV3ErrorMapping.kt`, `PairingV3TelemetryObserver.kt` | — | ⬜ |
+| `app/.../pairing/v3/PairingProtocolV3Service.kt` (acceptor role, rotation and maintenance tasks), `PairingProtocolV3Results.kt` (`PairingV3ServerResult` → `Result<T, PairingV3ErrorCode>`) | `crosspaste-app::pairing::protocol_service` | 🚧 (initiator role next) |
+| `app/.../pairing/v3/PairingV3TelemetryObserver.kt` | — | not ported: the desktop wiring uses the no-op observer |
+| `app/.../pairing/v3/PairingCapabilityFlag.kt` | the `is_pairing_v3_enabled` closure of `PairingProtocolV3Service::new` | 🚧 (the composition module builds it with the pairing server) |
+| `app/.../pairing/v3/PairingVersionCoordinator.kt` | — | ⬜ (with the initiator role) |
+| `app/.../pairing/v3/UnavailablePakeProvider.kt` | — | not ported: the Rust SPAKE2 provider is available on every target |
+| `app/.../pairing/v3/PairingV3ErrorMapping.kt` | — | ⬜ (with the transport) |
+| `app/.../secure/GeneralSecureStore.kt` (with the single-implementation `SecureStore` interface), `shared/.../db/secure/SecureIO.kt` | `crosspaste-app::secure::{SecureStore, SecureIo, MemorySecureIo}` | 🚧 (in-memory `SecureIo` until the database lands in phase 4; `get_message_processor` comes with sync) |
 
 SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pake_golden.json` (see [Golden fixtures](#golden-fixtures)), which pins the PIN-to-`w` derivation the Kotlin tests leave unpinned. The codec, transcript, PIN, and key-schedule vectors are the frozen ones from Kotlin `PairingV3GoldenVectorTest` (verified there on JVM, JS, and native), copied into `pairing/golden_vectors.rs`.
 
@@ -173,6 +178,8 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **ECDSA signatures use RFC 6979 deterministic nonces** where the JDK uses random ones. Both verify on either side; Rust verification accepts high-S signatures, as the JDK does.
 - **The intent display name is truncated to 128 UTF-16 units without splitting a character.** Kotlin `take(128)` can split a surrogate pair; the Kotlin acceptor checks the same 128-unit limit, so both pass it.
 - **Pairing session secrets are released, not zeroed in place.** Kotlin's store zeroes the PIN, session keys, and PAKE state in place on a terminal transition or a failed proof, even while other code still holds them. Rust shares them by `Arc`; the store drops its references at the same points, and each value zeroizes itself when its last holder drops it (normally at the end of the request that read it).
+- **Trusted peer keys are kept in memory until phase 4.** `MemorySecureIo` stands in for the database-backed `SecureIO`, so a pairing completed by the Rust app is forgotten when it exits. Replace it with the database implementation before the app is used for real.
+- **A failure to build a PIN generation refuses the intent with `PAIRING_INVALID_STATE`.** Kotlin lets the `PakeException` escape (a 500). It cannot happen for an intent that passed validation.
 - **The SPAKE2 PIN is encoded as UTF-8.** Kotlin takes the low byte of each UTF-16 char. The two agree for the digits a PIN is made of; they differ only for non-ASCII input, which never authenticates against a real PIN either way.
 - **Headless mode is only entered with `--headless`.** Kotlin also enters it when `GraphicsEnvironment.isHeadless()` is true (e.g. Linux without `DISPLAY`). Revisit when the Linux platform layer lands (phase 6).
 
