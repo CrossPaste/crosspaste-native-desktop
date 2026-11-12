@@ -14,6 +14,7 @@ use crosspaste_core::paste::search_content::{create_search_content, create_searc
 use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
 use crosspaste_storage::Database;
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::path::UserDataPathProvider;
 use serde_json::{Value, json};
 
 fn env(name: &str) -> String {
@@ -58,7 +59,9 @@ fn queries_match_kotlin_on_the_dev_database() {
     };
     report_search_content(&database);
     check_stored_json_round_trip(&database);
-    let dao = SqlPasteDao::new(app_info, database.clone());
+    // The check only reads; the storage root is never touched.
+    let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
+    let dao = SqlPasteDao::new(app_info, database.clone(), storage);
     let tag_dao = SqlPasteTagDao::new(database);
 
     let tags: Vec<Value> = tag_dao
