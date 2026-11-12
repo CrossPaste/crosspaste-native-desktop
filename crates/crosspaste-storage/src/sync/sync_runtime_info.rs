@@ -51,6 +51,11 @@ impl SyncRuntimeInfo {
         }
     }
 
+    /// Kotlin `getDeviceDisplayName`: the user's note wins over the advertised name.
+    pub fn display_name(&self) -> &str {
+        self.note_name.as_deref().unwrap_or(&self.device_name)
+    }
+
     /// Whether `sync_info` describes the device differently from this record.
     pub fn diff_sync_info(&self, sync_info: &SyncInfo) -> bool {
         let app_info = &sync_info.app_info;

@@ -2,7 +2,7 @@
 //! its single-implementation `SyncRuntimeInfoDao` interface), their runtime record
 //! (`SyncRuntimeInfo`), `ConnectInfo`, and `SyncState`.
 //!
-//! `ChangeType` comes with the sync manager, its only user.
+//! Kotlin's `ChangeType` is not ported: nothing in Kotlin uses it.
 
 mod sync_runtime_info;
 mod sync_runtime_info_dao;

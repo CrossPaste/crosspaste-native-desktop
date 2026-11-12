@@ -259,7 +259,9 @@ fn sync_runtime_infos_read_back_on_the_dev_database() {
     let stored: Vec<(String, String)> = {
         let conn = database.connection();
         let mut statement = conn
-            .prepare("SELECT appInstanceId, hostInfo FROM SyncRuntimeInfoEntity ORDER BY createTime DESC")
+            .prepare(
+                "SELECT appInstanceId, hostInfo FROM SyncRuntimeInfoEntity ORDER BY appInstanceId",
+            )
             .unwrap();
         statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -267,18 +269,17 @@ fn sync_runtime_infos_read_back_on_the_dev_database() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    let devices = SqlSyncRuntimeInfoDao::new(database)
+    // Rows can share a createTime, so pair them by id rather than by the DAO's order
+    let mut devices = SqlSyncRuntimeInfoDao::new(database)
         .get_all_sync_runtime_infos()
         .unwrap();
+    devices.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
 
     assert!(!devices.is_empty(), "the dev copy has no devices");
     assert_eq!(devices.len(), stored.len());
     for (device, (app_instance_id, host_info)) in devices.iter().zip(&stored) {
         assert_eq!(&device.app_instance_id, app_instance_id);
-        assert!(
-            !device.host_info_list.is_empty(),
-            "{app_instance_id}: hostInfo did not decode"
-        );
+        // A row that fails to decode reads as `[]`, which only matches a stored `[]`
         assert_eq!(
             &serde_json::to_string(&device.host_info_list).unwrap(),
             host_info,

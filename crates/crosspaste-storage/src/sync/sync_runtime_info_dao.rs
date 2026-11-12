@@ -107,6 +107,7 @@ WHERE appInstanceId = ?",
     }
 
     pub fn delete_sync_runtime_info(&self, app_instance_id: &str) -> Result<()> {
+        // One statement: no transaction needed (Kotlin wraps it in one)
         self.database.connection().execute(
             "DELETE FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
             [app_instance_id],
@@ -166,6 +167,7 @@ WHERE appInstanceId = ?",
                     || existing.connect_network_prefix_length != connect_network_prefix_length
                     || existing.connect_state != connect_state);
             if !host_info_changed && !sync_info_changed && !connect_changed {
+                // Nothing written: the transaction drops and rolls back
                 return Ok(());
             }
 
@@ -394,6 +396,13 @@ mod tests {
         dao.get_sync_runtime_info(ID).unwrap().unwrap()
     }
 
+    fn stored_without_note(dao: &SqlSyncRuntimeInfoDao) -> SyncRuntimeInfo {
+        SyncRuntimeInfo {
+            note_name: None,
+            ..stored(dao)
+        }
+    }
+
     fn connect(dao: &SqlSyncRuntimeInfoDao) {
         let connected = SyncRuntimeInfo {
             connect_state: sync_state::CONNECTED,
@@ -402,6 +411,18 @@ mod tests {
             ..stored(dao)
         };
         assert!(dao.update_connect_info(&connected).unwrap());
+    }
+
+    /// Ages the row's stamp so a rewrite cannot hide inside the same millisecond: any write
+    /// restamps `modifyTime` with the current clock, which is never 1.
+    fn age_modify_time(dao: &SqlSyncRuntimeInfoDao) {
+        dao.database
+            .connection()
+            .execute(
+                "UPDATE SyncRuntimeInfoEntity SET modifyTime = 1 WHERE appInstanceId = ?",
+                [ID],
+            )
+            .unwrap();
     }
 
     /// Writes a row whose hostInfo is not JSON, as on-disk corruption would.
@@ -448,10 +469,12 @@ VALUES (?, '1.0.0', 'testUser', 'device-corrupt', 'CorruptDevice', 'TestOS', 'x6
     fn reinserting_the_same_info_writes_nothing_and_a_new_version_writes() {
         let dao = dao();
         dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
+        age_modify_time(&dao);
         let before = stored(&dao);
 
         dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
         assert_eq!(stored(&dao), before);
+        assert_eq!(before.modify_time, 1);
 
         let mut changed = sync_info();
         changed.app_info.app_version = "2.0.0".into();
@@ -478,6 +501,8 @@ VALUES (?, '1.0.0', 'testUser', 'device-corrupt', 'CorruptDevice', 'TestOS', 'x6
         let after = stored(&dao);
         assert!(!after.allow_send && !after.allow_receive);
         assert_eq!(after.note_name.as_deref(), Some("Desk"));
+        assert_eq!(after.display_name(), "Desk");
+        assert_eq!(stored_without_note(&dao).display_name(), "TestDevice");
 
         dao.delete_sync_runtime_info(ID).unwrap();
         assert!(dao.get_all_sync_runtime_infos().unwrap().is_empty());
@@ -523,14 +548,14 @@ VALUES (?, '1.0.0', 'testUser', 'device-corrupt', 'CorruptDevice', 'TestOS', 'x6
     fn re_advertising_the_same_addresses_does_not_write() {
         let dao = dao();
         dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
-        let before = stored(&dao);
+        age_modify_time(&dao);
 
         let mut re_advertised = host(32, "192.168.1.100");
         re_advertised.last_seen = 999_999;
         dao.insert_or_update_sync_info(&with_hosts(vec![re_advertised]), None)
             .unwrap();
 
-        assert_eq!(stored(&dao).modify_time, before.modify_time);
+        assert_eq!(stored(&dao).modify_time, 1);
     }
 
     #[test]
