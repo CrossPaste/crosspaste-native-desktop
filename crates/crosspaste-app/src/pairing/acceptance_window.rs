@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use tokio::sync::watch;
 
-use super::Clock;
+use super::{Clock, lock, publish_latest};
 
 /// Kotlin `PairingV3.MAX_ACCEPTOR_PROOF_FAILURES`.
 pub const MAX_ACCEPTOR_PROOF_FAILURES: u32 = 10;
@@ -42,6 +42,8 @@ struct WindowState {
     proof_failures: u32,
     in_flight_proofs: u32,
     locked: bool,
+    /// Bumped on every transition, for [`publish_latest`].
+    version: u64,
 }
 
 pub struct PairingAcceptanceWindow {
@@ -134,7 +136,7 @@ impl PairingAcceptanceWindow {
     /// Returns true when this failure locks the window.
     fn complete_proof_attempt(&self, failed: bool) -> bool {
         self.update(|state| {
-            debug_assert!(
+            assert!(
                 state.in_flight_proofs > 0,
                 "completed without a reservation"
             );
@@ -150,18 +152,29 @@ impl PairingAcceptanceWindow {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WindowState> {
-        self.state.lock().expect("acceptance window lock poisoned")
+        lock(&self.state)
     }
 
-    /// Applies one transition and publishes the view while still holding the lock, so the view
-    /// can never be left behind a newer state.
+    /// Applies one transition, then publishes the view after releasing the lock.
     fn update<T>(&self, transition: impl FnOnce(&mut WindowState) -> T) -> T {
-        let mut state = self.lock();
-        let result = transition(&mut state);
-        self.view.send_replace(WindowView {
-            open_until: state.open_until,
-            locked: state.locked,
-        });
+        let result = {
+            let mut state = self.lock();
+            let result = transition(&mut state);
+            state.version += 1;
+            result
+        };
+        publish_latest(
+            &self.view,
+            || {
+                let state = self.lock();
+                let view = WindowView {
+                    open_until: state.open_until,
+                    locked: state.locked,
+                };
+                (view, state.version)
+            },
+            || self.lock().version,
+        );
         result
     }
 }
@@ -335,7 +348,33 @@ mod tests {
             });
             assert!(window.is_locked());
             assert!(!window.is_open());
+            assert_eq!(
+                *window.subscribe().borrow(),
+                WindowView {
+                    open_until: 0,
+                    locked: true
+                }
+            );
             assert!(!window.open(WindowOpenSource::Remote, DURATION));
         }
+    }
+
+    #[test]
+    fn mutating_while_a_view_is_borrowed_on_another_thread_does_not_deadlock() {
+        let window = window(&ManualClock::default(), 1);
+        let view = window.subscribe();
+        std::thread::scope(|scope| {
+            let borrowed = view.borrow();
+            let writer = scope.spawn(|| window.open(WindowOpenSource::Local, DURATION));
+            // The writer commits its transition and then waits on the watch without holding
+            // the state lock, so state reads from the borrowing thread stay live. (Publishing
+            // under the state lock made this loop hang.)
+            while !window.is_open() {
+                std::thread::yield_now();
+            }
+            drop(borrowed);
+            assert!(writer.join().unwrap());
+        });
+        assert_eq!(view.borrow().open_until, DURATION);
     }
 }

@@ -83,7 +83,7 @@ Key formats (settled by the fixtures): public keys are X.509 SubjectPublicKeyInf
 
 | Kotlin (crosspaste-desktop) | Rust (`crosspaste-crypto`) | Status |
 |---|---|---|
-| `core/.../pairing/v3/PairingV3.kt` (constants) | `pairing` (constants) | ✅ (durations and policy limits come with the session store) |
+| `core/.../pairing/v3/PairingV3.kt` (protocol constants) | `pairing` (constants) | ✅ (policy durations and limits: see `crosspaste-app::pairing`) |
 | `core/.../pairing/v3/CanonicalWriter.kt` | `pairing::CanonicalWriter` | ✅ |
 | `core/.../pairing/v3/PairingTranscript.kt`, `PairingTranscriptCodec.kt` | `pairing::{PairingTranscript, transcript_codec}` | ✅ |
 | `core/.../pairing/v3/PairingPinGenerator.kt` | `pairing::pin_generator` | ✅ |

@@ -63,7 +63,7 @@ impl PairingRateLimiter {
     }
 
     pub fn try_acquire(&self, source: &PairingAttemptSource) -> bool {
-        let mut attempts = self.attempts.lock().expect("rate limiter lock poisoned");
+        let mut attempts = super::lock(&self.attempts);
         let now = (self.now_epoch_millis)();
         let cutoff = now - self.window_millis;
 

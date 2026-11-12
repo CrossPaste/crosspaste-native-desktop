@@ -128,7 +128,7 @@ impl PairingReceiptCache {
     }
 
     fn lock_and_evict(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        let mut entries = self.entries.lock().expect("receipt cache lock poisoned");
+        let mut entries = super::lock(&self.entries);
         let cutoff = (self.now_epoch_millis)() - self.ttl_millis;
         entries.retain(|_, entry| entry.stored_at > cutoff);
         entries
@@ -165,6 +165,29 @@ mod tests {
             cache.record_or_lookup("s1", "peer", "mac-1", &ack("s1", 9)),
             Record::Hit(original)
         );
+    }
+
+    #[test]
+    fn cached_receipt_is_isolated_from_caller_mutation() {
+        let cache = cache(&ManualClock::default(), 600_000);
+        let mut original = ack("s1", 2);
+        let expected = ack("s1", 2);
+        let Record::Inserted(mut inserted) =
+            cache.record_or_lookup("s1", "peer", "mac-1", &original)
+        else {
+            panic!("expected an insert");
+        };
+        original.session_id.fill(0);
+        original.transcript_hash.fill(0);
+        original.receipt_mac.fill(0);
+        inserted.receipt_mac.fill(9);
+
+        let Lookup::Hit(mut first) = cache.lookup("s1", "peer", "mac-1") else {
+            panic!("expected a hit");
+        };
+        assert_eq!(first, expected);
+        first.receipt_mac.fill(8);
+        assert_eq!(cache.lookup("s1", "peer", "mac-1"), Lookup::Hit(expected));
     }
 
     #[test]
