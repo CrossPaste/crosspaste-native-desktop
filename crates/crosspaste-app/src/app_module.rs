@@ -50,7 +50,10 @@ impl AppModule {
         ));
 
         // Network module: client
-        let paste_client = Arc::new(PasteClient::new(app_info.app_instance_id.clone()));
+        let paste_client = Arc::new(PasteClient::new(
+            app_info.app_instance_id.clone(),
+            secure_store.clone(),
+        ));
         let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
         let sync_client_api = SyncClientApi::new(paste_client);
 
@@ -74,7 +77,7 @@ impl AppModule {
         // Network module: server
         let paste_server = PasteServer::new(
             bootstrap.port,
-            server_module(pairing_protocol_v3_service.clone()),
+            server_module(pairing_protocol_v3_service.clone(), secure_store),
         );
 
         Ok(Self {

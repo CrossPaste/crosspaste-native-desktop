@@ -2,16 +2,18 @@
 //! `SuccessResult` becomes `Ok(T)`; every other result is a [`ClientApiError`].
 //!
 //! Kotlin classifies exceptions through the platform `ExceptionHandler`; here the reqwest error
-//! says itself whether it was a timeout or a connection failure. `EncryptFail` and
-//! `DecryptFail` come with the encrypted sync requests.
+//! says itself whether it was a timeout or a connection failure, and `PasteClient` reports
+//! encryption failures itself.
 
 pub mod pairing_v3;
 pub mod sync;
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::fail::FailResponse;
-use reqwest::{Response, StatusCode};
+use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
+
+use crate::net::paste_client::PasteResponse;
 
 pub type ClientApiResult<T> = Result<T, ClientApiError>;
 
@@ -21,6 +23,10 @@ pub enum ClientApiError {
     Failure(FailResponse),
     ConnectionRefused,
     RequestTimeout,
+    /// No key to encrypt for the peer: it is not (or no longer) trusted.
+    EncryptFail,
+    /// The peer's response does not decrypt: the two devices' keys have diverged.
+    DecryptFail,
     UnknownError,
 }
 
@@ -47,48 +53,44 @@ impl ClientApiError {
 }
 
 /// Kotlin `request(...) { response -> response.body<T>() }`.
-pub(crate) async fn request_json<T: DeserializeOwned>(
-    sent: reqwest::Result<Response>,
+pub(crate) fn request_json<T: DeserializeOwned>(
+    sent: ClientApiResult<PasteResponse>,
 ) -> ClientApiResult<T> {
-    let response = check_response(sent).await?;
-    response.json().await.map_err(classify)
+    let response = check_response(sent)?;
+    serde_json::from_slice(&response.body).map_err(|e| {
+        tracing::error!("request error: {}: {e}", response.url);
+        ClientApiError::UnknownError
+    })
 }
 
 /// Kotlin `request(...) { true }`: success only, the body is ignored.
-pub(crate) async fn request_unit(sent: reqwest::Result<Response>) -> ClientApiResult<()> {
-    discard_body(check_response(sent).await?).await;
-    Ok(())
+pub(crate) fn request_unit(sent: ClientApiResult<PasteResponse>) -> ClientApiResult<()> {
+    check_response(sent).map(drop)
 }
 
-async fn check_response(sent: reqwest::Result<Response>) -> ClientApiResult<Response> {
-    let response = sent.map_err(classify)?;
-    let status = response.status();
-    tracing::debug!("response status: {} {status}", response.url());
-    match status {
+fn check_response(sent: ClientApiResult<PasteResponse>) -> ClientApiResult<PasteResponse> {
+    let response = sent?;
+    tracing::debug!("response status: {} {}", response.url, response.status);
+    match response.status {
         StatusCode::OK => Ok(response),
-        StatusCode::NOT_FOUND => {
-            discard_body(response).await;
-            Err(ClientApiError::Failure(FailResponse {
-                error_code: StandardErrorCode::NOT_FOUND_API.code(),
-                message: "Not found Api".into(),
-            }))
-        }
+        StatusCode::NOT_FOUND => Err(ClientApiError::Failure(FailResponse {
+            error_code: StandardErrorCode::NOT_FOUND_API.code(),
+            message: "Not found Api".into(),
+        })),
         _ => {
-            let fail_response: FailResponse = response.json().await.map_err(classify)?;
+            let fail_response: FailResponse =
+                serde_json::from_slice(&response.body).map_err(|e| {
+                    tracing::error!("request error: {}: {e}", response.url);
+                    ClientApiError::UnknownError
+                })?;
             tracing::error!("request error: {fail_response:?}");
             Err(ClientApiError::failure(fail_response))
         }
     }
 }
 
-/// Reads an unused body to the end so the connection can go back to the pool. A failure only
-/// costs the reuse, so it is ignored.
-async fn discard_body(response: Response) {
-    let _ = response.bytes().await;
-}
-
 /// Kotlin `safeApiCall`'s exception mapping.
-fn classify(error: reqwest::Error) -> ClientApiError {
+pub(crate) fn classify(error: reqwest::Error) -> ClientApiError {
     if error.is_timeout() {
         tracing::warn!("request timeout: {}", error_chain(&error));
         ClientApiError::RequestTimeout

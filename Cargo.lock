@@ -265,6 +265,7 @@ dependencies = [
  "crosspaste-crypto",
  "crosspaste-platform",
  "crosspaste-storage",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",

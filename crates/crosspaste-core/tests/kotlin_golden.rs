@@ -16,8 +16,8 @@ use crosspaste_core::dto::push::{PushCompleteResponse, PushPrepareResponse};
 use crosspaste_core::dto::secure::*;
 use crosspaste_core::dto::sync::*;
 use crosspaste_core::net::fail::FailResponse;
-use crosspaste_core::net::txt_record;
 use crosspaste_core::net::ws::{WsAuthChallenge, WsAuthProof, WsEnvelopeHeader};
+use crosspaste_core::net::{sync_info_header, txt_record};
 use crosspaste_core::paste::{PasteData, PasteItem, PasteTag, create};
 use indexmap::IndexMap;
 use serde::Serialize;
@@ -157,6 +157,22 @@ fn array_hash_matches_kotlin() {
             "{items:?}"
         );
     }
+}
+
+/// Kotlin's header is the Base64 of `JSON.encodeToString(syncInfo)`, which is the wire output.
+#[test]
+fn sync_info_header_matches_kotlin() {
+    let case = cases("wire")
+        .iter()
+        .find(|c| c["name"] == "sync_info")
+        .unwrap();
+    let kotlin_json = str_of(case, "output");
+    let sync_info: SyncInfo = serde_json::from_str(kotlin_json).unwrap();
+    let header = sync_info_header::encode(&sync_info).unwrap();
+    assert_eq!(header, codec::base64_encode(kotlin_json.as_bytes()));
+    assert_eq!(sync_info_header::decode(&header).unwrap(), sync_info);
+    assert!(sync_info_header::decode("not base64!").is_err());
+    assert!(sync_info_header::decode(&codec::base64_encode(b"{}")).is_err());
 }
 
 #[test]

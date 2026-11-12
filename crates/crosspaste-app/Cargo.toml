@@ -18,6 +18,8 @@ crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
+# Streams the encrypted records of a binary response (already in the tree through axum).
+futures-util = { version = "0.3", default-features = false }
 # Plain HTTP on the LAN only: no TLS, no system proxy (Ktor CIO uses neither).
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { workspace = true }
