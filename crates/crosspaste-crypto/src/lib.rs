@@ -13,6 +13,7 @@ mod mac;
 pub mod message;
 pub mod pairing;
 pub mod secure_data;
+pub mod signature;
 
 pub use key_pair::{EcKeyPair, SecureKeyPair};
 pub use message::SecureMessageProcessor;

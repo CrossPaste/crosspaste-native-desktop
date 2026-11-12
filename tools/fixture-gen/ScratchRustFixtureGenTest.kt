@@ -38,6 +38,7 @@ import com.crosspaste.net.ws.WsAuthProof
 import com.crosspaste.net.ws.WsEnvelopeHeader
 import com.crosspaste.pairing.v3.OpenSslPakeEcOps
 import com.crosspaste.pairing.v3.PairingTranscriptCodec
+import com.crosspaste.pairing.v3.PairingV3InitiatorEngine
 import com.crosspaste.pairing.v3.PairingV3
 import com.crosspaste.pairing.v3.PakeContext
 import com.crosspaste.pairing.v3.PakeEcOps
@@ -533,6 +534,31 @@ class ScratchRustFixtureGenTest {
                             }
                         },
                     )
+                    // ECDSA P-256 / SHA-256 / DER signatures by a's sign key (random k, so some
+                    // are high-S), and an intent signed by the real initiator engine.
+                    put(
+                        "signatures",
+                        buildJsonArray {
+                            // Four signatures per plaintext: 24 in all, so a high-S one is near certain.
+                            plaintexts().flatMap { plain -> List(4) { plain } }.forEach { plain ->
+                                add(
+                                    buildJsonObject {
+                                        put("signer", "a")
+                                        put("data", codecs.base64Encode(plain))
+                                        put(
+                                            "signature",
+                                            codecs.base64Encode(
+                                                CryptographyUtils.signData(a.signKeyPair.privateKey) { plain },
+                                            ),
+                                        )
+                                    },
+                                )
+                            }
+                        },
+                    )
+                    val engine = PairingV3InitiatorEngine("initiator-app", a, Spake2PakeProvider(OpenSslPakeEcOps.load()))
+                    val intent = engine.createIntent("acceptor-app", "My Desktop")
+                    put("pairingIntent", Json.encodeToJsonElement(PairingIntentV3.serializer(), intent))
                     put(
                         "secureData",
                         buildJsonObject {

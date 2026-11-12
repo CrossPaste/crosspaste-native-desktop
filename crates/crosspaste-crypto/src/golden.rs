@@ -10,7 +10,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
-use crate::key_pair::{encode_private_key, encode_public_key};
+use crosspaste_core::dto::pairing_v3::PairingIntentV3;
+
+use crate::key_pair::{decode_public_key, encode_private_key, encode_public_key};
+use crate::pairing::transcript_codec::encode_intent_signature_payload;
+use crate::signature::verify_data;
 use crate::{SecureKeyPair, SecureMessageProcessor, secure_data};
 
 static GOLDEN: LazyLock<Value> = LazyLock::new(|| {
@@ -120,4 +124,46 @@ fn secure_data_decrypts_to_the_key_pair() {
         secure_data::decrypt(&key, &secure_data::encrypt(&key, &plain)).unwrap(),
         plain
     );
+}
+
+#[test]
+fn kotlin_signatures_verify() {
+    let cases = GOLDEN["signatures"].as_array().unwrap();
+    let mut high_s = 0;
+    for case in cases {
+        let signer = key_pair(case["signer"].as_str().unwrap());
+        let data = b64(&case["data"]);
+        let signature = b64(&case["signature"]);
+        assert!(verify_data(&signer.sign.public, &signature, &data));
+        assert!(!verify_data(&signer.sign.public, &signature, b"other data"));
+        let parsed = p256::ecdsa::Signature::from_der(&signature).unwrap();
+        high_s += usize::from(parsed.normalize_s() != parsed);
+    }
+    // The JDK does not normalize S: the fixture must exercise high-S verification.
+    assert!(
+        high_s > 0,
+        "no high-S signature among {} cases",
+        cases.len()
+    );
+}
+
+#[test]
+fn kotlin_engine_intent_signature_verifies() {
+    let intent: PairingIntentV3 = serde_json::from_value(GOLDEN["pairingIntent"].clone()).unwrap();
+    let a = key_pair("a");
+    assert_eq!(intent.initiator_sign_public_key, a.sign_public_key_bytes());
+    assert_eq!(
+        intent.initiator_crypt_public_key,
+        a.crypt_public_key_bytes()
+    );
+    let sign_key = decode_public_key(&intent.initiator_sign_public_key).unwrap();
+    let payload = encode_intent_signature_payload(&intent);
+    assert!(verify_data(&sign_key, &intent.signature, &payload));
+    let mut tampered = intent.clone();
+    tampered.initiator_display_name.push('!');
+    assert!(!verify_data(
+        &sign_key,
+        &intent.signature,
+        &encode_intent_signature_payload(&tampered)
+    ));
 }
