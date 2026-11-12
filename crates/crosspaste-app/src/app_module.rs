@@ -108,9 +108,14 @@ mod tests {
         let port = app.start().await.unwrap();
         assert_ne!(port, 0);
 
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        // A new client per request: a pooled connection would outlive the shutdown and fail
+        // as a closed connection, not a refused one.
         let cancel = || {
-            http.post(format!("http://127.0.0.1:{port}/sync/pairing/v3/cancel"))
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("http://127.0.0.1:{port}/sync/pairing/v3/cancel"))
                 .header("appInstanceId", "peer")
                 .json(&serde_json::json!({"sessionId": "AAAAAAAAAAAAAAAAAAAAAA=="}))
                 .send()
@@ -118,6 +123,7 @@ mod tests {
         assert_eq!(cancel().await.unwrap().status(), 200);
 
         app.shutdown().await;
-        assert!(cancel().await.unwrap_err().is_connect());
+        let error = cancel().await.unwrap_err();
+        assert!(error.is_connect(), "{error}");
     }
 }
