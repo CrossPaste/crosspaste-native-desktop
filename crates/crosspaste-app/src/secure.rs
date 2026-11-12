@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use crosspaste_crypto::SecureKeyPair;
 
+use crate::pairing::lock;
+
 pub type SecureIoError = Box<dyn Error + Send + Sync>;
 
 /// Storage of trusted peers' crypt public keys (Kotlin `SecureIO`). The database
@@ -45,10 +47,7 @@ impl SecureIo for MemorySecureIo {
         app_instance_id: &str,
         serialized: &[u8],
     ) -> Result<(), SecureIoError> {
-        self.keys
-            .lock()
-            .expect("secure IO lock poisoned")
-            .insert(app_instance_id.to_owned(), serialized.to_vec());
+        lock(&self.keys).insert(app_instance_id.to_owned(), serialized.to_vec());
         Ok(())
     }
 
@@ -57,10 +56,7 @@ impl SecureIo for MemorySecureIo {
     }
 
     fn delete_crypt_public_key(&self, app_instance_id: &str) -> Result<(), SecureIoError> {
-        self.keys
-            .lock()
-            .expect("secure IO lock poisoned")
-            .remove(app_instance_id);
+        lock(&self.keys).remove(app_instance_id);
         Ok(())
     }
 
@@ -68,12 +64,7 @@ impl SecureIo for MemorySecureIo {
         &self,
         app_instance_id: &str,
     ) -> Result<Option<Vec<u8>>, SecureIoError> {
-        Ok(self
-            .keys
-            .lock()
-            .expect("secure IO lock poisoned")
-            .get(app_instance_id)
-            .cloned())
+        Ok(lock(&self.keys).get(app_instance_id).cloned())
     }
 }
 
