@@ -89,13 +89,7 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
         crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
         "CrossPaste starting in headless mode"
     );
-    let app = match app_module::AppModule::new(bootstrap) {
-        Ok(app) => app,
-        Err(e) => {
-            tracing::error!("CrossPaste failed to create its services: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let app = app_module::AppModule::new(bootstrap);
     if let Err(e) = app.start().await {
         tracing::error!("CrossPaste failed to start: {e}");
         app.shutdown().await;

@@ -28,11 +28,11 @@ pub struct AppModule {
 }
 
 impl AppModule {
-    pub fn new(bootstrap: Bootstrap) -> io::Result<Self> {
+    pub fn new(bootstrap: Bootstrap) -> Self {
         let clock = system_clock();
 
         // App module
-        let app_info = create_app_info(bootstrap.app_instance_id)?;
+        let app_info = create_app_info(bootstrap.app_instance_id);
 
         // Security module. Trusted peer keys live in memory until the database lands.
         let secure_store = Arc::new(SecureStore::new(
@@ -65,16 +65,17 @@ impl AppModule {
         let paste_server =
             PasteServer::new(bootstrap.port, server_module(pairing_protocol_v3_service));
 
-        Ok(Self { paste_server })
+        Self { paste_server }
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
     /// paste server, CLI server, mDNS, clean scheduler; only the paste server exists so far.
     /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
     /// running without it).
-    pub async fn start(&self) -> io::Result<()> {
-        self.paste_server.start().await?;
-        Ok(())
+    /// Returns the port the paste server bound, which differs from the configured one after a
+    /// fallback.
+    pub async fn start(&self) -> io::Result<u16> {
+        self.paste_server.start().await
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
@@ -82,5 +83,41 @@ impl AppModule {
     /// exists so far.
     pub async fn shutdown(&self) {
         self.paste_server.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crosspaste_crypto::SecureKeyPair;
+
+    use super::*;
+
+    /// A started module serves the pairing routes on the port it reports, and stops serving on
+    /// shutdown. No platform key store is touched: the key pair is generated here.
+    #[tokio::test]
+    async fn starts_serves_and_shuts_down() {
+        let app = AppModule::new(Bootstrap {
+            user_dir: PathBuf::from("unused"),
+            data_dir: PathBuf::from("unused"),
+            app_instance_id: "module-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            port: 0,
+        });
+        let port = app.start().await.unwrap();
+        assert_ne!(port, 0);
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = || {
+            http.post(format!("http://127.0.0.1:{port}/sync/pairing/v3/cancel"))
+                .header("appInstanceId", "peer")
+                .json(&serde_json::json!({"sessionId": "AAAAAAAAAAAAAAAAAAAAAA=="}))
+                .send()
+        };
+        assert_eq!(cancel().await.unwrap().status(), 200);
+
+        app.shutdown().await;
+        assert!(cancel().await.unwrap_err().is_connect());
     }
 }

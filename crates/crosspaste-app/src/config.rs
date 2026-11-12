@@ -27,16 +27,16 @@ impl Default for AppConfig {
         Self {
             use_default_storage_path: true,
             storage_path: String::new(),
-            port: DEFAULT_PORT,
+            port: DEFAULT_PORT.into(),
         }
     }
 }
 
 /// Kotlin `DesktopAppConfig.port` default.
-pub const DEFAULT_PORT: i32 = 13129;
+pub const DEFAULT_PORT: u16 = 13129;
 
 fn default_port() -> i32 {
-    DEFAULT_PORT
+    DEFAULT_PORT.into()
 }
 
 fn default_true() -> bool {

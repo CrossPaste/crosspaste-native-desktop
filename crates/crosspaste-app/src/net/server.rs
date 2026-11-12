@@ -141,6 +141,11 @@ mod tests {
     const ACCEPTOR_ID: &str = "acceptor-app";
     const INITIATOR_ID: &str = "initiator-app";
 
+    /// A plain client that, like `PasteClient`, ignores any proxy configured on this machine.
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
     fn http_transport(app_instance_id: &str) -> Arc<PairingV3ClientApi> {
         Arc::new(PairingV3ClientApi::new(Arc::new(PasteClient::new(
             app_instance_id.into(),
@@ -183,7 +188,7 @@ mod tests {
             content_type: &str,
             body: String,
         ) -> (u16, String) {
-            let mut request = reqwest::Client::new()
+            let mut request = http()
                 .post(self.to.url(&format!("sync/pairing/v3/{endpoint}")))
                 .header("content-type", content_type)
                 .body(body);
@@ -352,7 +357,7 @@ mod tests {
     async fn stopped_server_refuses_connections() {
         let acceptor = acceptor().await;
         acceptor.server.stop().await;
-        let error = reqwest::Client::new()
+        let error = http()
             .post(acceptor.to.url("sync/pairing/v3/cancel"))
             .send()
             .await

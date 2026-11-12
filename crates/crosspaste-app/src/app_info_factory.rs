@@ -1,7 +1,5 @@
 //! Port of Kotlin `DesktopAppInfoFactory`: this device's `AppInfo`.
 
-use std::io;
-
 use crosspaste_core::app_info::AppInfo;
 
 use crate::paths;
@@ -10,13 +8,21 @@ use crate::paths;
 /// missing; the Rust SPAKE2 provider is always available.
 pub const PAIRING_VERSION: i32 = 3;
 
-pub fn create_app_info(app_instance_id: String) -> io::Result<AppInfo> {
-    Ok(AppInfo {
+pub fn create_app_info(app_instance_id: String) -> AppInfo {
+    AppInfo {
         app_instance_id,
         app_version: version(),
         app_revision: "Unknown".into(),
-        user_name: paths::home_dir_name()?,
+        user_name: user_name(),
         pairing_version: Some(PAIRING_VERSION),
+    }
+}
+
+/// Kotlin `getUserName`: the name of `user.home`, which is empty for a home such as `/`.
+fn user_name() -> String {
+    paths::home_dir_name().unwrap_or_else(|e| {
+        tracing::warn!("no user name from the home directory ({e}); using an empty one");
+        String::new()
     })
 }
 
