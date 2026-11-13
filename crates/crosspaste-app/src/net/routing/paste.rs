@@ -1,0 +1,806 @@
+//! Kotlin `PasteRouting`'s live delivery of clipboard records over HTTP.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::post;
+use crosspaste_core::dto::push::headers as push_headers;
+use crosspaste_core::exception::StandardErrorCode;
+use crosspaste_core::paste::PasteData;
+use crosspaste_storage::paste::{LivePasteReceipt, SqlPasteDao};
+
+use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
+use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
+use crate::net::response::{
+    AppInstanceId, fail_response, fail_response_with, receive_json, success_response,
+};
+use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::sync_manager::SyncManager;
+
+pub struct PasteRouting {
+    app_instance_id: String,
+    sync_manager: Arc<SyncManager>,
+    paste_dao: Arc<SqlPasteDao>,
+    max_non_file_bytes: i64,
+}
+
+impl PasteRouting {
+    pub fn new(
+        app_instance_id: String,
+        sync_manager: Arc<SyncManager>,
+        paste_dao: Arc<SqlPasteDao>,
+        max_non_file_paste_size: i64,
+    ) -> Self {
+        Self {
+            app_instance_id,
+            sync_manager,
+            paste_dao,
+            max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
+        }
+    }
+}
+
+pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
+    Router::new()
+        .route("/sync/paste", post(sync_paste))
+        .with_state(routing)
+}
+
+async fn sync_paste(
+    State(routing): State<Arc<PasteRouting>>,
+    AppInstanceId(peer): AppInstanceId,
+    request: Request,
+) -> Response {
+    let target = request
+        .headers()
+        .get(HEADER_TARGET_APP_INSTANCE_ID)
+        .and_then(|value| value.to_str().ok());
+    if target != Some(routing.app_instance_id.as_str()) {
+        return fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID);
+    }
+    let Some(handler) = routing.sync_manager.get_sync_handler(&peer) else {
+        return fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID);
+    };
+    if !handler.current_sync_runtime_info().allow_receive {
+        return fail_response(StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+    }
+
+    let headers = request.headers().clone();
+    let push_mode = headers
+        .get(push_headers::SYNC_MODE)
+        .is_some_and(|value| value == push_headers::SYNC_MODE_PUSH);
+    let body = match receive_body(request).await {
+        Ok(body) => body,
+        Err(ReceiveError::DecryptFail) => return fail_response(StandardErrorCode::DECRYPT_FAIL),
+        Err(ReceiveError::TooLarge) => {
+            return fail_response_with(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                StandardErrorCode::INVALID_PARAMETER,
+                "Paste payload exceeds route limit",
+            );
+        }
+        Err(ReceiveError::EncryptFail | ReceiveError::Unreadable) => {
+            return fail_response(StandardErrorCode::UNKNOWN_ERROR);
+        }
+    };
+    let Some(mut paste) = receive_json::<PasteData>(&headers, &body) else {
+        return fail_response(StandardErrorCode::UNKNOWN_ERROR);
+    };
+    if push_mode {
+        // File preparation requires the chunk session and file storage implementation.
+        return fail_response(if paste.is_file_type() {
+            StandardErrorCode::PUSH_SESSION_REJECTED
+        } else {
+            StandardErrorCode::PUSH_NOT_FILE_TYPE
+        });
+    }
+    if paste.app_instance_id != peer {
+        tracing::warn!(
+            peer,
+            "Using the request peer for the received paste identity"
+        );
+    }
+    paste.app_instance_id = peer.clone();
+    paste.remote = true;
+    let disposition = classify(&paste, routing.max_non_file_bytes);
+    if disposition == PasteDisposition::NeedsDownload {
+        return fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_RESOURCE);
+    }
+
+    let stored = tokio::task::spawn_blocking(move || {
+        routing
+            .paste_dao
+            .receive_live_paste(&paste, disposition == PasteDisposition::Store)
+    })
+    .await;
+    match stored {
+        Ok(Ok(LivePasteReceipt::Accepted)) => success_response(),
+        Ok(Ok(LivePasteReceipt::UnknownPeer)) => {
+            fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID)
+        }
+        Ok(Ok(LivePasteReceipt::ReceiveDisabled)) => {
+            fail_response(StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER)
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(peer, %error, "Failed to store live paste");
+            fail_response(StandardErrorCode::SYNC_PASTE_ERROR)
+        }
+        Err(error) => {
+            tracing::warn!(peer, %error, "Live paste worker failed");
+            fail_response(StandardErrorCode::SYNC_PASTE_ERROR)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::{Body, to_bytes};
+    use crosspaste_core::net::fail::FailResponse;
+    use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
+    use crosspaste_storage::paste::SqlPasteTagDao;
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::config::PasteSyncConfig;
+    use crate::net::HostAndPort;
+    use crate::net::client_api::pull::PullClientApi;
+    use crate::net::paste_client::{
+        DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
+    };
+    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::sync::paste_pull_service::PastePullService;
+    use crate::sync::paste_pull_trigger::PastePullTrigger;
+    use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
+
+    fn dao(device: &Device) -> Arc<SqlPasteDao> {
+        Arc::new(SqlPasteDao::new(
+            device.app_info.clone(),
+            device.database.clone(),
+            Arc::new(UserDataPathProvider::new("unused".into())),
+        ))
+    }
+
+    fn text(id: i64, value: &str) -> PasteData {
+        let item = create::text(Vec::new(), value.into(), None);
+        PasteData {
+            id,
+            app_instance_id: "claimed-id".into(),
+            hash: item.hash.clone(),
+            size: item.size,
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(PasteItem::Text(item)),
+            ..PasteData::default()
+        }
+    }
+
+    fn file() -> PasteData {
+        let item = create::files(
+            Vec::new(),
+            None,
+            vec!["file.txt".into()],
+            [(
+                "file.txt".into(),
+                FileInfoTree::File {
+                    size: 5,
+                    hash: "hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        PasteData {
+            id: 10,
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(item)),
+            ..PasteData::default()
+        }
+    }
+
+    async fn assert_failure(response: Response, expected: StandardErrorCode) {
+        assert!(response.status().is_client_error() || response.status().is_server_error());
+        let bytes = to_bytes(response.into_body(), 2048).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FailResponse>(&bytes)
+                .unwrap()
+                .error_code,
+            expected.code()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_recopy_replaces_only_recent_loaded_untagged_matches() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let store = dao(&desktop);
+        let tags = SqlPasteTagDao::new(desktop.database.clone());
+        let mut paste = PasteData {
+            app_instance_id: "phone".into(),
+            remote: true,
+            ..text(10, "repeated")
+        };
+        store.receive_live_paste(&paste, true).unwrap();
+        let first = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        store.mark_delete_paste_data(first).unwrap();
+        paste.id = 11;
+        store.receive_live_paste(&paste, true).unwrap();
+        let recopied = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        assert!(recopied > first);
+        let tag = tags.create_paste_tag("keep", 0).unwrap();
+        tags.switch_pin_paste_tag(recopied, tag).unwrap();
+
+        let other_source = store
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: desktop.id().into(),
+                    remote: false,
+                    ..paste.clone()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let loading = store
+            .create_paste_data(&paste, Some(paste_state::LOADING))
+            .unwrap();
+        let old = store
+            .create_paste_data(
+                &PasteData {
+                    create_time: 1,
+                    ..paste.clone()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        assert_eq!(store.reserve_pull_receipts("phone", &[12]).unwrap(), [12]);
+        paste.id = 12;
+        store.receive_live_paste(&paste, true).unwrap();
+        let latest = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        assert!(latest > other_source);
+        assert!(store.get_delete_paste_data(other_source).unwrap().is_some());
+        assert!(store.get_loaded_paste_data(recopied).unwrap().is_some());
+        assert!(store.get_loaded_paste_data(old).unwrap().is_some());
+        assert!(store.get_loading_paste_data(loading).unwrap().is_some());
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(12));
+
+        paste.id = 13;
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_delete_task BEFORE INSERT ON PasteTaskEntity
+BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
+            )
+            .unwrap();
+        assert!(store.receive_live_paste(&paste, true).is_err());
+        assert_eq!(
+            store.get_latest_loaded_paste_data().unwrap().unwrap().id,
+            latest
+        );
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(12));
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_delete_task")
+            .unwrap();
+        store.receive_live_paste(&paste, true).unwrap();
+        assert!(store.get_latest_loaded_paste_data().unwrap().unwrap().id > latest);
+        assert!(store.get_delete_paste_data(latest).unwrap().is_some());
+        let delete_tasks: i64 = desktop
+            .database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteTaskEntity WHERE pasteDataId IN (?, ?)",
+                [other_source, latest],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delete_tasks, 2);
+    }
+
+    #[test]
+    fn live_copy_retires_matching_history_from_another_peer() {
+        let desktop = Device::new("desktop");
+        for peer in ["phone", "tablet"] {
+            desktop.know_as(peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
+        }
+        let store = dao(&desktop);
+        let mut paste = PasteData {
+            app_instance_id: "phone".into(),
+            remote: true,
+            ..text(10, "shared content")
+        };
+        store.receive_live_paste(&paste, true).unwrap();
+        let phone_copy = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+
+        paste.app_instance_id = "tablet".into();
+        paste.id = 20;
+        store.receive_live_paste(&paste, true).unwrap();
+
+        let history = store.get_paste_data_list(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].app_instance_id, "tablet");
+        assert!(store.get_delete_paste_data(phone_copy).unwrap().is_some());
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(10));
+        assert_eq!(store.pull_after_id("tablet").unwrap(), Some(20));
+    }
+
+    #[tokio::test]
+    async fn legacy_delivery_without_a_remote_id_writes_history_without_advancing_the_cursor() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+        let store = dao(&desktop);
+        let router = paste_routing(Arc::new(PasteRouting::new(
+            desktop.id().into(),
+            manager.clone(),
+            store.clone(),
+            8,
+        )));
+        let request = |paste: &PasteData| {
+            Request::post("/sync/paste")
+                .header(HEADER_APP_INSTANCE_ID, "phone")
+                .header(HEADER_TARGET_APP_INSTANCE_ID, "desktop")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(paste).unwrap()))
+                .unwrap()
+        };
+        let response = router
+            .clone()
+            .oneshot(request(&text(-1, "legacy")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(store.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(store.pull_after_id("phone").unwrap(), None);
+        let response = router
+            .clone()
+            .oneshot(request(&text(7, "numbered")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = router
+            .oneshot(request(&text(0, "legacy again")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(store.get_paste_data_list(10).unwrap().len(), 3);
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(7));
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn live_receive_rechecks_persisted_permission_with_a_stale_handler() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+        // Bypass the DAO notification to model the gap before the watcher updates its cache.
+        desktop
+            .database
+            .connection()
+            .execute(
+                "UPDATE SyncRuntimeInfoEntity SET allowReceive = 0 WHERE appInstanceId = ?",
+                ["phone"],
+            )
+            .unwrap();
+        assert!(
+            manager
+                .get_sync_handler("phone")
+                .unwrap()
+                .current_sync_runtime_info()
+                .allow_receive
+        );
+        let store = dao(&desktop);
+        let router = paste_routing(Arc::new(PasteRouting::new(
+            desktop.id().into(),
+            manager.clone(),
+            store.clone(),
+            8,
+        )));
+        let request = Request::post("/sync/paste")
+            .header(HEADER_APP_INSTANCE_ID, "phone")
+            .header(HEADER_TARGET_APP_INSTANCE_ID, "desktop")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&text(42, "denied")).unwrap()))
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_failure(response, StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER).await;
+        assert!(store.get_paste_data_list(10).unwrap().is_empty());
+        let receipt_count: i64 = desktop
+            .database
+            .connection()
+            .query_row("SELECT COUNT(*) FROM PasteRemoteCursorEntity", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(receipt_count, 0);
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn checks_target_and_permission_before_reading_the_body() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+        let router = paste_routing(Arc::new(PasteRouting::new(
+            desktop.id().into(),
+            manager.clone(),
+            dao(&desktop),
+            8,
+        )));
+
+        for (caller, target, expected) in [
+            (
+                None,
+                Some("desktop"),
+                StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID,
+            ),
+            (
+                Some("unknown"),
+                Some("elsewhere"),
+                StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID,
+            ),
+            (
+                Some("phone"),
+                None,
+                StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID,
+            ),
+            (
+                Some("unknown"),
+                Some("desktop"),
+                StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID,
+            ),
+        ] {
+            let mut request = Request::post("/sync/paste");
+            if let Some(caller) = caller {
+                request = request.header(HEADER_APP_INSTANCE_ID, caller);
+            }
+            if let Some(target) = target {
+                request = request.header(HEADER_TARGET_APP_INSTANCE_ID, target);
+            }
+            assert_failure(
+                router
+                    .clone()
+                    .oneshot(request.body(Body::from("bad JSON")).unwrap())
+                    .await
+                    .unwrap(),
+                expected,
+            )
+            .await;
+        }
+        let request = || {
+            Request::post("/sync/paste")
+                .header(HEADER_APP_INSTANCE_ID, "phone")
+                .header(HEADER_TARGET_APP_INSTANCE_ID, "desktop")
+                .header("content-type", "application/json")
+                .body(Body::from("bad JSON"))
+                .unwrap()
+        };
+        assert_failure(
+            router.clone().oneshot(request()).await.unwrap(),
+            StandardErrorCode::UNKNOWN_ERROR,
+        )
+        .await;
+        desktop
+            .dao
+            .update_allow_receive(&SyncRuntimeInfo {
+                allow_receive: false,
+                ..desktop.stored("phone")
+            })
+            .unwrap();
+        wait_until(|| {
+            !manager
+                .get_sync_handler("phone")
+                .unwrap()
+                .current_sync_runtime_info()
+                .allow_receive
+        })
+        .await;
+        assert_failure(
+            router.oneshot(request()).await.unwrap(),
+            StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER,
+        )
+        .await;
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn live_delivery_waits_for_commit_and_accepts_late_records() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        desktop.know_as(phone.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(phone.id()).is_some()).await;
+        let store = dao(&desktop);
+        let routes = paste_routing(Arc::new(PasteRouting::new(
+            desktop.id().into(),
+            manager.clone(),
+            store.clone(),
+            1,
+        )));
+        let server = desktop.serve_routes(manager.clone(), routes).await;
+        let url = HostAndPort::new(LOOPBACK, server.port).url("sync/paste");
+        let client = PasteClient::new(phone.id().into(), phone.secure_store.clone());
+        let secure = Some(Target {
+            app_instance_id: desktop.id(),
+            secure: true,
+        });
+        let plain = Some(Target {
+            app_instance_id: desktop.id(),
+            secure: false,
+        });
+
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_receive BEFORE INSERT ON PasteRemoteCursorEntity
+BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
+            )
+            .unwrap();
+        let result = client
+            .post(&text(12, "new"), secure, &url, DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<FailResponse>(&result.body)
+                .unwrap()
+                .error_code,
+            StandardErrorCode::SYNC_PASTE_ERROR.code()
+        );
+        assert_eq!(store.pull_after_id(phone.id()).unwrap(), Some(0));
+        assert!(store.get_paste_data_list(10).unwrap().is_empty());
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_receive")
+            .unwrap();
+        let response = client
+            .post(&text(12, "new"), secure, &url, DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            phone
+                .secure_store
+                .get_message_processor(desktop.id())
+                .unwrap()
+                .decrypt(&response.body)
+                .unwrap(),
+            b""
+        );
+        for (id, content, target) in [
+            (12, "new", secure),
+            (11, "late", plain),
+            (11, "late", plain),
+        ] {
+            assert_eq!(
+                client
+                    .post(&text(id, content), target, &url, DEFAULT_TIMEOUT)
+                    .await
+                    .unwrap()
+                    .status,
+                StatusCode::OK
+            );
+        }
+        let rows = store.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].paste_appear_item,
+            text(11, "late").paste_appear_item
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.remote && row.app_instance_id == phone.id())
+        );
+        assert_eq!(store.pull_after_id(phone.id()).unwrap(), Some(12));
+
+        assert_eq!(
+            client
+                .post(&text(13, "late"), plain, &url, DEFAULT_TIMEOUT)
+                .await
+                .unwrap()
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(store.pull_after_id(phone.id()).unwrap(), Some(13));
+        assert_eq!(store.get_paste_data_list(10).unwrap().len(), 2);
+
+        let mut oversized = text(14, "too big");
+        if let Some(PasteItem::Text(item)) = oversized.paste_appear_item.as_mut() {
+            item.size = 1024 * 1024 + 1;
+        }
+        assert_eq!(
+            client
+                .post(&oversized, plain, &url, DEFAULT_TIMEOUT)
+                .await
+                .unwrap()
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(store.pull_after_id(phone.id()).unwrap(), Some(14));
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let corrupted = http
+            .post(&url)
+            .header(HEADER_APP_INSTANCE_ID, phone.id())
+            .header(HEADER_TARGET_APP_INSTANCE_ID, desktop.id())
+            .header(HEADER_SECURE, "1")
+            .header("content-type", "application/json")
+            .body("bad ciphertext")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            corrupted.json::<FailResponse>().await.unwrap().error_code,
+            StandardErrorCode::DECRYPT_FAIL.code()
+        );
+
+        for (paste, mode, expected) in [
+            (
+                file(),
+                "pull",
+                StandardErrorCode::SYNC_PASTE_NOT_FOUND_RESOURCE,
+            ),
+            (file(), "push", StandardErrorCode::PUSH_SESSION_REJECTED),
+            (
+                text(15, "text"),
+                "push",
+                StandardErrorCode::PUSH_NOT_FILE_TYPE,
+            ),
+        ] {
+            let response = http
+                .post(&url)
+                .header(HEADER_APP_INSTANCE_ID, phone.id())
+                .header(HEADER_TARGET_APP_INSTANCE_ID, desktop.id())
+                .header(push_headers::SYNC_MODE, mode)
+                .json(&paste)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.json::<FailResponse>().await.unwrap().error_code,
+                expected.code()
+            );
+        }
+        assert_eq!(store.pull_after_id(phone.id()).unwrap(), Some(14));
+        assert_eq!(store.get_paste_data_list(10).unwrap().len(), 2);
+        assert!(
+            store
+                .reserve_pull_receipts(phone.id(), &[10])
+                .unwrap()
+                .is_empty()
+        );
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn first_live_delivery_enables_incremental_pull_on_reconnect_for_a_legacy_peer() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let local = dao(&desktop);
+        let remote = dao(&phone);
+        let mut legacy = text(1, "legacy");
+        legacy.app_instance_id = phone.id().into();
+        legacy.remote = true;
+        local
+            .create_paste_data(&legacy, Some(paste_state::LOADED))
+            .unwrap();
+        for (id, content) in [(1, "legacy"), (2, "live"), (3, "missed")] {
+            let mut paste = text(id, content);
+            paste.app_instance_id = phone.id().into();
+            assert_eq!(
+                remote
+                    .create_paste_data(&paste, Some(paste_state::LOADED))
+                    .unwrap(),
+                id
+            );
+        }
+        phone.know_as(desktop.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let phone_manager = phone.sync_manager();
+        phone_manager.start();
+        wait_until(|| phone_manager.get_sync_handler(desktop.id()).is_some()).await;
+        let routes = pull_routing(Arc::new(PullRouting::new(
+            phone.id().into(),
+            remote,
+            phone_manager.clone(),
+            PasteSyncConfig::default(),
+        )));
+        let phone_server = phone
+            .serve_routes(phone_manager.clone(), routes.clone())
+            .await;
+
+        desktop.know(
+            &phone,
+            phone_server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        let manager = desktop.sync_manager();
+        let pull_client = PullClientApi::new(
+            Arc::new(PasteClient::new(
+                desktop.id().into(),
+                desktop.secure_store.clone(),
+            )),
+            true,
+        );
+        let pull = Arc::new(PastePullService::new(
+            local.clone(),
+            pull_client,
+            manager.clone(),
+            8,
+        ));
+        manager.start();
+        wait_until(|| desktop.state_of(phone.id()) == sync_state::CONNECTED).await;
+        let mut trigger = PastePullTrigger::new(manager.clone(), pull.clone(), true);
+        pull.pull_device(phone.id()).await;
+        assert_eq!(local.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), None);
+
+        let server = desktop
+            .serve_routes(
+                manager.clone(),
+                paste_routing(Arc::new(PasteRouting::new(
+                    desktop.id().into(),
+                    manager.clone(),
+                    local.clone(),
+                    8,
+                ))),
+            )
+            .await;
+        let from_phone = PasteClient::new(phone.id().into(), phone.secure_store.clone());
+        let target = Some(Target {
+            app_instance_id: desktop.id(),
+            secure: true,
+        });
+        let url = HostAndPort::new(LOOPBACK, server.port).url("sync/paste");
+        let response = from_phone
+            .post(&text(2, "live"), target, &url, DEFAULT_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(2));
+
+        drop(phone_server);
+        let handler = manager.get_sync_handler(phone.id()).unwrap();
+        handler.force_resolve();
+        wait_until(|| {
+            handler.current_sync_runtime_info().connect_state == sync_state::DISCONNECTED
+        })
+        .await;
+        trigger.start();
+        let phone_server = phone.serve_routes(phone_manager.clone(), routes).await;
+        desktop.know(
+            &phone,
+            phone_server.port,
+            vec![host(LOOPBACK, 2)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        handler.force_resolve();
+        wait_until(|| local.pull_after_id(phone.id()).unwrap() == Some(3)).await;
+        let rows = local.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows[0].paste_appear_item,
+            text(3, "missed").paste_appear_item
+        );
+        trigger.stop().await;
+        manager.stop();
+        phone_manager.stop();
+    }
+}

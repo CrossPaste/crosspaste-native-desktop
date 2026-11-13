@@ -2,6 +2,7 @@
 
 pub mod paste_pull_service;
 pub mod paste_pull_trigger;
+pub mod paste_receive;
 pub mod sync_event;
 pub mod sync_handler;
 pub mod sync_manager;
