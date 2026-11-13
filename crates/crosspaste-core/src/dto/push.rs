@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 
 /// The HTTP endpoint for uploading one file push chunk.
 pub const FILE_PUSH_PATH: &str = "/sync/file/push";
+pub const PUSH_COMPLETE_PATH: &str = "/sync/paste/push/complete";
+pub const PUSH_PREPARE_PATH: &str = "/sync/paste";
 
 /// HTTP headers of the chunked push protocol (`PushHeaders`).
 pub mod headers {

@@ -49,7 +49,10 @@ impl PasteRouting {
 
 pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
     Router::new()
-        .route("/sync/paste", post(sync_paste))
+        .route(
+            crosspaste_core::dto::push::PUSH_PREPARE_PATH,
+            post(sync_paste),
+        )
         .merge(super::push::push_routes())
         .with_state(routing)
 }

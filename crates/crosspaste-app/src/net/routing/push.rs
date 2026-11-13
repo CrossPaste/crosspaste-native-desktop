@@ -7,7 +7,9 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
-use crosspaste_core::dto::push::{FILE_PUSH_PATH, PushCompleteResponse, headers};
+use crosspaste_core::dto::push::{
+    FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PushCompleteResponse, headers,
+};
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
 use crosspaste_core::paste::file_transfer_limits::MAX_SESSION_TOKEN_LENGTH;
@@ -23,7 +25,7 @@ use crate::sync::push_session_manager::PushSessionManager;
 pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
     Router::new()
         .route(FILE_PUSH_PATH, post(upload_chunk))
-        .route("/sync/paste/push/complete", post(complete))
+        .route(PUSH_COMPLETE_PATH, post(complete))
 }
 
 pub(super) async fn prepare(sessions: Arc<PushSessionManager>, paste: PasteData) -> Response {
@@ -168,8 +170,11 @@ mod tests {
 
     use super::*;
     use crate::net::HostAndPort;
+    use crate::net::client_api::push::PushClientApi;
+    use crate::net::paste_client::PasteClient;
     use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
     use crate::net::routing::paste::paste_routing;
+    use crate::sync::file_push_service::FilePushService;
     use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::test_support::{Device, LOOPBACK, Served, wait_until};
 
@@ -393,6 +398,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rust_sender_transfers_plain_files_and_secure_images() {
+        for secure in [false, true] {
+            let receiver = Fixture::new(secure).await;
+            let storage = tempfile::tempdir().unwrap();
+            let paths = Arc::new(UserDataPathProvider::new(storage.path().into()));
+            let service = FilePushService::new(
+                PushClientApi::new(
+                    Arc::new(PasteClient::new(
+                        receiver.phone.id().into(),
+                        receiver.phone.secure_store.clone(),
+                    )),
+                    secure,
+                ),
+                paths,
+            );
+            let expected: Vec<_> = (0..CHUNK_SIZE + 37).map(|i| (i % 251) as u8).collect();
+            let extra = b"cross-file boundary";
+            fs::write(storage.path().join("z-first.bin"), &expected).unwrap();
+            fs::create_dir(storage.path().join("nested")).unwrap();
+            fs::write(storage.path().join("nested/a"), extra).unwrap();
+            fs::write(storage.path().join("nested/z"), []).unwrap();
+            let mut source = paste(
+                42,
+                secure,
+                [
+                    ("z-first.bin", file(expected.len())),
+                    (
+                        "nested",
+                        FileInfoTree::Dir {
+                            tree: [("z".into(), file(0)), ("a".into(), file(extra.len()))]
+                                .into_iter()
+                                .collect(),
+                            size: extra.len() as i64,
+                            hash: "nested".into(),
+                        },
+                    ),
+                ],
+            );
+            let (PasteItem::Files(files) | PasteItem::Images(files)) =
+                source.paste_appear_item.as_mut().unwrap()
+            else {
+                unreachable!()
+            };
+            files.base_path = Some(storage.path().to_str().unwrap().into());
+            files.relative_path_list = vec!["z-first.bin".into(), "nested".into()];
+            source.remote = false;
+            let address = HostAndPort::new(LOOPBACK, receiver.server.port);
+
+            service
+                .push_files(source, receiver.desktop.id(), &address)
+                .await
+                .unwrap();
+
+            let row = receiver
+                .dao
+                .get_latest_loaded_paste_data()
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.paste_type,
+                if secure {
+                    PasteType::IMAGE.code
+                } else {
+                    PasteType::FILE.code
+                }
+            );
+            assert!(row.remote);
+            assert_eq!(row.app_instance_id, receiver.phone.id());
+            assert_eq!(
+                receiver.dao.pull_after_id(receiver.phone.id()).unwrap(),
+                Some(42)
+            );
+            let files = receiver.file_paths(row.id);
+            assert_eq!(fs::read(&files[0]).unwrap(), expected);
+            assert_eq!(fs::read(files[1].join("a")).unwrap(), extra);
+            assert_eq!(fs::read(files[1].join("z")).unwrap(), b"");
+        }
+    }
+
+    #[tokio::test]
     async fn file_push_follows_kotlin_chunk_order_and_retries_missing_or_failed_chunks() {
         let f = Fixture::new(false).await;
         let directory = FileInfoTree::Dir {
@@ -568,17 +653,44 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         let bytes = b"image fixture";
         let paste = paste(21, true, [("clip.png", file(bytes.len()))]);
         let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
-        // Even an oversized encrypted body must be refused on the session first.
-        let wrong_token = f
-            .request("sync/file/push", f.phone.id())
+        // Drive the router directly to prove authorization runs before any body read,
+        // independent of how the HTTP client handles an early response during a write.
+        let router = paste_routing(Arc::new(PasteRouting::new(
+            f.desktop.id().into(),
+            f.manager.clone(),
+            f.dao.clone(),
+            8,
+            f.sessions.clone(),
+        )))
+        .layer(axum::middleware::from_fn_with_state(
+            f.desktop.secure_store.clone(),
+            crate::net::plugin::server_encryption::server_encryption,
+        ));
+        let unread = futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("an unauthorized upload must not read its body")
+            },
+        );
+        let request = Request::post(FILE_PUSH_PATH)
+            .header(HEADER_APP_INSTANCE_ID, f.phone.id())
+            .header(HEADER_TARGET_APP_INSTANCE_ID, f.desktop.id())
+            .header(HEADER_SECURE, "1")
             .header(headers::PASTE_ID, session.paste_id)
             .header(headers::SESSION_TOKEN, "wrong-token")
             .header(headers::CHUNK_INDEX, 0)
-            .body(vec![0; CHUNK_SIZE + 64])
-            .send()
+            .body(axum::body::Body::from_stream(unread))
+            .unwrap();
+        let rejected = tower::ServiceExt::oneshot(router, request).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(rejected.into_body(), 4096)
             .await
             .unwrap();
-        assert_error(wrong_token, Code::NOT_FOUND_PUSH_SESSION).await;
+        assert_eq!(
+            serde_json::from_slice::<FailResponse>(&body)
+                .unwrap()
+                .error_code,
+            Code::NOT_FOUND_PUSH_SESSION.code()
+        );
         // A full extra block takes the ciphertext beyond the IV and padding allowance.
         let oversized = f.chunk(&session, 0, vec![0; CHUNK_SIZE + 16]).await;
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
