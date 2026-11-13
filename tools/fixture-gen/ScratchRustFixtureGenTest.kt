@@ -53,6 +53,8 @@ import com.crosspaste.dto.sync.SyncInfo
 import com.crosspaste.net.clientapi.FailResponse
 import com.crosspaste.net.ws.WsAuthChallenge
 import com.crosspaste.net.ws.WsAuthProof
+import com.crosspaste.net.ws.WsAuthenticationCodec
+import com.crosspaste.net.ws.WsEnvelope
 import com.crosspaste.net.ws.WsEnvelopeHeader
 import com.crosspaste.pairing.v3.OpenSslPakeEcOps
 import com.crosspaste.pairing.v3.PairingTranscriptCodec
@@ -625,6 +627,35 @@ class ScratchRustFixtureGenTest {
     // ---- crypto fixtures (separate output: crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json) ----
 
     private val keySerializer = SecureKeyPairSerializer()
+
+    @Test
+    fun generateWebSocketAuthentication() =
+        runBlocking {
+            val out = System.getenv("CROSSPASTE_WS_FIXTURE_OUT") ?: return@runBlocking
+            val keyFixture = System.getenv("CROSSPASTE_CRYPTO_FIXTURE_IN") ?: error("Set CROSSPASTE_CRYPTO_FIXTURE_IN")
+            val keys = (Json.parseToJsonElement(File(keyFixture).readText()) as JsonObject)["keyPairs"] as JsonArray
+            val (a, b) = keys.take(2).map { entry ->
+                val key = (entry as JsonObject)["secureKeyPair"] as JsonPrimitive
+                keySerializer.decodeSecureKeyPair(codecs.base64Decode(key.content))
+            }
+            val processor = SecureMessageProcessor(a.cryptKeyPair.privateKey, b.cryptKeyPair.publicKey)
+            val challenge = WsAuthChallenge("fixture-session", bytes(32, 17), 3, setOf("paste_push_ack"))
+            val client = "fixture-client"
+            val server = "fixture-server"
+            val envelope = WsEnvelope("paste_push", "Kotlin → Rust 中文".encodeToByteArray(), true, "request-42")
+            val clientProof = WsAuthenticationCodec.handshakePayload(WsAuthenticationCodec.CLIENT_PROOF, client, server, challenge)
+            val serverProof = WsAuthenticationCodec.handshakePayload(WsAuthenticationCodec.SERVER_PROOF, server, client, challenge)
+            val message = WsAuthenticationCodec.envelopePayload(challenge.sessionId, 42, client, server, envelope)
+            val vectors = buildJsonObject {
+                put("clientProof", codecs.base64Encode(clientProof))
+                put("clientMac", codecs.base64Encode(processor.authenticationCode(clientProof)))
+                put("serverProof", codecs.base64Encode(serverProof))
+                put("serverMac", codecs.base64Encode(processor.authenticationCode(serverProof)))
+                put("envelope", codecs.base64Encode(message))
+                put("envelopeMac", codecs.base64Encode(processor.authenticationCode(message)))
+            }
+            File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), vectors) + "\n")
+        }
 
     private suspend fun keyPairJson(
         name: String,
