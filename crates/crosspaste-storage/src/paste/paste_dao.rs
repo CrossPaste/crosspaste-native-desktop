@@ -120,8 +120,9 @@ impl SqlPasteDao {
         Ok(id)
     }
 
-    /// The receipt cursor, rewound to include the oldest unfinished item. A newly paired
-    /// peer with no receipts starts at zero.
+    /// The receipt cursor, rewound to include the oldest unfinished item. Start at zero only
+    /// when the peer has no local history. Existing history without a receipt cursor has no
+    /// remote ID baseline, so pulling it from zero could import those pastes again.
     pub fn pull_after_id(&self, peer: &str) -> Result<Option<i64>> {
         let conn = self.database.connection();
         conn.query_row(
@@ -131,7 +132,10 @@ impl SqlPasteDao {
 ), COALESCE(cursor.remotePasteId, 0)))
 FROM SyncRuntimeInfoEntity device
 LEFT JOIN PasteRemoteCursorEntity cursor USING (appInstanceId)
-WHERE device.appInstanceId = ?1 AND device.allowReceive = 1",
+WHERE device.appInstanceId = ?1 AND device.allowReceive = 1
+AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM PasteDataEntity history WHERE history.appInstanceId = device.appInstanceId
+))",
             [peer],
             |row| row.get(0),
         )

@@ -38,7 +38,7 @@ impl PastePullService {
             paste_dao,
             pull_client,
             sync_manager,
-            max_non_file_paste_bytes: max_non_file_paste_size.wrapping_mul(1024 * 1024),
+            max_non_file_paste_bytes: max_non_file_paste_size.max(0).saturating_mul(1024 * 1024),
             pull_mutex: StripedMutex::default(),
             legacy_peers: Mutex::default(),
         }
@@ -162,24 +162,45 @@ fn receive_batch(
     // Keep the order of the remote IDs in local history, independent of the peer's clock.
     let first_time = now_epoch_millis() - pastes.len() as i64 + 1;
     for (index, mut paste) in pastes.into_iter().enumerate() {
-        if paste.is_file_type()
-            || paste
-                .appear_items()
-                .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
-        {
-            // The pending ID keeps the item eligible once file downloads are supported.
-            continue;
-        }
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
-        let keep = paste.has_valid_content()
-            && paste
-                .appear_items()
-                .all(|item| item.size() <= max_non_file_bytes);
+        let mut file_items = paste
+            .appear_items()
+            .filter(|item| is_file_item(item))
+            .peekable();
+        let requires_download = paste.is_file_type() || file_items.peek().is_some();
+        let keep = if !paste.has_valid_content() || file_items.any(|item| !item.is_valid()) {
+            tracing::debug!(
+                peer,
+                remote_paste_id = paste.id,
+                "Discarding pulled paste with invalid content"
+            );
+            false
+        } else if paste
+            .appear_items()
+            .any(|item| !is_file_item(item) && item.size() > max_non_file_bytes)
+        {
+            tracing::debug!(
+                peer,
+                remote_paste_id = paste.id,
+                max_non_file_bytes,
+                "Discarding pulled paste with an oversized non-file item"
+            );
+            false
+        } else if requires_download {
+            // The pending ID keeps the item eligible once file downloads are supported.
+            continue;
+        } else {
+            true
+        };
         dao.complete_pull_receipt(&paste, keep)?;
     }
     Ok(())
+}
+
+fn is_file_item(item: &PasteItem) -> bool {
+    matches!(item, PasteItem::Files(_) | PasteItem::Images(_))
 }
 
 #[cfg(test)]
@@ -190,7 +211,7 @@ mod tests {
     use axum::http::{StatusCode, Uri};
     use axum::response::IntoResponse;
     use axum::routing::get;
-    use crosspaste_core::paste::{PasteType, create, paste_state};
+    use crosspaste_core::paste::{FileInfoTree, PasteType, create, paste_state};
     use crosspaste_storage::Database;
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
@@ -221,6 +242,35 @@ mod tests {
                 None,
             ))),
             paste_type: PasteType::TEXT.code,
+            ..PasteData::default()
+        }
+    }
+
+    fn file_paste(id: i64, image: bool) -> PasteData {
+        let item = create::files(
+            Vec::new(),
+            None,
+            vec!["image.png".into()],
+            [(
+                "image.png".into(),
+                FileInfoTree::File {
+                    size: 3,
+                    hash: "hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let (paste_type, item) = if image {
+            (PasteType::IMAGE, PasteItem::Images(item))
+        } else {
+            (PasteType::FILE, PasteItem::Files(item))
+        };
+        PasteData {
+            id,
+            paste_type: paste_type.code,
+            paste_appear_item: Some(item),
             ..PasteData::default()
         }
     }
@@ -449,6 +499,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_history_without_a_receipt_blocks_initial_pull_until_a_baseline_exists() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let local = paste_dao(&desktop, desktop.database.clone());
+        let existing = local
+            .create_paste_data(
+                &PasteData {
+                    remote: true,
+                    ..text(phone.id(), 42)
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server = phone
+            .serve_routes(
+                phone.sync_manager(),
+                Router::new().route(
+                    "/pull/pasteBatchById",
+                    get({
+                        let calls = calls.clone();
+                        move || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            async { success_json(vec![text("phone", 42)]) }
+                        }
+                    }),
+                ),
+            )
+            .await;
+        desktop.know(
+            &phone,
+            server.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        desktop.know_as("new-peer", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler(phone.id()).is_some()).await;
+        let pull = service(&desktop, local.clone(), manager.clone(), false);
+
+        pull.pull_device(phone.id()).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(local.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), None);
+        local.mark_delete_paste_data(existing).unwrap();
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), None);
+        assert_eq!(local.pull_after_id("new-peer").unwrap(), Some(0));
+
+        desktop
+            .database
+            .connection()
+            .execute(
+                "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, 41)",
+                [phone.id()],
+            )
+            .unwrap();
+        pull.pull_device(phone.id()).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(42));
+        assert_eq!(local.get_paste_data_list(10).unwrap().len(), 1);
+        manager.stop();
+    }
+
+    #[tokio::test]
     async fn restart_keeps_failed_and_deferred_receipts_retryable_without_duplicate_rows() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("pull.db");
@@ -462,16 +579,8 @@ mod tests {
             .unwrap();
         let dao = paste_dao(&desktop, db.clone());
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(0));
-        let file = PasteData {
-            id: 2,
-            paste_type: PasteType::FILE.code,
-            ..text(peer, 2)
-        };
-        let image = PasteData {
-            id: 3,
-            paste_type: PasteType::IMAGE.code,
-            ..text(peer, 3)
-        };
+        let file = file_paste(2, false);
+        let image = file_paste(3, true);
         receive_batch(
             &dao,
             peer,
@@ -539,5 +648,45 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].paste_appear_item, text(peer, 1).paste_appear_item);
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(2001));
+    }
+
+    #[tokio::test]
+    async fn malformed_file_records_settle_and_valid_files_remain_pending() {
+        let desktop = Device::new("desktop");
+        let peer = "phone";
+        desktop.know_as(peer, 1, Vec::new(), sync_state::CONNECTED, Some(LOOPBACK));
+        let dao = paste_dao(&desktop, desktop.database.clone());
+        let invalid_file = PasteData {
+            paste_type: PasteType::FILE.code,
+            ..text(peer, 10)
+        };
+        let mut invalid_image = file_paste(11, true);
+        invalid_image.paste_appear_item = None;
+        let mut invalid_attachment = file_paste(12, true).paste_appear_item.unwrap();
+        if let PasteItem::Images(files) = &mut invalid_attachment {
+            files.relative_path_list.clear();
+        }
+        let mut mixed = text(peer, 12);
+        mixed.paste_collection.paste_items.push(invalid_attachment);
+        receive_batch(
+            &dao,
+            peer,
+            vec![
+                invalid_file,
+                invalid_image,
+                mixed,
+                file_paste(13, false),
+                file_paste(14, true),
+            ],
+            i64::MAX,
+        )
+        .unwrap();
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(12));
+        assert_eq!(
+            dao.reserve_pull_receipts(peer, &[10, 11, 12, 13, 14])
+                .unwrap(),
+            [13, 14]
+        );
+        assert!(dao.get_paste_data_list(10).unwrap().is_empty());
     }
 }
