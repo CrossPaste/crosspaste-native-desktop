@@ -5,6 +5,7 @@
 //! so a corrupt file is not quarantined yet and defaults are used; see "Known,
 //! intentional divergences" in docs/REWRITE.md.
 
+use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
 use serde::Deserialize;
 
 use crate::persist::OneFilePersist;
@@ -53,6 +54,34 @@ pub struct PasteSyncConfig {
     pub enabled_sync_file_size_limit: bool,
     /// MiB, as stored in `appConfig.json`.
     pub max_sync_file_size: i64,
+}
+
+impl PasteSyncConfig {
+    pub(crate) fn allows_paste(&self, paste: &PasteData) -> bool {
+        let type_enabled = match paste.paste_type() {
+            PasteType::TEXT => self.enable_sync_text,
+            PasteType::URL => self.enable_sync_url,
+            PasteType::HTML => self.enable_sync_html,
+            PasteType::RTF => self.enable_sync_rtf,
+            PasteType::IMAGE => self.enable_sync_image,
+            PasteType::FILE => self.enable_sync_file,
+            PasteType::COLOR => self.enable_sync_color,
+            _ => true,
+        };
+        if !type_enabled || !self.enabled_sync_file_size_limit {
+            return type_enabled;
+        }
+        let max_file_size = paste
+            .appear_items()
+            .filter_map(|item| match item {
+                PasteItem::Files(files) | PasteItem::Images(files) => Some(files.size),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        // Kotlin stores the threshold in MiB and treats equality as over the limit.
+        max_file_size < self.max_sync_file_size.wrapping_mul(1024 * 1024)
+    }
 }
 
 impl Default for PasteSyncConfig {

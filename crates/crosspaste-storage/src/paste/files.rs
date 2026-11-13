@@ -193,11 +193,7 @@ pub fn get_file_paths(item: &PasteItem, provider: &UserDataPathProvider) -> Vec<
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return Vec::new();
     };
-    // Kotlin `resolveBasePath` (`decodeStoredPath` is the identity on desktop)
-    let base_path = files
-        .base_path
-        .as_deref()
-        .map_or_else(|| provider.resolve(app_file_type(item)), PathBuf::from);
+    let base_path = file_base_path(item, provider).expect("a file item has a base path");
     files
         .relative_path_list
         .iter()
@@ -207,6 +203,19 @@ pub fn get_file_paths(item: &PasteItem, provider: &UserDataPathProvider) -> Vec<
                 .fold(base_path.clone(), |path, segment| path.join(segment))
         })
         .collect()
+}
+
+/// Kotlin `resolveBasePath`, with the managed directory as the default.
+pub fn file_base_path(item: &PasteItem, provider: &UserDataPathProvider) -> Option<PathBuf> {
+    let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+        return None;
+    };
+    Some(
+        files
+            .base_path
+            .as_deref()
+            .map_or_else(|| provider.resolve(app_file_type(item)), PathBuf::from),
+    )
 }
 
 /// Ports of Kotlin `PasteDirectoryCleanupTest`, and the URL preview images.

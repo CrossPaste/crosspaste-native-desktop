@@ -9,7 +9,7 @@ use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use crosspaste_core::exception::StandardErrorCode;
-use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
+use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::SqlPasteDao;
 
 use crate::config::PasteSyncConfig;
@@ -170,7 +170,7 @@ impl PullRouting {
         // Kotlin applies the sender's sync policy after selecting the recent window.
         let mut allowed = pastes
             .iter()
-            .filter(|paste| sync_allowed(paste, &self.config));
+            .filter(|paste| self.config.allows_paste(paste));
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
                 Some(paste) => success_json(paste),
@@ -185,32 +185,6 @@ impl PullRouting {
             }
         }
     }
-}
-
-fn sync_allowed(paste: &PasteData, config: &PasteSyncConfig) -> bool {
-    let type_enabled = match paste.paste_type() {
-        PasteType::TEXT => config.enable_sync_text,
-        PasteType::URL => config.enable_sync_url,
-        PasteType::HTML => config.enable_sync_html,
-        PasteType::RTF => config.enable_sync_rtf,
-        PasteType::IMAGE => config.enable_sync_image,
-        PasteType::FILE => config.enable_sync_file,
-        PasteType::COLOR => config.enable_sync_color,
-        _ => true,
-    };
-    if !type_enabled || !config.enabled_sync_file_size_limit {
-        return type_enabled;
-    }
-    let max_file_size = paste
-        .appear_items()
-        .filter_map(|item| match item {
-            PasteItem::Files(files) | PasteItem::Images(files) => Some(files.size),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
-    // Kotlin stores the threshold in MiB and treats equality as over the limit.
-    max_file_size < config.max_sync_file_size.wrapping_mul(1024 * 1024)
 }
 
 /// Keep the newest prefix that fits in the UTF-8 JSON budget. Kotlin always retains the
@@ -241,7 +215,7 @@ mod tests {
     use axum::http::Request;
     use axum::middleware;
     use crosspaste_core::net::fail::FailResponse;
-    use crosspaste_core::paste::{FilesPasteItem, paste_state};
+    use crosspaste_core::paste::{FilesPasteItem, PasteItem, PasteType, paste_state};
     use crosspaste_storage::Database;
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::sync_state;

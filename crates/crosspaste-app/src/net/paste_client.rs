@@ -1,7 +1,7 @@
 //! Port of Kotlin `PasteClient` with its `ClientEncryptPlugin` and `ClientDecryptPlugin`: the
 //! shared HTTP client every client API sends through.
 //!
-//! A request for a [`Target`] with `secure` set has its JSON body encrypted for that peer, and
+//! A request for a [`Target`] with `secure` set has its body encrypted for that peer, and
 //! a successful response decrypted: a JSON one whole, an `application/octet-stream` one record
 //! by record. Pairing v3 requests have no target and are never encrypted.
 //!
@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH};
 use crosspaste_crypto::SecureMessageProcessor;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
@@ -28,6 +29,10 @@ use crate::net::plugin::encrypted_http_body::{
 };
 use crate::net::response::has_content_type;
 use crate::secure::SecureStore;
+
+/// Push responses contain session metadata, an error, or up to 16,384 missing indexes.
+/// Even the longest valid index list fits within this bound.
+const MAX_PUSH_RESPONSE_BYTES: usize = 128 * 1024;
 
 /// Kotlin `HEADER_APP_INSTANCE_ID`: identifies the caller on every request.
 pub const HEADER_APP_INSTANCE_ID: &str = "appInstanceId";
@@ -66,10 +71,25 @@ impl PasteClient {
     pub fn new(app_instance_id: String, secure_store: Arc<SecureStore>) -> Self {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        let default_redirects = reqwest::redirect::Policy::default();
         let client = reqwest::Client::builder()
             .default_headers(headers)
             .timeout(DEFAULT_TIMEOUT)
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                // The peer's endpoint owns the file bytes and session token. A redirect
+                // must not forward either or turn an upload into an apparent success.
+                if attempt.previous().first().is_some_and(|url| {
+                    matches!(
+                        url.path(),
+                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH
+                    )
+                }) {
+                    attempt.stop()
+                } else {
+                    default_redirects.redirect(attempt)
+                }
+            }))
             .build()
             .expect("an HTTP client without TLS always builds");
         Self {
@@ -87,12 +107,70 @@ impl PasteClient {
         url: &str,
         timeout: Duration,
     ) -> ClientApiResult<PasteResponse> {
+        self.post_json(message, target, url, timeout, HeaderMap::new(), None)
+            .await
+    }
+
+    pub async fn post_push_json<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        target: Target<'_>,
+        url: &str,
+        timeout: Duration,
+        headers: HeaderMap,
+    ) -> ClientApiResult<PasteResponse> {
+        self.post_json(
+            message,
+            Some(target),
+            url,
+            timeout,
+            headers,
+            Some(MAX_PUSH_RESPONSE_BYTES),
+        )
+        .await
+    }
+
+    async fn post_json<T: Serialize + ?Sized>(
+        &self,
+        message: &T,
+        target: Option<Target<'_>>,
+        url: &str,
+        timeout: Duration,
+        headers: HeaderMap,
+        response_limit: Option<usize>,
+    ) -> ClientApiResult<PasteResponse> {
         let json = serde_json::to_vec(message).map_err(|e| {
             tracing::error!("request body does not serialize: {e}");
             ClientApiError::UnknownError
         })?;
-        let request = self.client.post(url).timeout(timeout);
-        self.send(request, Some(json), target).await
+        let request = self.client.post(url).headers(headers).timeout(timeout);
+        self.send(
+            request,
+            Some((json, "application/json")),
+            target,
+            response_limit,
+        )
+        .await
+    }
+
+    /// Kotlin `postBinary`. Secure requests still use JSON as their content type.
+    pub async fn post_binary(
+        &self,
+        bytes: Vec<u8>,
+        content_type: &'static str,
+        target: Target<'_>,
+        url: &str,
+        timeout: Duration,
+        headers: HeaderMap,
+    ) -> ClientApiResult<PasteResponse> {
+        let request = self.client.post(url).headers(headers).timeout(timeout);
+        self.send(
+            request,
+            Some((bytes, content_type)),
+            Some(target),
+            Some(MAX_PUSH_RESPONSE_BYTES),
+        )
+        .await
     }
 
     pub async fn get(
@@ -114,14 +192,15 @@ impl PasteClient {
         timeout: Duration,
     ) -> ClientApiResult<PasteResponse> {
         let request = self.client.get(url).headers(headers).timeout(timeout);
-        self.send(request, None, target).await
+        self.send(request, None, target, None).await
     }
 
     async fn send(
         &self,
         mut request: RequestBuilder,
-        json: Option<Vec<u8>>,
+        body: Option<(Vec<u8>, &'static str)>,
         target: Option<Target<'_>>,
+        response_limit: Option<usize>,
     ) -> ClientApiResult<PasteResponse> {
         request = request.header(HEADER_APP_INSTANCE_ID, &self.app_instance_id);
         let mut processor = None;
@@ -132,20 +211,22 @@ impl PasteClient {
                 processor = Some(self.message_processor(target.app_instance_id)?);
             }
         }
-        if let Some(json) = json {
-            let body = match &processor {
-                Some(processor) => processor.encrypt(&json),
-                None => json,
+        if let Some((bytes, content_type)) = body {
+            let (body, content_type) = match &processor {
+                Some(processor) => (processor.encrypt(&bytes), "application/json"),
+                None => (bytes, content_type),
             };
-            request = request.header(CONTENT_TYPE, "application/json").body(body);
+            request = request.header(CONTENT_TYPE, content_type).body(body);
         }
         let response = request.send().await.map_err(classify)?;
         let url = response.url().to_string();
         let status = response.status();
         let headers = response.headers().clone();
-        let body = match processor {
-            Some(processor) if status.is_success() => read_decrypted(response, &processor).await?,
-            _ => response.bytes().await.map_err(classify)?.to_vec(),
+        let processor = processor.filter(|_| status.is_success());
+        let body = match (processor, response_limit) {
+            (Some(processor), limit) => read_decrypted(response, &processor, limit).await?,
+            (None, Some(limit)) => read_bounded(response, limit).await?,
+            (None, None) => response.bytes().await.map_err(classify)?.to_vec(),
         };
         Ok(PasteResponse {
             url,
@@ -172,29 +253,41 @@ impl PasteClient {
 async fn read_decrypted(
     mut response: reqwest::Response,
     processor: &SecureMessageProcessor,
+    response_limit: Option<usize>,
 ) -> ClientApiResult<Vec<u8>> {
     let decrypted = if has_content_type(response.headers(), "application/json") {
-        let mut encrypted = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(classify)? {
-            encrypted.extend_from_slice(&chunk);
-            if encrypted.len() as i64 > MAX_JSON_RESPONSE_CIPHERTEXT_SIZE {
-                return Err(body_error(too_large(
-                    "encrypted JSON response",
-                    MAX_JSON_RESPONSE_CIPHERTEXT_SIZE,
-                )));
-            }
-        }
+        let limit = response_limit.unwrap_or(MAX_JSON_RESPONSE_CIPHERTEXT_SIZE as usize);
+        let encrypted = read_bounded(response, limit).await?;
         decrypt_json_response(processor, &encrypted)
     } else if has_content_type(response.headers(), "application/octet-stream") {
         let mut decoder = ChunkedResponseDecoder::new(processor);
+        if let Some(limit) = response_limit {
+            decoder
+                .push(&read_bounded(response, limit).await?)
+                .map_err(body_error)?;
+            return decoder.finish().map_err(body_error);
+        }
         while let Some(chunk) = response.chunk().await.map_err(classify)? {
             decoder.push(&chunk).map_err(body_error)?;
         }
         decoder.finish()
+    } else if let Some(limit) = response_limit {
+        return read_bounded(response, limit).await;
     } else {
         return Ok(response.bytes().await.map_err(classify)?.to_vec());
     };
     decrypted.map_err(body_error)
+}
+
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> ClientApiResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(classify)? {
+        if chunk.len() > limit - body.len() {
+            return Err(body_error(too_large("HTTP response", limit as i64)));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Kotlin `safeApiCall`: a key mismatch is `DecryptFail`; an oversized or truncated body is an

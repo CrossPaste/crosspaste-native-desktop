@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use crosspaste_core::dto::push::FILE_PUSH_PATH;
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_PREPARE_PATH};
 use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE};
 use crosspaste_core::paste::file_transfer_limits::{MAX_CHUNK_SIZE, MAX_ICON_SIZE};
 use crosspaste_crypto::SecureMessageProcessor;
@@ -31,7 +31,7 @@ const RECORD_LENGTH_SIZE: usize = size_of::<i32>();
 /// The largest encrypted request body a route accepts. Routes with bodies larger than a
 /// control frame are listed here.
 pub fn request_ciphertext_limit(path: &str) -> i64 {
-    let plaintext_limit = if path == "/sync/paste" {
+    let plaintext_limit = if path == PUSH_PREPARE_PATH {
         WS_MAX_PAYLOAD_SIZE
     } else if path == FILE_PUSH_PATH {
         CHUNK_SIZE as i64
