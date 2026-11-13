@@ -2,13 +2,14 @@
 //! on one key is serialized without a lock per key.
 
 use std::hash::{BuildHasher, Hash, RandomState};
+use std::sync::Arc;
 
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 const DEFAULT_STRIPE_COUNT: usize = 32;
 
 pub struct StripedMutex {
-    mutexes: Vec<Mutex<()>>,
+    mutexes: Vec<Arc<Mutex<()>>>,
     hasher: RandomState,
 }
 
@@ -21,20 +22,29 @@ impl Default for StripedMutex {
 impl StripedMutex {
     pub fn new(stripe_count: usize) -> Self {
         Self {
-            mutexes: (0..stripe_count).map(|_| Mutex::new(())).collect(),
+            mutexes: (0..stripe_count)
+                .map(|_| Arc::new(Mutex::new(())))
+                .collect(),
             hasher: RandomState::new(),
         }
     }
 
     pub async fn lock(&self, key: &(impl Hash + ?Sized)) -> MutexGuard<'_, ()> {
+        self.stripe(key).lock().await
+    }
+
+    pub async fn lock_owned(&self, key: &(impl Hash + ?Sized)) -> OwnedMutexGuard<()> {
+        self.stripe(key).clone().lock_owned().await
+    }
+
+    fn stripe(&self, key: &(impl Hash + ?Sized)) -> &Arc<Mutex<()>> {
         let index = self.hasher.hash_one(key) as usize % self.mutexes.len();
-        self.mutexes[index].lock().await
+        &self.mutexes[index]
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 

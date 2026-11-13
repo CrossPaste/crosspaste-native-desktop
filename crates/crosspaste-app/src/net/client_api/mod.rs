@@ -6,6 +6,7 @@
 //! encryption failures itself.
 
 pub mod pairing_v3;
+pub mod pull;
 pub mod sync;
 
 use crosspaste_core::exception::StandardErrorCode;
