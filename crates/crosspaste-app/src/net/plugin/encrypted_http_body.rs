@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use crosspaste_core::dto::push::FILE_PUSH_PATH;
 use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE};
 use crosspaste_core::paste::file_transfer_limits::{MAX_CHUNK_SIZE, MAX_ICON_SIZE};
 use crosspaste_crypto::SecureMessageProcessor;
@@ -32,7 +33,7 @@ const RECORD_LENGTH_SIZE: usize = size_of::<i32>();
 pub fn request_ciphertext_limit(path: &str) -> i64 {
     let plaintext_limit = if path == "/sync/paste" {
         WS_MAX_PAYLOAD_SIZE
-    } else if path == "/sync/file/push" {
+    } else if path == FILE_PUSH_PATH {
         CHUNK_SIZE as i64
     } else if path.starts_with("/sync/icon/push/") {
         MAX_ICON_SIZE
@@ -254,7 +255,7 @@ mod tests {
     fn request_limits_follow_the_route() {
         let limit = |path| request_ciphertext_limit(path) - MAX_CIPHER_OVERHEAD;
         assert_eq!(limit("/sync/paste"), WS_MAX_PAYLOAD_SIZE);
-        assert_eq!(limit("/sync/file/push"), CHUNK_SIZE as i64);
+        assert_eq!(limit(FILE_PUSH_PATH), CHUNK_SIZE as i64);
         assert_eq!(limit("/sync/icon/push/abc"), MAX_ICON_SIZE);
         assert_eq!(limit("/sync/heartbeat/syncInfo"), WS_MAX_FRAME_SIZE);
     }

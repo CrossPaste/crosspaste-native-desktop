@@ -7,7 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
-use crosspaste_core::dto::push::{PushCompleteResponse, headers};
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, PushCompleteResponse, headers};
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
 use crosspaste_core::paste::file_transfer_limits::MAX_SESSION_TOKEN_LENGTH;
@@ -22,7 +22,7 @@ use crate::sync::push_session_manager::PushSessionManager;
 
 pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
     Router::new()
-        .route("/sync/file/push", post(upload_chunk))
+        .route(FILE_PUSH_PATH, post(upload_chunk))
         .route("/sync/paste/push/complete", post(complete))
 }
 
@@ -579,6 +579,10 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
             .await
             .unwrap();
         assert_error(wrong_token, Code::NOT_FOUND_PUSH_SESSION).await;
+        // A full extra block takes the ciphertext beyond the IV and padding allowance.
+        let oversized = f.chunk(&session, 0, vec![0; CHUNK_SIZE + 16]).await;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_error(oversized, Code::INVALID_PARAMETER).await;
         f.desktop
             .dao
             .update_allow_receive(&SyncRuntimeInfo {

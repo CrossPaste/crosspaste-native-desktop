@@ -212,10 +212,11 @@ impl AppModule {
     pub async fn start(&mut self) -> io::Result<u16> {
         if self.push_sweep.is_none() {
             let push_sessions = self.push_sessions.clone();
-            tokio::task::spawn_blocking(move || push_sessions.recover_interrupted())
-                .await
-                .map_err(io::Error::other)?
-                .map_err(io::Error::other)?;
+            match tokio::task::spawn_blocking(move || push_sessions.recover_interrupted()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "Failed to recover interrupted receives"),
+                Err(error) => tracing::warn!(%error, "Push recovery worker failed"),
+            }
         }
         self.sync_manager.start();
         self.paste_pull_trigger.start();
@@ -323,5 +324,48 @@ mod tests {
         app.shutdown().await;
         let error = cancel().await.unwrap_err();
         assert!(error.is_connect(), "{error}");
+    }
+
+    #[tokio::test]
+    async fn starts_when_interrupted_receive_cleanup_fails() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let mut app = AppModule::new(Bootstrap {
+            user_dir: data_dir.path().to_path_buf(),
+            data_dir: data_dir.path().to_path_buf(),
+            app_instance_id: "module-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig {
+                port: 0,
+                ..AppConfig::default()
+            },
+        })
+        .unwrap();
+        let database = Arc::new(Database::open(&data_dir.path().join(DB_NAME)).unwrap());
+        let dao = SqlPasteDao::new(
+            create_app_info("module-test".into()),
+            database.clone(),
+            Arc::new(UserDataPathProvider::new(data_dir.path().to_path_buf())),
+        );
+        let id = dao
+            .create_paste_data(
+                &crosspaste_core::paste::PasteData {
+                    app_instance_id: "phone".into(),
+                    remote: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_startup_cleanup BEFORE UPDATE OF pasteState ON PasteDataEntity
+BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
+            )
+            .unwrap();
+
+        assert_ne!(app.start().await.unwrap(), 0);
+        assert!(dao.get_loading_paste_data(id).unwrap().is_some());
+        app.shutdown().await;
     }
 }

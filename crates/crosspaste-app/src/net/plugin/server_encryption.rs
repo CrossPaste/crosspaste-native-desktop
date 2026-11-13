@@ -17,6 +17,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use crosspaste_core::dto::push::FILE_PUSH_PATH;
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::SecureMessageProcessor;
 use futures_util::StreamExt;
@@ -43,7 +44,7 @@ pub async fn server_encryption(
         .get_message_processor(&app_instance_id)
         .inspect_err(|e| tracing::error!("Encrypt fail for {app_instance_id}: {e}"))
         .ok();
-    let mut request = if request.uri().path() == "/sync/file/push" {
+    let mut request = if request.uri().path() == FILE_PUSH_PATH {
         // The upload route checks the session before receive_body reads or decrypts the
         // chunk. That read applies the same ciphertext cap as limit_request.
         request
