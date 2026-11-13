@@ -180,6 +180,17 @@ impl NetworkInterfaceService {
         selected
     }
 
+    /// Kotlin `SyncInfoAdvertiser.subnetMatchedHostInfo` (also `SyncResolver`'s copy): the
+    /// address(es) the peer at `peer_address` can route back to, which are the interfaces
+    /// discovery uses that share its subnet. Empty when none does (cross-subnet, offline).
+    pub fn subnet_matched_host_info(&self, peer_address: &str) -> Vec<HostInfo> {
+        self.get_current_use_network_interfaces()
+            .iter()
+            .map(NetworkInterfaceInfo::to_host_info)
+            .filter(|host_info| host_info.filter(peer_address))
+            .collect()
+    }
+
     /// Kotlin `advertiseHostInfo`: the address(es) to give a peer that reached us at
     /// `dialed_host`. Normally the selection narrowed to that address; an interface outside
     /// the selection still answers, since the peer just proved it can route there. Nothing

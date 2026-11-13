@@ -75,7 +75,7 @@ impl SyncRuntimeInfo {
 /// left out: it is a local recency stamp refreshed on every merge, so counting it would make
 /// every re-advertisement a change. The prefix counts: it feeds address selection and the
 /// same-subnet checks.
-pub(crate) fn host_info_list_equal(list: &[HostInfo], other: &[HostInfo]) -> bool {
+pub fn host_info_list_equal(list: &[HostInfo], other: &[HostInfo]) -> bool {
     if list.len() != other.len() {
         return false;
     }

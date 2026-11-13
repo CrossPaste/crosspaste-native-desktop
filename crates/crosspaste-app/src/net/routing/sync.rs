@@ -238,12 +238,24 @@ pub(crate) mod test_support {
         );
         let endpoint_info_factory =
             EndpointInfoFactory::new(port_receiver, crate::platform_utils::platform().clone());
+        let network_interface_service = Arc::new(network_interface_service);
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            app_info.clone(),
+            endpoint_info_factory,
+        ));
+        let sync_manager = crate::sync::sync_manager::test_support::sync_manager(
+            &app_info.app_instance_id,
+            dao.clone(),
+            secure_store.clone(),
+            network_interface_service.clone(),
+            sync_info_factory.clone(),
+        );
         let routing = Arc::new(SyncRouting {
-            app_info: app_info.clone(),
-            network_interface_service: Arc::new(network_interface_service),
+            app_info,
+            network_interface_service,
             secure_store,
-            sync_info_factory: Arc::new(SyncInfoFactory::new(app_info, endpoint_info_factory)),
-            sync_manager: Arc::new(SyncManager::new(dao.clone())),
+            sync_info_factory,
+            sync_manager,
         });
         Fixture {
             routing,
