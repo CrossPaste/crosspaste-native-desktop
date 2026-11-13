@@ -98,7 +98,7 @@ pub enum LivePasteReceipt {
 }
 
 pub enum FilePushPrepare {
-    Prepared,
+    Prepared { receipt_bound: bool },
     UnknownPeer,
     ReceiveDisabled,
     AlreadyReceiving,
@@ -165,14 +165,7 @@ AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
         if !may_receive_from(&tx, peer)? {
             return Ok(Vec::new());
         }
-        let cursor = tx
-            .query_row(
-                "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
-                [peer],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let cursor = remote_paste_cursor(&tx, peer)?;
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
         for &id in ids {
@@ -282,14 +275,21 @@ VALUES (?, ?)",
             Some(false) => return Ok(FilePushPrepare::ReceiveDisabled),
             Some(true) => {}
         }
-        if remote_id > 0 && matches!(pending_paste_state(&tx, &peer, remote_id)?, Some(Some(_))) {
+        let pending = if remote_id > 0 {
+            pending_paste_state(&tx, &peer, remote_id)?
+        } else {
+            None
+        };
+        if matches!(pending, Some(Some(_))) {
             return Ok(FilePushPrepare::AlreadyReceiving);
         }
+        let receipt_bound =
+            remote_id > 0 && (pending.is_some() || remote_id > remote_paste_cursor(&tx, &peer)?);
         paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
         paste.paste_state = paste_state::LOADING;
         bind_file_push_paths(paste);
         update_file_path(&tx, paste)?;
-        if remote_id > 0 {
+        if receipt_bound {
             tx.execute(
                 "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId)
 VALUES (?, ?, ?)
@@ -298,15 +298,15 @@ ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.
             )?;
         }
         tx.commit()?;
-        Ok(FilePushPrepare::Prepared)
+        Ok(FilePushPrepare::Prepared { receipt_bound })
     }
 
     /// Publish a fully written file push and settle only its own receipt in one transaction.
-    pub fn complete_file_push(&self, paste: &PasteData, remote_id: i64) -> Result<bool> {
+    pub fn complete_file_push(&self, paste: &PasteData, receipt: Option<i64>) -> Result<bool> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
-        if remote_id > 0
+        if let Some(remote_id) = receipt
             && !tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM PastePendingReceiveEntity
 WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
@@ -324,7 +324,7 @@ WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
             return Ok(false);
         }
         retire_same_hash(&tx, paste, paste.id)?;
-        if remote_id > 0 {
+        if let Some(remote_id) = receipt {
             settle_pull_receipt(&tx, peer, remote_id)?;
         }
         tx.commit()?;
@@ -347,16 +347,30 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         tx.commit()
     }
 
-    /// Find unfinished Rust pushes after a restart while preserving legacy Kotlin rows.
-    pub fn interrupted_file_pushes(&self) -> Result<Vec<PasteData>> {
-        let candidates = self.query_paste_data(
-            "SELECT * FROM PasteDataEntity WHERE remote = 1 AND pasteState = ? AND pasteType IN (?, ?)",
-            params![paste_state::LOADING, PasteType::FILE.code, PasteType::IMAGE.code],
-        )?;
-        Ok(candidates
-            .into_iter()
-            .filter(|paste| !file_push_directories(paste, &self.user_data_path_provider).is_empty())
-            .collect())
+    /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
+    /// schedules file cleanup while leaving their pending receipts available for retry.
+    /// Return the rows whose managed files were created by the Rust push receiver.
+    pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let candidates = tx
+            .prepare("SELECT * FROM PasteDataEntity WHERE remote = 1 AND pasteState = ?")?
+            .query_map([paste_state::LOADING], paste_data_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        let mut rust_pushes = Vec::new();
+        let mut legacy_ids = Vec::new();
+        for paste in candidates {
+            if file_push_directories(&paste, &self.user_data_path_provider).is_empty() {
+                legacy_ids.push(paste.id);
+            } else {
+                rust_pushes.push(paste);
+            }
+        }
+        for ids in legacy_ids.chunks(MARK_DELETE_BATCH_NUM as usize) {
+            mark_deleted_and_queue_tasks(&tx, ids, false)?;
+        }
+        tx.commit()?;
+        Ok(rust_pushes)
     }
 
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
@@ -1027,6 +1041,17 @@ fn receive_permission(conn: &Connection, peer: &str) -> Result<Option<bool>> {
         |row| row.get(0),
     )
     .optional()
+}
+
+fn remote_paste_cursor(conn: &Connection, peer: &str) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
+            [peer],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
 }
 
 fn pending_paste_state(conn: &Connection, peer: &str, id: i64) -> Result<Option<Option<i32>>> {

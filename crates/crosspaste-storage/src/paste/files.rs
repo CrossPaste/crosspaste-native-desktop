@@ -4,7 +4,7 @@
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
 //! Also binds incoming HTTP file pushes to their own managed directories.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
@@ -19,7 +19,7 @@ const PUSH_DIRECTORY: &str = ".crosspaste-push";
 
 pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
     let coordinate = paste.paste_coordinate();
-    let directory = create_paste_relative_path(&coordinate, PUSH_DIRECTORY);
+    let directory = create_paste_relative_path(&coordinate, PUSH_DIRECTORY).replace('\\', "/");
     for (index, item) in paste
         .paste_appear_item
         .iter_mut()
@@ -28,11 +28,10 @@ pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
     {
         if let PasteItem::Files(files) | PasteItem::Images(files) = item {
             files.base_path = None;
-            let directory = Path::new(&directory).join(index.to_string());
             for path in &mut files.relative_path_list {
                 // The push receiver checks the basename against the file tree before binding.
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-                *path = directory.join(name).to_string_lossy().into_owned();
+                *path = format!("{directory}/{index}/{name}");
             }
         }
     }

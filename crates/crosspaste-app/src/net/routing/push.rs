@@ -49,8 +49,9 @@ async fn upload_chunk(
     if routing.sync_manager.get_sync_handler(&peer).is_none() {
         return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
     }
-    let Some((id, token)) = session_headers(request.headers()) else {
-        return fail_response(Code::INVALID_PARAMETER);
+    let (id, token) = match session_headers(request.headers()) {
+        Ok(session) => session,
+        Err(code) => return fail_response(code),
     };
     let Some(index) = request
         .headers()
@@ -60,10 +61,21 @@ async fn upload_chunk(
     else {
         return fail_response(Code::INVALID_PARAMETER);
     };
-    if let Err(code) = routing.push_sessions.check_chunk(id, &peer, token, index) {
-        return fail_response(code);
-    }
     let token = token.to_owned();
+    let check = {
+        let sessions = routing.push_sessions.clone();
+        let peer = peer.clone();
+        let token = token.clone();
+        tokio::task::spawn_blocking(move || sessions.check_chunk(id, &peer, &token, index)).await
+    };
+    match check {
+        Ok(Ok(())) => {}
+        Ok(Err(code)) => return fail_response(code),
+        Err(error) => {
+            tracing::warn!(id, %error, "Push chunk authorization worker failed");
+            return fail_response(Code::UNKNOWN_ERROR);
+        }
+    }
     let body = match receive_body(request).await {
         Ok(body) => body,
         Err(ReceiveError::DecryptFail) => return fail_response(Code::DECRYPT_FAIL),
@@ -101,8 +113,9 @@ async fn complete(
     if !matches_target(&headers, &routing) {
         return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
     }
-    let Some((id, token)) = session_headers(&headers) else {
-        return fail_response(Code::INVALID_PARAMETER);
+    let (id, token) = match session_headers(&headers) {
+        Ok(session) => session,
+        Err(code) => return fail_response(code),
     };
     let token = token.to_owned();
     match tokio::task::spawn_blocking(move || routing.push_sessions.complete(id, &peer, &token))
@@ -123,15 +136,20 @@ fn matches_target(headers: &HeaderMap, routing: &PasteRouting) -> bool {
         .is_some_and(|target| target == routing.app_instance_id.as_str())
 }
 
-fn session_headers(headers: &HeaderMap) -> Option<(i64, &str)> {
+fn session_headers(headers: &HeaderMap) -> Result<(i64, &str), Code> {
     let id = headers
-        .get(headers::PASTE_ID)?
-        .to_str()
-        .ok()?
-        .parse()
-        .ok()?;
-    let token = headers.get(headers::SESSION_TOKEN)?.to_str().ok()?;
-    (!token.is_empty() && token.len() <= MAX_SESSION_TOKEN_LENGTH).then_some((id, token))
+        .get(headers::PASTE_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or(Code::INVALID_PARAMETER)?;
+    let token = headers
+        .get(headers::SESSION_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Code::INVALID_PARAMETER)?;
+    if token.is_empty() || token.len() > MAX_SESSION_TOKEN_LENGTH {
+        return Err(Code::NOT_FOUND_PUSH_SESSION);
+    }
+    Ok((id, token))
 }
 
 #[cfg(test)]
@@ -411,6 +429,11 @@ mod tests {
             .complete(session.paste_id, "bad-token", f.phone.id())
             .await;
         assert_error(response, Code::NOT_FOUND_PUSH_SESSION).await;
+        let oversized_token = "x".repeat(MAX_SESSION_TOKEN_LENGTH + 1);
+        let response = f
+            .complete(session.paste_id, &oversized_token, f.phone.id())
+            .await;
+        assert_error(response, Code::NOT_FOUND_PUSH_SESSION).await;
         let response = f
             .complete(session.paste_id, &session.session_token, "tablet")
             .await;
@@ -519,6 +542,24 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         assert_eq!(fs::read(directory.join("a")).unwrap(), b"abcd");
         assert_eq!(fs::read(removed).unwrap(), b"efg");
         assert_eq!(fs::metadata(empty).unwrap().len(), 0);
+
+        let mut late_paste = paste.clone();
+        late_paste.id -= 1;
+        let late: PushPrepareResponse = f.decode(f.prepare(&late_paste).await).await;
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
+        let mut first_chunk = vec![42; CHUNK_SIZE - 2];
+        first_chunk.extend_from_slice(b"ab");
+        let (first, second) = tokio::join!(
+            f.chunk(&late, 0, first_chunk),
+            f.chunk(&late, 1, b"cdefg".to_vec()),
+        );
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        let late_row = f.dao.get_loaded_paste_data(late.paste_id).unwrap().unwrap();
+        let summary =
+            crosspaste_core::paste::reader::get_text(late_row.paste_appear_item.as_ref().unwrap());
+        assert_eq!(summary, "z-first.bin, a-dir, empty");
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
     }
 
     #[tokio::test]
@@ -527,6 +568,17 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         let bytes = b"image fixture";
         let paste = paste(21, true, [("clip.png", file(bytes.len()))]);
         let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
+        // Even an oversized encrypted body must be refused on the session first.
+        let wrong_token = f
+            .request("sync/file/push", f.phone.id())
+            .header(headers::PASTE_ID, session.paste_id)
+            .header(headers::SESSION_TOKEN, "wrong-token")
+            .header(headers::CHUNK_INDEX, 0)
+            .body(vec![0; CHUNK_SIZE + 64])
+            .send()
+            .await
+            .unwrap();
+        assert_error(wrong_token, Code::NOT_FOUND_PUSH_SESSION).await;
         f.desktop
             .dao
             .update_allow_receive(&SyncRuntimeInfo {
@@ -612,6 +664,13 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
             .dao
             .create_paste_data(&paste, Some(crosspaste_core::paste::paste_state::LOADING))
             .unwrap();
+        f.desktop.database.connection().execute(
+            "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId) VALUES (?, ?, ?)",
+            (f.phone.id(), 19, legacy_id),
+        ).unwrap();
+        let legacy_file = f.file_paths(legacy_id).remove(0);
+        fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        fs::write(&legacy_file, b"old").unwrap();
         let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
         let file = &f.file_paths(session.paste_id)[0];
         assert!(file.exists());
@@ -628,7 +687,26 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
                 .unwrap()
                 .is_none()
         );
-        assert!(f.dao.get_loading_paste_data(legacy_id).unwrap().is_some());
+        assert!(f.dao.get_delete_paste_data(legacy_id).unwrap().is_some());
+        assert_eq!(fs::read(legacy_file).unwrap(), b"old");
+        let tasks: i64 = f
+            .desktop
+            .database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteTaskEntity WHERE pasteDataId = ? AND taskType = ?",
+                (
+                    legacy_id,
+                    crosspaste_storage::task::task_type::DELETE_PASTE_TASK,
+                ),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tasks, 1);
+        assert_eq!(
+            f.dao.reserve_pull_receipts(f.phone.id(), &[19]).unwrap(),
+            [19]
+        );
         assert_eq!(
             f.dao.reserve_pull_receipts(f.phone.id(), &[20]).unwrap(),
             [20]

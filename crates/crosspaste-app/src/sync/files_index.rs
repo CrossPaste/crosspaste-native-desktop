@@ -119,8 +119,7 @@ impl FilesIndex {
     ) -> io::Result<Self> {
         let mut index = Self::default();
         for directory in file_push_directories(paste, paths) {
-            ensure_directory(&directory)?;
-            created_directories.push(directory);
+            ensure_directory(directory, created_directories)?;
         }
         for item in paste.appear_items() {
             let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
@@ -255,11 +254,31 @@ pub fn check_push_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_directory(directory: &Path) -> io::Result<()> {
-    check_push_directory(directory)?;
+fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) -> io::Result<()> {
+    check_push_directory(&directory)?;
     let parent = directory.parent().expect("a push directory has a parent");
-    fs::create_dir_all(parent)?;
-    fs::create_dir(directory)
+    fs::create_dir_all(
+        parent
+            .parent()
+            .expect("a paste ID directory has a date parent"),
+    )?;
+    let new_parent = match fs::create_dir(parent) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error),
+    };
+    let result = fs::create_dir(&directory);
+    // If marker creation failed after creating the ID directory, track the empty
+    // parent for cleanup as long as no preexisting marker was encountered.
+    if result.is_ok()
+        || (new_parent
+            && result
+                .as_ref()
+                .is_err_and(|error| error.kind() != io::ErrorKind::AlreadyExists))
+    {
+        created_directories.push(directory);
+    }
+    result
 }
 
 fn invalid(message: &'static str) -> io::Error {

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::Duration;
 
 use base64::Engine;
@@ -42,10 +42,13 @@ pub struct PushSessionManager {
 
 struct PushSession {
     paste: PasteData,
-    remote_id: i64,
+    receipt: Option<i64>,
     token: String,
     files: FilesIndex,
     directories: Vec<PathBuf>,
+    // Chunks may write concurrently. Finalization and discard take this lock exclusively.
+    transfer: RwLock<()>,
+    chunk_writes: Vec<Mutex<()>>,
     progress: Mutex<Progress>,
     _slot: OwnedSemaphorePermit,
 }
@@ -96,16 +99,16 @@ impl PushSessionManager {
             .map_err(|_| Code::PUSH_SESSION_REJECTED)?;
         validate_file_transfer_metadata(&paste).map_err(|error| rejected(&paste, error))?;
         let remote_id = paste.id;
-        match self
+        let receipt = match self
             .dao
             .prepare_file_push(&mut paste)
             .map_err(|error| rejected(&paste, error))?
         {
-            FilePushPrepare::Prepared => {}
+            FilePushPrepare::Prepared { receipt_bound } => receipt_bound.then_some(remote_id),
             FilePushPrepare::UnknownPeer => return Err(Code::NOT_FOUND_APP_INSTANCE_ID),
             FilePushPrepare::ReceiveDisabled => return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
             FilePushPrepare::AlreadyReceiving => return Err(Code::PUSH_SESSION_REJECTED),
-        }
+        };
 
         let mut created_directories = Vec::new();
         let files = match FilesIndex::prepare(&paste, &self.paths, &mut created_directories) {
@@ -133,10 +136,12 @@ impl PushSessionManager {
             paste.id,
             Arc::new(PushSession {
                 paste,
-                remote_id,
+                receipt,
                 token,
                 files,
                 directories: created_directories,
+                transfer: RwLock::new(()),
+                chunk_writes: (0..chunk_count).map(|_| Mutex::new(())).collect(),
                 progress: Mutex::new(Progress {
                     received: vec![false; chunk_count],
                     remaining: chunk_count,
@@ -159,21 +164,7 @@ impl PushSessionManager {
     ) -> Result<(), Code> {
         let Some(session) = self.authorized_session(id, peer, token)? else {
             let paste = self.completed_on_disk(id, peer, token)?;
-            let total = paste
-                .appear_items()
-                .filter_map(|item| match item {
-                    PasteItem::Files(files) | PasteItem::Images(files) => {
-                        u64::try_from(files.size).ok()
-                    }
-                    _ => None,
-                })
-                .fold(0, u64::saturating_add);
-            let offset =
-                u64::try_from(index).map_err(|_| Code::OUT_RANGE_CHUNK_INDEX)? * CHUNK_SIZE as u64;
-            if offset >= total.max(1) {
-                return Err(Code::OUT_RANGE_CHUNK_INDEX);
-            }
-            return check_length(bytes, (total - offset).min(CHUNK_SIZE as u64) as usize);
+            return check_length(bytes, completed_chunk_size(&paste, index)?);
         };
         let index = index as usize;
         let chunk = session
@@ -181,25 +172,35 @@ impl PushSessionManager {
             .chunks
             .get(index)
             .ok_or(Code::OUT_RANGE_CHUNK_INDEX)?;
-        let mut progress = lock(&session.progress);
-        if progress.state == SessionState::Discarding {
-            return Err(Code::NOT_FOUND_PUSH_SESSION);
-        }
         check_length(bytes, chunk.size)?;
-        if progress.state == SessionState::Complete {
-            return Ok(());
-        }
-        progress.last_activity = Instant::now();
-        if !progress.received[index] {
-            chunk.write(bytes).map_err(|error| {
-                tracing::warn!(id, index, %error, "Failed to write push chunk");
-                Code::UNKNOWN_ERROR
-            })?;
-            progress.received[index] = true;
-            progress.remaining -= 1;
-        }
-        if progress.remaining == 0 {
-            self.finalize(&session, &mut progress)?;
+        let ready = {
+            // A retry of this chunk must observe the first successful write before
+            // deciding whether to write. Other offsets can proceed independently.
+            let _chunk = lock(&session.chunk_writes[index]);
+            let _transfer = session.transfer.read().unwrap_or_else(|e| e.into_inner());
+            let mut progress = lock(&session.progress);
+            match progress.state {
+                SessionState::Discarding => return Err(Code::NOT_FOUND_PUSH_SESSION),
+                SessionState::Complete => return Ok(()),
+                SessionState::Active => {}
+            }
+            if !progress.received[index] {
+                progress.last_activity = Instant::now();
+                drop(progress);
+                chunk.write(bytes).map_err(|error| {
+                    tracing::warn!(id, index, %error, "Failed to write push chunk");
+                    Code::UNKNOWN_ERROR
+                })?;
+                progress = lock(&session.progress);
+                progress.received[index] = true;
+                progress.remaining -= 1;
+            }
+            progress.last_activity = Instant::now();
+            progress.remaining == 0
+        };
+        if ready {
+            let _transfer = session.transfer.write().unwrap_or_else(|e| e.into_inner());
+            self.finalize(&session)?;
         }
         Ok(())
     }
@@ -207,13 +208,17 @@ impl PushSessionManager {
     pub fn check_chunk(&self, id: i64, peer: &str, token: &str, index: i32) -> Result<(), Code> {
         let session = self.authorized_session(id, peer, token)?;
         if let Some(session) = session {
+            if lock(&session.progress).state == SessionState::Discarding {
+                return Err(Code::NOT_FOUND_PUSH_SESSION);
+            }
             session
                 .files
                 .chunks
                 .get(index as usize)
                 .ok_or(Code::OUT_RANGE_CHUNK_INDEX)?;
-        } else if index < 0 {
-            return Err(Code::OUT_RANGE_CHUNK_INDEX);
+        } else {
+            let paste = self.completed_on_disk(id, peer, token)?;
+            completed_chunk_size(&paste, index)?;
         }
         Ok(())
     }
@@ -223,7 +228,7 @@ impl PushSessionManager {
             self.completed_on_disk(id, peer, token)?;
             return Ok(Vec::new());
         };
-        let mut progress = lock(&session.progress);
+        let progress = lock(&session.progress);
         if progress.state == SessionState::Discarding {
             return Err(Code::NOT_FOUND_PUSH_SESSION);
         }
@@ -233,8 +238,10 @@ impl PushSessionManager {
             .enumerate()
             .filter_map(|(index, received)| (!received).then_some(index as i32))
             .collect();
+        drop(progress);
         if missing.is_empty() {
-            self.finalize(&session, &mut progress)?;
+            let _transfer = session.transfer.write().unwrap_or_else(|e| e.into_inner());
+            self.finalize(&session)?;
         }
         Ok(missing)
     }
@@ -278,9 +285,12 @@ impl PushSessionManager {
         Err(Code::NOT_FOUND_PUSH_SESSION)
     }
 
-    fn finalize(&self, session: &PushSession, progress: &mut Progress) -> Result<(), Code> {
-        if progress.state == SessionState::Complete {
-            return Ok(());
+    /// Called with exclusive access to the transfer, after every chunk has landed.
+    fn finalize(&self, session: &PushSession) -> Result<(), Code> {
+        match lock(&session.progress).state {
+            SessionState::Complete => return Ok(()),
+            SessionState::Discarding => return Err(Code::NOT_FOUND_PUSH_SESSION),
+            SessionState::Active => {}
         }
         let id = session.paste.id;
         session
@@ -292,7 +302,7 @@ impl PushSessionManager {
             })?;
         let committed = self
             .dao
-            .complete_file_push(&session.paste, session.remote_id)
+            .complete_file_push(&session.paste, session.receipt)
             .map_err(|error| {
                 tracing::warn!(id, %error, "Failed to commit pushed files");
                 Code::PUSH_COMPLETE_FAIL
@@ -300,7 +310,7 @@ impl PushSessionManager {
         if !committed {
             return Err(Code::NOT_FOUND_PUSH_SESSION);
         }
-        progress.state = SessionState::Complete;
+        lock(&session.progress).state = SessionState::Complete;
         lock(&self.sessions).remove(&id);
         Ok(())
     }
@@ -309,7 +319,7 @@ impl PushSessionManager {
         let mut accepting = self.accepting.write().unwrap_or_else(|e| e.into_inner());
         *lock(&self.interrupted) = self
             .dao
-            .interrupted_file_pushes()?
+            .discard_interrupted_receives()?
             .into_iter()
             .map(|paste| (paste.id, file_push_directories(&paste, &self.paths)))
             .collect();
@@ -331,27 +341,45 @@ impl PushSessionManager {
         self.retry_interrupted_cleanup();
         let sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
         for session in sessions {
+            let transfer = if stopping {
+                session.transfer.write().unwrap_or_else(|e| e.into_inner())
+            } else {
+                match session.transfer.try_write() {
+                    Ok(transfer) => transfer,
+                    Err(TryLockError::Poisoned(error)) => error.into_inner(),
+                    Err(TryLockError::WouldBlock) => continue,
+                }
+            };
             let mut progress = lock(&session.progress);
-            if progress.state == SessionState::Complete
+            if progress.state != SessionState::Active
                 || (!stopping && progress.last_activity.elapsed() < SESSION_TTL)
             {
                 continue;
             }
-            if progress.state == SessionState::Active
-                && progress.remaining == 0
-                && self.finalize(&session, &mut progress).is_ok()
-            {
-                continue;
+            if progress.remaining == 0 {
+                drop(progress);
+                if self.finalize(&session).is_ok() {
+                    continue;
+                }
+                progress = lock(&session.progress);
             }
             progress.state = SessionState::Discarding;
-            if self.discard(session.paste.id, &session.directories) {
-                lock(&self.sessions).remove(&session.paste.id);
+            drop(progress);
+            lock(&self.sessions).remove(&session.paste.id);
+            let id = session.paste.id;
+            let directories = session.directories.clone();
+            drop(transfer);
+            drop(session);
+            if !self.discard(id, &directories) {
+                lock(&self.interrupted).push((id, directories));
             }
         }
     }
 
     fn retry_interrupted_cleanup(&self) {
-        lock(&self.interrupted).retain(|(id, directories)| !self.discard(*id, directories));
+        let mut interrupted = std::mem::take(&mut *lock(&self.interrupted));
+        interrupted.retain(|(id, directories)| !self.discard(*id, directories));
+        lock(&self.interrupted).append(&mut interrupted);
     }
 
     fn discard(&self, id: i64, directories: &[PathBuf]) -> bool {
@@ -379,10 +407,40 @@ fn check_length(bytes: &[u8], expected: usize) -> Result<(), Code> {
     }
 }
 
+fn completed_chunk_size(paste: &PasteData, index: i32) -> Result<usize, Code> {
+    let total = paste
+        .appear_items()
+        .filter_map(|item| match item {
+            PasteItem::Files(files) | PasteItem::Images(files) => u64::try_from(files.size).ok(),
+            _ => None,
+        })
+        .fold(0, u64::saturating_add);
+    let offset = u64::try_from(index).map_err(|_| Code::OUT_RANGE_CHUNK_INDEX)? * CHUNK_SIZE as u64;
+    if offset >= total.max(1) {
+        return Err(Code::OUT_RANGE_CHUNK_INDEX);
+    }
+    Ok((total - offset).min(CHUNK_SIZE as u64) as usize)
+}
+
 fn remove_push_directory(directory: &Path) -> io::Result<()> {
     check_push_directory(directory)?;
     match fs::remove_dir_all(directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = directory
+        .parent()
+        .expect("a push directory has a paste ID parent");
+    match fs::remove_dir(parent) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
         result => result,
     }
 }
@@ -457,9 +515,35 @@ mod tests {
         tokio::time::advance(SESSION_TTL - Duration::from_secs(1)).await;
         sessions.sweep_expired();
         assert!(path.exists());
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_push_cleanup BEFORE DELETE ON PasteDataEntity
+BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
+            )
+            .unwrap();
         tokio::time::advance(Duration::from_secs(1)).await;
         sessions.sweep_expired();
         assert!(!path.exists());
+        assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
+        assert!(
+            !sessions
+                .sessions
+                .lock()
+                .unwrap()
+                .contains_key(&first.paste_id)
+        );
+        assert_eq!(sessions.interrupted.lock().unwrap().len(), 1);
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_push_cleanup")
+            .unwrap();
+        sessions.sweep_expired();
+        assert!(sessions.interrupted.lock().unwrap().is_empty());
+        let id_directory = path.ancestors().nth(3).unwrap();
+        assert!(!id_directory.exists());
         assert!(
             dao.get_no_delete_paste_data(first.paste_id)
                 .unwrap()
