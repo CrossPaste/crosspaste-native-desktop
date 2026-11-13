@@ -1,0 +1,423 @@
+//! Port of Kotlin `GeneralSyncHandler` (with its single-implementation `SyncHandler`
+//! interface): one per known device. It watches the device's stored record and asks the
+//! resolver to act when the record changes in a way that needs it, and polls on the
+//! [`SyncPollingManager`] schedule.
+//!
+//! The pairing, settings, exit, and removal requests come with the device lifecycle.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crosspaste_storage::sync::{SyncRuntimeInfo, host_info_list_equal, sync_state};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::net::sync_api::VersionRelation;
+use crate::sync::sync_event::{ResolveCallback, SyncEvent};
+use crate::sync::sync_polling_manager::SyncPollingManager;
+
+/// Kotlin's `emitEvent`: the sync manager's unbounded event channel.
+pub type EventSender = mpsc::UnboundedSender<SyncEvent>;
+
+/// How long `get_connect_host_address` waits for a resolve to find an address.
+const CONNECT_HOST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the handler's tasks share: everything needed to emit an event with a callback.
+#[derive(Clone)]
+struct Emitter {
+    emit_event: EventSender,
+    version_relation: Arc<watch::Sender<VersionRelation>>,
+    sync_polling_manager: Arc<SyncPollingManager>,
+}
+
+impl Emitter {
+    fn emit(&self, event: SyncEvent) {
+        // Fails only once the manager has stopped, when nothing is resolved any more.
+        let _ = self.emit_event.send(event);
+    }
+
+    fn resolve(&self, sync_runtime_info: SyncRuntimeInfo, callback: ResolveCallback) {
+        self.emit(SyncEvent::Resolve {
+            sync_runtime_info,
+            callback,
+        });
+    }
+
+    /// Kotlin `createCallback`: a manual resolve, which never moves the polling backoff.
+    fn callback(&self, on_complete: Option<oneshot::Sender<()>>) -> ResolveCallback {
+        ResolveCallback::new(self.version_relation.clone(), None, on_complete)
+    }
+
+    /// Kotlin `createPollingCallback`: a failed poll moves the backoff.
+    fn polling_callback(&self) -> ResolveCallback {
+        ResolveCallback::new(
+            self.version_relation.clone(),
+            Some(self.sync_polling_manager.clone()),
+            None,
+        )
+    }
+
+    fn handle_first_value(&self, current: SyncRuntimeInfo) {
+        // The resolver handles every state
+        self.resolve(current, self.callback(None));
+    }
+
+    fn handle_value_change(&self, previous: &SyncRuntimeInfo, current: SyncRuntimeInfo) {
+        if current.port != previous.port {
+            self.resolve(current, self.callback(None));
+            return;
+        }
+
+        // A new connect address only needs a resolve while connected (mDNS advertised a new
+        // address for a live peer). In any other state a resolve here would run on every
+        // write of a failing pass (CONNECTING at the new address, DISCONNECTED at the old)
+        // and loop. The backoff is moved by failed polls only, never by a write, so
+        // discovery writes cannot starve polling either.
+        if current.connect_state == sync_state::CONNECTED
+            && previous.connect_host_address.is_some()
+            && current.connect_host_address.is_some()
+            && previous.connect_host_address != current.connect_host_address
+        {
+            self.resolve(current, self.callback(None));
+            return;
+        }
+
+        if current.connect_state != previous.connect_state {
+            match current.connect_state {
+                // Kotlin also asks mDNS to refresh the device here, and in the three states
+                // below (comes with mDNS). Reconnect at once only after a connection
+                // dropped; a failed attempt (CONNECTING to DISCONNECTED) is retried by
+                // polling, with backoff.
+                sync_state::DISCONNECTED => {
+                    if previous.connect_state == sync_state::CONNECTED {
+                        self.resolve(current, self.callback(None));
+                    }
+                }
+                sync_state::CONNECTED => {
+                    self.sync_polling_manager.reset();
+                    // Verify at once: the peer may have trusted this device on its side
+                    // (`trustSyncInfo` writes CONNECTED) before this device ever sent it
+                    // a heartbeat.
+                    self.resolve(current, self.callback(None));
+                }
+                // CONNECTING: the resolver finishes the pass by itself, and polling picks up
+                // a pass that never finished (an app restart). INCOMPATIBLE, UNMATCHED,
+                // UNVERIFIED: only the mDNS refresh.
+                _ => {}
+            }
+            return;
+        }
+
+        if !host_info_list_equal(&previous.host_info_list, &current.host_info_list)
+            && current.connect_state == sync_state::CONNECTED
+        {
+            self.resolve(current, self.callback(None));
+        }
+    }
+}
+
+pub struct SyncHandler {
+    sync_runtime_info: watch::Sender<SyncRuntimeInfo>,
+    emitter: Emitter,
+    /// The record watcher and the polling loop (Kotlin's handler scope).
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl SyncHandler {
+    /// Starts watching `sync_runtime_info` and polling. Must run inside a tokio runtime.
+    pub fn new(sync_runtime_info: SyncRuntimeInfo, emit_event: EventSender) -> Self {
+        let sync_runtime_info = watch::Sender::new(sync_runtime_info);
+        let emitter = Emitter {
+            emit_event,
+            version_relation: Arc::new(watch::Sender::new(VersionRelation::EqualTo)),
+            sync_polling_manager: Arc::new(SyncPollingManager::new()),
+        };
+
+        let mut receiver = sync_runtime_info.subscribe();
+        let watcher = emitter.clone();
+        let watch_task = tokio::spawn(async move {
+            let mut previous = receiver.borrow_and_update().clone();
+            watcher.handle_first_value(previous.clone());
+            while receiver.changed().await.is_ok() {
+                let current = receiver.borrow_and_update().clone();
+                watcher.handle_value_change(&previous, current.clone());
+                previous = current;
+            }
+        });
+
+        let poller = emitter.clone();
+        let current = sync_runtime_info.subscribe();
+        let poll_task = emitter.sync_polling_manager.start_polling_resolve(move || {
+            let sync_runtime_info = current.borrow().clone();
+            poller.resolve(sync_runtime_info, poller.polling_callback());
+            async {}
+        });
+
+        Self {
+            sync_runtime_info,
+            emitter,
+            tasks: Mutex::new(vec![watch_task, poll_task]),
+        }
+    }
+
+    pub fn current_sync_runtime_info(&self) -> SyncRuntimeInfo {
+        self.sync_runtime_info.borrow().clone()
+    }
+
+    pub fn subscribe_sync_runtime_info(&self) -> watch::Receiver<SyncRuntimeInfo> {
+        self.sync_runtime_info.subscribe()
+    }
+
+    pub fn subscribe_version_relation(&self) -> watch::Receiver<VersionRelation> {
+        self.emitter.version_relation.subscribe()
+    }
+
+    /// A new stored record of the device. An unchanged one is ignored, as a `StateFlow` does.
+    pub fn update_sync_runtime_info(&self, sync_runtime_info: SyncRuntimeInfo) {
+        self.sync_runtime_info.send_if_modified(|current| {
+            let changed = *current != sync_runtime_info;
+            if changed {
+                *current = sync_runtime_info;
+            }
+            changed
+        });
+    }
+
+    /// The address the device is connected on. Without one, resolves first and waits up to
+    /// five seconds for that to find one.
+    pub async fn get_connect_host_address(&self) -> Option<String> {
+        if let Some(address) = self.current_sync_runtime_info().connect_host_address {
+            return Some(address);
+        }
+        let (on_complete, completed) = oneshot::channel();
+        self.emitter.resolve(
+            self.current_sync_runtime_info(),
+            self.emitter.callback(Some(on_complete)),
+        );
+        // Completes when the resolver drops the callback, whatever the outcome
+        let _ = tokio::time::timeout(CONNECT_HOST_TIMEOUT, completed).await;
+        self.current_sync_runtime_info().connect_host_address
+    }
+
+    pub fn force_resolve(&self) {
+        self.emitter.emit(SyncEvent::ForceResolve {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            callback: self.emitter.callback(None),
+        });
+    }
+
+    /// Discovery-driven fast reconnect, for when mDNS sees a paired but disconnected peer
+    /// again: clears the backoff, so polling retries promptly if this attempt races the
+    /// peer's server coming up, then resolves at once.
+    pub fn fast_reconnect(&self) {
+        self.emitter.sync_polling_manager.reset();
+        self.force_resolve();
+    }
+
+    /// Stops watching and polling (Kotlin `cancelScope`). Also done on drop.
+    pub fn cancel_scope(&self) {
+        for task in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
+            task.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_polling_manager(&self) -> &Arc<SyncPollingManager> {
+        &self.emitter.sync_polling_manager
+    }
+}
+
+impl Drop for SyncHandler {
+    fn drop(&mut self) {
+        self.cancel_scope();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::dto::sync::HostInfo;
+
+    use super::*;
+    use crate::sync::test_support::{Device, LOOPBACK, host};
+
+    struct Harness {
+        handler: SyncHandler,
+        events: mpsc::UnboundedReceiver<SyncEvent>,
+        info: SyncRuntimeInfo,
+    }
+
+    impl Harness {
+        async fn new(state: i32, connect_host: Option<&str>) -> Self {
+            let device = Device::new("desktop");
+            let info = device.know_as("phone", 13129, vec![host(LOOPBACK, 1)], state, connect_host);
+            let (sender, events) = mpsc::unbounded_channel();
+            let handler = SyncHandler::new(info.clone(), sender);
+            let mut harness = Self {
+                handler,
+                events,
+                info,
+            };
+            assert_eq!(harness.next().await, "Resolve", "the first value resolves");
+            harness
+        }
+
+        /// The next event's name.
+        async fn next(&mut self) -> &'static str {
+            let event = tokio::time::timeout(Duration::from_secs(5), self.events.recv())
+                .await
+                .expect("an event")
+                .expect("the channel is open");
+            match event {
+                SyncEvent::Resolve { .. } => "Resolve",
+                SyncEvent::ForceResolve { .. } => "ForceResolve",
+            }
+        }
+
+        async fn assert_quiet(&mut self) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(self.events.try_recv().is_err(), "no event expected");
+        }
+
+        fn change(&mut self, change: impl FnOnce(&mut SyncRuntimeInfo)) {
+            change(&mut self.info);
+            self.info.modify_time += 1;
+            self.handler.update_sync_runtime_info(self.info.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_port_resolves() {
+        let mut h = Harness::new(sync_state::DISCONNECTED, None).await;
+        h.change(|info| info.port = 13130);
+        assert_eq!(h.next().await, "Resolve");
+    }
+
+    #[tokio::test]
+    async fn a_new_address_resolves_only_while_connected() {
+        let mut h = Harness::new(sync_state::CONNECTED, Some(LOOPBACK)).await;
+        h.change(|info| info.connect_host_address = Some("10.0.0.2".into()));
+        assert_eq!(h.next().await, "Resolve");
+
+        // A failing pass thrashing the address must not loop
+        let mut h = Harness::new(sync_state::CONNECTING, Some(LOOPBACK)).await;
+        h.change(|info| info.connect_host_address = Some("10.0.0.2".into()));
+        h.assert_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn state_changes() {
+        // Connected: the backoff resets and the connection is verified
+        let mut h = Harness::new(sync_state::CONNECTING, Some(LOOPBACK)).await;
+        h.handler.sync_polling_manager().fail();
+        h.change(|info| info.connect_state = sync_state::CONNECTED);
+        assert_eq!(h.next().await, "Resolve");
+        assert_eq!(h.handler.sync_polling_manager().current_fail_count(), 0);
+
+        // A dropped connection reconnects at once
+        h.change(|info| info.connect_state = sync_state::DISCONNECTED);
+        assert_eq!(h.next().await, "Resolve");
+
+        // A failed attempt waits for polling, and its write does not move the backoff
+        h.change(|info| info.connect_state = sync_state::CONNECTING);
+        h.assert_quiet().await;
+        h.change(|info| info.connect_state = sync_state::DISCONNECTED);
+        h.assert_quiet().await;
+        assert_eq!(h.handler.sync_polling_manager().current_fail_count(), 0);
+
+        for state in [
+            sync_state::UNVERIFIED,
+            sync_state::INCOMPATIBLE,
+            sync_state::UNMATCHED,
+        ] {
+            h.change(|info| info.connect_state = state);
+            h.assert_quiet().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn new_addresses_resolve_only_while_connected() {
+        let new_hosts = vec![HostInfo {
+            network_prefix_length: 24,
+            host_address: "192.168.1.9".into(),
+            last_seen: 2,
+        }];
+        let mut h = Harness::new(sync_state::CONNECTED, Some(LOOPBACK)).await;
+        let hosts = new_hosts.clone();
+        h.change(|info| info.host_info_list = hosts);
+        assert_eq!(h.next().await, "Resolve");
+
+        let mut h = Harness::new(sync_state::DISCONNECTED, None).await;
+        h.change(|info| info.host_info_list = new_hosts);
+        h.assert_quiet().await;
+
+        // Only a recency stamp changed: the same addresses
+        let mut h = Harness::new(sync_state::CONNECTED, Some(LOOPBACK)).await;
+        h.change(|info| info.host_info_list[0].last_seen = 99);
+        h.assert_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_record_is_ignored() {
+        let mut h = Harness::new(sync_state::CONNECTED, Some(LOOPBACK)).await;
+        h.handler.update_sync_runtime_info(h.info.clone());
+        h.assert_quiet().await;
+    }
+
+    #[tokio::test]
+    async fn manual_requests() {
+        let mut h = Harness::new(sync_state::DISCONNECTED, None).await;
+        h.handler.force_resolve();
+        assert_eq!(h.next().await, "ForceResolve");
+
+        h.handler.sync_polling_manager().fail();
+        h.handler.fast_reconnect();
+        assert_eq!(h.next().await, "ForceResolve");
+        assert_eq!(h.handler.sync_polling_manager().current_fail_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_connect_address_waits_for_a_resolve_only_when_unknown() {
+        let h = Harness::new(sync_state::CONNECTED, Some(LOOPBACK)).await;
+        assert_eq!(
+            h.handler.get_connect_host_address().await.as_deref(),
+            Some(LOOPBACK)
+        );
+
+        let mut h = Harness::new(sync_state::DISCONNECTED, None).await;
+        let resolver = async {
+            let event = h.events.recv().await.unwrap();
+            // The resolver found an address, then finished with the event
+            let mut info = h.info.clone();
+            info.connect_host_address = Some(LOOPBACK.into());
+            h.handler.update_sync_runtime_info(info);
+            drop(event);
+        };
+        let (address, ()) = tokio::join!(h.handler.get_connect_host_address(), resolver);
+        assert_eq!(address.as_deref(), Some(LOOPBACK));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polls_carry_the_backoff_and_stop_with_the_handler() {
+        let device = Device::new("desktop");
+        let info = device.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let (sender, mut events) = mpsc::unbounded_channel();
+        let handler = SyncHandler::new(info, sender);
+        events.recv().await.unwrap();
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let SyncEvent::Resolve { callback, .. } = events.recv().await.unwrap() else {
+            panic!("a poll is a Resolve");
+        };
+        callback.mark_poll_failure();
+        assert_eq!(handler.sync_polling_manager().current_fail_count(), 1);
+
+        handler.cancel_scope();
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(events.try_recv().is_err());
+    }
+}

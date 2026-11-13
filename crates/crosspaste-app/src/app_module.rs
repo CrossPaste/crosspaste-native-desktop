@@ -19,6 +19,7 @@ use crate::net::paste_client::PasteClient;
 use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::net::telnet_helper::TelnetHelper;
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
 use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
 use crate::pairing::rate_limiter::PairingRateLimiter;
@@ -28,6 +29,7 @@ use crate::pairing::system_clock;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
+use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use crosspaste_storage::{DB_NAME, Database};
@@ -35,7 +37,8 @@ use crosspaste_storage::{DB_NAME, Database};
 /// The services this run created.
 pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
-    pub sync_client_api: SyncClientApi,
+    pub sync_client_api: Arc<SyncClientApi>,
+    sync_manager: Arc<SyncManager>,
     paste_server: PasteServer,
 }
 
@@ -72,16 +75,29 @@ impl AppModule {
             endpoint_info_factory,
         ));
 
-        // Sync module
-        let sync_manager = Arc::new(SyncManager::new(sync_runtime_info_dao));
-
         // Network module: client
         let paste_client = Arc::new(PasteClient::new(
             app_info.app_instance_id.clone(),
             secure_store.clone(),
         ));
         let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
-        let sync_client_api = SyncClientApi::new(paste_client);
+        let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
+        let telnet_helper = Arc::new(TelnetHelper::new(
+            network_interface_service.clone(),
+            paste_client,
+            sync_info_factory.clone(),
+        ));
+
+        // Sync module
+        let sync_resolver = Arc::new(SyncResolver::new(
+            network_interface_service.clone(),
+            secure_store.clone(),
+            sync_client_api.clone(),
+            sync_info_factory.clone(),
+            sync_runtime_info_dao.clone(),
+            telnet_helper,
+        ));
+        let sync_manager = Arc::new(SyncManager::new(sync_resolver, sync_runtime_info_dao));
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -106,7 +122,7 @@ impl AppModule {
             network_interface_service,
             secure_store: secure_store.clone(),
             sync_info_factory,
-            sync_manager,
+            sync_manager: sync_manager.clone(),
         });
         let paste_server = PasteServer::new(
             bootstrap.config.port,
@@ -121,25 +137,30 @@ impl AppModule {
         Ok(Self {
             pairing_protocol_v3_service,
             sync_client_api,
+            sync_manager,
             paste_server,
         })
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
-    /// paste server, CLI server, mDNS, clean scheduler; only the paste server exists so far.
+    /// paste server, CLI server, mDNS, clean scheduler; only the sync manager and the paste
+    /// server exist so far. The sync manager's first heartbeats that advertise this device's
+    /// address wait for the server's port.
     /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
     /// running without it).
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&self) -> io::Result<u16> {
+        self.sync_manager.start();
         self.paste_server.start().await
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
     /// paste server, CLI server, MCP server, pull trigger, sync manager; only the paste server
-    /// exists so far.
+    /// and the sync manager exist so far.
     pub async fn shutdown(&self) {
         self.paste_server.stop().await;
+        self.sync_manager.stop();
     }
 }
 

@@ -1,7 +1,8 @@
 //! Port of Kotlin `SqlSyncRuntimeInfoDao` (`SyncRuntimeInfoDatabase.sq`). Kotlin serializes
 //! writes with a `Mutex` around each transaction; here the one connection's lock does that.
-//! `getAllSyncRuntimeInfosFlow` is the plain `get_all_sync_runtime_infos` until the UI needs
-//! change notifications.
+//! `getAllSyncRuntimeInfosFlow` is [`SqlSyncRuntimeInfoDao::subscribe`] (which says when the
+//! table changed, as SQLDelight's query flow re-runs on a change) plus a re-read with
+//! `get_all_sync_runtime_infos`.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::platform::Platform;
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
+use tokio::sync::watch;
 
 use super::sync_runtime_info::host_info_list_equal;
 use super::{ConnectInfo, SyncRuntimeInfo, sync_state};
@@ -21,6 +23,8 @@ pub struct SqlSyncRuntimeInfoDao {
     /// Devices whose corrupted `hostInfo` was already logged (Kotlin
     /// `warnedCorruptedHostInfo`), so a bad row warns once per process, not on every read.
     warned_corrupted_host_info: Mutex<HashSet<String>>,
+    /// Bumped after every committed write that changed a row.
+    changes: watch::Sender<u64>,
 }
 
 impl SqlSyncRuntimeInfoDao {
@@ -28,7 +32,18 @@ impl SqlSyncRuntimeInfoDao {
         Self {
             database,
             warned_corrupted_host_info: Mutex::new(HashSet::new()),
+            changes: watch::Sender::new(0),
         }
+    }
+
+    /// Notified after every write that changed a row (the trigger of Kotlin's
+    /// `getAllSyncRuntimeInfosFlow`): re-read the list when it fires.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        self.changes.send_modify(|version| *version += 1);
     }
 
     /// Every known device, newest first.
@@ -103,15 +118,21 @@ WHERE appInstanceId = ?",
         let tx = immediate(&mut conn)?;
         let changed = tx.execute(sql, params)? > 0;
         tx.commit()?;
+        if changed {
+            self.notify_changed();
+        }
         Ok(changed)
     }
 
     pub fn delete_sync_runtime_info(&self, app_instance_id: &str) -> Result<()> {
         // One statement: no transaction needed (Kotlin wraps it in one)
-        self.database.connection().execute(
+        let deleted = self.database.connection().execute(
             "DELETE FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
             [app_instance_id],
         )?;
+        if deleted > 0 {
+            self.notify_changed();
+        }
         Ok(())
     }
 
@@ -259,7 +280,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 ],
             )?;
         }
-        tx.commit()
+        tx.commit()?;
+        self.notify_changed();
+        Ok(())
     }
 
     /// Kotlin `SyncRuntimeInfo.mapper`, over the columns of `SELECT *` in table order. The
@@ -480,6 +503,35 @@ VALUES (?, '1.0.0', 'testUser', 'device-corrupt', 'CorruptDevice', 'TestOS', 'x6
         changed.app_info.app_version = "2.0.0".into();
         dao.insert_or_update_sync_info(&changed, None).unwrap();
         assert_eq!(stored(&dao).app_version, "2.0.0");
+    }
+
+    #[test]
+    fn subscribers_hear_of_writes_that_change_a_row() {
+        let dao = dao();
+        let mut changes = dao.subscribe();
+        let missing = SyncRuntimeInfo::from_sync_info(&sync_info());
+        dao.update_connect_info(&missing).unwrap();
+        assert!(!changes.has_changed().unwrap(), "no row, no change");
+
+        dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        dao.insert_or_update_sync_info(&sync_info(), None).unwrap();
+        assert!(
+            !changes.has_changed().unwrap(),
+            "the same info writes nothing"
+        );
+
+        dao.update_connect_info(&stored(&dao)).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+
+        dao.delete_sync_runtime_info(ID).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
+        dao.delete_sync_runtime_info(ID).unwrap();
+        assert!(!changes.has_changed().unwrap());
     }
 
     #[test]

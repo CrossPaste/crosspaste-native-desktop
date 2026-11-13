@@ -68,8 +68,17 @@ pub(crate) fn request_unit(sent: ClientApiResult<PasteResponse>) -> ClientApiRes
     check_response(sent).map(drop)
 }
 
-fn check_response(sent: ClientApiResult<PasteResponse>) -> ClientApiResult<PasteResponse> {
-    let response = sent?;
+/// Kotlin `request`'s status handling: a 200 response, else the peer's failure. A transport
+/// failure is logged here, as Kotlin's `safeApiCall` does (`PasteClient` itself, like Kotlin's,
+/// leaves that to the caller).
+pub(crate) fn check_response(
+    sent: ClientApiResult<PasteResponse>,
+) -> ClientApiResult<PasteResponse> {
+    let response = sent.inspect_err(|error| match error {
+        ClientApiError::RequestTimeout => tracing::warn!("request timeout"),
+        ClientApiError::Failure(_) => {}
+        error => tracing::error!("request error: {error:?}"),
+    })?;
     tracing::debug!("response status: {} {}", response.url, response.status);
     match response.status {
         StatusCode::OK => Ok(response),
@@ -89,16 +98,15 @@ fn check_response(sent: ClientApiResult<PasteResponse>) -> ClientApiResult<Paste
     }
 }
 
-/// Kotlin `safeApiCall`'s exception mapping.
+/// Kotlin `safeApiCall`'s exception mapping. Logged at debug only: a probe such as telnet
+/// expects failures, and the request helpers log the outcome themselves.
 pub(crate) fn classify(error: reqwest::Error) -> ClientApiError {
+    tracing::debug!("request failed: {}", error_chain(&error));
     if error.is_timeout() {
-        tracing::warn!("request timeout: {}", error_chain(&error));
         ClientApiError::RequestTimeout
     } else if error.is_connect() {
-        tracing::error!("request error: {}", error_chain(&error));
         ClientApiError::ConnectionRefused
     } else {
-        tracing::error!("request error: {}", error_chain(&error));
         ClientApiError::UnknownError
     }
 }

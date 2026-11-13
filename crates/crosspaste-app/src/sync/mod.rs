@@ -1,3 +1,10 @@
 //! The sync engine: ports of `app/.../sync/*` in crosspaste-desktop.
 
+pub mod sync_event;
+pub mod sync_handler;
 pub mod sync_manager;
+pub mod sync_polling_manager;
+pub mod sync_resolver;
+
+#[cfg(test)]
+pub(crate) mod test_support;
