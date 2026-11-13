@@ -16,6 +16,7 @@ use crate::net::client_api::pairing_v3::PairingV3ClientApi;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
+use crate::net::routing::pull::PullRouting;
 use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_info_factory::SyncInfoFactory;
@@ -26,10 +27,13 @@ use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
+use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use crosspaste_storage::{DB_NAME, Database};
@@ -46,14 +50,20 @@ impl AppModule {
     /// Fails only when the database cannot be opened, created, or migrated.
     pub fn new(bootstrap: Bootstrap) -> Result<Self, crosspaste_storage::Error> {
         let clock = system_clock();
+        let app_info = create_app_info(bootstrap.app_instance_id);
 
         // SQL module
         let database = Arc::new(Database::open(&bootstrap.data_dir.join(DB_NAME))?);
         let sync_runtime_info_dao = Arc::new(SqlSyncRuntimeInfoDao::new(database.clone()));
+        let user_data_path_provider = Arc::new(UserDataPathProvider::new(paths::storage_root(
+            &bootstrap.user_dir,
+            &bootstrap.config,
+        )));
+        let paste_dao =
+            SqlPasteDao::new(app_info.clone(), database.clone(), user_data_path_provider);
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
         // paste server; here the server publishes it on this channel once it listens.
-        let app_info = create_app_info(bootstrap.app_instance_id);
         let (server_port, server_port_receiver) = tokio::sync::watch::channel(0);
         let endpoint_info_factory =
             EndpointInfoFactory::new(server_port_receiver, platform().clone());
@@ -117,6 +127,12 @@ impl AppModule {
         ));
 
         // Network module: server
+        let pull_routing = Arc::new(PullRouting {
+            app_instance_id: app_info.app_instance_id.clone(),
+            paste_dao,
+            sync_manager: sync_manager.clone(),
+            config: bootstrap.config.paste_sync,
+        });
         let sync_routing = Arc::new(SyncRouting {
             app_info,
             network_interface_service,
@@ -130,6 +146,7 @@ impl AppModule {
                 pairing_protocol_v3_service.clone(),
                 secure_store,
                 sync_routing,
+                pull_routing,
             ),
             server_port,
         );
@@ -206,6 +223,18 @@ mod tests {
                 .send()
         };
         assert_eq!(cancel().await.unwrap().status(), 200);
+
+        let pull = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!(
+                "http://127.0.0.1:{port}/pull/pasteBatchById?afterId=0"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pull.status(), 400);
 
         app.shutdown().await;
         let error = cancel().await.unwrap_err();

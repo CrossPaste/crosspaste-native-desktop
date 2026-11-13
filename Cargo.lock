@@ -265,6 +265,7 @@ dependencies = [
  "crosspaste-crypto",
  "crosspaste-platform",
  "crosspaste-storage",
+ "form_urlencoded",
  "futures-util",
  "if-addrs",
  "reqwest",

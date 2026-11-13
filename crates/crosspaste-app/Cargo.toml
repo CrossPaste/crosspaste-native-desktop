@@ -18,6 +18,7 @@ crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
+form_urlencoded = "1"
 # Streams the encrypted records of a binary response (already in the tree through axum).
 futures-util = { version = "0.3", default-features = false }
 # This machine's interface addresses (also what mdns-sd uses). `link-local` keeps 169.254.x.x
