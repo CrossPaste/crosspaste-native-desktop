@@ -310,6 +310,7 @@ ORDER BY id DESC LIMIT ?3",
     }
 
     /// The newest local, loaded pastes with an id strictly above the peer's receipt cursor.
+    /// Older rows beyond this recent window are outside the reconnect pull.
     pub fn get_recent_paste_data_after_id(
         &self,
         after_id: i64,

@@ -127,12 +127,12 @@ impl AppModule {
         ));
 
         // Network module: server
-        let pull_routing = Arc::new(PullRouting {
-            app_instance_id: app_info.app_instance_id.clone(),
+        let pull_routing = Arc::new(PullRouting::new(
+            app_info.app_instance_id.clone(),
             paste_dao,
-            sync_manager: sync_manager.clone(),
-            config: bootstrap.config.paste_sync,
-        });
+            sync_manager.clone(),
+            bootstrap.config.paste_sync,
+        ));
         let sync_routing = Arc::new(SyncRouting {
             app_info,
             network_interface_service,
@@ -185,6 +185,8 @@ impl AppModule {
 mod tests {
     use std::path::PathBuf;
 
+    use crosspaste_core::exception::StandardErrorCode;
+    use crosspaste_core::net::fail::FailResponse;
     use crosspaste_crypto::SecureKeyPair;
 
     use crate::config::AppConfig;
@@ -235,6 +237,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pull.status(), 400);
+        assert_eq!(
+            pull.json::<FailResponse>().await.unwrap().error_code,
+            StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID.code(),
+        );
 
         app.shutdown().await;
         let error = cancel().await.unwrap_err();

@@ -22,10 +22,11 @@ const DEFAULT_BATCH_LIMIT: i64 = 10;
 const MAX_BATCH_LIMIT: i64 = 50;
 
 pub struct PullRouting {
-    pub app_instance_id: String,
-    pub paste_dao: SqlPasteDao,
-    pub sync_manager: Arc<SyncManager>,
-    pub config: PasteSyncConfig,
+    app_instance_id: String,
+    paste_dao: SqlPasteDao,
+    sync_manager: Arc<SyncManager>,
+    config: PasteSyncConfig,
+    batch_byte_budget: usize,
 }
 
 pub fn pull_routing(routing: Arc<PullRouting>) -> Router {
@@ -134,6 +135,21 @@ async fn serve(routing: Arc<PullRouting>, window: PullWindow) -> Response {
 }
 
 impl PullRouting {
+    pub fn new(
+        app_instance_id: String,
+        paste_dao: SqlPasteDao,
+        sync_manager: Arc<SyncManager>,
+        config: PasteSyncConfig,
+    ) -> Self {
+        Self {
+            app_instance_id,
+            paste_dao,
+            sync_manager,
+            config,
+            batch_byte_budget: MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize,
+        }
+    }
+
     fn respond(&self, window: PullWindow) -> Response {
         let pastes = match window {
             PullWindow::Latest => self.paste_dao.get_recent_paste_data(None, 1),
@@ -161,7 +177,7 @@ impl PullRouting {
                 None => fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_DATA),
             };
         }
-        match encode_batch(allowed, MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize) {
+        match encode_batch(allowed, self.batch_byte_budget) {
             Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
             Err(error) => {
                 tracing::error!("Failed to encode paste batch: {error}");
@@ -248,6 +264,10 @@ mod tests {
 
     impl Fixture {
         async fn new(config: PasteSyncConfig) -> Self {
+            Self::with_batch_byte_budget(config, MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize).await
+        }
+
+        async fn with_batch_byte_budget(config: PasteSyncConfig, batch_byte_budget: usize) -> Self {
             let desktop = Device::new(LOCAL);
             desktop.know_as(CALLER, 1, Vec::new(), sync_state::DISCONNECTED, None);
             let manager = desktop.sync_manager();
@@ -262,6 +282,7 @@ mod tests {
                 ),
                 sync_manager: manager,
                 config,
+                batch_byte_budget,
             });
             let router = pull_routing(routing.clone()).layer(middleware::from_fn_with_state(
                 desktop.secure_store.clone(),
@@ -461,6 +482,10 @@ mod tests {
                 StandardErrorCode::SYNC_NOT_ALLOW_SEND_BY_USER,
             );
         }
+        assert_failure(
+            f.get("/pull/pasteBatchById?afterId=invalid").await,
+            StandardErrorCode::SYNC_NOT_ALLOW_SEND_BY_USER,
+        );
     }
 
     #[tokio::test]
@@ -497,13 +522,6 @@ mod tests {
             .paste_items
             .push(PasteItem::Images(file(1024 * 1024)));
         f.insert(large.clone());
-        assert!(sync_allowed(
-            &large,
-            &PasteSyncConfig {
-                enabled_sync_file_size_limit: false,
-                ..f.routing.config.clone()
-            }
-        ));
 
         assert_eq!(
             f.batch("/pull/pasteBatchById?afterId=0").await,
@@ -519,6 +537,18 @@ mod tests {
             f.get("/pull/paste").await,
             StandardErrorCode::SYNC_PASTE_NOT_FOUND_DATA,
         );
+
+        let unlimited = Fixture::new(PasteSyncConfig {
+            enabled_sync_file_size_limit: false,
+            ..f.routing.config.clone()
+        })
+        .await;
+        let large_id = unlimited.insert(large);
+        assert_eq!(
+            unlimited.batch("/pull/pasteBatchById?afterId=0").await,
+            [large_id]
+        );
+        assert_eq!(unlimited.batch("/pull/pasteBatch").await, [large_id]);
     }
 
     #[test]
@@ -536,6 +566,23 @@ mod tests {
         );
         assert_eq!(encode_batch(pastes.iter(), 2).unwrap(), first);
         assert_eq!(encode_batch(pastes[..0].iter(), 2).unwrap(), b"[]");
+    }
+
+    #[tokio::test]
+    async fn both_batch_routes_trim_to_the_same_byte_budget() {
+        let f = Fixture::with_batch_byte_budget(PasteSyncConfig::default(), 512).await;
+        f.insert(paste("old enough to fit on its own"));
+        f.insert(paste(&"大".repeat(200)));
+        let newest = f.insert(paste("newest"));
+
+        for path in ["/pull/pasteBatchById?afterId=0", "/pull/pasteBatch"] {
+            let (status, body) = f.get(path).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.len() <= 512);
+            let pastes: Vec<PasteData> = serde_json::from_slice(&body).unwrap();
+            assert_eq!(pastes.len(), 1);
+            assert_eq!(pastes[0].id, newest);
+        }
     }
 
     #[tokio::test]
