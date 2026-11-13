@@ -2,8 +2,7 @@
 //! `PasteData.clear` (`PasteDataExt.kt`), `PasteCollection.clear` (`PasteCollectionExt.kt`),
 //! `PasteItem.clear` and `UrlPasteItem.clearRenderingFiles` (`PasteItemExt.kt`), and
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
-//! Binding items to a coordinate and the rendering-path lookups for display come with sync and
-//! the UI.
+//! Also binds incoming HTTP file pushes to their own managed directories.
 
 use std::path::PathBuf;
 
@@ -16,6 +15,103 @@ use crate::path::{
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
+const PUSH_DIRECTORY: &str = ".crosspaste-push";
+
+pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
+    let coordinate = paste.paste_coordinate();
+    let directory = create_paste_relative_path(&coordinate, PUSH_DIRECTORY).replace('\\', "/");
+    for (index, item) in paste
+        .paste_appear_item
+        .iter_mut()
+        .chain(&mut paste.paste_collection.paste_items)
+        .enumerate()
+    {
+        if let PasteItem::Files(files) | PasteItem::Images(files) = item {
+            files.base_path = None;
+            for path in &mut files.relative_path_list {
+                // The push receiver checks the basename against the file tree before binding.
+                let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+                *path = format!("{directory}/{index}/{name}");
+            }
+        }
+    }
+}
+
+/// The per-paste directories owned by the Rust HTTP push receiver. A bound path carries
+/// the marker so recovery can distinguish these rows from Kotlin's unfinished transfers.
+pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider) -> Vec<PathBuf> {
+    let id = paste.id.to_string();
+    let mut directories = Vec::new();
+    for item in paste.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        if files.base_path.is_some() {
+            continue;
+        }
+        for path in &files.relative_path_list {
+            let segments = stored_path_segments(path);
+            let [peer, date, local_id, PUSH_DIRECTORY, item_index, _] = segments.as_slice() else {
+                continue;
+            };
+            if *peer != paste.app_instance_id
+                || !safe_storage_component(peer)
+                || *local_id != id
+                || date.len() != 10
+                || !date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                || item_index.parse::<usize>().is_err()
+            {
+                continue;
+            }
+            let directory = provider
+                .resolve(app_file_type(item))
+                .join(peer)
+                .join(date)
+                .join(local_id)
+                .join(PUSH_DIRECTORY);
+            if !directories.contains(&directory) {
+                directories.push(directory);
+            }
+        }
+    }
+    directories
+}
+
+/// Kotlin `validateStorageComponent` for names placed under managed storage.
+pub fn safe_storage_component(value: &str) -> bool {
+    let safe = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && !value
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_ascii_control());
+    #[cfg(windows)]
+    {
+        let stem = value
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|port| {
+                matches!(
+                    port,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        safe && !reserved
+            && !value.ends_with(['.', ' '])
+            && !value.contains(['<', '>', '"', '|', '?', '*'])
+    }
+    #[cfg(not(windows))]
+    safe
+}
 
 /// Kotlin `PasteData.clear`: deletes every file the paste owns in managed storage. Files under
 /// a `basePath` belong to the user and stay, and nothing outside the managed roots is deleted

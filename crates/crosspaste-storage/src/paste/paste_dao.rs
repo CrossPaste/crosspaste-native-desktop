@@ -7,7 +7,7 @@
 //! (`deletePasteData`). Marking queues delete tasks in the same transaction; Kotlin submits
 //! them to the task executor, and until that is ported they return the task ids. Still in
 //! Kotlin only:
-//! - binding pending file receives, export, and `getPasteResourceInfo`.
+//! - export and `getPasteResourceInfo`.
 //!
 //! The `Flow` variants (`getPasteDataFlow`, `searchPasteDataFlow`,
 //! `getNoDeletePasteDataFlow`) are plain queries until the UI needs change notifications.
@@ -24,7 +24,7 @@ use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
-use super::files::clear_paste_data;
+use super::files::{bind_file_push_paths, clear_paste_data, file_push_directories};
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
@@ -97,6 +97,13 @@ pub enum LivePasteReceipt {
     ReceiveDisabled,
 }
 
+pub enum FilePushPrepare {
+    Prepared { receipt_bound: bool },
+    UnknownPeer,
+    ReceiveDisabled,
+    AlreadyReceiving,
+}
+
 impl SqlPasteDao {
     pub fn new(
         app_info: AppInfo,
@@ -158,14 +165,7 @@ AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
         if !may_receive_from(&tx, peer)? {
             return Ok(Vec::new());
         }
-        let cursor = tx
-            .query_row(
-                "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
-                [peer],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let cursor = remote_paste_cursor(&tx, peer)?;
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
         for &id in ids {
@@ -220,14 +220,7 @@ VALUES (?, ?)",
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
-        match tx
-            .query_row(
-                "SELECT allowReceive FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
-                [peer],
-                |row| row.get::<_, bool>(0),
-            )
-            .optional()?
-        {
+        match receive_permission(&tx, peer)? {
             None => return Ok(LivePasteReceipt::UnknownPeer),
             Some(false) => return Ok(LivePasteReceipt::ReceiveDisabled),
             Some(true) => {}
@@ -261,13 +254,7 @@ VALUES (?, ?)",
 
         if keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
-            if !paste.hash.is_empty() {
-                let matches =
-                    same_hash_paste_data_ids(&tx, &paste.hash, paste.paste_type, local_id)?;
-                if !matches.is_empty() {
-                    mark_deleted_and_queue_tasks(&tx, &matches, false)?;
-                }
-            }
+            retire_same_hash(&tx, paste, local_id)?;
         }
         if paste.id > 0 {
             settle_pull_receipt(&tx, peer, paste.id)?;
@@ -276,23 +263,120 @@ VALUES (?, ?)",
         Ok(LivePasteReceipt::Accepted)
     }
 
+    /// Reserve the remote ID and bind it to the new loading row before allocating files.
+    /// The caller validates all remote paths before calling this method.
+    pub fn prepare_file_push(&self, paste: &mut PasteData) -> Result<FilePushPrepare> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let peer = paste.app_instance_id.clone();
+        let remote_id = paste.id;
+        match receive_permission(&tx, &peer)? {
+            None => return Ok(FilePushPrepare::UnknownPeer),
+            Some(false) => return Ok(FilePushPrepare::ReceiveDisabled),
+            Some(true) => {}
+        }
+        let pending = if remote_id > 0 {
+            pending_paste_state(&tx, &peer, remote_id)?
+        } else {
+            None
+        };
+        if matches!(pending, Some(Some(_))) {
+            return Ok(FilePushPrepare::AlreadyReceiving);
+        }
+        let receipt_bound =
+            remote_id > 0 && (pending.is_some() || remote_id > remote_paste_cursor(&tx, &peer)?);
+        paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
+        paste.paste_state = paste_state::LOADING;
+        bind_file_push_paths(paste);
+        update_file_path(&tx, paste)?;
+        if receipt_bound {
+            tx.execute(
+                "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId)
+VALUES (?, ?, ?)
+ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.localPasteId",
+                params![peer, remote_id, paste.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(FilePushPrepare::Prepared { receipt_bound })
+    }
+
+    /// Publish a fully written file push and settle only its own receipt in one transaction.
+    pub fn complete_file_push(&self, paste: &PasteData, receipt: Option<i64>) -> Result<bool> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let peer = &paste.app_instance_id;
+        if let Some(remote_id) = receipt
+            && !tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM PastePendingReceiveEntity
+WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
+                params![peer, remote_id, paste.id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(false);
+        }
+        if tx.execute(
+            "UPDATE PasteDataEntity SET pasteState = 1 WHERE id = ? AND appInstanceId = ? AND pasteState = 0",
+            params![paste.id, peer],
+        )? != 1
+        {
+            return Ok(false);
+        }
+        retire_same_hash(&tx, paste, paste.id)?;
+        if let Some(remote_id) = receipt {
+            settle_pull_receipt(&tx, peer, remote_id)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Release a failed landing row and leave any numbered receipt available for retry.
+    pub fn discard_file_push(&self, id: i64) -> Result<()> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute(
+            "UPDATE PastePendingReceiveEntity SET localPasteId = NULL WHERE localPasteId = ?1
+AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM PasteDataEntity WHERE id = ? AND pasteState = 0",
+            [id],
+        )?;
+        tx.commit()
+    }
+
+    /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
+    /// schedules file cleanup while leaving their pending receipts available for retry.
+    /// Return the rows whose managed files were created by the Rust push receiver.
+    pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let candidates = tx
+            .prepare("SELECT * FROM PasteDataEntity WHERE remote = 1 AND pasteState = ?")?
+            .query_map([paste_state::LOADING], paste_data_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        let mut rust_pushes = Vec::new();
+        let mut legacy_ids = Vec::new();
+        for paste in candidates {
+            if file_push_directories(&paste, &self.user_data_path_provider).is_empty() {
+                legacy_ids.push(paste.id);
+            } else {
+                rust_pushes.push(paste);
+            }
+        }
+        for ids in legacy_ids.chunks(MARK_DELETE_BATCH_NUM as usize) {
+            mark_deleted_and_queue_tasks(&tx, ids, false)?;
+        }
+        tx.commit()?;
+        Ok(rust_pushes)
+    }
+
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
     /// files moved, by id.
     pub fn update_file_path(&self, paste_data: &PasteData) -> Result<()> {
-        self.database.connection().execute(
-            "UPDATE PasteDataEntity
-SET pasteAppearItem = :pasteAppearItem,
-    pasteCollection = :pasteCollection,
-    pasteSearchContent = :pasteSearchContent
-WHERE id = :id",
-            rusqlite::named_params! {
-                ":pasteAppearItem": paste_data.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
-                ":pasteCollection": paste_data.paste_collection.to_stored_json(),
-                ":pasteSearchContent": search_content(paste_data),
-                ":id": paste_data.id,
-            },
-        )?;
-        Ok(())
+        update_file_path(&self.database.connection(), paste_data)
     }
 
     /// Replaces the appear item and the collection of a loaded row in one guarded statement.
@@ -890,6 +974,16 @@ WHERE hash = :hash AND
         .collect()
 }
 
+fn retire_same_hash(conn: &Connection, paste: &PasteData, local_id: i64) -> Result<()> {
+    if !paste.hash.is_empty() {
+        let matches = same_hash_paste_data_ids(conn, &paste.hash, paste.paste_type, local_id)?;
+        if !matches.is_empty() {
+            mark_deleted_and_queue_tasks(conn, &matches, false)?;
+        }
+    }
+    Ok(())
+}
+
 fn mark_deleted_and_queue_tasks(
     conn: &Connection,
     ids: &[i64],
@@ -938,6 +1032,26 @@ fn may_receive_from(conn: &Connection, peer: &str) -> Result<bool> {
         [peer],
         |row| row.get(0),
     )
+}
+
+fn receive_permission(conn: &Connection, peer: &str) -> Result<Option<bool>> {
+    conn.query_row(
+        "SELECT allowReceive FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
+        [peer],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn remote_paste_cursor(conn: &Connection, peer: &str) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
+            [peer],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
 }
 
 fn pending_paste_state(conn: &Connection, peer: &str, id: i64) -> Result<Option<Option<i32>>> {
@@ -992,6 +1106,23 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ],
     )?;
     Ok(conn.last_insert_rowid())
+}
+
+fn update_file_path(conn: &Connection, paste: &PasteData) -> Result<()> {
+    conn.execute(
+        "UPDATE PasteDataEntity SET pasteAppearItem = ?1, pasteCollection = ?2,
+pasteSearchContent = ?3 WHERE id = ?4",
+        params![
+            paste
+                .paste_appear_item
+                .as_ref()
+                .map(PasteItem::to_stored_json),
+            paste.paste_collection.to_stored_json(),
+            search_content(paste),
+            paste.id,
+        ],
+    )?;
+    Ok(())
 }
 
 /// The search text a new or moved row gets: the source app and the appear item's words.

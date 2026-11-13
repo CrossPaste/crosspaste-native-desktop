@@ -18,11 +18,13 @@ use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_response,
 };
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::sync_manager::SyncManager;
 
 pub struct PasteRouting {
-    app_instance_id: String,
-    sync_manager: Arc<SyncManager>,
+    pub(super) app_instance_id: String,
+    pub(super) sync_manager: Arc<SyncManager>,
+    pub(super) push_sessions: Arc<PushSessionManager>,
     paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
 }
@@ -33,11 +35,13 @@ impl PasteRouting {
         sync_manager: Arc<SyncManager>,
         paste_dao: Arc<SqlPasteDao>,
         max_non_file_paste_size: i64,
+        push_sessions: Arc<PushSessionManager>,
     ) -> Self {
         Self {
             app_instance_id,
             sync_manager,
             paste_dao,
+            push_sessions,
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
         }
     }
@@ -46,6 +50,7 @@ impl PasteRouting {
 pub fn paste_routing(routing: Arc<PasteRouting>) -> Router {
     Router::new()
         .route("/sync/paste", post(sync_paste))
+        .merge(super::push::push_routes())
         .with_state(routing)
 }
 
@@ -89,14 +94,6 @@ async fn sync_paste(
     let Some(mut paste) = receive_json::<PasteData>(&headers, &body) else {
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
-    if push_mode {
-        // File preparation requires the chunk session and file storage implementation.
-        return fail_response(if paste.is_file_type() {
-            StandardErrorCode::PUSH_SESSION_REJECTED
-        } else {
-            StandardErrorCode::PUSH_NOT_FILE_TYPE
-        });
-    }
     if paste.app_instance_id != peer {
         tracing::warn!(
             peer,
@@ -105,6 +102,9 @@ async fn sync_paste(
     }
     paste.app_instance_id = peer.clone();
     paste.remote = true;
+    if push_mode {
+        return super::push::prepare(routing.push_sessions.clone(), paste).await;
+    }
     let disposition = classify(&paste, routing.max_non_file_bytes);
     if disposition == PasteDisposition::NeedsDownload {
         return fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_RESOURCE);
@@ -163,6 +163,27 @@ mod tests {
             device.database.clone(),
             Arc::new(UserDataPathProvider::new("unused".into())),
         ))
+    }
+
+    fn live_routes(
+        device: &Device,
+        manager: Arc<SyncManager>,
+        store: Arc<SqlPasteDao>,
+        limit: i64,
+    ) -> Router {
+        let paths = Arc::new(UserDataPathProvider::new("unused".into()));
+        let sessions = Arc::new(PushSessionManager::new(
+            store.clone(),
+            paths,
+            device.secure_store.secure_key_pair().clone(),
+        ));
+        paste_routing(Arc::new(PasteRouting::new(
+            device.id().into(),
+            manager,
+            store,
+            limit,
+            sessions,
+        )))
     }
 
     fn text(id: i64, value: &str) -> PasteData {
@@ -337,12 +358,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         manager.start();
         wait_until(|| manager.get_sync_handler("phone").is_some()).await;
         let store = dao(&desktop);
-        let router = paste_routing(Arc::new(PasteRouting::new(
-            desktop.id().into(),
-            manager.clone(),
-            store.clone(),
-            8,
-        )));
+        let router = live_routes(&desktop, manager.clone(), store.clone(), 8);
         let request = |paste: &PasteData| {
             Request::post("/sync/paste")
                 .header(HEADER_APP_INSTANCE_ID, "phone")
@@ -399,12 +415,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
                 .allow_receive
         );
         let store = dao(&desktop);
-        let router = paste_routing(Arc::new(PasteRouting::new(
-            desktop.id().into(),
-            manager.clone(),
-            store.clone(),
-            8,
-        )));
+        let router = live_routes(&desktop, manager.clone(), store.clone(), 8);
         let request = Request::post("/sync/paste")
             .header(HEADER_APP_INSTANCE_ID, "phone")
             .header(HEADER_TARGET_APP_INSTANCE_ID, "desktop")
@@ -433,12 +444,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         let manager = desktop.sync_manager();
         manager.start();
         wait_until(|| manager.get_sync_handler("phone").is_some()).await;
-        let router = paste_routing(Arc::new(PasteRouting::new(
-            desktop.id().into(),
-            manager.clone(),
-            dao(&desktop),
-            8,
-        )));
+        let router = live_routes(&desktop, manager.clone(), dao(&desktop), 8);
 
         for (caller, target, expected) in [
             (
@@ -525,12 +531,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         manager.start();
         wait_until(|| manager.get_sync_handler(phone.id()).is_some()).await;
         let store = dao(&desktop);
-        let routes = paste_routing(Arc::new(PasteRouting::new(
-            desktop.id().into(),
-            manager.clone(),
-            store.clone(),
-            1,
-        )));
+        let routes = live_routes(&desktop, manager.clone(), store.clone(), 1);
         let server = desktop.serve_routes(manager.clone(), routes).await;
         let url = HostAndPort::new(LOOPBACK, server.port).url("sync/paste");
         let client = PasteClient::new(phone.id().into(), phone.secure_store.clone());
@@ -654,7 +655,6 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
                 "pull",
                 StandardErrorCode::SYNC_PASTE_NOT_FOUND_RESOURCE,
             ),
-            (file(), "push", StandardErrorCode::PUSH_SESSION_REJECTED),
             (
                 text(15, "text"),
                 "push",
@@ -754,12 +754,7 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
         let server = desktop
             .serve_routes(
                 manager.clone(),
-                paste_routing(Arc::new(PasteRouting::new(
-                    desktop.id().into(),
-                    manager.clone(),
-                    local.clone(),
-                    8,
-                ))),
+                live_routes(&desktop, manager.clone(), local.clone(), 8),
             )
             .await;
         let from_phone = PasteClient::new(phone.id().into(), phone.secure_store.clone());

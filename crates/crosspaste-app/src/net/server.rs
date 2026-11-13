@@ -188,12 +188,13 @@ mod tests {
         let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
         let sync =
             crate::net::routing::sync::test_support::fixture(ACCEPTOR_ID, secure_store.clone());
+        let paths = Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
+            "unused".into(),
+        ));
         let paste_dao = Arc::new(crosspaste_storage::paste::SqlPasteDao::new(
             sync.routing.app_info.clone(),
             Arc::new(crosspaste_storage::Database::open_in_memory().unwrap()),
-            Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
-                "unused".into(),
-            )),
+            paths.clone(),
         ));
         let pull = Arc::new(PullRouting::new(
             ACCEPTOR_ID.into(),
@@ -204,8 +205,13 @@ mod tests {
         let paste = Arc::new(PasteRouting::new(
             ACCEPTOR_ID.into(),
             sync.routing.sync_manager.clone(),
-            paste_dao,
+            paste_dao.clone(),
             8,
+            Arc::new(crate::sync::push_session_manager::PushSessionManager::new(
+                paste_dao,
+                paths,
+                secure_store.secure_key_pair().clone(),
+            )),
         ));
         let server = PasteServer::new(
             0,
