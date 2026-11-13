@@ -73,6 +73,12 @@ impl WsSessionManager {
     pub(super) fn is_connected(&self, peer: &str) -> bool {
         lock(&self.state).current.contains_key(peer)
     }
+
+    #[cfg(test)]
+    pub(super) fn connection_counts(&self) -> (usize, usize) {
+        let state = lock(&self.state);
+        (state.connections.len(), state.outbound.len())
+    }
 }
 
 pub(super) struct Connection {

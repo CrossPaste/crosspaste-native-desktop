@@ -36,7 +36,7 @@ use crate::secure::SecureStore;
 use authentication::{
     CLIENT_PROOF, SERVER_PROOF, VERSION, WsAuthenticationContext, handshake_payload,
 };
-use frames::{ClientSocket, FRAME_LIMIT, Socket, read_envelope, write_envelope};
+use frames::{ClientSocket, FRAME_LIMIT, KeepAlive, Socket, read_envelope, write_envelope};
 use session_manager::Connection;
 
 const PATH: &str = "/ws/sync";
@@ -54,6 +54,7 @@ enum WsError {
     Policy(&'static str),
     TooLarge,
     Timeout,
+    KeepAliveTimeout,
 }
 
 #[derive(Clone, Copy)]
@@ -76,6 +77,7 @@ impl fmt::Display for WsError {
             Self::Malformed(reason) | Self::Policy(reason) => f.write_str(reason),
             Self::TooLarge => f.write_str("WebSocket size limit exceeded"),
             Self::Timeout => f.write_str("WebSocket handshake or heartbeat timed out"),
+            Self::KeepAliveTimeout => f.write_str("WebSocket transport keepalive timed out"),
         }
     }
 }
@@ -183,12 +185,19 @@ impl WsClientConnector {
         let (code, reason) = match result {
             Ok(()) => (close_code::NORMAL, "Connection closed"),
             Err(error) => {
-                tracing::debug!(%peer, %error, "WebSocket closed with an error");
+                if matches!(error, WsError::Policy(_)) {
+                    tracing::warn!(%peer, %error, "WebSocket authentication rejected");
+                } else {
+                    tracing::debug!(%peer, %error, "WebSocket closed with an error");
+                }
                 match error {
                     WsError::Policy(_) | WsError::Timeout => {
                         (close_code::POLICY, "Authentication or heartbeat failed")
                     }
                     WsError::TooLarge => (close_code::SIZE, "Size limit exceeded"),
+                    WsError::KeepAliveTimeout => {
+                        (close_code::AWAY, "Transport keepalive timed out")
+                    }
                     _ => (close_code::PROTOCOL, "Invalid WebSocket message"),
                 }
             }
@@ -222,21 +231,27 @@ impl WsClientConnector {
             peer.to_owned(),
             processor,
         );
-        let acknowledged = timeout(HEARTBEAT_TIMEOUT, async {
-            send_heartbeat(socket, &mut auth, message_type::HEARTBEAT).await?;
-            while let Some(ack) = handle_envelope(socket, &mut auth).await? {
-                if ack {
-                    return Ok::<_, WsError>(true);
+        // A browser client can still be verifying AUTH_ACK when we finish the
+        // handshake. Like Kotlin's acceptor, let the client send the first heartbeat.
+        if matches!(role, Role::Initiator) {
+            let acknowledged = timeout(HEARTBEAT_TIMEOUT, async {
+                send_heartbeat(socket, &mut auth, message_type::HEARTBEAT).await?;
+                while let Some(ack) = handle_envelope(socket, &mut auth).await? {
+                    if ack {
+                        return Ok::<_, WsError>(true);
+                    }
                 }
+                Ok(false)
+            })
+            .await
+            .map_err(|_| WsError::Timeout)??;
+            if !acknowledged {
+                return Ok(());
             }
-            Ok(false)
-        })
-        .await
-        .map_err(|_| WsError::Timeout)??;
-        if acknowledged {
             tracing::debug!(%peer, "Authenticated WebSocket heartbeat acknowledged");
-            while handle_envelope(socket, &mut auth).await?.is_some() {}
         }
+        let mut socket = KeepAlive::new(socket);
+        while handle_envelope(&mut socket, &mut auth).await?.is_some() {}
         Ok(())
     }
 
@@ -246,13 +261,24 @@ impl WsClientConnector {
         peer: &str,
         processor: &SecureMessageProcessor,
     ) -> Result<String> {
-        let local = &self.app.app_instance_id;
         let challenge = WsAuthChallenge {
             session_id: STANDARD.encode(random_bytes(16)),
             nonce: random_bytes(32),
             pairing_version: self.app.pairing_version,
             capabilities: Vec::new(),
         };
+        self.answer_client_proof(socket, peer, processor, challenge)
+            .await
+    }
+
+    async fn answer_client_proof(
+        &self,
+        socket: &mut impl Socket,
+        peer: &str,
+        processor: &SecureMessageProcessor,
+        challenge: WsAuthChallenge,
+    ) -> Result<String> {
+        let local = &self.app.app_instance_id;
         write_auth(socket, message_type::AUTH_CHALLENGE, &challenge).await?;
         let proof: WsAuthProof = read_auth(socket, message_type::AUTH_PROOF).await?;
         let input = handshake_payload(CLIENT_PROOF, peer, local, &challenge);

@@ -126,8 +126,7 @@ mod tests {
     use crosspaste_crypto::SecureKeyPair;
     use serde_json::Value;
 
-    #[test]
-    fn canonical_proofs_and_envelope_match_kotlin() {
+    fn kotlin_fixture() -> (Value, SecureMessageProcessor, WsAuthChallenge) {
         let vectors: Value =
             serde_json::from_str(include_str!("kotlin_ws_auth_golden.json")).unwrap();
         let keys: Value = serde_json::from_str(include_str!(
@@ -145,6 +144,12 @@ mod tests {
             pairing_version: Some(3),
             capabilities: vec!["paste_push_ack".into()],
         };
+        (vectors, processor, challenge)
+    }
+
+    #[test]
+    fn canonical_proofs_and_envelope_match_kotlin() {
+        let (vectors, processor, challenge) = kotlin_fixture();
         let client = "fixture-client";
         let server = "fixture-server";
         let mut header = WsEnvelopeHeader::new("paste_push");
@@ -177,5 +182,70 @@ mod tests {
                 vectors[mac_name].as_str().unwrap(),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn both_handshake_roles_accept_and_emit_the_kotlin_proofs() {
+        use crate::net::ws::{
+            message_type, read_auth,
+            tests::{TestSocket, connector},
+            write_auth,
+        };
+        use crate::sync::test_support::Device;
+        use crosspaste_core::net::ws::WsAuthProof;
+
+        let (vectors, processor, challenge) = kotlin_fixture();
+        let proof = |name: &str| WsAuthProof {
+            authentication_code: STANDARD.decode(vectors[name].as_str().unwrap()).unwrap(),
+            pairing_version: None,
+            capabilities: Vec::new(),
+        };
+        let client = connector(&Device::new("fixture-client"));
+        let server = connector(&Device::new("fixture-server"));
+
+        let mut socket = TestSocket::default();
+        write_auth(&mut socket, message_type::AUTH_CHALLENGE, &challenge)
+            .await
+            .unwrap();
+        write_auth(&mut socket, message_type::AUTH_ACK, &proof("serverMac"))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .authenticate_server(&mut socket, "fixture-server", &processor)
+                .await
+                .unwrap(),
+            challenge.session_id
+        );
+        let client_proof: WsAuthProof = read_auth(&mut socket, message_type::AUTH_PROOF)
+            .await
+            .unwrap();
+        assert_eq!(
+            client_proof.authentication_code,
+            proof("clientMac").authentication_code
+        );
+
+        let mut socket = TestSocket::default();
+        write_auth(&mut socket, message_type::AUTH_PROOF, &proof("clientMac"))
+            .await
+            .unwrap();
+        assert_eq!(
+            server
+                .answer_client_proof(&mut socket, "fixture-client", &processor, challenge.clone())
+                .await
+                .unwrap(),
+            challenge.session_id
+        );
+        let sent: WsAuthChallenge = read_auth(&mut socket, message_type::AUTH_CHALLENGE)
+            .await
+            .unwrap();
+        assert_eq!(sent, challenge);
+        let ack: WsAuthProof = read_auth(&mut socket, message_type::AUTH_ACK)
+            .await
+            .unwrap();
+        assert_eq!(
+            ack.authentication_code,
+            proof("serverMac").authentication_code
+        );
     }
 }

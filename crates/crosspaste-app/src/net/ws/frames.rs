@@ -1,13 +1,16 @@
 //! The Kotlin wire envelope is a JSON text message followed by zero or more binary messages.
 
 use std::future::Future;
+use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use crosspaste_core::net::ws::{
     WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE, WS_PAYLOAD_CHUNK_SIZE, WsEnvelopeHeader,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{self, protocol::CloseFrame as TungsteniteClose};
 
 use super::{Result, WsError};
@@ -79,6 +82,61 @@ fn transport_error(error: tungstenite::Error) -> WsError {
     match error {
         tungstenite::Error::Capacity(_) => WsError::TooLarge,
         error => WsError::Transport(Box::new(error)),
+    }
+}
+
+pub(super) const PING_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Drive transport ping/pong between frames, including while reading a chunked
+/// envelope. Browsers answer at the protocol layer without invoking application code.
+pub(super) struct KeepAlive<'a, S> {
+    socket: &'a mut S,
+    deadline: Instant,
+    ping: Option<Bytes>,
+}
+
+impl<'a, S: Socket> KeepAlive<'a, S> {
+    pub(super) fn new(socket: &'a mut S) -> Self {
+        Self {
+            socket,
+            deadline: Instant::now() + PING_INTERVAL,
+            ping: None,
+        }
+    }
+}
+
+impl<S: Socket> Socket for KeepAlive<'_, S> {
+    async fn receive(&mut self) -> Result<Option<Message>> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = sleep_until(self.deadline) => {
+                    if self.ping.is_some() {
+                        return Err(WsError::KeepAliveTimeout);
+                    }
+                    let ping = Bytes::from(crosspaste_crypto::random_bytes(8));
+                    self.deadline = Instant::now() + PONG_TIMEOUT;
+                    self.send(Message::Ping(ping.clone())).await?;
+                    self.ping = Some(ping);
+                }
+                message = self.socket.receive() => match message? {
+                    Some(Message::Pong(pong)) => {
+                        if self.ping.as_ref() == Some(&pong) {
+                            self.ping = None;
+                            self.deadline = Instant::now() + PING_INTERVAL;
+                        }
+                    }
+                    message => return Ok(message),
+                },
+            }
+        }
+    }
+
+    async fn send(&mut self, message: Message) -> Result<()> {
+        timeout(PONG_TIMEOUT, self.socket.send(message))
+            .await
+            .map_err(|_| WsError::KeepAliveTimeout)?
     }
 }
 

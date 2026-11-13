@@ -3,14 +3,14 @@ use std::collections::VecDeque;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use crosspaste_storage::sync::sync_state;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use super::*;
 use crate::sync::sync_event::SyncEvent;
 use crate::sync::test_support::{Callback, Device, LOOPBACK, host, serve, wait_until};
 
-fn connector(device: &Device) -> WsClientConnector {
+pub(super) fn connector(device: &Device) -> WsClientConnector {
     WsClientConnector::new(
         device.app_info.clone(),
         device.secure_store.clone(),
@@ -52,19 +52,12 @@ async fn authenticate(
         .authenticate_server(socket, peer, &processor)
         .await
         .unwrap();
-    let mut auth = WsAuthenticationContext::new(
+    WsAuthenticationContext::new(
         session_id,
         client.app.app_instance_id.clone(),
         peer.into(),
         processor,
-    );
-    let (header, payload) = read_envelope(socket, 1).await.unwrap().unwrap();
-    assert_eq!(header.kind, message_type::HEARTBEAT);
-    assert!(auth.verify(&header, &payload));
-    send_heartbeat(socket, &mut auth, message_type::HEARTBEAT_ACK)
-        .await
-        .unwrap();
-    auth
+    )
 }
 
 async fn heartbeat_round_trip(socket: &mut ClientSocket, auth: &mut WsAuthenticationContext) {
@@ -74,6 +67,35 @@ async fn heartbeat_round_trip(socket: &mut ClientSocket, auth: &mut WsAuthentica
     let (header, payload) = read_envelope(socket, 1).await.unwrap().unwrap();
     assert_eq!(header.kind, message_type::HEARTBEAT_ACK);
     assert!(auth.verify(&header, &payload));
+}
+
+#[tokio::test]
+async fn acceptor_waits_for_the_clients_first_application_heartbeat() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server = connector(&server);
+    let client = connector(&client);
+    let listening = serve(ws_routing(server.clone())).await;
+    let mut socket = dial(
+        listening.port,
+        "appInstanceId=client&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &client, "server").await;
+
+    // An extension can take longer than the initiator's ACK deadline to send
+    // its first heartbeat. It has no obligation to answer an unsolicited one.
+    assert!(
+        timeout(
+            HEARTBEAT_TIMEOUT + Duration::from_millis(100),
+            socket.receive()
+        )
+        .await
+        .is_err()
+    );
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+    server.sessions.stop().await;
 }
 
 #[tokio::test]
@@ -119,16 +141,133 @@ async fn both_connectors_authenticate_and_close_the_session_on_disconnect() {
     client.pair(&server);
     let server = connector(&server);
     let client = connector(&client);
-    let listening = serve(ws_routing(server.clone())).await;
-    let address = HostAndPort::new(LOOPBACK, listening.port);
-    client.connect_after_heartbeat("server", crate::platform_utils::platform(), address.clone());
-    client.connect_after_heartbeat("server", crate::platform_utils::platform(), address);
+    let server_listening = serve(ws_routing(server.clone())).await;
+    let client_listening = serve(ws_routing(client.clone())).await;
+    let platform = crate::platform_utils::platform();
+    let ((), ()) = tokio::join!(
+        async {
+            let address = HostAndPort::new(LOOPBACK, server_listening.port);
+            client.connect_after_heartbeat("server", platform, address.clone());
+            client.connect_after_heartbeat("server", platform, address);
+        },
+        async {
+            server.connect_after_heartbeat(
+                "client",
+                platform,
+                HostAndPort::new(LOOPBACK, client_listening.port),
+            );
+        },
+    );
 
     wait_until(|| client.sessions.is_connected("server") && server.sessions.is_connected("client"))
         .await;
+    assert_eq!(client.sessions.connection_counts(), (1, 1));
+    assert_eq!(server.sessions.connection_counts(), (1, 0));
     client.sessions.stop().await;
     wait_until(|| !server.sessions.is_connected("client")).await;
     server.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn outbound_can_retry_after_upgrade_and_authentication_failures() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    let wrong_keys = Device::new("server");
+    client.pair(&server);
+    wrong_keys.trust(client.id(), &client);
+    let client = connector(&client);
+    let unupgradable = serve(Router::new()).await;
+    let wrong_keys = serve(ws_routing(connector(&wrong_keys))).await;
+
+    for port in [unupgradable.port, wrong_keys.port] {
+        client.connect_in_background("server", HostAndPort::new(LOOPBACK, port));
+        wait_until(|| client.sessions.connection_counts() == (0, 0)).await;
+        assert!(!client.sessions.is_connected("server"));
+    }
+
+    let server = connector(&server);
+    let listening = serve(ws_routing(server.clone())).await;
+    client.connect_in_background("server", HostAndPort::new(LOOPBACK, listening.port));
+    wait_until(|| client.sessions.is_connected("server")).await;
+    client.sessions.stop().await;
+    server.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn stop_cancels_an_outbound_upgrade_waiting_for_an_http_response() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let client = connector(&client);
+    let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await.unwrap();
+    let address = HostAndPort::new(LOOPBACK, listener.local_addr().unwrap().port());
+    client.connect_in_background("server", address.clone());
+
+    let (mut tcp, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Leave the upgrade unanswered after the request reaches the peer.
+    assert!(tcp.read_u8().await.is_ok());
+    assert_eq!(client.sessions.connection_counts(), (1, 1));
+    timeout(Duration::from_secs(1), client.sessions.stop())
+        .await
+        .unwrap();
+    assert_eq!(client.sessions.connection_counts(), (0, 0));
+    timeout(Duration::from_secs(1), tcp.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    client.connect_in_background("server", address);
+    assert_eq!(client.sessions.connection_counts(), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keepalive_requires_the_matching_pong_and_times_out_a_silent_peer() {
+    use super::frames::{PING_INTERVAL, PONG_TIMEOUT};
+
+    struct ControlSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        sent: tokio::sync::mpsc::UnboundedSender<Message>,
+    }
+    impl Socket for ControlSocket {
+        async fn receive(&mut self) -> Result<Option<Message>> {
+            Ok(self.incoming.recv().await)
+        }
+
+        async fn send(&mut self, message: Message) -> Result<()> {
+            self.sent.send(message).unwrap();
+            Ok(())
+        }
+    }
+
+    let (incoming, messages) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut socket = ControlSocket {
+            incoming: messages,
+            sent,
+        };
+        KeepAlive::new(&mut socket).receive().await
+    });
+    let started = Instant::now();
+    let Message::Ping(first) = outgoing.recv().await.unwrap() else {
+        panic!("expected ping")
+    };
+    assert_eq!(started.elapsed(), PING_INTERVAL);
+    incoming.send(Message::Pong(first)).unwrap();
+    let Message::Ping(second) = outgoing.recv().await.unwrap() else {
+        panic!("expected ping")
+    };
+    assert_eq!(started.elapsed(), PING_INTERVAL * 2);
+    let mut wrong = second.to_vec();
+    wrong[0] ^= 1;
+    incoming.send(Message::Pong(Bytes::from(wrong))).unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(WsError::KeepAliveTimeout)
+    ));
+    assert_eq!(started.elapsed(), PING_INTERVAL * 2 + PONG_TIMEOUT);
 }
 
 #[tokio::test]
@@ -265,7 +404,7 @@ async fn rejects_oversized_frame_and_invalid_chunk_counts() {
 }
 
 #[derive(Default)]
-struct TestSocket(VecDeque<Message>);
+pub(super) struct TestSocket(VecDeque<Message>);
 
 impl Socket for TestSocket {
     async fn receive(&mut self) -> Result<Option<Message>> {
