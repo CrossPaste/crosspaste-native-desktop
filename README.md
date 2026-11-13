@@ -14,6 +14,8 @@ There is no UI yet. Start the headless service (logs go to stderr; set `RUST_LOG
 cargo run -p crosspaste-app -- --headless
 ```
 
+With `enableDiscovery` enabled, headless mode advertises its bound port over Bonjour and logs nearby CrossPaste devices with their advertised addresses and ports. `useNetworkInterfaces` controls which IPv4 interfaces it uses.
+
 Keep the headless service running until the target peer shows as connected in the local database. In a second terminal, send an existing local file or image paste by its history ID and the peer's app instance ID.
 
 ```sh

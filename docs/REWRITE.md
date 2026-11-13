@@ -147,6 +147,8 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 
 ### Phase 5: sync engine (`crosspaste-app`)
 
+On 2026-11-14, the Rust headless module and Kotlin Desktop 2.3.1 `DesktopPasteBonjourService` discovered each other over multicast on the same Mac's Wi-Fi interface. Rust decoded Kotlin's TXT address and port, and Kotlin decoded Rust's dynamically bound server port. Kotlin removed the Rust peer after Rust shut down and withdrew its advertisement. The two processes used temporary identities and storage. Discovery across separate devices has yet to be verified.
+
 | Kotlin (crosspaste-desktop) | Rust | Status |
 |---|---|---|
 | `app/.../net/SyncInfoHeaderCodec.kt` | `crosspaste-core::net::sync_info_header` | ✅ (matches the `sync_info` wire fixture) |
@@ -154,7 +156,9 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 | `app/.../net/plugin/EncryptedHttpBody.kt` (`EncryptedHttpResourceLimits`, the JSON and chunked response decoders) | `crosspaste-app::net::plugin::encrypted_http_body` | ✅ (the chunked decoder takes the body as it arrives) |
 | `app/.../net/plugin/ClientEncryptPlugin.kt`, `ClientDecryptPlugin.kt` | `crosspaste-app::net::paste_client` (`Target`, `PasteResponse`) | ✅ |
 | `app/.../net/HostInfoFilter.kt` (`HostInfo.filter`) | `crosspaste-core::dto::sync::HostInfo::filter` | ✅ |
-| `app/.../net/NetworkInterfaceInfo.kt`, `NetworkInterfaceService.kt` (with `advertiseHostInfo`), `AbstractNetworkInterfaceService.kt`, `DesktopNetworkInterfaceService.kt` | `crosspaste-app::net::network_interface` (if-addrs) | 🚧 (resolved on every call; the network monitor that re-resolves on OS changes comes with mDNS, and the settings picker's flow with the UI) |
+| `app/.../net/NetworkInterfaceInfo.kt`, `NetworkInterfaceService.kt` (with `advertiseHostInfo`), `AbstractNetworkInterfaceService.kt`, `DesktopNetworkInterfaceService.kt` | `crosspaste-app::net::network_interface` (if-addrs) | 🚧 (resolved on demand and polled by mDNS; the settings picker's flow comes with the UI) |
+| `app/.../net/DesktopPasteBonjourService.kt`, `DesktopServiceListener.kt`, `utils/TxtRecordUtils.kt` | `crosspaste-app::net::mdns` (mdns-sd), `crosspaste-core::net::txt_record` | 🚧 (advertise and browse on the selected IPv4 interfaces, decode Kotlin TXT records, track presence, and rebuild when the interface selection changes. Explicit scans and per-device refresh are pending) |
+| `app/.../sync/NearbyDeviceManager.kt`, `GeneralNearbyDeviceManager.kt` | `crosspaste-app::net::mdns::MdnsDiscovery` | 🚧 (in-memory presence keyed by app instance ID, with one source per service name; no change to persisted peer state. The passive telnet path, address refresh for paired peers, and pairing UI are pending) |
 | `shared/.../utils/PlatformUtils.desktop.kt` (`detectPlatform`), `LinuxPlatform.getOsVersion` | `crosspaste-app::platform_utils` | ✅ |
 | `app/.../app/EndpointInfoFactory.kt`, `net/SyncInfoFactory.kt` | `crosspaste-app::{endpoint_info_factory, net::sync_info_factory}` | ✅ (the server port comes from a `watch` channel the paste server publishes, Kotlin's `portFlow`) |
 | `app/.../net/SyncApi.kt` (with `VersionRelation`) | `crosspaste-app::net::sync_api` | ✅ (`VERSION`, `compareVersion`; the pairing-version checks belong to the v2 fallback) |
@@ -187,6 +191,7 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket clipboard dispatch, acknowledgements, relay and liveness integration | `app/.../net/ws/WsMessageHandler.kt`, `WsPendingRequests.kt`, `sync/SyncResolver.kt`, `GeneralSyncManager.kt` | ⬜ |
 | Item updates: `copy(extraInfo)`, `copy(update)`, `updateExtraInfo`, `applyRenameMap` + `PasteFiles.computeRenamedFileData`; port the `copy` tests in `CreatePasteItemHelperTest` with them | `core/.../paste/item/*PasteItem.kt`, `PasteFiles.kt` | ⬜ (when UI/sync needs them) |
+| Route passive telnet hints to the nearby list and refresh paired peer addresses through the resolver | `app/.../net/routing/SyncRouting.kt`, `sync/GeneralNearbyDeviceManager.kt`, `SyncResolver.kt` | ⬜ |
 | File binding for downloads and external destinations | `PasteItem.bind`, `PasteCollection.bindItems`, `UserDataPathProvider.resolve` | 🚧 (managed paths for HTTP push are implemented) |
 | Kotlin golden fixture for the encrypted binary record framing (`len BE i32 ‖ IV ‖ ciphertext`); checked so far only by reading the Kotlin code and by Rust round trips | `EncryptResponse`, `decryptChunkedResponse` | ⬜ (needs the Kotlin fixture generator) |
 | UI-only helpers (color rgba, preview text, relative time, i18n dates) | `PasteColor`, `PasteText`, `DateUtils`, `I18nDateTimeFormat` | ⬜ (with the UI layer) |
@@ -251,6 +256,7 @@ These do not affect interoperability. Revisit them only if a real peer depends o
 - **WebSocket sessions require v1 authentication.** Kotlin permits a paired legacy client without v1 authentication on loopback. Rust requires `authVersion=1` on every connection and allows five seconds for the full proof exchange. The initiator sends an authenticated heartbeat after the handshake, and the acceptor responds to the client's first heartbeat. Established sessions use WebSocket Ping/Pong every 30 seconds, with a 10-second deadline to receive the matching Pong and release a stale session. Device connection state still follows HTTP polling. Rust advertises no optional application capabilities until the corresponding handlers are implemented. Each complete text header or binary chunk must fit within 1 MiB, including when fragmented at the WebSocket layer. Headers without payload must declare a chunk count of one. Rust closes on malformed framing with 1002 and on size violations with 1009.
 - **More lenient decoding.** A nullable field with no Kotlin default (e.g. `SyncPasteData.source`) decodes as `None` when missing; Kotlin rejects the message.
 - **Explicit `null` for `PasteData.pasteAppearItem`** decodes as `None`; Kotlin's non-null serializer rejects it.
+- **Bonjour discovery polls the startup interface selection every five seconds.** Kotlin follows its live configuration and OS network monitor. Rust rebuilds its browse cache and registrations when the selected IPv4 addresses or interfaces change. For a peer with multiple active service records, the last resolved record supplies the displayed endpoint; Kotlin merges addresses with its nearby cache. Rust discards records whose TXT port disagrees with the DNS-SD SRV port. Headless mode logs newly visible peers. A Bonjour announcement carries no proof of trust and only affects in-memory presence.
 - **Non-primitive values where a string is expected decode as `None` instead of failing.** Kotlin's `jsonPrimitive` throws. Affected:
   - stored `PasteData.source`: Rust keeps the row with `source = None`; Kotlin drops the whole row.
   - stored files/images `basePath`: Rust keeps the item with `base_path = None`; Kotlin drops the item.
