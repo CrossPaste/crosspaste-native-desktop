@@ -17,6 +17,7 @@ use crate::net::client_api::pull::PullClientApi;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
+use crate::net::routing::paste::PasteRouting;
 use crate::net::routing::pull::PullRouting;
 use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
@@ -149,9 +150,15 @@ impl AppModule {
         // Network module: server
         let pull_routing = Arc::new(PullRouting::new(
             app_info.app_instance_id.clone(),
-            paste_dao,
+            paste_dao.clone(),
             sync_manager.clone(),
             bootstrap.config.paste_sync,
+        ));
+        let paste_routing = Arc::new(PasteRouting::new(
+            app_info.app_instance_id.clone(),
+            sync_manager.clone(),
+            paste_dao,
+            bootstrap.config.max_non_file_paste_size,
         ));
         let sync_routing = Arc::new(SyncRouting {
             app_info,
@@ -167,6 +174,7 @@ impl AppModule {
                 secure_store,
                 sync_routing,
                 pull_routing,
+                paste_routing,
             ),
             server_port,
         );

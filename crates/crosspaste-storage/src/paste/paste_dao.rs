@@ -89,6 +89,14 @@ pub struct SqlPasteDao {
     user_data_path_provider: Arc<UserDataPathProvider>,
 }
 
+/// Result of handling a live paste against the current persisted receive permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivePasteReceipt {
+    Accepted,
+    UnknownPeer,
+    ReceiveDisabled,
+}
+
 impl SqlPasteDao {
     pub fn new(
         app_info: AppInfo,
@@ -164,16 +172,7 @@ AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
             if id <= 0 || !seen.insert(id) {
                 continue;
             }
-            let pending = tx
-                .query_row(
-                    "SELECT paste.pasteState FROM PastePendingReceiveEntity receipt
-LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
-WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
-                    params![peer, id],
-                    |row| row.get::<_, Option<i32>>(0),
-                )
-                .optional()?;
-            match pending {
+            match pending_paste_state(&tx, peer, id)? {
                 Some(Some(paste_state::LOADED)) => settle_pull_receipt(&tx, peer, id)?,
                 Some(Some(_)) => continue,
                 None if id <= cursor => continue,
@@ -211,11 +210,70 @@ VALUES (?, ?)",
         {
             return Ok(());
         }
-        if keep {
-            insert_paste_data(&tx, paste, paste_state::LOADED)?;
-        }
-        settle_pull_receipt(&tx, peer, id)?;
+        store_and_settle_receipt(&tx, paste, keep)?;
         tx.commit()
+    }
+
+    /// ACK a live delivery only after its history and receipt commit together. A live
+    /// delivery can arrive behind the cursor, which is a high-water mark for history pulls.
+    pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let peer = &paste.app_instance_id;
+        match tx
+            .query_row(
+                "SELECT allowReceive FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
+                [peer],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+        {
+            None => return Ok(LivePasteReceipt::UnknownPeer),
+            Some(false) => return Ok(LivePasteReceipt::ReceiveDisabled),
+            Some(true) => {}
+        }
+
+        if paste.id > 0 {
+            match pending_paste_state(&tx, peer, paste.id)? {
+                Some(Some(paste_state::LOADED)) => {
+                    settle_pull_receipt(&tx, peer, paste.id)?;
+                    tx.commit()?;
+                    return Ok(LivePasteReceipt::Accepted);
+                }
+                Some(Some(_)) => {
+                    // A legacy Kotlin receipt can already own an unfinished row. Leave
+                    // that row and its receipt in place when acknowledging a retry.
+                    return Ok(LivePasteReceipt::Accepted);
+                }
+                Some(None) => {}
+                None => {
+                    let at_cursor = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM PasteRemoteCursorEntity WHERE appInstanceId = ? AND remotePasteId = ?)",
+                        params![peer, paste.id],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if at_cursor {
+                        return Ok(LivePasteReceipt::Accepted);
+                    }
+                }
+            }
+        }
+
+        if keep {
+            let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
+            if !paste.hash.is_empty() {
+                let matches =
+                    same_hash_paste_data_ids(&tx, &paste.hash, paste.paste_type, local_id)?;
+                if !matches.is_empty() {
+                    mark_deleted_and_queue_tasks(&tx, &matches, false)?;
+                }
+            }
+        }
+        if paste.id > 0 {
+            settle_pull_receipt(&tx, peer, paste.id)?;
+        }
+        tx.commit()?;
+        Ok(LivePasteReceipt::Accepted)
     }
 
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
@@ -426,29 +484,7 @@ ORDER BY id DESC LIMIT ?3",
         paste_type: i32,
         exclude_id: i64,
     ) -> Result<Vec<i64>> {
-        self.query_ids(
-            "SELECT id FROM PasteDataEntity
-WHERE hash = :hash AND
-    pasteType = :pasteType AND
-    pasteState != -1 AND
-    pasteState = 1 AND
-    createTime > :createTime AND
-    id != :id AND
-    NOT EXISTS (
-        SELECT 1 FROM PasteTagEntity
-        WHERE PasteTagEntity.pasteId = PasteDataEntity.id
-    ) AND
-    EXISTS (
-        SELECT 1 FROM PasteDataEntity AS probe
-        WHERE probe.id = :id AND probe.pasteState = 1
-    )",
-            rusqlite::named_params! {
-                ":hash": hash,
-                ":pasteType": paste_type,
-                ":createTime": now_epoch_millis() - DAY_MILLIS,
-                ":id": exclude_id,
-            },
-        )
+        same_hash_paste_data_ids(&self.database.connection(), hash, paste_type, exclude_id)
     }
 
     /// A loaded, locally collected row with the same content created inside
@@ -640,11 +676,7 @@ LIMIT ?3",
             if ids.is_empty() {
                 return Ok(task_ids);
             }
-            settle_deleted_receipts(&tx, &ids)?;
-            mark_delete_paste_data(&tx, &ids)?;
-            let mut builder = TaskBuilder::new(&tx);
-            builder.add_delete_paste_tasks(&ids)?;
-            task_ids.extend(builder.into_tasks());
+            task_ids.extend(mark_deleted_and_queue_tasks(&tx, &ids, true)?);
             tx.commit()?;
         }
     }
@@ -665,13 +697,7 @@ LIMIT ?3",
     fn mark_delete(&self, id: i64, settle_receipt: bool) -> Result<Vec<i64>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
-        if settle_receipt {
-            settle_deleted_receipts(&tx, &[id])?;
-        }
-        mark_delete_paste_data(&tx, &[id])?;
-        let mut builder = TaskBuilder::new(&tx);
-        builder.add_delete_paste_tasks(&[id])?;
-        let task_ids = builder.into_tasks();
+        let task_ids = mark_deleted_and_queue_tasks(&tx, &[id], settle_receipt)?;
         tx.commit()?;
         Ok(task_ids)
     }
@@ -828,6 +854,56 @@ LIMIT :number"
     }
 }
 
+fn same_hash_paste_data_ids(
+    conn: &Connection,
+    hash: &str,
+    paste_type: i32,
+    exclude_id: i64,
+) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM PasteDataEntity
+WHERE hash = :hash AND
+    pasteType = :pasteType AND
+    pasteState != -1 AND
+    pasteState = 1 AND
+    createTime > :createTime AND
+    id != :id AND
+    NOT EXISTS (
+        SELECT 1 FROM PasteTagEntity
+        WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+    ) AND
+    EXISTS (
+        SELECT 1 FROM PasteDataEntity AS probe
+        WHERE probe.id = :id AND probe.pasteState = 1
+    )",
+    )?;
+    statement
+        .query_map(
+            rusqlite::named_params! {
+                ":hash": hash,
+                ":pasteType": paste_type,
+                ":createTime": now_epoch_millis() - DAY_MILLIS,
+                ":id": exclude_id,
+            },
+            |row| row.get(0),
+        )?
+        .collect()
+}
+
+fn mark_deleted_and_queue_tasks(
+    conn: &Connection,
+    ids: &[i64],
+    settle_receipts: bool,
+) -> Result<Vec<i64>> {
+    if settle_receipts {
+        settle_deleted_receipts(conn, ids)?;
+    }
+    mark_delete_paste_data(conn, ids)?;
+    let mut builder = TaskBuilder::new(conn);
+    builder.add_delete_paste_tasks(ids)?;
+    Ok(builder.into_tasks())
+}
+
 /// Kotlin `markDeletePasteData` (the query).
 fn mark_delete_paste_data(conn: &Connection, ids: &[i64]) -> Result<()> {
     let sql = format!(
@@ -862,6 +938,24 @@ fn may_receive_from(conn: &Connection, peer: &str) -> Result<bool> {
         [peer],
         |row| row.get(0),
     )
+}
+
+fn pending_paste_state(conn: &Connection, peer: &str, id: i64) -> Result<Option<Option<i32>>> {
+    conn.query_row(
+        "SELECT paste.pasteState FROM PastePendingReceiveEntity receipt
+LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
+WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
+        params![peer, id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
+    if keep {
+        insert_paste_data(conn, paste, paste_state::LOADED)?;
+    }
+    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
