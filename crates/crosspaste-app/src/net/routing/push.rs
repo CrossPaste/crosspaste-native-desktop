@@ -1,0 +1,721 @@
+//! Kotlin `PushRouting`'s file chunk upload and completion routes.
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, PushCompleteResponse, headers};
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::PasteData;
+use crosspaste_core::paste::file_transfer_limits::MAX_SESSION_TOKEN_LENGTH;
+
+use super::paste::PasteRouting;
+use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
+use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
+use crate::net::response::{
+    AppInstanceId, fail_response, fail_response_with, success_json, success_response,
+};
+use crate::sync::push_session_manager::PushSessionManager;
+
+pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
+    Router::new()
+        .route(FILE_PUSH_PATH, post(upload_chunk))
+        .route("/sync/paste/push/complete", post(complete))
+}
+
+pub(super) async fn prepare(sessions: Arc<PushSessionManager>, paste: PasteData) -> Response {
+    match tokio::task::spawn_blocking(move || sessions.prepare(paste)).await {
+        Ok(Ok(response)) => success_json(response),
+        Ok(Err(code)) => fail_response(code),
+        Err(error) => {
+            tracing::warn!(%error, "Push prepare worker failed");
+            fail_response(Code::PUSH_SESSION_REJECTED)
+        }
+    }
+}
+
+async fn upload_chunk(
+    State(routing): State<Arc<PasteRouting>>,
+    AppInstanceId(peer): AppInstanceId,
+    request: Request,
+) -> Response {
+    if !matches_target(request.headers(), &routing) {
+        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    }
+    // Once prepared, the session token authorizes upload even if receive was disabled.
+    if routing.sync_manager.get_sync_handler(&peer).is_none() {
+        return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
+    }
+    let (id, token) = match session_headers(request.headers()) {
+        Ok(session) => session,
+        Err(code) => return fail_response(code),
+    };
+    let Some(index) = request
+        .headers()
+        .get(headers::CHUNK_INDEX)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+    else {
+        return fail_response(Code::INVALID_PARAMETER);
+    };
+    let token = token.to_owned();
+    let check = {
+        let sessions = routing.push_sessions.clone();
+        let peer = peer.clone();
+        let token = token.clone();
+        tokio::task::spawn_blocking(move || sessions.check_chunk(id, &peer, &token, index)).await
+    };
+    match check {
+        Ok(Ok(())) => {}
+        Ok(Err(code)) => return fail_response(code),
+        Err(error) => {
+            tracing::warn!(id, %error, "Push chunk authorization worker failed");
+            return fail_response(Code::UNKNOWN_ERROR);
+        }
+    }
+    let body = match receive_body(request).await {
+        Ok(body) => body,
+        Err(ReceiveError::DecryptFail) => return fail_response(Code::DECRYPT_FAIL),
+        Err(ReceiveError::EncryptFail) => return fail_response(Code::ENCRYPT_FAIL),
+        Err(ReceiveError::Unreadable) => return fail_response(Code::UNKNOWN_ERROR),
+        Err(ReceiveError::TooLarge) => {
+            return fail_response_with(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::INVALID_PARAMETER,
+                "Chunk payload exceeds route limit",
+            );
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        routing
+            .push_sessions
+            .upload_chunk(id, &peer, &token, index, &body)
+    })
+    .await
+    {
+        Ok(Ok(())) => success_response(),
+        Ok(Err(code)) => fail_response(code),
+        Err(error) => {
+            tracing::warn!(id, %error, "Push chunk worker failed");
+            fail_response(Code::UNKNOWN_ERROR)
+        }
+    }
+}
+
+async fn complete(
+    State(routing): State<Arc<PasteRouting>>,
+    AppInstanceId(peer): AppInstanceId,
+    headers: HeaderMap,
+) -> Response {
+    if !matches_target(&headers, &routing) {
+        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    }
+    let (id, token) = match session_headers(&headers) {
+        Ok(session) => session,
+        Err(code) => return fail_response(code),
+    };
+    let token = token.to_owned();
+    match tokio::task::spawn_blocking(move || routing.push_sessions.complete(id, &peer, &token))
+        .await
+    {
+        Ok(Ok(missing_chunks)) => success_json(PushCompleteResponse { missing_chunks }),
+        Ok(Err(code)) => fail_response(code),
+        Err(error) => {
+            tracing::warn!(id, %error, "Push complete worker failed");
+            fail_response(Code::PUSH_COMPLETE_FAIL)
+        }
+    }
+}
+
+fn matches_target(headers: &HeaderMap, routing: &PasteRouting) -> bool {
+    headers
+        .get(HEADER_TARGET_APP_INSTANCE_ID)
+        .is_some_and(|target| target == routing.app_instance_id.as_str())
+}
+
+fn session_headers(headers: &HeaderMap) -> Result<(i64, &str), Code> {
+    let id = headers
+        .get(headers::PASTE_ID)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+        .ok_or(Code::INVALID_PARAMETER)?;
+    let token = headers
+        .get(headers::SESSION_TOKEN)
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Code::INVALID_PARAMETER)?;
+    if token.is_empty() || token.len() > MAX_SESSION_TOKEN_LENGTH {
+        return Err(Code::NOT_FOUND_PUSH_SESSION);
+    }
+    Ok((id, token))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use crosspaste_core::dto::push::PushPrepareResponse;
+    use crosspaste_core::net::fail::FailResponse;
+    use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create};
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::paste::files::get_file_paths;
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+    use crate::net::HostAndPort;
+    use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
+    use crate::net::routing::paste::paste_routing;
+    use crate::sync::files_index::CHUNK_SIZE;
+    use crate::sync::test_support::{Device, LOOPBACK, Served, wait_until};
+
+    struct Fixture {
+        desktop: Device,
+        phone: Device,
+        _storage: tempfile::TempDir,
+        paths: Arc<UserDataPathProvider>,
+        dao: Arc<SqlPasteDao>,
+        sessions: Arc<PushSessionManager>,
+        manager: Arc<crate::sync::sync_manager::SyncManager>,
+        server: Served,
+        client: reqwest::Client,
+        secure: bool,
+    }
+
+    impl Fixture {
+        async fn new(secure: bool) -> Self {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.pair(&phone);
+            for peer in [phone.id(), "tablet"] {
+                desktop.know_as(peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
+            }
+            let storage = tempfile::tempdir().unwrap();
+            let paths = Arc::new(UserDataPathProvider::new(storage.path().to_path_buf()));
+            let dao = Arc::new(SqlPasteDao::new(
+                desktop.app_info.clone(),
+                desktop.database.clone(),
+                paths.clone(),
+            ));
+            let sessions = Arc::new(PushSessionManager::new(
+                dao.clone(),
+                paths.clone(),
+                desktop.secure_store.secure_key_pair().clone(),
+            ));
+            let manager = desktop.sync_manager();
+            manager.start();
+            wait_until(|| {
+                manager.get_sync_handler("tablet").is_some()
+                    && manager.get_sync_handler(phone.id()).is_some()
+            })
+            .await;
+            let routes = paste_routing(Arc::new(PasteRouting::new(
+                desktop.id().into(),
+                manager.clone(),
+                dao.clone(),
+                8,
+                sessions.clone(),
+            )));
+            let server = desktop.serve_routes(manager.clone(), routes).await;
+            Self {
+                desktop,
+                phone,
+                _storage: storage,
+                paths,
+                dao,
+                sessions,
+                manager,
+                server,
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                secure,
+            }
+        }
+
+        fn request(&self, path: &str, peer: &str) -> reqwest::RequestBuilder {
+            let request = self
+                .client
+                .post(HostAndPort::new(LOOPBACK, self.server.port).url(path))
+                .header(HEADER_APP_INSTANCE_ID, peer)
+                .header(HEADER_TARGET_APP_INSTANCE_ID, self.desktop.id());
+            if self.secure {
+                request.header(HEADER_SECURE, "1")
+            } else {
+                request
+            }
+        }
+
+        fn body(
+            &self,
+            request: reqwest::RequestBuilder,
+            body: Vec<u8>,
+            content_type: &str,
+        ) -> reqwest::RequestBuilder {
+            if self.secure {
+                let processor = self
+                    .phone
+                    .secure_store
+                    .get_message_processor(self.desktop.id())
+                    .unwrap();
+                // Kotlin sends one encrypted request body with JSON content type, including
+                // binary chunks. Length-prefixed records are only for binary responses.
+                request
+                    .header("content-type", "application/json")
+                    .body(processor.encrypt(&body))
+            } else {
+                request.header("content-type", content_type).body(body)
+            }
+        }
+
+        async fn decode<T: DeserializeOwned>(&self, response: reqwest::Response) -> T {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.bytes().await.unwrap();
+            let body = if self.secure {
+                self.phone
+                    .secure_store
+                    .get_message_processor(self.desktop.id())
+                    .unwrap()
+                    .decrypt(&body)
+                    .unwrap()
+            } else {
+                body.to_vec()
+            };
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        async fn prepare(&self, paste: &PasteData) -> reqwest::Response {
+            self.body(
+                self.request("sync/paste", self.phone.id())
+                    .header(headers::SYNC_MODE, headers::SYNC_MODE_PUSH),
+                serde_json::to_vec(paste).unwrap(),
+                "application/json",
+            )
+            .send()
+            .await
+            .unwrap()
+        }
+
+        async fn chunk(
+            &self,
+            session: &PushPrepareResponse,
+            index: i32,
+            bytes: Vec<u8>,
+        ) -> reqwest::Response {
+            self.body(
+                self.request("sync/file/push", self.phone.id())
+                    .header(headers::PASTE_ID, session.paste_id)
+                    .header(headers::SESSION_TOKEN, &session.session_token)
+                    .header(headers::CHUNK_INDEX, index),
+                bytes,
+                "application/octet-stream",
+            )
+            .send()
+            .await
+            .unwrap()
+        }
+
+        async fn complete(&self, id: i64, token: &str, peer: &str) -> reqwest::Response {
+            self.request("sync/paste/push/complete", peer)
+                .header(headers::PASTE_ID, id)
+                .header(headers::SESSION_TOKEN, token)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        fn file_paths(&self, id: i64) -> Vec<PathBuf> {
+            let paste = self.dao.get_no_delete_paste_data(id).unwrap().unwrap();
+            get_file_paths(paste.paste_appear_item.as_ref().unwrap(), &self.paths)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.manager.stop();
+        }
+    }
+
+    fn file(size: usize) -> FileInfoTree {
+        FileInfoTree::File {
+            size: size as i64,
+            hash: format!("file-{size}"),
+        }
+    }
+
+    fn paste<const N: usize>(
+        id: i64,
+        image: bool,
+        entries: [(&str, FileInfoTree); N],
+    ) -> PasteData {
+        let item = create::files(
+            Vec::new(),
+            None,
+            entries
+                .iter()
+                .map(|(name, _)| format!("sender\\old-coordinate\\{name}"))
+                .collect(),
+            entries
+                .into_iter()
+                .map(|(name, tree)| (name.into(), tree))
+                .collect(),
+            None,
+        );
+        let paste_type = if image {
+            PasteType::IMAGE
+        } else {
+            PasteType::FILE
+        };
+        PasteData {
+            id,
+            app_instance_id: "phone".into(),
+            remote: true,
+            size: item.size,
+            hash: item.hash.clone(),
+            paste_type: paste_type.code,
+            paste_appear_item: Some(if image {
+                PasteItem::Images(item)
+            } else {
+                PasteItem::Files(item)
+            }),
+            ..PasteData::default()
+        }
+    }
+
+    async fn assert_error(response: reqwest::Response, code: Code) {
+        assert!(!response.status().is_success());
+        assert_eq!(
+            response.json::<FailResponse>().await.unwrap().error_code,
+            code.code()
+        );
+    }
+
+    #[tokio::test]
+    async fn file_push_follows_kotlin_chunk_order_and_retries_missing_or_failed_chunks() {
+        let f = Fixture::new(false).await;
+        let directory = FileInfoTree::Dir {
+            tree: [("z".into(), file(3)), ("a".into(), file(4))]
+                .into_iter()
+                .collect(),
+            size: 7,
+            hash: "directory".into(),
+        };
+        let paste = paste(
+            20,
+            false,
+            [
+                ("z-first.bin", file(CHUNK_SIZE - 2)),
+                ("a-dir", directory),
+                ("empty", file(0)),
+            ],
+        );
+        let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
+        assert_eq!(
+            (session.chunk_count, session.chunk_size),
+            (2, CHUNK_SIZE as i64)
+        );
+        assert!(!session.need_icon);
+        assert!(
+            f.dao
+                .get_loading_paste_data(session.paste_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_error(f.prepare(&paste).await, Code::PUSH_SESSION_REJECTED).await;
+
+        let response = f
+            .complete(session.paste_id, "bad-token", f.phone.id())
+            .await;
+        assert_error(response, Code::NOT_FOUND_PUSH_SESSION).await;
+        let oversized_token = "x".repeat(MAX_SESSION_TOKEN_LENGTH + 1);
+        let response = f
+            .complete(session.paste_id, &oversized_token, f.phone.id())
+            .await;
+        assert_error(response, Code::NOT_FOUND_PUSH_SESSION).await;
+        let response = f
+            .complete(session.paste_id, &session.session_token, "tablet")
+            .await;
+        assert_error(response, Code::NOT_FOUND_PUSH_SESSION).await;
+        assert_error(
+            f.chunk(&session, 2, Vec::new()).await,
+            Code::OUT_RANGE_CHUNK_INDEX,
+        )
+        .await;
+        assert_error(
+            f.chunk(&session, 1, vec![1; 6]).await,
+            Code::INVALID_PARAMETER,
+        )
+        .await;
+        let [first, directory, empty]: [PathBuf; 3] =
+            f.file_paths(session.paste_id).try_into().unwrap();
+        let removed = directory.join("z");
+        fs::remove_file(&removed).unwrap();
+        assert_error(
+            f.chunk(&session, 1, b"cdefg".to_vec()).await,
+            Code::UNKNOWN_ERROR,
+        )
+        .await;
+        let response = f
+            .complete(session.paste_id, &session.session_token, f.phone.id())
+            .await;
+        assert_eq!(
+            f.decode::<PushCompleteResponse>(response)
+                .await
+                .missing_chunks,
+            [0, 1]
+        );
+        fs::write(&removed, [0; 3]).unwrap();
+        assert_eq!(
+            f.chunk(&session, 1, b"cdefg".to_vec()).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            f.chunk(&session, 1, b"xxxxx".to_vec()).await.status(),
+            StatusCode::OK
+        );
+        let response = f
+            .complete(session.paste_id, &session.session_token, f.phone.id())
+            .await;
+        assert_eq!(
+            f.decode::<PushCompleteResponse>(response)
+                .await
+                .missing_chunks,
+            [0]
+        );
+
+        let mut chunk = vec![42; CHUNK_SIZE - 2];
+        chunk.extend_from_slice(b"ab");
+        f.desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_file_receipt BEFORE INSERT ON PasteRemoteCursorEntity
+BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
+            )
+            .unwrap();
+        assert_error(
+            f.chunk(&session, 0, chunk.clone()).await,
+            Code::PUSH_COMPLETE_FAIL,
+        )
+        .await;
+        assert!(
+            f.dao
+                .get_loading_paste_data(session.paste_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), None);
+        f.desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_file_receipt")
+            .unwrap();
+        assert_eq!(
+            f.chunk(&session, 0, chunk.clone()).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(f.chunk(&session, 0, chunk).await.status(), StatusCode::OK);
+        let response = f
+            .complete(session.paste_id, &session.session_token, f.phone.id())
+            .await;
+        assert!(
+            f.decode::<PushCompleteResponse>(response)
+                .await
+                .is_complete()
+        );
+        assert_error(
+            f.complete(session.paste_id, "bad-token", f.phone.id())
+                .await,
+            Code::NOT_FOUND_PUSH_SESSION,
+        )
+        .await;
+        assert!(
+            f.dao
+                .get_loaded_paste_data(session.paste_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
+        assert_eq!(fs::read(first).unwrap(), vec![42; CHUNK_SIZE - 2]);
+        assert_eq!(fs::read(directory.join("a")).unwrap(), b"abcd");
+        assert_eq!(fs::read(removed).unwrap(), b"efg");
+        assert_eq!(fs::metadata(empty).unwrap().len(), 0);
+
+        let mut late_paste = paste.clone();
+        late_paste.id -= 1;
+        let late: PushPrepareResponse = f.decode(f.prepare(&late_paste).await).await;
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
+        let mut first_chunk = vec![42; CHUNK_SIZE - 2];
+        first_chunk.extend_from_slice(b"ab");
+        let (first, second) = tokio::join!(
+            f.chunk(&late, 0, first_chunk),
+            f.chunk(&late, 1, b"cdefg".to_vec()),
+        );
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(second.status(), StatusCode::OK);
+        let late_row = f.dao.get_loaded_paste_data(late.paste_id).unwrap().unwrap();
+        let summary =
+            crosspaste_core::paste::reader::get_text(late_row.paste_appear_item.as_ref().unwrap());
+        assert_eq!(summary, "z-first.bin, a-dir, empty");
+        assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
+    }
+
+    #[tokio::test]
+    async fn secure_image_push_survives_a_permission_change_and_confirms_after_restart() {
+        let f = Fixture::new(true).await;
+        let bytes = b"image fixture";
+        let paste = paste(21, true, [("clip.png", file(bytes.len()))]);
+        let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
+        // Even an oversized encrypted body must be refused on the session first.
+        let wrong_token = f
+            .request("sync/file/push", f.phone.id())
+            .header(headers::PASTE_ID, session.paste_id)
+            .header(headers::SESSION_TOKEN, "wrong-token")
+            .header(headers::CHUNK_INDEX, 0)
+            .body(vec![0; CHUNK_SIZE + 64])
+            .send()
+            .await
+            .unwrap();
+        assert_error(wrong_token, Code::NOT_FOUND_PUSH_SESSION).await;
+        // A full extra block takes the ciphertext beyond the IV and padding allowance.
+        let oversized = f.chunk(&session, 0, vec![0; CHUNK_SIZE + 16]).await;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_error(oversized, Code::INVALID_PARAMETER).await;
+        f.desktop
+            .dao
+            .update_allow_receive(&SyncRuntimeInfo {
+                allow_receive: false,
+                ..f.desktop.stored(f.phone.id())
+            })
+            .unwrap();
+        let response = f.chunk(&session, 0, bytes.to_vec()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let encrypted = response.bytes().await.unwrap();
+        assert!(
+            f.phone
+                .secure_store
+                .get_message_processor(f.desktop.id())
+                .unwrap()
+                .decrypt(&encrypted)
+                .unwrap()
+                .is_empty()
+        );
+        let response = f
+            .complete(session.paste_id, &session.session_token, f.phone.id())
+            .await;
+        assert!(
+            f.decode::<PushCompleteResponse>(response)
+                .await
+                .is_complete()
+        );
+        let path = &f.file_paths(session.paste_id)[0];
+        assert!(
+            path.starts_with(
+                f.paths
+                    .resolve(crosspaste_storage::path::AppFileType::Image)
+            )
+        );
+        assert_eq!(fs::read(path).unwrap(), bytes);
+
+        let restarted = PushSessionManager::new(
+            f.dao.clone(),
+            f.paths.clone(),
+            f.desktop.secure_store.secure_key_pair().clone(),
+        );
+        restarted.recover_interrupted().unwrap();
+        assert_eq!(
+            restarted.complete(session.paste_id, f.phone.id(), &session.session_token),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            restarted.complete(session.paste_id, "tablet", &session.session_token),
+            Err(Code::NOT_FOUND_PUSH_SESSION)
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_paths_do_not_allocate_and_interrupted_pushes_leave_receipts_retryable() {
+        let f = Fixture::new(false).await;
+        let directory = FileInfoTree::Dir {
+            tree: [("../escape".into(), file(5))].into_iter().collect(),
+            size: 5,
+            hash: "unsafe".into(),
+        };
+        assert_error(
+            f.prepare(&paste(1, false, [("dir", directory)])).await,
+            Code::PUSH_SESSION_REJECTED,
+        )
+        .await;
+        assert!(f.dao.get_paste_data_list(10).unwrap().is_empty());
+        let oversized = paste(2, false, [("huge", file(1))]);
+        let mut oversized = oversized;
+        let Some(PasteItem::Files(files)) = oversized.paste_appear_item.as_mut() else {
+            unreachable!()
+        };
+        let size = (crosspaste_core::paste::file_transfer_limits::MAX_SINGLE_FILE_SIZE + 1) as i64;
+        files.size = size;
+        files.file_info_tree_map["huge"] = FileInfoTree::File {
+            size,
+            hash: "huge".into(),
+        };
+        assert_error(f.prepare(&oversized).await, Code::PUSH_SESSION_REJECTED).await;
+        assert!(f.dao.get_paste_data_list(10).unwrap().is_empty());
+
+        let paste = paste(20, false, [("retry", file(3))]);
+        let legacy_id = f
+            .dao
+            .create_paste_data(&paste, Some(crosspaste_core::paste::paste_state::LOADING))
+            .unwrap();
+        f.desktop.database.connection().execute(
+            "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId) VALUES (?, ?, ?)",
+            (f.phone.id(), 19, legacy_id),
+        ).unwrap();
+        let legacy_file = f.file_paths(legacy_id).remove(0);
+        fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        fs::write(&legacy_file, b"old").unwrap();
+        let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
+        let file = &f.file_paths(session.paste_id)[0];
+        assert!(file.exists());
+        let restarted = PushSessionManager::new(
+            f.dao.clone(),
+            f.paths.clone(),
+            f.desktop.secure_store.secure_key_pair().clone(),
+        );
+        restarted.recover_interrupted().unwrap();
+        assert!(!file.exists());
+        assert!(
+            f.dao
+                .get_no_delete_paste_data(session.paste_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(f.dao.get_delete_paste_data(legacy_id).unwrap().is_some());
+        assert_eq!(fs::read(legacy_file).unwrap(), b"old");
+        let tasks: i64 = f
+            .desktop
+            .database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteTaskEntity WHERE pasteDataId = ? AND taskType = ?",
+                (
+                    legacy_id,
+                    crosspaste_storage::task::task_type::DELETE_PASTE_TASK,
+                ),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tasks, 1);
+        assert_eq!(
+            f.dao.reserve_pull_receipts(f.phone.id(), &[19]).unwrap(),
+            [19]
+        );
+        assert_eq!(
+            f.dao.reserve_pull_receipts(f.phone.id(), &[20]).unwrap(),
+            [20]
+        );
+        assert!(restarted.prepare(paste).is_ok());
+        restarted.stop();
+    }
+}
