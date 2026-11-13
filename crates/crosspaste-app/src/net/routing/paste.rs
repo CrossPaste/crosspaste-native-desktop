@@ -302,6 +302,33 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         assert_eq!(delete_tasks, 2);
     }
 
+    #[test]
+    fn live_copy_retires_matching_history_from_another_peer() {
+        let desktop = Device::new("desktop");
+        for peer in ["phone", "tablet"] {
+            desktop.know_as(peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
+        }
+        let store = dao(&desktop);
+        let mut paste = PasteData {
+            app_instance_id: "phone".into(),
+            remote: true,
+            ..text(10, "shared content")
+        };
+        store.receive_live_paste(&paste, true).unwrap();
+        let phone_copy = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+
+        paste.app_instance_id = "tablet".into();
+        paste.id = 20;
+        store.receive_live_paste(&paste, true).unwrap();
+
+        let history = store.get_paste_data_list(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].app_instance_id, "tablet");
+        assert!(store.get_delete_paste_data(phone_copy).unwrap().is_some());
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(10));
+        assert_eq!(store.pull_after_id("tablet").unwrap(), Some(20));
+    }
+
     #[tokio::test]
     async fn legacy_delivery_without_a_remote_id_writes_history_without_advancing_the_cursor() {
         let desktop = Device::new("desktop");

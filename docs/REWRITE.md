@@ -178,6 +178,7 @@ SPAKE2 is checked against the RFC 9382 Appendix B vectors and against `kotlin_pa
 
 | Area | Kotlin | Status |
 |---|---|---|
+| Reuse the live receive rules to retire older matching copies when storing a non-file history pull in `complete_pull_receipt`. Use one transaction for the insert, retirement, and receipt settlement. Pull currently keeps both copies. | `PasteReleaseService.releaseRemoteNonFilePaste`, `markDeleteSameHash` | ⬜ |
 | Streaming MurmurHash3 for file hashing | `MurmurHash3` streaming API, desktop `FileUtils` | ⬜ |
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket authentication codec and session | `app/.../net/ws/*` | ⬜ |

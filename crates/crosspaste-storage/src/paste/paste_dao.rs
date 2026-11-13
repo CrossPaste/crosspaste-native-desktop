@@ -235,11 +235,14 @@ VALUES (?, ?)",
 
         if paste.id > 0 {
             match pending_paste_state(&tx, peer, paste.id)? {
-                Some(Some(state)) => {
-                    if state == paste_state::LOADED {
-                        settle_pull_receipt(&tx, peer, paste.id)?;
-                        tx.commit()?;
-                    }
+                Some(Some(paste_state::LOADED)) => {
+                    settle_pull_receipt(&tx, peer, paste.id)?;
+                    tx.commit()?;
+                    return Ok(LivePasteReceipt::Accepted);
+                }
+                Some(Some(_)) => {
+                    // A legacy Kotlin receipt can already own an unfinished row. Leave
+                    // that row and its receipt in place when acknowledging a retry.
                     return Ok(LivePasteReceipt::Accepted);
                 }
                 Some(None) => {}
@@ -262,7 +265,7 @@ VALUES (?, ?)",
                 let matches =
                     same_hash_paste_data_ids(&tx, &paste.hash, paste.paste_type, local_id)?;
                 if !matches.is_empty() {
-                    mark_deleted_and_queue_tasks(&tx, &matches, true)?;
+                    mark_deleted_and_queue_tasks(&tx, &matches, false)?;
                 }
             }
         }
