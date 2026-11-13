@@ -7,6 +7,7 @@
 
 pub mod pairing_v3;
 pub mod pull;
+pub mod push;
 pub mod sync;
 
 use crosspaste_core::exception::StandardErrorCode;
@@ -32,6 +33,13 @@ pub enum ClientApiError {
 }
 
 impl ClientApiError {
+    pub fn with_code(code: StandardErrorCode, message: impl Into<String>) -> Self {
+        Self::Failure(FailResponse {
+            error_code: code.code(),
+            message: message.into(),
+        })
+    }
+
     /// Kotlin `createFailureResult(failResponse)`: a code Kotlin does not know becomes
     /// `UNKNOWN_ERROR`.
     fn failure(fail_response: FailResponse) -> Self {

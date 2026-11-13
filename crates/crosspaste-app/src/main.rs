@@ -19,6 +19,7 @@ mod platform_utils;
 #[allow(dead_code)]
 mod secure;
 mod secure_store;
+mod send_command;
 mod striped_mutex;
 // The handler queries and manual resolves are driven by the UI, mDNS, and sync.
 #[allow(dead_code)]
@@ -36,6 +37,13 @@ const HEADLESS_FLAG: &str = "--headless";
 fn main() -> ExitCode {
     init_logging();
 
+    let file_send = match send_command::parse(std::env::args_os()) {
+        Ok(command) => command,
+        Err(error) => {
+            tracing::error!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let pair_target = match pair_target(std::env::args_os()) {
         Ok(target) => target,
         Err(e) => {
@@ -43,10 +51,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if pair_target.is_none() && !is_headless(std::env::args_os()) {
+    if file_send.is_none() && pair_target.is_none() && !is_headless(std::env::args_os()) {
         tracing::error!(
-            "the UI is not implemented yet; run with {HEADLESS_FLAG}, or `{} <host>[:port]`",
-            pair_command::PAIR_COMMAND
+            "the UI is not implemented yet; use {HEADLESS_FLAG}, `{} <host>[:port]`, or `{} <paste-id> <peer-id>`",
+            pair_command::PAIR_COMMAND,
+            send_command::SEND_COMMAND,
         );
         return ExitCode::FAILURE;
     }
@@ -66,9 +75,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match pair_target {
-        Some(to) => runtime.block_on(run_pair(bootstrap, to)),
-        None => runtime.block_on(run_headless(bootstrap)),
+    match (file_send, pair_target) {
+        (Some(command), _) => runtime.block_on(send_command::run(bootstrap, command)),
+        (_, Some(to)) => runtime.block_on(run_pair(bootstrap, to)),
+        _ => runtime.block_on(run_headless(bootstrap)),
     }
 }
 

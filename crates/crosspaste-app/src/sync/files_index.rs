@@ -1,16 +1,18 @@
-//! Kotlin's `FileTransferResourceLimits`, `FilesIndex` and receive-side file layout.
+//! Kotlin's file transfer limits and shared send/receive chunk layout.
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crosspaste_core::paste::file_transfer_limits::{
-    MAX_CHUNK_COUNT, MAX_SINGLE_FILE_SIZE, MAX_TOTAL_SIZE, MAX_TREE_DEPTH, MAX_TREE_NODES,
+    MAX_CHUNK_COUNT, MAX_CHUNK_SIZE, MAX_SINGLE_FILE_SIZE, MAX_TOTAL_SIZE, MAX_TREE_DEPTH,
+    MAX_TREE_NODES,
 };
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::files::{
-    file_push_directories, get_file_paths, safe_storage_component,
+    file_base_path, file_push_directories, get_file_paths, safe_storage_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 
@@ -32,6 +34,8 @@ struct FileSlice {
     path: PathBuf,
     offset: u64,
     size: usize,
+    file_size: u64,
+    source_root: Option<Arc<Path>>,
 }
 
 #[derive(Default)]
@@ -41,7 +45,7 @@ struct Metadata {
     size: u64,
 }
 
-pub fn validate_file_transfer_metadata(paste: &PasteData) -> io::Result<()> {
+pub fn validate_file_transfer_metadata(paste: &PasteData) -> io::Result<u64> {
     if !safe_storage_component(&paste.app_instance_id) || !paste.has_valid_content() {
         return Err(invalid("invalid file paste"));
     }
@@ -74,10 +78,10 @@ pub fn validate_file_transfer_metadata(paste: &PasteData) -> io::Result<()> {
             return Err(invalid("file item count or size does not match its tree"));
         }
     }
-    if total.files == 0 || total.size.div_ceil(CHUNK_SIZE as u64) > MAX_CHUNK_COUNT as u64 {
-        return Err(invalid("invalid chunk count"));
+    if total.files == 0 {
+        return Err(invalid("file paste contains no files"));
     }
-    Ok(())
+    Ok(total.size)
 }
 
 impl Metadata {
@@ -117,16 +121,47 @@ impl FilesIndex {
         paths: &UserDataPathProvider,
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
-        let mut index = Self::default();
         for directory in file_push_directories(paste, paths) {
             ensure_directory(directory, created_directories)?;
         }
+        Self::build(paste, paths, CHUNK_SIZE, true)
+    }
+
+    pub fn for_send(
+        paste: &PasteData,
+        paths: &UserDataPathProvider,
+        chunk_size: usize,
+        total_size: u64,
+    ) -> io::Result<Self> {
+        if !(1..=MAX_CHUNK_SIZE as usize).contains(&chunk_size)
+            || total_size.div_ceil(chunk_size as u64) > MAX_CHUNK_COUNT as u64
+        {
+            return Err(invalid(
+                "source requires an invalid number or size of chunks",
+            ));
+        }
+        Self::build(paste, paths, chunk_size, false)
+    }
+
+    fn build(
+        paste: &PasteData,
+        paths: &UserDataPathProvider,
+        chunk_size: usize,
+        receive: bool,
+    ) -> io::Result<Self> {
+        let mut index = Self::default();
         for item in paste.appear_items() {
             let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
                 continue;
             };
             let bound = get_file_paths(item, paths);
-            if let Some(parent) = bound.first().and_then(|path| path.parent()) {
+            let root = if receive {
+                None
+            } else {
+                let root = file_base_path(item, paths).expect("a file item has a base path");
+                Some(Arc::<Path>::from(root.canonicalize()?))
+            };
+            if receive && let Some(parent) = bound.first().and_then(|path| path.parent()) {
                 fs::create_dir(parent)?;
             }
             for path in bound {
@@ -138,49 +173,76 @@ impl FilesIndex {
                     .file_info_tree_map
                     .get(name)
                     .ok_or_else(|| invalid("bound file is missing from the tree"))?;
-                index.prepare_tree(path, tree)?;
+                index.index_tree(path, tree, chunk_size, root.as_ref())?;
             }
         }
         Ok(index)
     }
 
-    fn prepare_tree(&mut self, path: PathBuf, tree: &FileInfoTree) -> io::Result<()> {
+    fn index_tree(
+        &mut self,
+        path: PathBuf,
+        tree: &FileInfoTree,
+        chunk_size: usize,
+        source_root: Option<&Arc<Path>>,
+    ) -> io::Result<()> {
+        let path = if let Some(root) = source_root {
+            source_path(&path, root)?
+        } else {
+            path
+        };
         match tree {
             FileInfoTree::File { size, .. } => {
                 let size = *size as u64;
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)?;
-                file.set_len(size)?;
-                self.add_file(path, size);
+                if source_root.is_some() {
+                    check_source_file(&path, size)?;
+                } else {
+                    let file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    file.set_len(size)?;
+                }
+                self.add_file(path, size, chunk_size, source_root);
             }
             FileInfoTree::Dir { .. } => {
-                fs::create_dir(&path)?;
+                if source_root.is_none() {
+                    fs::create_dir(&path)?;
+                } else if !path.is_dir() {
+                    return Err(invalid("source directory is missing"));
+                }
                 for (name, child) in tree.sorted_children() {
-                    self.prepare_tree(path.join(name), child)?;
+                    self.index_tree(path.join(name), child, chunk_size, source_root)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn add_file(&mut self, path: PathBuf, size: u64) {
+    fn add_file(
+        &mut self,
+        path: PathBuf,
+        size: u64,
+        chunk_size: usize,
+        source_root: Option<&Arc<Path>>,
+    ) {
         let mut offset = 0;
         loop {
             if self
                 .chunks
                 .last()
-                .is_none_or(|chunk| chunk.size == CHUNK_SIZE && offset < size)
+                .is_none_or(|chunk| chunk.size == chunk_size && offset < size)
             {
                 self.chunks.push(FilesChunk::default());
             }
             let chunk = self.chunks.last_mut().expect("a chunk was just allocated");
-            let count = (size - offset).min((CHUNK_SIZE - chunk.size) as u64) as usize;
+            let count = (size - offset).min((chunk_size - chunk.size) as u64) as usize;
             chunk.slices.push(FileSlice {
                 path: path.clone(),
                 offset,
                 size: count,
+                file_size: size,
+                source_root: source_root.cloned(),
             });
             chunk.size += count;
             offset += count as u64;
@@ -227,6 +289,25 @@ fn sync_directory_tree(directory: &Path) -> io::Result<()> {
 }
 
 impl FilesChunk {
+    pub fn read(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.size];
+        let mut remaining = bytes.as_mut_slice();
+        for slice in &self.slices {
+            let root = slice
+                .source_root
+                .as_deref()
+                .ok_or_else(|| invalid("chunk has no source path"))?;
+            let path = source_path(&slice.path, root)?;
+            check_source_file(&path, slice.file_size)?;
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(slice.offset))?;
+            let (data, rest) = remaining.split_at_mut(slice.size);
+            file.read_exact(data)?;
+            remaining = rest;
+        }
+        Ok(bytes)
+    }
+
     pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
         let mut remaining = bytes;
         for slice in &self.slices {
@@ -238,6 +319,24 @@ impl FilesChunk {
         }
         Ok(())
     }
+}
+
+fn check_source_file(path: &Path, size: u64) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() != size {
+        return Err(invalid(
+            "source file size or type no longer matches the paste",
+        ));
+    }
+    Ok(())
+}
+
+fn source_path(path: &Path, root: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if !canonical.starts_with(root) || canonical == root {
+        return Err(invalid("source path escapes its paste storage"));
+    }
+    Ok(canonical)
 }
 
 /// The configured storage root may itself be a symlink. Never follow links in the

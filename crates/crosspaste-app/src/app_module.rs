@@ -7,14 +7,19 @@
 use std::io;
 use std::sync::Arc;
 
+use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
+use crate::config::PasteSyncConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
+use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
 use crate::net::client_api::pull::PullClientApi;
+use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::sync::SyncClientApi;
+use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
 use crate::net::routing::paste::PasteRouting;
@@ -32,6 +37,7 @@ use crate::pairing::system_clock;
 use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
+use crate::sync::file_push_service::FilePushService;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
@@ -40,7 +46,7 @@ use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::secure::SqlSecureDao;
-use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 use crosspaste_storage::{DB_NAME, Database};
 
 /// The services this run created.
@@ -48,6 +54,10 @@ pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     pub sync_client_api: Arc<SyncClientApi>,
     sync_manager: Arc<SyncManager>,
+    paste_dao: Arc<SqlPasteDao>,
+    sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
+    paste_sync_config: PasteSyncConfig,
+    file_push_service: FilePushService,
     paste_pull_trigger: PastePullTrigger,
     push_sessions: Arc<PushSessionManager>,
     push_sweep: Option<(
@@ -108,6 +118,8 @@ impl AppModule {
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
         let pull_client_api =
             PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
+        let push_client_api =
+            PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
             paste_client,
@@ -123,7 +135,12 @@ impl AppModule {
             sync_runtime_info_dao.clone(),
             telnet_helper,
         ));
-        let sync_manager = Arc::new(SyncManager::new(sync_resolver, sync_runtime_info_dao));
+        let sync_manager = Arc::new(SyncManager::new(
+            sync_resolver,
+            sync_runtime_info_dao.clone(),
+        ));
+        let file_push_service =
+            FilePushService::new(push_client_api, user_data_path_provider.clone());
         let paste_pull_service = Arc::new(PastePullService::new(
             paste_dao.clone(),
             pull_client_api,
@@ -158,7 +175,7 @@ impl AppModule {
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             sync_manager.clone(),
-            bootstrap.config.paste_sync,
+            bootstrap.config.paste_sync.clone(),
         ));
         let push_sessions = Arc::new(PushSessionManager::new(
             paste_dao.clone(),
@@ -168,7 +185,7 @@ impl AppModule {
         let paste_routing = Arc::new(PasteRouting::new(
             app_info.app_instance_id.clone(),
             sync_manager.clone(),
-            paste_dao,
+            paste_dao.clone(),
             bootstrap.config.max_non_file_paste_size,
             push_sessions.clone(),
         ));
@@ -195,11 +212,72 @@ impl AppModule {
             pairing_protocol_v3_service,
             sync_client_api,
             sync_manager,
+            paste_dao,
+            sync_runtime_info_dao,
+            paste_sync_config: bootstrap.config.paste_sync,
+            file_push_service,
             paste_pull_trigger,
             push_sessions,
             push_sweep: None,
             paste_server,
         })
+    }
+
+    /// Explicitly send an existing local file or image paste to one connected peer.
+    pub async fn send_file_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        let dao = self.paste_dao.clone();
+        let peer_dao = self.sync_runtime_info_dao.clone();
+        let peer_id = peer.to_owned();
+        let (paste, info) = tokio::task::spawn_blocking(move || {
+            let info = peer_dao.get_sync_runtime_info(&peer_id)?;
+            let paste = dao.get_loaded_paste_data(paste_id)?;
+            Ok::<_, crosspaste_storage::Error>((paste, info))
+        })
+        .await
+        .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?
+        .map_err(|error| ClientApiError::with_code(Code::UNKNOWN_ERROR, error.to_string()))?;
+        let info = info.ok_or_else(|| {
+            ClientApiError::with_code(Code::NOT_FOUND_APP_INSTANCE_ID, "Unknown device")
+        })?;
+        if !info.allow_send {
+            return Err(ClientApiError::with_code(
+                Code::SYNC_NOT_ALLOW_SEND_BY_USER,
+                "Sending to this device is disabled",
+            ));
+        }
+        let (Some(host), Ok(port)) = (info.connect_host_address, u16::try_from(info.port)) else {
+            return Err(ClientApiError::with_code(
+                Code::CANT_GET_SYNC_ADDRESS,
+                "Device has no connected address",
+            ));
+        };
+        if info.connect_state != sync_state::CONNECTED || host.is_empty() || port == 0 {
+            return Err(ClientApiError::with_code(
+                Code::CANT_GET_SYNC_ADDRESS,
+                "Device is not connected",
+            ));
+        }
+        let paste = paste.filter(|paste| !paste.remote).ok_or_else(|| {
+            ClientApiError::with_code(
+                Code::SYNC_PASTE_NOT_FOUND_DATA,
+                "Local paste is unavailable",
+            )
+        })?;
+        if !paste.is_file_type() {
+            return Err(ClientApiError::with_code(
+                Code::PUSH_NOT_FILE_TYPE,
+                "Expected a file or image paste",
+            ));
+        }
+        if !self.paste_sync_config.allows_paste(&paste) {
+            return Err(ClientApiError::with_code(
+                Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+                "Paste is excluded by sync settings",
+            ));
+        }
+        self.file_push_service
+            .push_files(paste, peer, &HostAndPort::new(host, port))
+            .await
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
@@ -367,5 +445,152 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
         assert_ne!(app.start().await.unwrap(), 0);
         assert!(dao.get_loading_paste_data(id).unwrap().is_some());
         app.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sends_a_loaded_local_file_only_to_a_connected_peer_with_permission() {
+        use std::fs;
+
+        use crate::sync::test_support::{Device, LOOPBACK, wait_until};
+        use crosspaste_core::paste::{
+            FileInfoTree, PasteData, PasteItem, PasteType, create, paste_state,
+        };
+
+        let sender_root = tempfile::tempdir().unwrap();
+        let receiver_root = tempfile::tempdir().unwrap();
+        let receiver = Device::new("receiver");
+        receiver.know_as("sender", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = receiver.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("sender").is_some()).await;
+        let paths = Arc::new(UserDataPathProvider::new(receiver_root.path().into()));
+        let received = Arc::new(SqlPasteDao::new(
+            receiver.app_info.clone(),
+            receiver.database.clone(),
+            paths.clone(),
+        ));
+        let sessions = Arc::new(PushSessionManager::new(
+            received.clone(),
+            paths.clone(),
+            receiver.secure_store.secure_key_pair().clone(),
+        ));
+        let server = receiver
+            .serve_routes(
+                manager.clone(),
+                crate::net::routing::paste::paste_routing(Arc::new(PasteRouting::new(
+                    receiver.id().into(),
+                    manager.clone(),
+                    received.clone(),
+                    8,
+                    sessions,
+                ))),
+            )
+            .await;
+        let app = AppModule::new(Bootstrap {
+            user_dir: sender_root.path().into(),
+            data_dir: sender_root.path().into(),
+            app_instance_id: "sender".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig::default(),
+        })
+        .unwrap();
+        let info = receiver
+            .sync_info_factory
+            .create_sync_info(Vec::new())
+            .await;
+        app.sync_runtime_info_dao
+            .insert_or_update_sync_info(&info, None)
+            .unwrap();
+        let mut peer = app
+            .sync_runtime_info_dao
+            .get_sync_runtime_info(receiver.id())
+            .unwrap()
+            .unwrap();
+        peer.connect_host_address = Some(LOOPBACK.into());
+        peer.connect_network_prefix_length = Some(8);
+        peer.port = i32::from(server.port);
+        peer.connect_state = sync_state::DISCONNECTED;
+        app.sync_runtime_info_dao
+            .update_connect_info(&peer)
+            .unwrap();
+        let payload = b"file from existing history";
+        fs::write(sender_root.path().join("report.bin"), payload).unwrap();
+        let files = create::files(
+            Vec::new(),
+            Some(sender_root.path().to_str().unwrap().into()),
+            vec!["report.bin".into()],
+            [(
+                "report.bin".into(),
+                FileInfoTree::File {
+                    size: payload.len() as i64,
+                    hash: "fixture".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let paste = PasteData {
+            app_instance_id: "sender".into(),
+            paste_type: PasteType::FILE.code,
+            hash: files.hash.clone(),
+            size: files.size,
+            paste_appear_item: Some(PasteItem::Files(files)),
+            ..Default::default()
+        };
+        let id = app
+            .paste_dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+        assert_eq!(
+            app.send_file_paste(id, receiver.id())
+                .await
+                .unwrap_err()
+                .error_code(),
+            Some(Code::CANT_GET_SYNC_ADDRESS.code())
+        );
+        peer.connect_state = sync_state::CONNECTED;
+        app.sync_runtime_info_dao
+            .update_connect_info(&peer)
+            .unwrap();
+        peer.allow_send = false;
+        app.sync_runtime_info_dao.update_allow_send(&peer).unwrap();
+        assert_eq!(
+            app.send_file_paste(id, receiver.id())
+                .await
+                .unwrap_err()
+                .error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_USER.code())
+        );
+        peer.allow_send = true;
+        app.sync_runtime_info_dao.update_allow_send(&peer).unwrap();
+        let remote_id = app
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    remote: true,
+                    ..paste
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        assert_eq!(
+            app.send_file_paste(remote_id, receiver.id())
+                .await
+                .unwrap_err()
+                .error_code(),
+            Some(Code::SYNC_PASTE_NOT_FOUND_DATA.code())
+        );
+        assert!(received.get_paste_data_list(10).unwrap().is_empty());
+
+        app.send_file_paste(id, receiver.id()).await.unwrap();
+        let row = received.get_latest_loaded_paste_data().unwrap().unwrap();
+        let files = crosspaste_storage::paste::files::get_file_paths(
+            row.paste_appear_item.as_ref().unwrap(),
+            &paths,
+        );
+        assert_eq!(fs::read(&files[0]).unwrap(), payload);
+        assert_eq!(received.pull_after_id("sender").unwrap(), Some(id));
+        manager.stop();
     }
 }

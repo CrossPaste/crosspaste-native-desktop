@@ -1,0 +1,513 @@
+//! Kotlin `FilePushService`: send existing files through a prepared HTTP push session.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crosspaste_core::dto::push::PushPrepareResponse;
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::PasteData;
+use crosspaste_core::paste::file_transfer_limits::{
+    MAX_CHUNK_COUNT, MAX_CHUNK_SIZE, MAX_SESSION_TOKEN_LENGTH,
+};
+use crosspaste_storage::path::UserDataPathProvider;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use tokio::sync::Semaphore;
+
+use crate::net::HostAndPort;
+use crate::net::client_api::push::PushClientApi;
+use crate::net::client_api::{ClientApiError, ClientApiResult};
+use crate::sync::files_index::{FilesIndex, validate_file_transfer_metadata};
+
+const MAX_COMPLETE_ROUNDS: usize = 2;
+const MAX_IN_FLIGHT_CHUNKS: usize = 4;
+
+pub struct FilePushService {
+    client: PushClientApi,
+    paths: Arc<UserDataPathProvider>,
+    chunk_slots: Arc<Semaphore>,
+}
+
+impl FilePushService {
+    pub fn new(client: PushClientApi, paths: Arc<UserDataPathProvider>) -> Self {
+        Self {
+            client,
+            paths,
+            chunk_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_CHUNKS)),
+        }
+    }
+
+    pub async fn push_files(
+        &self,
+        paste: PasteData,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        if !paste.is_file_type() {
+            return Err(ClientApiError::with_code(
+                Code::PUSH_NOT_FILE_TYPE,
+                "Expected a file or image paste",
+            ));
+        }
+        let total_size = validate_file_transfer_metadata(&paste)
+            .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
+        let session = self.client.prepare_push(&paste, peer, address).await?;
+        validate_prepare(&session)?;
+
+        let paths = self.paths.clone();
+        let chunk_size = session.chunk_size as usize;
+        let index = tokio::task::spawn_blocking(move || {
+            FilesIndex::for_send(&paste, &paths, chunk_size, total_size)
+        })
+        .await
+        .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?
+        .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
+        if index.chunks.len() != session.chunk_count as usize {
+            return Err(ClientApiError::with_code(
+                Code::PUSH_CHUNK_COUNT_MISMATCH,
+                "Peer chunk count does not match source files",
+            ));
+        }
+        let index = Arc::new(index);
+        let mut pending: Vec<_> = (0..session.chunk_count).collect();
+        for _ in 0..MAX_COMPLETE_ROUNDS {
+            self.upload_chunks(&index, &session, pending, peer, address)
+                .await?;
+            pending = self
+                .client
+                .complete_push(&session, peer, address)
+                .await?
+                .missing_chunks;
+            validate_missing_chunks(&pending, session.chunk_count)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+        }
+        Err(ClientApiError::with_code(
+            Code::PUSH_COMPLETE_FAIL,
+            "Peer still reports missing chunks after retry",
+        ))
+    }
+
+    async fn upload_chunks(
+        &self,
+        files: &Arc<FilesIndex>,
+        session: &PushPrepareResponse,
+        chunks: Vec<i32>,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        stream::iter(chunks)
+            .map(|index| async move {
+                let permit = Arc::new(
+                    self.chunk_slots
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("chunk semaphore stays open"),
+                );
+                let read_permit = permit.clone();
+                let files = files.clone();
+                let bytes = tokio::task::spawn_blocking(move || {
+                    // Keep the slot until the blocking read ends even if the upload is cancelled.
+                    let _permit = read_permit;
+                    files.chunks[index as usize].read()
+                })
+                .await
+                .map_err(|error| local_error(Code::PUSH_CHUNK_UPLOAD_FAIL, error))?
+                .map_err(|error| local_error(Code::PUSH_CHUNK_UPLOAD_FAIL, error))?;
+                let result = self
+                    .client
+                    .push_chunk(session, index, bytes, peer, address)
+                    .await;
+                drop(permit);
+                result
+            })
+            .buffer_unordered(MAX_IN_FLIGHT_CHUNKS)
+            .try_for_each(|()| async { Ok(()) })
+            .await
+    }
+}
+
+fn validate_prepare(session: &PushPrepareResponse) -> ClientApiResult<()> {
+    if session.paste_id <= 0
+        || !(1..=MAX_CHUNK_COUNT as i32).contains(&session.chunk_count)
+        || !(1..=MAX_CHUNK_SIZE).contains(&session.chunk_size)
+        || session.session_token.is_empty()
+        || session.session_token.len() > MAX_SESSION_TOKEN_LENGTH
+        || session
+            .session_token
+            .bytes()
+            .any(|byte| !byte.is_ascii_graphic())
+    {
+        return Err(ClientApiError::with_code(
+            Code::PUSH_PREPARE_FAIL,
+            "Peer returned invalid push session parameters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_missing_chunks(chunks: &[i32], chunk_count: i32) -> ClientApiResult<()> {
+    let mut seen = HashSet::new();
+    if chunks.len() > chunk_count as usize
+        || chunks
+            .iter()
+            .any(|&index| !(0..chunk_count).contains(&index) || !seen.insert(index))
+    {
+        return Err(ClientApiError::with_code(
+            Code::PUSH_COMPLETE_FAIL,
+            "Peer returned invalid missing chunk indexes",
+        ));
+    }
+    Ok(())
+}
+
+fn local_error(code: Code, error: impl std::fmt::Display) -> ClientApiError {
+    tracing::warn!(%error, "File push failed");
+    ClientApiError::with_code(code, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use axum::body::{Bytes, to_bytes};
+    use axum::extract::Request;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use crosspaste_core::dto::push::{
+        FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PushCompleteResponse, headers,
+    };
+    use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::net::paste_client::{
+        HEADER_APP_INSTANCE_ID, HEADER_TARGET_APP_INSTANCE_ID, PasteClient,
+    };
+    use crate::net::response::{fail_response, success_response};
+    use crate::sync::test_support::{Device, LOOPBACK, serve};
+
+    #[derive(Default)]
+    struct Calls {
+        uploads: Mutex<Vec<(i32, Vec<u8>)>>,
+        prepares: AtomicUsize,
+        completes: AtomicUsize,
+    }
+
+    fn source() -> (TempDir, Arc<UserDataPathProvider>, PasteData) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), b"abcdef").unwrap();
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().into()));
+        let files = create::files(
+            Vec::new(),
+            Some(dir.path().to_str().unwrap().into()),
+            vec!["file".into()],
+            [(
+                "file".into(),
+                FileInfoTree::File {
+                    size: 6,
+                    hash: "file-hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let paste = PasteData {
+            id: 12,
+            app_instance_id: "sender".into(),
+            paste_type: PasteType::FILE.code,
+            size: 6,
+            hash: files.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(files)),
+            ..Default::default()
+        };
+        (dir, paths, paste)
+    }
+
+    fn service(paths: Arc<UserDataPathProvider>, timeout: Duration) -> FilePushService {
+        let sender = Device::new("sender");
+        FilePushService::new(
+            PushClientApi::new(
+                Arc::new(PasteClient::new(sender.id().into(), sender.secure_store)),
+                false,
+            )
+            .with_chunk_timeout(timeout),
+            paths,
+        )
+    }
+
+    fn session() -> PushPrepareResponse {
+        PushPrepareResponse {
+            paste_id: 99,
+            chunk_count: 2,
+            chunk_size: 3,
+            session_token: "peer-token".into(),
+            need_icon: true,
+        }
+    }
+
+    fn routes(
+        calls: Arc<Calls>,
+        session: PushPrepareResponse,
+        missing: Vec<Vec<i32>>,
+        delay: Duration,
+    ) -> Router {
+        let prepare_calls = calls.clone();
+        let upload_calls = calls.clone();
+        Router::new()
+            .route(
+                "/sync/paste",
+                post(move |request: Request| {
+                    let session = session.clone();
+                    let calls = prepare_calls.clone();
+                    async move {
+                        assert_eq!(request.headers()[headers::SYNC_MODE], "push");
+                        assert_eq!(request.headers()[HEADER_APP_INSTANCE_ID], "sender");
+                        assert_eq!(request.headers()[HEADER_TARGET_APP_INSTANCE_ID], "receiver");
+                        let paste: PasteData = serde_json::from_slice(
+                            &to_bytes(request.into_body(), 4096).await.unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(paste.id, 12);
+                        calls.prepares.fetch_add(1, Ordering::Relaxed);
+                        Json(session)
+                    }
+                }),
+            )
+            .route(
+                FILE_PUSH_PATH,
+                post(move |request: Request| {
+                    let calls = upload_calls.clone();
+                    async move {
+                        assert_eq!(request.headers()[headers::PASTE_ID], "99");
+                        assert_eq!(request.headers()[headers::SESSION_TOKEN], "peer-token");
+                        assert_eq!(
+                            request.headers()["content-type"],
+                            "application/octet-stream"
+                        );
+                        let index = request.headers()[headers::CHUNK_INDEX]
+                            .to_str()
+                            .unwrap()
+                            .parse()
+                            .unwrap();
+                        let bytes: Bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+                        calls.uploads.lock().unwrap().push((index, bytes.to_vec()));
+                        tokio::time::sleep(delay).await;
+                        success_response()
+                    }
+                }),
+            )
+            .route(
+                PUSH_COMPLETE_PATH,
+                post(move |request: Request| {
+                    let calls = calls.clone();
+                    let missing = missing.clone();
+                    async move {
+                        assert_eq!(request.headers()[headers::PASTE_ID], "99");
+                        assert_eq!(request.headers()[headers::SESSION_TOKEN], "peer-token");
+                        let round = calls.completes.fetch_add(1, Ordering::Relaxed);
+                        Json(PushCompleteResponse {
+                            missing_chunks: missing[round].clone(),
+                        })
+                    }
+                }),
+            )
+    }
+
+    #[tokio::test]
+    async fn retries_only_missing_chunks_and_stops_after_two_rounds() {
+        let (_dir, paths, paste) = source();
+        let service = service(paths, Duration::from_secs(3));
+        for still_missing in [false, true] {
+            let calls = Arc::new(Calls::default());
+            let second = if still_missing { vec![1] } else { Vec::new() };
+            let server = serve(routes(
+                calls.clone(),
+                session(),
+                vec![vec![1], second],
+                Duration::ZERO,
+            ))
+            .await;
+            let result = service
+                .push_files(
+                    paste.clone(),
+                    "receiver",
+                    &HostAndPort::new(LOOPBACK, server.port),
+                )
+                .await;
+            if still_missing {
+                assert_eq!(
+                    result.unwrap_err().error_code(),
+                    Some(Code::PUSH_COMPLETE_FAIL.code())
+                );
+            } else {
+                result.unwrap();
+            }
+            let mut uploads = calls.uploads.lock().unwrap().clone();
+            uploads[..2].sort_unstable_by_key(|(index, _)| *index);
+            assert_eq!(
+                uploads,
+                [
+                    (0, b"abc".to_vec()),
+                    (1, b"def".to_vec()),
+                    (1, b"def".to_vec())
+                ]
+            );
+            assert_eq!(calls.prepares.load(Ordering::Relaxed), 1);
+            assert_eq!(calls.completes.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_peer_metadata_stops_without_an_extra_upload() {
+        let (_dir, paths, paste) = source();
+        let service = service(paths, Duration::from_secs(3));
+        for bad in [
+            PushPrepareResponse {
+                chunk_size: 0,
+                ..session()
+            },
+            PushPrepareResponse {
+                chunk_count: 0,
+                ..session()
+            },
+            PushPrepareResponse {
+                session_token: "bad\nheader".into(),
+                ..session()
+            },
+            PushPrepareResponse {
+                chunk_count: 3,
+                ..session()
+            },
+        ] {
+            let expected = if bad.chunk_count == 3 {
+                Code::PUSH_CHUNK_COUNT_MISMATCH
+            } else {
+                Code::PUSH_PREPARE_FAIL
+            };
+            let calls = Arc::new(Calls::default());
+            let server = serve(routes(calls.clone(), bad, Vec::new(), Duration::ZERO)).await;
+            let error = service
+                .push_files(
+                    paste.clone(),
+                    "receiver",
+                    &HostAndPort::new(LOOPBACK, server.port),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.error_code(), Some(expected.code()));
+            assert!(calls.uploads.lock().unwrap().is_empty());
+        }
+        for invalid_indexes in [vec![2], vec![-1], vec![1, 1]] {
+            let calls = Arc::new(Calls::default());
+            let server = serve(routes(
+                calls.clone(),
+                session(),
+                vec![invalid_indexes],
+                Duration::ZERO,
+            ))
+            .await;
+            let error = service
+                .push_files(
+                    paste.clone(),
+                    "receiver",
+                    &HostAndPort::new(LOOPBACK, server.port),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.error_code(), Some(Code::PUSH_COMPLETE_FAIL.code()));
+            assert_eq!(calls.uploads.lock().unwrap().len(), 2);
+            assert_eq!(calls.completes.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_file_timeout_and_peer_refusal_are_reported() {
+        let (dir, paths, paste) = source();
+        let service = service(paths, Duration::from_millis(100));
+        let calls = Arc::new(Calls::default());
+        let server = serve(routes(
+            calls.clone(),
+            session(),
+            Vec::new(),
+            Duration::from_secs(1),
+        ))
+        .await;
+        let address = HostAndPort::new(LOOPBACK, server.port);
+        assert_eq!(
+            service
+                .push_files(paste.clone(), "receiver", &address)
+                .await,
+            Err(ClientApiError::RequestTimeout)
+        );
+        assert_eq!(calls.completes.load(Ordering::Relaxed), 0);
+        fs::remove_file(dir.path().join("file")).unwrap();
+        let uploads = calls.uploads.lock().unwrap().len();
+        let error = service
+            .push_files(paste.clone(), "receiver", &address)
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), Some(Code::PUSH_PREPARE_FAIL.code()));
+        assert_eq!(calls.uploads.lock().unwrap().len(), uploads);
+
+        let server = serve(Router::new().route(
+            "/sync/paste",
+            post(|| async { fail_response(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER) }),
+        ))
+        .await;
+        let error = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, server.port))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.error_code(),
+            Some(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_cannot_forward_a_chunk_or_its_token_to_another_server() {
+        use axum::response::Redirect;
+
+        let (_dir, paths, paste) = source();
+        let service = service(paths, Duration::from_secs(3));
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let counter = forwarded.clone();
+        let other = serve(Router::new().route(
+            FILE_PUSH_PATH,
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    success_response()
+                }
+            }),
+        ))
+        .await;
+        let destination = format!("http://{LOOPBACK}:{}{FILE_PUSH_PATH}", other.port);
+        let peer = serve(
+            Router::new()
+                .route("/sync/paste", post(|| async { Json(session()) }))
+                .route(
+                    FILE_PUSH_PATH,
+                    post(move || {
+                        let destination = destination.clone();
+                        async move { Redirect::temporary(&destination) }
+                    }),
+                ),
+        )
+        .await;
+        assert!(
+            service
+                .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, peer.port))
+                .await
+                .is_err()
+        );
+        assert_eq!(forwarded.load(Ordering::Relaxed), 0);
+    }
+}

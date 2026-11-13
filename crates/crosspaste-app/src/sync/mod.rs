@@ -1,5 +1,6 @@
 //! The sync engine: ports of `app/.../sync/*` in crosspaste-desktop.
 
+pub mod file_push_service;
 pub mod files_index;
 pub mod paste_pull_service;
 pub mod paste_pull_trigger;
