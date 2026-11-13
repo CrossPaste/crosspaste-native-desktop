@@ -653,17 +653,44 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         let bytes = b"image fixture";
         let paste = paste(21, true, [("clip.png", file(bytes.len()))]);
         let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
-        // Even an oversized encrypted body must be refused on the session first.
-        let wrong_token = f
-            .request("sync/file/push", f.phone.id())
+        // Drive the router directly to prove authorization runs before any body read,
+        // independent of how the HTTP client handles an early response during a write.
+        let router = paste_routing(Arc::new(PasteRouting::new(
+            f.desktop.id().into(),
+            f.manager.clone(),
+            f.dao.clone(),
+            8,
+            f.sessions.clone(),
+        )))
+        .layer(axum::middleware::from_fn_with_state(
+            f.desktop.secure_store.clone(),
+            crate::net::plugin::server_encryption::server_encryption,
+        ));
+        let unread = futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("an unauthorized upload must not read its body")
+            },
+        );
+        let request = Request::post(FILE_PUSH_PATH)
+            .header(HEADER_APP_INSTANCE_ID, f.phone.id())
+            .header(HEADER_TARGET_APP_INSTANCE_ID, f.desktop.id())
+            .header(HEADER_SECURE, "1")
             .header(headers::PASTE_ID, session.paste_id)
             .header(headers::SESSION_TOKEN, "wrong-token")
             .header(headers::CHUNK_INDEX, 0)
-            .body(vec![0; CHUNK_SIZE + 64])
-            .send()
+            .body(axum::body::Body::from_stream(unread))
+            .unwrap();
+        let rejected = tower::ServiceExt::oneshot(router, request).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(rejected.into_body(), 4096)
             .await
             .unwrap();
-        assert_error(wrong_token, Code::NOT_FOUND_PUSH_SESSION).await;
+        assert_eq!(
+            serde_json::from_slice::<FailResponse>(&body)
+                .unwrap()
+                .error_code,
+            Code::NOT_FOUND_PUSH_SESSION.code()
+        );
         // A full extra block takes the ciphertext beyond the IV and padding allowance.
         let oversized = f.chunk(&session, 0, vec![0; CHUNK_SIZE + 16]).await;
         assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);

@@ -53,7 +53,7 @@ fn main() -> ExitCode {
     };
     if file_send.is_none() && pair_target.is_none() && !is_headless(std::env::args_os()) {
         tracing::error!(
-            "the UI is not implemented yet; use {HEADLESS_FLAG}, `{} <host>[:port]`, or `{} <paste-id> <peer-id>`",
+            "the UI is not implemented yet; use {HEADLESS_FLAG}, `{} <host>[:port]`, or `{} <paste-id> <peer-id>` with the headless service running and the peer connected",
             pair_command::PAIR_COMMAND,
             send_command::SEND_COMMAND,
         );

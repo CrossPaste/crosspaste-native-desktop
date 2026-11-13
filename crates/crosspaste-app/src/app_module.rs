@@ -486,7 +486,7 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
                 ))),
             )
             .await;
-        let app = AppModule::new(Bootstrap {
+        let mut app = AppModule::new(Bootstrap {
             user_dir: sender_root.path().into(),
             data_dir: sender_root.path().into(),
             app_instance_id: "sender".into(),
@@ -581,6 +581,39 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
                 .error_code(),
             Some(Code::SYNC_PASTE_NOT_FOUND_DATA.code())
         );
+
+        let text_id = app
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "sender".into(),
+                    paste_type: PasteType::TEXT.code,
+                    paste_appear_item: Some(PasteItem::Text(create::text(
+                        Vec::new(),
+                        "text".into(),
+                        None,
+                    ))),
+                    ..Default::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        assert_eq!(
+            app.send_file_paste(text_id, receiver.id())
+                .await
+                .unwrap_err()
+                .error_code(),
+            Some(Code::PUSH_NOT_FILE_TYPE.code())
+        );
+        app.paste_sync_config.enable_sync_file = false;
+        assert_eq!(
+            app.send_file_paste(id, receiver.id())
+                .await
+                .unwrap_err()
+                .error_code(),
+            Some(Code::SYNC_NOT_ALLOW_SEND_BY_APP.code())
+        );
+        app.paste_sync_config.enable_sync_file = true;
         assert!(received.get_paste_data_list(10).unwrap().is_empty());
 
         app.send_file_paste(id, receiver.id()).await.unwrap();

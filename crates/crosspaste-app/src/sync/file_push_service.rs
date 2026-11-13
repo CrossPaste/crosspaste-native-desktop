@@ -123,6 +123,8 @@ impl FilePushService {
                 result
             })
             .buffer_unordered(MAX_IN_FLIGHT_CHUNKS)
+            // Fail fast and drop the other upload futures. The receiver expires the
+            // unfinished session because this sender never requests completion.
             .try_for_each(|()| async { Ok(()) })
             .await
     }
@@ -247,6 +249,8 @@ mod tests {
             chunk_count: 2,
             chunk_size: 3,
             session_token: "peer-token".into(),
+            // The sender completes the file transfer even when the peer requests an icon.
+            // Icon upload is deferred.
             need_icon: true,
         }
     }
@@ -424,6 +428,86 @@ mod tests {
             assert_eq!(calls.uploads.lock().unwrap().len(), 2);
             assert_eq!(calls.completes.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_an_index_that_would_exceed_the_chunk_limit_before_uploading() {
+        let (dir, paths, mut paste) = source();
+        let size = MAX_CHUNK_COUNT + 1;
+        fs::write(dir.path().join("file"), vec![0; size]).unwrap();
+        let files = create::files(
+            Vec::new(),
+            Some(dir.path().to_str().unwrap().into()),
+            vec!["file".into()],
+            [(
+                "file".into(),
+                FileInfoTree::File {
+                    size: size as i64,
+                    hash: "large-index".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        paste.size = files.size;
+        paste.hash.clone_from(&files.hash);
+        paste.paste_appear_item = Some(PasteItem::Files(files));
+        let service = service(paths, Duration::from_secs(3));
+        let calls = Arc::new(Calls::default());
+        let server = serve(routes(
+            calls.clone(),
+            PushPrepareResponse {
+                chunk_size: 1,
+                chunk_count: MAX_CHUNK_COUNT as i32,
+                ..session()
+            },
+            Vec::new(),
+            Duration::ZERO,
+        ))
+        .await;
+
+        let error = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, server.port))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), Some(Code::PUSH_PREPARE_FAIL.code()));
+        assert_eq!(calls.prepares.load(Ordering::Relaxed), 1);
+        assert!(calls.uploads.lock().unwrap().is_empty());
+        assert_eq!(calls.completes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn preserves_a_chunk_error_code_without_requesting_completion() {
+        let (_dir, paths, paste) = source();
+        let service = service(paths, Duration::from_secs(3));
+        let completes = Arc::new(AtomicUsize::new(0));
+        let completed = completes.clone();
+        let server = serve(
+            Router::new()
+                .route("/sync/paste", post(|| async { Json(session()) }))
+                .route(
+                    FILE_PUSH_PATH,
+                    post(|| async { fail_response(Code::OUT_RANGE_CHUNK_INDEX) }),
+                )
+                .route(
+                    PUSH_COMPLETE_PATH,
+                    post(move || async move {
+                        completed.fetch_add(1, Ordering::Relaxed);
+                        Json(PushCompleteResponse {
+                            missing_chunks: Vec::new(),
+                        })
+                    }),
+                ),
+        )
+        .await;
+
+        let error = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, server.port))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), Some(Code::OUT_RANGE_CHUNK_INDEX.code()));
+        assert_eq!(completes.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

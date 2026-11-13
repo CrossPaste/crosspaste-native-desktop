@@ -14,6 +14,12 @@ There is no UI yet. Start the headless service (logs go to stderr; set `RUST_LOG
 cargo run -p crosspaste-app -- --headless
 ```
 
+Keep the headless service running until the target peer shows as connected in the local database. In a second terminal, send an existing local file or image paste by its history ID and the peer's app instance ID.
+
+```sh
+cargo run -p crosspaste-app -- send-file <paste-id> <peer-id>
+```
+
 See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress.
 
 ## Direction

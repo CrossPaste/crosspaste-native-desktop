@@ -7,7 +7,8 @@ use crate::bootstrap::Bootstrap;
 use crate::net::client_api::ClientApiError;
 
 pub const SEND_COMMAND: &str = "send-file";
-const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>";
+const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>\n\
+                     Run the headless service first and wait for the target device to connect.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendFile {
