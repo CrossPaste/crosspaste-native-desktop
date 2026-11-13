@@ -48,7 +48,7 @@ async fn authenticate(
     peer: &str,
 ) -> WsAuthenticationContext {
     let processor = client.secure_store.get_message_processor(peer).unwrap();
-    let session_id = client
+    let (session_id, _) = client
         .authenticate_server(socket, peer, &processor)
         .await
         .unwrap();
@@ -535,4 +535,505 @@ async fn a_peer_without_websocket_stays_connected_and_serves_http() {
         [id]
     );
     manager.stop();
+}
+
+fn text_paste(id: i64, value: &str) -> PasteData {
+    use crosspaste_core::paste::{PasteItem, PasteType, create};
+
+    let item = create::text(Vec::new(), value.into(), None);
+    PasteData {
+        id,
+        app_instance_id: "claimed-source".into(),
+        hash: item.hash.clone(),
+        size: item.size,
+        paste_type: PasteType::TEXT.code,
+        paste_appear_item: Some(PasteItem::Text(item)),
+        ..PasteData::default()
+    }
+}
+
+fn paste_service(
+    device: &Device,
+    connector: &WsClientConnector,
+) -> (
+    Arc<PasteSyncService>,
+    Arc<crosspaste_storage::paste::SqlPasteDao>,
+    mpsc::Receiver<crate::sync::paste_sync_service::Relay>,
+) {
+    use crosspaste_storage::{paste::SqlPasteDao, path::UserDataPathProvider};
+
+    let dao = Arc::new(SqlPasteDao::new(
+        device.app_info.clone(),
+        device.database.clone(),
+        Arc::new(UserDataPathProvider::new("unused".into())),
+    ));
+    let (service, queue) = PasteSyncService::new(
+        device.id().into(),
+        dao.clone(),
+        device.dao.clone(),
+        Arc::new(crate::net::paste_client::PasteClient::new(
+            device.id().into(),
+            device.secure_store.clone(),
+        )),
+        connector.sessions.clone(),
+        &crate::config::AppConfig {
+            enable_encrypt_sync: true,
+            ..Default::default()
+        },
+    );
+    (Arc::new(service), dao, queue)
+}
+
+async fn raw_paste(
+    socket: &mut ClientSocket,
+    auth: &mut WsAuthenticationContext,
+    paste: &PasteData,
+    request_id: Option<&str>,
+) {
+    let mut header = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+    header.request_id = request_id.map(str::to_owned);
+    send_envelope(
+        socket,
+        auth,
+        header,
+        serde_json::to_vec(paste).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+}
+
+async fn verified_reply(
+    socket: &mut ClientSocket,
+    auth: &mut WsAuthenticationContext,
+    expected: &str,
+    request_id: &str,
+) -> Vec<u8> {
+    let (header, payload) = timeout(
+        Duration::from_secs(5),
+        read_envelope(socket, WS_MAX_PAYLOAD_CHUNK_COUNT),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(auth.verify(&header, &payload));
+    assert_eq!(header.kind, expected);
+    assert_eq!(header.request_id.as_deref(), Some(request_id));
+    payload
+}
+
+#[tokio::test]
+async fn encrypted_multichunk_delivery_and_ack_in_both_directions() {
+    let a = Device::new("a");
+    let b = Device::new("b");
+    a.pair(&b);
+    a.know(&b, 0, Vec::new(), sync_state::CONNECTED, None);
+    b.know(&a, 0, Vec::new(), sync_state::CONNECTED, None);
+    let a_ws = connector(&a);
+    let b_ws = connector(&b);
+    let (a_service, a_dao, _a_relay) = paste_service(&a, &a_ws);
+    let (b_service, b_dao, _b_relay) = paste_service(&b, &b_ws);
+    let a_ws = a_ws.with_paste_sync(a_service.clone());
+    let b_ws = b_ws.with_paste_sync(b_service.clone());
+    let server = serve(ws_routing(b_ws.clone())).await;
+    a_ws.connect_in_background(b.id(), HostAndPort::new(LOOPBACK, server.port));
+    wait_until(|| a_ws.sessions.is_connected(b.id())).await;
+
+    let a_text = text_paste(0, &"a".repeat(FRAME_LIMIT + 64));
+    let b_text = text_paste(0, &"b".repeat(FRAME_LIMIT + 64));
+    let a_id = a_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: a.id().into(),
+                paste_state: crosspaste_core::paste::paste_state::LOADED,
+                ..a_text.clone()
+            },
+            None,
+        )
+        .unwrap();
+    let b_id = b_dao
+        .create_paste_data(
+            &PasteData {
+                app_instance_id: b.id().into(),
+                paste_state: crosspaste_core::paste::paste_state::LOADED,
+                ..b_text.clone()
+            },
+            None,
+        )
+        .unwrap();
+    let (outbound, inbound) = timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            a_service.send_local(a_id, b.id()),
+            b_service.send_local(b_id, a.id())
+        )
+    })
+    .await
+    .unwrap();
+    outbound.unwrap();
+    inbound.unwrap();
+    for (dao, peer, expected, receipt) in [
+        (&a_dao, b.id(), b_text, b_id),
+        (&b_dao, a.id(), a_text, a_id),
+    ] {
+        let stored = dao
+            .get_paste_data_list(10)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.remote)
+            .unwrap();
+        assert_eq!(stored.hash, expected.hash);
+        assert_eq!(stored.app_instance_id, peer);
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(receipt));
+    }
+    a_ws.sessions.stop().await;
+    b_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn ack_tracks_commits_permissions_legacy_delivery_and_retries() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    server.know(&client, 0, Vec::new(), sync_state::CONNECTED, None);
+    let server_ws = connector(&server);
+    let (service, dao, mut relays) = paste_service(&server, &server_ws);
+    let listening = serve(ws_routing(server_ws.clone().with_paste_sync(service))).await;
+    let mut socket = dial(
+        listening.port,
+        "appInstanceId=client&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &connector(&client), "server").await;
+
+    server.database.connection().execute_batch(
+        "CREATE TRIGGER fail_live BEFORE INSERT ON PasteDataEntity BEGIN SELECT RAISE(ABORT, 'write failed'); END;"
+    ).unwrap();
+    let first = text_paste(11, "first");
+    raw_paste(&mut socket, &mut auth, &first, Some("write-failed")).await;
+    assert_eq!(
+        verified_reply(&mut socket, &mut auth, message_type::ERROR, "write-failed").await,
+        b"SYNC_PASTE_ERROR"
+    );
+    assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+    assert_eq!(dao.pull_after_id(client.id()).unwrap(), Some(0));
+    server
+        .database
+        .connection()
+        .execute_batch("DROP TRIGGER fail_live")
+        .unwrap();
+
+    let mut peer = server.stored(client.id());
+    peer.allow_receive = false;
+    server.dao.update_allow_receive(&peer).unwrap();
+    raw_paste(&mut socket, &mut auth, &first, Some("disabled")).await;
+    assert_eq!(
+        verified_reply(&mut socket, &mut auth, message_type::ERROR, "disabled").await,
+        b"SYNC_NOT_ALLOW_RECEIVE_BY_USER"
+    );
+    peer.allow_receive = true;
+    server.dao.update_allow_receive(&peer).unwrap();
+
+    raw_paste(&mut socket, &mut auth, &first, Some("retry")).await;
+    verified_reply(
+        &mut socket,
+        &mut auth,
+        message_type::PASTE_PUSH_ACK,
+        "retry",
+    )
+    .await;
+    assert_eq!(dao.pull_after_id(client.id()).unwrap(), Some(11));
+    assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);
+    assert!(relays.try_recv().is_ok());
+
+    raw_paste(
+        &mut socket,
+        &mut auth,
+        &text_paste(12, "extension without request ID"),
+        None,
+    )
+    .await;
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+    assert_eq!(dao.pull_after_id(client.id()).unwrap(), Some(12));
+    assert!(relays.try_recv().is_ok());
+
+    // Retry an ID below the high-water mark after a newer live paste landed.
+    raw_paste(&mut socket, &mut auth, &first, Some("older-retry")).await;
+    verified_reply(
+        &mut socket,
+        &mut auth,
+        message_type::PASTE_PUSH_ACK,
+        "older-retry",
+    )
+    .await;
+    assert!(relays.try_recv().is_err());
+    assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 2);
+    server_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn acknowledgements_cannot_cross_sessions_and_expire_without_a_reply() {
+    let server = Device::new("server");
+    let a = Device::new("a");
+    let b = Device::new("b");
+    server.pair(&a);
+    server.pair(&b);
+    let server_ws = connector(&server);
+    let listening = serve(ws_routing(server_ws.clone())).await;
+    let mut a_socket = dial(
+        listening.port,
+        "appInstanceId=a&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut b_socket = dial(
+        listening.port,
+        "appInstanceId=b&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let (mut a_auth, mut b_auth) = (
+        authenticate(&mut a_socket, &connector(&a), "server").await,
+        authenticate(&mut b_socket, &connector(&b), "server").await,
+    );
+    heartbeat_round_trip(&mut a_socket, &mut a_auth).await;
+    heartbeat_round_trip(&mut b_socket, &mut b_auth).await;
+
+    // Explicitly advertise ACK support from the fixture, as Kotlin does.
+    let processor = a.secure_store.get_message_processor("server").unwrap();
+    let mut a_socket = dial(
+        listening.port,
+        "appInstanceId=a&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let challenge: WsAuthChallenge = read_auth(&mut a_socket, message_type::AUTH_CHALLENGE)
+        .await
+        .unwrap();
+    write_auth(
+        &mut a_socket,
+        message_type::AUTH_PROOF,
+        &WsAuthProof {
+            authentication_code: processor
+                .authentication_code(&handshake_payload(CLIENT_PROOF, "a", "server", &challenge))
+                .to_vec(),
+            pairing_version: Some(3),
+            capabilities: vec![capability::PASTE_PUSH_ACK.into()],
+        },
+    )
+    .await
+    .unwrap();
+    let _: WsAuthProof = read_auth(&mut a_socket, message_type::AUTH_ACK)
+        .await
+        .unwrap();
+    let mut a_auth =
+        WsAuthenticationContext::new(challenge.session_id, "a".into(), "server".into(), processor);
+    heartbeat_round_trip(&mut a_socket, &mut a_auth).await;
+
+    let paste = text_paste(17, "wait for ack");
+    let sent = server_ws.sessions.send_paste_with_timeout(
+        "a",
+        &paste,
+        Vec::new(),
+        false,
+        Duration::from_millis(250),
+    );
+    let spoof = async {
+        let (header, payload) = read_envelope(&mut a_socket, 1).await.unwrap().unwrap();
+        assert!(a_auth.verify(&header, &payload));
+        let mut ack = WsEnvelopeHeader::new(message_type::PASTE_PUSH_ACK);
+        ack.request_id = header.request_id;
+        assert!(ack.request_id.is_some());
+        send_envelope(&mut b_socket, &mut b_auth, ack, Vec::new(), false)
+            .await
+            .unwrap();
+        heartbeat_round_trip(&mut b_socket, &mut b_auth).await;
+    };
+    let (result, ()) = tokio::join!(sent, spoof);
+    assert_eq!(
+        result,
+        Err(crate::net::client_api::ClientApiError::RequestTimeout)
+    );
+    server_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn three_devices_relay_only_new_live_pastes_to_unseen_peers() {
+    use crate::net::routing::paste::{PasteRouting, paste_routing};
+    use crate::sync::push_session_manager::PushSessionManager;
+    use crosspaste_storage::path::UserDataPathProvider;
+
+    let a = Device::new("extension");
+    let b = Device::new("relay");
+    let c = Device::new("receiver");
+    a.pair(&b);
+    b.pair(&c);
+    b.know(&a, 0, Vec::new(), sync_state::CONNECTED, None);
+    b.database.connection().execute(
+        "UPDATE SyncRuntimeInfoEntity SET platformName = 'ChromeExtension' WHERE appInstanceId = ?",
+        [a.id()],
+    ).unwrap();
+    c.know(&b, 0, Vec::new(), sync_state::DISCONNECTED, None);
+
+    let c_ws = connector(&c);
+    let (c_service, c_dao, mut c_relays) = paste_service(&c, &c_ws);
+    let manager = c.sync_manager();
+    manager.start();
+    wait_until(|| manager.get_sync_handler(b.id()).is_some()).await;
+    let paths = Arc::new(UserDataPathProvider::new("unused".into()));
+    let push = Arc::new(PushSessionManager::new(
+        c_dao.clone(),
+        paths,
+        c.secure_store.secure_key_pair().clone(),
+    ));
+    let c_routes = paste_routing(Arc::new(
+        PasteRouting::new(c.id().into(), manager.clone(), c_dao.clone(), 8, push)
+            .with_paste_sync(c_service),
+    ));
+    let c_server = c.serve_routes(manager.clone(), c_routes).await;
+    b.know(
+        &c,
+        c_server.port,
+        vec![host(LOOPBACK, 0)],
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+
+    let b_ws = connector(&b);
+    let (service, b_dao, relays) = paste_service(&b, &b_ws);
+    let relaying = tokio::spawn({
+        let service = service.clone();
+        async move { service.run_relays(relays).await }
+    });
+    let b_server = serve(ws_routing(b_ws.clone().with_paste_sync(service))).await;
+    let mut socket = dial(
+        b_server.port,
+        "appInstanceId=extension&targetAppInstanceId=relay&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &connector(&a), b.id()).await;
+    let mut already_seen = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+    already_seen.relay_seen = Some(vec![c.id().into()]);
+    send_envelope(
+        &mut socket,
+        &mut auth,
+        already_seen,
+        serde_json::to_vec(&text_paste(1, "seen")).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    let fresh = text_paste(2, "relay this");
+    raw_paste(&mut socket, &mut auth, &fresh, Some("relay")).await;
+    verified_reply(
+        &mut socket,
+        &mut auth,
+        message_type::PASTE_PUSH_ACK,
+        "relay",
+    )
+    .await;
+    let _ = timeout(Duration::from_secs(5), c_relays.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut history = text_paste(3, "history only");
+    bind_peer(&mut history, a.id());
+    assert_eq!(
+        b_dao.reserve_pull_receipts(a.id(), &[history.id]).unwrap(),
+        [history.id]
+    );
+    b_dao.complete_pull_receipt(&history, true).unwrap();
+    raw_paste(&mut socket, &mut auth, &fresh, Some("repeat")).await;
+    verified_reply(
+        &mut socket,
+        &mut auth,
+        message_type::PASTE_PUSH_ACK,
+        "repeat",
+    )
+    .await;
+
+    assert!(
+        timeout(Duration::from_millis(200), c_relays.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), read_envelope(&mut socket, 1))
+            .await
+            .is_err()
+    );
+    let rows = c_dao.get_paste_data_list(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].hash, fresh.hash);
+    assert_eq!(rows[0].app_instance_id, b.id());
+    assert_eq!(b_dao.get_paste_data_list(10).unwrap().len(), 3);
+    relaying.abort();
+    b_ws.sessions.stop().await;
+    manager.stop();
+}
+
+#[tokio::test]
+async fn http_liveness_resumes_after_the_websocket_closes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::net::response::success_json;
+    use crate::net::sync_api::VERSION;
+    use crate::sync::sync_manager::SyncManager;
+
+    let local = Device::new("z-local");
+    let peer = Device::new("a-peer");
+    local.pair(&peer);
+    let local_ws = connector(&local);
+    let local_server = serve(ws_routing(local_ws.clone())).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let peer_server = serve(Router::new().route(
+        "/sync/heartbeat",
+        get({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    success_json(VERSION)
+                }
+            }
+        }),
+    ))
+    .await;
+    local.know(
+        &peer,
+        peer_server.port,
+        vec![host(LOOPBACK, 0)],
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let mut socket = dial(
+        local_server.port,
+        "appInstanceId=a-peer&targetAppInstanceId=z-local&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &connector(&peer), local.id()).await;
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+
+    let manager = Arc::new(SyncManager::new(
+        Arc::new(
+            crate::sync::sync_resolver::test_support::sync_resolver_with_websocket(
+                local.id(),
+                local.dao.clone(),
+                local.secure_store.clone(),
+                local.network_interface_service.clone(),
+                local.sync_info_factory.clone(),
+                local_ws.clone(),
+            ),
+        ),
+        local.dao.clone(),
+    ));
+    manager.start();
+    wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+    assert_eq!(local.state_of(peer.id()), sync_state::CONNECTED);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    local.interfaces.lock().unwrap().clear(); // Only the plain heartbeat is needed.
+    socket.send(Message::Close(None)).await.unwrap();
+    wait_until(|| calls.load(Ordering::SeqCst) > 0).await;
+    assert_eq!(local.state_of(peer.id()), sync_state::CONNECTED);
+    manager.stop();
+    local_ws.sessions.stop().await;
 }

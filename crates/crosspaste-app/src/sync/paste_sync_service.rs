@@ -1,0 +1,369 @@
+//! Headless non-file delivery over the same HTTP and WebSocket routes used by Kotlin.
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use crosspaste_core::dto::sync::HostInfo;
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::{PasteData, PasteItem};
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, SyncRuntimeInfo, sync_state};
+use reqwest::header::{HeaderMap, HeaderValue};
+use tokio::sync::mpsc;
+
+use crate::config::PasteSyncConfig;
+use crate::net::HostAndPort;
+use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
+use crate::net::paste_client::{PasteClient, Target};
+use crate::net::sync_api::VersionRelation;
+use crate::net::ws::WsSessionManager;
+use crate::pairing::lock;
+use crate::striped_mutex::StripedMutex;
+
+use super::paste_receive::{non_file_limit_bytes, store_live};
+use super::sync_manager::SyncManager;
+
+pub const RELAY_SEEN_HEADER: &str = "x-relay-seen";
+const MAX_RELAY_IDS: usize = 256;
+const RELAY_QUEUE_CAPACITY: usize = 32;
+const HTTP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const RECENT_RECEIPT_LIMIT: usize = 4096;
+
+pub struct PasteSyncService {
+    local_id: String,
+    dao: Arc<SqlPasteDao>,
+    peers: Arc<SqlSyncRuntimeInfoDao>,
+    client: Arc<PasteClient>,
+    sessions: Arc<WsSessionManager>,
+    config: PasteSyncConfig,
+    encrypt: bool,
+    max_non_file_bytes: i64,
+    relay: mpsc::Sender<Relay>,
+    receive_locks: Arc<StripedMutex>,
+    recent: Arc<Mutex<RecentReceipts>>,
+    sync_manager: OnceLock<Weak<SyncManager>>,
+}
+
+type Receipt = (String, i64);
+
+#[derive(Default)]
+struct RecentReceipts {
+    order: VecDeque<Receipt>,
+    ids: HashSet<Receipt>,
+}
+
+impl RecentReceipts {
+    fn insert(&mut self, receipt: Receipt) {
+        if self.ids.insert(receipt.clone()) {
+            self.order.push_back(receipt);
+        }
+        if self.order.len() > RECENT_RECEIPT_LIMIT
+            && let Some(expired) = self.order.pop_front()
+        {
+            self.ids.remove(&expired);
+        }
+    }
+}
+
+pub struct Relay {
+    local_paste_id: i64,
+    source: String,
+    seen: BTreeSet<String>,
+}
+
+impl PasteSyncService {
+    pub fn new(
+        local_id: String,
+        dao: Arc<SqlPasteDao>,
+        peers: Arc<SqlSyncRuntimeInfoDao>,
+        client: Arc<PasteClient>,
+        sessions: Arc<WsSessionManager>,
+        config: &crate::config::AppConfig,
+    ) -> (Self, mpsc::Receiver<Relay>) {
+        let (relay, incoming) = mpsc::channel(RELAY_QUEUE_CAPACITY);
+        (
+            Self {
+                local_id,
+                dao,
+                peers,
+                client,
+                sessions,
+                config: config.paste_sync.clone(),
+                encrypt: config.enable_encrypt_sync,
+                max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
+                relay,
+                receive_locks: Arc::default(),
+                recent: Arc::default(),
+                sync_manager: OnceLock::new(),
+            },
+            incoming,
+        )
+    }
+
+    pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
+        let _ = self.sync_manager.set(Arc::downgrade(manager));
+    }
+
+    pub async fn receive_live<'a>(
+        &self,
+        paste: PasteData,
+        seen: impl Iterator<Item = &'a str>,
+    ) -> Result<(), Code> {
+        let source = paste.app_instance_id.clone();
+        let seen: BTreeSet<_> = seen
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .take(MAX_RELAY_IDS)
+            .map(str::to_owned)
+            .collect();
+        let dao = self.dao.clone();
+        let peers = self.peers.clone();
+        let max_non_file_bytes = self.max_non_file_bytes;
+        let relay = self.relay.clone();
+        let recent = self.recent.clone();
+        let locks = self.receive_locks.clone();
+        // A dropped HTTP or WebSocket request can leave a blocking SQLite write
+        // running. Keep the lock, receipt bookkeeping and relay handoff together.
+        tokio::spawn(async move {
+            let _guard = locks.lock(&source).await;
+            let receipt = (paste.id > 0).then(|| (source.clone(), paste.id));
+            if receipt
+                .as_ref()
+                .is_some_and(|receipt| lock(&recent).ids.contains(receipt))
+            {
+                return match peers
+                    .get_sync_runtime_info(&source)
+                    .map_err(|_| Code::SYNC_PASTE_ERROR)?
+                {
+                    Some(info) if info.allow_receive => Ok(()),
+                    Some(_) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
+                    None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
+                };
+            }
+            let local_id = store_live(dao, paste, max_non_file_bytes).await?;
+            if let Some(receipt) = receipt {
+                lock(&recent).insert(receipt);
+            }
+            if let Some(local_paste_id) = local_id
+                && relay
+                    .try_send(Relay {
+                        local_paste_id,
+                        source,
+                        seen,
+                    })
+                    .is_err()
+            {
+                tracing::warn!(
+                    local_paste_id,
+                    "Live paste stored without relay because the queue is unavailable"
+                );
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Code::SYNC_PASTE_ERROR)?
+    }
+
+    pub async fn run_relays(&self, mut incoming: mpsc::Receiver<Relay>) {
+        while let Some(relay) = incoming.recv().await {
+            if let Err(error) = self.relay(relay).await {
+                tracing::warn!(?error, "Unable to relay live paste");
+            }
+        }
+    }
+
+    async fn relay(&self, relay: Relay) -> ClientApiResult<()> {
+        let dao = self.dao.clone();
+        let peers = self.peers.clone();
+        let (paste, peers) = tokio::task::spawn_blocking(move || {
+            Ok::<_, crosspaste_storage::Error>((
+                dao.get_no_delete_paste_data(relay.local_paste_id)?,
+                peers.get_all_sync_runtime_infos()?,
+            ))
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        let Some(mut paste) = paste else {
+            return Ok(());
+        };
+        if !self.config.allows_paste(&paste) {
+            return Ok(());
+        }
+        let Some(source) = peers
+            .iter()
+            .find(|peer| peer.app_instance_id == relay.source)
+        else {
+            return Ok(());
+        };
+        let manager = self.sync_manager.get().and_then(Weak::upgrade);
+        let targets = peers
+            .iter()
+            .filter(|peer| {
+                peer.app_instance_id != self.local_id
+                    && peer.app_instance_id != source.app_instance_id
+                    && !relay.seen.contains(&peer.app_instance_id)
+                    && peer.allow_send
+                    && peer.connect_state == sync_state::CONNECTED
+                    && manager.as_ref().is_none_or(|manager| {
+                        manager
+                            .get_sync_handler(&peer.app_instance_id)
+                            .is_some_and(|handler| {
+                                handler.current_version_relation() == VersionRelation::EqualTo
+                            })
+                    })
+                    && can_relay_to(source, peer)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut seen = relay.seen;
+        seen.extend([self.local_id.clone(), relay.source]);
+        seen.extend(targets.iter().map(|peer| peer.app_instance_id.clone()));
+        // Truncating would forget earlier hops and allow the paste to loop.
+        if seen.len() > MAX_RELAY_IDS {
+            return Ok(());
+        }
+        let seen: Vec<_> = seen.into_iter().collect();
+        paste.app_instance_id.clone_from(&self.local_id);
+        let send = targets.into_iter().map(|peer| {
+            let paste = &paste;
+            let seen = &seen;
+            async move {
+                if let Err(error) = self.send(paste, &peer, seen).await {
+                    tracing::debug!(peer = %peer.app_instance_id, ?error, "Paste relay failed");
+                }
+            }
+        });
+        use futures_util::StreamExt;
+        futures_util::stream::iter(send)
+            .buffer_unordered(4)
+            .for_each(|()| async {})
+            .await;
+        Ok(())
+    }
+
+    pub async fn send_local(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        let dao = self.dao.clone();
+        let peers = self.peers.clone();
+        let peer_id = peer.to_owned();
+        let (paste, info) = tokio::task::spawn_blocking(move || {
+            Ok::<_, crosspaste_storage::Error>((
+                dao.get_loaded_paste_data(paste_id)?,
+                peers.get_sync_runtime_info(&peer_id)?,
+            ))
+        })
+        .await
+        .map_err(storage_error)?
+        .map_err(storage_error)?;
+        let info = info.ok_or_else(|| fail(Code::NOT_FOUND_APP_INSTANCE_ID))?;
+        let paste = paste
+            .filter(|paste| !paste.remote)
+            .ok_or_else(|| fail(Code::SYNC_PASTE_NOT_FOUND_DATA))?;
+        if paste.is_file_type()
+            || paste
+                .appear_items()
+                .any(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))
+        {
+            return Err(fail(Code::SYNC_PASTE_NOT_FOUND_RESOURCE));
+        }
+        if !self.config.allows_paste(&paste) {
+            return Err(fail(Code::SYNC_NOT_ALLOW_SEND_BY_APP));
+        }
+        self.send(&paste, &info, &[self.local_id.clone(), peer.to_owned()])
+            .await
+    }
+
+    async fn send(
+        &self,
+        paste: &PasteData,
+        peer: &SyncRuntimeInfo,
+        seen: &[String],
+    ) -> ClientApiResult<()> {
+        if !peer.allow_send {
+            return Err(fail(Code::SYNC_NOT_ALLOW_SEND_BY_USER));
+        }
+        if peer.connect_state != sync_state::CONNECTED {
+            return Err(fail(Code::CANT_GET_SYNC_ADDRESS));
+        }
+        let id = &peer.app_instance_id;
+        if !peer.platform.is_extension()
+            && let Some(address) = http_address(peer)
+        {
+            let mut headers = HeaderMap::new();
+            if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
+                headers.insert(RELAY_SEEN_HEADER, value);
+            }
+            let response = self
+                .client
+                .post_json(
+                    paste,
+                    Some(Target {
+                        app_instance_id: id,
+                        secure: self.encrypt,
+                    }),
+                    &address.url("sync/paste"),
+                    HTTP_SEND_TIMEOUT,
+                    headers,
+                    Some(16 * 1024),
+                )
+                .await;
+            if response
+                .as_ref()
+                .is_ok_and(|response| response.status == reqwest::StatusCode::UNPROCESSABLE_ENTITY)
+            {
+                return Ok(()); // Kotlin treats a peer's receive policy refusal as settled.
+            }
+            return request_unit(response);
+        }
+        let seen = if peer.platform.is_extension() {
+            Vec::new()
+        } else {
+            seen.to_vec()
+        };
+        self.sessions
+            .send_paste(id, paste, seen, self.encrypt)
+            .await
+    }
+}
+
+fn http_address(peer: &SyncRuntimeInfo) -> Option<HostAndPort> {
+    let port = u16::try_from(peer.port).ok().filter(|&port| port > 0)?;
+    let host = peer
+        .connect_host_address
+        .as_deref()
+        .filter(|host| !host.is_empty())?;
+    Some(HostAndPort::new(host, port))
+}
+
+fn can_relay_to(source: &SyncRuntimeInfo, target: &SyncRuntimeInfo) -> bool {
+    if source.platform.is_extension() {
+        return true;
+    }
+    let (Some(source_host), Some(prefix)) = (
+        &source.connect_host_address,
+        source.connect_network_prefix_length,
+    ) else {
+        return false;
+    };
+    target.platform.is_extension()
+        || target
+            .connect_host_address
+            .as_deref()
+            .is_some_and(|target_host| {
+                !HostInfo {
+                    network_prefix_length: prefix,
+                    host_address: source_host.clone(),
+                    last_seen: 0,
+                }
+                .filter(target_host)
+            })
+}
+
+fn fail(code: Code) -> ClientApiError {
+    ClientApiError::with_code(code, code.name())
+}
+
+fn storage_error(error: impl std::fmt::Display) -> ClientApiError {
+    ClientApiError::with_code(Code::SYNC_PASTE_ERROR, error.to_string())
+}

@@ -130,7 +130,7 @@ impl PasteClient {
         .await
     }
 
-    async fn post_json<T: Serialize + ?Sized>(
+    pub(crate) async fn post_json<T: Serialize + ?Sized>(
         &self,
         message: &T,
         target: Option<Target<'_>>,

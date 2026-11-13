@@ -106,30 +106,50 @@ impl<'a, S: Socket> KeepAlive<'a, S> {
     }
 }
 
+pub(super) enum KeepAliveEvent {
+    Tick,
+    Message(Option<Message>),
+}
+
+impl<S: Socket> KeepAlive<'_, S> {
+    // Cancel-safe while waiting alongside the outgoing queue.
+    pub(super) async fn next(&mut self) -> Result<KeepAliveEvent> {
+        loop {
+            let message = tokio::select! {
+                biased;
+                _ = sleep_until(self.deadline) => return Ok(KeepAliveEvent::Tick),
+                message = self.socket.receive() => message?,
+            };
+            if let Some(Message::Pong(pong)) = message {
+                if self.ping.as_ref() == Some(&pong) {
+                    self.ping = None;
+                    self.deadline = Instant::now() + PING_INTERVAL;
+                }
+            } else {
+                return Ok(KeepAliveEvent::Message(message));
+            }
+        }
+    }
+
+    pub(super) async fn probe(&mut self) -> Result<()> {
+        if self.ping.is_some() {
+            return Err(WsError::KeepAliveTimeout);
+        }
+        let ping = Bytes::from(crosspaste_crypto::random_bytes(8));
+        self.send(Message::Ping(ping.clone())).await?;
+        self.deadline = Instant::now() + PONG_TIMEOUT;
+        self.ping = Some(ping);
+        Ok(())
+    }
+}
+
 impl<S: Socket> Socket for KeepAlive<'_, S> {
     async fn receive(&mut self) -> Result<Option<Message>> {
         loop {
-            tokio::select! {
-                biased;
-                _ = sleep_until(self.deadline) => {
-                    if self.ping.is_some() {
-                        return Err(WsError::KeepAliveTimeout);
-                    }
-                    let ping = Bytes::from(crosspaste_crypto::random_bytes(8));
-                    self.deadline = Instant::now() + PONG_TIMEOUT;
-                    self.send(Message::Ping(ping.clone())).await?;
-                    self.ping = Some(ping);
-                }
-                message = self.socket.receive() => match message? {
-                    Some(Message::Pong(pong)) => {
-                        if self.ping.as_ref() == Some(&pong) {
-                            self.ping = None;
-                            self.deadline = Instant::now() + PING_INTERVAL;
-                        }
-                    }
-                    message => return Ok(message),
-                },
+            if let KeepAliveEvent::Message(message) = self.next().await? {
+                return Ok(message);
             }
+            self.probe().await?;
         }
     }
 
@@ -140,26 +160,22 @@ impl<S: Socket> Socket for KeepAlive<'_, S> {
     }
 }
 
-pub(super) async fn read_envelope(
-    socket: &mut impl Socket,
-    max_chunks: i32,
-) -> Result<Option<(WsEnvelopeHeader, Vec<u8>)>> {
-    let Some(message) = read_data(socket).await? else {
-        return Ok(None);
-    };
-    let Message::Text(text) = message else {
-        return Err(WsError::Malformed("expected a WebSocket text header"));
-    };
-    let header: WsEnvelopeHeader = serde_json::from_str(text.as_str())?;
-    let mut payload = Vec::new();
-    if !(1..=max_chunks).contains(&header.payload_chunk_count)
-        || (!header.has_payload && header.payload_chunk_count != 1)
-    {
-        return Err(WsError::Malformed("invalid WebSocket chunk count"));
-    }
-    if header.has_payload {
-        for _ in 0..header.payload_chunk_count {
-            let Some(Message::Binary(bytes)) = read_data(socket).await? else {
+#[derive(Default)]
+pub(super) struct EnvelopeReader {
+    pending: Option<(WsEnvelopeHeader, Vec<u8>, i32)>,
+}
+
+impl EnvelopeReader {
+    pub(super) fn push(
+        &mut self,
+        frame: Message,
+        max_chunks: i32,
+    ) -> Result<Option<(WsEnvelopeHeader, Vec<u8>)>> {
+        if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
+            return Ok(None);
+        }
+        if let Some((_, payload, remaining)) = &mut self.pending {
+            let Message::Binary(bytes) = frame else {
                 return Err(WsError::Malformed("expected a WebSocket binary chunk"));
             };
             if bytes.len() > FRAME_LIMIT
@@ -168,53 +184,108 @@ pub(super) async fn read_envelope(
                 return Err(WsError::TooLarge);
             }
             payload.extend_from_slice(&bytes);
+            *remaining -= 1;
+            return Ok(if *remaining == 0 {
+                self.pending
+                    .take()
+                    .map(|(header, payload, _)| (header, payload))
+            } else {
+                None
+            });
         }
+        let Message::Text(text) = frame else {
+            return Err(WsError::Malformed("expected a WebSocket text header"));
+        };
+        let header: WsEnvelopeHeader = serde_json::from_str(text.as_str())?;
+        if !(1..=max_chunks).contains(&header.payload_chunk_count)
+            || (!header.has_payload && header.payload_chunk_count != 1)
+        {
+            return Err(WsError::Malformed("invalid WebSocket chunk count"));
+        }
+        if !header.has_payload {
+            return Ok(Some((header, Vec::new())));
+        }
+        let count = header.payload_chunk_count;
+        self.pending = Some((header, Vec::new(), count));
+        Ok(None)
     }
-    Ok(Some((header, payload)))
+
+    pub(super) fn finish(&self) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(WsError::Malformed("expected a WebSocket binary chunk"));
+        }
+        Ok(())
+    }
 }
 
-async fn read_data(socket: &mut impl Socket) -> Result<Option<Message>> {
-    loop {
-        match socket.receive().await? {
-            Some(Message::Ping(_) | Message::Pong(_)) => {
-                // Tungstenite sends the automatic reply when read is polled again.
-            }
-            Some(Message::Close(_)) | None => return Ok(None),
-            message => return Ok(message),
+pub(super) async fn read_envelope(
+    socket: &mut impl Socket,
+    max_chunks: i32,
+) -> Result<Option<(WsEnvelopeHeader, Vec<u8>)>> {
+    let mut reader = EnvelopeReader::default();
+    while let Some(frame) = socket.receive().await? {
+        if matches!(frame, Message::Close(_)) {
+            break;
         }
+        if let Some(envelope) = reader.push(frame, max_chunks)? {
+            return Ok(Some(envelope));
+        }
+    }
+    reader.finish()?;
+    Ok(None)
+}
+
+pub(super) struct EnvelopeWriter {
+    header: Option<Message>,
+    payload: Bytes,
+}
+
+impl EnvelopeWriter {
+    pub(super) fn new(
+        mut header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+        peer_supports_chunks: bool,
+    ) -> Result<Self> {
+        let limit = if peer_supports_chunks {
+            WS_MAX_PAYLOAD_SIZE as usize
+        } else {
+            FRAME_LIMIT
+        };
+        if payload.len() > limit {
+            return Err(WsError::TooLarge);
+        }
+        header.has_payload = !payload.is_empty();
+        header.payload_chunk_count = payload
+            .len()
+            .div_ceil(WS_PAYLOAD_CHUNK_SIZE as usize)
+            .max(1) as i32;
+        let text = serde_json::to_string(&header)?;
+        if text.len() > FRAME_LIMIT {
+            return Err(WsError::TooLarge);
+        }
+        Ok(Self {
+            header: Some(Message::Text(text.into())),
+            payload: Bytes::from(payload),
+        })
+    }
+
+    pub(super) async fn send_next(&mut self, socket: &mut impl Socket) -> Result<bool> {
+        let frame = self.header.take().unwrap_or_else(|| {
+            let count = self.payload.len().min(WS_PAYLOAD_CHUNK_SIZE as usize);
+            Message::Binary(self.payload.split_to(count))
+        });
+        socket.send(frame).await?;
+        Ok(self.payload.is_empty())
     }
 }
 
 pub(super) async fn write_envelope(
     socket: &mut impl Socket,
-    mut header: WsEnvelopeHeader,
+    header: WsEnvelopeHeader,
     payload: Vec<u8>,
     peer_supports_chunks: bool,
 ) -> Result<()> {
-    let limit = if peer_supports_chunks {
-        WS_MAX_PAYLOAD_SIZE as usize
-    } else {
-        FRAME_LIMIT
-    };
-    if payload.len() > limit {
-        return Err(WsError::TooLarge);
-    }
-    header.has_payload = !payload.is_empty();
-    header.payload_chunk_count = payload
-        .len()
-        .div_ceil(WS_PAYLOAD_CHUNK_SIZE as usize)
-        .max(1) as i32;
-    let text = serde_json::to_string(&header)?;
-    if text.len() > FRAME_LIMIT {
-        return Err(WsError::TooLarge);
-    }
-    socket.send(Message::Text(text.into())).await?;
-    let bytes = axum::body::Bytes::from(payload);
-    for offset in (0..bytes.len()).step_by(WS_PAYLOAD_CHUNK_SIZE as usize) {
-        let end = (offset + WS_PAYLOAD_CHUNK_SIZE as usize).min(bytes.len());
-        socket
-            .send(Message::Binary(bytes.slice(offset..end)))
-            .await?;
-    }
+    let mut writer = EnvelopeWriter::new(header, payload, peer_supports_chunks)?;
+    while !writer.send_next(socket).await? {}
     Ok(())
 }

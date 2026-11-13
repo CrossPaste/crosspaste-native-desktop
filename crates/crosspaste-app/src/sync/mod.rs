@@ -5,6 +5,7 @@ pub mod files_index;
 pub mod paste_pull_service;
 pub mod paste_pull_trigger;
 pub mod paste_receive;
+pub mod paste_sync_service;
 pub mod push_session_manager;
 pub mod sync_event;
 pub mod sync_handler;

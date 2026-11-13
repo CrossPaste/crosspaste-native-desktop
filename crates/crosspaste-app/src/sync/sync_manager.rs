@@ -4,7 +4,7 @@
 //! [`SyncResolver`].
 //!
 //! Not ported yet: the device lifecycle (settings, removal and its guard against a racing
-//! write, exit notices on stop), the WebSocket session hooks, the unverified-device and
+//! write, exit notices on stop), the unverified-device and
 //! pairing-credential state for the UI, and `refresh`.
 
 use std::collections::{HashMap, HashSet};
@@ -77,7 +77,28 @@ impl SyncManager {
         });
         let manager = self.clone();
         let watcher = tokio::spawn(async move { manager.collect_sync_runtime_infos().await });
-        tasks.extend([event_loop, watcher]);
+        let mut session_changes = self.sync_resolver.ws_sessions().subscribe();
+        let manager = self.clone();
+        let sessions = tokio::spawn(async move {
+            use tokio::sync::broadcast::error::RecvError;
+
+            loop {
+                match session_changes.recv().await {
+                    Ok(peer) => {
+                        if let Some(handler) = manager.get_sync_handler(&peer) {
+                            handler.fast_reconnect();
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        for handler in manager.get_sync_handlers().values() {
+                            handler.fast_reconnect();
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        tasks.extend([event_loop, watcher, sessions]);
     }
 
     /// Stops the event loop, the device-list watcher, and every handler. Kotlin first tells
@@ -125,6 +146,7 @@ impl SyncManager {
             let keep = current.contains(app_instance_id.as_str());
             if !keep {
                 handler.cancel_scope();
+                self.sync_resolver.ws_sessions().close_peer(app_instance_id);
             }
             keep
         });

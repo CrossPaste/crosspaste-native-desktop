@@ -3,14 +3,33 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::pairing::lock;
 
-#[derive(Default)]
+use super::delivery::{OutgoingPaste, SessionCapabilities};
+
 pub struct WsSessionManager {
     state: Mutex<State>,
     finished: Notify,
+    changes: broadcast::Sender<String>,
+}
+
+impl Default for WsSessionManager {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            finished: Notify::new(),
+            changes: broadcast::channel(128).0,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Session {
+    id: u64,
+    pub(super) capabilities: SessionCapabilities,
+    pub(super) outgoing: mpsc::Sender<OutgoingPaste>,
 }
 
 #[derive(Default)]
@@ -19,7 +38,7 @@ struct State {
     next_id: u64,
     connections: HashMap<u64, Option<oneshot::Sender<()>>>,
     outbound: HashMap<String, u64>,
-    current: HashMap<String, u64>,
+    current: HashMap<String, Session>,
 }
 
 impl WsSessionManager {
@@ -69,9 +88,33 @@ impl WsSessionManager {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn is_connected(&self, peer: &str) -> bool {
+    pub fn is_connected(&self, peer: &str) -> bool {
         lock(&self.state).current.contains_key(peer)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+        self.changes.subscribe()
+    }
+
+    pub(super) fn session(&self, peer: &str) -> Option<Session> {
+        lock(&self.state).current.get(peer).cloned()
+    }
+
+    pub fn close_peer(&self, peer: &str) {
+        let mut state = lock(&self.state);
+        let current = state.current.remove(peer);
+        let ids = [
+            current.as_ref().map(|session| session.id),
+            state.outbound.get(peer).copied(),
+        ];
+        for id in ids.into_iter().flatten() {
+            if let Some(stop) = state.connections.get_mut(&id).and_then(Option::take) {
+                let _ = stop.send(());
+            }
+        }
+        if current.is_some() {
+            let _ = self.changes.send(peer.to_owned());
+        }
     }
 
     #[cfg(test)]
@@ -88,16 +131,26 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    pub(super) fn register(&self) -> bool {
+    pub(super) fn register(
+        &self,
+        capabilities: SessionCapabilities,
+        outgoing: mpsc::Sender<OutgoingPaste>,
+    ) -> bool {
         let mut state = lock(&self.sessions.state);
-        if state.stopped {
+        if state.stopped || !state.connections.get(&self.id).is_some_and(Option::is_some) {
             return false;
         }
-        if let Some(old) = state.current.insert(self.peer.clone(), self.id)
-            && let Some(stop) = state.connections.get_mut(&old).and_then(Option::take)
+        let session = Session {
+            id: self.id,
+            capabilities,
+            outgoing,
+        };
+        if let Some(old) = state.current.insert(self.peer.clone(), session)
+            && let Some(stop) = state.connections.get_mut(&old.id).and_then(Option::take)
         {
             let _ = stop.send(());
         }
+        let _ = self.sessions.changes.send(self.peer.clone());
         true
     }
 }
@@ -105,8 +158,13 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let mut state = lock(&self.sessions.state);
-        if state.current.get(&self.peer) == Some(&self.id) {
+        if state
+            .current
+            .get(&self.peer)
+            .is_some_and(|session| session.id == self.id)
+        {
             state.current.remove(&self.peer);
+            let _ = self.sessions.changes.send(self.peer.clone());
         }
         if state.outbound.get(&self.peer) == Some(&self.id) {
             state.outbound.remove(&self.peer);
