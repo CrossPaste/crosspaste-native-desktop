@@ -28,6 +28,13 @@ pub struct AppConfig {
     /// so); `[]` lets the app pick one.
     #[serde(default = "default_use_network_interfaces")]
     pub use_network_interfaces: String,
+    #[serde(default = "default_true")]
+    pub enable_auto_paste_pull: bool,
+    #[serde(default)]
+    pub enable_encrypt_sync: bool,
+    /// Maximum size in MiB of an individual non-file flavor in a received paste.
+    #[serde(default = "default_max_non_file_paste_size")]
+    pub max_non_file_paste_size: i64,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -72,6 +79,9 @@ impl Default for AppConfig {
             port: DEFAULT_PORT.into(),
             enable_discovery: true,
             use_network_interfaces: default_use_network_interfaces(),
+            enable_auto_paste_pull: true,
+            enable_encrypt_sync: false,
+            max_non_file_paste_size: default_max_non_file_paste_size(),
             paste_sync: PasteSyncConfig::default(),
         }
     }
@@ -90,6 +100,10 @@ fn default_port() -> i32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_non_file_paste_size() -> i64 {
+    8
 }
 
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
@@ -161,6 +175,16 @@ mod tests {
                 max_sync_file_size: 8,
             }
         );
+    }
+
+    #[test]
+    fn reads_kotlin_pull_client_settings() {
+        let config = load(
+            br#"{"enableAutoPastePull":false,"enableEncryptSync":true,"maxNonFilePasteSize":4}"#,
+        );
+        assert!(!config.enable_auto_paste_pull);
+        assert!(config.enable_encrypt_sync);
+        assert_eq!(config.max_non_file_paste_size, 4);
     }
 
     #[test]

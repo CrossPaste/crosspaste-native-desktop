@@ -23,7 +23,7 @@ const MAX_BATCH_LIMIT: i64 = 50;
 
 pub struct PullRouting {
     app_instance_id: String,
-    paste_dao: SqlPasteDao,
+    paste_dao: Arc<SqlPasteDao>,
     sync_manager: Arc<SyncManager>,
     config: PasteSyncConfig,
     batch_byte_budget: usize,
@@ -137,7 +137,7 @@ async fn serve(routing: Arc<PullRouting>, window: PullWindow) -> Response {
 impl PullRouting {
     pub fn new(
         app_instance_id: String,
-        paste_dao: SqlPasteDao,
+        paste_dao: Arc<SqlPasteDao>,
         sync_manager: Arc<SyncManager>,
         config: PasteSyncConfig,
     ) -> Self {
@@ -275,11 +275,11 @@ mod tests {
             wait_until(|| manager.get_sync_handler(CALLER).is_some()).await;
             let routing = Arc::new(PullRouting {
                 app_instance_id: LOCAL.into(),
-                paste_dao: SqlPasteDao::new(
+                paste_dao: Arc::new(SqlPasteDao::new(
                     desktop.app_info.clone(),
                     Arc::new(Database::open_in_memory().unwrap()),
                     Arc::new(UserDataPathProvider::new("unused".into())),
-                ),
+                )),
                 sync_manager: manager,
                 config,
                 batch_byte_budget,

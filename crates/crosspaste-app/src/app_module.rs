@@ -13,6 +13,7 @@ use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+use crate::net::client_api::pull::PullClientApi;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
@@ -30,6 +31,8 @@ use crate::pairing::system_clock;
 use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
+use crate::sync::paste_pull_service::PastePullService;
+use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::paste::SqlPasteDao;
@@ -43,6 +46,7 @@ pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     pub sync_client_api: Arc<SyncClientApi>,
     sync_manager: Arc<SyncManager>,
+    paste_pull_trigger: PastePullTrigger,
     paste_server: PasteServer,
 }
 
@@ -59,8 +63,11 @@ impl AppModule {
             &bootstrap.user_dir,
             &bootstrap.config,
         )));
-        let paste_dao =
-            SqlPasteDao::new(app_info.clone(), database.clone(), user_data_path_provider);
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info.clone(),
+            database.clone(),
+            user_data_path_provider,
+        ));
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
         // paste server; here the server publishes it on this channel once it listens.
@@ -92,6 +99,8 @@ impl AppModule {
         ));
         let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
+        let pull_client_api =
+            PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
             paste_client,
@@ -108,6 +117,17 @@ impl AppModule {
             telnet_helper,
         ));
         let sync_manager = Arc::new(SyncManager::new(sync_resolver, sync_runtime_info_dao));
+        let paste_pull_service = Arc::new(PastePullService::new(
+            paste_dao.clone(),
+            pull_client_api,
+            sync_manager.clone(),
+            bootstrap.config.max_non_file_paste_size,
+        ));
+        let paste_pull_trigger = PastePullTrigger::new(
+            sync_manager.clone(),
+            paste_pull_service,
+            bootstrap.config.enable_auto_paste_pull,
+        );
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -155,28 +175,29 @@ impl AppModule {
             pairing_protocol_v3_service,
             sync_client_api,
             sync_manager,
+            paste_pull_trigger,
             paste_server,
         })
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
-    /// paste server, CLI server, mDNS, clean scheduler; only the sync manager and the paste
-    /// server exist so far. The sync manager's first heartbeats that advertise this device's
+    /// paste server, CLI server, mDNS, clean scheduler. The sync manager's first heartbeats that advertise this device's
     /// address wait for the server's port.
     /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
     /// running without it).
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
-    pub async fn start(&self) -> io::Result<u16> {
+    pub async fn start(&mut self) -> io::Result<u16> {
         self.sync_manager.start();
+        self.paste_pull_trigger.start();
         self.paste_server.start().await
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
-    /// paste server, CLI server, MCP server, pull trigger, sync manager; only the paste server
-    /// and the sync manager exist so far.
-    pub async fn shutdown(&self) {
+    /// paste server, CLI server, MCP server, pull trigger, sync manager.
+    pub async fn shutdown(&mut self) {
         self.paste_server.stop().await;
+        self.paste_pull_trigger.stop().await;
         self.sync_manager.stop();
     }
 }
@@ -198,7 +219,7 @@ mod tests {
     #[tokio::test]
     async fn starts_serves_and_shuts_down() {
         let data_dir = tempfile::tempdir().unwrap();
-        let app = AppModule::new(Bootstrap {
+        let mut app = AppModule::new(Bootstrap {
             user_dir: PathBuf::from("unused"),
             data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),

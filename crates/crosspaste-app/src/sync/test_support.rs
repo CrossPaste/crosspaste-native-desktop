@@ -54,7 +54,7 @@ pub struct Device {
     pub app_info: AppInfo,
     pub secure_store: Arc<SecureStore>,
     pub dao: Arc<SqlSyncRuntimeInfoDao>,
-    database: Arc<Database>,
+    pub database: Arc<Database>,
     /// The interfaces the device sees; change them to move it or take it offline.
     pub interfaces: Arc<Mutex<Vec<NetworkInterfaceInfo>>>,
     pub network_interface_service: Arc<NetworkInterfaceService>,
@@ -144,17 +144,23 @@ impl Device {
 
     /// Serves this device's sync routes on the loopback address; returns the port.
     pub async fn serve(&self) -> Served {
+        self.serve_routes(self.sync_manager(), Router::new()).await
+    }
+
+    pub async fn serve_routes(&self, manager: Arc<SyncManager>, routes: Router) -> Served {
         let routing = Arc::new(SyncRouting {
             app_info: self.app_info.clone(),
             network_interface_service: self.network_interface_service.clone(),
             secure_store: self.secure_store.clone(),
             sync_info_factory: self.sync_info_factory.clone(),
-            sync_manager: self.sync_manager(),
+            sync_manager: manager,
         });
-        let router = sync_routing(routing).layer(middleware::from_fn_with_state(
-            self.secure_store.clone(),
-            server_encryption,
-        ));
+        let router = sync_routing(routing)
+            .merge(routes)
+            .layer(middleware::from_fn_with_state(
+                self.secure_store.clone(),
+                server_encryption,
+            ));
         let served = serve(router).await;
         self.port.send_replace(served.port);
         served

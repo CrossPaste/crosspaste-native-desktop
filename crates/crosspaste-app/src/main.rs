@@ -159,7 +159,7 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
         crypt_public_key = STANDARD.encode(bootstrap.secure_key_pair.crypt_public_key_bytes()),
         "CrossPaste starting in headless mode"
     );
-    let Some(app) = app_module(bootstrap) else {
+    let Some(mut app) = app_module(bootstrap) else {
         return ExitCode::FAILURE;
     };
     if let Err(e) = app.start().await {
