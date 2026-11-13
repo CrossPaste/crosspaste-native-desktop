@@ -1,7 +1,7 @@
 //! Read-only view of `appConfig.json` (Kotlin `DesktopAppConfig`).
 //!
-//! Only the fields the Rust app uses so far are read (storage location, server port, and the
-//! network discovery selection). This phase never writes the file,
+//! Only the fields the Rust app uses so far are read, including the pull sender's sync
+//! settings. This phase never writes the file,
 //! so a corrupt file is not quarantined yet and defaults are used; see "Known,
 //! intentional divergences" in docs/REWRITE.md.
 
@@ -28,6 +28,40 @@ pub struct AppConfig {
     /// so); `[]` lets the app pick one.
     #[serde(default = "default_use_network_interfaces")]
     pub use_network_interfaces: String,
+    #[serde(flatten)]
+    pub paste_sync: PasteSyncConfig,
+}
+
+/// The sender-side paste settings from Kotlin `DesktopAppConfig`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PasteSyncConfig {
+    pub enable_sync_text: bool,
+    pub enable_sync_url: bool,
+    pub enable_sync_html: bool,
+    pub enable_sync_rtf: bool,
+    pub enable_sync_image: bool,
+    pub enable_sync_file: bool,
+    pub enable_sync_color: bool,
+    pub enabled_sync_file_size_limit: bool,
+    /// MiB, as stored in `appConfig.json`.
+    pub max_sync_file_size: i64,
+}
+
+impl Default for PasteSyncConfig {
+    fn default() -> Self {
+        Self {
+            enable_sync_text: true,
+            enable_sync_url: true,
+            enable_sync_html: true,
+            enable_sync_rtf: true,
+            enable_sync_image: true,
+            enable_sync_file: true,
+            enable_sync_color: true,
+            enabled_sync_file_size_limit: true,
+            max_sync_file_size: 512,
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -38,6 +72,7 @@ impl Default for AppConfig {
             port: DEFAULT_PORT.into(),
             enable_discovery: true,
             use_network_interfaces: default_use_network_interfaces(),
+            paste_sync: PasteSyncConfig::default(),
         }
     }
 }
@@ -95,6 +130,7 @@ mod tests {
                 port: 13130,
                 enable_discovery: false,
                 use_network_interfaces: r#"["en0"]"#.into(),
+                ..AppConfig::default()
             }
         );
     }
@@ -102,6 +138,29 @@ mod tests {
     #[test]
     fn missing_fields_use_kotlin_defaults() {
         assert_eq!(load(br#"{"language":"en"}"#), AppConfig::default());
+    }
+
+    #[test]
+    fn reads_the_flat_kotlin_paste_sync_settings() {
+        let config = load(
+            br#"{"enableSyncText":false,"enableSyncUrl":false,"enableSyncHtml":false,
+                "enableSyncRtf":false,"enableSyncImage":false,"enableSyncFile":false,
+                "enableSyncColor":false,"enabledSyncFileSizeLimit":false,"maxSyncFileSize":8}"#,
+        );
+        assert_eq!(
+            config.paste_sync,
+            PasteSyncConfig {
+                enable_sync_text: false,
+                enable_sync_url: false,
+                enable_sync_html: false,
+                enable_sync_rtf: false,
+                enable_sync_image: false,
+                enable_sync_file: false,
+                enable_sync_color: false,
+                enabled_sync_file_size_limit: false,
+                max_sync_file_size: 8,
+            }
+        );
     }
 
     #[test]

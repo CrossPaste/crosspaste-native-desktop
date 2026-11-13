@@ -1,8 +1,8 @@
 //! Ports of Kotlin `DefaultServerModule.installModules` ([`server_module`]) and
 //! `PasteServer` / `DesktopPasteServer` ([`PasteServer`]).
 //!
-//! The pairing v3 routes and the liveness half of the sync routes so far; the rest of the sync
-//! routes, the paste, pull, and push routes, and WebSockets come with the sync engine.
+//! The pairing v3, sync liveness, and paste pull routes so far. The remaining sync routes,
+//! pull files and icons, push, and WebSockets come with the sync engine.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 
 use crate::net::plugin::server_encryption::server_encryption;
 use crate::net::routing::pairing_v3::pairing_v3_routing;
+use crate::net::routing::pull::{PullRouting, pull_routing};
 use crate::net::routing::sync::{SyncRouting, sync_routing};
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
@@ -34,10 +35,12 @@ pub fn server_module(
     pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     secure_store: Arc<SecureStore>,
     sync: Arc<SyncRouting>,
+    pull: Arc<PullRouting>,
 ) -> Router {
     Router::new()
         .merge(sync_routing(sync))
         .merge(pairing_v3_routing(pairing_protocol_v3_service))
+        .merge(pull_routing(pull))
         .layer(middleware::from_fn_with_state(
             secure_store,
             server_encryption,
@@ -183,9 +186,21 @@ mod tests {
         let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
         let sync =
             crate::net::routing::sync::test_support::fixture(ACCEPTOR_ID, secure_store.clone());
+        let pull = Arc::new(PullRouting::new(
+            ACCEPTOR_ID.into(),
+            crosspaste_storage::paste::SqlPasteDao::new(
+                sync.routing.app_info.clone(),
+                Arc::new(crosspaste_storage::Database::open_in_memory().unwrap()),
+                Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
+                    "unused".into(),
+                )),
+            ),
+            sync.routing.sync_manager.clone(),
+            crate::config::PasteSyncConfig::default(),
+        ));
         let server = PasteServer::new(
             0,
-            server_module(service.clone(), secure_store, sync.routing),
+            server_module(service.clone(), secure_store, sync.routing, pull),
             sync.port,
         );
         let port = server.start().await.unwrap();
