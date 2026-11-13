@@ -188,13 +188,13 @@ mod tests {
             crate::net::routing::sync::test_support::fixture(ACCEPTOR_ID, secure_store.clone());
         let pull = Arc::new(PullRouting::new(
             ACCEPTOR_ID.into(),
-            crosspaste_storage::paste::SqlPasteDao::new(
+            Arc::new(crosspaste_storage::paste::SqlPasteDao::new(
                 sync.routing.app_info.clone(),
                 Arc::new(crosspaste_storage::Database::open_in_memory().unwrap()),
                 Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
                     "unused".into(),
                 )),
-            ),
+            )),
             sync.routing.sync_manager.clone(),
             crate::config::PasteSyncConfig::default(),
         ));

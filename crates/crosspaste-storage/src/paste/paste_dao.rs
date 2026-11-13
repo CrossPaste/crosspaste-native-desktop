@@ -7,11 +7,12 @@
 //! (`deletePasteData`). Marking queues delete tasks in the same transaction; Kotlin submits
 //! them to the task executor, and until that is ported they return the task ids. Still in
 //! Kotlin only:
-//! - the pull cursors and pending receives, export, and `getPasteResourceInfo`.
+//! - binding pending file receives, export, and `getPasteResourceInfo`.
 //!
 //! The `Flow` variants (`getPasteDataFlow`, `searchPasteDataFlow`,
 //! `getNoDeletePasteDataFlow`) are plain queries until the UI needs change notifications.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
@@ -110,27 +111,111 @@ impl SqlPasteDao {
     ) -> Result<i64> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
-        tx.execute(
-            "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                paste_data.app_instance_id,
-                paste_data.favorite,
-                paste_data.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
-                paste_data.paste_collection.to_stored_json(),
-                paste_data.paste_type,
-                paste_data.source,
-                paste_data.size,
-                paste_data.hash,
-                paste_data.create_time,
-                search_content(paste_data),
-                paste_state.unwrap_or(paste_data.paste_state),
-                paste_data.remote,
-            ],
+        let id = insert_paste_data(
+            &tx,
+            paste_data,
+            paste_state.unwrap_or(paste_data.paste_state),
         )?;
-        let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
+    }
+
+    /// The receipt cursor, rewound to include the oldest unfinished item. Start at zero only
+    /// when the peer has no local history. Existing history without a receipt cursor has no
+    /// remote ID baseline, so pulling it from zero could import those pastes again.
+    pub fn pull_after_id(&self, peer: &str) -> Result<Option<i64>> {
+        let conn = self.database.connection();
+        conn.query_row(
+            "SELECT MIN(COALESCE(cursor.remotePasteId, 0), COALESCE((
+    SELECT MIN(remotePasteId) - 1 FROM PastePendingReceiveEntity
+    WHERE appInstanceId = device.appInstanceId
+), COALESCE(cursor.remotePasteId, 0)))
+FROM SyncRuntimeInfoEntity device
+LEFT JOIN PasteRemoteCursorEntity cursor USING (appInstanceId)
+WHERE device.appInstanceId = ?1 AND device.allowReceive = 1
+AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM PasteDataEntity history WHERE history.appInstanceId = device.appInstanceId
+))",
+            [peer],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    /// Reserves the selected batch before any individual record can advance the cursor.
+    /// Returns the IDs still needing work, including unfinished receipts below the cursor.
+    pub fn reserve_pull_receipts(&self, peer: &str, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        if !may_receive_from(&tx, peer)? {
+            return Ok(Vec::new());
+        }
+        let cursor = tx
+            .query_row(
+                "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
+                [peer],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let mut selected = Vec::new();
+        let mut seen = HashSet::new();
+        for &id in ids {
+            if id <= 0 || !seen.insert(id) {
+                continue;
+            }
+            let pending = tx
+                .query_row(
+                    "SELECT paste.pasteState FROM PastePendingReceiveEntity receipt
+LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
+WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
+                    params![peer, id],
+                    |row| row.get::<_, Option<i32>>(0),
+                )
+                .optional()?;
+            match pending {
+                Some(Some(paste_state::LOADED)) => settle_pull_receipt(&tx, peer, id)?,
+                Some(Some(_)) => continue,
+                None if id <= cursor => continue,
+                _ => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO PastePendingReceiveEntity(appInstanceId, remotePasteId)
+VALUES (?, ?)",
+                        params![peer, id],
+                    )?;
+                    selected.push(id);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(selected)
+    }
+
+    /// Finishes a reserved pull receipt. A policy discard settles the ID without a history
+    /// row. Otherwise the row insert and receipt settlement commit together.
+    pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<()> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let peer = &paste.app_instance_id;
+        let id = paste.id;
+        if !may_receive_from(&tx, peer)?
+            || !tx.query_row(
+                "SELECT EXISTS (
+    SELECT 1 FROM PastePendingReceiveEntity receipt
+    LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
+    WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ? AND paste.id IS NULL
+)",
+                params![peer, id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(());
+        }
+        if keep {
+            insert_paste_data(&tx, paste, paste_state::LOADED)?;
+        }
+        settle_pull_receipt(&tx, peer, id)?;
+        tx.commit()
     }
 
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
@@ -766,18 +851,53 @@ fn settle_deleted_receipts(conn: &Connection, ids: &[i64]) -> Result<()> {
         .query_map(params_from_iter(ids), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_>>()?;
     for (app_instance_id, remote_paste_id) in receipts {
-        conn.execute(
-            "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, ?)
-ON CONFLICT(appInstanceId) DO UPDATE SET
-    remotePasteId = MAX(PasteRemoteCursorEntity.remotePasteId, excluded.remotePasteId)",
-            params![app_instance_id, remote_paste_id],
-        )?;
-        conn.execute(
-            "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
-            params![app_instance_id, remote_paste_id],
-        )?;
+        settle_pull_receipt(conn, &app_instance_id, remote_paste_id)?;
     }
     Ok(())
+}
+
+fn may_receive_from(conn: &Connection, peer: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM SyncRuntimeInfoEntity WHERE appInstanceId = ? AND allowReceive = 1)",
+        [peer],
+        |row| row.get(0),
+    )
+}
+
+fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, ?)
+ON CONFLICT(appInstanceId) DO UPDATE SET
+    remotePasteId = MAX(PasteRemoteCursorEntity.remotePasteId, excluded.remotePasteId)",
+        params![peer, remote_id],
+    )?;
+    conn.execute(
+        "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
+        params![peer, remote_id],
+    )?;
+    Ok(())
+}
+
+fn insert_paste_data(conn: &Connection, paste: &PasteData, state: i32) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteAppearItem, pasteCollection, pasteType, source, size, hash, createTime, pasteSearchContent, pasteState, remote)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            paste.app_instance_id,
+            paste.favorite,
+            paste.paste_appear_item.as_ref().map(PasteItem::to_stored_json),
+            paste.paste_collection.to_stored_json(),
+            paste.paste_type,
+            paste.source,
+            paste.size,
+            paste.hash,
+            paste.create_time,
+            search_content(paste),
+            state,
+            paste.remote,
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// The search text a new or moved row gets: the source app and the appear item's words.

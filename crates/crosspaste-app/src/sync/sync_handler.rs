@@ -172,6 +172,10 @@ impl SyncHandler {
         self.emitter.version_relation.subscribe()
     }
 
+    pub fn current_version_relation(&self) -> VersionRelation {
+        *self.emitter.version_relation.borrow()
+    }
+
     /// A new stored record of the device. An unchanged one is ignored, as a `StateFlow` does.
     pub fn update_sync_runtime_info(&self, sync_runtime_info: SyncRuntimeInfo) {
         self.sync_runtime_info.send_if_modified(|current| {
