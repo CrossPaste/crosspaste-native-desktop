@@ -28,6 +28,7 @@ use crate::net::routing::sync::SyncRouting;
 use crate::net::server::{PasteServer, server_module};
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::TelnetHelper;
+use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
 use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
 use crate::pairing::rate_limiter::PairingRateLimiter;
@@ -60,6 +61,7 @@ pub struct AppModule {
     file_push_service: FilePushService,
     paste_pull_trigger: PastePullTrigger,
     push_sessions: Arc<PushSessionManager>,
+    ws_sessions: Arc<WsSessionManager>,
     push_sweep: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
@@ -125,6 +127,9 @@ impl AppModule {
             paste_client,
             sync_info_factory.clone(),
         ));
+        let ws_sessions = Arc::new(WsSessionManager::default());
+        let ws_connector =
+            WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone());
 
         // Sync module
         let sync_resolver = Arc::new(SyncResolver::new(
@@ -134,6 +139,7 @@ impl AppModule {
             sync_info_factory.clone(),
             sync_runtime_info_dao.clone(),
             telnet_helper,
+            ws_connector.clone(),
         ));
         let sync_manager = Arc::new(SyncManager::new(
             sync_resolver,
@@ -204,6 +210,7 @@ impl AppModule {
                 sync_routing,
                 pull_routing,
                 paste_routing,
+                ws_connector,
             ),
             server_port,
         );
@@ -218,6 +225,7 @@ impl AppModule {
             file_push_service,
             paste_pull_trigger,
             push_sessions,
+            ws_sessions,
             push_sweep: None,
             paste_server,
         })
@@ -324,6 +332,8 @@ impl AppModule {
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
     /// paste server, CLI server, MCP server, pull trigger, sync manager.
     pub async fn shutdown(&mut self) {
+        // Upgraded sockets run outside the HTTP server's graceful shutdown.
+        self.ws_sessions.stop().await;
         self.paste_server.stop().await;
         if let Some((stop, task)) = self.push_sweep.take() {
             let _ = stop.send(());
@@ -398,6 +408,19 @@ mod tests {
             pull.json::<FailResponse>().await.unwrap().error_code,
             StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID.code(),
         );
+
+        // The production router exposes the upgrade endpoint and closes unknown peers.
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{port}/ws/sync?appInstanceId=peer&targetAppInstanceId=module-test&authVersion=1"
+        )).await.unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(response, Message::Close(Some(frame)) if frame.code == CloseCode::Policy));
 
         app.shutdown().await;
         let error = cancel().await.unwrap_err();
