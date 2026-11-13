@@ -1,7 +1,7 @@
 //! Ports of Kotlin `DefaultServerModule.installModules` ([`server_module`]) and
 //! `PasteServer` / `DesktopPasteServer` ([`PasteServer`]).
 //!
-//! The pairing v3, sync liveness, live paste receive, and paste pull routes so far.
+//! Pairing v3, sync liveness, paste transfers, and authenticated WebSockets.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -21,6 +21,7 @@ use crate::net::routing::pairing_v3::pairing_v3_routing;
 use crate::net::routing::paste::{PasteRouting, paste_routing};
 use crate::net::routing::pull::{PullRouting, pull_routing};
 use crate::net::routing::sync::{SyncRouting, sync_routing};
+use crate::net::ws::{WsClientConnector, ws_routing};
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::secure::SecureStore;
@@ -37,12 +38,14 @@ pub fn server_module(
     sync: Arc<SyncRouting>,
     pull: Arc<PullRouting>,
     paste: Arc<PasteRouting>,
+    ws_connector: WsClientConnector,
 ) -> Router {
     Router::new()
         .merge(sync_routing(sync))
         .merge(pairing_v3_routing(pairing_protocol_v3_service))
         .merge(pull_routing(pull))
         .merge(paste_routing(paste))
+        .merge(ws_routing(ws_connector))
         .layer(middleware::from_fn_with_state(
             secure_store,
             server_encryption,
@@ -213,9 +216,21 @@ mod tests {
                 secure_store.secure_key_pair().clone(),
             )),
         ));
+        let ws_connector = WsClientConnector::new(
+            sync.routing.app_info.clone(),
+            secure_store.clone(),
+            Arc::default(),
+        );
         let server = PasteServer::new(
             0,
-            server_module(service.clone(), secure_store, sync.routing, pull, paste),
+            server_module(
+                service.clone(),
+                secure_store,
+                sync.routing,
+                pull,
+                paste,
+                ws_connector,
+            ),
             sync.port,
         );
         let port = server.start().await.unwrap();

@@ -4,7 +4,7 @@
 //!
 //! Only the heartbeat path so far. Not ported yet: the token cache and the v1/v2 trust
 //! handshakes (deferred with the v2 fallback), so a device without a trusted key goes
-//! straight to UNVERIFIED; the WebSocket upgrade and its liveness shortcut; browser
+//! straight to UNVERIFIED; the WebSocket liveness shortcut; browser
 //! extensions, which only connect over WebSocket and are left as they are; the mDNS refresh;
 //! and the device lifecycle events (settings, exit, removal).
 
@@ -22,6 +22,7 @@ use crate::net::network_interface::NetworkInterfaceService;
 use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
+use crate::net::ws::WsClientConnector;
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_event::{ResolveCallback, SyncEvent};
@@ -35,6 +36,7 @@ pub struct SyncResolver {
     sync_info_factory: Arc<SyncInfoFactory>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     telnet_helper: Arc<TelnetHelper>,
+    ws_connector: WsClientConnector,
     device_mutex: StripedMutex,
     /// The address set last advertised to each peer on a heartbeat, so a steady connection
     /// tells each peer its return address once (each advertisement reruns the peer's
@@ -51,6 +53,7 @@ impl SyncResolver {
         sync_info_factory: Arc<SyncInfoFactory>,
         sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
         telnet_helper: Arc<TelnetHelper>,
+        ws_connector: WsClientConnector,
     ) -> Self {
         Self {
             network_interface_service,
@@ -59,6 +62,7 @@ impl SyncResolver {
             sync_info_factory,
             sync_runtime_info_dao,
             telnet_helper,
+            ws_connector,
             device_mutex: StripedMutex::default(),
             last_heartbeat_advertised: Mutex::default(),
         }
@@ -207,7 +211,10 @@ impl SyncResolver {
         {
             sync_state::CONNECTED => {
                 tracing::info!("heartbeat success {app_instance_id} {host} {}", info.port);
-                self.update_connect_state_at(info, sync_state::CONNECTED, host, prefix)
+                let state =
+                    self.update_connect_state_at(info, sync_state::CONNECTED, host, prefix)?;
+                self.attempt_websocket_upgrade(info, host);
+                Ok(state)
             }
             sync_state::UNMATCHED => {
                 tracing::info!("heartbeat key mismatch {app_instance_id}, re-authenticating");
@@ -303,7 +310,10 @@ impl SyncResolver {
             .heartbeat(host, port(info), app_instance_id, callback)
             .await
         {
-            sync_state::CONNECTED => Ok(info.connect_state),
+            sync_state::CONNECTED => {
+                self.attempt_websocket_upgrade(info, host);
+                Ok(info.connect_state)
+            }
             sync_state::UNMATCHED => {
                 tracing::info!("connection key mismatch {app_instance_id}, re-authenticating");
                 self.secure_store.delete_crypt_public_key(app_instance_id)?;
@@ -373,6 +383,14 @@ impl SyncResolver {
 
     /// One heartbeat, as the state it shows: CONNECTED, INCOMPATIBLE, UNMATCHED (the keys
     /// differ), or DISCONNECTED.
+    fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
+        self.ws_connector.connect_after_heartbeat(
+            &info.app_instance_id,
+            &info.platform,
+            HostAndPort::new(host, port(info)),
+        );
+    }
+
     async fn heartbeat(
         &self,
         host: &str,
@@ -531,6 +549,11 @@ pub(crate) mod test_support {
             app_instance_id.to_owned(),
             secure_store.clone(),
         ));
+        let ws_connector = WsClientConnector::new(
+            crate::app_info_factory::create_app_info(app_instance_id.into()),
+            secure_store.clone(),
+            Arc::default(),
+        );
         SyncResolver::new(
             network_interface_service.clone(),
             secure_store,
@@ -542,6 +565,7 @@ pub(crate) mod test_support {
                 paste_client,
                 sync_info_factory,
             )),
+            ws_connector,
         )
     }
 }

@@ -12,6 +12,7 @@ pub mod sync_api;
 pub mod sync_info_advertiser;
 pub mod sync_info_factory;
 pub mod telnet_helper;
+pub mod ws;
 
 use std::fmt;
 
