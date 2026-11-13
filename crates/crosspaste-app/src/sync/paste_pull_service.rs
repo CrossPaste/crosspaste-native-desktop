@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::exception::StandardErrorCode;
-use crosspaste_core::paste::{PasteData, PasteItem};
+use crosspaste_core::paste::PasteData;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
@@ -13,6 +13,7 @@ use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
 use crate::striped_mutex::StripedMutex;
+use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
 use crate::sync::sync_manager::SyncManager;
 
 const MAX_PULL_BATCH_LIMIT: usize = 50;
@@ -38,7 +39,7 @@ impl PastePullService {
             paste_dao,
             pull_client,
             sync_manager,
-            max_non_file_paste_bytes: max_non_file_paste_size.max(0).saturating_mul(1024 * 1024),
+            max_non_file_paste_bytes: non_file_limit_bytes(max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             legacy_peers: Mutex::default(),
         }
@@ -165,42 +166,14 @@ fn receive_batch(
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
-        let mut file_items = paste
-            .appear_items()
-            .filter(|item| is_file_item(item))
-            .peekable();
-        let requires_download = paste.is_file_type() || file_items.peek().is_some();
-        let keep = if !paste.has_valid_content() || file_items.any(|item| !item.is_valid()) {
-            tracing::debug!(
-                peer,
-                remote_paste_id = paste.id,
-                "Discarding pulled paste with invalid content"
-            );
-            false
-        } else if paste
-            .appear_items()
-            .any(|item| !is_file_item(item) && item.size() > max_non_file_bytes)
-        {
-            tracing::debug!(
-                peer,
-                remote_paste_id = paste.id,
-                max_non_file_bytes,
-                "Discarding pulled paste with an oversized non-file item"
-            );
-            false
-        } else if requires_download {
+        let disposition = classify(&paste, max_non_file_bytes);
+        if disposition == PasteDisposition::NeedsDownload {
             // The pending ID keeps the item eligible once file downloads are supported.
             continue;
-        } else {
-            true
-        };
-        dao.complete_pull_receipt(&paste, keep)?;
+        }
+        dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
     }
     Ok(())
-}
-
-fn is_file_item(item: &PasteItem) -> bool {
-    matches!(item, PasteItem::Files(_) | PasteItem::Images(_))
 }
 
 #[cfg(test)]
@@ -211,7 +184,7 @@ mod tests {
     use axum::http::{StatusCode, Uri};
     use axum::response::IntoResponse;
     use axum::routing::get;
-    use crosspaste_core::paste::{FileInfoTree, PasteType, create, paste_state};
+    use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::Database;
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;

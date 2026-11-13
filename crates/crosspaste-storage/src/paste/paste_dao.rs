@@ -89,6 +89,14 @@ pub struct SqlPasteDao {
     user_data_path_provider: Arc<UserDataPathProvider>,
 }
 
+/// Result of handling a live paste against the current persisted receive permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LivePasteReceipt {
+    Accepted,
+    UnknownPeer,
+    ReceiveDisabled,
+}
+
 impl SqlPasteDao {
     pub fn new(
         app_info: AppInfo,
@@ -164,16 +172,7 @@ AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
             if id <= 0 || !seen.insert(id) {
                 continue;
             }
-            let pending = tx
-                .query_row(
-                    "SELECT paste.pasteState FROM PastePendingReceiveEntity receipt
-LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
-WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
-                    params![peer, id],
-                    |row| row.get::<_, Option<i32>>(0),
-                )
-                .optional()?;
-            match pending {
+            match pending_paste_state(&tx, peer, id)? {
                 Some(Some(paste_state::LOADED)) => settle_pull_receipt(&tx, peer, id)?,
                 Some(Some(_)) => continue,
                 None if id <= cursor => continue,
@@ -211,11 +210,54 @@ VALUES (?, ?)",
         {
             return Ok(());
         }
-        if keep {
-            insert_paste_data(&tx, paste, paste_state::LOADED)?;
-        }
-        settle_pull_receipt(&tx, peer, id)?;
+        store_and_settle_receipt(&tx, paste, keep)?;
         tx.commit()
+    }
+
+    /// ACK a live delivery only after its history and receipt commit together. A live
+    /// delivery can arrive behind the cursor, which is a high-water mark for history pulls.
+    pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let peer = &paste.app_instance_id;
+        match tx
+            .query_row(
+                "SELECT allowReceive FROM SyncRuntimeInfoEntity WHERE appInstanceId = ?",
+                [peer],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+        {
+            None => return Ok(LivePasteReceipt::UnknownPeer),
+            Some(false) => return Ok(LivePasteReceipt::ReceiveDisabled),
+            Some(true) => {}
+        }
+
+        match pending_paste_state(&tx, peer, paste.id)? {
+            Some(Some(paste_state::LOADED)) => settle_pull_receipt(&tx, peer, paste.id)?,
+            Some(Some(_)) => return Ok(LivePasteReceipt::Accepted),
+            Some(None) => store_and_settle_receipt(&tx, paste, keep)?,
+            None => {
+                let cursor = tx
+                    .query_row(
+                        "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
+                        [peer],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                if paste.id == cursor {
+                    return Ok(LivePasteReceipt::Accepted);
+                }
+                store_and_settle_receipt(
+                    &tx,
+                    paste,
+                    keep && !has_recent_received_content(&tx, paste)?,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(LivePasteReceipt::Accepted)
     }
 
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
@@ -862,6 +904,49 @@ fn may_receive_from(conn: &Connection, peer: &str) -> Result<bool> {
         [peer],
         |row| row.get(0),
     )
+}
+
+fn pending_paste_state(conn: &Connection, peer: &str, id: i64) -> Result<Option<Option<i32>>> {
+    conn.query_row(
+        "SELECT paste.pasteState FROM PastePendingReceiveEntity receipt
+LEFT JOIN PasteDataEntity paste ON paste.id = receipt.localPasteId AND paste.pasteState != -1
+WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
+        params![peer, id],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Keep one recent copy of repeated content from this peer. The high-water mark alone
+/// cannot distinguish an older retry from an unseen paste that arrived out of order.
+fn has_recent_received_content(conn: &Connection, paste: &PasteData) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+    SELECT 1 FROM PasteDataEntity
+    WHERE appInstanceId = ?1 AND remote = 1 AND pasteType = ?2 AND hash = ?3
+      AND pasteAppearItem IS ?4 AND pasteCollection = ?5
+      AND createTime > ?6
+)",
+        params![
+            paste.app_instance_id,
+            paste.paste_type,
+            paste.hash,
+            paste
+                .paste_appear_item
+                .as_ref()
+                .map(PasteItem::to_stored_json),
+            paste.paste_collection.to_stored_json(),
+            now_epoch_millis() - DAY_MILLIS,
+        ],
+        |row| row.get(0),
+    )
+}
+
+fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
+    if keep {
+        insert_paste_data(conn, paste, paste_state::LOADED)?;
+    }
+    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
