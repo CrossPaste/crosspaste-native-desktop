@@ -233,28 +233,41 @@ VALUES (?, ?)",
             Some(true) => {}
         }
 
-        match pending_paste_state(&tx, peer, paste.id)? {
-            Some(Some(paste_state::LOADED)) => settle_pull_receipt(&tx, peer, paste.id)?,
-            Some(Some(_)) => return Ok(LivePasteReceipt::Accepted),
-            Some(None) => store_and_settle_receipt(&tx, paste, keep)?,
-            None => {
-                let cursor = tx
-                    .query_row(
-                        "SELECT remotePasteId FROM PasteRemoteCursorEntity WHERE appInstanceId = ?",
-                        [peer],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .unwrap_or(0);
-                if paste.id == cursor {
+        if paste.id > 0 {
+            match pending_paste_state(&tx, peer, paste.id)? {
+                Some(Some(state)) => {
+                    if state == paste_state::LOADED {
+                        settle_pull_receipt(&tx, peer, paste.id)?;
+                        tx.commit()?;
+                    }
                     return Ok(LivePasteReceipt::Accepted);
                 }
-                store_and_settle_receipt(
-                    &tx,
-                    paste,
-                    keep && !has_recent_received_content(&tx, paste)?,
-                )?;
+                Some(None) => {}
+                None => {
+                    let at_cursor = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM PasteRemoteCursorEntity WHERE appInstanceId = ? AND remotePasteId = ?)",
+                        params![peer, paste.id],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if at_cursor {
+                        return Ok(LivePasteReceipt::Accepted);
+                    }
+                }
             }
+        }
+
+        if keep {
+            let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
+            if !paste.hash.is_empty() {
+                let matches =
+                    same_hash_paste_data_ids(&tx, &paste.hash, paste.paste_type, local_id)?;
+                if !matches.is_empty() {
+                    mark_deleted_and_queue_tasks(&tx, &matches, true)?;
+                }
+            }
+        }
+        if paste.id > 0 {
+            settle_pull_receipt(&tx, peer, paste.id)?;
         }
         tx.commit()?;
         Ok(LivePasteReceipt::Accepted)
@@ -468,29 +481,7 @@ ORDER BY id DESC LIMIT ?3",
         paste_type: i32,
         exclude_id: i64,
     ) -> Result<Vec<i64>> {
-        self.query_ids(
-            "SELECT id FROM PasteDataEntity
-WHERE hash = :hash AND
-    pasteType = :pasteType AND
-    pasteState != -1 AND
-    pasteState = 1 AND
-    createTime > :createTime AND
-    id != :id AND
-    NOT EXISTS (
-        SELECT 1 FROM PasteTagEntity
-        WHERE PasteTagEntity.pasteId = PasteDataEntity.id
-    ) AND
-    EXISTS (
-        SELECT 1 FROM PasteDataEntity AS probe
-        WHERE probe.id = :id AND probe.pasteState = 1
-    )",
-            rusqlite::named_params! {
-                ":hash": hash,
-                ":pasteType": paste_type,
-                ":createTime": now_epoch_millis() - DAY_MILLIS,
-                ":id": exclude_id,
-            },
-        )
+        same_hash_paste_data_ids(&self.database.connection(), hash, paste_type, exclude_id)
     }
 
     /// A loaded, locally collected row with the same content created inside
@@ -682,11 +673,7 @@ LIMIT ?3",
             if ids.is_empty() {
                 return Ok(task_ids);
             }
-            settle_deleted_receipts(&tx, &ids)?;
-            mark_delete_paste_data(&tx, &ids)?;
-            let mut builder = TaskBuilder::new(&tx);
-            builder.add_delete_paste_tasks(&ids)?;
-            task_ids.extend(builder.into_tasks());
+            task_ids.extend(mark_deleted_and_queue_tasks(&tx, &ids, true)?);
             tx.commit()?;
         }
     }
@@ -707,13 +694,7 @@ LIMIT ?3",
     fn mark_delete(&self, id: i64, settle_receipt: bool) -> Result<Vec<i64>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
-        if settle_receipt {
-            settle_deleted_receipts(&tx, &[id])?;
-        }
-        mark_delete_paste_data(&tx, &[id])?;
-        let mut builder = TaskBuilder::new(&tx);
-        builder.add_delete_paste_tasks(&[id])?;
-        let task_ids = builder.into_tasks();
+        let task_ids = mark_deleted_and_queue_tasks(&tx, &[id], settle_receipt)?;
         tx.commit()?;
         Ok(task_ids)
     }
@@ -870,6 +851,56 @@ LIMIT :number"
     }
 }
 
+fn same_hash_paste_data_ids(
+    conn: &Connection,
+    hash: &str,
+    paste_type: i32,
+    exclude_id: i64,
+) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT id FROM PasteDataEntity
+WHERE hash = :hash AND
+    pasteType = :pasteType AND
+    pasteState != -1 AND
+    pasteState = 1 AND
+    createTime > :createTime AND
+    id != :id AND
+    NOT EXISTS (
+        SELECT 1 FROM PasteTagEntity
+        WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+    ) AND
+    EXISTS (
+        SELECT 1 FROM PasteDataEntity AS probe
+        WHERE probe.id = :id AND probe.pasteState = 1
+    )",
+    )?;
+    statement
+        .query_map(
+            rusqlite::named_params! {
+                ":hash": hash,
+                ":pasteType": paste_type,
+                ":createTime": now_epoch_millis() - DAY_MILLIS,
+                ":id": exclude_id,
+            },
+            |row| row.get(0),
+        )?
+        .collect()
+}
+
+fn mark_deleted_and_queue_tasks(
+    conn: &Connection,
+    ids: &[i64],
+    settle_receipts: bool,
+) -> Result<Vec<i64>> {
+    if settle_receipts {
+        settle_deleted_receipts(conn, ids)?;
+    }
+    mark_delete_paste_data(conn, ids)?;
+    let mut builder = TaskBuilder::new(conn);
+    builder.add_delete_paste_tasks(ids)?;
+    Ok(builder.into_tasks())
+}
+
 /// Kotlin `markDeletePasteData` (the query).
 fn mark_delete_paste_data(conn: &Connection, ids: &[i64]) -> Result<()> {
     let sql = format!(
@@ -915,31 +946,6 @@ WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
         |row| row.get(0),
     )
     .optional()
-}
-
-/// Keep one recent copy of repeated content from this peer. The high-water mark alone
-/// cannot distinguish an older retry from an unseen paste that arrived out of order.
-fn has_recent_received_content(conn: &Connection, paste: &PasteData) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS (
-    SELECT 1 FROM PasteDataEntity
-    WHERE appInstanceId = ?1 AND remote = 1 AND pasteType = ?2 AND hash = ?3
-      AND pasteAppearItem IS ?4 AND pasteCollection = ?5
-      AND createTime > ?6
-)",
-        params![
-            paste.app_instance_id,
-            paste.paste_type,
-            paste.hash,
-            paste
-                .paste_appear_item
-                .as_ref()
-                .map(PasteItem::to_stored_json),
-            paste.paste_collection.to_stored_json(),
-            now_epoch_millis() - DAY_MILLIS,
-        ],
-        |row| row.get(0),
-    )
 }
 
 fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
