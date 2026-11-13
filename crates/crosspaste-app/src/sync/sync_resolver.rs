@@ -64,8 +64,8 @@ impl SyncResolver {
         }
     }
 
-    /// Handles `event`, after any earlier event for the same device. The event's callback is
-    /// dropped (completing its waiter) when this returns.
+    /// Handles `event` under the device's lock, so events for that device run serially. The
+    /// event's callback is dropped (completing its waiter) when this returns.
     pub async fn emit_event(&self, event: SyncEvent) {
         tracing::debug!("Event: {} {}", event_name(&event), event.app_instance_id());
         let _guard = self.device_mutex.lock(event.app_instance_id()).await;
@@ -894,8 +894,8 @@ mod tests {
             sync_state::CONNECTED,
             Some(REFUSING),
         );
-        let mut changes = desktop.dao.subscribe();
-        changes.mark_unchanged();
+        let changes = desktop.dao.subscribe();
+        let before = *changes.borrow();
 
         let callback = Callback::new();
         assert_eq!(
@@ -906,6 +906,8 @@ mod tests {
             desktop.stored("phone").connect_host_address.as_deref(),
             Some(LOOPBACK)
         );
+        // The successful switch writes CONNECTING and CONNECTED.
+        assert_eq!(*changes.borrow(), before + 2);
         assert_eq!(callback.polling.current_fail_count(), 0);
 
         // Nothing reachable at all

@@ -29,7 +29,7 @@ pub struct SyncManager {
     /// Taken by `start`, which runs the event loop on it.
     event_receiver: Mutex<Option<mpsc::UnboundedReceiver<SyncEvent>>>,
     started: AtomicBool,
-    /// The event loop and the device-list watcher (Kotlin's `realTimeSyncScope`).
+    /// The event loop and the device-list watcher. This lock also serializes `start` and `stop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -54,16 +54,15 @@ impl SyncManager {
     /// Starts resolving events and following the device list. Only the first call does
     /// anything; a stopped manager does not start again.
     pub fn start(self: &Arc<Self>) {
-        if self.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let mut tasks = lock(&self.tasks);
         let Some(mut events) = lock(&self.event_receiver).take() else {
             return;
         };
+        self.started.store(true, Ordering::SeqCst);
         let resolver = self.sync_resolver.clone();
         let event_loop = tokio::spawn(async move {
-            // Each event runs on its own; the resolver orders a device's events. Dropping
-            // the set (when the loop is aborted) aborts the events still running.
+            // Each event runs in its own task. The resolver handles a device's events
+            // serially. Dropping the set aborts the events still running.
             let mut running = JoinSet::new();
             loop {
                 tokio::select! {
@@ -78,16 +77,17 @@ impl SyncManager {
         });
         let manager = self.clone();
         let watcher = tokio::spawn(async move { manager.collect_sync_runtime_infos().await });
-        lock(&self.tasks).extend([event_loop, watcher]);
+        tasks.extend([event_loop, watcher]);
     }
 
     /// Stops the event loop, the device-list watcher, and every handler. Kotlin first tells
     /// connected peers this device is leaving (comes with the device lifecycle).
     pub fn stop(&self) {
+        let mut tasks = lock(&self.tasks);
         if !self.started.swap(false, Ordering::SeqCst) {
             return;
         }
-        for task in lock(&self.tasks).drain(..) {
+        for task in tasks.drain(..) {
             task.abort();
         }
         for (_, handler) in lock(&self.internal_sync_handlers).drain() {
@@ -117,6 +117,10 @@ impl SyncManager {
             .map(|info| info.app_instance_id.as_str())
             .collect();
         let mut handlers = lock(&self.internal_sync_handlers);
+        // A watcher refresh can reach this lock after `stop` has drained the handlers.
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
         handlers.retain(|app_instance_id, handler| {
             let keep = current.contains(app_instance_id.as_str());
             if !keep {
@@ -310,6 +314,13 @@ mod tests {
 
         manager.stop();
         assert!(manager.get_sync_handlers().is_empty());
+
+        // A refresh already in flight can reach the handler table after stop has drained it.
+        manager.apply_sync_runtime_infos(vec![desktop.stored("tablet")]);
+        assert!(manager.get_sync_handlers().is_empty());
+
+        manager.start();
+        assert!(!manager.started.load(Ordering::SeqCst));
     }
 
     /// End to end: a started manager connects a paired peer it knows as disconnected, and the
