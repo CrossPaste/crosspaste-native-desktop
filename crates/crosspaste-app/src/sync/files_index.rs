@@ -1,0 +1,267 @@
+//! Kotlin's `FileTransferResourceLimits`, `FilesIndex` and receive-side file layout.
+
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crosspaste_core::paste::file_transfer_limits::{
+    MAX_CHUNK_COUNT, MAX_SINGLE_FILE_SIZE, MAX_TOTAL_SIZE, MAX_TREE_DEPTH, MAX_TREE_NODES,
+};
+use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
+use crosspaste_storage::paste::files::{
+    file_push_directories, get_file_paths, safe_storage_component,
+};
+use crosspaste_storage::path::UserDataPathProvider;
+
+/// Kotlin `FilePullService.CHUNK_SIZE`.
+pub const CHUNK_SIZE: usize = 1024 * 1024;
+
+#[derive(Default)]
+pub struct FilesIndex {
+    pub chunks: Vec<FilesChunk>,
+}
+
+#[derive(Default)]
+pub struct FilesChunk {
+    slices: Vec<FileSlice>,
+    pub size: usize,
+}
+
+struct FileSlice {
+    path: PathBuf,
+    offset: u64,
+    size: usize,
+}
+
+#[derive(Default)]
+struct Metadata {
+    nodes: usize,
+    files: usize,
+    size: u64,
+}
+
+pub fn validate_file_transfer_metadata(paste: &PasteData) -> io::Result<()> {
+    if !safe_storage_component(&paste.app_instance_id) || !paste.has_valid_content() {
+        return Err(invalid("invalid file paste"));
+    }
+    let mut total = Metadata::default();
+    for item in paste.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        if files.relative_path_list.len() != files.file_info_tree_map.len() {
+            return Err(invalid("file paths do not match the tree"));
+        }
+        let before = (total.files, total.size);
+        let mut names = HashSet::new();
+        for relative in &files.relative_path_list {
+            // The sender's path prefix can include its own paste coordinate. Only the
+            // basename survives binding. Tree keys, unlike prefixes, become local paths.
+            let name = relative.rsplit(['/', '\\']).next().unwrap_or_default();
+            if !names.insert(name) {
+                return Err(invalid("duplicate file name"));
+            }
+            let tree = files
+                .file_info_tree_map
+                .get(name)
+                .ok_or_else(|| invalid("file path is missing from the tree"))?;
+            total.visit(name, tree, 1)?;
+        }
+        if files.count != (total.files - before.0) as i64
+            || files.size != (total.size - before.1) as i64
+        {
+            return Err(invalid("file item count or size does not match its tree"));
+        }
+    }
+    if total.files == 0 || total.size.div_ceil(CHUNK_SIZE as u64) > MAX_CHUNK_COUNT as u64 {
+        return Err(invalid("invalid chunk count"));
+    }
+    Ok(())
+}
+
+impl Metadata {
+    fn visit(&mut self, name: &str, tree: &FileInfoTree, depth: usize) -> io::Result<()> {
+        self.nodes += 1;
+        if !safe_storage_component(name) || depth > MAX_TREE_DEPTH || self.nodes > MAX_TREE_NODES {
+            return Err(invalid("unsafe path or file tree exceeds its limits"));
+        }
+        let size = u64::try_from(tree.size()).map_err(|_| invalid("negative file tree size"))?;
+        match tree {
+            FileInfoTree::File { .. } => {
+                if size > MAX_SINGLE_FILE_SIZE || size > MAX_TOTAL_SIZE - self.size {
+                    return Err(invalid("file transfer exceeds its size limit"));
+                }
+                self.size += size;
+                self.files += 1;
+            }
+            FileInfoTree::Dir { .. } => {
+                let before = self.size;
+                for (child_name, child) in tree.sorted_children() {
+                    self.visit(child_name, child, depth + 1)?;
+                }
+                if self.size - before != size {
+                    return Err(invalid("directory size does not match its children"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FilesIndex {
+    /// Build in the sender's order: appear item, then collection, each item's top-level
+    /// path list, then each directory's children in Kotlin string order.
+    pub fn prepare(
+        paste: &PasteData,
+        paths: &UserDataPathProvider,
+        created_directories: &mut Vec<PathBuf>,
+    ) -> io::Result<Self> {
+        let mut index = Self::default();
+        for directory in file_push_directories(paste, paths) {
+            ensure_directory(&directory)?;
+            created_directories.push(directory);
+        }
+        for item in paste.appear_items() {
+            let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+                continue;
+            };
+            let bound = get_file_paths(item, paths);
+            if let Some(parent) = bound.first().and_then(|path| path.parent()) {
+                fs::create_dir(parent)?;
+            }
+            for path in bound {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let tree = files
+                    .file_info_tree_map
+                    .get(name)
+                    .ok_or_else(|| invalid("bound file is missing from the tree"))?;
+                index.prepare_tree(path, tree)?;
+            }
+        }
+        Ok(index)
+    }
+
+    fn prepare_tree(&mut self, path: PathBuf, tree: &FileInfoTree) -> io::Result<()> {
+        match tree {
+            FileInfoTree::File { size, .. } => {
+                let size = *size as u64;
+                let file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.set_len(size)?;
+                self.add_file(path, size);
+            }
+            FileInfoTree::Dir { .. } => {
+                fs::create_dir(&path)?;
+                for (name, child) in tree.sorted_children() {
+                    self.prepare_tree(path.join(name), child)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add_file(&mut self, path: PathBuf, size: u64) {
+        let mut offset = 0;
+        loop {
+            if self
+                .chunks
+                .last()
+                .is_none_or(|chunk| chunk.size == CHUNK_SIZE && offset < size)
+            {
+                self.chunks.push(FilesChunk::default());
+            }
+            let chunk = self.chunks.last_mut().expect("a chunk was just allocated");
+            let count = (size - offset).min((CHUNK_SIZE - chunk.size) as u64) as usize;
+            chunk.slices.push(FileSlice {
+                path: path.clone(),
+                offset,
+                size: count,
+            });
+            chunk.size += count;
+            offset += count as u64;
+            if offset == size {
+                break;
+            }
+        }
+    }
+
+    pub fn sync_files(&self, directories: &[PathBuf]) -> io::Result<()> {
+        // Each file starts with exactly one slice at offset zero, even for empty files.
+        for slice in self.chunks.iter().flat_map(|chunk| &chunk.slices) {
+            if slice.offset == 0 {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&slice.path)?
+                    .sync_all()?;
+            }
+        }
+        #[cfg(unix)]
+        for directory in directories {
+            // Commit the directory entries as well as the file contents before SQLite
+            // publishes the paste. Sync the managed ancestors created during prepare.
+            sync_directory_tree(directory)?;
+            for parent in directory.ancestors().skip(1).take(5) {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = directories;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn sync_directory_tree(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_directory_tree(&entry.path())?;
+        }
+    }
+    fs::File::open(directory)?.sync_all()
+}
+
+impl FilesChunk {
+    pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut remaining = bytes;
+        for slice in &self.slices {
+            let (data, rest) = remaining.split_at(slice.size);
+            let mut file = OpenOptions::new().write(true).open(&slice.path)?;
+            file.seek(SeekFrom::Start(slice.offset))?;
+            file.write_all(data)?;
+            remaining = rest;
+        }
+        Ok(())
+    }
+}
+
+/// The configured storage root may itself be a symlink. Never follow links in the
+/// managed root or its four generated components below that root.
+pub fn check_push_directory(directory: &Path) -> io::Result<()> {
+    for component in directory.ancestors().take(5) {
+        match fs::symlink_metadata(component) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(invalid("managed file path is not a directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_directory(directory: &Path) -> io::Result<()> {
+    check_push_directory(directory)?;
+    let parent = directory.parent().expect("a push directory has a parent");
+    fs::create_dir_all(parent)?;
+    fs::create_dir(directory)
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}

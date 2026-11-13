@@ -34,6 +34,7 @@ use crate::platform_utils::platform;
 use crate::secure::SecureStore;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
+use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::paste::SqlPasteDao;
@@ -48,6 +49,11 @@ pub struct AppModule {
     pub sync_client_api: Arc<SyncClientApi>,
     sync_manager: Arc<SyncManager>,
     paste_pull_trigger: PastePullTrigger,
+    push_sessions: Arc<PushSessionManager>,
+    push_sweep: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    )>,
     paste_server: PasteServer,
 }
 
@@ -67,7 +73,7 @@ impl AppModule {
         let paste_dao = Arc::new(SqlPasteDao::new(
             app_info.clone(),
             database.clone(),
-            user_data_path_provider,
+            user_data_path_provider.clone(),
         ));
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
@@ -154,11 +160,17 @@ impl AppModule {
             sync_manager.clone(),
             bootstrap.config.paste_sync,
         ));
+        let push_sessions = Arc::new(PushSessionManager::new(
+            paste_dao.clone(),
+            user_data_path_provider,
+            secure_store.secure_key_pair().clone(),
+        ));
         let paste_routing = Arc::new(PasteRouting::new(
             app_info.app_instance_id.clone(),
             sync_manager.clone(),
             paste_dao,
             bootstrap.config.max_non_file_paste_size,
+            push_sessions.clone(),
         ));
         let sync_routing = Arc::new(SyncRouting {
             app_info,
@@ -184,6 +196,8 @@ impl AppModule {
             sync_client_api,
             sync_manager,
             paste_pull_trigger,
+            push_sessions,
+            push_sweep: None,
             paste_server,
         })
     }
@@ -196,15 +210,50 @@ impl AppModule {
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&mut self) -> io::Result<u16> {
+        if self.push_sweep.is_none() {
+            let push_sessions = self.push_sessions.clone();
+            tokio::task::spawn_blocking(move || push_sessions.recover_interrupted())
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+        }
         self.sync_manager.start();
         self.paste_pull_trigger.start();
-        self.paste_server.start().await
+        let port = self.paste_server.start().await?;
+        if self.push_sweep.is_some() {
+            return Ok(port);
+        }
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        let push_sessions = self.push_sessions.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(SWEEP_INTERVAL) => {
+                        let push_sessions = push_sessions.clone();
+                        if let Err(error) = tokio::task::spawn_blocking(move || push_sessions.sweep_expired()).await {
+                            tracing::warn!(%error, "Push sweep worker failed");
+                        }
+                    }
+                }
+            }
+        });
+        self.push_sweep = Some((stop, task));
+        Ok(port)
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
     /// paste server, CLI server, MCP server, pull trigger, sync manager.
     pub async fn shutdown(&mut self) {
         self.paste_server.stop().await;
+        if let Some((stop, task)) = self.push_sweep.take() {
+            let _ = stop.send(());
+            let _ = task.await;
+        }
+        let push_sessions = self.push_sessions.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || push_sessions.stop()).await {
+            tracing::warn!(%error, "Push shutdown worker failed");
+        }
         self.paste_pull_trigger.stop().await;
         self.sync_manager.stop();
     }
