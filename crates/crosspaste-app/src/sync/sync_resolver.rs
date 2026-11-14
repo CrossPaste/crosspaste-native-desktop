@@ -4,11 +4,12 @@
 //!
 //! Only the heartbeat path so far. Not ported yet: the token cache and the v1/v2 trust
 //! handshakes (deferred with the v2 fallback), so a device without a trusted key goes
-//! straight to UNVERIFIED; the mDNS refresh;
+//! straight to UNVERIFIED; active mDNS scans;
 //! and the device lifecycle events (settings, exit, removal).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
@@ -24,7 +25,11 @@ use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
-use crate::sync::sync_event::{ResolveCallback, SyncEvent};
+use crate::sync::sync_event::{DiscoveryHint, ResolveCallback, SyncEvent};
+
+const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const DISCOVERY_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_DISCOVERY_ATTEMPTS: usize = 1024;
 
 type Result<T> = std::result::Result<T, crosspaste_storage::Error>;
 
@@ -42,6 +47,7 @@ pub struct SyncResolver {
     /// `trustSyncInfo`, a database write). A changed address computes a different set and is
     /// advertised again; any failed heartbeat forgets the entry so a reconnect re-advertises.
     last_heartbeat_advertised: Mutex<HashMap<String, Vec<HostInfo>>>,
+    discovery_attempts: Mutex<HashMap<(String, HostAndPort), tokio::time::Instant>>,
 }
 
 impl SyncResolver {
@@ -68,6 +74,7 @@ impl SyncResolver {
             ws_connector,
             device_mutex: StripedMutex::default(),
             last_heartbeat_advertised: Mutex::default(),
+            discovery_attempts: Mutex::default(),
         }
     }
 
@@ -83,6 +90,115 @@ impl SyncResolver {
                 event.app_instance_id()
             );
         }
+    }
+
+    pub async fn refresh_discovered_peer(&self, hint: DiscoveryHint) {
+        let peer = &hint.peer;
+        let _guard = self.device_mutex.lock(peer).await;
+        if let Err(error) = self.refresh_endpoint(&hint).await {
+            tracing::warn!(peer, %error, "Could not refresh discovered peer address");
+        }
+    }
+
+    async fn refresh_endpoint(&self, hint: &DiscoveryHint) -> Result<()> {
+        let peer = &hint.peer;
+        let Some(info) = self.sync_runtime_info_dao.get_sync_runtime_info(peer)? else {
+            return Ok(());
+        };
+        if info.platform.is_extension()
+            || !matches!(
+                info.connect_state,
+                sync_state::DISCONNECTED | sync_state::CONNECTED
+            )
+            || !self.secure_store.exist_crypt_public_key(peer)?
+        {
+            return Ok(());
+        }
+        // Use a fresh snapshot of the pairing. If it changes while the network probe
+        // runs, a proof for the old key must not update the device's address.
+        let Ok(key) = self.secure_store.get_message_processor(peer) else {
+            return Ok(());
+        };
+        // A steady peer may advertise several interfaces. Keep its live endpoint while it
+        // is present in the advertisement and only probe alternatives on a change.
+        if info.connect_state == sync_state::CONNECTED
+            && info.port == i32::from(hint.port)
+            && hint.addresses.iter().any(|address| {
+                info.connect_host_address
+                    .as_deref()
+                    .and_then(|host| host.parse().ok())
+                    == Some(*address)
+            })
+        {
+            return Ok(());
+        }
+        // Only one signed session at a time: several addresses can reach the same server,
+        // where a second authenticated connection would replace the first.
+        let deadline = tokio::time::Instant::now() + DISCOVERY_PROBE_TIMEOUT;
+        for ip in &hint.addresses {
+            let address = HostAndPort::new(ip.to_string(), hint.port);
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            {
+                let mut attempts = crate::pairing::lock(&self.discovery_attempts);
+                attempts.retain(|_, until| *until > now);
+                let key = (peer.clone(), address.clone());
+                if attempts.contains_key(&key) || attempts.len() >= MAX_DISCOVERY_ATTEMPTS {
+                    continue;
+                }
+                attempts.insert(key, now + DISCOVERY_RETRY_INTERVAL);
+            }
+            let Ok(Some(version)) =
+                tokio::time::timeout_at(deadline, self.telnet_helper.probe_endpoint(&address))
+                    .await
+            else {
+                continue;
+            };
+            if version.version_relation != VersionRelation::EqualTo
+                || !version.identity_accepted(Some(peer))
+            {
+                continue;
+            }
+            let Ok(Some(socket)) = tokio::time::timeout_at(
+                deadline,
+                self.ws_connector
+                    .verify_endpoint(peer, &address, key.clone()),
+            )
+            .await
+            else {
+                continue;
+            };
+            // The proof confirms the endpoint, while the discovery payload may still have
+            // been forged. Use the local subnet when recording the connection's prefix.
+            let verified_host = HostInfo {
+                network_prefix_length: self
+                    .network_interface_service
+                    .subnet_matched_host_info(&address.host)
+                    .into_iter()
+                    .map(|host| host.network_prefix_length)
+                    .max()
+                    .unwrap_or(if ip.is_ipv4() { 32 } else { 128 }),
+                host_address: address.host,
+                last_seen: 0,
+            };
+            if self
+                .secure_store
+                .get_message_processor(peer)
+                .is_ok_and(|current| Arc::ptr_eq(&current, &key))
+                && self.sync_runtime_info_dao.update_discovered_endpoint(
+                    &info,
+                    &verified_host,
+                    hint.port,
+                )?
+            {
+                self.ws_connector.use_verified_endpoint(peer, socket);
+                tracing::info!(peer, host = %verified_host.host_address, port = hint.port, "Refreshed paired peer address");
+            }
+            break;
+        }
+        Ok(())
     }
 
     async fn process_event(&self, event: &SyncEvent) -> Result<()> {
@@ -640,6 +756,115 @@ mod tests {
             callback.mark_poll_failure();
         }
         state
+    }
+
+    #[tokio::test]
+    async fn discovery_refreshes_a_changed_endpoint_and_reconnects_at_the_same_address() {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let connector = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let listening = peer
+            .serve_routes(
+                peer.sync_manager(),
+                crate::net::ws::ws_routing(connector.clone()),
+            )
+            .await;
+        let hint = DiscoveryHint {
+            peer: peer.id().into(),
+            port: listening.port,
+            addresses: vec![LOOPBACK.parse().unwrap()],
+        };
+
+        for (old_address, old_port, state) in [
+            (REFUSING, 1, sync_state::CONNECTED),
+            (LOOPBACK, listening.port, sync_state::DISCONNECTED),
+        ] {
+            local.know(
+                &peer,
+                old_port,
+                vec![host(old_address, 0)],
+                state,
+                Some(old_address),
+            );
+            let resolver = local.resolver();
+            let changes = local.dao.subscribe();
+            let before = *changes.borrow();
+            resolver.refresh_endpoint(&hint).await.unwrap();
+            let stored = local.stored(peer.id());
+            assert_eq!(stored.connect_state, sync_state::CONNECTED);
+            assert_eq!(stored.connect_host_address.as_deref(), Some(LOOPBACK));
+            assert_eq!(stored.port, i32::from(listening.port));
+            assert_eq!(*changes.borrow(), before + 1);
+            crate::sync::test_support::wait_until(|| {
+                resolver.ws_sessions().is_connected(peer.id())
+            })
+            .await;
+            resolver.refresh_endpoint(&hint).await.unwrap();
+            assert_eq!(*changes.borrow(), before + 1);
+            resolver.ws_sessions().stop().await;
+        }
+        connector.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn failed_discovery_proof_preserves_connection_and_throttles_duplicates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        let impersonator = Device::new(peer.id());
+        local.pair(&peer);
+        impersonator.trust(local.id(), &local);
+        local.know(
+            &peer,
+            1,
+            vec![host(REFUSING, 0)],
+            sync_state::CONNECTED,
+            Some(REFUSING),
+        );
+        let connector = WsClientConnector::new(
+            impersonator.app_info.clone(),
+            impersonator.secure_store.clone(),
+            Arc::default(),
+        );
+        let probes = Arc::new(AtomicUsize::new(0));
+        let routes = fake_peer(crate::net::sync_api::VERSION, "peer", None)
+            .merge(crate::net::ws::ws_routing(connector))
+            .layer(axum::middleware::from_fn({
+                let probes = probes.clone();
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let probes = probes.clone();
+                    async move {
+                        if request.uri().path() == "/ws/sync" {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        next.run(request).await
+                    }
+                }
+            }));
+        let listening = serve(routes).await;
+        let resolver = local.resolver();
+        let hint = DiscoveryHint {
+            peer: peer.id().into(),
+            port: listening.port,
+            addresses: vec![LOOPBACK.parse().unwrap()],
+        };
+        let before = local.stored(peer.id());
+        let key = local.secure_store.get_message_processor(peer.id()).unwrap();
+        for _ in 0..2 {
+            resolver.refresh_endpoint(&hint).await.unwrap();
+        }
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert_eq!(local.stored(peer.id()), before);
+        assert!(Arc::ptr_eq(
+            &key,
+            &local.secure_store.get_message_processor(peer.id()).unwrap()
+        ));
     }
 
     /// A peer answering telnet with `version` as `identity`, and the heartbeat with `heartbeat`.

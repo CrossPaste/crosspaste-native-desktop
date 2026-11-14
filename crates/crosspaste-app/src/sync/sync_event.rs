@@ -1,13 +1,13 @@
 //! Ports of Kotlin `SyncEvent` and `ResolveCallback`: what a device's handler asks the
 //! resolver to do.
 //!
-//! Only the connection events so far. `RefreshSyncInfo` (and the refresh a `ForceResolve`
-//! starts with) asks mDNS to look the device up again, and comes with mDNS; the pairing,
-//! settings, exit, and removal events come with the device lifecycle.
+//! Discovery supplies candidate endpoints for existing peers. Active mDNS lookup, pairing,
+//! settings, exit, and removal are pending.
 
 use std::sync::Arc;
 
 use crosspaste_storage::sync::SyncRuntimeInfo;
+use std::net::IpAddr;
 use tokio::sync::{oneshot, watch};
 
 use crate::net::sync_api::VersionRelation;
@@ -25,6 +25,14 @@ pub enum SyncEvent {
         sync_runtime_info: SyncRuntimeInfo,
         callback: ResolveCallback,
     },
+}
+
+/// Discovery data used for probing. Other advertised metadata remains unverified.
+#[derive(Debug)]
+pub struct DiscoveryHint {
+    pub peer: String,
+    pub port: u16,
+    pub addresses: Vec<IpAddr>,
 }
 
 impl SyncEvent {
