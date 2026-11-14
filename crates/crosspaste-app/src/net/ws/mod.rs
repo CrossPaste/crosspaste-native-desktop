@@ -83,6 +83,12 @@ pub(crate) struct VerifiedEndpoint {
     stopped: oneshot::Receiver<()>,
 }
 
+struct SessionStart {
+    capabilities: SessionCapabilities,
+    replace_existing: bool,
+    buffered: Vec<(WsEnvelopeHeader, Vec<u8>)>,
+}
+
 impl From<serde_json::Error> for WsError {
     fn from(error: serde_json::Error) -> Self {
         Self::Json(error)
@@ -243,9 +249,14 @@ impl WsClientConnector {
             mut stopped,
         } = endpoint;
         tokio::spawn(async move {
+            let start = SessionStart {
+                capabilities,
+                replace_existing: false,
+                buffered: received,
+            };
             let result = tokio::select! {
                 _ = &mut stopped => Ok(()),
-                result = connector.run_session(&mut socket, &peer, &connection, &mut auth, capabilities, Some(received)) => result,
+                result = connector.run_session(&mut socket, &peer, &connection, &mut auth, start) => result,
             };
             finish_connection(&mut socket, &peer, result).await;
         });
@@ -376,7 +387,12 @@ impl WsClientConnector {
             }
             tracing::debug!(%peer, "Authenticated WebSocket heartbeat acknowledged");
         }
-        self.run_session(socket, peer, connection, &mut auth, capabilities, None)
+        let start = SessionStart {
+            capabilities,
+            replace_existing: true,
+            buffered: Vec::new(),
+        };
+        self.run_session(socket, peer, connection, &mut auth, start)
             .await
     }
 
@@ -386,17 +402,16 @@ impl WsClientConnector {
         peer: &str,
         connection: &Connection,
         auth: &mut WsAuthenticationContext,
-        capabilities: SessionCapabilities,
-        discovery_buffer: Option<Vec<(WsEnvelopeHeader, Vec<u8>)>>,
+        start: SessionStart,
     ) -> Result<()> {
         let mut pending = PendingRequests::default();
         let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
         // Discovery must preserve a normal session that connected during its probe.
-        if !connection.register(capabilities, outgoing, discovery_buffer.is_none()) {
+        if !connection.register(start.capabilities, outgoing, start.replace_existing) {
             return Ok(());
         }
         let mut socket = KeepAlive::new(socket);
-        for (header, payload) in discovery_buffer.into_iter().flatten() {
+        for (header, payload) in start.buffered {
             if let Some((header, payload)) = self
                 .dispatch_verified(auth, peer, &mut pending, header, payload)
                 .await
