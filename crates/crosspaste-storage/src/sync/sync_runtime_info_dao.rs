@@ -82,6 +82,46 @@ WHERE appInstanceId = ?",
         )
     }
 
+    /// Apply a verified endpoint to the same device record and connection that were probed.
+    /// Discovery can race an authenticated heartbeat or device removal.
+    pub fn update_discovered_endpoint(
+        &self,
+        previous: &SyncRuntimeInfo,
+        host: &HostInfo,
+        port: u16,
+    ) -> Result<bool> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let Some(current) = get_in(&tx, &previous.app_instance_id, |row| self.mapper(row))? else {
+            return Ok(false);
+        };
+        if current.create_time != previous.create_time
+            || current.port != previous.port
+            || current.connect_state != previous.connect_state
+            || current.connect_host_address != previous.connect_host_address
+            || current.connect_network_prefix_length != previous.connect_network_prefix_length
+        {
+            return Ok(false);
+        }
+        let now = now_epoch_millis();
+        let hosts = HostInfo::merge_recent(
+            &current.host_info_list,
+            std::slice::from_ref(host),
+            now,
+            HostInfo::MAX_RECENT,
+        );
+        tx.execute(
+            "UPDATE SyncRuntimeInfoEntity SET hostInfo = ?, port = ?, connectHostAddress = ?,
+             connectNetworkPrefixLength = ?, connectState = ?, modifyTime = ? WHERE appInstanceId = ?",
+            params![host_info_json(&hosts), port, host.host_address, host.network_prefix_length,
+                sync_state::CONNECTED, now, previous.app_instance_id],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.notify_changed();
+        Ok(true)
+    }
+
     pub fn update_allow_receive(&self, info: &SyncRuntimeInfo) -> Result<bool> {
         self.update(
             "UPDATE SyncRuntimeInfoEntity SET

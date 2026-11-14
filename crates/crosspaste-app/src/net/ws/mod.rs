@@ -74,6 +74,21 @@ enum Role {
     Acceptor,
 }
 
+pub(crate) struct VerifiedEndpoint {
+    socket: ClientSocket,
+    auth: WsAuthenticationContext,
+    capabilities: SessionCapabilities,
+    received: Vec<(WsEnvelopeHeader, Vec<u8>)>,
+    connection: Connection,
+    stopped: oneshot::Receiver<()>,
+}
+
+struct SessionStart {
+    capabilities: SessionCapabilities,
+    replace_existing: bool,
+    buffered: Vec<(WsEnvelopeHeader, Vec<u8>)>,
+}
+
 impl From<serde_json::Error> for WsError {
     fn from(error: serde_json::Error) -> Self {
         Self::Json(error)
@@ -145,6 +160,108 @@ impl WsClientConnector {
         }
     }
 
+    /// Authenticate the candidate without replacing the current local session.
+    pub(crate) async fn verify_endpoint(
+        &self,
+        peer: &str,
+        address: &HostAndPort,
+        processor: Arc<SecureMessageProcessor>,
+    ) -> Option<VerifiedEndpoint> {
+        let (connection, mut stopped) = self.sessions.reserve(peer.to_owned(), false)?;
+        let proof = async {
+            let mut socket = self.open_socket(peer, address).await?;
+            let (session_id, capabilities) = self
+                .authenticate_server(&mut socket, peer, &processor)
+                .await?;
+            let mut auth = WsAuthenticationContext::new(
+                session_id,
+                self.app.app_instance_id.clone(),
+                peer.to_owned(),
+                processor,
+            );
+            // The server chooses the handshake nonce. Require a fresh signed reply tied to
+            // our own request ID before trusting a new address. An empty paste push is
+            // rejected before storage by both Kotlin and Rust.
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let mut probe = WsEnvelopeHeader::new(message_type::PASTE_PUSH);
+            probe.request_id = Some(request_id.clone());
+            send_envelope(&mut socket, &mut auth, probe, Vec::new(), false).await?;
+            let mut received = Vec::new();
+            let mut received_bytes = 0;
+            while let Some((reply, payload)) =
+                read_envelope(&mut socket, WS_MAX_PAYLOAD_CHUNK_COUNT).await?
+            {
+                if !auth.verify(&reply, &payload) {
+                    return Err(WsError::Policy("Invalid discovery envelope authentication"));
+                }
+                if reply.request_id.as_deref() == Some(request_id.as_str()) {
+                    if reply.kind != message_type::ERROR || reply.encrypted {
+                        return Err(WsError::Policy("Invalid discovery proof"));
+                    }
+                    return Ok((socket, auth, capabilities, received));
+                }
+                // Kotlin may begin normal traffic as soon as it registers the session.
+                // Defer dispatch until the fresh reply has been verified.
+                received_bytes += payload.len();
+                if received.len() >= OUTGOING_CAPACITY
+                    || received_bytes > crosspaste_core::net::ws::WS_MAX_PAYLOAD_SIZE as usize
+                {
+                    return Err(WsError::TooLarge);
+                }
+                received.push((reply, payload));
+            }
+            Err(WsError::Policy("Missing discovery proof"))
+        };
+        let verified = tokio::select! {
+            _ = &mut stopped => return None,
+            result = timeout(AUTH_TIMEOUT, proof) => result,
+        };
+        match verified {
+            Ok(Ok((socket, auth, capabilities, received))) => Some(VerifiedEndpoint {
+                socket,
+                auth,
+                capabilities,
+                received,
+                connection,
+                stopped,
+            }),
+            Ok(Err(error)) => {
+                tracing::debug!(peer, %address, %error, "Discovery verification failed");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(peer, %address, "Discovery verification timed out");
+                None
+            }
+        }
+    }
+
+    /// Reuse the socket that proved the endpoint, with its existing MAC sequences.
+    pub(crate) fn use_verified_endpoint(&self, peer: &str, endpoint: VerifiedEndpoint) {
+        let connector = self.clone();
+        let peer = peer.to_owned();
+        let VerifiedEndpoint {
+            mut socket,
+            mut auth,
+            capabilities,
+            received,
+            connection,
+            mut stopped,
+        } = endpoint;
+        tokio::spawn(async move {
+            let start = SessionStart {
+                capabilities,
+                replace_existing: false,
+                buffered: received,
+            };
+            let result = tokio::select! {
+                _ = &mut stopped => Ok(()),
+                result = connector.run_session(&mut socket, &peer, &connection, &mut auth, start) => result,
+            };
+            finish_connection(&mut socket, &peer, result).await;
+        });
+    }
+
     fn connect_in_background(&self, peer: &str, address: HostAndPort) {
         let Some((connection, mut stopped)) = self.sessions.reserve(peer.to_owned(), true) else {
             return;
@@ -184,6 +301,10 @@ impl WsClientConnector {
             .secure_store
             .get_message_processor(peer)
             .map_err(|_| WsError::Policy("WebSocket peer is not paired"))?;
+        Ok((self.open_socket(peer, address).await?, processor))
+    }
+
+    async fn open_socket(&self, peer: &str, address: &HostAndPort) -> Result<ClientSocket> {
         let query = form_urlencoded::Serializer::new(String::new())
             .append_pair("appInstanceId", &self.app.app_instance_id)
             .append_pair("targetAppInstanceId", peer)
@@ -199,7 +320,7 @@ impl WsClientConnector {
         )
         .await
         .map_err(|error| WsError::Transport(Box::new(error)))?;
-        Ok((socket, processor))
+        Ok(socket)
     }
 
     async fn run(
@@ -215,27 +336,7 @@ impl WsClientConnector {
             _ = &mut stopped => Ok(()),
             result = self.authenticate_and_run(&mut socket, peer, processor, &connection, role) => result,
         };
-        let (code, reason) = match result {
-            Ok(()) => (close_code::NORMAL, "Connection closed"),
-            Err(error) => {
-                if matches!(error, WsError::Policy(_)) {
-                    tracing::warn!(%peer, %error, "WebSocket authentication rejected");
-                } else {
-                    tracing::debug!(%peer, %error, "WebSocket closed with an error");
-                }
-                match error {
-                    WsError::Policy(_) | WsError::Timeout => {
-                        (close_code::POLICY, "Authentication or heartbeat failed")
-                    }
-                    WsError::TooLarge => (close_code::SIZE, "Size limit exceeded"),
-                    WsError::KeepAliveTimeout => {
-                        (close_code::AWAY, "Transport keepalive timed out")
-                    }
-                    _ => (close_code::PROTOCOL, "Invalid WebSocket message"),
-                }
-            }
-        };
-        close(&mut socket, code, reason).await;
+        finish_connection(&mut socket, peer, result).await;
     }
 
     async fn authenticate_and_run(
@@ -263,8 +364,8 @@ impl WsClientConnector {
         );
         // A browser client can still be verifying AUTH_ACK when we finish the
         // handshake. Like Kotlin's acceptor, let the client send the first heartbeat.
-        let mut pending = PendingRequests::default();
         if matches!(role, Role::Initiator) {
+            let mut pending = PendingRequests::default();
             let acknowledged = timeout(HEARTBEAT_TIMEOUT, async {
                 send_heartbeat(socket, &mut auth, message_type::HEARTBEAT).await?;
                 while let Some((header, payload)) =
@@ -286,11 +387,38 @@ impl WsClientConnector {
             }
             tracing::debug!(%peer, "Authenticated WebSocket heartbeat acknowledged");
         }
+        let start = SessionStart {
+            capabilities,
+            replace_existing: true,
+            buffered: Vec::new(),
+        };
+        self.run_session(socket, peer, connection, &mut auth, start)
+            .await
+    }
+
+    async fn run_session(
+        &self,
+        socket: &mut impl Socket,
+        peer: &str,
+        connection: &Connection,
+        auth: &mut WsAuthenticationContext,
+        start: SessionStart,
+    ) -> Result<()> {
+        let mut pending = PendingRequests::default();
         let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
-        if !connection.register(capabilities, outgoing) {
+        // Discovery must preserve a normal session that connected during its probe.
+        if !connection.register(start.capabilities, outgoing, start.replace_existing) {
             return Ok(());
         }
         let mut socket = KeepAlive::new(socket);
+        for (header, payload) in start.buffered {
+            if let Some((header, payload)) = self
+                .dispatch_verified(auth, peer, &mut pending, header, payload)
+                .await
+            {
+                send_envelope(&mut socket, auth, header, payload, false).await?;
+            }
+        }
         let mut reader = EnvelopeReader::default();
         let mut sending = None::<delivery::SendingPaste>;
         let mut responses = VecDeque::new();
@@ -302,7 +430,7 @@ impl WsClientConnector {
                 _ = tokio::task::yield_now(), if sending.is_some() => None,
                 command = commands.recv(), if sending.is_none() => {
                     let Some(command) = command else { return Ok(()); };
-                    sending = pending.prepare(&mut auth, command).await?;
+                    sending = pending.prepare(auth, command).await?;
                     continue;
                 }
             };
@@ -315,7 +443,7 @@ impl WsClientConnector {
                     if let Some((header, payload)) =
                         reader.push(frame, WS_MAX_PAYLOAD_CHUNK_COUNT)?
                         && let Some(response) = self
-                            .dispatch(&mut auth, peer, &mut pending, header, payload)
+                            .dispatch(auth, peer, &mut pending, header, payload)
                             .await?
                     {
                         if responses.len() >= OUTGOING_CAPACITY {
@@ -337,7 +465,7 @@ impl WsClientConnector {
             }
             if sending.is_none() {
                 for (header, payload) in responses.drain(..) {
-                    send_envelope(&mut socket, &mut auth, header, payload, false).await?;
+                    send_envelope(&mut socket, auth, header, payload, false).await?;
                 }
             }
         }
@@ -370,12 +498,25 @@ impl WsClientConnector {
         if !auth.verify(&header, &payload) {
             return Err(WsError::Policy("invalid WebSocket message authentication"));
         }
+        Ok(self
+            .dispatch_verified(auth, peer, pending, header, payload)
+            .await)
+    }
+
+    async fn dispatch_verified(
+        &self,
+        auth: &WsAuthenticationContext,
+        peer: &str,
+        pending: &mut PendingRequests,
+        header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> Option<(WsEnvelopeHeader, Vec<u8>)> {
         match header.kind.as_str() {
             message_type::HEARTBEAT => {
-                return Ok(Some((
+                return Some((
                     WsEnvelopeHeader::new(message_type::HEARTBEAT_ACK),
                     Vec::new(),
-                )));
+                ));
             }
             message_type::HEARTBEAT_ACK => {}
             message_type::PASTE_PUSH_ACK | message_type::ERROR => pending.complete(header, payload),
@@ -388,7 +529,7 @@ impl WsClientConnector {
                     };
                     let mut reply = WsEnvelopeHeader::new(kind);
                     reply.request_id = Some(request_id);
-                    return Ok(Some((reply, payload)));
+                    return Some((reply, payload));
                 } else if let Err(code) = result {
                     tracing::warn!(
                         peer,
@@ -399,7 +540,7 @@ impl WsClientConnector {
             }
             kind => tracing::warn!(peer, kind, "Unsupported WebSocket message"),
         }
-        Ok(None)
+        None
     }
 
     async fn receive_paste(
@@ -631,4 +772,26 @@ async fn close(socket: &mut impl Socket, code: u16, reason: &'static str) {
         }))),
     )
     .await;
+}
+
+async fn finish_connection(socket: &mut impl Socket, peer: &str, result: Result<()>) {
+    let (code, reason) = match result {
+        Ok(()) => (close_code::NORMAL, "Connection closed"),
+        Err(error) => {
+            if matches!(error, WsError::Policy(_)) {
+                tracing::warn!(%peer, %error, "WebSocket authentication rejected");
+            } else {
+                tracing::debug!(%peer, %error, "WebSocket closed with an error");
+            }
+            match error {
+                WsError::Policy(_) | WsError::Timeout => {
+                    (close_code::POLICY, "Authentication or heartbeat failed")
+                }
+                WsError::TooLarge => (close_code::SIZE, "Size limit exceeded"),
+                WsError::KeepAliveTimeout => (close_code::AWAY, "Transport keepalive timed out"),
+                _ => (close_code::PROTOCOL, "Invalid WebSocket message"),
+            }
+        }
+    };
+    close(socket, code, reason).await;
 }

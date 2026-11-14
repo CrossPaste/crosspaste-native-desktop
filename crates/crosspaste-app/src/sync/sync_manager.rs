@@ -8,17 +8,21 @@
 //! pairing-credential state for the UI, and `refresh`.
 
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_storage::sync::{ConnectInfo, SqlSyncRuntimeInfoDao, SyncRuntimeInfo};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::sync::sync_event::SyncEvent;
+use crate::sync::sync_event::{DiscoveryHint, SyncEvent};
 use crate::sync::sync_handler::{EventSender, SyncHandler};
 use crate::sync::sync_resolver::SyncResolver;
+
+const DISCOVERY_QUEUE_CAPACITY: usize = 32;
+const MAX_DISCOVERY_PROBES: usize = 4;
 
 pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
@@ -28,6 +32,8 @@ pub struct SyncManager {
     event_sender: EventSender,
     /// Taken by `start`, which runs the event loop on it.
     event_receiver: Mutex<Option<mpsc::UnboundedReceiver<SyncEvent>>>,
+    discovery_sender: mpsc::Sender<DiscoveryHint>,
+    discovery_receiver: Mutex<Option<mpsc::Receiver<DiscoveryHint>>>,
     started: AtomicBool,
     /// The event loop and the device-list watcher. This lock also serializes `start` and `stop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -39,6 +45,7 @@ impl SyncManager {
         sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     ) -> Self {
         let (event_sender, event_receiver) = mpsc::unbounded_channel();
+        let (discovery_sender, discovery_receiver) = mpsc::channel(DISCOVERY_QUEUE_CAPACITY);
         Self {
             sync_resolver,
             sync_runtime_info_dao,
@@ -46,6 +53,8 @@ impl SyncManager {
             internal_sync_handlers: Mutex::default(),
             event_sender,
             event_receiver: Mutex::new(Some(event_receiver)),
+            discovery_sender,
+            discovery_receiver: Mutex::new(Some(discovery_receiver)),
             started: AtomicBool::new(false),
             tasks: Mutex::default(),
         }
@@ -77,6 +86,22 @@ impl SyncManager {
         });
         let manager = self.clone();
         let watcher = tokio::spawn(async move { manager.collect_sync_runtime_infos().await });
+        let mut hints = lock(&self.discovery_receiver).take().expect("first start");
+        let resolver = self.sync_resolver.clone();
+        let discovery = tokio::spawn(async move {
+            // Discovery is best effort. Bound its work independently of normal resolves.
+            let mut probes = JoinSet::new();
+            loop {
+                tokio::select! {
+                    hint = hints.recv(), if probes.len() < MAX_DISCOVERY_PROBES => {
+                        let Some(hint) = hint else { break };
+                        let resolver = resolver.clone();
+                        probes.spawn(async move { resolver.refresh_discovered_peer(hint).await });
+                    }
+                    Some(_) = probes.join_next() => {}
+                }
+            }
+        });
         let sessions = self.sync_resolver.ws_sessions().clone();
         let mut session_changes = sessions.subscribe();
         let manager = self.clone();
@@ -109,7 +134,42 @@ impl SyncManager {
                 }
             }
         });
-        tasks.extend([event_loop, watcher, sessions]);
+        tasks.extend([event_loop, watcher, discovery, sessions]);
+    }
+
+    /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
+    /// addresses, so the untrusted payload cannot nominate unrelated hosts for probing.
+    pub fn refresh_from_discovery(&self, info: SyncInfo, source_addresses: &[IpAddr]) {
+        let Ok(port) = u16::try_from(info.endpoint_info.port) else {
+            return;
+        };
+        if port == 0
+            || info.app_info.app_instance_id.is_empty()
+            || !self.started.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let addresses = info
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .filter_map(|host| host.host_address.parse::<IpAddr>().ok())
+            .filter(|address| {
+                source_addresses.contains(address)
+                    && !address.is_unspecified()
+                    && !address.is_multicast()
+                    && seen.insert(*address)
+            })
+            .take(HostInfo::MAX_RECENT)
+            .collect::<Vec<_>>();
+        if !addresses.is_empty() {
+            let _ = self.discovery_sender.try_send(DiscoveryHint {
+                peer: info.app_info.app_instance_id,
+                port,
+                addresses,
+            });
+        }
     }
 
     /// Stops the event loop, the device-list watcher, and every handler. Kotlin first tells

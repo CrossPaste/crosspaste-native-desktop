@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use super::sync_info_factory::SyncInfoFactory;
+use crate::sync::sync_manager::SyncManager;
 
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
 const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
@@ -53,7 +54,7 @@ impl MdnsDiscovery {
     }
 
     /// Called after the paste server publishes its bound port.
-    pub fn start(&mut self) {
+    pub fn start(&mut self, sync_manager: Arc<SyncManager>) {
         if self.task.is_some() {
             return;
         }
@@ -63,6 +64,7 @@ impl MdnsDiscovery {
             self.interfaces.clone(),
             self.sync_info.clone(),
             self.nearby.clone(),
+            sync_manager,
             stopped,
         ));
         self.task = Some((stop, task));
@@ -84,6 +86,7 @@ async fn run(
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
     nearby: watch::Sender<NearbySnapshot>,
+    sync_manager: Arc<SyncManager>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut scans = tokio::time::interval(INTERFACE_SCAN_INTERVAL);
@@ -115,6 +118,10 @@ async fn run(
             }
             event = next_event(active.as_ref()) => {
                 match event {
+                    Some(ServiceEvent::ServiceResolved(service)) => {
+                        presence.advertised(&sync_manager, &service.fullname, service.port,
+                            &service.txt_properties, service.addresses.iter().map(|ip| ip.to_ip_addr()));
+                    }
                     Some(event) => presence.handle(event),
                     None => {
                         presence.clear();
@@ -251,6 +258,20 @@ struct Presence {
 }
 
 impl Presence {
+    fn advertised(
+        &mut self,
+        manager: &SyncManager,
+        name: &str,
+        port: u16,
+        properties: &TxtProperties,
+        addresses: impl Iterator<Item = IpAddr>,
+    ) {
+        if let Some(info) = decode_service(port, properties)
+            && self.resolved(name, &info)
+        {
+            manager.refresh_from_discovery(info, &addresses.collect::<Vec<_>>());
+        }
+    }
     fn new(local_id: String, nearby: watch::Sender<NearbySnapshot>) -> Self {
         Self {
             local_id,
@@ -260,34 +281,27 @@ impl Presence {
     }
 
     fn handle(&mut self, event: ServiceEvent) {
-        match event {
-            ServiceEvent::ServiceResolved(service) => {
-                if let Some(info) = decode_service(service.port, &service.txt_properties) {
-                    self.resolved(&service.fullname, info);
-                }
-            }
-            ServiceEvent::ServiceRemoved(_, name) => {
-                if let Some(info) = self.by_service.shift_remove(&name.to_ascii_lowercase()) {
-                    self.publish(&info.app_info.app_instance_id);
-                }
-            }
-            _ => {}
+        if let ServiceEvent::ServiceRemoved(_, name) = event
+            && let Some(info) = self.by_service.shift_remove(&name.to_ascii_lowercase())
+        {
+            self.publish(&info.app_info.app_instance_id);
         }
     }
 
-    fn resolved(&mut self, name: &str, info: SyncInfo) {
+    fn resolved(&mut self, name: &str, info: &SyncInfo) -> bool {
         let peer = &info.app_info.app_instance_id;
         if peer == &self.local_id {
-            return;
+            return false;
         }
         let name = name.to_ascii_lowercase();
         let previous = self.by_service.shift_remove(&name);
         let peer = peer.clone();
-        self.by_service.insert(name, info);
+        self.by_service.insert(name, info.clone());
         if let Some(previous) = previous.filter(|old| old.app_info.app_instance_id != peer) {
             self.publish(&previous.app_info.app_instance_id);
         }
         self.publish(&peer);
+        true
     }
 
     fn publish(&self, peer: &str) {
@@ -383,6 +397,61 @@ mod tests {
         assert!(decode_service(port, &TxtProperties::new()).is_none());
     }
 
+    #[tokio::test]
+    async fn resolved_record_refreshes_a_paired_endpoint_using_its_srv_address() {
+        use crate::net::ws::{WsClientConnector, ws_routing};
+        use crate::sync::test_support::{Device, LOOPBACK, REFUSING, host, wait_until};
+        use crosspaste_storage::sync::sync_state;
+
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        local.know(&peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = local.sync_manager();
+        manager.start();
+        let connector = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let server = peer
+            .serve_routes(peer.sync_manager(), ws_routing(connector.clone()))
+            .await;
+        let info = peer
+            .sync_info_factory
+            .create_sync_info(vec![host(REFUSING, 0), host(LOOPBACK, 0)])
+            .await;
+        let properties: Vec<_> = txt_record::encode(&info, txt_record::DEFAULT_CHUNK_SIZE)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let service = ServiceInfo::new(
+            SERVICE_TYPE,
+            "crosspaste@peer@127_0_0_1",
+            "peer.local.",
+            LOOPBACK,
+            server.port,
+            properties.as_slice(),
+        )
+        .unwrap();
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        Presence::new(local.id().into(), nearby).advertised(
+            &manager,
+            service.get_fullname(),
+            service.get_port(),
+            service.get_properties(),
+            [LOOPBACK.parse().unwrap()].into_iter(),
+        );
+        assert_eq!(snapshot.borrow().get(peer.id()), Some(&info));
+        wait_until(|| local.stored(peer.id()).port == i32::from(server.port)).await;
+        let updated = local.stored(peer.id());
+        assert_eq!(updated.connect_state, sync_state::CONNECTED);
+        assert_eq!(updated.connect_host_address.as_deref(), Some(LOOPBACK));
+        assert_eq!(updated.host_info_list.len(), 1);
+        manager.stop();
+        connector.sessions().stop().await;
+    }
+
     #[test]
     fn keeps_a_peer_until_its_last_service_disappears() {
         let (first, info) = kotlin_advertisement();
@@ -390,10 +459,10 @@ mod tests {
         let (nearby, mut snapshot) = watch::channel(BTreeMap::new());
         let mut presence = Presence::new("self".into(), nearby);
         let first_name = first.get_fullname();
-        presence.resolved(first_name, info.clone());
+        presence.resolved(first_name, &info);
         assert_eq!(snapshot.borrow_and_update().get("app-1"), Some(&info));
 
-        presence.resolved(&second, info.clone());
+        presence.resolved(&second, &info);
         assert!(!snapshot.has_changed().unwrap());
         presence.handle(ServiceEvent::ServiceRemoved(
             SERVICE_TYPE.into(),
@@ -409,11 +478,11 @@ mod tests {
         let (advertisement, mut info) = kotlin_advertisement();
         let (nearby, snapshot) = watch::channel(BTreeMap::new());
         let mut presence = Presence::new("app-1".into(), nearby);
-        presence.resolved(advertisement.get_fullname(), info.clone());
+        assert!(!presence.resolved(advertisement.get_fullname(), &info));
         assert!(!snapshot.has_changed().unwrap());
 
         info.app_info.app_instance_id = "other-device".into();
-        presence.resolved("remote-service", info);
+        assert!(presence.resolved("remote-service", &info));
         assert!(snapshot.borrow().contains_key("other-device"));
         presence.clear();
         assert!(snapshot.borrow().is_empty());

@@ -4,19 +4,20 @@
 //!
 //! Not ported yet: the exit and removal notices, the authenticated control routes, and
 //! `showPairingCode` (with the sync manager's device lifecycle), the v1/v2 trust routes
-//! (deferred with the v2 fallback), and `showToken`. The address a peer pushes on
-//! `/sync/telnet` is read but not used until the nearby-device list lands with mDNS.
+//! (deferred with the v2 fallback), and `showToken`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::sync::SyncInfo;
 use crosspaste_core::exception::StandardErrorCode;
+use crosspaste_core::net::sync_info_header;
 
 use crate::net::network_interface::NetworkInterfaceService;
 use crate::net::paste_client::{
@@ -39,6 +40,7 @@ pub struct SyncRouting {
 }
 
 type Routing = State<Arc<SyncRouting>>;
+const MAX_DISCOVERY_HEADER_BYTES: usize = 8192;
 
 pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
     Router::new()
@@ -164,7 +166,27 @@ async fn sync_info(State(routing): Routing, headers: HeaderMap) -> Response {
 
 /// Reachability probe: the version, and this device's identity in a header so the prober
 /// can tell a reused address from the device it is looking for.
-async fn telnet(State(routing): Routing) -> Response {
+async fn telnet(State(routing): Routing, request: Request) -> Response {
+    if let Some(source) = request.extensions().get::<ConnectInfo<SocketAddr>>()
+        && let Some(encoded) = request.headers().get(sync_info_header::HEADER)
+        && let Ok(encoded) = encoded.to_str()
+        && encoded.len() <= MAX_DISCOVERY_HEADER_BYTES
+        && let Ok(info) = sync_info_header::decode(encoded)
+        && request
+            .headers()
+            .get(HEADER_APP_INSTANCE_ID)
+            .and_then(|id| id.to_str().ok())
+            == Some(info.app_info.app_instance_id.as_str())
+        && info.app_info.app_instance_id != routing.app_info.app_instance_id
+        && routing
+            .secure_store
+            .exist_crypt_public_key(&info.app_info.app_instance_id)
+            .unwrap_or(false)
+    {
+        routing
+            .sync_manager
+            .refresh_from_discovery(info, &[source.0.ip()]);
+    }
     let mut response = version();
     if let Ok(app_instance_id) = HeaderValue::from_str(&routing.app_info.app_instance_id) {
         response
@@ -402,6 +424,109 @@ mod tests {
         assert_eq!(response.status(), 200);
         assert_eq!(response.headers()["appInstanceId"], SERVER_ID);
         assert_eq!(response.text().await.unwrap(), "3");
+    }
+
+    #[tokio::test]
+    async fn telnet_hint_refreshes_only_a_paired_caller_at_its_request_address() {
+        use crate::net::ws::{WsClientConnector, ws_routing};
+        use crate::sync::test_support::{
+            Device, LOOPBACK, REFUSING, closed_port, host, wait_until,
+        };
+
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        let unknown = Device::new("unknown");
+        local.pair(&peer);
+        let closed = closed_port().await;
+        let original = local.know(
+            &peer,
+            closed,
+            vec![host(LOOPBACK, 0)],
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = local.sync_manager();
+        let local_server = local.serve_routes(manager.clone(), Router::new()).await;
+        manager.start();
+        wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+
+        let peer_ws = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let peer_server = peer
+            .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
+            .await;
+        let url = HostAndPort::new(LOOPBACK, local_server.port).url("sync/telnet");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut advertised = peer
+            .sync_info_factory
+            .create_sync_info(vec![host(REFUSING, 0)])
+            .await;
+        advertised.endpoint_info.device_name = "Unverified name".into();
+
+        let probe = |id: &str, encoded: String| {
+            client
+                .get(&url)
+                .header(HEADER_APP_INSTANCE_ID, id)
+                .header(sync_info_header::HEADER, encoded)
+                .send()
+        };
+        for (id, encoded) in [
+            (peer.id(), "invalid base64".into()),
+            (
+                unknown.id(),
+                sync_info_header::encode(
+                    &unknown
+                        .sync_info_factory
+                        .create_sync_info(vec![host(LOOPBACK, 0)])
+                        .await,
+                )
+                .unwrap(),
+            ),
+            (unknown.id(), sync_info_header::encode(&advertised).unwrap()),
+            (peer.id(), sync_info_header::encode(&advertised).unwrap()),
+        ] {
+            let response = probe(id, encoded).await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()[HEADER_APP_INSTANCE_ID], local.id());
+            assert_eq!(
+                response.text().await.unwrap(),
+                sync_api::VERSION.to_string()
+            );
+        }
+        assert_eq!(local.stored(peer.id()), original);
+        assert!(
+            local
+                .dao
+                .get_sync_runtime_info(unknown.id())
+                .unwrap()
+                .is_none()
+        );
+        advertised
+            .endpoint_info
+            .host_info_list
+            .push(host(LOOPBACK, 0));
+        assert_eq!(
+            probe(peer.id(), sync_info_header::encode(&advertised).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        wait_until(|| local.stored(peer.id()).port == i32::from(peer_server.port)).await;
+        let updated = local.stored(peer.id());
+        assert_eq!(updated.connect_state, sync_state::CONNECTED);
+        assert_eq!(updated.device_name, original.device_name);
+        assert!(
+            updated
+                .host_info_list
+                .iter()
+                .all(|host| host.host_address == LOOPBACK)
+        );
+        manager.stop();
+        peer_ws.sessions().stop().await;
     }
 
     #[tokio::test]
