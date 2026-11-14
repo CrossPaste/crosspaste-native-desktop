@@ -1,6 +1,10 @@
-//! Content policy shared by live HTTP delivery and history pulls.
+//! Content policy and storage shared by live HTTP, WebSocket and history pull.
 
+use std::sync::Arc;
+
+use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::{PasteData, PasteItem};
+use crosspaste_storage::paste::{LivePasteReceipt, SqlPasteDao};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PasteDisposition {
@@ -39,4 +43,44 @@ pub fn classify(paste: &PasteData, max_non_file_bytes: i64) -> PasteDisposition 
 
 fn is_file_item(item: &PasteItem) -> bool {
     matches!(item, PasteItem::Files(_) | PasteItem::Images(_))
+}
+
+pub fn bind_peer(paste: &mut PasteData, peer: &str) {
+    if paste.app_instance_id != peer {
+        tracing::warn!(
+            peer,
+            "Using the request peer for the received paste identity"
+        );
+    }
+    peer.clone_into(&mut paste.app_instance_id);
+    paste.remote = true;
+}
+
+pub async fn store_live(
+    dao: Arc<SqlPasteDao>,
+    paste: PasteData,
+    max_non_file_bytes: i64,
+) -> Result<Option<i64>, Code> {
+    let disposition = classify(&paste, max_non_file_bytes);
+    if disposition == PasteDisposition::NeedsDownload {
+        return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+    }
+    let peer = paste.app_instance_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        dao.receive_live_paste(&paste, disposition == PasteDisposition::Store)
+    })
+    .await
+    {
+        Ok(Ok(LivePasteReceipt::Accepted { local_id })) => Ok(local_id),
+        Ok(Ok(LivePasteReceipt::UnknownPeer)) => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
+        Ok(Ok(LivePasteReceipt::ReceiveDisabled)) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
+        Ok(Err(error)) => {
+            tracing::warn!(peer, %error, "Failed to store live paste");
+            Err(Code::SYNC_PASTE_ERROR)
+        }
+        Err(error) => {
+            tracing::warn!(peer, %error, "Live paste worker failed");
+            Err(Code::SYNC_PASTE_ERROR)
+        }
+    }
 }

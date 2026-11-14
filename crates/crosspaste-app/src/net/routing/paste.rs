@@ -10,14 +10,15 @@ use axum::routing::post;
 use crosspaste_core::dto::push::headers as push_headers;
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
-use crosspaste_storage::paste::{LivePasteReceipt, SqlPasteDao};
+use crosspaste_storage::paste::SqlPasteDao;
 
 use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_response,
 };
-use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::paste_receive::{bind_peer, non_file_limit_bytes, store_live};
+use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
 use crate::sync::push_session_manager::PushSessionManager;
 use crate::sync::sync_manager::SyncManager;
 
@@ -27,6 +28,7 @@ pub struct PasteRouting {
     pub(super) push_sessions: Arc<PushSessionManager>,
     paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
+    paste_sync: Option<Arc<PasteSyncService>>,
 }
 
 impl PasteRouting {
@@ -43,7 +45,12 @@ impl PasteRouting {
             paste_dao,
             push_sessions,
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
+            paste_sync: None,
         }
+    }
+    pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {
+        self.paste_sync = Some(paste_sync);
+        self
     }
 }
 
@@ -97,44 +104,24 @@ async fn sync_paste(
     let Some(mut paste) = receive_json::<PasteData>(&headers, &body) else {
         return fail_response(StandardErrorCode::UNKNOWN_ERROR);
     };
-    if paste.app_instance_id != peer {
-        tracing::warn!(
-            peer,
-            "Using the request peer for the received paste identity"
-        );
-    }
-    paste.app_instance_id = peer.clone();
-    paste.remote = true;
+    bind_peer(&mut paste, &peer);
     if push_mode {
         return super::push::prepare(routing.push_sessions.clone(), paste).await;
     }
-    let disposition = classify(&paste, routing.max_non_file_bytes);
-    if disposition == PasteDisposition::NeedsDownload {
-        return fail_response(StandardErrorCode::SYNC_PASTE_NOT_FOUND_RESOURCE);
-    }
-
-    let stored = tokio::task::spawn_blocking(move || {
-        routing
-            .paste_dao
-            .receive_live_paste(&paste, disposition == PasteDisposition::Store)
-    })
-    .await;
-    match stored {
-        Ok(Ok(LivePasteReceipt::Accepted)) => success_response(),
-        Ok(Ok(LivePasteReceipt::UnknownPeer)) => {
-            fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID)
-        }
-        Ok(Ok(LivePasteReceipt::ReceiveDisabled)) => {
-            fail_response(StandardErrorCode::SYNC_NOT_ALLOW_RECEIVE_BY_USER)
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(peer, %error, "Failed to store live paste");
-            fail_response(StandardErrorCode::SYNC_PASTE_ERROR)
-        }
-        Err(error) => {
-            tracing::warn!(peer, %error, "Live paste worker failed");
-            fail_response(StandardErrorCode::SYNC_PASTE_ERROR)
-        }
+    let result = if let Some(sync) = &routing.paste_sync {
+        let seen = headers
+            .get(RELAY_SEEN_HEADER)
+            .and_then(|value| value.to_str().ok());
+        sync.receive_live(paste, seen.into_iter().flat_map(|value| value.split(',')))
+            .await
+    } else {
+        store_live(routing.paste_dao.clone(), paste, routing.max_non_file_bytes)
+            .await
+            .map(drop)
+    };
+    match result {
+        Ok(_) => success_response(),
+        Err(code) => fail_response(code),
     }
 }
 
