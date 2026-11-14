@@ -2,6 +2,7 @@
 //! routes), `utils/ResponseUtils`, and `utils/HostAndPort` in crosspaste-desktop.
 
 pub mod client_api;
+pub mod mdns;
 pub mod network_interface;
 pub mod paste_client;
 pub mod plugin;

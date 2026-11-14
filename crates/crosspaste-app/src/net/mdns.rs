@@ -1,0 +1,421 @@
+//! Kotlin desktop Bonjour advertisements and nearby-device presence over DNS-SD.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::net::txt_record;
+use indexmap::IndexMap;
+use mdns_sd::{
+    DaemonEvent, IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties,
+};
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
+
+use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
+use super::sync_info_factory::SyncInfoFactory;
+
+const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
+const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
+const INTERFACE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+type NearbySnapshot = BTreeMap<String, SyncInfo>;
+
+pub struct MdnsDiscovery {
+    local_id: String,
+    interfaces: Arc<NetworkInterfaceService>,
+    sync_info: Arc<SyncInfoFactory>,
+    nearby: watch::Sender<NearbySnapshot>,
+    task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+}
+
+impl MdnsDiscovery {
+    pub fn new(
+        local_id: String,
+        interfaces: Arc<NetworkInterfaceService>,
+        sync_info: Arc<SyncInfoFactory>,
+    ) -> Self {
+        Self {
+            local_id,
+            interfaces,
+            sync_info,
+            nearby: watch::Sender::default(),
+            task: None,
+        }
+    }
+
+    /// Current presence keyed by the advertised app instance ID. Entries are unauthenticated.
+    pub fn nearby_devices(&self) -> watch::Receiver<NearbySnapshot> {
+        self.nearby.subscribe()
+    }
+
+    /// Called after the paste server publishes its bound port.
+    pub fn start(&mut self) {
+        if self.task.is_some() {
+            return;
+        }
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(run(
+            self.local_id.clone(),
+            self.interfaces.clone(),
+            self.sync_info.clone(),
+            self.nearby.clone(),
+            stopped,
+        ));
+        self.task = Some((stop, task));
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some((stop, task)) = self.task.take() {
+            let _ = stop.send(());
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "Bonjour discovery task failed");
+                self.nearby.send_replace(BTreeMap::new());
+            }
+        }
+    }
+}
+
+async fn run(
+    local_id: String,
+    interfaces: Arc<NetworkInterfaceService>,
+    sync_info: Arc<SyncInfoFactory>,
+    nearby: watch::Sender<NearbySnapshot>,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let mut scans = tokio::time::interval(INTERFACE_SCAN_INTERVAL);
+    scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut presence = Presence::new(local_id, nearby);
+    let mut active: Option<ActiveDiscovery> = None;
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = scans.tick() => {
+                let mut selected = interfaces.get_current_use_network_interfaces();
+                selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
+                if active.as_ref().is_some_and(|active| active.interfaces == selected) {
+                    continue;
+                }
+                if let Some(old) = active.take() {
+                    presence.clear();
+                    old.stop().await;
+                }
+                if !selected.is_empty() {
+                    let local = sync_info.create_sync_info(
+                        selected.iter().map(NetworkInterfaceInfo::to_host_info).collect(),
+                    ).await;
+                    match ActiveDiscovery::start(selected, &local) {
+                        Ok(started) => active = Some(started),
+                        Err(error) => tracing::warn!(%error, "Could not start Bonjour discovery"),
+                    }
+                }
+            }
+            event = next_event(active.as_ref()) => {
+                match event {
+                    Some(event) => presence.handle(event),
+                    None => {
+                        presence.clear();
+                        if let Some(old) = active.take() {
+                            old.stop().await;
+                        }
+                        tracing::warn!("Bonjour browse stopped unexpectedly");
+                    }
+                }
+            }
+        }
+    }
+    presence.clear();
+    if let Some(active) = active {
+        active.stop().await;
+    }
+}
+
+/// The daemon's DNS cache is specific to the selected interfaces. Recreate it on a change
+/// so a stale event from a removed interface cannot repopulate the new presence map.
+struct ActiveDiscovery {
+    daemon: Daemon,
+    interfaces: Vec<NetworkInterfaceInfo>,
+    events: Receiver<ServiceEvent>,
+    status: Receiver<DaemonEvent>,
+}
+
+impl ActiveDiscovery {
+    fn start(interfaces: Vec<NetworkInterfaceInfo>, local: &SyncInfo) -> mdns_sd::Result<Self> {
+        let port = u16::try_from(local.endpoint_info.port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| mdns_sd::Error::Msg("Missing bound paste server port".into()))?;
+        let properties: Vec<_> = txt_record::encode(local, txt_record::DEFAULT_CHUNK_SIZE)
+            .map_err(|error| mdns_sd::Error::Msg(error.to_string()))?
+            .into_iter()
+            .collect();
+        let addresses: Vec<IpAddr> = interfaces
+            .iter()
+            .map(|interface| interface.host_address.parse::<Ipv4Addr>().map(IpAddr::V4))
+            .collect::<Result<_, _>>()
+            .map_err(|error| mdns_sd::Error::Msg(error.to_string()))?;
+        let daemon = Daemon(ServiceDaemon::new()?);
+        let status = daemon.0.monitor()?;
+        // The original CrossPaste service label is 17 characters (the library defaults to 15).
+        daemon.0.set_service_name_len_max(SERVICE_LABEL_LEN)?;
+        daemon.0.disable_interface(IfKind::All)?;
+        daemon.0.enable_interface(
+            addresses
+                .iter()
+                .copied()
+                .map(IfKind::Addr)
+                .collect::<Vec<_>>(),
+        )?;
+        let events = daemon.0.browse(SERVICE_TYPE)?;
+        for address in addresses {
+            let suffix = address.to_string().replace('.', "_");
+            let name = format!("crosspaste@{}@{suffix}", local.app_info.app_instance_id);
+            // A DNS label holds at most 63 bytes. All standard app IDs (up to UUID length) fit.
+            if name.len() > 63 || local.app_info.app_instance_id.contains('@') {
+                tracing::warn!("App instance ID cannot be used in a Bonjour instance name");
+                continue;
+            }
+            let host = format!(
+                "crosspaste-{}.local.",
+                address.to_string().replace('.', "-")
+            );
+            let mut service = ServiceInfo::new(
+                SERVICE_TYPE,
+                &name,
+                &host,
+                address,
+                port,
+                properties.as_slice(),
+            )?;
+            service.set_interfaces(vec![IfKind::Addr(address)]);
+            daemon.0.register(service)?;
+        }
+        Ok(Self {
+            daemon,
+            interfaces,
+            events,
+            status,
+        })
+    }
+
+    async fn stop(self) {
+        // Shutdown sends goodbye packets for every registration before replying.
+        match self.daemon.0.shutdown() {
+            Ok(done) => {
+                if tokio::time::timeout(SHUTDOWN_TIMEOUT, done.recv_async())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("Bonjour shutdown timed out");
+                }
+            }
+            Err(mdns_sd::Error::DaemonShutdown) => {}
+            Err(error) => tracing::warn!(%error, "Could not shut down Bonjour discovery"),
+        }
+    }
+}
+
+// The daemon owns its command sender. Dropping the last external handle alone will not stop it.
+struct Daemon(ServiceDaemon);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown();
+    }
+}
+
+async fn next_event(active: Option<&ActiveDiscovery>) -> Option<ServiceEvent> {
+    let Some(active) = active else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::select! {
+            event = active.events.recv_async() => return event.ok(),
+            status = active.status.recv_async() => match status {
+                Ok(DaemonEvent::Error(error)) => tracing::warn!(%error, "Bonjour daemon reported an error"),
+                Ok(_) => {},
+                Err(_) => return None,
+            },
+        }
+    }
+}
+
+struct Presence {
+    local_id: String,
+    // In resolution order, so a remaining service can supply the peer's latest metadata.
+    by_service: IndexMap<String, SyncInfo>,
+    nearby: watch::Sender<NearbySnapshot>,
+}
+
+impl Presence {
+    fn new(local_id: String, nearby: watch::Sender<NearbySnapshot>) -> Self {
+        Self {
+            local_id,
+            by_service: IndexMap::new(),
+            nearby,
+        }
+    }
+
+    fn handle(&mut self, event: ServiceEvent) {
+        match event {
+            ServiceEvent::ServiceResolved(service) => {
+                if let Some(info) = decode_service(service.port, &service.txt_properties) {
+                    self.resolved(&service.fullname, info);
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, name) => {
+                if let Some(info) = self.by_service.shift_remove(&name.to_ascii_lowercase()) {
+                    self.publish(&info.app_info.app_instance_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolved(&mut self, name: &str, info: SyncInfo) {
+        let peer = &info.app_info.app_instance_id;
+        if peer == &self.local_id {
+            return;
+        }
+        let name = name.to_ascii_lowercase();
+        let previous = self.by_service.shift_remove(&name);
+        let peer = peer.clone();
+        self.by_service.insert(name, info);
+        if let Some(previous) = previous.filter(|old| old.app_info.app_instance_id != peer) {
+            self.publish(&previous.app_info.app_instance_id);
+        }
+        self.publish(&peer);
+    }
+
+    fn publish(&self, peer: &str) {
+        let latest = self
+            .by_service
+            .values()
+            .rev()
+            .find(|info| info.app_info.app_instance_id == peer);
+        self.nearby.send_if_modified(|nearby| match latest {
+            Some(info) if nearby.get(peer) != Some(info) => {
+                if !nearby.contains_key(peer) {
+                    tracing::info!(
+                        peer = ?peer,
+                        device = ?info.endpoint_info.device_name,
+                        hosts = ?info.endpoint_info.host_info_list.iter().map(|host| host.host_address.as_str()).collect::<Vec<_>>(),
+                        port = info.endpoint_info.port,
+                        "Discovered a nearby CrossPaste device",
+                    );
+                }
+                nearby.insert(peer.to_owned(), info.clone());
+                true
+            }
+            Some(_) => false,
+            None => nearby.remove(peer).is_some(),
+        });
+    }
+
+    fn clear(&mut self) {
+        self.by_service.clear();
+        self.nearby.send_if_modified(|nearby| {
+            let changed = !nearby.is_empty();
+            nearby.clear();
+            changed
+        });
+    }
+}
+
+fn decode_service(port: u16, properties: &TxtProperties) -> Option<SyncInfo> {
+    let properties = properties
+        .iter()
+        .filter_map(|property| Some((property.key().to_owned(), property.val()?.to_vec())))
+        .collect();
+    let info: SyncInfo = txt_record::decode(&properties)
+        .inspect_err(|error| tracing::debug!(?error, "Invalid CrossPaste Bonjour TXT record"))
+        .ok()?;
+    if info.app_info.app_instance_id.is_empty()
+        || port == 0
+        || info.endpoint_info.port != i32::from(port)
+    {
+        return None;
+    }
+    Some(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kotlin_advertisement() -> (ServiceInfo, SyncInfo) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crosspaste-core/tests/fixtures/kotlin_golden.json"
+        ))
+        .unwrap();
+        let sync_info = fixture["wire"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "sync_info")
+            .unwrap();
+        let info: SyncInfo = serde_json::from_str(sync_info["output"].as_str().unwrap()).unwrap();
+        let properties: IndexMap<String, String> =
+            serde_json::from_value(fixture["txtRecords"][1]["dict"].clone()).unwrap();
+        let properties: Vec<_> = properties.into_iter().rev().collect();
+        let service = ServiceInfo::new(
+            SERVICE_TYPE,
+            "crosspaste@app-1@192_168_0_10",
+            "kotlin-peer.local.",
+            "192.168.0.10",
+            13129,
+            properties.as_slice(),
+        )
+        .unwrap();
+        (service, info)
+    }
+
+    #[test]
+    fn accepts_kotlin_txt_and_ignores_invalid_advertisements() {
+        let (advertisement, info) = kotlin_advertisement();
+        let port = advertisement.get_port();
+        let properties = advertisement.get_properties();
+        assert_eq!(decode_service(port, properties), Some(info));
+        assert!(decode_service(port + 1, properties).is_none());
+        assert!(decode_service(port, &TxtProperties::new()).is_none());
+    }
+
+    #[test]
+    fn keeps_a_peer_until_its_last_service_disappears() {
+        let (first, info) = kotlin_advertisement();
+        let second = format!("crosspaste@app-1@192_168_1_10.{SERVICE_TYPE}");
+        let (nearby, mut snapshot) = watch::channel(BTreeMap::new());
+        let mut presence = Presence::new("self".into(), nearby);
+        let first_name = first.get_fullname();
+        presence.resolved(first_name, info.clone());
+        assert_eq!(snapshot.borrow_and_update().get("app-1"), Some(&info));
+
+        presence.resolved(&second, info.clone());
+        assert!(!snapshot.has_changed().unwrap());
+        presence.handle(ServiceEvent::ServiceRemoved(
+            SERVICE_TYPE.into(),
+            first_name.to_ascii_uppercase(),
+        ));
+        assert_eq!(snapshot.borrow().get("app-1"), Some(&info));
+        presence.handle(ServiceEvent::ServiceRemoved(SERVICE_TYPE.into(), second));
+        assert!(snapshot.borrow().is_empty());
+    }
+
+    #[test]
+    fn skips_self_and_clears_presence_when_interfaces_change() {
+        let (advertisement, mut info) = kotlin_advertisement();
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        let mut presence = Presence::new("app-1".into(), nearby);
+        presence.resolved(advertisement.get_fullname(), info.clone());
+        assert!(!snapshot.has_changed().unwrap());
+
+        info.app_info.app_instance_id = "other-device".into();
+        presence.resolved("remote-service", info);
+        assert!(snapshot.borrow().contains_key("other-device"));
+        presence.clear();
+        assert!(snapshot.borrow().is_empty());
+    }
+}

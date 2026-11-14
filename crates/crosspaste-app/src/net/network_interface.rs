@@ -3,9 +3,8 @@
 //! `DesktopNetworkInterfaceService`: this machine's IPv4 addresses, and the ones discovery
 //! binds.
 //!
-//! Kotlin keeps the bound selection in a flow re-resolved on every OS network change; until
-//! the network monitor lands with mDNS, the selection is resolved on each call (enumerating
-//! interfaces is cheap).
+//! Kotlin keeps the bound selection in a flow re-resolved on OS network changes. Rust
+//! resolves it on demand, and the mDNS service polls it for changes.
 
 use std::fmt;
 use std::sync::Mutex;
