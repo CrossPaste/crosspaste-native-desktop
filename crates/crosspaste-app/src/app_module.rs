@@ -42,6 +42,7 @@ use crate::secure::SecureStore;
 use crate::sync::file_push_service::FilePushService;
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
+use crate::sync::paste_sync_service::{PasteSyncService, Relay};
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
@@ -64,6 +65,9 @@ pub struct AppModule {
     paste_pull_trigger: PastePullTrigger,
     push_sessions: Arc<PushSessionManager>,
     ws_sessions: Arc<WsSessionManager>,
+    paste_sync: Arc<PasteSyncService>,
+    relay_queue: Option<tokio::sync::mpsc::Receiver<Relay>>,
+    relay_worker: Option<tokio::task::JoinHandle<()>>,
     push_sweep: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
@@ -133,12 +137,22 @@ impl AppModule {
             PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
-            paste_client,
+            paste_client.clone(),
             sync_info_factory.clone(),
         ));
         let ws_sessions = Arc::new(WsSessionManager::default());
+        let (paste_sync, relay_queue) = PasteSyncService::new(
+            app_info.app_instance_id.clone(),
+            paste_dao.clone(),
+            sync_runtime_info_dao.clone(),
+            paste_client,
+            ws_sessions.clone(),
+            &bootstrap.config,
+        );
+        let paste_sync = Arc::new(paste_sync);
         let ws_connector =
-            WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone());
+            WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
+                .with_paste_sync(paste_sync.clone());
 
         // Sync module
         let sync_resolver = Arc::new(SyncResolver::new(
@@ -154,6 +168,7 @@ impl AppModule {
             sync_resolver,
             sync_runtime_info_dao.clone(),
         ));
+        paste_sync.attach_sync_manager(&sync_manager);
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
         let paste_pull_service = Arc::new(PastePullService::new(
@@ -197,13 +212,16 @@ impl AppModule {
             user_data_path_provider,
             secure_store.secure_key_pair().clone(),
         ));
-        let paste_routing = Arc::new(PasteRouting::new(
-            app_info.app_instance_id.clone(),
-            sync_manager.clone(),
-            paste_dao.clone(),
-            bootstrap.config.max_non_file_paste_size,
-            push_sessions.clone(),
-        ));
+        let paste_routing = Arc::new(
+            PasteRouting::new(
+                app_info.app_instance_id.clone(),
+                sync_manager.clone(),
+                paste_dao.clone(),
+                bootstrap.config.max_non_file_paste_size,
+                push_sessions.clone(),
+            )
+            .with_paste_sync(paste_sync.clone()),
+        );
         let sync_routing = Arc::new(SyncRouting {
             app_info,
             network_interface_service,
@@ -236,9 +254,18 @@ impl AppModule {
             paste_pull_trigger,
             push_sessions,
             ws_sessions,
+            paste_sync,
+            relay_queue: Some(relay_queue),
+            relay_worker: None,
             push_sweep: None,
             paste_server,
         })
+    }
+
+    /// Send a loaded local non-file paste through this running application's peer sessions.
+    #[allow(dead_code)] // Used by the application UI once clipboard dispatch is wired.
+    pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+        self.paste_sync.send_local(paste_id, peer).await
     }
 
     /// Explicitly send an existing local file or image paste to one connected peer.
@@ -317,6 +344,12 @@ impl AppModule {
         self.sync_manager.start();
         self.paste_pull_trigger.start();
         let port = self.paste_server.start().await?;
+        if let Some(queue) = self.relay_queue.take() {
+            let paste_sync = self.paste_sync.clone();
+            self.relay_worker = Some(tokio::spawn(async move {
+                paste_sync.run_relays(queue).await;
+            }));
+        }
         if self.push_sweep.is_some() {
             return Ok(port);
         }
@@ -345,6 +378,10 @@ impl AppModule {
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
     /// paste server, CLI server, MCP server, pull trigger, sync manager.
     pub async fn shutdown(&mut self) {
+        if let Some(worker) = self.relay_worker.take() {
+            worker.abort();
+            let _ = worker.await;
+        }
         // Upgraded sockets run outside the HTTP server's graceful shutdown.
         self.ws_sessions.stop().await;
         if let Some(discovery) = &mut self.discovery {

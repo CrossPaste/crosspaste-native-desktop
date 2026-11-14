@@ -92,7 +92,7 @@ pub struct SqlPasteDao {
 /// Result of handling a live paste against the current persisted receive permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LivePasteReceipt {
-    Accepted,
+    Accepted { local_id: Option<i64> },
     UnknownPeer,
     ReceiveDisabled,
 }
@@ -231,12 +231,12 @@ VALUES (?, ?)",
                 Some(Some(paste_state::LOADED)) => {
                     settle_pull_receipt(&tx, peer, paste.id)?;
                     tx.commit()?;
-                    return Ok(LivePasteReceipt::Accepted);
+                    return Ok(LivePasteReceipt::Accepted { local_id: None });
                 }
                 Some(Some(_)) => {
                     // A legacy Kotlin receipt can already own an unfinished row. Leave
                     // that row and its receipt in place when acknowledging a retry.
-                    return Ok(LivePasteReceipt::Accepted);
+                    return Ok(LivePasteReceipt::Accepted { local_id: None });
                 }
                 Some(None) => {}
                 None => {
@@ -246,21 +246,24 @@ VALUES (?, ?)",
                         |row| row.get::<_, bool>(0),
                     )?;
                     if at_cursor {
-                        return Ok(LivePasteReceipt::Accepted);
+                        return Ok(LivePasteReceipt::Accepted { local_id: None });
                     }
                 }
             }
         }
 
-        if keep {
+        let local_id = if keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
             retire_same_hash(&tx, paste, local_id)?;
-        }
+            Some(local_id)
+        } else {
+            None
+        };
         if paste.id > 0 {
             settle_pull_receipt(&tx, peer, paste.id)?;
         }
         tx.commit()?;
-        Ok(LivePasteReceipt::Accepted)
+        Ok(LivePasteReceipt::Accepted { local_id })
     }
 
     /// Reserve the remote ID and bind it to the new loading row before allocating files.
