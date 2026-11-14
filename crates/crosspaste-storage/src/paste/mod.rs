@@ -5,7 +5,7 @@ pub mod files;
 mod paste_dao;
 mod tag_dao;
 
-pub use paste_dao::{FilePushPrepare, LivePasteReceipt, PasteSearch, SqlPasteDao};
+pub use paste_dao::{FileReceivePrepare, LivePasteReceipt, PasteSearch, SqlPasteDao};
 pub use tag_dao::SqlPasteTagDao;
 
 /// Kotlin `pasteSearchFtsQuery`: the FTS5 MATCH expression for a paste search. Every term must

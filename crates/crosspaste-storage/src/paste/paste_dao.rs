@@ -24,7 +24,9 @@ use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
-use super::files::{bind_file_push_paths, clear_paste_data, file_push_directories};
+use super::files::{
+    FileReceiveMode, bind_file_receive_paths, clear_paste_data, file_receive_directories,
+};
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
@@ -97,11 +99,12 @@ pub enum LivePasteReceipt {
     ReceiveDisabled,
 }
 
-pub enum FilePushPrepare {
+pub enum FileReceivePrepare {
     Prepared { receipt_bound: bool },
     UnknownPeer,
     ReceiveDisabled,
     AlreadyReceiving,
+    NoPendingReceipt,
 }
 
 impl SqlPasteDao {
@@ -270,16 +273,31 @@ VALUES (?, ?)",
         Ok(LivePasteReceipt::Accepted { local_id })
     }
 
-    /// Reserve the remote ID and bind it to the new loading row before allocating files.
-    /// The caller validates all remote paths before calling this method.
-    pub fn prepare_file_push(&self, paste: &mut PasteData) -> Result<FilePushPrepare> {
+    pub fn prepare_file_push(&self, paste: &mut PasteData) -> Result<FileReceivePrepare> {
+        self.prepare_file_receive(paste, FileReceiveMode::Push)
+    }
+
+    /// Claim an existing receipt. A push may already be receiving the same remote ID or
+    /// may have settled it since the history batch was reserved.
+    pub fn prepare_file_pull(&self, paste: &mut PasteData) -> Result<bool> {
+        self.prepare_file_receive(paste, FileReceiveMode::Pull)
+            .map(|result| matches!(result, FileReceivePrepare::Prepared { .. }))
+    }
+
+    /// Bind the receipt to the new loading row before allocating files. The caller validates
+    /// the metadata before calling this method.
+    fn prepare_file_receive(
+        &self,
+        paste: &mut PasteData,
+        mode: FileReceiveMode,
+    ) -> Result<FileReceivePrepare> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         let peer = paste.app_instance_id.clone();
         let remote_id = paste.id;
         match receive_permission(&tx, &peer)? {
-            None => return Ok(FilePushPrepare::UnknownPeer),
-            Some(false) => return Ok(FilePushPrepare::ReceiveDisabled),
+            None => return Ok(FileReceivePrepare::UnknownPeer),
+            Some(false) => return Ok(FileReceivePrepare::ReceiveDisabled),
             Some(true) => {}
         }
         let pending = if remote_id > 0 {
@@ -288,13 +306,16 @@ VALUES (?, ?)",
             None
         };
         if matches!(pending, Some(Some(_))) {
-            return Ok(FilePushPrepare::AlreadyReceiving);
+            return Ok(FileReceivePrepare::AlreadyReceiving);
+        }
+        if mode == FileReceiveMode::Pull && pending.is_none() {
+            return Ok(FileReceivePrepare::NoPendingReceipt);
         }
         let receipt_bound =
             remote_id > 0 && (pending.is_some() || remote_id > remote_paste_cursor(&tx, &peer)?);
         paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
         paste.paste_state = paste_state::LOADING;
-        bind_file_push_paths(paste);
+        bind_file_receive_paths(paste, mode);
         update_file_path(&tx, paste)?;
         if receipt_bound {
             tx.execute(
@@ -305,14 +326,30 @@ ON CONFLICT(appInstanceId, remotePasteId) DO UPDATE SET localPasteId = excluded.
             )?;
         }
         tx.commit()?;
-        Ok(FilePushPrepare::Prepared { receipt_bound })
+        Ok(FileReceivePrepare::Prepared { receipt_bound })
     }
 
     /// Publish a fully written file push and settle only its own receipt in one transaction.
     pub fn complete_file_push(&self, paste: &PasteData, receipt: Option<i64>) -> Result<bool> {
+        self.complete_file_receive(paste, receipt, FileReceiveMode::Push)
+    }
+
+    pub fn complete_file_pull(&self, paste: &PasteData, receipt: i64) -> Result<bool> {
+        self.complete_file_receive(paste, Some(receipt), FileReceiveMode::Pull)
+    }
+
+    fn complete_file_receive(
+        &self,
+        paste: &PasteData,
+        receipt: Option<i64>,
+        mode: FileReceiveMode,
+    ) -> Result<bool> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
+        if mode == FileReceiveMode::Pull && !may_receive_from(&tx, peer)? {
+            return Ok(false);
+        }
         if let Some(remote_id) = receipt
             && !tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM PastePendingReceiveEntity
@@ -339,7 +376,7 @@ WHERE appInstanceId = ? AND remotePasteId = ? AND localPasteId = ?)",
     }
 
     /// Release a failed landing row and leave any numbered receipt available for retry.
-    pub fn discard_file_push(&self, id: i64) -> Result<()> {
+    pub fn discard_file_receive(&self, id: i64) -> Result<()> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         tx.execute(
@@ -356,7 +393,7 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
 
     /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
     /// schedules file cleanup while leaving their pending receipts available for retry.
-    /// Return the rows whose managed files were created by the Rust push receiver.
+    /// Return the rows whose managed files were created by Rust's file receivers.
     pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
@@ -364,20 +401,20 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
             .prepare("SELECT * FROM PasteDataEntity WHERE remote = 1 AND pasteState = ?")?
             .query_map([paste_state::LOADING], paste_data_from_row)?
             .collect::<Result<Vec<_>>>()?;
-        let mut rust_pushes = Vec::new();
+        let mut rust_receives = Vec::new();
         let mut legacy_ids = Vec::new();
         for paste in candidates {
-            if file_push_directories(&paste, &self.user_data_path_provider).is_empty() {
+            if file_receive_directories(&paste, &self.user_data_path_provider).is_empty() {
                 legacy_ids.push(paste.id);
             } else {
-                rust_pushes.push(paste);
+                rust_receives.push(paste);
             }
         }
         for ids in legacy_ids.chunks(MARK_DELETE_BATCH_NUM as usize) {
             mark_deleted_and_queue_tasks(&tx, ids, false)?;
         }
         tx.commit()?;
-        Ok(rust_pushes)
+        Ok(rust_receives)
     }
 
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose

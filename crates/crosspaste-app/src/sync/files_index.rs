@@ -11,8 +11,9 @@ use crosspaste_core::paste::file_transfer_limits::{
     MAX_TREE_NODES,
 };
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
+use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    file_base_path, file_push_directories, get_file_paths, safe_storage_component,
+    file_base_path, file_receive_directories, get_file_paths, safe_storage_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 
@@ -121,7 +122,7 @@ impl FilesIndex {
         paths: &UserDataPathProvider,
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
-        for directory in file_push_directories(paste, paths) {
+        for directory in file_receive_directories(paste, paths) {
             ensure_directory(directory, created_directories)?;
         }
         Self::build(paste, paths, CHUNK_SIZE, true)
@@ -319,6 +320,9 @@ impl FilesChunk {
     }
 
     pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.len() != self.size {
+            return Err(invalid("chunk length does not match its file layout"));
+        }
         let mut remaining = bytes;
         for slice in &self.slices {
             let (data, rest) = remaining.split_at(slice.size);
@@ -351,7 +355,7 @@ fn source_path(path: &Path, root: &Path) -> io::Result<PathBuf> {
 
 /// The configured storage root may itself be a symlink. Never follow links in the
 /// managed root or its four generated components below that root.
-pub fn check_push_directory(directory: &Path) -> io::Result<()> {
+fn check_receive_directory(directory: &Path) -> io::Result<()> {
     for component in directory.ancestors().take(5) {
         match fs::symlink_metadata(component) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -364,8 +368,10 @@ pub fn check_push_directory(directory: &Path) -> io::Result<()> {
 }
 
 fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) -> io::Result<()> {
-    check_push_directory(&directory)?;
-    let parent = directory.parent().expect("a push directory has a parent");
+    check_receive_directory(&directory)?;
+    let parent = directory
+        .parent()
+        .expect("a receive directory has a parent");
     fs::create_dir_all(
         parent
             .parent()
@@ -388,6 +394,43 @@ fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) 
         created_directories.push(directory);
     }
     result
+}
+
+pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
+    for directory in directories {
+        if let Err(error) = remove_receive_directory(directory) {
+            tracing::warn!(id, %error, "Failed to remove unfinished received files");
+            return false;
+        }
+    }
+    if let Err(error) = dao.discard_file_receive(id) {
+        tracing::warn!(id, %error, "Failed to discard unfinished file receive row");
+        return false;
+    }
+    true
+}
+
+fn remove_receive_directory(directory: &Path) -> io::Result<()> {
+    check_receive_directory(directory)?;
+    match fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let parent = directory
+        .parent()
+        .expect("a receive directory has a paste ID parent");
+    match fs::remove_dir(parent) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn invalid(message: &'static str) -> io::Error {
