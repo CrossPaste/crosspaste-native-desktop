@@ -1,13 +1,14 @@
-//! Kotlin `PullRouting`'s HTTP endpoints for paste records.
+//! Kotlin `PullRouting`'s HTTP endpoints for paste records and file chunks.
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, State};
+use axum::extract::{FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::SqlPasteDao;
@@ -15,7 +16,11 @@ use crosspaste_storage::paste::SqlPasteDao;
 use crate::config::PasteSyncConfig;
 use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
 use crate::net::plugin::encrypted_http_body::MAX_JSON_RESPONSE_PLAINTEXT_SIZE;
-use crate::net::response::{AppInstanceId, fail_response, success_json};
+use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
+use crate::net::response::{
+    AppInstanceId, fail_response, fail_response_with, receive_json, success_json,
+};
+use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::sync_manager::SyncManager;
 
 const DEFAULT_BATCH_LIMIT: i64 = 10;
@@ -34,6 +39,7 @@ pub fn pull_routing(routing: Arc<PullRouting>) -> Router {
         .route("/pull/pasteBatchById", get(paste_batch_by_id))
         .route("/pull/pasteBatch", get(paste_batch))
         .route("/pull/paste", get(latest_paste))
+        .route(FILE_PULL_PATH, post(pull_file))
         .with_state(routing)
 }
 
@@ -111,6 +117,42 @@ async fn latest_paste(State(routing): State<Arc<PullRouting>>, _: AuthorizedPull
     serve(routing, PullWindow::Latest).await
 }
 
+async fn pull_file(
+    State(routing): State<Arc<PullRouting>>,
+    _: AuthorizedPull,
+    request: Request,
+) -> Response {
+    use StandardErrorCode as Code;
+
+    let headers = request.headers().clone();
+    let body = match receive_body(request).await {
+        Ok(body) => body,
+        Err(ReceiveError::DecryptFail) => return fail_response(Code::DECRYPT_FAIL),
+        Err(ReceiveError::EncryptFail) => return fail_response(Code::ENCRYPT_FAIL),
+        Err(ReceiveError::Unreadable) => return fail_response(Code::UNKNOWN_ERROR),
+        Err(ReceiveError::TooLarge) => {
+            return fail_response_with(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::INVALID_PARAMETER,
+                "File pull request exceeds route limit",
+            );
+        }
+    };
+    let Some(request) = receive_json::<PullFileRequest>(&headers, &body) else {
+        return fail_response(Code::INVALID_PARAMETER);
+    };
+    match tokio::task::spawn_blocking(move || routing.read_file_chunk(request)).await {
+        Ok(Ok(bytes)) => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+        }
+        Ok(Err(code)) => fail_response(code),
+        Err(error) => {
+            tracing::error!(%error, "File pull worker failed");
+            fail_response(Code::UNKNOWN_ERROR)
+        }
+    }
+}
+
 fn number_param(uri: &Uri, key: &str) -> Option<i64> {
     form_urlencoded::parse(uri.query()?.as_bytes())
         .find(|(name, _)| name == key)
@@ -148,6 +190,47 @@ impl PullRouting {
             config,
             batch_byte_budget: MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize,
         }
+    }
+
+    fn read_file_chunk(&self, request: PullFileRequest) -> Result<Vec<u8>, StandardErrorCode> {
+        use StandardErrorCode as Code;
+
+        let PullFileRequest { id, chunk_index } = request;
+        let paste = self
+            .paste_dao
+            .get_loaded_paste_data(id)
+            .map_err(|error| {
+                tracing::error!(id, %error, "Failed to read paste for file pull");
+                Code::UNKNOWN_ERROR
+            })?
+            .filter(|paste| {
+                !paste.remote
+                    && paste.app_instance_id == self.app_instance_id
+                    && paste.is_file_type()
+            })
+            .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
+        if !self.config.allows_paste(&paste) {
+            return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
+        }
+        let unavailable = |error: std::io::Error| {
+            tracing::debug!(id, chunk_index, %error, "File pull source is unavailable");
+            Code::NOT_FOUND_FILES_INDEX
+        };
+        let chunk_index = usize::try_from(chunk_index).map_err(|_| Code::OUT_RANGE_CHUNK_INDEX)?;
+        let size = validate_file_transfer_metadata(&paste).map_err(unavailable)?;
+        let index = FilesIndex::for_send(
+            &paste,
+            self.paste_dao.user_data_path_provider(),
+            CHUNK_SIZE,
+            size,
+        )
+        .map_err(unavailable)?;
+        index
+            .chunks
+            .get(chunk_index)
+            .ok_or(Code::OUT_RANGE_CHUNK_INDEX)?
+            .read()
+            .map_err(unavailable)
     }
 
     fn respond(&self, window: PullWindow) -> Response {
@@ -211,19 +294,25 @@ fn encode_batch<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use axum::body::{Body, Bytes, to_bytes};
-    use axum::http::Request;
     use axum::middleware;
     use crosspaste_core::net::fail::FailResponse;
-    use crosspaste_core::paste::{FilesPasteItem, PasteItem, PasteType, paste_state};
+    use crosspaste_core::paste::{
+        FileInfoTree, FilesPasteItem, PasteItem, PasteType, create, paste_state,
+    };
     use crosspaste_storage::Database;
-    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
     use crosspaste_storage::sync::sync_state;
+    use tempfile::TempDir;
     use tower::ServiceExt;
 
     use super::*;
     use crate::net::HostAndPort;
-    use crate::net::paste_client::{DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, PasteClient, Target};
+    use crate::net::paste_client::{
+        DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
+    };
     use crate::net::plugin::server_encryption::server_encryption;
     use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
 
@@ -234,6 +323,7 @@ mod tests {
         desktop: Device,
         routing: Arc<PullRouting>,
         router: Router,
+        _storage: TempDir,
     }
 
     impl Fixture {
@@ -247,12 +337,13 @@ mod tests {
             let manager = desktop.sync_manager();
             manager.start();
             wait_until(|| manager.get_sync_handler(CALLER).is_some()).await;
+            let storage = tempfile::tempdir().unwrap();
             let routing = Arc::new(PullRouting {
                 app_instance_id: LOCAL.into(),
                 paste_dao: Arc::new(SqlPasteDao::new(
                     desktop.app_info.clone(),
                     Arc::new(Database::open_in_memory().unwrap()),
-                    Arc::new(UserDataPathProvider::new("unused".into())),
+                    Arc::new(UserDataPathProvider::new(storage.path().into())),
                 )),
                 sync_manager: manager,
                 config,
@@ -266,6 +357,7 @@ mod tests {
                 desktop,
                 routing,
                 router,
+                _storage: storage,
             }
         }
 
@@ -289,17 +381,71 @@ mod tests {
             if let Some(target) = target {
                 request = request.header(HEADER_TARGET_APP_INSTANCE_ID, target);
             }
-            let response = self
-                .router
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
+            self.call(request.body(Body::empty()).unwrap()).await
+        }
+
+        async fn call(&self, request: Request) -> (StatusCode, Bytes) {
+            let response = self.router.clone().oneshot(request).await.unwrap();
             let status = response.status();
             (
                 status,
                 to_bytes(response.into_body(), usize::MAX).await.unwrap(),
             )
+        }
+
+        async fn file_chunk(&self, id: i64, chunk_index: i32) -> (StatusCode, Bytes) {
+            self.call(file_request(&PullFileRequest { id, chunk_index }))
+                .await
+        }
+
+        fn source_files(&self, files: &[(&str, &[u8])], image: bool) -> PasteData {
+            let file_type = if image {
+                AppFileType::Image
+            } else {
+                AppFileType::File
+            };
+            let root = self
+                .routing
+                .paste_dao
+                .user_data_path_provider()
+                .resolve(file_type);
+            fs::create_dir_all(root.join("desktop/2026-11-14/1")).unwrap();
+            for (name, bytes) in files {
+                fs::write(root.join("desktop/2026-11-14/1").join(name), bytes).unwrap();
+            }
+            let files = create::files(
+                Vec::new(),
+                None,
+                files
+                    .iter()
+                    .map(|(name, _)| format!("desktop/2026-11-14/1/{name}"))
+                    .collect(),
+                files
+                    .iter()
+                    .map(|(name, bytes)| {
+                        (
+                            (*name).into(),
+                            FileInfoTree::File {
+                                size: bytes.len() as i64,
+                                hash: (*name).into(),
+                            },
+                        )
+                    })
+                    .collect(),
+                None,
+            );
+            let size = files.size;
+            let (kind, item) = if image {
+                (PasteType::IMAGE, PasteItem::Images(files))
+            } else {
+                (PasteType::FILE, PasteItem::Files(files))
+            };
+            PasteData {
+                paste_type: kind.code,
+                size,
+                paste_appear_item: Some(item),
+                ..paste("file pull")
+            }
         }
 
         async fn get(&self, path: &str) -> (StatusCode, Bytes) {
@@ -333,9 +479,224 @@ mod tests {
     }
 
     fn assert_failure((status, body): (StatusCode, Bytes), expected: StandardErrorCode) {
-        assert!(status.is_client_error(), "{status}: {body:?}");
+        assert_eq!(status, fail_response(expected).status(), "{body:?}");
         let failure = serde_json::from_slice::<FailResponse>(&body).unwrap();
         assert_eq!(failure.error_code, expected.code());
+    }
+
+    fn file_request(request: &PullFileRequest) -> Request {
+        Request::post(FILE_PULL_PATH)
+            .header(HEADER_APP_INSTANCE_ID, CALLER)
+            .header(HEADER_TARGET_APP_INSTANCE_ID, LOCAL)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(request).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_pull_serves_kotlin_chunk_order_in_plain_and_encrypted_responses() {
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let first = vec![17; CHUNK_SIZE - 2];
+        let last: Vec<_> = (0..37).collect();
+        let id = f.insert(f.source_files(&[("z.bin", &first), ("a.bin", &last)], false));
+        let expected = [first, last].concat();
+        let phone = Device::new(CALLER);
+        f.desktop.pair(&phone);
+        let server = serve(f.router.clone()).await;
+        let address = HostAndPort::new(LOOPBACK, server.port);
+        let client = PasteClient::new(CALLER.into(), phone.secure_store.clone());
+        for secure in [false, true] {
+            // Request the short final chunk first. The first chunk crosses a file boundary.
+            for chunk_index in [1, 0] {
+                let response = client
+                    .post(
+                        &PullFileRequest { id, chunk_index },
+                        Some(Target {
+                            app_instance_id: LOCAL,
+                            secure,
+                        }),
+                        &address.url("pull/file"),
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status, StatusCode::OK);
+                assert_eq!(
+                    response.headers[header::CONTENT_TYPE],
+                    "application/octet-stream"
+                );
+                let offset = chunk_index as usize * CHUNK_SIZE;
+                assert_eq!(
+                    response.body,
+                    expected[offset..(offset + CHUNK_SIZE).min(expected.len())]
+                );
+            }
+        }
+        for chunk_index in [-1, 2, i32::MAX] {
+            assert_failure(
+                f.file_chunk(id, chunk_index).await,
+                StandardErrorCode::OUT_RANGE_CHUNK_INDEX,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_pull_checks_caller_target_and_send_permission_before_reading_body() {
+        use StandardErrorCode as Code;
+
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let oversized = || {
+            Request::post(FILE_PULL_PATH)
+                .body(Body::from(vec![0; 2048]))
+                .unwrap()
+        };
+        assert_failure(f.call(oversized()).await, Code::NOT_FOUND_APP_INSTANCE_ID);
+        for (caller, target, code) in [
+            (CALLER, "wrong", Code::NOT_MATCH_APP_INSTANCE_ID),
+            ("unknown", LOCAL, Code::NOT_FOUND_APP_INSTANCE_ID),
+        ] {
+            let mut request = oversized();
+            request
+                .headers_mut()
+                .insert(HEADER_APP_INSTANCE_ID, caller.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(HEADER_TARGET_APP_INSTANCE_ID, target.parse().unwrap());
+            request
+                .headers_mut()
+                .insert(HEADER_SECURE, "1".parse().unwrap());
+            assert_failure(f.call(request).await, code);
+        }
+        let mut request = oversized();
+        request
+            .headers_mut()
+            .insert(HEADER_APP_INSTANCE_ID, CALLER.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(HEADER_TARGET_APP_INSTANCE_ID, LOCAL.parse().unwrap());
+        assert_eq!(f.call(request).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+        let handler = f.routing.sync_manager.get_sync_handler(CALLER).unwrap();
+        f.desktop
+            .dao
+            .update_allow_send(&crosspaste_storage::sync::SyncRuntimeInfo {
+                allow_send: false,
+                ..handler.current_sync_runtime_info()
+            })
+            .unwrap();
+        wait_until(|| !handler.current_sync_runtime_info().allow_send).await;
+        let mut request = file_request(&PullFileRequest {
+            id: 1,
+            chunk_index: 0,
+        });
+        request
+            .headers_mut()
+            .insert(HEADER_SECURE, "1".parse().unwrap());
+        assert_failure(f.call(request).await, Code::SYNC_NOT_ALLOW_SEND_BY_USER);
+    }
+
+    #[tokio::test]
+    async fn file_pull_requires_loaded_local_file_pastes_and_available_safe_sources() {
+        use StandardErrorCode as Code;
+
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let source = f.source_files(&[("file.bin", b"data")], false);
+        for id in [
+            i64::MAX,
+            f.insert(paste("non-file")),
+            f.insert(PasteData {
+                remote: true,
+                ..source.clone()
+            }),
+            f.insert(PasteData {
+                app_instance_id: CALLER.into(),
+                ..source.clone()
+            }),
+            f.insert(PasteData {
+                paste_state: paste_state::LOADING,
+                ..source.clone()
+            }),
+            f.insert(PasteData {
+                paste_state: paste_state::DELETED,
+                ..source.clone()
+            }),
+        ] {
+            assert_failure(f.file_chunk(id, 0).await, Code::NOT_FOUND_FILES_INDEX);
+        }
+        let Some(PasteItem::Files(files)) = source.paste_appear_item.clone() else {
+            unreachable!()
+        };
+        for path in [
+            "desktop/../desktop/2026-11-14/1/file.bin",
+            "/desktop/2026-11-14/1/file.bin",
+        ] {
+            let item = FilesPasteItem {
+                relative_path_list: vec![path.into()],
+                ..files.clone()
+            };
+            let id = f.insert(PasteData {
+                paste_appear_item: Some(PasteItem::Files(item)),
+                ..source.clone()
+            });
+            assert_failure(f.file_chunk(id, 0).await, Code::NOT_FOUND_FILES_INDEX);
+        }
+
+        let id = f.insert(source);
+        let path = f
+            .routing
+            .paste_dao
+            .user_data_path_provider()
+            .resolve(AppFileType::File)
+            .join(&files.relative_path_list[0]);
+        fs::write(&path, b"changed size").unwrap();
+        assert_failure(f.file_chunk(id, 0).await, Code::NOT_FOUND_FILES_INDEX);
+        fs::remove_file(&path).unwrap();
+        assert_failure(f.file_chunk(id, 0).await, Code::NOT_FOUND_FILES_INDEX);
+        #[cfg(unix)]
+        {
+            let outside = f._storage.path().join("outside.bin");
+            fs::write(&outside, b"data").unwrap();
+            std::os::unix::fs::symlink(outside, path).unwrap();
+            assert_failure(f.file_chunk(id, 0).await, Code::NOT_FOUND_FILES_INDEX);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_file_pull_enforces_type_and_file_size_policy() {
+        use StandardErrorCode as Code;
+
+        let config = PasteSyncConfig {
+            enable_sync_image: false,
+            max_sync_file_size: 1,
+            ..PasteSyncConfig::default()
+        };
+        let f = Fixture::new(config.clone()).await;
+        let image = f.insert(f.source_files(&[("image.png", b"image")], true));
+        assert_failure(
+            f.file_chunk(image, 0).await,
+            Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+        );
+        let bytes = vec![41; CHUNK_SIZE];
+        let file = f.insert(f.source_files(&[("file.bin", &bytes)], false));
+        assert_failure(
+            f.file_chunk(file, 0).await,
+            Code::SYNC_NOT_ALLOW_SEND_BY_APP,
+        );
+        let f = Fixture::new(PasteSyncConfig {
+            enable_sync_image: true,
+            enabled_sync_file_size_limit: false,
+            ..config
+        })
+        .await;
+        let image = f.insert(f.source_files(&[("image.png", b"image")], true));
+        let file = f.insert(f.source_files(&[("file.bin", &bytes)], false));
+        assert_eq!(
+            f.file_chunk(image, 0).await,
+            (StatusCode::OK, Bytes::from_static(b"image"))
+        );
+        assert_eq!(
+            f.file_chunk(file, 0).await,
+            (StatusCode::OK, Bytes::from(bytes))
+        );
     }
 
     #[tokio::test]
