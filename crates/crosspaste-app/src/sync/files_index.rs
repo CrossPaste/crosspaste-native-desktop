@@ -154,13 +154,23 @@ impl FilesIndex {
             let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
                 continue;
             };
-            let bound = get_file_paths(item, paths);
             let root = if receive {
                 None
             } else {
+                if files
+                    .relative_path_list
+                    .iter()
+                    .any(|path| !path.split(['/', '\\']).all(safe_storage_component))
+                {
+                    return Err(invalid("unsafe relative source path"));
+                }
                 let root = file_base_path(item, paths).expect("a file item has a base path");
+                if files.base_path.is_none() && !fs::symlink_metadata(&root)?.is_dir() {
+                    return Err(invalid("managed source root is not a directory"));
+                }
                 Some(Arc::<Path>::from(root.canonicalize()?))
             };
+            let bound = get_file_paths(item, paths);
             if receive && let Some(parent) = bound.first().and_then(|path| path.parent()) {
                 fs::create_dir(parent)?;
             }

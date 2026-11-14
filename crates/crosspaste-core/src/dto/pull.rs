@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const FILE_PULL_PATH: &str = "/pull/file";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PullFileRequest {

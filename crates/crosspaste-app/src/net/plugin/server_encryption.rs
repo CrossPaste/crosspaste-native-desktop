@@ -17,6 +17,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use crosspaste_core::dto::pull::FILE_PULL_PATH;
 use crosspaste_core::dto::push::FILE_PUSH_PATH;
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::SecureMessageProcessor;
@@ -44,9 +45,9 @@ pub async fn server_encryption(
         .get_message_processor(&app_instance_id)
         .inspect_err(|e| tracing::error!("Encrypt fail for {app_instance_id}: {e}"))
         .ok();
-    let mut request = if request.uri().path() == FILE_PUSH_PATH {
-        // The upload route checks the session before receive_body reads or decrypts the
-        // chunk. That read applies the same ciphertext cap as limit_request.
+    let mut request = if matches!(request.uri().path(), FILE_PUSH_PATH | FILE_PULL_PATH) {
+        // File routes authorize the caller before receive_body reads or decrypts the
+        // payload. That read applies the same ciphertext cap as limit_request.
         request
     } else {
         match limit_request(request).await {
@@ -177,8 +178,8 @@ impl<S: Send + Sync> FromRequest<S> for ReceivedBody {
 }
 
 /// The body of `request`, decrypted when it is secure. A plain body is bounded by the same
-/// per-route limit as an encrypted one (Kotlin sets none). File uploads reach this read
-/// after session authorization without any earlier body buffering.
+/// per-route limit as an encrypted one (Kotlin sets none). File uploads and pulls reach
+/// this read after authorization without any earlier body buffering.
 pub async fn receive_body(request: Request) -> Result<Bytes, ReceiveError> {
     let secure_peer = request.extensions().get::<SecurePeer>().cloned();
     let path = request.uri().path().to_owned();
