@@ -20,6 +20,7 @@ use crate::net::client_api::pull::PullClientApi;
 use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::sync::SyncClientApi;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
+use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
 use crate::net::routing::paste::PasteRouting;
@@ -60,6 +61,7 @@ pub struct AppModule {
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
+    discovery: Option<MdnsDiscovery>,
     paste_pull_trigger: PastePullTrigger,
     push_sessions: Arc<PushSessionManager>,
     ws_sessions: Arc<WsSessionManager>,
@@ -114,6 +116,13 @@ impl AppModule {
             app_info.clone(),
             endpoint_info_factory,
         ));
+        let discovery = bootstrap.config.enable_discovery.then(|| {
+            MdnsDiscovery::new(
+                app_info.app_instance_id.clone(),
+                network_interface_service.clone(),
+                sync_info_factory.clone(),
+            )
+        });
 
         // Network module: client
         let paste_client = Arc::new(PasteClient::new(
@@ -241,6 +250,7 @@ impl AppModule {
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
             file_push_service,
+            discovery,
             paste_pull_trigger,
             push_sessions,
             ws_sessions,
@@ -316,8 +326,8 @@ impl AppModule {
     }
 
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
-    /// paste server, CLI server, mDNS, clean scheduler. The sync manager's first heartbeats that advertise this device's
-    /// address wait for the server's port.
+    /// paste server, CLI server, mDNS, clean scheduler. The sync manager's first heartbeats
+    /// that advertise this device's address wait for the server's port.
     /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
     /// running without it).
     /// Returns the port the paste server bound, which differs from the configured one after a
@@ -342,6 +352,9 @@ impl AppModule {
         }
         if self.push_sweep.is_some() {
             return Ok(port);
+        }
+        if let Some(discovery) = &mut self.discovery {
+            discovery.start();
         }
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let push_sessions = self.push_sessions.clone();
@@ -371,6 +384,9 @@ impl AppModule {
         }
         // Upgraded sockets run outside the HTTP server's graceful shutdown.
         self.ws_sessions.stop().await;
+        if let Some(discovery) = &mut self.discovery {
+            discovery.stop().await;
+        }
         self.paste_server.stop().await;
         if let Some((stop, task)) = self.push_sweep.take() {
             let _ = stop.send(());
@@ -409,12 +425,14 @@ mod tests {
             secure_key_pair: SecureKeyPair::generate(),
             config: AppConfig {
                 port: 0,
+                enable_discovery: false,
                 ..AppConfig::default()
             },
         })
         .unwrap();
         let port = app.start().await.unwrap();
         assert_ne!(port, 0);
+        assert!(app.discovery.is_none());
 
         // A new client per request: a pooled connection would outlive the shutdown and fail
         // as a closed connection, not a refused one.
@@ -474,6 +492,7 @@ mod tests {
             secure_key_pair: SecureKeyPair::generate(),
             config: AppConfig {
                 port: 0,
+                enable_discovery: false,
                 ..AppConfig::default()
             },
         })
