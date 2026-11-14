@@ -141,9 +141,13 @@ impl Connection {
         &self,
         capabilities: SessionCapabilities,
         outgoing: mpsc::Sender<OutgoingPaste>,
+        replace_existing: bool,
     ) -> bool {
         let mut state = lock(&self.sessions.state);
-        if state.stopped || !state.connections.get(&self.id).is_some_and(Option::is_some) {
+        if state.stopped
+            || !state.connections.get(&self.id).is_some_and(Option::is_some)
+            || (!replace_existing && state.current.contains_key(&self.peer))
+        {
             return false;
         }
         let session = Session {

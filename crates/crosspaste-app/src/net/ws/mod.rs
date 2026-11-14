@@ -245,7 +245,7 @@ impl WsClientConnector {
         tokio::spawn(async move {
             let result = tokio::select! {
                 _ = &mut stopped => Ok(()),
-                result = connector.run_session(&mut socket, &peer, &connection, &mut auth, capabilities, received) => result,
+                result = connector.run_session(&mut socket, &peer, &connection, &mut auth, capabilities, Some(received)) => result,
             };
             finish_connection(&mut socket, &peer, result).await;
         });
@@ -376,15 +376,8 @@ impl WsClientConnector {
             }
             tracing::debug!(%peer, "Authenticated WebSocket heartbeat acknowledged");
         }
-        self.run_session(
-            socket,
-            peer,
-            connection,
-            &mut auth,
-            capabilities,
-            Vec::new(),
-        )
-        .await
+        self.run_session(socket, peer, connection, &mut auth, capabilities, None)
+            .await
     }
 
     async fn run_session(
@@ -394,15 +387,16 @@ impl WsClientConnector {
         connection: &Connection,
         auth: &mut WsAuthenticationContext,
         capabilities: SessionCapabilities,
-        received: Vec<(WsEnvelopeHeader, Vec<u8>)>,
+        discovery_buffer: Option<Vec<(WsEnvelopeHeader, Vec<u8>)>>,
     ) -> Result<()> {
         let mut pending = PendingRequests::default();
         let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
-        if !connection.register(capabilities, outgoing) {
+        // Discovery must preserve a normal session that connected during its probe.
+        if !connection.register(capabilities, outgoing, discovery_buffer.is_none()) {
             return Ok(());
         }
         let mut socket = KeepAlive::new(socket);
-        for (header, payload) in received {
+        for (header, payload) in discovery_buffer.into_iter().flatten() {
             if let Some((header, payload)) = self
                 .dispatch_verified(auth, peer, &mut pending, header, payload)
                 .await

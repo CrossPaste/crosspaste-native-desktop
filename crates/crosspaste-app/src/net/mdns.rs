@@ -119,12 +119,8 @@ async fn run(
             event = next_event(active.as_ref()) => {
                 match event {
                     Some(ServiceEvent::ServiceResolved(service)) => {
-                        if let Some(info) = decode_service(service.port, &service.txt_properties)
-                            && presence.resolved(&service.fullname, &info)
-                        {
-                            let addresses: Vec<_> = service.addresses.iter().map(|ip| ip.to_ip_addr()).collect();
-                            sync_manager.refresh_from_discovery(info, &addresses);
-                        }
+                        presence.advertised(&sync_manager, &service.fullname, service.port,
+                            &service.txt_properties, service.addresses.iter().map(|ip| ip.to_ip_addr()));
                     }
                     Some(event) => presence.handle(event),
                     None => {
@@ -262,6 +258,20 @@ struct Presence {
 }
 
 impl Presence {
+    fn advertised(
+        &mut self,
+        manager: &SyncManager,
+        name: &str,
+        port: u16,
+        properties: &TxtProperties,
+        addresses: impl Iterator<Item = IpAddr>,
+    ) {
+        if let Some(info) = decode_service(port, properties)
+            && self.resolved(name, &info)
+        {
+            manager.refresh_from_discovery(info, &addresses.collect::<Vec<_>>());
+        }
+    }
     fn new(local_id: String, nearby: watch::Sender<NearbySnapshot>) -> Self {
         Self {
             local_id,
@@ -385,6 +395,61 @@ mod tests {
         assert_eq!(decode_service(port, properties), Some(info));
         assert!(decode_service(port + 1, properties).is_none());
         assert!(decode_service(port, &TxtProperties::new()).is_none());
+    }
+
+    #[tokio::test]
+    async fn resolved_record_refreshes_a_paired_endpoint_using_its_srv_address() {
+        use crate::net::ws::{WsClientConnector, ws_routing};
+        use crate::sync::test_support::{Device, LOOPBACK, REFUSING, host, wait_until};
+        use crosspaste_storage::sync::sync_state;
+
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        local.know(&peer, 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = local.sync_manager();
+        manager.start();
+        let connector = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let server = peer
+            .serve_routes(peer.sync_manager(), ws_routing(connector.clone()))
+            .await;
+        let info = peer
+            .sync_info_factory
+            .create_sync_info(vec![host(REFUSING, 0), host(LOOPBACK, 0)])
+            .await;
+        let properties: Vec<_> = txt_record::encode(&info, txt_record::DEFAULT_CHUNK_SIZE)
+            .unwrap()
+            .into_iter()
+            .collect();
+        let service = ServiceInfo::new(
+            SERVICE_TYPE,
+            "crosspaste@peer@127_0_0_1",
+            "peer.local.",
+            LOOPBACK,
+            server.port,
+            properties.as_slice(),
+        )
+        .unwrap();
+        let (nearby, snapshot) = watch::channel(BTreeMap::new());
+        Presence::new(local.id().into(), nearby).advertised(
+            &manager,
+            service.get_fullname(),
+            service.get_port(),
+            service.get_properties(),
+            [LOOPBACK.parse().unwrap()].into_iter(),
+        );
+        assert_eq!(snapshot.borrow().get(peer.id()), Some(&info));
+        wait_until(|| local.stored(peer.id()).port == i32::from(server.port)).await;
+        let updated = local.stored(peer.id());
+        assert_eq!(updated.connect_state, sync_state::CONNECTED);
+        assert_eq!(updated.connect_host_address.as_deref(), Some(LOOPBACK));
+        assert_eq!(updated.host_info_list.len(), 1);
+        manager.stop();
+        connector.sessions().stop().await;
     }
 
     #[test]
