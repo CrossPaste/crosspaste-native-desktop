@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::pairing::lock;
 use crate::sync::files_index::{
-    CHUNK_SIZE, FilesIndex, remove_receive_directory, validate_file_transfer_metadata,
+    CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
 };
 
 const MAX_ACTIVE: usize = 16;
@@ -385,19 +385,7 @@ impl PushSessionManager {
     }
 
     fn discard(&self, id: i64, directories: &[PathBuf]) -> bool {
-        for directory in directories {
-            if let Err(error) = remove_receive_directory(directory) {
-                tracing::warn!(id, %error, "Failed to remove unfinished received files");
-                return false;
-            }
-        }
-        match self.dao.discard_file_receive(id) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(id, %error, "Failed to discard unfinished file receive row");
-                false
-            }
-        }
+        discard_file_receive(&self.dao, id, directories)
     }
 }
 

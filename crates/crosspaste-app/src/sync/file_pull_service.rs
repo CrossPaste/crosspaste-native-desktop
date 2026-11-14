@@ -1,32 +1,45 @@
 //! Downloads reserved history files into managed storage.
 
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::dto::pull::PullFileRequest;
 use crosspaste_core::paste::PasteData;
 use crosspaste_storage::paste::SqlPasteDao;
 use futures_util::{StreamExt, stream};
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
-use crate::sync::files_index::{FilesIndex, remove_receive_directory};
+use crate::pairing::lock;
+use crate::sync::files_index::{FilesIndex, discard_file_receive};
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
 
 pub(super) struct FilePullService {
-    dao: Arc<SqlPasteDao>,
+    cleanup: Arc<PullCleanup>,
     slots: Arc<Semaphore>,
 }
 
 impl FilePullService {
     pub(super) fn new(dao: Arc<SqlPasteDao>) -> Self {
         Self {
-            dao,
+            cleanup: Arc::new(PullCleanup {
+                dao,
+                pending: Mutex::default(),
+            }),
             slots: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
+        }
+    }
+
+    pub(super) fn retry_cleanup(&self, peer: &str) {
+        let pending = lock(&self.cleanup.pending).remove(peer).unwrap_or_default();
+        for (id, directories) in pending {
+            self.cleanup.discard(peer, id, directories);
         }
     }
 
@@ -43,22 +56,29 @@ impl FilePullService {
             .acquire_owned()
             .await
             .expect("download slots stay open");
-        let dao = self.dao.clone();
+        let cleanup = self.cleanup.clone();
+        let runtime = Handle::current();
         let remote_id = paste.id;
         let peer = paste.app_instance_id.clone();
         let Some(mut download) = tokio::task::spawn_blocking(move || {
-            if !dao.prepare_file_pull(&mut paste).map_err(describe)? {
+            if !cleanup
+                .dao
+                .prepare_file_pull(&mut paste)
+                .map_err(describe)?
+            {
                 return Ok::<_, String>(None);
             }
             let mut landing = Landing {
                 id: paste.id,
-                dao,
+                peer: paste.app_instance_id.clone(),
+                cleanup,
+                runtime,
                 directories: Vec::new(),
-                cleanup: Some((guard, slot)),
+                permits: Some((guard, slot)),
             };
             let files = match FilesIndex::prepare(
                 &paste,
-                landing.dao.user_data_path_provider(),
+                landing.cleanup.dao.user_data_path_provider(),
                 &mut landing.directories,
             ) {
                 Ok(files) => files,
@@ -131,12 +151,13 @@ impl FilePullService {
                 .and_then(|()| {
                     download
                         .landing
+                        .cleanup
                         .dao
                         .complete_file_pull(&download.paste, remote_id)
                         .map_err(describe)
                 }) {
                 Ok(true) => {
-                    download.landing.cleanup.take();
+                    download.landing.permits.take();
                     Ok(())
                 }
                 Ok(false) => {
@@ -162,46 +183,53 @@ struct Download {
 
 struct Landing {
     id: i64,
-    dao: Arc<SqlPasteDao>,
+    peer: String,
+    cleanup: Arc<PullCleanup>,
+    runtime: Handle,
     directories: Vec<PathBuf>,
     // Keep the per-peer guard and download slot until the row no longer owns the receipt.
-    cleanup: Option<(Arc<OwnedMutexGuard<()>>, OwnedSemaphorePermit)>,
+    permits: Option<(Arc<OwnedMutexGuard<()>>, OwnedSemaphorePermit)>,
 }
 
 impl Landing {
     fn discard(&mut self) {
-        if let Some(_permit) = self.cleanup.take() {
-            discard(&self.dao, self.id, &self.directories);
+        if let Some(_permits) = self.permits.take() {
+            self.cleanup
+                .discard(&self.peer, self.id, std::mem::take(&mut self.directories));
         }
     }
 }
 
 impl Drop for Landing {
     fn drop(&mut self) {
-        if let Some(permit) = self.cleanup.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if let Some(permits) = self.permits.take() {
             let id = self.id;
-            let dao = self.dao.clone();
+            let peer = std::mem::take(&mut self.peer);
+            let cleanup = self.cleanup.clone();
             let directories = std::mem::take(&mut self.directories);
-            runtime.spawn_blocking(move || {
-                let _permit = permit;
-                discard(&dao, id, &directories);
+            self.runtime.spawn_blocking(move || {
+                let _permits = permits;
+                cleanup.discard(&peer, id, directories);
             });
         }
     }
 }
 
-fn discard(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) {
-    let result = directories
-        .iter()
-        .try_for_each(|path| remove_receive_directory(path));
-    if let Err(error) = result
-        .map_err(describe)
-        .and_then(|()| dao.discard_file_receive(id).map_err(describe))
-    {
-        // Leave the loading row for startup recovery if cleanup itself cannot finish.
-        tracing::warn!(id, %error, "Failed to discard interrupted file pull");
+type InterruptedPulls = HashMap<String, Vec<(i64, Vec<PathBuf>)>>;
+
+struct PullCleanup {
+    dao: Arc<SqlPasteDao>,
+    pending: Mutex<InterruptedPulls>,
+}
+
+impl PullCleanup {
+    fn discard(&self, peer: &str, id: i64, directories: Vec<PathBuf>) {
+        if !discard_file_receive(&self.dao, id, &directories) {
+            lock(&self.pending)
+                .entry(peer.to_owned())
+                .or_default()
+                .push((id, directories));
+        }
     }
 }
 

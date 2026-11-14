@@ -23,7 +23,7 @@ const MAX_PULL_BATCH_LIMIT: usize = 50;
 pub struct PastePullService {
     paste_dao: Arc<SqlPasteDao>,
     pull_client: PullClientApi,
-    file_pull: FilePullService,
+    file_pull: Arc<FilePullService>,
     sync_manager: Arc<SyncManager>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
@@ -39,7 +39,7 @@ impl PastePullService {
         max_non_file_paste_size: i64,
     ) -> Self {
         Self {
-            file_pull: FilePullService::new(paste_dao.clone()),
+            file_pull: Arc::new(FilePullService::new(paste_dao.clone())),
             paste_dao,
             pull_client,
             sync_manager,
@@ -71,7 +71,14 @@ impl PastePullService {
         };
         let dao = self.paste_dao.clone();
         let peer_id = peer.to_owned();
-        let after_id = match tokio::task::spawn_blocking(move || dao.pull_after_id(&peer_id)).await
+        let file_pull = self.file_pull.clone();
+        let cleanup_guard = guard.clone();
+        let after_id = match tokio::task::spawn_blocking(move || {
+            let _guard = cleanup_guard;
+            file_pull.retry_cleanup(&peer_id);
+            dao.pull_after_id(&peer_id)
+        })
+        .await
         {
             Ok(Ok(Some(after_id))) => after_id,
             Ok(Ok(None)) => return,
@@ -215,7 +222,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use axum::body::Body;
-    use axum::http::{StatusCode, Uri};
+    use axum::http::{StatusCode, Uri, header};
     use axum::response::IntoResponse;
     use axum::routing::{get, post};
     use axum::{Json, Router};
@@ -229,6 +236,7 @@ mod tests {
     use super::*;
     use crate::config::PasteSyncConfig;
     use crate::net::paste_client::PasteClient;
+    use crate::net::plugin::server_encryption::receive_body;
     use crate::net::response::{fail_response, success_json};
     use crate::net::routing::pull::{PullRouting, pull_routing};
     use crate::sync::files_index::{CHUNK_SIZE, FilesIndex};
@@ -376,6 +384,135 @@ mod tests {
             assert!(path.to_string_lossy().contains(".crosspaste-pull"));
             assert_eq!(fs::read(path).unwrap(), *bytes);
         }
+    }
+
+    #[tokio::test]
+    async fn secure_pull_retries_failed_cleanup_and_rejects_peer_errors_and_redirects() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let dir = tempfile::tempdir().unwrap();
+        let local = paste_dao_at(&desktop, desktop.database.clone(), dir.path());
+        let mode = Arc::new(AtomicUsize::new(0));
+        let chunk_started = Arc::new(Notify::new());
+        let redirected = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route(
+                "/pull/pasteBatchById",
+                get(|| async { success_json(vec![file_paste(7, false)]) }),
+            )
+            .route(
+                "/redirected",
+                axum::routing::any({
+                    let redirected = redirected.clone();
+                    move || async move {
+                        redirected.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                FILE_PULL_PATH,
+                post({
+                    let (mode, chunk_started, requests) =
+                        (mode.clone(), chunk_started.clone(), requests.clone());
+                    move |request: axum::extract::Request| {
+                        let mode = mode.load(Ordering::Relaxed);
+                        let chunk_started = chunk_started.clone();
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            assert_eq!(
+                                request.headers()[crate::net::paste_client::HEADER_SECURE],
+                                "1"
+                            );
+                            let bytes = receive_body(request).await.unwrap();
+                            assert_eq!(
+                                serde_json::from_slice::<PullFileRequest>(&bytes).unwrap(),
+                                PullFileRequest {
+                                    id: 7,
+                                    chunk_index: 0
+                                }
+                            );
+                            match mode {
+                                0 => fail_response(StandardErrorCode::NOT_FOUND_FILES_INDEX),
+                                1 => fail_response(StandardErrorCode::OUT_RANGE_CHUNK_INDEX),
+                                2 => (
+                                    StatusCode::TEMPORARY_REDIRECT,
+                                    [(header::LOCATION, "/redirected")],
+                                )
+                                    .into_response(),
+                                3 => {
+                                    chunk_started.notify_one();
+                                    std::future::pending().await
+                                }
+                                _ => ([(header::CONTENT_TYPE, "application/octet-stream")], "123")
+                                    .into_response(),
+                            }
+                        }
+                    }
+                }),
+            );
+        let server = phone.serve_routes(phone.sync_manager(), routes).await;
+        let manager = desktop.sync_manager();
+        connect_to(&desktop, &phone, server.port, &manager).await;
+        let pull = service(&desktop, local.clone(), manager.clone(), true);
+        for attempt in 0..3 {
+            mode.store(attempt, Ordering::Relaxed);
+            pull.pull_device(phone.id()).await;
+            assert!(local.get_paste_data_list(10).unwrap().is_empty());
+            assert_eq!(local.reserve_pull_receipts(phone.id(), &[7]).unwrap(), [7]);
+        }
+        assert_eq!(redirected.load(Ordering::Relaxed), 0);
+        mode.store(3, Ordering::Relaxed);
+        let worker = {
+            let pull = pull.clone();
+            tokio::spawn(async move { pull.pull_device("phone").await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), chunk_started.notified())
+            .await
+            .unwrap();
+        let row = local.get_paste_data_list(1).unwrap().pop().unwrap();
+        assert_eq!(row.paste_state, paste_state::LOADING);
+        let directory = file_receive_directories(&row, local.user_data_path_provider())
+            .pop()
+            .unwrap();
+        // A non-directory at the managed path reliably simulates a transient cleanup error
+        // across platforms, including when a test runs with elevated filesystem privileges.
+        fs::remove_dir_all(&directory).unwrap();
+        fs::write(&directory, "temporary obstruction").unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        pull.pull_device(phone.id()).await;
+        assert_eq!(requests.load(Ordering::Relaxed), 4);
+        assert!(local.get_loaded_paste_data(row.id).unwrap().is_none());
+        assert!(
+            local
+                .reserve_pull_receipts(phone.id(), &[7])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fs::read_to_string(&directory).unwrap(),
+            "temporary obstruction"
+        );
+
+        fs::remove_file(&directory).unwrap();
+        mode.store(4, Ordering::Relaxed);
+        pull.pull_device(phone.id()).await;
+        assert_eq!(requests.load(Ordering::Relaxed), 5);
+        assert!(!directory.parent().unwrap().exists());
+        let rows = local.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_landed(&local, &rows[0], &[b"123"]);
+        assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(7));
+        assert!(
+            local
+                .reserve_pull_receipts(phone.id(), &[7])
+                .unwrap()
+                .is_empty()
+        );
+        manager.stop();
     }
 
     fn service(
@@ -771,6 +908,11 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         }
         let mut mixed = text(peer, 12);
         mixed.paste_collection.paste_items.push(invalid_attachment);
+        let mut valid_mixed = text(peer, 15);
+        valid_mixed
+            .paste_collection
+            .paste_items
+            .extend(file_paste(15, false).paste_appear_item);
         let mut traversal = file_paste(13, false);
         let Some(PasteItem::Files(files)) = &mut traversal.paste_appear_item else {
             unreachable!()
@@ -794,6 +936,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 mixed,
                 traversal,
                 file_paste(14, true),
+                valid_mixed,
             ],
             i64::MAX,
         )
@@ -804,9 +947,9 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         );
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
         assert_eq!(
-            dao.reserve_pull_receipts(peer, &[10, 11, 12, 13, 14])
+            dao.reserve_pull_receipts(peer, &[10, 11, 12, 13, 14, 15])
                 .unwrap(),
-            [14]
+            [14, 15]
         );
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
     }
@@ -823,13 +966,46 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
             let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
             let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
-            let files = source_paste(
+            let mut files = source_paste(
                 phone.id(),
                 0,
                 source_root.path(),
                 &[("z.bin", &first), ("a.bin", &tail)],
                 false,
             );
+            let nested = source_root.path().join("folder/subfolder");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("empty.bin"), []).unwrap();
+            let Some(PasteItem::Files(item)) = &mut files.paste_appear_item else {
+                unreachable!();
+            };
+            item.relative_path_list.push("folder".into());
+            item.file_info_tree_map.insert(
+                "folder".into(),
+                FileInfoTree::Dir {
+                    tree: [(
+                        "subfolder".into(),
+                        FileInfoTree::Dir {
+                            tree: [(
+                                "empty.bin".into(),
+                                FileInfoTree::File {
+                                    size: 0,
+                                    hash: "empty".into(),
+                                },
+                            )]
+                            .into_iter()
+                            .collect(),
+                            size: 0,
+                            hash: "subfolder".into(),
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    size: 0,
+                    hash: "folder".into(),
+                },
+            );
+            item.count += 1;
             let image = source_paste(
                 phone.id(),
                 0,
@@ -871,7 +1047,23 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0].paste_type(), PasteType::IMAGE);
                 assert_landed(&local, &rows[0], &[b"image data"]);
-                assert_landed(&local, &rows[1], &[&first, &tail]);
+                let paths = get_file_paths(
+                    rows[1].paste_appear_item.as_ref().unwrap(),
+                    local.user_data_path_provider(),
+                );
+                assert_eq!(paths.len(), 3);
+                assert!(
+                    paths
+                        .iter()
+                        .all(|path| path.to_string_lossy().contains(".crosspaste-pull"))
+                );
+                assert_eq!(fs::read(&paths[0]).unwrap(), first);
+                assert_eq!(fs::read(&paths[1]).unwrap(), tail);
+                assert!(
+                    fs::read(paths[2].join("subfolder/empty.bin"))
+                        .unwrap()
+                        .is_empty()
+                );
             }
             manager.stop();
             phone_manager.stop();

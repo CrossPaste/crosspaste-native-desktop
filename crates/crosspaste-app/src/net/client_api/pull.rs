@@ -11,12 +11,11 @@ use reqwest::header::HeaderMap;
 use super::{ClientApiError, ClientApiResult, check_response, request_json};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
+use crate::net::plugin::encrypted_http_body::MAX_FILE_PULL_WIRE_BYTES;
 use crate::net::response::has_content_type;
 use crate::sync::files_index::CHUNK_SIZE;
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
-// Allow for encryption records smaller than 256 KiB, as the Kotlin server may emit.
-const MAX_CHUNK_WIRE_BYTES: usize = 2 * CHUNK_SIZE;
 
 pub struct PullClientApi {
     paste_client: Arc<PasteClient>,
@@ -51,7 +50,7 @@ impl PullClientApi {
                     CHUNK_TIMEOUT,
                     HeaderMap::new(),
                     Some(if target.secure {
-                        MAX_CHUNK_WIRE_BYTES
+                        MAX_FILE_PULL_WIRE_BYTES
                     } else {
                         CHUNK_SIZE
                     }),

@@ -11,6 +11,7 @@ use crosspaste_core::paste::file_transfer_limits::{
     MAX_TREE_NODES,
 };
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
+use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
     file_base_path, file_receive_directories, get_file_paths, safe_storage_component,
 };
@@ -395,7 +396,21 @@ fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) 
     result
 }
 
-pub(super) fn remove_receive_directory(directory: &Path) -> io::Result<()> {
+pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
+    for directory in directories {
+        if let Err(error) = remove_receive_directory(directory) {
+            tracing::warn!(id, %error, "Failed to remove unfinished received files");
+            return false;
+        }
+    }
+    if let Err(error) = dao.discard_file_receive(id) {
+        tracing::warn!(id, %error, "Failed to discard unfinished file receive row");
+        return false;
+    }
+    true
+}
+
+fn remove_receive_directory(directory: &Path) -> io::Result<()> {
     check_receive_directory(directory)?;
     match fs::remove_dir_all(directory) {
         Ok(()) => {}
