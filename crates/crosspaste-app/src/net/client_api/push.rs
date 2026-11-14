@@ -17,6 +17,7 @@ use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 const COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct PushClientApi {
     paste_client: Arc<PasteClient>,
@@ -82,6 +83,25 @@ impl PushClientApi {
                     &address.url(FILE_PUSH_PATH.trim_start_matches('/')),
                     self.chunk_timeout,
                     request_headers,
+                )
+                .await,
+        )
+    }
+
+    pub async fn notify_file_pull(
+        &self,
+        paste: &PasteData,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        request_unit(
+            self.paste_client
+                .post_push_json(
+                    paste,
+                    self.target(peer),
+                    &address.url(PUSH_PREPARE_PATH.trim_start_matches('/')),
+                    NOTIFY_TIMEOUT,
+                    HeaderMap::new(),
                 )
                 .await,
         )

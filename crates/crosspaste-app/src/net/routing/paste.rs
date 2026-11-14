@@ -17,6 +17,7 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_response,
 };
+use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::{bind_peer, non_file_limit_bytes, store_live};
 use crate::sync::paste_sync_service::{PasteSyncService, RELAY_SEEN_HEADER};
 use crate::sync::push_session_manager::PushSessionManager;
@@ -29,6 +30,7 @@ pub struct PasteRouting {
     paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
     paste_sync: Option<Arc<PasteSyncService>>,
+    file_pull: Option<Arc<PastePullService>>,
 }
 
 impl PasteRouting {
@@ -46,10 +48,16 @@ impl PasteRouting {
             push_sessions,
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
             paste_sync: None,
+            file_pull: None,
         }
     }
     pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {
         self.paste_sync = Some(paste_sync);
+        self
+    }
+
+    pub fn with_file_pull(mut self, file_pull: Arc<PastePullService>) -> Self {
+        self.file_pull = Some(file_pull);
         self
     }
 }
@@ -108,7 +116,11 @@ async fn sync_paste(
     if push_mode {
         return super::push::prepare(routing.push_sessions.clone(), paste).await;
     }
-    let result = if let Some(sync) = &routing.paste_sync {
+    let result = if paste.is_file_type()
+        && let Some(file_pull) = &routing.file_pull
+    {
+        file_pull.receive_live_file(paste).await
+    } else if let Some(sync) = &routing.paste_sync {
         let seen = headers
             .get(RELAY_SEEN_HEADER)
             .and_then(|value| value.to_str().ok());
@@ -127,10 +139,15 @@ async fn sync_paste(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use axum::body::{Body, to_bytes};
+    use axum::middleware;
     use crosspaste_core::net::fail::FailResponse;
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::paste::SqlPasteTagDao;
+    use crosspaste_storage::paste::files::get_file_paths;
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
     use tower::ServiceExt;
@@ -143,6 +160,7 @@ mod tests {
         DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
     };
     use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_service::PastePullService;
     use crate::sync::paste_pull_trigger::PastePullTrigger;
     use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
@@ -210,6 +228,298 @@ mod tests {
             paste_type: PasteType::FILE.code,
             paste_appear_item: Some(PasteItem::Files(item)),
             ..PasteData::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn live_file_notifications_acknowledge_the_claim_and_retry_without_history_pull() {
+        use StandardErrorCode as Code;
+        use axum::middleware::Next;
+        use crosspaste_core::dto::pull::FILE_PULL_PATH;
+        use tokio::sync::{Notify, Semaphore};
+
+        for secure in [false, true] {
+            let desktop = Device::new("desktop");
+            let sender = Device::new("sender");
+            desktop.pair(&sender);
+            let remote_root = tempfile::tempdir().unwrap();
+            let local_root = tempfile::tempdir().unwrap();
+            let remote = Arc::new(SqlPasteDao::new(
+                sender.app_info.clone(),
+                sender.database.clone(),
+                Arc::new(UserDataPathProvider::new(remote_root.path().into())),
+            ));
+            let paths = Arc::new(UserDataPathProvider::new(local_root.path().into()));
+            let local = Arc::new(SqlPasteDao::new(
+                desktop.app_info.clone(),
+                desktop.database.clone(),
+                paths.clone(),
+            ));
+            // An upgraded peer with older history and no cursor can recover an explicitly announced file.
+            local
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: sender.id().into(),
+                        remote: true,
+                        ..text(0, "old history")
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            sender.know(&desktop, 1, Vec::new(), sync_state::DISCONNECTED, None);
+            let sender_manager = sender.sync_manager();
+            sender_manager.start();
+            wait_until(|| sender_manager.get_sync_handler(desktop.id()).is_some()).await;
+            let stalled = Arc::new(Notify::new());
+            let gate = Arc::new(Semaphore::new(0));
+            let chunks = Arc::new(AtomicUsize::new(0));
+            let remote_server = sender
+                .serve_routes(
+                    sender_manager.clone(),
+                    pull_routing(Arc::new(PullRouting::new(
+                        sender.id().into(),
+                        remote.clone(),
+                        sender_manager.clone(),
+                        PasteSyncConfig::default(),
+                    )))
+                    .layer(middleware::from_fn({
+                        let (stalled, gate, chunks) =
+                            (stalled.clone(), gate.clone(), chunks.clone());
+                        move |request: Request, next: Next| {
+                            let (stalled, gate, chunks) =
+                                (stalled.clone(), gate.clone(), chunks.clone());
+                            async move {
+                                if request.uri().path() != FILE_PULL_PATH {
+                                    return next.run(request).await;
+                                }
+                                assert_eq!(request.headers().contains_key(HEADER_SECURE), secure);
+                                if chunks.fetch_add(1, Ordering::Relaxed) == 0 {
+                                    stalled.notify_one();
+                                    gate.acquire().await.unwrap().forget();
+                                    return fail_response(Code::NOT_FOUND_FILES_INDEX);
+                                }
+                                next.run(request).await
+                            }
+                        }
+                    })),
+                )
+                .await;
+            desktop.know(
+                &sender,
+                remote_server.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::DISCONNECTED,
+                None,
+            );
+            let manager = desktop.sync_manager();
+            manager.start();
+            wait_until(|| desktop.state_of(sender.id()) == sync_state::CONNECTED).await;
+            let pull = Arc::new(PastePullService::new(
+                local.clone(),
+                PullClientApi::new(
+                    Arc::new(PasteClient::new(
+                        desktop.id().into(),
+                        desktop.secure_store.clone(),
+                    )),
+                    secure,
+                ),
+                manager.clone(),
+                8,
+            ));
+            let sessions = Arc::new(PushSessionManager::new(
+                local.clone(),
+                paths,
+                desktop.secure_store.secure_key_pair().clone(),
+            ));
+            let server = desktop
+                .serve_routes(
+                    manager.clone(),
+                    paste_routing(Arc::new(
+                        PasteRouting::new(
+                            desktop.id().into(),
+                            manager.clone(),
+                            local.clone(),
+                            8,
+                            sessions.clone(),
+                        )
+                        .with_file_pull(pull.clone()),
+                    )),
+                )
+                .await;
+            let client = PasteClient::new(sender.id().into(), sender.secure_store.clone());
+            let url = HostAndPort::new(LOOPBACK, server.port).url("sync/paste");
+            let notify = |paste| {
+                client.post(
+                    paste,
+                    Some(Target {
+                        app_instance_id: desktop.id(),
+                        secure,
+                    }),
+                    &url,
+                    DEFAULT_TIMEOUT,
+                )
+            };
+            let first = vec![19; CHUNK_SIZE - 2];
+            let tail = b"tail";
+            remote
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: sender.id().into(),
+                        ..text(0, "old history")
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            let make_paste = |entries: &[(&str, &[u8])], image| {
+                for (name, data) in entries {
+                    fs::write(remote_root.path().join(name), data).unwrap();
+                }
+                let item = create::files(
+                    Vec::new(),
+                    Some(remote_root.path().to_str().unwrap().into()),
+                    entries.iter().map(|(name, _)| (*name).into()).collect(),
+                    entries
+                        .iter()
+                        .map(|(name, data)| {
+                            (
+                                (*name).into(),
+                                FileInfoTree::File {
+                                    size: data.len() as i64,
+                                    hash: (*name).into(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    None,
+                );
+                let mut paste = PasteData {
+                    app_instance_id: sender.id().into(),
+                    size: item.size,
+                    hash: item.hash.clone(),
+                    paste_type: if image {
+                        PasteType::IMAGE
+                    } else {
+                        PasteType::FILE
+                    }
+                    .code,
+                    paste_appear_item: Some(if image {
+                        PasteItem::Images(item)
+                    } else {
+                        PasteItem::Files(item)
+                    }),
+                    ..PasteData::default()
+                };
+                paste.id = remote
+                    .create_paste_data(&paste, Some(paste_state::LOADED))
+                    .unwrap();
+                paste
+            };
+            let files = make_paste(&[("z.bin", &first), ("a.bin", tail)], false);
+            let image = make_paste(&[("image.png", b"image")], true);
+            assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
+            let unnumbered = PasteData {
+                id: -1,
+                ..files.clone()
+            };
+            let unnumbered = notify(&unnumbered).await.unwrap();
+            assert_eq!(unnumbered.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                serde_json::from_slice::<FailResponse>(&unnumbered.body)
+                    .unwrap()
+                    .error_code,
+                Code::SYNC_PASTE_ERROR.code()
+            );
+            assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
+            assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
+            tokio::time::timeout(std::time::Duration::from_secs(3), stalled.notified())
+                .await
+                .unwrap();
+            let landing = local
+                .get_paste_data_list(5)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.paste_state == paste_state::LOADING)
+                .unwrap();
+            assert!(local.get_loaded_paste_data(landing.id).unwrap().is_none());
+            assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
+            assert!(
+                local
+                    .reserve_pull_receipts(sender.id(), &[files.id])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                sessions
+                    .prepare(PasteData {
+                        remote: true,
+                        ..files.clone()
+                    })
+                    .is_err()
+            );
+            assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
+            gate.add_permits(1);
+            wait_until(|| local.get_loading_paste_data(landing.id).unwrap().is_none()).await;
+            assert_eq!(
+                local.pull_after_id(sender.id()).unwrap(),
+                Some(files.id - 1)
+            );
+            assert_eq!(
+                local
+                    .reserve_pull_receipts(sender.id(), &[files.id])
+                    .unwrap(),
+                [files.id]
+            );
+
+            assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
+            wait_until(|| local.pull_after_id(sender.id()).unwrap() == Some(files.id)).await;
+            let received = local
+                .get_paste_data_list(5)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.is_file_type())
+                .unwrap();
+            assert_eq!(received.paste_state, paste_state::LOADED);
+            let paths = get_file_paths(
+                received.paste_appear_item.as_ref().unwrap(),
+                local.user_data_path_provider(),
+            );
+            assert_eq!(fs::read(&paths[0]).unwrap(), first);
+            assert_eq!(fs::read(&paths[1]).unwrap(), tail);
+            assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
+            assert_eq!(notify(&image).await.unwrap().status, StatusCode::OK);
+            wait_until(|| local.pull_after_id(sender.id()).unwrap() == Some(image.id)).await;
+            let rows = local.get_paste_data_list(5).unwrap();
+            assert_eq!(rows.len(), 3);
+            let path = get_file_paths(
+                rows.iter()
+                    .find(|row| row.paste_type() == PasteType::IMAGE)
+                    .unwrap()
+                    .paste_appear_item
+                    .as_ref()
+                    .unwrap(),
+                local.user_data_path_provider(),
+            );
+            assert_eq!(fs::read(&path[0]).unwrap(), b"image");
+            let mut info = desktop.stored(sender.id());
+            info.allow_receive = false;
+            desktop.dao.update_allow_receive(&info).unwrap();
+            wait_until(|| {
+                !manager
+                    .get_sync_handler(sender.id())
+                    .unwrap()
+                    .current_sync_runtime_info()
+                    .allow_receive
+            })
+            .await;
+            assert_eq!(
+                serde_json::from_slice::<FailResponse>(&notify(&image).await.unwrap().body)
+                    .unwrap()
+                    .error_code,
+                Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
+            );
+            pull.stop_live_downloads().await;
+            manager.stop();
+            sender_manager.stop();
         }
     }
 

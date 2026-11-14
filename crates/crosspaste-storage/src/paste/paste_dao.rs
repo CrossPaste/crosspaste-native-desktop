@@ -144,24 +144,32 @@ impl SqlPasteDao {
 
     /// The receipt cursor, rewound to include the oldest unfinished item. Start at zero only
     /// when the peer has no local history. Existing history without a receipt cursor has no
-    /// remote ID baseline, so pulling it from zero could import those pastes again.
+    /// remote ID baseline. An unfinished receipt without an active landing can
+    /// still be retried from just before its ID without pulling from zero.
     pub fn pull_after_id(&self, peer: &str) -> Result<Option<i64>> {
         let conn = self.database.connection();
         conn.query_row(
-            "SELECT MIN(COALESCE(cursor.remotePasteId, 0), COALESCE((
-    SELECT MIN(remotePasteId) - 1 FROM PastePendingReceiveEntity
-    WHERE appInstanceId = device.appInstanceId
-), COALESCE(cursor.remotePasteId, 0)))
+            "SELECT CASE
+    WHEN cursor.remotePasteId IS NOT NULL THEN MIN(cursor.remotePasteId, COALESCE(pending.afterId, cursor.remotePasteId))
+    WHEN EXISTS (SELECT 1 FROM PasteDataEntity history WHERE history.appInstanceId = device.appInstanceId)
+        THEN pending.retryAfterId
+    ELSE 0
+END
 FROM SyncRuntimeInfoEntity device
 LEFT JOIN PasteRemoteCursorEntity cursor USING (appInstanceId)
-WHERE device.appInstanceId = ?1 AND device.allowReceive = 1
-AND (cursor.remotePasteId IS NOT NULL OR NOT EXISTS (
-    SELECT 1 FROM PasteDataEntity history WHERE history.appInstanceId = device.appInstanceId
-))",
+LEFT JOIN (
+    SELECT receipt.appInstanceId, MIN(receipt.remotePasteId) - 1 AS afterId,
+           MIN(CASE WHEN landing.id IS NULL THEN receipt.remotePasteId END) - 1 AS retryAfterId
+    FROM PastePendingReceiveEntity receipt
+    LEFT JOIN PasteDataEntity landing ON landing.id = receipt.localPasteId AND landing.pasteState != -1
+    WHERE receipt.appInstanceId = ?1 GROUP BY receipt.appInstanceId
+) pending USING (appInstanceId)
+WHERE device.appInstanceId = ?1 AND device.allowReceive = 1",
             [peer],
             |row| row.get(0),
         )
         .optional()
+        .map(Option::flatten)
     }
 
     /// Reserves the selected batch before any individual record can advance the cursor.
@@ -284,6 +292,11 @@ VALUES (?, ?)",
             .map(|result| matches!(result, FileReceivePrepare::Prepared { .. }))
     }
 
+    /// A live notification can establish the pending receipt before any history pull.
+    pub fn prepare_live_file_pull(&self, paste: &mut PasteData) -> Result<FileReceivePrepare> {
+        self.prepare_file_receive(paste, FileReceiveMode::LivePull)
+    }
+
     /// Bind the receipt to the new loading row before allocating files. The caller validates
     /// the metadata before calling this method.
     fn prepare_file_receive(
@@ -308,11 +321,13 @@ VALUES (?, ?)",
         if matches!(pending, Some(Some(_))) {
             return Ok(FileReceivePrepare::AlreadyReceiving);
         }
-        if mode == FileReceiveMode::Pull && pending.is_none() {
-            return Ok(FileReceivePrepare::NoPendingReceipt);
-        }
         let receipt_bound =
             remote_id > 0 && (pending.is_some() || remote_id > remote_paste_cursor(&tx, &peer)?);
+        if (mode == FileReceiveMode::Pull && pending.is_none())
+            || (mode == FileReceiveMode::LivePull && !receipt_bound)
+        {
+            return Ok(FileReceivePrepare::NoPendingReceipt);
+        }
         paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
         paste.paste_state = paste_state::LOADING;
         bind_file_receive_paths(paste, mode);

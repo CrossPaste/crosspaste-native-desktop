@@ -16,10 +16,16 @@ use tokio::sync::Semaphore;
 use crate::net::HostAndPort;
 use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
-use crate::sync::files_index::{FilesIndex, validate_file_transfer_metadata};
+use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 
 const MAX_COMPLETE_ROUNDS: usize = 2;
 const MAX_IN_FLIGHT_CHUNKS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSendOutcome {
+    Pushed,
+    PullAccepted,
+}
 
 pub struct FilePushService {
     client: PushClientApi,
@@ -41,7 +47,7 @@ impl FilePushService {
         paste: PasteData,
         peer: &str,
         address: &HostAndPort,
-    ) -> ClientApiResult<()> {
+    ) -> ClientApiResult<FileSendOutcome> {
         if !paste.is_file_type() {
             return Err(ClientApiError::with_code(
                 Code::PUSH_NOT_FILE_TYPE,
@@ -50,7 +56,27 @@ impl FilePushService {
         }
         let total_size = validate_file_transfer_metadata(&paste)
             .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
-        let session = self.client.prepare_push(&paste, peer, address).await?;
+        let session = match self.client.prepare_push(&paste, peer, address).await {
+            Ok(session) => session,
+            Err(error)
+                if error.error_code().is_some_and(|code| {
+                    code == Code::NOT_FOUND_API.code() || code == Code::PUSH_SESSION_REJECTED.code()
+                }) =>
+            {
+                // Verify that the sender can serve the same source through /pull/file.
+                let paths = self.paths.clone();
+                let source = paste.clone();
+                tokio::task::spawn_blocking(move || {
+                    FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)
+                })
+                .await
+                .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?
+                .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?;
+                self.client.notify_file_pull(&paste, peer, address).await?;
+                return Ok(FileSendOutcome::PullAccepted);
+            }
+            Err(error) => return Err(error),
+        };
         validate_prepare(&session)?;
 
         let paths = self.paths.clone();
@@ -79,7 +105,7 @@ impl FilePushService {
                 .missing_chunks;
             validate_missing_chunks(&pending, session.chunk_count)?;
             if pending.is_empty() {
-                return Ok(());
+                return Ok(FileSendOutcome::Pushed);
             }
         }
         Err(ClientApiError::with_code(
@@ -253,6 +279,75 @@ mod tests {
             // Icon upload is deferred.
             need_icon: true,
         }
+    }
+
+    #[tokio::test]
+    async fn only_explicit_prepare_refusals_fall_back_to_a_pull_notification() {
+        let (_dir, paths, paste) = source();
+        let service = service(paths, Duration::from_millis(100));
+        for code in [
+            Code::NOT_FOUND_API,
+            Code::PUSH_SESSION_REJECTED,
+            Code::DECRYPT_FAIL,
+            Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER,
+        ] {
+            let notifications = Arc::new(AtomicUsize::new(0));
+            let count = notifications.clone();
+            let server = serve(Router::new().route(
+                "/sync/paste",
+                post(move |request: Request| {
+                    let count = count.clone();
+                    async move {
+                        if request.headers().contains_key(headers::SYNC_MODE) {
+                            return fail_response(code);
+                        }
+                        let body = to_bytes(request.into_body(), 4096).await.unwrap();
+                        assert_eq!(serde_json::from_slice::<PasteData>(&body).unwrap().id, 12);
+                        count.fetch_add(1, Ordering::Relaxed);
+                        success_response()
+                    }
+                }),
+            ))
+            .await;
+            let result = service
+                .push_files(
+                    paste.clone(),
+                    "receiver",
+                    &HostAndPort::new(LOOPBACK, server.port),
+                )
+                .await;
+            if matches!(code, Code::NOT_FOUND_API | Code::PUSH_SESSION_REJECTED) {
+                assert_eq!(result, Ok(FileSendOutcome::PullAccepted));
+                assert_eq!(notifications.load(Ordering::Relaxed), 1);
+            } else {
+                assert_eq!(result.unwrap_err().error_code(), Some(code.code()));
+                assert_eq!(notifications.load(Ordering::Relaxed), 0);
+            }
+        }
+        let state = Arc::new(AtomicUsize::new(0));
+        let calls = state.clone();
+        let server = serve(
+            Router::new()
+                .route(
+                    "/sync/paste",
+                    post(move |request: Request| {
+                        assert!(request.headers().contains_key(headers::SYNC_MODE));
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async { Json(session()) }
+                    }),
+                )
+                .route(
+                    FILE_PUSH_PATH,
+                    post(|| async { fail_response(Code::PUSH_SESSION_REJECTED) }),
+                ),
+        )
+        .await;
+        let error = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, server.port))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), Some(Code::PUSH_SESSION_REJECTED.code()));
+        assert_eq!(state.load(Ordering::Relaxed), 1);
     }
 
     fn routes(

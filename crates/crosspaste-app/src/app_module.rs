@@ -39,7 +39,7 @@ use crate::pairing::system_clock;
 use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
-use crate::sync::file_push_service::FilePushService;
+use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::paste_sync_service::{PasteSyncService, Relay};
@@ -63,6 +63,7 @@ pub struct AppModule {
     file_push_service: FilePushService,
     discovery: Option<MdnsDiscovery>,
     paste_pull_trigger: PastePullTrigger,
+    paste_pull_service: Arc<PastePullService>,
     push_sessions: Arc<PushSessionManager>,
     ws_sessions: Arc<WsSessionManager>,
     paste_sync: Arc<PasteSyncService>,
@@ -179,7 +180,7 @@ impl AppModule {
         ));
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
-            paste_pull_service,
+            paste_pull_service.clone(),
             bootstrap.config.enable_auto_paste_pull,
         );
 
@@ -220,7 +221,8 @@ impl AppModule {
                 bootstrap.config.max_non_file_paste_size,
                 push_sessions.clone(),
             )
-            .with_paste_sync(paste_sync.clone()),
+            .with_paste_sync(paste_sync.clone())
+            .with_file_pull(paste_pull_service.clone()),
         );
         let sync_routing = Arc::new(SyncRouting {
             app_info,
@@ -252,6 +254,7 @@ impl AppModule {
             file_push_service,
             discovery,
             paste_pull_trigger,
+            paste_pull_service,
             push_sessions,
             ws_sessions,
             paste_sync,
@@ -269,7 +272,11 @@ impl AppModule {
     }
 
     /// Explicitly send an existing local file or image paste to one connected peer.
-    pub async fn send_file_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
+    pub async fn send_file_paste(
+        &self,
+        paste_id: i64,
+        peer: &str,
+    ) -> ClientApiResult<FileSendOutcome> {
         let dao = self.paste_dao.clone();
         let peer_dao = self.sync_runtime_info_dao.clone();
         let peer_id = peer.to_owned();
@@ -388,6 +395,7 @@ impl AppModule {
             discovery.stop().await;
         }
         self.paste_server.stop().await;
+        self.paste_pull_service.stop_live_downloads().await;
         if let Some((stop, task)) = self.push_sweep.take() {
             let _ = stop.send(());
             let _ = task.await;
