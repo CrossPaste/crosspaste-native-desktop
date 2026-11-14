@@ -62,7 +62,7 @@ impl PastePullService {
         let peer = paste.app_instance_id.clone();
         let remote_id = paste.id;
         if remote_id <= 0 {
-            // Kotlin treats HTTP 422 as a successful delivery.
+            // Return HTTP 400 so Kotlin reports the failure. Kotlin treats 422 as success.
             tracing::warn!(%peer, remote_id, "Live file pull requires a positive sender paste ID");
             return Err(Code::SYNC_PASTE_ERROR);
         }
@@ -88,6 +88,22 @@ impl PastePullService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Code::SYNC_PASTE_ERROR)?;
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive {
+            return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+        }
+        let (Some(host), Some(port)) = (
+            info.connect_host_address.filter(|host| !host.is_empty()),
+            u16::try_from(info.port).ok().filter(|&port| port != 0),
+        ) else {
+            tracing::warn!(%peer, remote_id, "Live file pull has no usable peer endpoint");
+            return Err(Code::SYNC_PASTE_ERROR);
+        };
+        if info.connect_state != sync_state::CONNECTED {
+            tracing::warn!(%peer, remote_id, "Live file pull peer is disconnected");
+            return Err(Code::SYNC_PASTE_ERROR);
+        }
+        let address = HostAndPort::new(host, port);
         let Some(claimed) = self.file_pull.claim_live(paste).await? else {
             return Ok(());
         };
@@ -102,25 +118,7 @@ impl PastePullService {
         let client = self.pull_client.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            if handler.get_connect_host_address().await.is_none() {
-                tracing::warn!(%peer, remote_id, "Live file pull has no peer address");
-                return;
-            }
-            let info = handler.current_sync_runtime_info();
-            let (Some(host), Some(port)) = (
-                info.connect_host_address,
-                u16::try_from(info.port).ok().filter(|&port| port != 0),
-            ) else {
-                tracing::warn!(%peer, remote_id, "Live file pull has no usable peer endpoint");
-                return;
-            };
-            if !info.allow_receive || info.connect_state != sync_state::CONNECTED {
-                return;
-            }
-            if let Err(error) = service
-                .download_claimed(&client, &HostAndPort::new(host, port), claimed)
-                .await
-            {
+            if let Err(error) = service.download_claimed(&client, &address, claimed).await {
                 tracing::warn!(%peer, remote_id, %error, "Live file pull failed");
             }
         });

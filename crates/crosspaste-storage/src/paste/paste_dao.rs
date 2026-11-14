@@ -292,7 +292,7 @@ VALUES (?, ?)",
             .map(|result| matches!(result, FileReceivePrepare::Prepared { .. }))
     }
 
-    /// A live notification can establish the pending receipt before any history pull.
+    /// A live notification can request any positive sender ID, even below the history cursor.
     pub fn prepare_live_file_pull(&self, paste: &mut PasteData) -> Result<FileReceivePrepare> {
         self.prepare_file_receive(paste, FileReceiveMode::LivePull)
     }
@@ -321,8 +321,10 @@ VALUES (?, ?)",
         if matches!(pending, Some(Some(_))) {
             return Ok(FileReceivePrepare::AlreadyReceiving);
         }
-        let receipt_bound =
-            remote_id > 0 && (pending.is_some() || remote_id > remote_paste_cursor(&tx, &peer)?);
+        let receipt_bound = remote_id > 0
+            && (mode == FileReceiveMode::LivePull
+                || pending.is_some()
+                || remote_id > remote_paste_cursor(&tx, &peer)?);
         if (mode == FileReceiveMode::Pull && pending.is_none())
             || (mode == FileReceiveMode::LivePull && !receipt_bound)
         {

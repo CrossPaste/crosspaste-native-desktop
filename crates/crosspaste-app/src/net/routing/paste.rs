@@ -238,6 +238,9 @@ mod tests {
         use crosspaste_core::dto::pull::FILE_PULL_PATH;
         use tokio::sync::{Notify, Semaphore};
 
+        use crate::net::client_api::push::PushClientApi;
+        use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
+
         for secure in [false, true] {
             let desktop = Device::new("desktop");
             let sender = Device::new("sender");
@@ -346,7 +349,10 @@ mod tests {
                     )),
                 )
                 .await;
-            let client = PasteClient::new(sender.id().into(), sender.secure_store.clone());
+            let client = Arc::new(PasteClient::new(
+                sender.id().into(),
+                sender.secure_store.clone(),
+            ));
             let url = HostAndPort::new(LOOPBACK, server.port).url("sync/paste");
             let notify = |paste| {
                 client.post(
@@ -414,6 +420,9 @@ mod tests {
                     .unwrap();
                 paste
             };
+            let old_first = vec![23; CHUNK_SIZE - 1];
+            let old_tail = b"old tail across a chunk boundary";
+            let old = make_paste(&[("z-old.bin", &old_first), ("a-old.bin", old_tail)], false);
             let files = make_paste(&[("z.bin", &first), ("a.bin", tail)], false);
             let image = make_paste(&[("image.png", b"image")], true);
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
@@ -485,7 +494,6 @@ mod tests {
             );
             assert_eq!(fs::read(&paths[0]).unwrap(), first);
             assert_eq!(fs::read(&paths[1]).unwrap(), tail);
-            assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
             assert_eq!(notify(&image).await.unwrap().status, StatusCode::OK);
             wait_until(|| local.pull_after_id(sender.id()).unwrap() == Some(image.id)).await;
             let rows = local.get_paste_data_list(5).unwrap();
@@ -500,6 +508,76 @@ mod tests {
                 local.user_data_path_provider(),
             );
             assert_eq!(fs::read(&path[0]).unwrap(), b"image");
+
+            // Reject push preparation at the real route, then explicitly send an older
+            // file that the receiver never saw and whose ID is below its history cursor.
+            sessions.stop();
+            let push = PushClientApi::new(client.clone(), secure);
+            let receiver = HostAndPort::new(LOOPBACK, server.port);
+            assert_eq!(
+                push.prepare_push(&old, desktop.id(), &receiver)
+                    .await
+                    .unwrap_err()
+                    .error_code(),
+                Some(Code::PUSH_SESSION_REJECTED.code())
+            );
+            let send = FilePushService::new(
+                push,
+                Arc::new(UserDataPathProvider::new(remote_root.path().into())),
+            );
+            let old_hash = old.hash.clone();
+            assert!(old.id < image.id);
+            assert_eq!(
+                send.push_files(old, desktop.id(), &receiver).await,
+                Ok(FileSendOutcome::PullAccepted),
+            );
+            wait_until(|| {
+                local
+                    .get_paste_data_list(5)
+                    .unwrap()
+                    .iter()
+                    .any(|row| row.hash == old_hash && row.paste_state == paste_state::LOADED)
+            })
+            .await;
+            assert_eq!(local.pull_after_id(sender.id()).unwrap(), Some(image.id));
+            let rows = local.get_paste_data_list(5).unwrap();
+            assert_eq!(rows.len(), 4);
+            let received = rows.iter().find(|row| row.hash == old_hash).unwrap();
+            assert_eq!(received.paste_state, paste_state::LOADED);
+            let paths = get_file_paths(
+                received.paste_appear_item.as_ref().unwrap(),
+                local.user_data_path_provider(),
+            );
+            assert_eq!(fs::read(&paths[0]).unwrap(), old_first);
+            assert_eq!(fs::read(&paths[1]).unwrap(), old_tail);
+
+            drop(remote_server);
+            manager
+                .get_sync_handler(sender.id())
+                .unwrap()
+                .force_resolve();
+            wait_until(|| desktop.state_of(sender.id()) == sync_state::DISCONNECTED).await;
+            let disconnected = PasteData {
+                id: image.id + 1,
+                ..image.clone()
+            };
+            let response = notify(&disconnected).await.unwrap();
+            assert_eq!(response.status, StatusCode::BAD_REQUEST);
+            let failure: FailResponse = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(failure.error_code, Code::SYNC_PASTE_ERROR.code());
+            assert_eq!(local.get_paste_data_list(5).unwrap(), rows);
+            let receipt_exists: bool = desktop
+                .database
+                .connection()
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM PastePendingReceiveEntity
+                     WHERE appInstanceId = ? AND remotePasteId = ?)",
+                    (sender.id(), disconnected.id),
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!receipt_exists);
+
             let mut info = desktop.stored(sender.id());
             info.allow_receive = false;
             desktop.dao.update_allow_receive(&info).unwrap();
