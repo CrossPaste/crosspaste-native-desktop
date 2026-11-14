@@ -238,27 +238,44 @@ pub(super) async fn read_envelope(
 pub(super) struct EnvelopeWriter {
     header: Option<Message>,
     payload: Bytes,
+    chunk_size: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PayloadMode {
+    SingleFrame,
+    Chunked,
+    ExtensionSingleFrame,
+}
+
+impl PayloadMode {
+    pub(super) fn limit(self) -> usize {
+        match self {
+            Self::SingleFrame => FRAME_LIMIT,
+            Self::Chunked | Self::ExtensionSingleFrame => WS_MAX_PAYLOAD_SIZE as usize,
+        }
+    }
+
+    fn chunk_size(self) -> usize {
+        match self {
+            Self::Chunked => WS_PAYLOAD_CHUNK_SIZE as usize,
+            _ => self.limit(),
+        }
+    }
 }
 
 impl EnvelopeWriter {
     pub(super) fn new(
         mut header: WsEnvelopeHeader,
         payload: Vec<u8>,
-        peer_supports_chunks: bool,
+        mode: PayloadMode,
     ) -> Result<Self> {
-        let limit = if peer_supports_chunks {
-            WS_MAX_PAYLOAD_SIZE as usize
-        } else {
-            FRAME_LIMIT
-        };
-        if payload.len() > limit {
+        if payload.len() > mode.limit() {
             return Err(WsError::TooLarge);
         }
+        let chunk_size = mode.chunk_size();
         header.has_payload = !payload.is_empty();
-        header.payload_chunk_count = payload
-            .len()
-            .div_ceil(WS_PAYLOAD_CHUNK_SIZE as usize)
-            .max(1) as i32;
+        header.payload_chunk_count = payload.len().div_ceil(chunk_size).max(1) as i32;
         let text = serde_json::to_string(&header)?;
         if text.len() > FRAME_LIMIT {
             return Err(WsError::TooLarge);
@@ -266,12 +283,13 @@ impl EnvelopeWriter {
         Ok(Self {
             header: Some(Message::Text(text.into())),
             payload: Bytes::from(payload),
+            chunk_size,
         })
     }
 
     pub(super) async fn send_next(&mut self, socket: &mut impl Socket) -> Result<bool> {
         let frame = self.header.take().unwrap_or_else(|| {
-            let count = self.payload.len().min(WS_PAYLOAD_CHUNK_SIZE as usize);
+            let count = self.payload.len().min(self.chunk_size);
             Message::Binary(self.payload.split_to(count))
         });
         socket.send(frame).await?;
@@ -285,7 +303,12 @@ pub(super) async fn write_envelope(
     payload: Vec<u8>,
     peer_supports_chunks: bool,
 ) -> Result<()> {
-    let mut writer = EnvelopeWriter::new(header, payload, peer_supports_chunks)?;
+    let mode = if peer_supports_chunks {
+        PayloadMode::Chunked
+    } else {
+        PayloadMode::SingleFrame
+    };
+    let mut writer = EnvelopeWriter::new(header, payload, mode)?;
     while !writer.send_next(socket).await? {}
     Ok(())
 }

@@ -38,6 +38,7 @@ pub struct PasteSyncService {
     sessions: Arc<WsSessionManager>,
     config: PasteSyncConfig,
     encrypt: bool,
+    enable_relay: bool,
     max_non_file_bytes: i64,
     relay: mpsc::Sender<Relay>,
     receive_locks: Arc<StripedMutex>,
@@ -91,6 +92,7 @@ impl PasteSyncService {
                 sessions,
                 config: config.paste_sync.clone(),
                 encrypt: config.enable_encrypt_sync,
+                enable_relay: config.enable_clipboard_relay,
                 max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
                 relay,
                 receive_locks: Arc::default(),
@@ -120,6 +122,7 @@ impl PasteSyncService {
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let max_non_file_bytes = self.max_non_file_bytes;
+        let enable_relay = self.enable_relay;
         let relay = self.relay.clone();
         let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
@@ -132,10 +135,12 @@ impl PasteSyncService {
                 .as_ref()
                 .is_some_and(|receipt| lock(&recent).ids.contains(receipt))
             {
-                return match peers
-                    .get_sync_runtime_info(&source)
-                    .map_err(|_| Code::SYNC_PASTE_ERROR)?
-                {
+                let info =
+                    tokio::task::spawn_blocking(move || peers.get_sync_runtime_info(&source))
+                        .await
+                        .map_err(|_| Code::SYNC_PASTE_ERROR)?
+                        .map_err(|_| Code::SYNC_PASTE_ERROR)?;
+                return match info {
                     Some(info) if info.allow_receive => Ok(()),
                     Some(_) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
                     None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
@@ -145,7 +150,8 @@ impl PasteSyncService {
             if let Some(receipt) = receipt {
                 lock(&recent).insert(receipt);
             }
-            if let Some(local_paste_id) = local_id
+            if enable_relay
+                && let Some(local_paste_id) = local_id
                 && relay
                     .try_send(Relay {
                         local_paste_id,
@@ -174,6 +180,9 @@ impl PasteSyncService {
     }
 
     async fn relay(&self, relay: Relay) -> ClientApiResult<()> {
+        let Some(manager) = self.sync_manager.get().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let (paste, peers) = tokio::task::spawn_blocking(move || {
@@ -185,7 +194,7 @@ impl PasteSyncService {
         .await
         .map_err(storage_error)?
         .map_err(storage_error)?;
-        let Some(mut paste) = paste else {
+        let Some(paste) = paste else {
             return Ok(());
         };
         if !self.config.allows_paste(&paste) {
@@ -197,7 +206,6 @@ impl PasteSyncService {
         else {
             return Ok(());
         };
-        let manager = self.sync_manager.get().and_then(Weak::upgrade);
         let targets = peers
             .iter()
             .filter(|peer| {
@@ -206,13 +214,11 @@ impl PasteSyncService {
                     && !relay.seen.contains(&peer.app_instance_id)
                     && peer.allow_send
                     && peer.connect_state == sync_state::CONNECTED
-                    && manager.as_ref().is_none_or(|manager| {
-                        manager
-                            .get_sync_handler(&peer.app_instance_id)
-                            .is_some_and(|handler| {
-                                handler.current_version_relation() == VersionRelation::EqualTo
-                            })
-                    })
+                    && manager
+                        .get_sync_handler(&peer.app_instance_id)
+                        .is_some_and(|handler| {
+                            handler.current_version_relation() == VersionRelation::EqualTo
+                        })
                     && can_relay_to(source, peer)
             })
             .cloned()
@@ -225,7 +231,6 @@ impl PasteSyncService {
             return Ok(());
         }
         let seen: Vec<_> = seen.into_iter().collect();
-        paste.app_instance_id.clone_from(&self.local_id);
         let send = targets.into_iter().map(|peer| {
             let paste = &paste;
             let seen = &seen;
@@ -287,9 +292,8 @@ impl PasteSyncService {
             return Err(fail(Code::CANT_GET_SYNC_ADDRESS));
         }
         let id = &peer.app_instance_id;
-        if !peer.platform.is_extension()
-            && let Some(address) = http_address(peer)
-        {
+        let is_extension = peer.platform.is_extension();
+        if !is_extension && let Some(address) = http_address(peer) {
             let mut headers = HeaderMap::new();
             if let Ok(value) = HeaderValue::from_str(&seen.join(",")) {
                 headers.insert(RELAY_SEEN_HEADER, value);
@@ -316,13 +320,13 @@ impl PasteSyncService {
             }
             return request_unit(response);
         }
-        let seen = if peer.platform.is_extension() {
+        let seen = if is_extension {
             Vec::new()
         } else {
             seen.to_vec()
         };
         self.sessions
-            .send_paste(id, paste, seen, self.encrypt)
+            .send_paste(id, paste, seen, self.encrypt, is_extension)
             .await
     }
 }

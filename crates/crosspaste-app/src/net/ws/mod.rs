@@ -8,7 +8,7 @@ mod session_manager;
 #[cfg(test)]
 mod tests;
 
-pub use session_manager::WsSessionManager;
+pub use session_manager::{SessionChange, WsSessionManager};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -302,7 +302,7 @@ impl WsClientConnector {
                 _ = tokio::task::yield_now(), if sending.is_some() => None,
                 command = commands.recv(), if sending.is_none() => {
                     let Some(command) = command else { return Ok(()); };
-                    sending = pending.prepare(&mut auth, command, capabilities).await?;
+                    sending = pending.prepare(&mut auth, command).await?;
                     continue;
                 }
             };
@@ -319,7 +319,10 @@ impl WsClientConnector {
                             .await?
                     {
                         if responses.len() >= OUTGOING_CAPACITY {
-                            return Err(WsError::Policy("too many queued WebSocket responses"));
+                            // The sender can retry after a missing reply. Keep the session
+                            // and its in-flight paste intact.
+                            responses.pop_front();
+                            tracing::debug!(peer, "Dropped oldest queued WebSocket response");
                         }
                         responses.push_back(response);
                     }

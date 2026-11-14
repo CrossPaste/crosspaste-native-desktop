@@ -12,7 +12,13 @@ use super::delivery::{OutgoingPaste, SessionCapabilities};
 pub struct WsSessionManager {
     state: Mutex<State>,
     finished: Notify,
-    changes: broadcast::Sender<String>,
+    changes: broadcast::Sender<SessionChange>,
+}
+
+#[derive(Clone)]
+pub enum SessionChange {
+    Opened(String),
+    Closed(String),
 }
 
 impl Default for WsSessionManager {
@@ -92,7 +98,7 @@ impl WsSessionManager {
         lock(&self.state).current.contains_key(peer)
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<String> {
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionChange> {
         self.changes.subscribe()
     }
 
@@ -113,7 +119,7 @@ impl WsSessionManager {
             }
         }
         if current.is_some() {
-            let _ = self.changes.send(peer.to_owned());
+            let _ = self.changes.send(SessionChange::Closed(peer.to_owned()));
         }
     }
 
@@ -150,7 +156,10 @@ impl Connection {
         {
             let _ = stop.send(());
         }
-        let _ = self.sessions.changes.send(self.peer.clone());
+        let _ = self
+            .sessions
+            .changes
+            .send(SessionChange::Opened(self.peer.clone()));
         true
     }
 }
@@ -164,7 +173,10 @@ impl Drop for Connection {
             .is_some_and(|session| session.id == self.id)
         {
             state.current.remove(&self.peer);
-            let _ = self.sessions.changes.send(self.peer.clone());
+            let _ = self
+                .sessions
+                .changes
+                .send(SessionChange::Closed(self.peer.clone()));
         }
         if state.outbound.get(&self.peer) == Some(&self.id) {
             state.outbound.remove(&self.peer);

@@ -555,6 +555,7 @@ fn text_paste(id: i64, value: &str) -> PasteData {
 fn paste_service(
     device: &Device,
     connector: &WsClientConnector,
+    enable_clipboard_relay: bool,
 ) -> (
     Arc<PasteSyncService>,
     Arc<crosspaste_storage::paste::SqlPasteDao>,
@@ -578,6 +579,7 @@ fn paste_service(
         connector.sessions.clone(),
         &crate::config::AppConfig {
             enable_encrypt_sync: true,
+            enable_clipboard_relay,
             ..Default::default()
         },
     );
@@ -632,8 +634,8 @@ async fn encrypted_multichunk_delivery_and_ack_in_both_directions() {
     b.know(&a, 0, Vec::new(), sync_state::CONNECTED, None);
     let a_ws = connector(&a);
     let b_ws = connector(&b);
-    let (a_service, a_dao, _a_relay) = paste_service(&a, &a_ws);
-    let (b_service, b_dao, _b_relay) = paste_service(&b, &b_ws);
+    let (a_service, a_dao, mut a_relay) = paste_service(&a, &a_ws, false);
+    let (b_service, b_dao, mut b_relay) = paste_service(&b, &b_ws, false);
     let a_ws = a_ws.with_paste_sync(a_service.clone());
     let b_ws = b_ws.with_paste_sync(b_service.clone());
     let server = serve(ws_routing(b_ws.clone())).await;
@@ -686,8 +688,85 @@ async fn encrypted_multichunk_delivery_and_ack_in_both_directions() {
         assert_eq!(stored.app_instance_id, peer);
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(receipt));
     }
+    assert!(matches!(
+        a_relay.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(matches!(
+        b_relay.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     a_ws.sessions.stop().await;
     b_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn extension_receives_a_large_paste_as_one_encrypted_frame() {
+    let mut extension = Device::new("extension");
+    extension.app_info.pairing_version = Some(2);
+    let server = Device::new("server");
+    extension.pair(&server);
+    server.know(&extension, 0, Vec::new(), sync_state::CONNECTED, None);
+    server.database.connection().execute(
+        "UPDATE SyncRuntimeInfoEntity SET platformName = 'ChromeExtension' WHERE appInstanceId = ?",
+        [extension.id()],
+    ).unwrap();
+    let server_ws = connector(&server);
+    let (service, dao, _) = paste_service(&server, &server_ws, false);
+    let listening = serve(ws_routing(
+        server_ws.clone().with_paste_sync(service.clone()),
+    ))
+    .await;
+    let mut socket = dial(
+        listening.port,
+        "appInstanceId=extension&targetAppInstanceId=server&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &connector(&extension), server.id()).await;
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+
+    let paste = PasteData {
+        app_instance_id: server.id().into(),
+        paste_state: crosspaste_core::paste::paste_state::LOADED,
+        ..text_paste(0, &"a".repeat(FRAME_LIMIT + 64))
+    };
+    let id = dao.create_paste_data(&paste, None).unwrap();
+    let error = server_ws
+        .sessions
+        .send_paste(extension.id(), &paste, Vec::new(), true, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::net::client_api::ClientApiError::Failure(fail) if fail.error_code == Code::SYNC_PASTE_ERROR.code())
+    );
+
+    let read = async {
+        let Some(Message::Text(header)) = socket.receive().await.unwrap() else {
+            panic!("expected paste envelope header");
+        };
+        let header: WsEnvelopeHeader = serde_json::from_str(&header).unwrap();
+        assert_eq!(header.kind, message_type::PASTE_PUSH);
+        assert_eq!(header.payload_chunk_count, 1);
+        assert!(header.encrypted);
+        assert!(header.request_id.is_none());
+        let Some(Message::Binary(payload)) = socket.receive().await.unwrap() else {
+            panic!("expected a single paste payload frame");
+        };
+        assert!(payload.len() > FRAME_LIMIT);
+        assert!(auth.verify(&header, &payload));
+        let body = auth.shared_processor().decrypt(&payload).unwrap();
+        let delivered: PasteData = serde_json::from_slice(&body).unwrap();
+        assert_eq!(delivered.id, id);
+        assert_eq!(delivered.hash, paste.hash);
+    };
+    let (sent, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(service.send_local(id, extension.id()), read)
+    })
+    .await
+    .unwrap();
+    sent.unwrap();
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+    server_ws.sessions.stop().await;
 }
 
 #[tokio::test]
@@ -697,7 +776,7 @@ async fn ack_tracks_commits_permissions_legacy_delivery_and_retries() {
     client.pair(&server);
     server.know(&client, 0, Vec::new(), sync_state::CONNECTED, None);
     let server_ws = connector(&server);
-    let (service, dao, mut relays) = paste_service(&server, &server_ws);
+    let (service, dao, mut relays) = paste_service(&server, &server_ws, true);
     let listening = serve(ws_routing(server_ws.clone().with_paste_sync(service))).await;
     let mut socket = dial(
         listening.port,
@@ -833,6 +912,7 @@ async fn acknowledgements_cannot_cross_sessions_and_expire_without_a_reply() {
         &paste,
         Vec::new(),
         false,
+        false,
         Duration::from_millis(250),
     );
     let spoof = async {
@@ -855,8 +935,11 @@ async fn acknowledgements_cannot_cross_sessions_and_expire_without_a_reply() {
 }
 
 #[tokio::test]
-async fn three_devices_relay_only_new_live_pastes_to_unseen_peers() {
+async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::net::routing::paste::{PasteRouting, paste_routing};
+    use crate::net::sync_api::{VERSION, VersionRelation};
     use crate::sync::push_session_manager::PushSessionManager;
     use crosspaste_storage::path::UserDataPathProvider;
 
@@ -873,7 +956,7 @@ async fn three_devices_relay_only_new_live_pastes_to_unseen_peers() {
     c.know(&b, 0, Vec::new(), sync_state::DISCONNECTED, None);
 
     let c_ws = connector(&c);
-    let (c_service, c_dao, mut c_relays) = paste_service(&c, &c_ws);
+    let (c_service, c_dao, mut c_relays) = paste_service(&c, &c_ws, true);
     let manager = c.sync_manager();
     manager.start();
     wait_until(|| manager.get_sync_handler(b.id()).is_some()).await;
@@ -895,9 +978,57 @@ async fn three_devices_relay_only_new_live_pastes_to_unseen_peers() {
         sync_state::CONNECTED,
         Some(LOOPBACK),
     );
+    let incompatible = Device::new("incompatible");
+    let incompatible_attempts = Arc::new(AtomicUsize::new(0));
+    let wrong_version = || async { (VERSION + 1).to_string() };
+    let incompatible_server = serve(
+        Router::new()
+            .route("/sync/heartbeat", get(wrong_version))
+            .route(
+                "/sync/heartbeat/syncInfo",
+                axum::routing::post(wrong_version),
+            )
+            .route(
+                "/sync/paste",
+                axum::routing::post({
+                    let attempts = incompatible_attempts.clone();
+                    move || async move {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            ),
+    )
+    .await;
+    b.pair(&incompatible);
+    b.know(
+        &incompatible,
+        incompatible_server.port,
+        vec![host(LOOPBACK, 0)],
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    // Keep the persisted state connected to isolate the handler's version check.
+    b.database.connection().execute_batch(
+        "CREATE TRIGGER keep_test_peer_connected BEFORE UPDATE OF connectState ON SyncRuntimeInfoEntity
+         WHEN OLD.appInstanceId = 'incompatible' BEGIN SELECT RAISE(IGNORE); END;"
+    ).unwrap();
 
     let b_ws = connector(&b);
-    let (service, b_dao, relays) = paste_service(&b, &b_ws);
+    let (service, b_dao, relays) = paste_service(&b, &b_ws, true);
+    let relay_manager = b.sync_manager();
+    service.attach_sync_manager(&relay_manager);
+    relay_manager.start();
+    wait_until(|| {
+        relay_manager.get_sync_handler(c.id()).is_some()
+            && relay_manager
+                .get_sync_handler(incompatible.id())
+                .is_some_and(|handler| {
+                    handler.current_version_relation() == VersionRelation::LowerThan
+                })
+    })
+    .await;
+    assert_eq!(b.state_of(incompatible.id()), sync_state::CONNECTED);
     let relaying = tokio::spawn({
         let service = service.clone();
         async move { service.run_relays(relays).await }
@@ -964,9 +1095,11 @@ async fn three_devices_relay_only_new_live_pastes_to_unseen_peers() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].hash, fresh.hash);
     assert_eq!(rows[0].app_instance_id, b.id());
+    assert_eq!(incompatible_attempts.load(Ordering::SeqCst), 0);
     assert_eq!(b_dao.get_paste_data_list(10).unwrap().len(), 3);
     relaying.abort();
     b_ws.sessions.stop().await;
+    relay_manager.stop();
     manager.stop();
 }
 

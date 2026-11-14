@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use crosspaste_core::exception::StandardErrorCode as Code;
-use crosspaste_core::net::ws::{WS_MAX_PAYLOAD_SIZE, WsEnvelopeHeader, capability, message_type};
+use crosspaste_core::net::ws::{WsEnvelopeHeader, capability, message_type};
 use crosspaste_core::paste::PasteData;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -12,7 +12,7 @@ use tokio::time::timeout;
 use crate::app_info_factory::PAIRING_VERSION;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
 
-use super::frames::{EnvelopeWriter, FRAME_LIMIT, Socket};
+use super::frames::{EnvelopeWriter, PayloadMode, Socket};
 use super::{WsSessionManager, authentication::WsAuthenticationContext};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,6 +38,7 @@ impl SessionCapabilities {
 pub(super) struct OutgoingPaste {
     pub(super) header: WsEnvelopeHeader,
     pub(super) payload: Vec<u8>,
+    mode: PayloadMode,
     pub(super) response: oneshot::Sender<ClientApiResult<()>>,
 }
 
@@ -48,8 +49,9 @@ impl WsSessionManager {
         paste: &PasteData,
         seen: Vec<String>,
         encrypt: bool,
+        is_extension: bool,
     ) -> ClientApiResult<()> {
-        self.send_paste_with_timeout(peer, paste, seen, encrypt, ACK_TIMEOUT)
+        self.send_paste_with_timeout(peer, paste, seen, encrypt, is_extension, ACK_TIMEOUT)
             .await
     }
 
@@ -59,6 +61,7 @@ impl WsSessionManager {
         paste: &PasteData,
         seen: Vec<String>,
         encrypt: bool,
+        is_extension: bool,
         deadline: Duration,
     ) -> ClientApiResult<()> {
         let unavailable = || ClientApiError::ConnectionRefused;
@@ -69,10 +72,14 @@ impl WsSessionManager {
         if session.capabilities.paste_ack {
             header.request_id = Some(uuid::Uuid::new_v4().to_string());
         }
-        let limit = if session.capabilities.chunks {
-            WS_MAX_PAYLOAD_SIZE as usize
+        let mode = if session.capabilities.chunks {
+            PayloadMode::Chunked
+        } else if is_extension {
+            // The browser supports large outgoing frames from us without negotiating chunks.
+            // Tungstenite's frame and message limits apply only to incoming frames.
+            PayloadMode::ExtensionSingleFrame
         } else {
-            FRAME_LIMIT
+            PayloadMode::SingleFrame
         };
         let (response, received) = oneshot::channel();
         timeout(deadline, async {
@@ -89,7 +96,7 @@ impl WsSessionManager {
             } else {
                 payload.len()
             };
-            if wire_size > limit {
+            if wire_size > mode.limit() {
                 return Err(ClientApiError::with_code(
                     Code::SYNC_PASTE_ERROR,
                     "Paste exceeds the peer's WebSocket payload limit",
@@ -98,6 +105,7 @@ impl WsSessionManager {
             slot.send(OutgoingPaste {
                 header,
                 payload,
+                mode,
                 response,
             });
             received.await.map_err(|_| unavailable())?
@@ -115,7 +123,6 @@ impl PendingRequests {
         &mut self,
         auth: &mut WsAuthenticationContext,
         mut command: OutgoingPaste,
-        capabilities: SessionCapabilities,
     ) -> super::Result<Option<SendingPaste>> {
         if command.response.is_closed() {
             return Ok(None);
@@ -139,7 +146,7 @@ impl PendingRequests {
         if !auth.sign(&mut command.header, &command.payload) {
             return Err(super::WsError::Policy("WebSocket sequence exhausted"));
         }
-        let writer = EnvelopeWriter::new(command.header, command.payload, capabilities.chunks)?;
+        let writer = EnvelopeWriter::new(command.header, command.payload, command.mode)?;
         // Track before writing the last frame. A full-duplex peer can answer as soon
         // as the transport accepts it.
         let response = if let Some(id) = request_id {

@@ -77,21 +77,32 @@ impl SyncManager {
         });
         let manager = self.clone();
         let watcher = tokio::spawn(async move { manager.collect_sync_runtime_infos().await });
-        let mut session_changes = self.sync_resolver.ws_sessions().subscribe();
+        let sessions = self.sync_resolver.ws_sessions().clone();
+        let mut session_changes = sessions.subscribe();
         let manager = self.clone();
         let sessions = tokio::spawn(async move {
+            use crate::net::ws::SessionChange;
             use tokio::sync::broadcast::error::RecvError;
 
             loop {
                 match session_changes.recv().await {
-                    Ok(peer) => {
+                    Ok(SessionChange::Opened(peer)) => {
                         if let Some(handler) = manager.get_sync_handler(&peer) {
                             handler.fast_reconnect();
                         }
                     }
+                    Ok(SessionChange::Closed(peer)) => {
+                        if let Some(handler) = manager.get_sync_handler(&peer) {
+                            handler.force_resolve();
+                        }
+                    }
                     Err(RecvError::Lagged(_)) => {
-                        for handler in manager.get_sync_handlers().values() {
-                            handler.fast_reconnect();
+                        for (peer, handler) in manager.get_sync_handlers() {
+                            if sessions.is_connected(&peer) {
+                                handler.fast_reconnect();
+                            } else {
+                                handler.force_resolve();
+                            }
                         }
                     }
                     Err(RecvError::Closed) => break,
