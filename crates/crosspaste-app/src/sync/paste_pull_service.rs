@@ -13,6 +13,8 @@ use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
 use crate::striped_mutex::StripedMutex;
+use crate::sync::file_pull_service::FilePullService;
+use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
 use crate::sync::sync_manager::SyncManager;
 
@@ -21,6 +23,7 @@ const MAX_PULL_BATCH_LIMIT: usize = 50;
 pub struct PastePullService {
     paste_dao: Arc<SqlPasteDao>,
     pull_client: PullClientApi,
+    file_pull: FilePullService,
     sync_manager: Arc<SyncManager>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
@@ -36,6 +39,7 @@ impl PastePullService {
         max_non_file_paste_size: i64,
     ) -> Self {
         Self {
+            file_pull: FilePullService::new(paste_dao.clone()),
             paste_dao,
             pull_client,
             sync_manager,
@@ -46,7 +50,7 @@ impl PastePullService {
     }
 
     pub async fn pull_device(&self, peer: &str) {
-        let guard = self.pull_mutex.lock_owned(peer).await;
+        let guard = Arc::new(self.pull_mutex.lock_owned(peer).await);
         let Some(handler) = self.sync_manager.get_sync_handler(peer) else {
             return;
         };
@@ -115,7 +119,7 @@ impl PastePullService {
             self.legacy_peers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .insert(peer.to_owned(), endpoint);
+                .insert(peer.to_owned(), endpoint.clone());
         }
         let mut pastes = match result {
             Ok(pastes) => pastes,
@@ -133,16 +137,33 @@ impl PastePullService {
         let dao = self.paste_dao.clone();
         let peer_id = peer.to_owned();
         let max_bytes = self.max_non_file_paste_bytes;
-        match tokio::task::spawn_blocking(move || {
+        let batch_guard = guard.clone();
+        let downloads = match tokio::task::spawn_blocking(move || {
             // A blocking SQLite operation can finish after its async worker is cancelled.
-            let _guard = guard;
+            let _guard = batch_guard;
             receive_batch(&dao, &peer_id, pastes, max_bytes)
         })
         .await
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!("Failed to store the pull batch from {peer}: {error}"),
-            Err(error) => tracing::warn!("Pull receive worker for {peer} failed: {error}"),
+            Ok(Ok(downloads)) => downloads,
+            Ok(Err(error)) => {
+                tracing::warn!("Failed to store the pull batch from {peer}: {error}");
+                return;
+            }
+            Err(error) => {
+                tracing::warn!("Pull receive worker for {peer} failed: {error}");
+                return;
+            }
+        };
+        for paste in downloads {
+            let id = paste.id;
+            if let Err(error) = self
+                .file_pull
+                .download(&self.pull_client, &endpoint.1, paste, guard.clone())
+                .await
+            {
+                tracing::warn!(peer, id, %error, "Failed to download file paste from history");
+            }
         }
     }
 }
@@ -156,36 +177,52 @@ fn receive_batch(
     peer: &str,
     mut pastes: Vec<PasteData>,
     max_non_file_bytes: i64,
-) -> Result<(), crosspaste_storage::Error> {
+) -> Result<Vec<PasteData>, crosspaste_storage::Error> {
     let ids: Vec<_> = pastes.iter().map(|paste| paste.id).collect();
     let selected = dao.reserve_pull_receipts(peer, &ids)?;
     pastes.retain(|paste| selected.contains(&paste.id));
     // Keep the order of the remote IDs in local history, independent of the peer's clock.
     let first_time = now_epoch_millis() - pastes.len() as i64 + 1;
+    let mut downloads = Vec::new();
     for (index, mut paste) in pastes.into_iter().enumerate() {
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
         let disposition = classify(&paste, max_non_file_bytes);
         if disposition == PasteDisposition::NeedsDownload {
-            // The pending ID keeps the item eligible once file downloads are supported.
+            // HTTP file pull serves only file and image pastes. Leave mixed records pending.
+            if !paste.is_file_type() {
+                continue;
+            }
+            match validate_file_transfer_metadata(&paste) {
+                Ok(_) => downloads.push(paste),
+                Err(error) => {
+                    tracing::debug!(peer, id = paste.id, %error, "Discarding invalid file pull metadata");
+                    dao.complete_pull_receipt(&paste, false)?;
+                }
+            }
             continue;
         }
         dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
     }
-    Ok(())
+    Ok(downloads)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
 
-    use axum::Router;
+    use axum::body::Body;
     use axum::http::{StatusCode, Uri};
     use axum::response::IntoResponse;
-    use axum::routing::get;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::Database;
+    use crosspaste_storage::paste::files::{file_receive_directories, get_file_paths};
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
@@ -194,14 +231,24 @@ mod tests {
     use crate::net::paste_client::PasteClient;
     use crate::net::response::{fail_response, success_json};
     use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::sync::files_index::{CHUNK_SIZE, FilesIndex};
     use crate::sync::paste_pull_trigger::PastePullTrigger;
+    use crate::sync::push_session_manager::PushSessionManager;
     use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
 
     fn paste_dao(device: &Device, database: Arc<Database>) -> Arc<SqlPasteDao> {
+        paste_dao_at(device, database, std::path::Path::new("unused"))
+    }
+
+    fn paste_dao_at(
+        device: &Device,
+        database: Arc<Database>,
+        root: &std::path::Path,
+    ) -> Arc<SqlPasteDao> {
         Arc::new(SqlPasteDao::new(
             device.app_info.clone(),
             database,
-            Arc::new(UserDataPathProvider::new("unused".into())),
+            Arc::new(UserDataPathProvider::new(root.into())),
         ))
     }
 
@@ -245,6 +292,89 @@ mod tests {
             paste_type: paste_type.code,
             paste_appear_item: Some(item),
             ..PasteData::default()
+        }
+    }
+
+    fn source_paste(
+        owner: &str,
+        id: i64,
+        root: &std::path::Path,
+        entries: &[(&str, &[u8])],
+        image: bool,
+    ) -> PasteData {
+        let paths = entries
+            .iter()
+            .map(|(name, bytes)| {
+                fs::write(root.join(name), bytes).unwrap();
+                (*name).to_owned()
+            })
+            .collect();
+        let files = create::files(
+            Vec::new(),
+            Some(root.to_str().unwrap().into()),
+            paths,
+            entries
+                .iter()
+                .map(|(name, bytes)| {
+                    (
+                        (*name).into(),
+                        FileInfoTree::File {
+                            size: bytes.len() as i64,
+                            hash: (*name).into(),
+                        },
+                    )
+                })
+                .collect(),
+            None,
+        );
+        PasteData {
+            id,
+            app_instance_id: owner.into(),
+            paste_type: if image {
+                PasteType::IMAGE
+            } else {
+                PasteType::FILE
+            }
+            .code,
+            paste_state: paste_state::LOADED,
+            size: files.size,
+            hash: files.hash.clone(),
+            paste_appear_item: Some(if image {
+                PasteItem::Images(files)
+            } else {
+                PasteItem::Files(files)
+            }),
+            ..PasteData::default()
+        }
+    }
+
+    async fn connect_to(receiver: &Device, peer: &Device, port: u16, manager: &Arc<SyncManager>) {
+        receiver.know(
+            peer,
+            port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler(peer.id()).is_some_and(|handler| {
+                handler.current_version_relation() == VersionRelation::EqualTo
+                    && handler.current_sync_runtime_info().connect_state == sync_state::CONNECTED
+            })
+        })
+        .await;
+    }
+
+    fn assert_landed(dao: &SqlPasteDao, paste: &PasteData, expected: &[&[u8]]) {
+        assert_eq!(paste.paste_state, paste_state::LOADED);
+        assert!(paste.remote);
+        let item = paste.paste_appear_item.as_ref().unwrap();
+        let paths = get_file_paths(item, dao.user_data_path_provider());
+        assert_eq!(paths.len(), expected.len());
+        for (path, bytes) in paths.into_iter().zip(expected) {
+            assert!(path.to_string_lossy().contains(".crosspaste-pull"));
+            assert_eq!(fs::read(path).unwrap(), *bytes);
         }
     }
 
@@ -641,25 +771,368 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         }
         let mut mixed = text(peer, 12);
         mixed.paste_collection.paste_items.push(invalid_attachment);
-        receive_batch(
+        let mut traversal = file_paste(13, false);
+        let Some(PasteItem::Files(files)) = &mut traversal.paste_appear_item else {
+            unreachable!()
+        };
+        files.relative_path_list[0] = "..".into();
+        files.file_info_tree_map = [(
+            "..".into(),
+            FileInfoTree::File {
+                size: 3,
+                hash: "hash".into(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let downloads = receive_batch(
             &dao,
             peer,
             vec![
                 invalid_file,
                 invalid_image,
                 mixed,
-                file_paste(13, false),
+                traversal,
                 file_paste(14, true),
             ],
             i64::MAX,
         )
         .unwrap();
-        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(12));
+        assert_eq!(
+            downloads.iter().map(|paste| paste.id).collect::<Vec<_>>(),
+            [14]
+        );
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
         assert_eq!(
             dao.reserve_pull_receipts(peer, &[10, 11, 12, 13, 14])
                 .unwrap(),
-            [13, 14]
+            [14]
         );
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_downloads_real_file_and_image_chunks_over_plain_and_secure_http() {
+        for secure in [false, true] {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.pair(&phone);
+            let source_root = tempfile::tempdir().unwrap();
+            let target_root = tempfile::tempdir().unwrap();
+            let remote = paste_dao_at(&phone, phone.database.clone(), source_root.path());
+            let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
+            let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
+            let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
+            let files = source_paste(
+                phone.id(),
+                0,
+                source_root.path(),
+                &[("z.bin", &first), ("a.bin", &tail)],
+                false,
+            );
+            let image = source_paste(
+                phone.id(),
+                0,
+                source_root.path(),
+                &[("image.png", b"image data")],
+                true,
+            );
+            let file_id = remote.create_paste_data(&files, None).unwrap();
+            let image_id = remote.create_paste_data(&image, None).unwrap();
+            assert!(file_id < image_id);
+            let phone_manager = phone.sync_manager();
+            phone.know(&desktop, 1, Vec::new(), sync_state::DISCONNECTED, None);
+            phone_manager.start();
+            wait_until(|| phone_manager.get_sync_handler(desktop.id()).is_some()).await;
+            let server = phone
+                .serve_routes(
+                    phone_manager.clone(),
+                    pull_routing(Arc::new(PullRouting::new(
+                        phone.id().into(),
+                        remote,
+                        phone_manager.clone(),
+                        PasteSyncConfig::default(),
+                    ))),
+                )
+                .await;
+            let manager = desktop.sync_manager();
+            connect_to(&desktop, &phone, server.port, &manager).await;
+            let pull = service(&desktop, local.clone(), manager.clone(), secure);
+            for _ in 0..2 {
+                pull.pull_device(phone.id()).await;
+                assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(image_id));
+                assert!(
+                    local
+                        .reserve_pull_receipts(phone.id(), &[file_id, image_id])
+                        .unwrap()
+                        .is_empty()
+                );
+                let rows = local.get_paste_data_list(10).unwrap();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].paste_type(), PasteType::IMAGE);
+                assert_landed(&local, &rows[0], &[b"image data"]);
+                assert_landed(&local, &rows[1], &[&first, &tail]);
+            }
+            manager.stop();
+            phone_manager.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_downloads_and_failed_commit_leave_a_retryable_receipt() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        let target_root = tempfile::tempdir().unwrap();
+        let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
+        let metadata = file_paste(5, false);
+        let mode = Arc::new(AtomicUsize::new(0));
+        let chunk_started = Arc::new(Notify::new());
+        let id_queries = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route(
+                "/pull/pasteBatchById",
+                get({
+                    let id_queries = id_queries.clone();
+                    move || {
+                        id_queries.fetch_add(1, Ordering::Relaxed);
+                        let paste = metadata.clone();
+                        async move { success_json(vec![paste]) }
+                    }
+                }),
+            )
+            .route(
+                FILE_PULL_PATH,
+                post({
+                    let mode = mode.clone();
+                    let local = local.clone();
+                    let chunk_started = chunk_started.clone();
+                    move |Json(request): Json<PullFileRequest>| {
+                        let mode = mode.load(Ordering::Relaxed);
+                        let local = local.clone();
+                        let chunk_started = chunk_started.clone();
+                        async move {
+                            assert_eq!(
+                                request,
+                                PullFileRequest {
+                                    id: 5,
+                                    chunk_index: 0
+                                }
+                            );
+                            let body = match mode {
+                                0 => Body::from("12"),
+                                1 => Body::from("1234"),
+                                2 => Body::from_stream(futures_util::stream::iter([
+                                    Ok(axum::body::Bytes::from_static(b"1")),
+                                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                                ])),
+                                4 => {
+                                    // Remove a preallocated slot before the valid body arrives.
+                                    let row = local.get_paste_data_list(1).unwrap().pop().unwrap();
+                                    assert_eq!(row.paste_state, paste_state::LOADING);
+                                    let item = row.paste_appear_item.as_ref().unwrap();
+                                    let path =
+                                        get_file_paths(item, local.user_data_path_provider())
+                                            .pop()
+                                            .unwrap();
+                                    fs::remove_file(path).unwrap();
+                                    Body::from("123")
+                                }
+                                5 => {
+                                    chunk_started.notify_one();
+                                    std::future::pending().await
+                                }
+                                _ => Body::from("123"),
+                            };
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                                body,
+                            )
+                        }
+                    }
+                }),
+            );
+        let phone_manager = phone.sync_manager();
+        let server = phone
+            .serve_routes(phone_manager.clone(), routes.clone())
+            .await;
+        desktop.pair(&phone);
+        let manager = desktop.sync_manager();
+        connect_to(&desktop, &phone, server.port, &manager).await;
+        let pull = service(&desktop, local.clone(), manager.clone(), false);
+        desktop
+            .database
+            .connection()
+            .execute_batch(
+                "CREATE TRIGGER fail_file_settlement BEFORE INSERT ON PasteRemoteCursorEntity
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        for failure in 0..=4 {
+            mode.store(failure, Ordering::Relaxed);
+            pull.pull_device(phone.id()).await;
+            assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(0));
+            assert_eq!(local.reserve_pull_receipts(phone.id(), &[5]).unwrap(), [5]);
+            assert!(local.get_paste_data_list(10).unwrap().is_empty());
+        }
+        mode.store(5, Ordering::Relaxed);
+        let work = {
+            let pull = pull.clone();
+            let peer = phone.id().to_owned();
+            tokio::spawn(async move { pull.pull_device(&peer).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), chunk_started.notified())
+            .await
+            .unwrap();
+        let row = local.get_paste_data_list(1).unwrap().pop().unwrap();
+        assert_eq!(row.paste_state, paste_state::LOADING);
+        let directories = file_receive_directories(&row, local.user_data_path_provider());
+        assert!(directories.iter().all(|path| path.exists()));
+        work.abort();
+        assert!(work.await.unwrap_err().is_cancelled());
+        wait_until(|| local.get_paste_data_list(10).unwrap().is_empty()).await;
+        assert!(directories.iter().all(|path| !path.exists()));
+        assert_eq!(local.reserve_pull_receipts(phone.id(), &[5]).unwrap(), [5]);
+
+        desktop
+            .database
+            .connection()
+            .execute_batch("DROP TRIGGER fail_file_settlement")
+            .unwrap();
+        drop(server);
+        let handler = manager.get_sync_handler(phone.id()).unwrap();
+        handler.force_resolve();
+        wait_until(|| desktop.state_of(phone.id()) == sync_state::DISCONNECTED).await;
+        let mut trigger = PastePullTrigger::new(manager.clone(), pull, true);
+        trigger.start();
+        mode.store(6, Ordering::Relaxed);
+        let server = phone.serve_routes(phone_manager, routes).await;
+        desktop.know(
+            &phone,
+            server.port,
+            vec![host(LOOPBACK, 2)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        handler.force_resolve();
+        wait_until(|| local.pull_after_id(phone.id()).unwrap() == Some(5)).await;
+        let rows = local.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_landed(&local, &rows[0], &[b"123"]);
+        assert!(id_queries.load(Ordering::Relaxed) >= 7);
+        trigger.stop().await;
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn restart_discards_partial_files_and_push_and_pull_share_the_receipt_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let database_path = dir.path().join("pull.db");
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        let peer = phone.id();
+        let database = Arc::new(Database::open(&database_path).unwrap());
+        SqlSyncRuntimeInfoDao::new(database.clone())
+            .insert_or_update_sync_info(
+                &phone.sync_info_factory.create_sync_info(Vec::new()).await,
+                None,
+            )
+            .unwrap();
+        let dao = paste_dao_at(&desktop, database.clone(), dir.path());
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().into()));
+        let identity = desktop.secure_store.secure_key_pair().clone();
+        let sessions = PushSessionManager::new(dao.clone(), paths.clone(), identity.clone());
+        let source = PasteData {
+            app_instance_id: peer.into(),
+            remote: true,
+            ..file_paste(12, false)
+        };
+        assert_eq!(dao.reserve_pull_receipts(peer, &[12]).unwrap(), [12]);
+        let mut interrupted = source.clone();
+        assert!(dao.prepare_file_pull(&mut interrupted).unwrap());
+        assert!(sessions.prepare(source.clone()).is_err());
+        assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
+        let mut directories = Vec::new();
+        let layout = FilesIndex::prepare(&interrupted, &paths, &mut directories).unwrap();
+        assert_eq!(directories, file_receive_directories(&interrupted, &paths));
+        assert_eq!(layout.chunks.len(), 1);
+        let item = interrupted.paste_appear_item.as_ref().unwrap();
+        let partial = get_file_paths(item, &paths).pop().unwrap();
+        fs::write(&partial, [1]).unwrap();
+        assert!(dao.get_loaded_paste_data(interrupted.id).unwrap().is_none());
+        drop(sessions);
+        drop(dao);
+        drop(database);
+
+        let dao = paste_dao_at(
+            &desktop,
+            Arc::new(Database::open(&database_path).unwrap()),
+            dir.path(),
+        );
+        let sessions = PushSessionManager::new(dao.clone(), paths, identity);
+        sessions.recover_interrupted().unwrap();
+        assert!(!partial.exists());
+        assert!(directories.iter().all(|directory| !directory.exists()));
+        assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(0));
+        assert_eq!(dao.reserve_pull_receipts(peer, &[12]).unwrap(), [12]);
+
+        let next = PasteData {
+            id: 13,
+            ..source.clone()
+        };
+        assert_eq!(dao.reserve_pull_receipts(peer, &[13]).unwrap(), [13]);
+        let push = sessions.prepare(next.clone()).unwrap();
+        assert!(!dao.prepare_file_pull(&mut next.clone()).unwrap());
+        sessions
+            .upload_chunk(push.paste_id, peer, &push.session_token, 0, b"123")
+            .unwrap();
+        assert!(!dao.prepare_file_pull(&mut next.clone()).unwrap());
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(11));
+
+        let server = crate::sync::test_support::serve(Router::new().route(
+            FILE_PULL_PATH,
+            post(|Json(request): Json<PullFileRequest>| async move {
+                assert_eq!(
+                    request,
+                    PullFileRequest {
+                        id: 12,
+                        chunk_index: 0
+                    }
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                    "456",
+                )
+            }),
+        ))
+        .await;
+        let mutex = StripedMutex::default();
+        FilePullService::new(dao.clone())
+            .download(
+                &PullClientApi::new(
+                    Arc::new(PasteClient::new(
+                        desktop.id().into(),
+                        desktop.secure_store.clone(),
+                    )),
+                    false,
+                ),
+                &HostAndPort::new(LOOPBACK, server.port),
+                PasteData {
+                    hash: "different paste".into(),
+                    ..source
+                },
+                Arc::new(mutex.lock_owned(peer).await),
+            )
+            .await
+            .unwrap();
+        let rows = dao.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_landed(&dao, &rows[0], &[b"456"]);
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
+        assert!(
+            dao.reserve_pull_receipts(peer, &[12, 13])
+                .unwrap()
+                .is_empty()
+        );
     }
 }

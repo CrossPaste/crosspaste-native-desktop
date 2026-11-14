@@ -2,7 +2,7 @@
 //! `PasteData.clear` (`PasteDataExt.kt`), `PasteCollection.clear` (`PasteCollectionExt.kt`),
 //! `PasteItem.clear` and `UrlPasteItem.clearRenderingFiles` (`PasteItemExt.kt`), and
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
-//! Also binds incoming HTTP file pushes to their own managed directories.
+//! Also binds incoming HTTP file transfers to their own managed directories.
 
 use std::path::PathBuf;
 
@@ -16,10 +16,21 @@ use crate::path::{
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
+const PULL_DIRECTORY: &str = ".crosspaste-pull";
 
-pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FileReceiveMode {
+    Push,
+    Pull,
+}
+
+pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMode) {
+    let marker = match mode {
+        FileReceiveMode::Push => PUSH_DIRECTORY,
+        FileReceiveMode::Pull => PULL_DIRECTORY,
+    };
     let coordinate = paste.paste_coordinate();
-    let directory = create_paste_relative_path(&coordinate, PUSH_DIRECTORY).replace('\\', "/");
+    let directory = create_paste_relative_path(&coordinate, marker).replace('\\', "/");
     for (index, item) in paste
         .paste_appear_item
         .iter_mut()
@@ -29,7 +40,7 @@ pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
         if let PasteItem::Files(files) | PasteItem::Images(files) = item {
             files.base_path = None;
             for path in &mut files.relative_path_list {
-                // The push receiver checks the basename against the file tree before binding.
+                // The receiver checks the basename against the file tree before binding.
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
                 *path = format!("{directory}/{index}/{name}");
             }
@@ -37,9 +48,24 @@ pub(super) fn bind_file_push_paths(paste: &mut PasteData) {
     }
 }
 
-/// The per-paste directories owned by the Rust HTTP push receiver. A bound path carries
-/// the marker so recovery can distinguish these rows from Kotlin's unfinished transfers.
 pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider) -> Vec<PathBuf> {
+    receive_directories(paste, provider, &[PUSH_DIRECTORY])
+}
+
+/// The directories owned by Rust file receivers. The marker distinguishes them from Kotlin
+/// paths and lets recovery remove only the files Rust allocated for a transfer.
+pub fn file_receive_directories(
+    paste: &PasteData,
+    provider: &UserDataPathProvider,
+) -> Vec<PathBuf> {
+    receive_directories(paste, provider, &[PUSH_DIRECTORY, PULL_DIRECTORY])
+}
+
+fn receive_directories(
+    paste: &PasteData,
+    provider: &UserDataPathProvider,
+    markers: &[&str],
+) -> Vec<PathBuf> {
     let id = paste.id.to_string();
     let mut directories = Vec::new();
     for item in paste.appear_items() {
@@ -51,12 +77,13 @@ pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider)
         }
         for path in &files.relative_path_list {
             let segments = stored_path_segments(path);
-            let [peer, date, local_id, PUSH_DIRECTORY, item_index, _] = segments.as_slice() else {
+            let [peer, date, local_id, marker, item_index, _] = segments.as_slice() else {
                 continue;
             };
             if *peer != paste.app_instance_id
                 || !safe_storage_component(peer)
                 || *local_id != id
+                || !markers.contains(marker)
                 || date.len() != 10
                 || !date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
                 || item_index.parse::<usize>().is_err()
@@ -68,7 +95,7 @@ pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider)
                 .join(peer)
                 .join(date)
                 .join(local_id)
-                .join(PUSH_DIRECTORY);
+                .join(marker);
             if !directories.contains(&directory) {
                 directories.push(directory);
             }
