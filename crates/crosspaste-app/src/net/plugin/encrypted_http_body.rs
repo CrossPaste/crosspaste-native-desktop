@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+use crosspaste_core::dto::pull::FILE_PULL_PATH;
 use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_PREPARE_PATH};
 use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, WS_MAX_PAYLOAD_SIZE};
 use crosspaste_core::paste::file_transfer_limits::{MAX_CHUNK_SIZE, MAX_ICON_SIZE};
@@ -35,6 +36,9 @@ pub fn request_ciphertext_limit(path: &str) -> i64 {
         WS_MAX_PAYLOAD_SIZE
     } else if path == FILE_PUSH_PATH {
         CHUNK_SIZE as i64
+    } else if path == FILE_PULL_PATH {
+        // Only a paste ID and a chunk index are sent in a file pull request.
+        1024
     } else if path.starts_with("/sync/icon/push/") {
         MAX_ICON_SIZE
     } else {
@@ -256,6 +260,7 @@ mod tests {
         let limit = |path| request_ciphertext_limit(path) - MAX_CIPHER_OVERHEAD;
         assert_eq!(limit("/sync/paste"), WS_MAX_PAYLOAD_SIZE);
         assert_eq!(limit(FILE_PUSH_PATH), CHUNK_SIZE as i64);
+        assert_eq!(limit(FILE_PULL_PATH), 1024);
         assert_eq!(limit("/sync/icon/push/abc"), MAX_ICON_SIZE);
         assert_eq!(limit("/sync/heartbeat/syncInfo"), WS_MAX_FRAME_SIZE);
     }

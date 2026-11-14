@@ -117,6 +117,10 @@ impl SqlPasteDao {
         }
     }
 
+    pub fn user_data_path_provider(&self) -> &UserDataPathProvider {
+        &self.user_data_path_provider
+    }
+
     /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
     /// search text is made from the source app and the appear item.
     pub fn create_paste_data(
