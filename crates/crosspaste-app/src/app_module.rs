@@ -354,7 +354,7 @@ impl AppModule {
             return Ok(port);
         }
         if let Some(discovery) = &mut self.discovery {
-            discovery.start();
+            discovery.start(self.sync_manager.clone());
         }
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let push_sessions = self.push_sessions.clone();

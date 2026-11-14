@@ -47,10 +47,9 @@ pub struct TelnetHelper {
     advertiser: SyncInfoAdvertiser,
     paste_client: Arc<PasteClient>,
     /// The address set last advertised to each probed address, so each peer is told once
-    /// and again only when this device's address changes (re-advertising on every probe
-    /// would rerun the peer's device bookkeeping far more often than mDNS does). Keyed by
-    /// the probed address: the identity is only known from the response.
-    last_advertised: Mutex<HashMap<String, Vec<HostInfo>>>,
+    /// and again when this device's address changes or the peer listens on a different port.
+    /// The peer's identity is only known from the response.
+    last_advertised: Mutex<HashMap<HostAndPort, Vec<HostInfo>>>,
 }
 
 impl TelnetHelper {
@@ -113,16 +112,36 @@ impl TelnetHelper {
         port: u16,
         timeout: Duration,
     ) -> Option<TelnetResult> {
+        self.probe(host_address, port, timeout, true).await
+    }
+
+    /// Check the version without sending another discovery hint back to the candidate.
+    pub async fn probe_endpoint(&self, address: &HostAndPort) -> Option<TelnetResult> {
+        self.probe(&address.host, address.port, FAST_TIMEOUT, false)
+            .await
+    }
+
+    async fn probe(
+        &self,
+        host_address: &str,
+        port: u16,
+        timeout: Duration,
+        advertise: bool,
+    ) -> Option<TelnetResult> {
         let host_and_port = HostAndPort::new(host_address, port);
         // Tell the peer where to reach this device back: only the address(es) on its subnet,
         // and only when they differ from what it was last told. Best-effort: a missing hint
         // never turns a reachable host into an unreachable one.
-        let advertise_host_info = self.advertiser.subnet_matched_host_info(host_address);
+        let advertise_host_info = if advertise {
+            self.advertiser.subnet_matched_host_info(host_address)
+        } else {
+            Vec::new()
+        };
         let already_advertised = self
             .last_advertised
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(host_address)
+            .get(&host_and_port)
             == Some(&advertise_host_info);
         let advertise_header = if advertise_host_info.is_empty() || already_advertised {
             None
@@ -164,7 +183,7 @@ impl TelnetHelper {
             self.last_advertised
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(host_address.to_owned(), advertise_host_info);
+                .insert(host_and_port, advertise_host_info);
         }
         let version_relation = parse_version_relation(&response.body)?;
         let peer_app_instance_id = response
@@ -306,14 +325,29 @@ mod tests {
             .telnet(LOOPBACK, phone.port, FAST_TIMEOUT)
             .await
             .unwrap();
+        let new_port = serve(peer(
+            AxumStatusCode::OK,
+            version_body(),
+            None,
+            hints.clone(),
+        ))
+        .await;
+        helper
+            .telnet(LOOPBACK, new_port.port, FAST_TIMEOUT)
+            .await
+            .unwrap();
 
         let hints = hints.lock().unwrap().clone();
-        assert_eq!(hints.len(), 3);
+        assert_eq!(hints.len(), 4);
         let first = sync_info_header::decode(hints[0].as_deref().unwrap()).unwrap();
         assert_eq!(first.app_info.app_instance_id, "desktop");
         assert_eq!(first.endpoint_info.port, i32::from(served.port));
         assert_eq!(first.endpoint_info.host_info_list[0].host_address, LOOPBACK);
         assert_eq!(hints[1], None, "unchanged: not sent again");
+        assert_eq!(
+            hints[2], hints[3],
+            "new destination port receives the current hint"
+        );
         let third = sync_info_header::decode(hints[2].as_deref().unwrap()).unwrap();
         assert_eq!(
             third.endpoint_info.host_info_list[0].network_prefix_length,

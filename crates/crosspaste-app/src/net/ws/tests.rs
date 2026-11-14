@@ -701,6 +701,132 @@ async fn encrypted_multichunk_delivery_and_ack_in_both_directions() {
 }
 
 #[tokio::test]
+async fn discovery_session_can_exchange_pastes_and_keeps_its_endpoint() {
+    use crate::sync::sync_event::DiscoveryHint;
+    use crate::sync::sync_resolver::test_support::sync_resolver_with_websocket;
+
+    let a = Device::new("a");
+    let b = Device::new("b");
+    a.pair(&b);
+    a.know(&b, 0, Vec::new(), sync_state::DISCONNECTED, None);
+    b.know(&a, 0, Vec::new(), sync_state::CONNECTED, None);
+    let a_ws = connector(&a);
+    let b_ws = connector(&b);
+    let (a_service, a_dao, _) = paste_service(&a, &a_ws, false);
+    let (b_service, b_dao, _) = paste_service(&b, &b_ws, false);
+    let a_ws = a_ws.with_paste_sync(a_service);
+    let b_ws = b_ws.with_paste_sync(b_service);
+    let server = b
+        .serve_routes(b.sync_manager(), ws_routing(b_ws.clone()))
+        .await;
+    let alternate = b
+        .serve_routes(b.sync_manager(), ws_routing(b_ws.clone()))
+        .await;
+    let resolver = sync_resolver_with_websocket(
+        a.id(),
+        a.dao.clone(),
+        a.secure_store.clone(),
+        a.network_interface_service.clone(),
+        a.sync_info_factory.clone(),
+        a_ws.clone(),
+    );
+    let hint = |port| DiscoveryHint {
+        peer: b.id().into(),
+        port,
+        addresses: vec![LOOPBACK.parse().unwrap()],
+    };
+    resolver.refresh_discovered_peer(hint(server.port)).await;
+    wait_until(|| a_ws.sessions.is_connected(b.id())).await;
+    let first_session = a_ws.sessions.session(b.id()).unwrap();
+    resolver.refresh_discovered_peer(hint(alternate.port)).await;
+    assert_eq!(a.stored(b.id()).port, i32::from(server.port));
+    assert!(
+        a_ws.sessions
+            .session(b.id())
+            .unwrap()
+            .outgoing
+            .same_channel(&first_session.outgoing)
+    );
+
+    for (sessions, from, to, dao) in [
+        (&a_ws.sessions, a.id(), b.id(), b_dao),
+        (&b_ws.sessions, b.id(), a.id(), a_dao),
+    ] {
+        let mut paste = text_paste(17, from);
+        paste.app_instance_id = from.into();
+        sessions
+            .send_paste_with_timeout(to, &paste, Vec::new(), true, false, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(dao.pull_after_id(from).unwrap(), Some(17));
+    }
+    a_ws.sessions.stop().await;
+    b_ws.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_keeps_an_inbound_session_when_the_stored_http_endpoint_is_stale() {
+    use crate::sync::sync_event::DiscoveryHint;
+    use crate::sync::sync_resolver::test_support::sync_resolver_with_websocket;
+    use crate::sync::test_support::closed_port;
+
+    let local = Device::new("local");
+    let peer = Device::new("peer");
+    local.pair(&peer);
+    let local_ws = connector(&local);
+    let peer_ws = connector(&peer);
+    let candidate = peer
+        .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
+        .await;
+    let stale_port = closed_port().await;
+    let stored = local.know(
+        &peer,
+        stale_port,
+        vec![host(LOOPBACK, 0)],
+        sync_state::CONNECTED,
+        Some(LOOPBACK),
+    );
+    let local_server = serve(ws_routing(local_ws.clone())).await;
+    let mut socket = dial(
+        local_server.port,
+        "appInstanceId=peer&targetAppInstanceId=local&authVersion=1",
+    )
+    .await;
+    let mut auth = authenticate(&mut socket, &peer_ws, local.id()).await;
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+    let inbound = local_ws.sessions.session(peer.id()).unwrap();
+
+    let resolver = sync_resolver_with_websocket(
+        local.id(),
+        local.dao.clone(),
+        local.secure_store.clone(),
+        local.network_interface_service.clone(),
+        local.sync_info_factory.clone(),
+        local_ws.clone(),
+    );
+    resolver
+        .refresh_discovered_peer(DiscoveryHint {
+            peer: peer.id().into(),
+            port: candidate.port,
+            addresses: vec![LOOPBACK.parse().unwrap()],
+        })
+        .await;
+
+    assert_eq!(local.stored(peer.id()), stored);
+    assert!(
+        local_ws
+            .sessions
+            .session(peer.id())
+            .unwrap()
+            .outgoing
+            .same_channel(&inbound.outgoing)
+    );
+    heartbeat_round_trip(&mut socket, &mut auth).await;
+    local_ws.sessions.stop().await;
+    peer_ws.sessions.stop().await;
+}
+
+#[tokio::test]
 async fn extension_receives_a_large_paste_as_one_encrypted_frame() {
     let mut extension = Device::new("extension");
     extension.app_info.pairing_version = Some(2);
