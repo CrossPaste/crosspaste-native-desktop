@@ -70,6 +70,10 @@ impl WsAuthenticationContext {
         }
     }
 
+    pub(super) fn shared_processor(&self) -> Arc<SecureMessageProcessor> {
+        self.processor.clone()
+    }
+
     pub(super) fn sign(&mut self, header: &mut WsEnvelopeHeader, payload: &[u8]) -> bool {
         let sequence = self.send_sequence;
         let Some(next) = sequence.checked_add(1) else {
@@ -214,7 +218,8 @@ mod tests {
             client
                 .authenticate_server(&mut socket, "fixture-server", &processor)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             challenge.session_id
         );
         let client_proof: WsAuthProof = read_auth(&mut socket, message_type::AUTH_PROOF)
@@ -233,7 +238,8 @@ mod tests {
             server
                 .answer_client_proof(&mut socket, "fixture-client", &processor, challenge.clone())
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             challenge.session_id
         );
         let sent: WsAuthChallenge = read_auth(&mut socket, message_type::AUTH_CHALLENGE)

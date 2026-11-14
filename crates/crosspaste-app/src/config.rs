@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub enable_auto_paste_pull: bool,
     #[serde(default)]
     pub enable_encrypt_sync: bool,
+    #[serde(default)]
+    pub enable_clipboard_relay: bool,
     /// Maximum size in MiB of an individual non-file flavor in a received paste.
     #[serde(default = "default_max_non_file_paste_size")]
     pub max_non_file_paste_size: i64,
@@ -110,6 +112,7 @@ impl Default for AppConfig {
             use_network_interfaces: default_use_network_interfaces(),
             enable_auto_paste_pull: true,
             enable_encrypt_sync: false,
+            enable_clipboard_relay: false,
             max_non_file_paste_size: default_max_non_file_paste_size(),
             paste_sync: PasteSyncConfig::default(),
         }
@@ -163,7 +166,7 @@ mod tests {
     fn reads_the_used_fields_and_ignores_the_rest() {
         let config = load(
             br#"{"language":"en","port":13130,"useDefaultStoragePath":false,"storagePath":"/data/cp",
-                "enableDiscovery":false,"useNetworkInterfaces":"[\"en0\"]"}"#,
+                "enableDiscovery":false,"useNetworkInterfaces":"[\"en0\"]","enableClipboardRelay":true}"#,
         );
         assert_eq!(
             config,
@@ -173,6 +176,7 @@ mod tests {
                 port: 13130,
                 enable_discovery: false,
                 use_network_interfaces: r#"["en0"]"#.into(),
+                enable_clipboard_relay: true,
                 ..AppConfig::default()
             }
         );
@@ -181,6 +185,7 @@ mod tests {
     #[test]
     fn missing_fields_use_kotlin_defaults() {
         assert_eq!(load(br#"{"language":"en"}"#), AppConfig::default());
+        assert!(!AppConfig::default().enable_clipboard_relay);
     }
 
     #[test]

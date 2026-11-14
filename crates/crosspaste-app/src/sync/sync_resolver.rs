@@ -4,8 +4,7 @@
 //!
 //! Only the heartbeat path so far. Not ported yet: the token cache and the v1/v2 trust
 //! handshakes (deferred with the v2 fallback), so a device without a trusted key goes
-//! straight to UNVERIFIED; the WebSocket liveness shortcut; browser
-//! extensions, which only connect over WebSocket and are left as they are; the mDNS refresh;
+//! straight to UNVERIFIED; the mDNS refresh;
 //! and the device lifecycle events (settings, exit, removal).
 
 use std::collections::HashMap;
@@ -22,7 +21,7 @@ use crate::net::network_interface::NetworkInterfaceService;
 use crate::net::sync_api::VersionRelation;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
-use crate::net::ws::WsClientConnector;
+use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::sync_event::{ResolveCallback, SyncEvent};
@@ -46,6 +45,10 @@ pub struct SyncResolver {
 }
 
 impl SyncResolver {
+    pub fn ws_sessions(&self) -> &Arc<WsSessionManager> {
+        self.ws_connector.sessions()
+    }
+
     pub fn new(
         network_interface_service: Arc<NetworkInterfaceService>,
         secure_store: Arc<SecureStore>,
@@ -117,7 +120,25 @@ impl SyncResolver {
         );
         // Extensions are client-only and are only reachable over the WebSocket they open.
         if info.platform.is_extension() {
-            return Ok(info.connect_state);
+            let connected = self.ws_sessions().is_connected(&info.app_instance_id);
+            let state = if connected
+                && self
+                    .secure_store
+                    .exist_crypt_public_key(&info.app_instance_id)?
+            {
+                callback.update_version_relation(VersionRelation::EqualTo);
+                sync_state::CONNECTED
+            } else {
+                if connected {
+                    self.ws_sessions().close_peer(&info.app_instance_id);
+                }
+                sync_state::DISCONNECTED
+            };
+            return if state == info.connect_state {
+                Ok(state)
+            } else {
+                self.update_connect_state(info, state)
+            };
         }
         match info.connect_state {
             sync_state::DISCONNECTED | sync_state::INCOMPATIBLE => {
@@ -299,6 +320,15 @@ impl SyncResolver {
         info: &SyncRuntimeInfo,
         callback: &ResolveCallback,
     ) -> Result<i32> {
+        if self.ws_sessions().is_connected(&info.app_instance_id) {
+            if self
+                .secure_store
+                .exist_crypt_public_key(&info.app_instance_id)?
+            {
+                return Ok(info.connect_state);
+            }
+            self.ws_sessions().close_peer(&info.app_instance_id);
+        }
         let Some(host) = &info.connect_host_address else {
             return self.discover_and_connect(info, callback).await;
         };
@@ -381,8 +411,6 @@ impl SyncResolver {
             .map(|(host_info, result)| (host_info, result.version_relation))
     }
 
-    /// One heartbeat, as the state it shows: CONNECTED, INCOMPATIBLE, UNMATCHED (the keys
-    /// differ), or DISCONNECTED.
     fn attempt_websocket_upgrade(&self, info: &SyncRuntimeInfo, host: &str) {
         self.ws_connector.connect_after_heartbeat(
             &info.app_instance_id,
@@ -391,6 +419,8 @@ impl SyncResolver {
         );
     }
 
+    /// One heartbeat, as the state it shows: CONNECTED, INCOMPATIBLE, UNMATCHED (the keys
+    /// differ), or DISCONNECTED.
     async fn heartbeat(
         &self,
         host: &str,
@@ -545,15 +575,33 @@ pub(crate) mod test_support {
         network_interface_service: Arc<NetworkInterfaceService>,
         sync_info_factory: Arc<SyncInfoFactory>,
     ) -> SyncResolver {
-        let paste_client = Arc::new(PasteClient::new(
-            app_instance_id.to_owned(),
-            secure_store.clone(),
-        ));
         let ws_connector = WsClientConnector::new(
             crate::app_info_factory::create_app_info(app_instance_id.into()),
             secure_store.clone(),
             Arc::default(),
         );
+        sync_resolver_with_websocket(
+            app_instance_id,
+            dao,
+            secure_store,
+            network_interface_service,
+            sync_info_factory,
+            ws_connector,
+        )
+    }
+
+    pub fn sync_resolver_with_websocket(
+        app_instance_id: &str,
+        dao: Arc<SqlSyncRuntimeInfoDao>,
+        secure_store: Arc<SecureStore>,
+        network_interface_service: Arc<NetworkInterfaceService>,
+        sync_info_factory: Arc<SyncInfoFactory>,
+        ws_connector: WsClientConnector,
+    ) -> SyncResolver {
+        let paste_client = Arc::new(PasteClient::new(
+            app_instance_id.to_owned(),
+            secure_store.clone(),
+        ));
         SyncResolver::new(
             network_interface_service.clone(),
             secure_store,

@@ -1,14 +1,16 @@
-//! Authenticated Kotlin WebSocket connections. Clipboard messages are dispatched in a later part.
+//! Authenticated Kotlin WebSocket connections and non-file clipboard delivery.
 
 mod authentication;
+mod delivery;
 mod frames;
 mod session_manager;
 
 #[cfg(test)]
 mod tests;
 
-pub use session_manager::WsSessionManager;
+pub use session_manager::{SessionChange, WsSessionManager};
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,22 +23,31 @@ use axum::routing::get;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::net::ws::{
-    WS_MAX_PAYLOAD_CHUNK_COUNT, WsAuthChallenge, WsAuthProof, WsEnvelopeHeader, message_type,
+    WS_MAX_PAYLOAD_CHUNK_COUNT, WsAuthChallenge, WsAuthProof, WsEnvelopeHeader, capability,
+    message_type,
 };
 use crosspaste_core::platform::Platform;
 use crosspaste_crypto::{SecureMessageProcessor, random_bytes};
 use serde::Deserialize;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::net::HostAndPort;
 use crate::secure::SecureStore;
+use crate::sync::paste_receive::bind_peer;
+use crate::sync::paste_sync_service::PasteSyncService;
+use crosspaste_core::exception::StandardErrorCode as Code;
+use crosspaste_core::paste::PasteData;
 
 use authentication::{
     CLIENT_PROOF, SERVER_PROOF, VERSION, WsAuthenticationContext, handshake_payload,
 };
-use frames::{ClientSocket, FRAME_LIMIT, KeepAlive, Socket, read_envelope, write_envelope};
+use delivery::{OUTGOING_CAPACITY, PendingRequests, SessionCapabilities};
+use frames::{
+    ClientSocket, EnvelopeReader, FRAME_LIMIT, KeepAlive, KeepAliveEvent, Socket, read_envelope,
+    write_envelope,
+};
 use session_manager::Connection;
 
 const PATH: &str = "/ws/sync";
@@ -87,6 +98,7 @@ pub struct WsClientConnector {
     app: AppInfo,
     secure_store: Arc<SecureStore>,
     sessions: Arc<WsSessionManager>,
+    paste_sync: Option<Arc<PasteSyncService>>,
 }
 
 impl WsClientConnector {
@@ -99,6 +111,27 @@ impl WsClientConnector {
             app,
             secure_store,
             sessions,
+            paste_sync: None,
+        }
+    }
+
+    pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {
+        self.paste_sync = Some(paste_sync);
+        self
+    }
+
+    pub fn sessions(&self) -> &Arc<WsSessionManager> {
+        &self.sessions
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        if self.paste_sync.is_some() {
+            capability::SUPPORTED
+                .iter()
+                .map(|name| (*name).into())
+                .collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -213,7 +246,7 @@ impl WsClientConnector {
         connection: &Connection,
         role: Role,
     ) -> Result<()> {
-        let session_id = timeout(AUTH_TIMEOUT, async {
+        let (session_id, capabilities) = timeout(AUTH_TIMEOUT, async {
             match role {
                 Role::Acceptor => self.authenticate_client(socket, peer, &processor).await,
                 Role::Initiator => self.authenticate_server(socket, peer, &processor).await,
@@ -221,9 +254,6 @@ impl WsClientConnector {
         })
         .await
         .map_err(|_| WsError::Timeout)??;
-        if !connection.register() {
-            return Ok(());
-        }
         tracing::debug!(%peer, "Authenticated WebSocket connected");
         let mut auth = WsAuthenticationContext::new(
             session_id,
@@ -233,11 +263,17 @@ impl WsClientConnector {
         );
         // A browser client can still be verifying AUTH_ACK when we finish the
         // handshake. Like Kotlin's acceptor, let the client send the first heartbeat.
+        let mut pending = PendingRequests::default();
         if matches!(role, Role::Initiator) {
             let acknowledged = timeout(HEARTBEAT_TIMEOUT, async {
                 send_heartbeat(socket, &mut auth, message_type::HEARTBEAT).await?;
-                while let Some(ack) = handle_envelope(socket, &mut auth).await? {
-                    if ack {
+                while let Some((header, payload)) =
+                    read_envelope(socket, WS_MAX_PAYLOAD_CHUNK_COUNT).await?
+                {
+                    let is_ack = header.kind == message_type::HEARTBEAT_ACK;
+                    self.handle_envelope(socket, &mut auth, peer, &mut pending, header, payload)
+                        .await?;
+                    if is_ack {
                         return Ok::<_, WsError>(true);
                     }
                 }
@@ -250,9 +286,155 @@ impl WsClientConnector {
             }
             tracing::debug!(%peer, "Authenticated WebSocket heartbeat acknowledged");
         }
+        let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
+        if !connection.register(capabilities, outgoing) {
+            return Ok(());
+        }
         let mut socket = KeepAlive::new(socket);
-        while handle_envelope(&mut socket, &mut auth).await?.is_some() {}
+        let mut reader = EnvelopeReader::default();
+        let mut sending = None::<delivery::SendingPaste>;
+        let mut responses = VecDeque::new();
+        loop {
+            let next = tokio::select! {
+                event = socket.next() => Some(event?),
+                // Drain the wire between frames even when both peers are sending
+                // a large paste. Only this task writes and assigns MAC sequences.
+                _ = tokio::task::yield_now(), if sending.is_some() => None,
+                command = commands.recv(), if sending.is_none() => {
+                    let Some(command) = command else { return Ok(()); };
+                    sending = pending.prepare(&mut auth, command).await?;
+                    continue;
+                }
+            };
+            match next {
+                Some(KeepAliveEvent::Tick) => socket.probe().await?,
+                Some(KeepAliveEvent::Message(None | Some(Message::Close(_)))) => {
+                    return reader.finish();
+                }
+                Some(KeepAliveEvent::Message(Some(frame))) => {
+                    if let Some((header, payload)) =
+                        reader.push(frame, WS_MAX_PAYLOAD_CHUNK_COUNT)?
+                        && let Some(response) = self
+                            .dispatch(&mut auth, peer, &mut pending, header, payload)
+                            .await?
+                    {
+                        if responses.len() >= OUTGOING_CAPACITY {
+                            // The sender can retry after a missing reply. Keep the session
+                            // and its in-flight paste intact.
+                            responses.pop_front();
+                            tracing::debug!(peer, "Dropped oldest queued WebSocket response");
+                        }
+                        responses.push_back(response);
+                    }
+                }
+                None => {
+                    if let Some(batch) = &mut sending
+                        && batch.send_next(&mut socket).await?
+                    {
+                        pending.sent(sending.take().expect("completed outgoing paste"));
+                    }
+                }
+            }
+            if sending.is_none() {
+                for (header, payload) in responses.drain(..) {
+                    send_envelope(&mut socket, &mut auth, header, payload, false).await?;
+                }
+            }
+        }
+    }
+
+    async fn handle_envelope(
+        &self,
+        socket: &mut impl Socket,
+        auth: &mut WsAuthenticationContext,
+        peer: &str,
+        pending: &mut PendingRequests,
+        header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        if let Some((header, payload)) = self.dispatch(auth, peer, pending, header, payload).await?
+        {
+            send_envelope(socket, auth, header, payload, false).await?;
+        }
         Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        auth: &mut WsAuthenticationContext,
+        peer: &str,
+        pending: &mut PendingRequests,
+        header: WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> Result<Option<(WsEnvelopeHeader, Vec<u8>)>> {
+        if !auth.verify(&header, &payload) {
+            return Err(WsError::Policy("invalid WebSocket message authentication"));
+        }
+        match header.kind.as_str() {
+            message_type::HEARTBEAT => {
+                return Ok(Some((
+                    WsEnvelopeHeader::new(message_type::HEARTBEAT_ACK),
+                    Vec::new(),
+                )));
+            }
+            message_type::HEARTBEAT_ACK => {}
+            message_type::PASTE_PUSH_ACK | message_type::ERROR => pending.complete(header, payload),
+            message_type::PASTE_PUSH => {
+                let result = self.receive_paste(auth, peer, &header, payload).await;
+                if let Some(request_id) = header.request_id {
+                    let (kind, payload) = match result {
+                        Ok(()) => (message_type::PASTE_PUSH_ACK, Vec::new()),
+                        Err(code) => (message_type::ERROR, code.name().as_bytes().to_vec()),
+                    };
+                    let mut reply = WsEnvelopeHeader::new(kind);
+                    reply.request_id = Some(request_id);
+                    return Ok(Some((reply, payload)));
+                } else if let Err(code) = result {
+                    tracing::warn!(
+                        peer,
+                        error = code.name(),
+                        "Uncorrelated WebSocket paste rejected"
+                    );
+                }
+            }
+            kind => tracing::warn!(peer, kind, "Unsupported WebSocket message"),
+        }
+        Ok(None)
+    }
+
+    async fn receive_paste(
+        &self,
+        auth: &WsAuthenticationContext,
+        peer: &str,
+        header: &WsEnvelopeHeader,
+        payload: Vec<u8>,
+    ) -> std::result::Result<(), Code> {
+        let sync = self.paste_sync.as_ref().ok_or(Code::NOT_FOUND_API)?;
+        let mut paste = tokio::task::spawn_blocking({
+            let encrypted = header.encrypted;
+            let processor = auth.shared_processor();
+            move || {
+                let payload = if encrypted {
+                    processor
+                        .decrypt(&payload)
+                        .map_err(|_| Code::DECRYPT_FAIL)?
+                } else {
+                    payload
+                };
+                serde_json::from_slice::<PasteData>(&payload).map_err(|_| Code::SYNC_PASTE_ERROR)
+            }
+        })
+        .await
+        .map_err(|_| Code::SYNC_PASTE_ERROR)??;
+        bind_peer(&mut paste, peer);
+        if paste.is_file_type() {
+            return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+        }
+        sync.receive_live(
+            paste,
+            header.relay_seen.iter().flatten().map(String::as_str),
+        )
+        .await
     }
 
     async fn authenticate_client(
@@ -260,12 +442,12 @@ impl WsClientConnector {
         socket: &mut impl Socket,
         peer: &str,
         processor: &SecureMessageProcessor,
-    ) -> Result<String> {
+    ) -> Result<(String, SessionCapabilities)> {
         let challenge = WsAuthChallenge {
             session_id: STANDARD.encode(random_bytes(16)),
             nonce: random_bytes(32),
             pairing_version: self.app.pairing_version,
-            capabilities: Vec::new(),
+            capabilities: self.capabilities(),
         };
         self.answer_client_proof(socket, peer, processor, challenge)
             .await
@@ -277,7 +459,7 @@ impl WsClientConnector {
         peer: &str,
         processor: &SecureMessageProcessor,
         challenge: WsAuthChallenge,
-    ) -> Result<String> {
+    ) -> Result<(String, SessionCapabilities)> {
         let local = &self.app.app_instance_id;
         write_auth(socket, message_type::AUTH_CHALLENGE, &challenge).await?;
         let proof: WsAuthProof = read_auth(socket, message_type::AUTH_PROOF).await?;
@@ -292,7 +474,10 @@ impl WsClientConnector {
             capabilities: Vec::new(),
         };
         write_auth(socket, message_type::AUTH_ACK, &ack).await?;
-        Ok(challenge.session_id)
+        Ok((
+            challenge.session_id,
+            SessionCapabilities::new(proof.pairing_version, &proof.capabilities),
+        ))
     }
 
     async fn authenticate_server(
@@ -300,14 +485,14 @@ impl WsClientConnector {
         socket: &mut impl Socket,
         peer: &str,
         processor: &SecureMessageProcessor,
-    ) -> Result<String> {
+    ) -> Result<(String, SessionCapabilities)> {
         let local = &self.app.app_instance_id;
         let challenge: WsAuthChallenge = read_auth(socket, message_type::AUTH_CHALLENGE).await?;
         let input = handshake_payload(CLIENT_PROOF, local, peer, &challenge);
         let proof = WsAuthProof {
             authentication_code: processor.authentication_code(&input).to_vec(),
             pairing_version: self.app.pairing_version,
-            capabilities: Vec::new(),
+            capabilities: self.capabilities(),
         };
         write_auth(socket, message_type::AUTH_PROOF, &proof).await?;
         let ack: WsAuthProof = read_auth(socket, message_type::AUTH_ACK).await?;
@@ -315,7 +500,10 @@ impl WsClientConnector {
         if !processor.verify_authentication(&input, &ack.authentication_code) {
             return Err(WsError::Policy("invalid WebSocket server proof"));
         }
-        Ok(challenge.session_id)
+        Ok((
+            challenge.session_id,
+            SessionCapabilities::new(challenge.pairing_version, &challenge.capabilities),
+        ))
     }
 }
 
@@ -418,27 +606,20 @@ async fn send_heartbeat(
     auth: &mut WsAuthenticationContext,
     kind: &str,
 ) -> Result<()> {
-    let mut header = WsEnvelopeHeader::new(kind);
-    if !auth.sign(&mut header, &[]) {
-        return Err(WsError::Policy("WebSocket sequence exhausted"));
-    }
-    write_envelope(socket, header, Vec::new(), false).await
+    send_envelope(socket, auth, WsEnvelopeHeader::new(kind), Vec::new(), false).await
 }
 
-async fn handle_envelope(
+async fn send_envelope(
     socket: &mut impl Socket,
     auth: &mut WsAuthenticationContext,
-) -> Result<Option<bool>> {
-    let Some((header, payload)) = read_envelope(socket, WS_MAX_PAYLOAD_CHUNK_COUNT).await? else {
-        return Ok(None);
-    };
-    if !auth.verify(&header, &payload) {
-        return Err(WsError::Policy("invalid WebSocket message authentication"));
+    mut header: WsEnvelopeHeader,
+    payload: Vec<u8>,
+    chunks: bool,
+) -> Result<()> {
+    if !auth.sign(&mut header, &payload) {
+        return Err(WsError::Policy("WebSocket sequence exhausted"));
     }
-    if header.kind == message_type::HEARTBEAT {
-        send_heartbeat(socket, auth, message_type::HEARTBEAT_ACK).await?;
-    }
-    Ok(Some(header.kind == message_type::HEARTBEAT_ACK))
+    write_envelope(socket, header, payload, chunks).await
 }
 
 async fn close(socket: &mut impl Socket, code: u16, reason: &'static str) {
