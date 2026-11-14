@@ -1,9 +1,7 @@
 //! Receive sessions for Kotlin's chunked HTTP push protocol.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 use std::time::Duration;
 
@@ -15,15 +13,15 @@ use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_crypto::SecureKeyPair;
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_crypto::signature::{sign_data, verify_data};
-use crosspaste_storage::paste::files::file_push_directories;
-use crosspaste_storage::paste::{FilePushPrepare, SqlPasteDao};
+use crosspaste_storage::paste::files::{file_push_directories, file_receive_directories};
+use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
 use crate::pairing::lock;
 use crate::sync::files_index::{
-    CHUNK_SIZE, FilesIndex, check_push_directory, validate_file_transfer_metadata,
+    CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
 };
 
 const MAX_ACTIVE: usize = 16;
@@ -104,10 +102,14 @@ impl PushSessionManager {
             .prepare_file_push(&mut paste)
             .map_err(|error| rejected(&paste, error))?
         {
-            FilePushPrepare::Prepared { receipt_bound } => receipt_bound.then_some(remote_id),
-            FilePushPrepare::UnknownPeer => return Err(Code::NOT_FOUND_APP_INSTANCE_ID),
-            FilePushPrepare::ReceiveDisabled => return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
-            FilePushPrepare::AlreadyReceiving => return Err(Code::PUSH_SESSION_REJECTED),
+            FileReceivePrepare::Prepared { receipt_bound } => receipt_bound.then_some(remote_id),
+            FileReceivePrepare::UnknownPeer => return Err(Code::NOT_FOUND_APP_INSTANCE_ID),
+            FileReceivePrepare::ReceiveDisabled => {
+                return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+            }
+            FileReceivePrepare::AlreadyReceiving | FileReceivePrepare::NoPendingReceipt => {
+                return Err(Code::PUSH_SESSION_REJECTED);
+            }
         };
 
         let mut created_directories = Vec::new();
@@ -321,7 +323,7 @@ impl PushSessionManager {
             .dao
             .discard_interrupted_receives()?
             .into_iter()
-            .map(|paste| (paste.id, file_push_directories(&paste, &self.paths)))
+            .map(|paste| (paste.id, file_receive_directories(&paste, &self.paths)))
             .collect();
         self.retry_interrupted_cleanup();
         *accepting = true;
@@ -383,19 +385,7 @@ impl PushSessionManager {
     }
 
     fn discard(&self, id: i64, directories: &[PathBuf]) -> bool {
-        for directory in directories {
-            if let Err(error) = remove_push_directory(directory) {
-                tracing::warn!(id, %error, "Failed to remove unfinished pushed files");
-                return false;
-            }
-        }
-        match self.dao.discard_file_push(id) {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(id, %error, "Failed to discard unfinished push row");
-                false
-            }
-        }
+        discard_file_receive(&self.dao, id, directories)
     }
 }
 
@@ -420,29 +410,6 @@ fn completed_chunk_size(paste: &PasteData, index: i32) -> Result<usize, Code> {
         return Err(Code::OUT_RANGE_CHUNK_INDEX);
     }
     Ok((total - offset).min(CHUNK_SIZE as u64) as usize)
-}
-
-fn remove_push_directory(directory: &Path) -> io::Result<()> {
-    check_push_directory(directory)?;
-    match fs::remove_dir_all(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let parent = directory
-        .parent()
-        .expect("a push directory has a paste ID parent");
-    match fs::remove_dir(parent) {
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
 }
 
 fn rejected(paste: &PasteData, error: impl std::fmt::Display) -> Code {

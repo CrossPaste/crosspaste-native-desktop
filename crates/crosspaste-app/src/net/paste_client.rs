@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crosspaste_core::dto::pull::FILE_PULL_PATH;
 use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH};
 use crosspaste_crypto::SecureMessageProcessor;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -77,12 +78,11 @@ impl PasteClient {
             .timeout(DEFAULT_TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // The peer's endpoint owns the file bytes and session token. A redirect
-                // must not forward either or turn an upload into an apparent success.
+                // Keep file transfers on the endpoint selected for the peer.
                 if attempt.previous().first().is_some_and(|url| {
                     matches!(
                         url.path(),
-                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH
+                        PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
                     )
                 }) {
                     attempt.stop()

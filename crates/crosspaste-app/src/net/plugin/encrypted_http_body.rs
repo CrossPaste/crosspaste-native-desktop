@@ -29,6 +29,10 @@ const ENCRYPT_CHUNK_SIZE: usize = 256 * 1024;
 
 const RECORD_LENGTH_SIZE: usize = size_of::<i32>();
 
+/// Bound file-pull ciphertext while allowing short records from Kotlin's channel reader.
+/// The additional 1 MiB is a framing budget for record lengths, IVs, and padding.
+pub const MAX_FILE_PULL_WIRE_BYTES: usize = 2 * CHUNK_SIZE;
+
 /// The largest encrypted request body a route accepts. Routes with bodies larger than a
 /// control frame are listed here.
 pub fn request_ciphertext_limit(path: &str) -> i64 {
