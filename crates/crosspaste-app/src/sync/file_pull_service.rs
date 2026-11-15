@@ -47,13 +47,13 @@ impl FilePullService {
         address: &HostAndPort,
         paste: PasteData,
         guard: Arc<OwnedMutexGuard<()>>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let Some(download) = self
             .claim(paste, Some(guard))
             .await
             .map_err(|code| code.name().to_owned())?
         else {
-            return Ok(());
+            return Ok(None);
         };
         self.download_claimed(client, address, download).await
     }
@@ -128,7 +128,7 @@ impl FilePullService {
         client: &PullClientApi,
         address: &HostAndPort,
         claimed: ClaimedDownload,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let slot = self
             .slots
             .clone()
@@ -222,11 +222,11 @@ impl FilePullService {
                 }) {
                 Ok(true) => {
                     download.landing.permits.take();
-                    Ok(())
+                    Ok(download.paste.source)
                 }
                 Ok(false) => {
                     download.landing.discard();
-                    Ok(())
+                    Ok(None)
                 }
                 Err(error) => {
                     download.landing.discard();

@@ -146,8 +146,8 @@ mod tests {
     use axum::middleware;
     use crosspaste_core::net::fail::FailResponse;
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
-    use crosspaste_storage::paste::SqlPasteTagDao;
     use crosspaste_storage::paste::files::get_file_paths;
+    use crosspaste_storage::paste::{SourceIcon, SqlPasteTagDao};
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
     use tower::ServiceExt;
@@ -376,7 +376,7 @@ mod tests {
                     Some(paste_state::LOADED),
                 )
                 .unwrap();
-            let make_paste = |entries: &[(&str, &[u8])], image| {
+            let make_paste = |entries: &[(&str, &[u8])], image: bool| {
                 for (name, data) in entries {
                     fs::write(remote_root.path().join(name), data).unwrap();
                 }
@@ -400,6 +400,7 @@ mod tests {
                 );
                 let mut paste = PasteData {
                     app_instance_id: sender.id().into(),
+                    source: image.then(|| "image.editor".into()),
                     size: item.size,
                     hash: item.hash.clone(),
                     paste_type: if image {
@@ -425,6 +426,18 @@ mod tests {
             let old = make_paste(&[("z-old.bin", &old_first), ("a-old.bin", old_tail)], false);
             let files = make_paste(&[("z.bin", &first), ("a.bin", tail)], false);
             let image = make_paste(&[("image.png", b"image")], true);
+            let icon_bytes = b"image editor source icon";
+            SourceIcon::new(
+                remote.user_data_path_provider(),
+                sender.id(),
+                "image.editor",
+            )
+            .unwrap()
+            .store(icon_bytes)
+            .unwrap();
+            let icon =
+                SourceIcon::new(local.user_data_path_provider(), sender.id(), "image.editor")
+                    .unwrap();
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
             let unnumbered = PasteData {
                 id: -1,
@@ -508,6 +521,8 @@ mod tests {
             };
             let first_image = rows.iter().find(|row| row.hash == image.hash).unwrap();
             assert_eq!(read_image(first_image), b"image");
+            wait_until(|| icon.is_cached().unwrap()).await;
+            assert_eq!(icon.read().unwrap(), icon_bytes);
 
             let tags = SqlPasteTagDao::new(desktop.database.clone());
             let mut previous_id = first_image.id;
@@ -619,7 +634,7 @@ mod tests {
                     .error_code,
                 Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
             );
-            pull.stop_live_downloads().await;
+            pull.stop_downloads().await;
             manager.stop();
             sender_manager.stop();
         }

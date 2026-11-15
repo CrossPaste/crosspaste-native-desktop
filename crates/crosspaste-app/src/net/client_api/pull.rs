@@ -3,9 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
+use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX, PullFileRequest};
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
+use crosspaste_core::paste::file_transfer_limits::MAX_ICON_SIZE;
+use reqwest::Url;
 use reqwest::header::HeaderMap;
 
 use super::{ClientApiError, ClientApiResult, check_response, request_json};
@@ -70,6 +72,42 @@ impl PullClientApi {
                     "Expected {expected_size} bytes, received {}",
                     response.body.len()
                 ),
+            ));
+        }
+        Ok(response.body)
+    }
+
+    pub(crate) async fn pull_icon(
+        &self,
+        source: &str,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> ClientApiResult<Vec<u8>> {
+        let mut url =
+            Url::parse(&address.url(ICON_PULL_PREFIX.trim_matches('/'))).map_err(|error| {
+                ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, error.to_string())
+            })?;
+        url.path_segments_mut()
+            .map_err(|()| ClientApiError::with_code(Code::PULL_ICON_TASK_FAIL, "Invalid icon URL"))?
+            .push(source);
+        let target = Target {
+            app_instance_id: peer,
+            secure: self.encrypt_sync,
+        };
+        let limit = MAX_ICON_SIZE as usize;
+        // Allow framing overhead from short Kotlin records, as on the file pull route.
+        let wire_limit = if target.secure { 2 * limit } else { limit };
+        let response = check_response(
+            self.paste_client
+                .get_bounded(target, url, CHUNK_TIMEOUT, wire_limit)
+                .await,
+        )?;
+        if !has_content_type(&response.headers, "application/octet-stream")
+            || !(1..=limit).contains(&response.body.len())
+        {
+            return Err(ClientApiError::with_code(
+                Code::PULL_ICON_TASK_FAIL,
+                "Expected a nonempty binary icon within the size limit",
             ));
         }
         Ok(response.body)
