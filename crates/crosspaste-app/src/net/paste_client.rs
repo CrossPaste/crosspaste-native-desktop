@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crosspaste_core::dto::pull::FILE_PULL_PATH;
+use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX};
 use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH};
 use crosspaste_crypto::SecureMessageProcessor;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
@@ -83,7 +83,7 @@ impl PasteClient {
                     matches!(
                         url.path(),
                         PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
-                    )
+                    ) || url.path().starts_with(ICON_PULL_PREFIX)
                 }) {
                     attempt.stop()
                 } else {
@@ -193,6 +193,18 @@ impl PasteClient {
     ) -> ClientApiResult<PasteResponse> {
         let request = self.client.get(url).headers(headers).timeout(timeout);
         self.send(request, None, target, None).await
+    }
+
+    pub(crate) async fn get_bounded(
+        &self,
+        target: Target<'_>,
+        url: reqwest::Url,
+        timeout: Duration,
+        response_limit: usize,
+    ) -> ClientApiResult<PasteResponse> {
+        let request = self.client.get(url).timeout(timeout);
+        self.send(request, None, Some(target), Some(response_limit))
+            .await
     }
 
     async fn send(

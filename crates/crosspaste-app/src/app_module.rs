@@ -395,7 +395,7 @@ impl AppModule {
             discovery.stop().await;
         }
         self.paste_server.stop().await;
-        self.paste_pull_service.stop_live_downloads().await;
+        self.paste_pull_service.stop_downloads().await;
         if let Some((stop, task)) = self.push_sweep.take() {
             let _ = stop.send(());
             let _ = task.await;

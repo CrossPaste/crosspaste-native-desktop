@@ -2,9 +2,11 @@
 //! the FTS5 query a search runs (`pasteSearchFtsQuery`).
 
 pub mod files;
+mod icon;
 mod paste_dao;
 mod tag_dao;
 
+pub use icon::SourceIcon;
 pub use paste_dao::{FileReceivePrepare, LivePasteReceipt, PasteSearch, SqlPasteDao};
 pub use tag_dao::SqlPasteTagDao;
 

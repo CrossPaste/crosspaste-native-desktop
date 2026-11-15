@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const FILE_PULL_PATH: &str = "/pull/file";
+pub const ICON_PULL_PREFIX: &str = "/pull/icon/";
+pub const ICON_PULL_PATH: &str = "/pull/icon/{source}";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
