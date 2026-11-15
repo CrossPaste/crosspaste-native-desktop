@@ -3,16 +3,17 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use crosspaste_core::dto::push::{
-    FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PushCompleteResponse, headers,
+    FILE_PUSH_PATH, ICON_PUSH_PATH, PUSH_COMPLETE_PATH, PushCompleteResponse, headers,
 };
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
-use crosspaste_core::paste::file_transfer_limits::MAX_SESSION_TOKEN_LENGTH;
+use crosspaste_core::paste::file_transfer_limits::{MAX_ICON_SIZE, MAX_SESSION_TOKEN_LENGTH};
+use crosspaste_storage::paste::SourceIcon;
 
 use super::paste::PasteRouting;
 use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
@@ -26,6 +27,7 @@ pub(super) fn push_routes() -> Router<Arc<PasteRouting>> {
     Router::new()
         .route(FILE_PUSH_PATH, post(upload_chunk))
         .route(PUSH_COMPLETE_PATH, post(complete))
+        .route(ICON_PUSH_PATH, post(upload_icon))
 }
 
 pub(super) async fn prepare(sessions: Arc<PushSessionManager>, paste: PasteData) -> Response {
@@ -120,14 +122,70 @@ async fn complete(
         Err(code) => return fail_response(code),
     };
     let token = token.to_owned();
-    match tokio::task::spawn_blocking(move || routing.push_sessions.complete(id, &peer, &token))
-        .await
+    let sessions = routing.push_sessions.clone();
+    let completion_peer = peer.clone();
+    match tokio::task::spawn_blocking(move || sessions.complete(id, &completion_peer, &token)).await
     {
-        Ok(Ok(missing_chunks)) => success_json(PushCompleteResponse { missing_chunks }),
+        Ok(Ok((missing_chunks, source))) => {
+            if let (Some(pull), Some(source)) = (&routing.file_pull, source) {
+                pull.schedule_pushed_icon(&peer, source);
+            }
+            success_json(PushCompleteResponse { missing_chunks })
+        }
         Ok(Err(code)) => fail_response(code),
         Err(error) => {
             tracing::warn!(id, %error, "Push complete worker failed");
             fail_response(Code::PUSH_COMPLETE_FAIL)
+        }
+    }
+}
+
+async fn upload_icon(
+    State(routing): State<Arc<PasteRouting>>,
+    AppInstanceId(peer): AppInstanceId,
+    Path(source): Path<String>,
+    request: Request,
+) -> Response {
+    if !matches_target(request.headers(), &routing) {
+        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    }
+    let Some(handler) = routing.sync_manager.get_sync_handler(&peer) else {
+        return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
+    };
+    // Chunks carry a token proving the receiver already allowed the transfer. The Kotlin
+    // icon request carries no such proof, so apply the current receive policy to this POST.
+    if !handler.current_sync_runtime_info().allow_receive {
+        return fail_response(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+    }
+    let Some(icon) = SourceIcon::new(routing.paste_dao.user_data_path_provider(), &peer, &source)
+    else {
+        return fail_response(Code::NOT_FOUND_SOURCE);
+    };
+    let body = match receive_body(request).await {
+        Ok(body) if body.len() <= MAX_ICON_SIZE as usize => body,
+        Ok(_) | Err(ReceiveError::TooLarge) => {
+            return fail_response_with(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Code::INVALID_PARAMETER,
+                "Icon payload exceeds route limit",
+            );
+        }
+        Err(ReceiveError::DecryptFail) => return fail_response(Code::DECRYPT_FAIL),
+        Err(ReceiveError::EncryptFail) => return fail_response(Code::ENCRYPT_FAIL),
+        Err(ReceiveError::Unreadable) => return fail_response(Code::UNKNOWN_ERROR),
+    };
+    if body.is_empty() {
+        return fail_response(Code::INVALID_PARAMETER);
+    }
+    match tokio::task::spawn_blocking(move || icon.store(&body)).await {
+        Ok(Ok(())) => success_response(),
+        Ok(Err(error)) => {
+            tracing::warn!(%peer, %source, %error, "Could not store pushed source icon");
+            fail_response(Code::UNKNOWN_ERROR)
+        }
+        Err(error) => {
+            tracing::warn!(%peer, %source, %error, "Source icon write worker failed");
+            fail_response(Code::UNKNOWN_ERROR)
         }
     }
 }
@@ -158,25 +216,31 @@ fn session_headers(headers: &HeaderMap) -> Result<(i64, &str), Code> {
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crosspaste_core::dto::push::ICON_PUSH_PREFIX;
     use crosspaste_core::dto::push::PushPrepareResponse;
     use crosspaste_core::net::fail::FailResponse;
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create};
     use crosspaste_storage::paste::SqlPasteDao;
     use crosspaste_storage::paste::files::get_file_paths;
-    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
     use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
     use serde::de::DeserializeOwned;
 
     use super::*;
+    use crate::config::PasteSyncConfig;
     use crate::net::HostAndPort;
+    use crate::net::client_api::pull::PullClientApi;
     use crate::net::client_api::push::PushClientApi;
     use crate::net::paste_client::PasteClient;
     use crate::net::paste_client::{HEADER_APP_INSTANCE_ID, HEADER_SECURE};
     use crate::net::routing::paste::paste_routing;
-    use crate::sync::file_push_service::FilePushService;
+    use crate::net::routing::pull::{PullRouting, pull_routing};
+    use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
     use crate::sync::files_index::CHUNK_SIZE;
-    use crate::sync::test_support::{Device, LOOPBACK, Served, wait_until};
+    use crate::sync::paste_pull_service::PastePullService;
+    use crate::sync::test_support::{Device, LOOPBACK, Served, host, wait_until};
 
     struct Fixture {
         desktop: Device,
@@ -189,10 +253,16 @@ mod tests {
         server: Served,
         client: reqwest::Client,
         secure: bool,
+        icon_uploads: Arc<AtomicUsize>,
+        pull: Arc<PastePullService>,
     }
 
     impl Fixture {
         async fn new(secure: bool) -> Self {
+            Self::with_icon_uploads(secure, false).await
+        }
+
+        async fn with_icon_uploads(secure: bool, reject_icon: bool) -> Self {
             let desktop = Device::new("desktop");
             let phone = Device::new("phone");
             desktop.pair(&phone);
@@ -218,13 +288,44 @@ mod tests {
                     && manager.get_sync_handler(phone.id()).is_some()
             })
             .await;
-            let routes = paste_routing(Arc::new(PasteRouting::new(
-                desktop.id().into(),
-                manager.clone(),
+            let pull = Arc::new(PastePullService::new(
                 dao.clone(),
+                PullClientApi::new(
+                    Arc::new(PasteClient::new(
+                        desktop.id().into(),
+                        desktop.secure_store.clone(),
+                    )),
+                    secure,
+                ),
+                manager.clone(),
                 8,
-                sessions.clone(),
-            )));
+            ));
+            let icon_uploads = Arc::new(AtomicUsize::new(0));
+            let routes = paste_routing(Arc::new(
+                PasteRouting::new(
+                    desktop.id().into(),
+                    manager.clone(),
+                    dao.clone(),
+                    8,
+                    sessions.clone(),
+                )
+                .with_file_pull(pull.clone()),
+            ))
+            .layer(axum::middleware::from_fn({
+                let icon_uploads = icon_uploads.clone();
+                move |request: Request, next: axum::middleware::Next| {
+                    let icon_uploads = icon_uploads.clone();
+                    async move {
+                        if request.uri().path().starts_with(ICON_PUSH_PREFIX) {
+                            icon_uploads.fetch_add(1, Ordering::Relaxed);
+                            if reject_icon {
+                                return fail_response(Code::UNKNOWN_ERROR);
+                            }
+                        }
+                        next.run(request).await
+                    }
+                }
+            }));
             let server = desktop.serve_routes(manager.clone(), routes).await;
             Self {
                 desktop,
@@ -237,6 +338,8 @@ mod tests {
                 server,
                 client: reqwest::Client::builder().no_proxy().build().unwrap(),
                 secure,
+                icon_uploads,
+                pull,
             }
         }
 
@@ -411,7 +514,7 @@ mod tests {
                     )),
                     secure,
                 ),
-                paths,
+                paths.clone(),
             );
             let expected: Vec<_> = (0..CHUNK_SIZE + 37).map(|i| (i % 251) as u8).collect();
             let extra = b"cross-file boundary";
@@ -444,6 +547,13 @@ mod tests {
             files.base_path = Some(storage.path().to_str().unwrap().into());
             files.relative_path_list = vec!["z-first.bin".into(), "nested".into()];
             source.remote = false;
+            let app = "File App % é";
+            let icon_bytes = b"source icon bytes";
+            source.source = Some(app.into());
+            SourceIcon::new(&paths, receiver.phone.id(), app)
+                .unwrap()
+                .store(icon_bytes)
+                .unwrap();
             let address = HostAndPort::new(LOOPBACK, receiver.server.port);
 
             service
@@ -474,6 +584,340 @@ mod tests {
             assert_eq!(fs::read(&files[0]).unwrap(), expected);
             assert_eq!(fs::read(files[1].join("a")).unwrap(), extra);
             assert_eq!(fs::read(files[1].join("z")).unwrap(), b"");
+            assert_eq!(receiver.icon_uploads.load(Ordering::Relaxed), 1);
+            let cached = SourceIcon::new(&receiver.paths, receiver.phone.id(), app).unwrap();
+            assert_eq!(cached.read().unwrap(), icon_bytes);
+            receiver.pull.stop_downloads().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pushed_files_settle_when_the_icon_upload_fails_and_get_repairs_the_cache() {
+        for secure in [false, true] {
+            let receiver = Fixture::with_icon_uploads(secure, true).await;
+            let storage = tempfile::tempdir().unwrap();
+            let paths = Arc::new(UserDataPathProvider::new(storage.path().into()));
+            let dao = Arc::new(SqlPasteDao::new(
+                receiver.phone.app_info.clone(),
+                receiver.phone.database.clone(),
+                paths.clone(),
+            ));
+            let app = "fallback.editor";
+            let icon_bytes = b"icon served by GET";
+            SourceIcon::new(&paths, receiver.phone.id(), app)
+                .unwrap()
+                .store(icon_bytes)
+                .unwrap();
+            let manager = receiver.phone.sync_manager();
+            let callback = receiver
+                .phone
+                .serve_routes(
+                    manager.clone(),
+                    pull_routing(Arc::new(PullRouting::new(
+                        receiver.phone.id().into(),
+                        dao,
+                        manager.clone(),
+                        PasteSyncConfig::default(),
+                    ))),
+                )
+                .await;
+            receiver.desktop.know(
+                &receiver.phone,
+                callback.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            receiver.phone.know(
+                &receiver.desktop,
+                receiver.server.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            manager.start();
+            wait_until(|| manager.get_sync_handler(receiver.desktop.id()).is_some()).await;
+            wait_until(|| {
+                let info = receiver
+                    .manager
+                    .get_sync_handler(receiver.phone.id())
+                    .unwrap()
+                    .current_sync_runtime_info();
+                info.port == i32::from(callback.port) && info.connect_state == sync_state::CONNECTED
+            })
+            .await;
+
+            let bytes = b"already committed file";
+            fs::write(storage.path().join("one.bin"), bytes).unwrap();
+            let mut data = paste(43, false, [("one.bin", file(bytes.len()))]);
+            data.remote = false;
+            data.source = Some(app.into());
+            let Some(PasteItem::Files(item)) = data.paste_appear_item.as_mut() else {
+                unreachable!()
+            };
+            item.base_path = Some(storage.path().to_str().unwrap().into());
+            item.relative_path_list = vec!["one.bin".into()];
+            let sender = FilePushService::new(
+                PushClientApi::new(
+                    Arc::new(PasteClient::new(
+                        receiver.phone.id().into(),
+                        receiver.phone.secure_store.clone(),
+                    )),
+                    secure,
+                ),
+                paths,
+            );
+            assert_eq!(
+                sender
+                    .push_files(
+                        data,
+                        receiver.desktop.id(),
+                        &HostAndPort::new(LOOPBACK, receiver.server.port)
+                    )
+                    .await,
+                Ok(FileSendOutcome::Pushed)
+            );
+            assert_eq!(receiver.icon_uploads.load(Ordering::Relaxed), 1);
+            let loaded = receiver
+                .dao
+                .get_latest_loaded_paste_data()
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs::read(&receiver.file_paths(loaded.id)[0]).unwrap(), bytes);
+            assert_eq!(
+                receiver.dao.pull_after_id(receiver.phone.id()).unwrap(),
+                Some(43)
+            );
+            let icon = SourceIcon::new(&receiver.paths, receiver.phone.id(), app).unwrap();
+            wait_until(|| icon.is_cached().unwrap()).await;
+            assert_eq!(icon.read().unwrap(), icon_bytes);
+            receiver.pull.stop_downloads().await;
+            manager.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_requests_missing_icons_and_complete_rechecks_the_cache() {
+        let f = Fixture::new(false).await;
+        SourceIcon::new(&f.paths, f.phone.id(), "cached")
+            .unwrap()
+            .store(b"existing icon")
+            .unwrap();
+        let icon_dir = f.paths.resolve(AppFileType::Icon).join(f.phone.id());
+        fs::write(icon_dir.join("empty.png"), []).unwrap();
+        fs::write(icon_dir.join("removed.png"), b"will be removed").unwrap();
+        fs::File::create(icon_dir.join("oversized.png"))
+            .unwrap()
+            .set_len(MAX_ICON_SIZE as u64 + 1)
+            .unwrap();
+        for (id, (source, need_icon, fallback)) in [
+            (None, false, None),
+            (Some("../bad"), false, None),
+            (Some("cached"), false, None),
+            (Some("missing"), true, Some("missing")),
+            (Some("empty"), true, Some("empty")),
+            (Some("oversized"), true, Some("oversized")),
+            (Some("filled"), true, None),
+            (Some("removed"), false, Some("removed")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = PasteData {
+                source: source.map(str::to_owned),
+                ..paste(id as i64 + 1, false, [("sample.bin", file(1))])
+            };
+            let response: PushPrepareResponse = f.decode(f.prepare(&data).await).await;
+            assert_eq!(response.need_icon, need_icon, "{source:?}");
+            assert_eq!(
+                f.sessions
+                    .complete(response.paste_id, f.phone.id(), &response.session_token),
+                Ok((vec![0], None))
+            );
+            if source == Some("filled") {
+                fs::write(icon_dir.join("filled.png"), b"cached during push").unwrap();
+            }
+            if source == Some("removed") {
+                fs::remove_file(icon_dir.join("removed.png")).unwrap();
+            }
+            assert_eq!(
+                f.chunk(&response, 0, vec![1]).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                f.sessions
+                    .complete(response.paste_id, f.phone.id(), &response.session_token),
+                Ok((Vec::new(), fallback.map(str::to_owned))),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn icon_upload_rejects_wrong_peer_paths_keys_and_sizes_without_writing() {
+        use axum::body::{Body, Bytes, to_bytes};
+        use tower::ServiceExt;
+
+        for secure in [false, true] {
+            let f = Fixture::new(secure).await;
+            let path = "sync/icon/push/Editor";
+            let post = |path, bytes| {
+                f.body(
+                    f.request(path, f.phone.id()),
+                    bytes,
+                    "application/octet-stream",
+                )
+                .send()
+            };
+            assert_error(
+                post("sync/icon/push/invalid%2Fname", vec![1])
+                    .await
+                    .unwrap(),
+                Code::NOT_FOUND_SOURCE,
+            )
+            .await;
+            assert_error(
+                f.request(path, "unknown").send().await.unwrap(),
+                Code::NOT_FOUND_APP_INSTANCE_ID,
+            )
+            .await;
+            let wrong_target = f
+                .client
+                .post(HostAndPort::new(LOOPBACK, f.server.port).url(path))
+                .header(HEADER_APP_INSTANCE_ID, f.phone.id())
+                .header(HEADER_TARGET_APP_INSTANCE_ID, "wrong")
+                .send()
+                .await
+                .unwrap();
+            assert_error(wrong_target, Code::NOT_MATCH_APP_INSTANCE_ID).await;
+            if secure {
+                let wrong_key = Device::new(f.phone.id());
+                wrong_key.trust(f.desktop.id(), &f.desktop);
+                let wrong = wrong_key
+                    .secure_store
+                    .get_message_processor(f.desktop.id())
+                    .unwrap();
+                let receiver = f
+                    .desktop
+                    .secure_store
+                    .get_message_processor(f.phone.id())
+                    .unwrap();
+                // A CBC message from a different key can coincidentally have valid padding.
+                let body = (0..32)
+                    .map(|_| wrong.encrypt(b"icon"))
+                    .find(|ciphertext| receiver.decrypt(ciphertext).is_err())
+                    .unwrap();
+                let response = f
+                    .request(path, f.phone.id())
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_error(response, Code::DECRYPT_FAIL).await;
+            }
+            for size in [MAX_ICON_SIZE as usize + 1, MAX_ICON_SIZE as usize + 64] {
+                let response = post(path, vec![1; size]).await.unwrap();
+                assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+                assert_error(response, Code::INVALID_PARAMETER).await;
+            }
+            let empty = post(path, Vec::new()).await.unwrap();
+            assert_eq!(empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_error(empty, Code::INVALID_PARAMETER).await;
+            let icon = SourceIcon::new(&f.paths, f.phone.id(), "Editor").unwrap();
+            assert!(!icon.is_cached().unwrap());
+            let bytes = vec![17; MAX_ICON_SIZE as usize];
+            assert_eq!(
+                post(path, bytes.clone()).await.unwrap().status(),
+                StatusCode::OK
+            );
+
+            let router = paste_routing(Arc::new(PasteRouting::new(
+                f.desktop.id().into(),
+                f.manager.clone(),
+                f.dao.clone(),
+                8,
+                f.sessions.clone(),
+            )))
+            .layer(axum::middleware::from_fn_with_state(
+                f.desktop.secure_store.clone(),
+                crate::net::plugin::server_encryption::server_encryption,
+            ));
+            let interrupted_body = || {
+                Body::from_stream(futures_util::stream::iter([
+                    Ok(Bytes::from_static(b"partial")),
+                    Err(std::io::Error::other("interrupted")),
+                ]))
+            };
+            for source in ["Editor", "Interrupted"] {
+                let mut request = Request::post(format!("/sync/icon/push/{source}"))
+                    .header(HEADER_APP_INSTANCE_ID, f.phone.id())
+                    .header(HEADER_TARGET_APP_INSTANCE_ID, f.desktop.id());
+                if secure {
+                    request = request.header(HEADER_SECURE, "1");
+                }
+                let response = router
+                    .clone()
+                    .oneshot(request.body(interrupted_body()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            assert_eq!(icon.read().unwrap(), bytes);
+            assert!(
+                !SourceIcon::new(&f.paths, f.phone.id(), "Interrupted")
+                    .unwrap()
+                    .is_cached()
+                    .unwrap()
+            );
+            assert_eq!(
+                f.paths
+                    .resolve(AppFileType::Icon)
+                    .join(f.phone.id())
+                    .read_dir()
+                    .unwrap()
+                    .count(),
+                1
+            );
+
+            f.desktop
+                .dao
+                .update_allow_receive(&SyncRuntimeInfo {
+                    allow_receive: false,
+                    ..f.desktop.stored(f.phone.id())
+                })
+                .unwrap();
+            wait_until(|| {
+                !f.manager
+                    .get_sync_handler(f.phone.id())
+                    .unwrap()
+                    .current_sync_runtime_info()
+                    .allow_receive
+            })
+            .await;
+            let unread = futures_util::stream::poll_fn(
+                |_| -> std::task::Poll<Option<Result<Bytes, std::io::Error>>> {
+                    panic!("disabled icon upload must not read its body")
+                },
+            );
+            let response = router
+                .oneshot(
+                    Request::post("/sync/icon/push/Editor")
+                        .header(HEADER_APP_INSTANCE_ID, f.phone.id())
+                        .header(HEADER_TARGET_APP_INSTANCE_ID, f.desktop.id())
+                        .header(HEADER_SECURE, "1")
+                        .body(Body::from_stream(unread))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<FailResponse>(&body)
+                    .unwrap()
+                    .error_code,
+                Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER.code()
+            );
         }
     }
 
@@ -739,7 +1183,7 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         restarted.recover_interrupted().unwrap();
         assert_eq!(
             restarted.complete(session.paste_id, f.phone.id(), &session.session_token),
-            Ok(Vec::new())
+            Ok((Vec::new(), None))
         );
         assert_eq!(
             restarted.complete(session.paste_id, "tablet", &session.session_token),

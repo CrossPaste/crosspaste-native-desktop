@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crosspaste_core::dto::push::{
-    FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH, PushCompleteResponse,
+    FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH, PushCompleteResponse,
     PushPrepareResponse, headers,
 };
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
+use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderValue};
 
 use super::{ClientApiError, ClientApiResult, request_json, request_unit};
@@ -18,6 +19,7 @@ use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 const COMPLETE_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const ICON_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct PushClientApi {
     paste_client: Arc<PasteClient>,
@@ -122,6 +124,36 @@ impl PushClientApi {
                     &address.url(PUSH_COMPLETE_PATH.trim_start_matches('/')),
                     COMPLETE_TIMEOUT,
                     session_headers(session)?,
+                )
+                .await,
+        )
+    }
+
+    pub async fn push_icon(
+        &self,
+        source: &str,
+        bytes: Vec<u8>,
+        peer: &str,
+        address: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        let mut url =
+            Url::parse(&address.url(ICON_PUSH_PREFIX.trim_matches('/'))).map_err(|error| {
+                ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, error.to_string())
+            })?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                ClientApiError::with_code(Code::PUSH_CHUNK_UPLOAD_FAIL, "Invalid icon URL")
+            })?
+            .push(source);
+        request_unit(
+            self.paste_client
+                .post_binary(
+                    bytes,
+                    "application/octet-stream",
+                    self.target(peer),
+                    url.as_str(),
+                    ICON_TIMEOUT,
+                    HeaderMap::new(),
                 )
                 .await,
         )
