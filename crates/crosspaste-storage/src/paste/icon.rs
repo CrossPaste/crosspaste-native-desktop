@@ -53,7 +53,10 @@ impl SourceIcon {
         Ok(bytes)
     }
 
-    /// Publish a complete icon without replacing one that another transfer cached first.
+    /// Publish a complete icon atomically. Keep existing regular files within the size limit
+    /// and replace empty or oversized regular files.
+    ///
+    /// Call from a blocking context because this method writes and syncs a temporary file.
     pub fn store(&self, bytes: &[u8]) -> io::Result<()> {
         check_size(bytes.len() as u64)?;
         // The configured storage root may be a link. Its managed children may not.
