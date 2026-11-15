@@ -3,10 +3,15 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crosspaste_core::paste::file_transfer_limits::MAX_ICON_SIZE;
 
 use crate::path::{AppFileType, UserDataPathProvider};
+
+// Serialize the size check and replacement if two writers repair the same
+// path, including aliases on a case-insensitive filesystem.
+static ICON_PUBLISH: Mutex<()> = Mutex::new(());
 
 pub struct SourceIcon {
     root: PathBuf,
@@ -30,15 +35,17 @@ impl SourceIcon {
     }
 
     pub fn is_cached(&self) -> io::Result<bool> {
-        match self.cached_size() {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+        Ok(self
+            .file_size()?
+            .is_some_and(|size| check_size(size).is_ok()))
     }
 
     pub fn read(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(self.cached_size()? as usize);
+        let size = self
+            .file_size()?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "source icon is missing"))?;
+        check_size(size)?;
+        let mut bytes = Vec::with_capacity(size as usize);
         File::open(&self.file)?
             .take(MAX_ICON_SIZE as u64 + 1)
             .read_to_end(&mut bytes)?;
@@ -49,9 +56,6 @@ impl SourceIcon {
     /// Publish a complete icon without replacing one that another transfer cached first.
     pub fn store(&self, bytes: &[u8]) -> io::Result<()> {
         check_size(bytes.len() as u64)?;
-        if self.is_cached()? {
-            return Ok(());
-        }
         // The configured storage root may be a link. Its managed children may not.
         fs::create_dir_all(self.root.parent().expect("icons have a storage root"))?;
         for directory in [&self.root, &self.device_dir] {
@@ -65,27 +69,47 @@ impl SourceIcon {
         let mut temp = tempfile::NamedTempFile::new_in(&self.device_dir)?;
         temp.write_all(bytes)?;
         temp.as_file().sync_all()?;
+        let _publish = ICON_PUBLISH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         match temp.persist_noclobber(&self.file) {
             Ok(_) => Ok(()),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                self.cached_size().map(drop)
+                match self.file_size()? {
+                    Some(size) if check_size(size).is_ok() => Ok(()),
+                    // Leave the invalid entry in place until its complete replacement is ready.
+                    Some(_) => error
+                        .file
+                        .persist(&self.file)
+                        .map(drop)
+                        .map_err(|e| e.error),
+                    None => error
+                        .file
+                        .persist_noclobber(&self.file)
+                        .map(drop)
+                        .map_err(|e| e.error),
+                }
             }
             Err(error) => Err(error.error),
         }
     }
 
-    fn cached_size(&self) -> io::Result<u64> {
-        require_directory(&self.root)?;
-        require_directory(&self.device_dir)?;
-        let metadata = fs::symlink_metadata(&self.file)?;
+    fn file_size(&self) -> io::Result<Option<u64>> {
+        let metadata = match require_directory(&self.root)
+            .and_then(|()| require_directory(&self.device_dir))
+            .and_then(|()| fs::symlink_metadata(&self.file))
+        {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if !metadata.is_file() || is_link(&metadata) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "icon is not a regular file",
             ));
         }
-        check_size(metadata.len())?;
-        Ok(metadata.len())
+        Ok(Some(metadata.len()))
     }
 }
 
@@ -223,11 +247,13 @@ mod tests {
         fs::remove_file(&root).unwrap();
         fs::create_dir(&root).unwrap();
         symlink(outside.path(), &device).unwrap();
+        assert!(icon.is_cached().is_err());
         assert!(icon.read().is_err());
         assert!(icon.store(b"new").is_err());
         fs::remove_file(&device).unwrap();
         fs::create_dir(&device).unwrap();
         symlink(&external, &leaf).unwrap();
+        assert!(icon.is_cached().is_err());
         assert!(icon.read().is_err());
         assert!(icon.store(b"new").is_err());
         assert_eq!(fs::read(&external).unwrap(), b"outside");

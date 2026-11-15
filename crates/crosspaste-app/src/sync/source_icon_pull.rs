@@ -39,7 +39,11 @@ impl SourceIconPull {
         };
         active.retain(|_, task| !task.is_finished());
         let key = (peer.to_owned(), source);
-        if active.len() >= MAX_ICON_PULLS || active.contains_key(&key) {
+        if active.contains_key(&key) {
+            return;
+        }
+        if active.len() >= MAX_ICON_PULLS {
+            tracing::debug!(peer, source = %key.1, limit = MAX_ICON_PULLS, "Source icon pull slots exhausted");
             return;
         }
         let (peer, source) = key.clone();
@@ -95,7 +99,7 @@ async fn pull(
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{fs, io};
 
     use axum::Router;
     use axum::body::{Body, Bytes};
@@ -110,7 +114,7 @@ mod tests {
     use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
 
     #[tokio::test]
-    async fn icon_pulls_coalesce_reuse_cache_and_preserve_it_on_interruption() {
+    async fn icon_pulls_coalesce_reuse_and_repair_cache() {
         const BINARY: [(header::HeaderName, &str); 1] =
             [(header::CONTENT_TYPE, "application/octet-stream")];
         let desktop = Device::new("desktop");
@@ -135,21 +139,20 @@ mod tests {
                 }
             }
         };
+        let successful = {
+            let stalled = stalled.clone();
+            move || {
+                let started = stalled();
+                async move {
+                    started.await;
+                    (BINARY, "source icon")
+                }
+            }
+        };
         let server = serve(
             Router::new()
-                .route(
-                    "/pull/icon/ok",
-                    get({
-                        let stalled = stalled.clone();
-                        move || {
-                            let started = stalled();
-                            async move {
-                                started.await;
-                                (BINARY, "source icon")
-                            }
-                        }
-                    }),
-                )
+                .route("/pull/icon/ok", get(successful.clone()))
+                .route("/pull/icon/concurrent", get(successful))
                 .route(
                     "/pull/icon/interrupted",
                     get(move || {
@@ -211,6 +214,22 @@ mod tests {
         wait_until(done).await;
         assert_eq!(stamped.available_permits(), 0);
 
+        let peer_dir = paths.resolve(AppFileType::Icon).join("peer");
+        let damaged_path = peer_dir.join("ok.png");
+        for size in [0, MAX_ICON_SIZE as u64 + 1] {
+            fs::File::create(&damaged_path)
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+            schedule("ok");
+            wait_until(|| stamped.available_permits() == 1).await;
+            assert_eq!(fs::metadata(&damaged_path).unwrap().len(), size);
+            stamped.try_acquire().unwrap().forget();
+            release.add_permits(1);
+            wait_until(done).await;
+            assert_eq!(icon.read().unwrap(), b"source icon");
+        }
+
         schedule("interrupted");
         wait_until(|| stamped.available_permits() == 1).await;
         stamped.try_acquire().unwrap().forget();
@@ -219,9 +238,10 @@ mod tests {
         let icon = SourceIcon::new(&paths, "peer", "interrupted").unwrap();
         assert!(!icon.is_cached().unwrap());
 
-        schedule("interrupted");
+        schedule("concurrent");
         wait_until(|| stamped.available_permits() == 1).await;
         stamped.try_acquire().unwrap().forget();
+        let icon = SourceIcon::new(&paths, "peer", "concurrent").unwrap();
         icon.store(b"cached by another transfer").unwrap();
         release.add_permits(1);
         wait_until(done).await;
@@ -230,15 +250,7 @@ mod tests {
         schedule("redirect");
         wait_until(done).await;
         assert_eq!(stamped.available_permits(), 0);
-        assert_eq!(
-            paths
-                .resolve(AppFileType::Icon)
-                .join("peer")
-                .read_dir()
-                .unwrap()
-                .count(),
-            2,
-        );
+        assert_eq!(peer_dir.read_dir().unwrap().count(), 2);
         icons.stop().await;
     }
 }
