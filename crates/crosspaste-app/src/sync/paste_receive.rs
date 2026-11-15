@@ -65,12 +65,23 @@ pub async fn store_live(
     if disposition == PasteDisposition::NeedsDownload {
         return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
     }
+    store_live_with_policy(dao, paste, disposition == PasteDisposition::Store).await
+}
+
+pub(super) async fn store_live_discard(
+    dao: Arc<SqlPasteDao>,
+    paste: PasteData,
+) -> Result<(), Code> {
+    store_live_with_policy(dao, paste, false).await.map(drop)
+}
+
+async fn store_live_with_policy(
+    dao: Arc<SqlPasteDao>,
+    paste: PasteData,
+    keep: bool,
+) -> Result<Option<i64>, Code> {
     let peer = paste.app_instance_id.clone();
-    match tokio::task::spawn_blocking(move || {
-        dao.receive_live_paste(&paste, disposition == PasteDisposition::Store)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || dao.receive_live_paste(&paste, keep)).await {
         Ok(Ok(LivePasteReceipt::Accepted { local_id })) => Ok(local_id),
         Ok(Ok(LivePasteReceipt::UnknownPeer)) => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
         Ok(Ok(LivePasteReceipt::ReceiveDisabled)) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
