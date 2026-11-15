@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Request, State};
+use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, Uri, header};
+use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
+use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PATH, PullFileRequest};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 
 use crate::config::PasteSyncConfig;
 use crate::net::paste_client::HEADER_TARGET_APP_INSTANCE_ID;
@@ -40,6 +40,7 @@ pub fn pull_routing(routing: Arc<PullRouting>) -> Router {
         .route("/pull/pasteBatch", get(paste_batch))
         .route("/pull/paste", get(latest_paste))
         .route(FILE_PULL_PATH, post(pull_file))
+        .route(ICON_PULL_PATH, get(pull_icon))
         .with_state(routing)
 }
 
@@ -61,16 +62,53 @@ impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
         if target != Some(routing.app_instance_id.as_str()) {
             return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
         }
-        let handler = routing
-            .sync_manager
-            .get_sync_handler(&caller)
-            .ok_or_else(|| fail_response(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID))?;
-        if !handler.current_sync_runtime_info().allow_send {
-            return Err(fail_response(
-                StandardErrorCode::SYNC_NOT_ALLOW_SEND_BY_USER,
-            ));
-        }
+        routing.check_sender(&caller).map_err(fail_response)?;
         Ok(Self)
+    }
+}
+
+async fn pull_icon(
+    State(routing): State<Arc<PullRouting>>,
+    AppInstanceId(caller): AppInstanceId,
+    Path(source): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    use StandardErrorCode as Code;
+
+    // Kotlin PullClientApi sends no target header for an icon GET.
+    if headers
+        .get(HEADER_TARGET_APP_INSTANCE_ID)
+        .is_some_and(|target| target.as_bytes() != routing.app_instance_id.as_bytes())
+    {
+        return fail_response(Code::NOT_MATCH_APP_INSTANCE_ID);
+    }
+    if let Err(code) = routing.check_sender(&caller) {
+        return fail_response(code);
+    }
+    let Some(icon) = SourceIcon::new(
+        routing.paste_dao.user_data_path_provider(),
+        &routing.app_instance_id,
+        &source,
+    ) else {
+        return fail_response(Code::NOT_FOUND_SOURCE);
+    };
+    match tokio::task::spawn_blocking(move || icon.read()).await {
+        Ok(Ok(bytes)) => {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
+        }
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::InvalidData => fail_response_with(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Code::NOT_FOUND_ICON,
+            "Icon size is outside the transfer limit",
+        ),
+        Ok(Err(error)) => {
+            tracing::debug!(%source, %error, "Could not read source icon");
+            fail_response(Code::NOT_FOUND_ICON)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Source icon read worker failed");
+            fail_response(Code::UNKNOWN_ERROR)
+        }
     }
 }
 
@@ -192,6 +230,17 @@ impl PullRouting {
         }
     }
 
+    fn check_sender(&self, caller: &str) -> Result<(), StandardErrorCode> {
+        let handler = self
+            .sync_manager
+            .get_sync_handler(caller)
+            .ok_or(StandardErrorCode::NOT_FOUND_APP_INSTANCE_ID)?;
+        if !handler.current_sync_runtime_info().allow_send {
+            return Err(StandardErrorCode::SYNC_NOT_ALLOW_SEND_BY_USER);
+        }
+        Ok(())
+    }
+
     fn read_file_chunk(&self, request: PullFileRequest) -> Result<Vec<u8>, StandardErrorCode> {
         use StandardErrorCode as Code;
 
@@ -310,6 +359,7 @@ mod tests {
 
     use super::*;
     use crate::net::HostAndPort;
+    use crate::net::client_api::pull::PullClientApi;
     use crate::net::paste_client::{
         DEFAULT_TIMEOUT, HEADER_APP_INSTANCE_ID, HEADER_SECURE, PasteClient, Target,
     };
@@ -491,6 +541,86 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(serde_json::to_vec(request).unwrap()))
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn icon_pull_serves_local_icons_with_kotlin_headers_and_binary_encryption() {
+        use StandardErrorCode as Code;
+        use crosspaste_core::paste::file_transfer_limits::MAX_ICON_SIZE;
+
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let paths = f.routing.paste_dao.user_data_path_provider();
+        let source = "App % é";
+        let url_path = "/pull/icon/App%20%25%20%C3%A9";
+        let bytes: Vec<_> = (0..MAX_ICON_SIZE as usize)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        SourceIcon::new(paths, LOCAL, source)
+            .unwrap()
+            .store(&bytes)
+            .unwrap();
+        SourceIcon::new(paths, CALLER, "remote")
+            .unwrap()
+            .store(b"remote cache")
+            .unwrap();
+        for (caller, target, code) in [
+            (None, None, Code::NOT_FOUND_APP_INSTANCE_ID),
+            (Some("stranger"), None, Code::NOT_FOUND_APP_INSTANCE_ID),
+            (Some(CALLER), Some("wrong"), Code::NOT_MATCH_APP_INSTANCE_ID),
+        ] {
+            assert_failure(f.request(url_path, caller, target).await, code);
+        }
+        assert_failure(
+            f.request("/pull/icon/bad%2Fsource", Some(CALLER), None)
+                .await,
+            Code::NOT_FOUND_SOURCE,
+        );
+        assert_failure(
+            f.request("/pull/icon/remote", Some(CALLER), None).await,
+            Code::NOT_FOUND_ICON,
+        );
+        let (status, plain) = f.request(url_path, Some(CALLER), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(plain, bytes);
+
+        let phone = Device::new(CALLER);
+        f.desktop.pair(&phone);
+        let server = serve(f.router.clone()).await;
+        let address = HostAndPort::new(LOOPBACK, server.port);
+        let client = Arc::new(PasteClient::new(CALLER.into(), phone.secure_store.clone()));
+        for secure in [false, true] {
+            let pull = PullClientApi::new(client.clone(), secure);
+            assert_eq!(
+                pull.pull_icon(source, LOCAL, &address).await.unwrap(),
+                bytes
+            );
+        }
+        let too_large = paths
+            .resolve(AppFileType::Icon)
+            .join(LOCAL)
+            .join("large.png");
+        fs::File::create(too_large)
+            .unwrap()
+            .set_len(MAX_ICON_SIZE as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            f.get("/pull/icon/large").await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let handler = f.routing.sync_manager.get_sync_handler(CALLER).unwrap();
+        f.desktop
+            .dao
+            .update_allow_send(&crosspaste_storage::sync::SyncRuntimeInfo {
+                allow_send: false,
+                ..f.desktop.stored(CALLER)
+            })
+            .unwrap();
+        wait_until(|| !handler.current_sync_runtime_info().allow_send).await;
+        assert_failure(
+            f.request(url_path, Some(CALLER), None).await,
+            Code::SYNC_NOT_ALLOW_SEND_BY_USER,
+        );
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::source_icon_pull::SourceIconPull;
 use crate::sync::sync_manager::SyncManager;
 
 const MAX_PULL_BATCH_LIMIT: usize = 50;
@@ -28,6 +29,7 @@ pub struct PastePullService {
     paste_dao: Arc<SqlPasteDao>,
     pull_client: Arc<PullClientApi>,
     file_pull: Arc<FilePullService>,
+    icon_pull: Arc<SourceIconPull>,
     sync_manager: Arc<SyncManager>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
@@ -44,10 +46,12 @@ impl PastePullService {
         sync_manager: Arc<SyncManager>,
         max_non_file_paste_size: i64,
     ) -> Self {
+        let pull_client = Arc::new(pull_client);
         Self {
             file_pull: Arc::new(FilePullService::new(paste_dao.clone())),
+            icon_pull: Arc::new(SourceIconPull::new(pull_client.clone(), paste_dao.clone())),
             paste_dao,
-            pull_client: Arc::new(pull_client),
+            pull_client,
             sync_manager,
             max_non_file_paste_bytes: non_file_limit_bytes(max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
@@ -116,20 +120,24 @@ impl PastePullService {
         }
         let service = self.file_pull.clone();
         let client = self.pull_client.clone();
+        let icons = self.icon_pull.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            if let Err(error) = service.download_claimed(&client, &address, claimed).await {
-                tracing::warn!(%peer, remote_id, %error, "Live file pull failed");
+            match service.download_claimed(&client, &address, claimed).await {
+                Ok(Some(source)) => icons.schedule(&peer, source, &address),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%peer, remote_id, %error, "Live file pull failed"),
             }
         });
         Ok(())
     }
 
-    pub async fn stop_live_downloads(&self) {
+    pub async fn stop_downloads(&self) {
         let tasks = lock(&self.live_downloads).take();
         if let Some(mut tasks) = tasks {
             tasks.shutdown().await;
         }
+        self.icon_pull.stop().await;
     }
 
     pub async fn pull_device(&self, peer: &str) {
@@ -247,12 +255,16 @@ impl PastePullService {
         };
         for paste in downloads {
             let id = paste.id;
-            if let Err(error) = self
+            match self
                 .file_pull
                 .download(&self.pull_client, &endpoint.1, paste, guard.clone())
                 .await
             {
-                tracing::warn!(peer, id, %error, "Failed to download file paste from history");
+                Ok(Some(source)) => self.icon_pull.schedule(peer, source, &endpoint.1),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(peer, id, %error, "Failed to download file paste from history")
+                }
             }
         }
     }
@@ -312,6 +324,7 @@ mod tests {
     use crosspaste_core::dto::pull::{FILE_PULL_PATH, PullFileRequest};
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::Database;
+    use crosspaste_storage::paste::SourceIcon;
     use crosspaste_storage::paste::files::{file_receive_directories, get_file_paths};
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
@@ -1056,6 +1069,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 &[("z.bin", &first), ("a.bin", &tail)],
                 false,
             );
+            files.source = Some("file.manager".into());
             let nested = source_root.path().join("folder/subfolder");
             fs::create_dir_all(&nested).unwrap();
             fs::write(nested.join("empty.bin"), []).unwrap();
@@ -1089,13 +1103,22 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 },
             );
             item.count += 1;
-            let image = source_paste(
+            let mut image = source_paste(
                 phone.id(),
                 0,
                 source_root.path(),
                 &[("image.png", b"image data")],
                 true,
             );
+            image.source = Some("missing.icon".into());
+            let icon_bytes = b"file manager source icon";
+            SourceIcon::new(remote.user_data_path_provider(), phone.id(), "file.manager")
+                .unwrap()
+                .store(icon_bytes)
+                .unwrap();
+            let cached =
+                SourceIcon::new(local.user_data_path_provider(), phone.id(), "file.manager")
+                    .unwrap();
             let file_id = remote.create_paste_data(&files, None).unwrap();
             let image_id = remote.create_paste_data(&image, None).unwrap();
             assert!(file_id < image_id);
@@ -1103,6 +1126,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             phone.know(&desktop, 1, Vec::new(), sync_state::DISCONNECTED, None);
             phone_manager.start();
             wait_until(|| phone_manager.get_sync_handler(desktop.id()).is_some()).await;
+            let missing_requests = Arc::new(AtomicUsize::new(0));
             let server = phone
                 .serve_routes(
                     phone_manager.clone(),
@@ -1111,7 +1135,22 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                         remote,
                         phone_manager.clone(),
                         PasteSyncConfig::default(),
-                    ))),
+                    )))
+                    .layer(axum::middleware::from_fn({
+                        let missing_requests = missing_requests.clone();
+                        move |request: axum::extract::Request, next: axum::middleware::Next| {
+                            let missing_requests = missing_requests.clone();
+                            async move {
+                                let absent = request.uri().path() == "/pull/icon/missing.icon";
+                                let response = next.run(request).await;
+                                if absent {
+                                    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                                    missing_requests.fetch_add(1, Ordering::Relaxed);
+                                }
+                                response
+                            }
+                        }
+                    })),
                 )
                 .await;
             let manager = desktop.sync_manager();
@@ -1148,6 +1187,16 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                         .is_empty()
                 );
             }
+            wait_until(|| cached.is_cached().unwrap()).await;
+            wait_until(|| missing_requests.load(Ordering::Relaxed) == 1).await;
+            assert_eq!(cached.read().unwrap(), icon_bytes);
+            assert!(
+                !SourceIcon::new(local.user_data_path_provider(), phone.id(), "missing.icon")
+                    .unwrap()
+                    .is_cached()
+                    .unwrap()
+            );
+            pull.stop_downloads().await;
             manager.stop();
             phone_manager.stop();
         }
