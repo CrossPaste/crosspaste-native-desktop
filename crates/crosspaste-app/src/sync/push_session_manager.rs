@@ -132,7 +132,7 @@ impl PushSessionManager {
             chunk_count: chunk_count as i32,
             chunk_size: CHUNK_SIZE as i64,
             session_token: token.clone(),
-            need_icon: self.needs_source_icon(&paste),
+            need_icon: self.missing_source_icon(&paste).is_some(),
         };
         lock(&self.sessions).insert(
             paste.id,
@@ -156,19 +156,14 @@ impl PushSessionManager {
         Ok(response)
     }
 
-    fn needs_source_icon(&self, paste: &PasteData) -> bool {
-        let Some(icon) = paste
-            .source
-            .as_deref()
-            .and_then(|source| SourceIcon::new(&self.paths, &paste.app_instance_id, source))
-        else {
-            return false;
-        };
+    fn missing_source_icon<'a>(&self, paste: &'a PasteData) -> Option<&'a str> {
+        let source = paste.source.as_deref()?;
+        let icon = SourceIcon::new(&self.paths, &paste.app_instance_id, source)?;
         match icon.is_cached() {
-            Ok(cached) => !cached,
+            Ok(cached) => (!cached).then_some(source),
             Err(error) => {
                 tracing::debug!(peer = %paste.app_instance_id, %error, "Could not inspect pushed paste icon cache");
-                false
+                None
             }
         }
     }
@@ -242,7 +237,8 @@ impl PushSessionManager {
         Ok(())
     }
 
-    /// Returns missing chunks and, once committed, the source eligible for icon fallback.
+    /// Returns missing chunks and, once committed, the source if its icon still needs a pull.
+    /// Recheck the cache even when the last chunk already removed the in-memory session.
     pub fn complete(
         &self,
         id: i64,
@@ -251,7 +247,10 @@ impl PushSessionManager {
     ) -> Result<(Vec<i32>, Option<String>), Code> {
         let Some(session) = self.authorized_session(id, peer, token)? else {
             let paste = self.completed_on_disk(id, peer, token)?;
-            return Ok((Vec::new(), paste.source));
+            return Ok((
+                Vec::new(),
+                self.missing_source_icon(&paste).map(str::to_owned),
+            ));
         };
         let progress = lock(&session.progress);
         if progress.state == SessionState::Discarding {
@@ -267,7 +266,10 @@ impl PushSessionManager {
         if missing.is_empty() {
             let _transfer = session.transfer.write().unwrap_or_else(|e| e.into_inner());
             self.finalize(&session)?;
-            return Ok((missing, session.paste.source.clone()));
+            return Ok((
+                missing,
+                self.missing_source_icon(&session.paste).map(str::to_owned),
+            ));
         }
         Ok((missing, None))
     }

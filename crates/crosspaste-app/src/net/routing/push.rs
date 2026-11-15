@@ -152,7 +152,8 @@ async fn upload_icon(
     let Some(handler) = routing.sync_manager.get_sync_handler(&peer) else {
         return fail_response(Code::NOT_FOUND_APP_INSTANCE_ID);
     };
-    // The Kotlin wire request has no session token, so check the current receive policy.
+    // Chunks carry a token proving the receiver already allowed the transfer. The Kotlin
+    // icon request carries no such proof, so apply the current receive policy to this POST.
     if !handler.current_sync_runtime_info().allow_receive {
         return fail_response(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
     }
@@ -696,7 +697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_requests_only_safe_uncached_source_icons() {
+    async fn prepare_requests_missing_icons_and_complete_rechecks_the_cache() {
         let f = Fixture::new(false).await;
         SourceIcon::new(&f.paths, f.phone.id(), "cached")
             .unwrap()
@@ -704,17 +705,20 @@ mod tests {
             .unwrap();
         let icon_dir = f.paths.resolve(AppFileType::Icon).join(f.phone.id());
         fs::write(icon_dir.join("empty.png"), []).unwrap();
+        fs::write(icon_dir.join("removed.png"), b"will be removed").unwrap();
         fs::File::create(icon_dir.join("oversized.png"))
             .unwrap()
             .set_len(MAX_ICON_SIZE as u64 + 1)
             .unwrap();
-        for (id, (source, expected)) in [
-            (None, false),
-            (Some("../bad"), false),
-            (Some("cached"), false),
-            (Some("missing"), true),
-            (Some("empty"), true),
-            (Some("oversized"), true),
+        for (id, (source, need_icon, fallback)) in [
+            (None, false, None),
+            (Some("../bad"), false, None),
+            (Some("cached"), false, None),
+            (Some("missing"), true, Some("missing")),
+            (Some("empty"), true, Some("empty")),
+            (Some("oversized"), true, Some("oversized")),
+            (Some("filled"), true, None),
+            (Some("removed"), false, Some("removed")),
         ]
         .into_iter()
         .enumerate()
@@ -724,7 +728,28 @@ mod tests {
                 ..paste(id as i64 + 1, false, [("sample.bin", file(1))])
             };
             let response: PushPrepareResponse = f.decode(f.prepare(&data).await).await;
-            assert_eq!(response.need_icon, expected, "{source:?}");
+            assert_eq!(response.need_icon, need_icon, "{source:?}");
+            assert_eq!(
+                f.sessions
+                    .complete(response.paste_id, f.phone.id(), &response.session_token),
+                Ok((vec![0], None))
+            );
+            if source == Some("filled") {
+                fs::write(icon_dir.join("filled.png"), b"cached during push").unwrap();
+            }
+            if source == Some("removed") {
+                fs::remove_file(icon_dir.join("removed.png")).unwrap();
+            }
+            assert_eq!(
+                f.chunk(&response, 0, vec![1]).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                f.sessions
+                    .complete(response.paste_id, f.phone.id(), &response.session_token),
+                Ok((Vec::new(), fallback.map(str::to_owned))),
+                "{source:?}"
+            );
         }
     }
 
@@ -796,11 +821,9 @@ mod tests {
                 assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
                 assert_error(response, Code::INVALID_PARAMETER).await;
             }
-            assert_error(
-                post(path, Vec::new()).await.unwrap(),
-                Code::INVALID_PARAMETER,
-            )
-            .await;
+            let empty = post(path, Vec::new()).await.unwrap();
+            assert_eq!(empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_error(empty, Code::INVALID_PARAMETER).await;
             let icon = SourceIcon::new(&f.paths, f.phone.id(), "Editor").unwrap();
             assert!(!icon.is_cached().unwrap());
             let bytes = vec![17; MAX_ICON_SIZE as usize];

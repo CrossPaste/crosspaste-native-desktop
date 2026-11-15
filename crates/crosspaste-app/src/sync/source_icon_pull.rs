@@ -10,9 +10,37 @@ use tokio::task::JoinHandle;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::pairing::lock;
+use crate::sync::sync_handler::SyncHandler;
 
 const MAX_ICON_PULLS: usize = 16;
+const PUSH_ICON_GRACE: Duration = Duration::from_secs(1);
 type IconPulls = HashMap<(String, String), JoinHandle<()>>;
+
+pub(super) enum IconEndpoint {
+    Resolved(HostAndPort),
+    AfterPush(Arc<SyncHandler>),
+}
+
+impl IconEndpoint {
+    async fn address(self) -> Option<HostAndPort> {
+        match self {
+            Self::Resolved(address) => Some(address),
+            Self::AfterPush(handler) => {
+                if !handler.current_sync_runtime_info().allow_receive {
+                    return None;
+                }
+                handler.get_connect_host_address().await?;
+                let info = handler.current_sync_runtime_info();
+                if !info.allow_receive {
+                    return None;
+                }
+                let host = info.connect_host_address.filter(|host| !host.is_empty())?;
+                let port = u16::try_from(info.port).ok().filter(|&port| port != 0)?;
+                Some(HostAndPort::new(host, port))
+            }
+        }
+    }
+}
 
 pub(super) struct SourceIconPull {
     client: Arc<PullClientApi>,
@@ -29,13 +57,7 @@ impl SourceIconPull {
         }
     }
 
-    pub(super) fn schedule(
-        &self,
-        peer: &str,
-        source: String,
-        address: &HostAndPort,
-        delay: Duration,
-    ) {
+    pub(super) fn schedule(&self, peer: &str, source: String, endpoint: IconEndpoint) {
         let Some(icon) = SourceIcon::new(self.dao.user_data_path_provider(), peer, &source) else {
             tracing::debug!(peer, %source, "Skipping invalid source icon path");
             return;
@@ -54,15 +76,14 @@ impl SourceIconPull {
             return;
         }
         let (peer, source) = key.clone();
-        let address = address.clone();
         let client = self.client.clone();
         active.insert(
             key,
             tokio::spawn(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
+                if matches!(&endpoint, IconEndpoint::AfterPush(_)) {
+                    tokio::time::sleep(PUSH_ICON_GRACE).await;
                 }
-                if let Err(error) = pull(&client, &peer, &source, &address, icon).await {
+                if let Err(error) = pull(&client, &peer, &source, endpoint, icon).await {
                     tracing::debug!(%peer, %source, %error, "Could not cache source icon");
                 }
             }),
@@ -86,7 +107,7 @@ async fn pull(
     client: &PullClientApi,
     peer: &str,
     source: &str,
-    address: &HostAndPort,
+    endpoint: IconEndpoint,
     icon: SourceIcon,
 ) -> Result<(), String> {
     let (icon, cached) =
@@ -97,8 +118,12 @@ async fn pull(
     if cached {
         return Ok(());
     }
+    let Some(address) = endpoint.address().await else {
+        tracing::debug!(peer, source, "No usable endpoint for source icon pull");
+        return Ok(());
+    };
     let bytes = client
-        .pull_icon(source, peer, address)
+        .pull_icon(source, peer, &address)
         .await
         .map_err(|error| format!("{error:?}"))?;
     tokio::task::spawn_blocking(move || icon.store(&bytes))
@@ -117,11 +142,35 @@ mod tests {
     use axum::routing::get;
     use crosspaste_core::paste::file_transfer_limits::MAX_ICON_SIZE;
     use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
+    use crosspaste_storage::sync::sync_state;
     use tokio::sync::Semaphore;
 
     use super::*;
     use crate::net::paste_client::PasteClient;
     use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
+
+    #[tokio::test]
+    async fn pushed_icon_fallback_uses_a_saved_host_without_connected_state() {
+        let device = Device::new("desktop");
+        let info = device.know_as(
+            "peer",
+            30404,
+            Vec::new(),
+            sync_state::DISCONNECTED,
+            Some(LOOPBACK),
+        );
+        let manager = device.sync_manager();
+        let handler = Arc::new(manager.create_sync_handler(info.clone()));
+        assert_eq!(
+            IconEndpoint::AfterPush(handler.clone()).address().await,
+            Some(HostAndPort::new(LOOPBACK, 30404))
+        );
+
+        let mut info = info;
+        info.allow_receive = false;
+        handler.update_sync_runtime_info(info);
+        assert_eq!(IconEndpoint::AfterPush(handler).address().await, None);
+    }
 
     #[tokio::test]
     async fn icon_pulls_coalesce_reuse_and_repair_cache() {
@@ -200,8 +249,13 @@ mod tests {
             )),
             dao,
         );
-        let schedule =
-            |source: &str| icons.schedule("peer", source.to_owned(), &address, Duration::ZERO);
+        let schedule = |source: &str| {
+            icons.schedule(
+                "peer",
+                source.to_owned(),
+                IconEndpoint::Resolved(address.clone()),
+            )
+        };
         let done = || {
             lock(&icons.active)
                 .as_ref()

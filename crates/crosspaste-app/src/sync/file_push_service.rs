@@ -321,6 +321,7 @@ mod tests {
             (None, true, true),
             (Some(false), true, true),
             (Some(true), false, true),
+            (Some(true), true, true),
             (Some(true), true, false),
         ] {
             let mut prepare = serde_json::to_value(session()).unwrap();
@@ -354,7 +355,12 @@ mod tests {
                 let count = uploads.clone();
                 router = router.route(
                     ICON_PUSH_PATH,
-                    post(move || async move {
+                    post(move |request: Request| async move {
+                        assert_eq!(request.uri().path(), "/sync/icon/push/editor");
+                        assert_eq!(
+                            to_bytes(request.into_body(), 4096).await.unwrap(),
+                            b"icon"[..]
+                        );
                         count.fetch_add(1, Ordering::Relaxed);
                         success_response()
                     }),
@@ -383,7 +389,10 @@ mod tests {
                     Some(Code::PUSH_COMPLETE_FAIL.code())
                 );
             }
-            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(!route_present));
+            assert_eq!(
+                uploads.load(Ordering::Relaxed),
+                usize::from(need_icon == Some(true) && complete)
+            );
         }
     }
 

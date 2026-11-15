@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::paste::PasteData;
@@ -20,12 +19,11 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
-use crate::sync::source_icon_pull::SourceIconPull;
+use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
 const MAX_PULL_BATCH_LIMIT: usize = 50;
 const MAX_LIVE_DOWNLOADS: usize = 16;
-const PUSH_ICON_GRACE: Duration = Duration::from_secs(1);
 
 pub struct PastePullService {
     paste_dao: Arc<SqlPasteDao>,
@@ -126,7 +124,7 @@ impl PastePullService {
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&client, &address, claimed).await {
-                Ok(Some(source)) => icons.schedule(&peer, source, &address, Duration::ZERO),
+                Ok(Some(source)) => icons.schedule(&peer, source, IconEndpoint::Resolved(address)),
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%peer, remote_id, %error, "Live file pull failed"),
             }
@@ -140,17 +138,11 @@ impl PastePullService {
             return;
         };
         let info = handler.current_sync_runtime_info();
-        if !can_pull_from(&info) || info.platform.is_extension() {
+        if !info.allow_receive || info.platform.is_extension() {
             return;
         }
-        let (Some(host), Some(port)) = (
-            info.connect_host_address.filter(|host| !host.is_empty()),
-            u16::try_from(info.port).ok().filter(|&port| port != 0),
-        ) else {
-            return;
-        };
         self.icon_pull
-            .schedule(peer, source, &HostAndPort::new(host, port), PUSH_ICON_GRACE);
+            .schedule(peer, source, IconEndpoint::AfterPush(handler));
     }
 
     pub async fn stop_downloads(&self) {
@@ -281,10 +273,11 @@ impl PastePullService {
                 .download(&self.pull_client, &endpoint.1, paste, guard.clone())
                 .await
             {
-                Ok(Some(source)) => {
-                    self.icon_pull
-                        .schedule(peer, source, &endpoint.1, Duration::ZERO)
-                }
+                Ok(Some(source)) => self.icon_pull.schedule(
+                    peer,
+                    source,
+                    IconEndpoint::Resolved(endpoint.1.clone()),
+                ),
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(peer, id, %error, "Failed to download file paste from history")
