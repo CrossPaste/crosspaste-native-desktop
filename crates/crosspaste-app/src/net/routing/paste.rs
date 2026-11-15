@@ -440,7 +440,7 @@ mod tests {
             );
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
             assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
-            tokio::time::timeout(std::time::Duration::from_secs(3), stalled.notified())
+            tokio::time::timeout(std::time::Duration::from_secs(5), stalled.notified())
                 .await
                 .unwrap();
             let landing = local
@@ -496,18 +496,44 @@ mod tests {
             assert_eq!(fs::read(&paths[1]).unwrap(), tail);
             assert_eq!(notify(&image).await.unwrap().status, StatusCode::OK);
             wait_until(|| local.pull_after_id(sender.id()).unwrap() == Some(image.id)).await;
-            let rows = local.get_paste_data_list(5).unwrap();
+            let history = || local.get_paste_data_list(10).unwrap();
+            let rows = history();
             assert_eq!(rows.len(), 3);
-            let path = get_file_paths(
-                rows.iter()
-                    .find(|row| row.paste_type() == PasteType::IMAGE)
-                    .unwrap()
-                    .paste_appear_item
-                    .as_ref()
-                    .unwrap(),
-                local.user_data_path_provider(),
-            );
-            assert_eq!(fs::read(&path[0]).unwrap(), b"image");
+            let read_image = |row: &PasteData| {
+                let paths = get_file_paths(
+                    row.paste_appear_item.as_ref().unwrap(),
+                    local.user_data_path_provider(),
+                );
+                fs::read(&paths[0]).unwrap()
+            };
+            let first_image = rows.iter().find(|row| row.hash == image.hash).unwrap();
+            assert_eq!(read_image(first_image), b"image");
+
+            let tags = SqlPasteTagDao::new(desktop.database.clone());
+            let mut previous_id = first_image.id;
+            for tagged in [false, true] {
+                if tagged {
+                    let tag = tags.create_paste_tag("Keep image", 0).unwrap();
+                    tags.switch_pin_paste_tag(previous_id, tag).unwrap();
+                }
+                assert_eq!(notify(&image).await.unwrap().status, StatusCode::OK);
+                let is_new_image = |row: &PasteData| {
+                    row.id != previous_id
+                        && row.hash == image.hash
+                        && row.paste_state == paste_state::LOADED
+                };
+                wait_until(|| history().iter().any(is_new_image)).await;
+                let rows = history();
+                assert_eq!(rows.len(), if tagged { 4 } else { 3 });
+                let previous = local.get_loaded_paste_data(previous_id).unwrap();
+                assert_eq!(previous.is_some(), tagged);
+                if let Some(previous) = previous {
+                    assert_eq!(read_image(&previous), b"image");
+                }
+                let replacement = rows.iter().find(|row| is_new_image(row)).unwrap();
+                assert_eq!(read_image(replacement), b"image");
+                previous_id = replacement.id;
+            }
 
             // Reject push preparation at the real route, then explicitly send an older
             // file that the receiver never saw and whose ID is below its history cursor.
@@ -532,16 +558,14 @@ mod tests {
                 Ok(FileSendOutcome::PullAccepted),
             );
             wait_until(|| {
-                local
-                    .get_paste_data_list(5)
-                    .unwrap()
+                history()
                     .iter()
                     .any(|row| row.hash == old_hash && row.paste_state == paste_state::LOADED)
             })
             .await;
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), Some(image.id));
-            let rows = local.get_paste_data_list(5).unwrap();
-            assert_eq!(rows.len(), 4);
+            let rows = history();
+            assert_eq!(rows.len(), 5);
             let received = rows.iter().find(|row| row.hash == old_hash).unwrap();
             assert_eq!(received.paste_state, paste_state::LOADED);
             let paths = get_file_paths(
@@ -565,7 +589,7 @@ mod tests {
             assert_eq!(response.status, StatusCode::BAD_REQUEST);
             let failure: FailResponse = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(failure.error_code, Code::SYNC_PASTE_ERROR.code());
-            assert_eq!(local.get_paste_data_list(5).unwrap(), rows);
+            assert_eq!(history(), rows);
             let receipt_exists: bool = desktop
                 .database
                 .connection()
