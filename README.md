@@ -22,6 +22,8 @@ Keep the headless service running until the target peer shows as connected in th
 cargo run -p crosspaste-app -- send-file <paste-id> <peer-id>
 ```
 
+The command prefers push. If the peer reports that push preparation is unavailable, the command sends a pull notification. Keep the headless service running while the peer downloads the paste.
+
 See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress.
 
 ## Direction

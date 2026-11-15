@@ -1,4 +1,4 @@
-//! Downloads reserved history files into managed storage.
+//! Downloads files announced live or in a history batch into managed storage.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::dto::pull::PullFileRequest;
+use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
 use futures_util::{StreamExt, stream};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
@@ -37,18 +38,96 @@ impl FilePullService {
     }
 
     pub(super) fn retry_cleanup(&self, peer: &str) {
-        let pending = lock(&self.cleanup.pending).remove(peer).unwrap_or_default();
-        for (id, directories) in pending {
-            self.cleanup.discard(peer, id, directories);
-        }
+        self.cleanup.retry(peer);
     }
 
     pub(super) async fn download(
         &self,
         client: &PullClientApi,
         address: &HostAndPort,
-        mut paste: PasteData,
+        paste: PasteData,
         guard: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<(), String> {
+        let Some(download) = self
+            .claim(paste, Some(guard))
+            .await
+            .map_err(|code| code.name().to_owned())?
+        else {
+            return Ok(());
+        };
+        self.download_claimed(client, address, download).await
+    }
+
+    pub(super) async fn claim_live(
+        &self,
+        paste: PasteData,
+    ) -> Result<Option<ClaimedDownload>, Code> {
+        self.claim(paste, None).await
+    }
+
+    async fn claim(
+        &self,
+        mut paste: PasteData,
+        guard: Option<Arc<OwnedMutexGuard<()>>>,
+    ) -> Result<Option<ClaimedDownload>, Code> {
+        let cleanup = self.cleanup.clone();
+        let runtime = Handle::current();
+        let remote_id = paste.id;
+        tokio::task::spawn_blocking(move || {
+            let failed = |error| {
+                tracing::warn!(remote_id, %error, "Failed to claim file pull");
+                Code::SYNC_PASTE_ERROR
+            };
+            if guard.is_none() {
+                cleanup.retry(&paste.app_instance_id);
+                match cleanup
+                    .dao
+                    .prepare_live_file_pull(&mut paste)
+                    .map_err(failed)?
+                {
+                    FileReceivePrepare::Prepared { .. } => {}
+                    FileReceivePrepare::AlreadyReceiving | FileReceivePrepare::NoPendingReceipt => {
+                        return Ok(None);
+                    }
+                    FileReceivePrepare::UnknownPeer => {
+                        return Err(Code::NOT_FOUND_APP_INSTANCE_ID);
+                    }
+                    FileReceivePrepare::ReceiveDisabled => {
+                        return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+                    }
+                }
+            } else if !cleanup.dao.prepare_file_pull(&mut paste).map_err(failed)? {
+                return Ok(None);
+            }
+            let landing = Landing {
+                id: paste.id,
+                peer: paste.app_instance_id.clone(),
+                cleanup,
+                runtime,
+                directories: Vec::new(),
+                permits: Some(Permits {
+                    _guard: guard,
+                    slot: None,
+                }),
+            };
+            Ok(Some(ClaimedDownload {
+                landing,
+                paste,
+                remote_id,
+            }))
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(remote_id, %error, "File pull claim worker failed");
+            Code::SYNC_PASTE_ERROR
+        })?
+    }
+
+    pub(super) async fn download_claimed(
+        &self,
+        client: &PullClientApi,
+        address: &HostAndPort,
+        claimed: ClaimedDownload,
     ) -> Result<(), String> {
         let slot = self
             .slots
@@ -56,26 +135,14 @@ impl FilePullService {
             .acquire_owned()
             .await
             .expect("download slots stay open");
-        let cleanup = self.cleanup.clone();
-        let runtime = Handle::current();
-        let remote_id = paste.id;
+        let ClaimedDownload {
+            mut landing,
+            paste,
+            remote_id,
+        } = claimed;
         let peer = paste.app_instance_id.clone();
-        let Some(mut download) = tokio::task::spawn_blocking(move || {
-            if !cleanup
-                .dao
-                .prepare_file_pull(&mut paste)
-                .map_err(describe)?
-            {
-                return Ok::<_, String>(None);
-            }
-            let mut landing = Landing {
-                id: paste.id,
-                peer: paste.app_instance_id.clone(),
-                cleanup,
-                runtime,
-                directories: Vec::new(),
-                permits: Some((guard, slot)),
-            };
+        landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
+        let mut download = tokio::task::spawn_blocking(move || {
             let files = match FilesIndex::prepare(
                 &paste,
                 landing.cleanup.dao.user_data_path_provider(),
@@ -87,17 +154,14 @@ impl FilePullService {
                     return Err(describe(error));
                 }
             };
-            Ok(Some(Download {
+            Ok(Download {
                 landing,
                 paste,
                 files,
-            }))
+            })
         })
         .await
-        .map_err(describe)??
-        else {
-            return Ok(());
-        };
+        .map_err(describe)??;
 
         let sizes: Vec<_> = download
             .files
@@ -181,6 +245,17 @@ struct Download {
     files: FilesIndex,
 }
 
+pub(super) struct ClaimedDownload {
+    landing: Landing,
+    paste: PasteData,
+    remote_id: i64,
+}
+
+struct Permits {
+    _guard: Option<Arc<OwnedMutexGuard<()>>>,
+    slot: Option<OwnedSemaphorePermit>,
+}
+
 struct Landing {
     id: i64,
     peer: String,
@@ -188,7 +263,7 @@ struct Landing {
     runtime: Handle,
     directories: Vec<PathBuf>,
     // Keep the per-peer guard and download slot until the row no longer owns the receipt.
-    permits: Option<(Arc<OwnedMutexGuard<()>>, OwnedSemaphorePermit)>,
+    permits: Option<Permits>,
 }
 
 impl Landing {
@@ -223,6 +298,13 @@ struct PullCleanup {
 }
 
 impl PullCleanup {
+    fn retry(&self, peer: &str) {
+        let pending = lock(&self.pending).remove(peer).unwrap_or_default();
+        for (id, directories) in pending {
+            self.discard(peer, id, directories);
+        }
+    }
+
     fn discard(&self, peer: &str, id: i64, directories: Vec<PathBuf>) {
         if !discard_file_receive(&self.dao, id, &directories) {
             lock(&self.pending)

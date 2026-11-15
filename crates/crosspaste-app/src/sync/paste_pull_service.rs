@@ -8,10 +8,13 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
+use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
 use crate::sync::files_index::validate_file_transfer_metadata;
@@ -19,14 +22,17 @@ use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_byte
 use crate::sync::sync_manager::SyncManager;
 
 const MAX_PULL_BATCH_LIMIT: usize = 50;
+const MAX_LIVE_DOWNLOADS: usize = 16;
 
 pub struct PastePullService {
     paste_dao: Arc<SqlPasteDao>,
-    pull_client: PullClientApi,
+    pull_client: Arc<PullClientApi>,
     file_pull: Arc<FilePullService>,
     sync_manager: Arc<SyncManager>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
+    live_slots: Arc<Semaphore>,
+    live_downloads: Mutex<Option<JoinSet<()>>>,
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
 }
@@ -41,11 +47,88 @@ impl PastePullService {
         Self {
             file_pull: Arc::new(FilePullService::new(paste_dao.clone())),
             paste_dao,
-            pull_client,
+            pull_client: Arc::new(pull_client),
             sync_manager,
             max_non_file_paste_bytes: non_file_limit_bytes(max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
+            live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
+            live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
+        }
+    }
+
+    pub async fn receive_live_file(&self, paste: PasteData) -> Result<(), StandardErrorCode> {
+        use StandardErrorCode as Code;
+        let peer = paste.app_instance_id.clone();
+        let remote_id = paste.id;
+        if remote_id <= 0 {
+            // Return HTTP 400 so Kotlin reports the failure. Kotlin treats 422 as success.
+            tracing::warn!(%peer, remote_id, "Live file pull requires a positive sender paste ID");
+            return Err(Code::SYNC_PASTE_ERROR);
+        }
+        if classify(&paste, self.max_non_file_paste_bytes) == PasteDisposition::Discard {
+            // Invalid content is an intentional discard, as for other live pastes.
+            return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
+                .await;
+        }
+        if let Err(error) = validate_file_transfer_metadata(&paste) {
+            tracing::debug!(%peer, remote_id, %error, "Discarding invalid live file metadata");
+            return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
+                .await;
+        }
+        let handler = self
+            .sync_manager
+            .get_sync_handler(&peer)
+            .ok_or(Code::NOT_FOUND_APP_INSTANCE_ID)?;
+        if handler.current_sync_runtime_info().platform.is_extension() {
+            return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+        }
+        let slot = self
+            .live_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Code::SYNC_PASTE_ERROR)?;
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive {
+            return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
+        }
+        let (Some(host), Some(port)) = (
+            info.connect_host_address.filter(|host| !host.is_empty()),
+            u16::try_from(info.port).ok().filter(|&port| port != 0),
+        ) else {
+            tracing::warn!(%peer, remote_id, "Live file pull has no usable peer endpoint");
+            return Err(Code::SYNC_PASTE_ERROR);
+        };
+        if info.connect_state != sync_state::CONNECTED {
+            tracing::warn!(%peer, remote_id, "Live file pull peer is disconnected");
+            return Err(Code::SYNC_PASTE_ERROR);
+        }
+        let address = HostAndPort::new(host, port);
+        let Some(claimed) = self.file_pull.claim_live(paste).await? else {
+            return Ok(());
+        };
+        let mut tasks = lock(&self.live_downloads);
+        let tasks = tasks.as_mut().ok_or(Code::SYNC_PASTE_ERROR)?;
+        while let Some(result) = tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::warn!(%error, "Live file pull task failed");
+            }
+        }
+        let service = self.file_pull.clone();
+        let client = self.pull_client.clone();
+        tasks.spawn(async move {
+            let _slot = slot;
+            if let Err(error) = service.download_claimed(&client, &address, claimed).await {
+                tracing::warn!(%peer, remote_id, %error, "Live file pull failed");
+            }
+        });
+        Ok(())
+    }
+
+    pub async fn stop_live_downloads(&self) {
+        let tasks = lock(&self.live_downloads).take();
+        if let Some(mut tasks) = tasks {
+            tasks.shutdown().await;
         }
     }
 
@@ -1238,9 +1321,14 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             remote: true,
             ..file_paste(12, false)
         };
-        assert_eq!(dao.reserve_pull_receipts(peer, &[12]).unwrap(), [12]);
         let mut interrupted = source.clone();
-        assert!(dao.prepare_file_pull(&mut interrupted).unwrap());
+        assert!(matches!(
+            dao.prepare_live_file_pull(&mut interrupted).unwrap(),
+            crosspaste_storage::paste::FileReceivePrepare::Prepared {
+                receipt_bound: true
+            }
+        ));
+        assert_eq!(dao.pull_after_id(peer).unwrap(), None);
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
         let mut directories = Vec::new();

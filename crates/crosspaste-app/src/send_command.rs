@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use crate::bootstrap::Bootstrap;
 use crate::net::client_api::ClientApiError;
+use crate::sync::file_push_service::FileSendOutcome;
 
 pub const SEND_COMMAND: &str = "send-file";
 const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>\n\
@@ -42,8 +43,15 @@ pub async fn run(bootstrap: Bootstrap, command: SendFile) -> ExitCode {
         return ExitCode::FAILURE;
     };
     match app.send_file_paste(command.paste_id, &command.peer).await {
-        Ok(()) => {
+        Ok(FileSendOutcome::Pushed) => {
             println!("Sent paste {} to {}", command.paste_id, command.peer);
+            ExitCode::SUCCESS
+        }
+        Ok(FileSendOutcome::PullAccepted) => {
+            println!(
+                "{} accepted a pull for paste {}",
+                command.peer, command.paste_id
+            );
             ExitCode::SUCCESS
         }
         Err(ClientApiError::Failure(error)) => {

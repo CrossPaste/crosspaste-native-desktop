@@ -22,12 +22,13 @@ const PULL_DIRECTORY: &str = ".crosspaste-pull";
 pub(super) enum FileReceiveMode {
     Push,
     Pull,
+    LivePull,
 }
 
 pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMode) {
     let marker = match mode {
         FileReceiveMode::Push => PUSH_DIRECTORY,
-        FileReceiveMode::Pull => PULL_DIRECTORY,
+        FileReceiveMode::Pull | FileReceiveMode::LivePull => PULL_DIRECTORY,
     };
     let coordinate = paste.paste_coordinate();
     let directory = create_paste_relative_path(&coordinate, marker).replace('\\', "/");
