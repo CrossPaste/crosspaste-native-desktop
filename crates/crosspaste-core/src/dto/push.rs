@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 pub const FILE_PUSH_PATH: &str = "/sync/file/push";
 pub const PUSH_COMPLETE_PATH: &str = "/sync/paste/push/complete";
 pub const PUSH_PREPARE_PATH: &str = "/sync/paste";
+pub const ICON_PUSH_PREFIX: &str = "/sync/icon/push/";
+pub const ICON_PUSH_PATH: &str = "/sync/icon/push/{source}";
 
 /// HTTP headers of the chunked push protocol (`PushHeaders`).
 pub mod headers {

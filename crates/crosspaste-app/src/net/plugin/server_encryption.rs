@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use crosspaste_core::dto::pull::FILE_PULL_PATH;
-use crosspaste_core::dto::push::FILE_PUSH_PATH;
+use crosspaste_core::dto::push::{FILE_PUSH_PATH, ICON_PUSH_PREFIX};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::SecureMessageProcessor;
 use futures_util::StreamExt;
@@ -45,16 +45,18 @@ pub async fn server_encryption(
         .get_message_processor(&app_instance_id)
         .inspect_err(|e| tracing::error!("Encrypt fail for {app_instance_id}: {e}"))
         .ok();
-    let mut request = if matches!(request.uri().path(), FILE_PUSH_PATH | FILE_PULL_PATH) {
-        // File routes authorize the caller before receive_body reads or decrypts the
-        // payload. That read applies the same ciphertext cap as limit_request.
-        request
-    } else {
-        match limit_request(request).await {
-            Ok(request) => request,
-            Err(refusal) => return refusal.into_response(),
-        }
-    };
+    let path = request.uri().path();
+    let mut request =
+        if matches!(path, FILE_PUSH_PATH | FILE_PULL_PATH) || path.starts_with(ICON_PUSH_PREFIX) {
+            // File routes authorize the caller before receive_body reads or decrypts the
+            // payload. That read applies the same ciphertext cap as limit_request.
+            request
+        } else {
+            match limit_request(request).await {
+                Ok(request) => request,
+                Err(refusal) => return refusal.into_response(),
+            }
+        };
     request.extensions_mut().insert(SecurePeer {
         processor: processor.clone(),
     });

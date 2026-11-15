@@ -9,6 +9,7 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_core::paste::file_transfer_limits::{
     MAX_CHUNK_COUNT, MAX_CHUNK_SIZE, MAX_SESSION_TOKEN_LENGTH,
 };
+use crosspaste_storage::paste::SourceIcon;
 use crosspaste_storage::path::UserDataPathProvider;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tokio::sync::Semaphore;
@@ -81,6 +82,10 @@ impl FilePushService {
 
         let paths = self.paths.clone();
         let chunk_size = session.chunk_size as usize;
+        let source_icon = paste.source.as_deref().and_then(|source| {
+            let icon = SourceIcon::new(&paths, &paste.app_instance_id, source)?;
+            session.need_icon.then(|| (source.to_owned(), icon))
+        });
         let index = tokio::task::spawn_blocking(move || {
             FilesIndex::for_send(&paste, &paths, chunk_size, total_size)
         })
@@ -105,6 +110,11 @@ impl FilePushService {
                 .missing_chunks;
             validate_missing_chunks(&pending, session.chunk_count)?;
             if pending.is_empty() {
+                if let Some((source, icon)) = source_icon {
+                    // The CLI exits when this future returns. Await the bounded sidecar
+                    // request while keeping its outcome separate from the completed file.
+                    self.push_source_icon(&source, icon, peer, address).await;
+                }
                 return Ok(FileSendOutcome::Pushed);
             }
         }
@@ -112,6 +122,24 @@ impl FilePushService {
             Code::PUSH_COMPLETE_FAIL,
             "Peer still reports missing chunks after retry",
         ))
+    }
+
+    async fn push_source_icon(
+        &self,
+        source: &str,
+        icon: SourceIcon,
+        peer: &str,
+        address: &HostAndPort,
+    ) {
+        match tokio::task::spawn_blocking(move || icon.read()).await {
+            Ok(Ok(bytes)) => {
+                if let Err(error) = self.client.push_icon(source, bytes, peer, address).await {
+                    tracing::debug!(peer, source, ?error, "Optional source icon upload failed");
+                }
+            }
+            Ok(Err(error)) => tracing::debug!(peer, source, %error, "Source icon unavailable"),
+            Err(error) => tracing::warn!(peer, source, %error, "Source icon read worker failed"),
+        }
     }
 
     async fn upload_chunks(
@@ -207,7 +235,8 @@ mod tests {
     use axum::routing::post;
     use axum::{Json, Router};
     use crosspaste_core::dto::push::{
-        FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PushCompleteResponse, headers,
+        FILE_PUSH_PATH, ICON_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH,
+        PushCompleteResponse, headers,
     };
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create};
     use tempfile::TempDir;
@@ -275,9 +304,86 @@ mod tests {
             chunk_count: 2,
             chunk_size: 3,
             session_token: "peer-token".into(),
-            // The sender completes the file transfer even when the peer requests an icon.
-            // Icon upload is deferred.
             need_icon: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn icon_upload_respects_file_completion_and_remains_optional_for_legacy_peers() {
+        let (_dir, paths, mut paste) = source();
+        paste.source = Some("editor".into());
+        SourceIcon::new(&paths, &paste.app_instance_id, "editor")
+            .unwrap()
+            .store(b"icon")
+            .unwrap();
+        let service = service(paths, Duration::from_secs(3));
+        for (need_icon, complete, route_present) in [
+            (None, true, true),
+            (Some(false), true, true),
+            (Some(true), false, true),
+            (Some(true), true, false),
+        ] {
+            let mut prepare = serde_json::to_value(session()).unwrap();
+            if let Some(need) = need_icon {
+                prepare["needIcon"] = need.into();
+            } else {
+                prepare.as_object_mut().unwrap().remove("needIcon");
+            }
+            let uploads = Arc::new(AtomicUsize::new(0));
+            let mut router = Router::new()
+                .route(
+                    PUSH_PREPARE_PATH,
+                    post(move || async move { Json(prepare) }),
+                )
+                .route(FILE_PUSH_PATH, post(|| async { success_response() }))
+                .route(
+                    PUSH_COMPLETE_PATH,
+                    post(move || async move {
+                        use axum::response::IntoResponse;
+                        if complete {
+                            Json(PushCompleteResponse {
+                                missing_chunks: Vec::new(),
+                            })
+                            .into_response()
+                        } else {
+                            fail_response(Code::PUSH_COMPLETE_FAIL)
+                        }
+                    }),
+                );
+            if route_present {
+                let count = uploads.clone();
+                router = router.route(
+                    ICON_PUSH_PATH,
+                    post(move || async move {
+                        count.fetch_add(1, Ordering::Relaxed);
+                        success_response()
+                    }),
+                );
+            } else {
+                let count = uploads.clone();
+                router = router.fallback(move |request: Request| async move {
+                    assert_eq!(request.uri().path(), "/sync/icon/push/editor");
+                    count.fetch_add(1, Ordering::Relaxed);
+                    axum::http::StatusCode::NOT_FOUND
+                });
+            }
+            let server = serve(router).await;
+            let result = service
+                .push_files(
+                    paste.clone(),
+                    "receiver",
+                    &HostAndPort::new(LOOPBACK, server.port),
+                )
+                .await;
+            if complete {
+                assert_eq!(result, Ok(FileSendOutcome::Pushed));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().error_code(),
+                    Some(Code::PUSH_COMPLETE_FAIL.code())
+                );
+            }
+            assert_eq!(uploads.load(Ordering::Relaxed), usize::from(!route_present));
         }
     }
 

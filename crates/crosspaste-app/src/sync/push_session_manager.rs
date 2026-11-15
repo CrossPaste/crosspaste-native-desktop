@@ -14,7 +14,7 @@ use crosspaste_crypto::SecureKeyPair;
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_crypto::signature::{sign_data, verify_data};
 use crosspaste_storage::paste::files::{file_push_directories, file_receive_directories};
-use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
+use crosspaste_storage::paste::{FileReceivePrepare, SourceIcon, SqlPasteDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -132,7 +132,7 @@ impl PushSessionManager {
             chunk_count: chunk_count as i32,
             chunk_size: CHUNK_SIZE as i64,
             session_token: token.clone(),
-            need_icon: false,
+            need_icon: self.needs_source_icon(&paste),
         };
         lock(&self.sessions).insert(
             paste.id,
@@ -154,6 +154,23 @@ impl PushSessionManager {
             }),
         );
         Ok(response)
+    }
+
+    fn needs_source_icon(&self, paste: &PasteData) -> bool {
+        let Some(icon) = paste
+            .source
+            .as_deref()
+            .and_then(|source| SourceIcon::new(&self.paths, &paste.app_instance_id, source))
+        else {
+            return false;
+        };
+        match icon.is_cached() {
+            Ok(cached) => !cached,
+            Err(error) => {
+                tracing::debug!(peer = %paste.app_instance_id, %error, "Could not inspect pushed paste icon cache");
+                false
+            }
+        }
     }
 
     pub fn upload_chunk(
@@ -225,10 +242,16 @@ impl PushSessionManager {
         Ok(())
     }
 
-    pub fn complete(&self, id: i64, peer: &str, token: &str) -> Result<Vec<i32>, Code> {
+    /// Returns missing chunks and, once committed, the source eligible for icon fallback.
+    pub fn complete(
+        &self,
+        id: i64,
+        peer: &str,
+        token: &str,
+    ) -> Result<(Vec<i32>, Option<String>), Code> {
         let Some(session) = self.authorized_session(id, peer, token)? else {
-            self.completed_on_disk(id, peer, token)?;
-            return Ok(Vec::new());
+            let paste = self.completed_on_disk(id, peer, token)?;
+            return Ok((Vec::new(), paste.source));
         };
         let progress = lock(&session.progress);
         if progress.state == SessionState::Discarding {
@@ -244,8 +267,9 @@ impl PushSessionManager {
         if missing.is_empty() {
             let _transfer = session.transfer.write().unwrap_or_else(|e| e.into_inner());
             self.finalize(&session)?;
+            return Ok((missing, session.paste.source.clone()));
         }
-        Ok(missing)
+        Ok((missing, None))
     }
 
     fn authorized_session(

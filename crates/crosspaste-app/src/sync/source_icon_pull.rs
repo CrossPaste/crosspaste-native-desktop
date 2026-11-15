@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crosspaste_storage::paste::{SourceIcon, SqlPasteDao};
 use tokio::task::JoinHandle;
@@ -28,7 +29,13 @@ impl SourceIconPull {
         }
     }
 
-    pub(super) fn schedule(&self, peer: &str, source: String, address: &HostAndPort) {
+    pub(super) fn schedule(
+        &self,
+        peer: &str,
+        source: String,
+        address: &HostAndPort,
+        delay: Duration,
+    ) {
         let Some(icon) = SourceIcon::new(self.dao.user_data_path_provider(), peer, &source) else {
             tracing::debug!(peer, %source, "Skipping invalid source icon path");
             return;
@@ -52,6 +59,9 @@ impl SourceIconPull {
         active.insert(
             key,
             tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 if let Err(error) = pull(&client, &peer, &source, &address, icon).await {
                     tracing::debug!(%peer, %source, %error, "Could not cache source icon");
                 }
@@ -190,7 +200,8 @@ mod tests {
             )),
             dao,
         );
-        let schedule = |source: &str| icons.schedule("peer", source.to_owned(), &address);
+        let schedule =
+            |source: &str| icons.schedule("peer", source.to_owned(), &address, Duration::ZERO);
         let done = || {
             lock(&icons.active)
                 .as_ref()
