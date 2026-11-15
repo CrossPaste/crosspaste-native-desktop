@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crosspaste_core::dto::pull::{FILE_PULL_PATH, ICON_PULL_PREFIX};
-use crosspaste_core::dto::push::{FILE_PUSH_PATH, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH};
+use crosspaste_core::dto::push::{
+    FILE_PUSH_PATH, ICON_PUSH_PREFIX, PUSH_COMPLETE_PATH, PUSH_PREPARE_PATH,
+};
 use crosspaste_crypto::SecureMessageProcessor;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
@@ -84,6 +86,7 @@ impl PasteClient {
                         url.path(),
                         PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
                     ) || url.path().starts_with(ICON_PULL_PREFIX)
+                        || url.path().starts_with(ICON_PUSH_PREFIX)
                 }) {
                     attempt.stop()
                 } else {

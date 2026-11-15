@@ -27,10 +27,10 @@ pub struct PasteRouting {
     pub(super) app_instance_id: String,
     pub(super) sync_manager: Arc<SyncManager>,
     pub(super) push_sessions: Arc<PushSessionManager>,
-    paste_dao: Arc<SqlPasteDao>,
+    pub(super) paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
     paste_sync: Option<Arc<PasteSyncService>>,
-    file_pull: Option<Arc<PastePullService>>,
+    pub(super) file_pull: Option<Arc<PastePullService>>,
 }
 
 impl PasteRouting {

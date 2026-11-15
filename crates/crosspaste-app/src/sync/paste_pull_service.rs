@@ -19,7 +19,7 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
-use crate::sync::source_icon_pull::SourceIconPull;
+use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
 const MAX_PULL_BATCH_LIMIT: usize = 50;
@@ -124,12 +124,25 @@ impl PastePullService {
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&client, &address, claimed).await {
-                Ok(Some(source)) => icons.schedule(&peer, source, &address),
+                Ok(Some(source)) => icons.schedule(&peer, source, IconEndpoint::Resolved(address)),
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%peer, remote_id, %error, "Live file pull failed"),
             }
         });
         Ok(())
+    }
+
+    /// Give the sender's optional icon upload a head start, then pull on a cache miss.
+    pub fn schedule_pushed_icon(&self, peer: &str, source: String) {
+        let Some(handler) = self.sync_manager.get_sync_handler(peer) else {
+            return;
+        };
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive || info.platform.is_extension() {
+            return;
+        }
+        self.icon_pull
+            .schedule(peer, source, IconEndpoint::AfterPush(handler));
     }
 
     pub async fn stop_downloads(&self) {
@@ -260,7 +273,11 @@ impl PastePullService {
                 .download(&self.pull_client, &endpoint.1, paste, guard.clone())
                 .await
             {
-                Ok(Some(source)) => self.icon_pull.schedule(peer, source, &endpoint.1),
+                Ok(Some(source)) => self.icon_pull.schedule(
+                    peer,
+                    source,
+                    IconEndpoint::Resolved(endpoint.1.clone()),
+                ),
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(peer, id, %error, "Failed to download file paste from history")
