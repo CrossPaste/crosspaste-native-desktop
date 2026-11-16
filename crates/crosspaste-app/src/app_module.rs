@@ -575,7 +575,13 @@ mod tests {
                 .port,
             i32::from(peer_server.port)
         );
-        wait_until(|| peer_ws.sessions().is_connected("module-test")).await;
+        // Both ends: the dialing side registers its session after the acceptor does, and
+        // until then the notice would take the HTTP fallback.
+        wait_until(|| {
+            peer_ws.sessions().is_connected("module-test")
+                && app.ws_sessions.is_connected(peer.id())
+        })
+        .await;
 
         app.shutdown().await;
 
