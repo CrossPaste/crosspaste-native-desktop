@@ -149,15 +149,12 @@ impl FilePullService {
         let destination = self.destination.clone();
         let mut download = tokio::task::spawn_blocking(move || {
             let dao = &landing.cleanup.dao;
-            let files = destination
-                .bind(&mut paste, dao, ExternalReceiveKind::Pull)
-                .and_then(|()| {
-                    FilesIndex::prepare(
-                        &paste,
-                        dao.user_data_path_provider(),
-                        &mut landing.directories,
-                    )
-                });
+            let files = destination.prepare(
+                &mut paste,
+                dao,
+                ExternalReceiveKind::Pull,
+                &mut landing.directories,
+            );
             let files = match files {
                 Ok(files) => files,
                 Err(error) => {

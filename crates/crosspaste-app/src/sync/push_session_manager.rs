@@ -126,10 +126,12 @@ impl PushSessionManager {
         };
 
         let mut created_directories = Vec::new();
-        let files = self
-            .destination
-            .bind(&mut paste, &self.dao, ExternalReceiveKind::Push)
-            .and_then(|()| FilesIndex::prepare(&paste, &self.paths, &mut created_directories));
+        let files = self.destination.prepare(
+            &mut paste,
+            &self.dao,
+            ExternalReceiveKind::Push,
+            &mut created_directories,
+        );
         let files = match files {
             Ok(files) => files,
             Err(error) => {
@@ -621,25 +623,35 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
             sessions.prepare(oversized_name),
             Err(Code::PUSH_SESSION_REJECTED)
         ));
-        let receives = external.join("CrossPaste");
-        assert!(fs::read_dir(&receives).unwrap().next().is_none());
+        assert!(fs::read_dir(&external).unwrap().next().is_none());
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
         assert_eq!(dao.reserve_pull_receipts("phone", &[11]).unwrap(), [11]);
 
+        // The user already has a file with the incoming name.
+        let existing = external.join("test.bin");
+        fs::write(&existing, b"user").unwrap();
         let paste = remote_file(11, "test.bin");
         let session = sessions.prepare(paste.clone()).unwrap();
         let row = dao
             .get_loading_paste_data(session.paste_id)
             .unwrap()
             .unwrap();
-        let [landing]: [PathBuf; 1] = file_push_directories(&row, &paths).try_into().unwrap();
-        assert!(landing.starts_with(&receives));
-        let unrelated = receives.join("keep.txt");
+        let [record]: [PathBuf; 1] = file_push_directories(&row, &paths).try_into().unwrap();
+        assert!(paths.contains(&record));
+        let [partial]: [PathBuf; 1] =
+            get_file_paths(row.paste_appear_item.as_ref().unwrap(), &paths)
+                .try_into()
+                .unwrap();
+        assert_eq!(partial, external.join("test(1).bin"));
+        assert_eq!(fs::metadata(&partial).unwrap().len(), 2);
+        let unrelated = external.join("keep.txt");
         fs::write(&unrelated, b"unrelated").unwrap();
         tokio::time::advance(SESSION_TTL).await;
         sessions.sweep_expired();
-        assert!(!landing.exists());
+        assert!(!record.exists());
+        assert!(!partial.exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"user");
         assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
         assert!(
             dao.get_no_delete_paste_data(session.paste_id)
@@ -729,12 +741,11 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                     receipt_bound: true
                 },
             ));
-            sessions
-                .destination
-                .bind(&mut pull, &dao, ExternalReceiveKind::Pull)
-                .unwrap();
             let mut landing = Vec::new();
-            let index = FilesIndex::prepare(&pull, &paths, &mut landing).unwrap();
+            let index = sessions
+                .destination
+                .prepare(&mut pull, &dao, ExternalReceiveKind::Pull, &mut landing)
+                .unwrap();
             index.chunks[0].write(b"ok").unwrap();
             assert!(dao.complete_file_pull(&pull, 12).unwrap());
             // Even a signature over the right id, timestamp and peer cannot turn a pull into a push.
@@ -790,8 +801,20 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                 get_file_paths(row.paste_appear_item.as_ref().unwrap(), &paths)
                     .try_into()
                     .unwrap();
-            assert!(path.starts_with(if detach { &downloads } else { &external }));
+            assert_eq!(
+                path,
+                if detach { &downloads } else { &external }.join("interrupted.bin")
+            );
             assert_eq!(fs::read(path).unwrap(), b"ok");
+            if !detach {
+                // The destination holds the received files and nothing else.
+                let mut entries: Vec<_> = fs::read_dir(&external)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                entries.sort();
+                assert_eq!(entries, ["completed.bin", "interrupted.bin", "pulled.bin"]);
+            }
             assert!(
                 dao.reserve_pull_receipts("phone", &[11])
                     .unwrap()

@@ -4,6 +4,7 @@
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
 //! Also binds incoming HTTP file transfers to dedicated receive directories.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
@@ -17,7 +18,6 @@ use crate::path::{
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
 const PULL_DIRECTORY: &str = ".crosspaste-pull";
-pub const EXTERNAL_RECEIVE_PARENT: &str = "CrossPaste";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExternalReceiveKind {
@@ -26,11 +26,10 @@ pub enum ExternalReceiveKind {
 }
 
 impl ExternalReceiveKind {
-    pub fn directory_prefix(self) -> &'static str {
+    fn marker(self) -> &'static str {
         match self {
-            Self::Push => "receive-push-",
-            // Keep recognizing paths written by the original pull receiver.
-            Self::Pull => "receive-",
+            Self::Push => PUSH_DIRECTORY,
+            Self::Pull => PULL_DIRECTORY,
         }
     }
 }
@@ -49,14 +48,43 @@ pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMo
     };
     let coordinate = paste.paste_coordinate();
     let directory = create_paste_relative_path(&coordinate, marker).replace('\\', "/");
-    bind_receive_paths(paste, None, &directory);
+    bind_receive_paths(paste, &directory);
 }
 
-pub(super) fn bind_external_receive_paths(paste: &mut PasteData, directory: &str) {
-    bind_receive_paths(paste, Some(directory), "");
+/// Kotlin `bindFilePaths` with a destination: every top-level entry lands directly in
+/// `directory` under the name `resolve` picks for it (Kotlin renames collisions to
+/// `name(1).ext`). The tree keys follow the new names, as in Kotlin `applyRenameMap`.
+pub(super) fn bind_external_receive_paths(
+    paste: &mut PasteData,
+    directory: &str,
+    resolve: &mut dyn FnMut(&str) -> String,
+) {
+    for item in paste
+        .paste_appear_item
+        .iter_mut()
+        .chain(&mut paste.paste_collection.paste_items)
+    {
+        if let PasteItem::Files(files) | PasteItem::Images(files) = item {
+            files.base_path = Some(directory.to_owned());
+            let mut trees = std::mem::take(&mut files.file_info_tree_map);
+            for path in &mut files.relative_path_list {
+                // The receiver checks the basename against the file tree before binding.
+                let name = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let resolved = resolve(&name);
+                if let Some(tree) = trees.shift_remove(&name) {
+                    files.file_info_tree_map.insert(resolved.clone(), tree);
+                }
+                *path = resolved;
+            }
+        }
+    }
 }
 
-fn bind_receive_paths(paste: &mut PasteData, base: Option<&str>, prefix: &str) {
+fn bind_receive_paths(paste: &mut PasteData, prefix: &str) {
     for (index, item) in paste
         .paste_appear_item
         .iter_mut()
@@ -64,76 +92,101 @@ fn bind_receive_paths(paste: &mut PasteData, base: Option<&str>, prefix: &str) {
         .enumerate()
     {
         if let PasteItem::Files(files) | PasteItem::Images(files) = item {
-            files.base_path = base.map(str::to_owned);
+            files.base_path = None;
             for path in &mut files.relative_path_list {
                 // The receiver checks the basename against the file tree before binding.
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-                *path = if base.is_some() {
-                    format!("{index}/{name}")
-                } else {
-                    format!("{prefix}/{index}/{name}")
-                };
+                *path = format!("{prefix}/{index}/{name}");
             }
         }
     }
 }
 
+/// Managed push directories, plus the record directory of an external push.
 pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider) -> Vec<PathBuf> {
     let mut directories = receive_directories(paste, provider, &[PUSH_DIRECTORY]);
-    if let Some((directory, ExternalReceiveKind::Push)) = external_receive_directory(paste) {
-        directories.push(directory);
-    }
+    directories.extend(external_record_directories(
+        paste,
+        provider,
+        &[ExternalReceiveKind::Push],
+    ));
     directories
 }
 
-/// Managed receive directories and any external landing recorded by a Rust file receive.
-/// Recovery also checks the on-disk ownership record before deleting external files.
+/// Managed receive directories, plus the record directory of an external receive. That
+/// directory holds the receive's ownership record, which lists what it created outside
+/// managed storage. Nothing but the received files is written to the destination.
 pub fn file_receive_directories(
     paste: &PasteData,
     provider: &UserDataPathProvider,
 ) -> Vec<PathBuf> {
     let mut directories = receive_directories(paste, provider, &[PUSH_DIRECTORY, PULL_DIRECTORY]);
-    directories.extend(external_receive_directory(paste).map(|(directory, _)| directory));
+    directories.extend(external_record_directories(
+        paste,
+        provider,
+        &[ExternalReceiveKind::Push, ExternalReceiveKind::Pull],
+    ));
     directories
 }
 
-pub fn is_external_receive_directory(directory: &Path) -> bool {
-    external_receive_kind(directory).is_some()
+/// Where an external receive records its landing: the managed directory the same receive
+/// would have used for its files, so deleting the paste reclaims it with the rest of
+/// `<appInstanceId>/<date>/<id>`.
+pub fn external_record_directory(
+    paste: &PasteData,
+    provider: &UserDataPathProvider,
+    kind: ExternalReceiveKind,
+) -> Option<PathBuf> {
+    let item = paste
+        .appear_items()
+        .find(|item| matches!(item, PasteItem::Files(_) | PasteItem::Images(_)))?;
+    Some(
+        provider
+            .resolve(app_file_type(item))
+            .join(create_paste_relative_path(
+                &paste.paste_coordinate(),
+                kind.marker(),
+            )),
+    )
 }
 
-fn external_receive_kind(directory: &Path) -> Option<ExternalReceiveKind> {
-    if !directory.is_absolute() || directory.parent()?.file_name()? != EXTERNAL_RECEIVE_PARENT {
-        return None;
+/// Only a receive bound to one absolute destination, with every entry directly inside
+/// it, can have an external record. The record directory must also exist: it is created
+/// before the row names the destination, so a local paste referencing user files never
+/// matches.
+fn external_record_directories(
+    paste: &PasteData,
+    provider: &UserDataPathProvider,
+    kinds: &[ExternalReceiveKind],
+) -> Vec<PathBuf> {
+    if !paste.remote || external_receive_base(paste).is_none() {
+        return Vec::new();
     }
-    let name = directory.file_name()?.to_str()?;
-    [ExternalReceiveKind::Push, ExternalReceiveKind::Pull]
-        .into_iter()
-        .find(|kind| {
-            name.strip_prefix(kind.directory_prefix())
-                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        })
+    kinds
+        .iter()
+        .filter_map(|kind| external_record_directory(paste, provider, *kind))
+        .filter(|directory| fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()))
+        .collect()
 }
 
-fn external_receive_directory(paste: &PasteData) -> Option<(PathBuf, ExternalReceiveKind)> {
+fn external_receive_base(paste: &PasteData) -> Option<&Path> {
     let mut directory = None;
-    for (index, item) in paste.appear_items().enumerate() {
+    for item in paste.appear_items() {
         let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
             continue;
         };
         let base = Path::new(files.base_path.as_deref()?);
-        if directory.is_some_and(|existing| existing != base)
+        if !base.is_absolute()
+            || directory.is_some_and(|existing| existing != base)
             || files.relative_path_list.iter().any(|path| {
-                let segments = stored_path_segments(path);
-                !matches!(segments.as_slice(), [slot, name]
-                    if slot.parse::<usize>() == Ok(index) && safe_storage_component(name))
+                !matches!(stored_path_segments(path).as_slice(), [name] if safe_storage_component(name))
             })
         {
             return None;
         }
         directory = Some(base);
     }
-    let directory = directory?;
-    Some((directory.to_path_buf(), external_receive_kind(directory)?))
+    directory
 }
 
 fn receive_directories(
@@ -602,6 +655,38 @@ mod tests {
         );
 
         assert!(!file.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn external_binding_renames_paths_and_tree_keys_without_clobbering() {
+        let names = ["a".to_string(), "a(1)".to_string()];
+        let mut item = files_item(&names, None);
+        let PasteItem::Files(files) = &mut item else {
+            unreachable!()
+        };
+        files.file_info_tree_map["a(1)"] = FileInfoTree::File {
+            size: 2,
+            hash: "second".into(),
+        };
+        let mut paste = paste_data(7, DAY, item);
+        // "a" exists in the destination, so "a" becomes "a(1)" and "a(1)" moves on.
+        let mut renames = [("a", "a(1)"), ("a(1)", "a(1)(1)")].into_iter();
+        bind_external_receive_paths(&mut paste, "/downloads", &mut |name| {
+            let (from, to) = renames.next().unwrap();
+            assert_eq!(name, from);
+            to.into()
+        });
+        let Some(PasteItem::Files(files)) = &paste.paste_appear_item else {
+            unreachable!()
+        };
+        assert_eq!(files.base_path.as_deref(), Some("/downloads"));
+        assert_eq!(files.relative_path_list, ["a(1)", "a(1)(1)"]);
+        assert_eq!(
+            files.file_info_tree_map.keys().collect::<Vec<_>>(),
+            ["a(1)", "a(1)(1)"]
+        );
+        assert_eq!(files.file_info_tree_map["a(1)"].size(), 1);
+        assert_eq!(files.file_info_tree_map["a(1)(1)"].size(), 2);
     }
 
     #[test]

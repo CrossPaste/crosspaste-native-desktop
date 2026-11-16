@@ -1000,7 +1000,7 @@ mod tests {
         .await;
         let [first, directory, empty]: [PathBuf; 3] =
             f.file_paths(session.paste_id).try_into().unwrap();
-        assert!(first.starts_with(base.join("CrossPaste")));
+        assert_eq!(first, base.join("z-first.bin"));
         let removed = directory.join("z");
         fs::remove_file(&removed).unwrap();
         assert_error(
@@ -1107,14 +1107,18 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         assert_eq!(first_reply.status(), StatusCode::OK);
         assert_eq!(second.status(), StatusCode::OK);
         let late_paths = f.file_paths(late.paste_id);
-        assert_ne!(&late_paths[0], &first);
+        // The same names already exist in the destination, so Kotlin's rename rule applies.
+        assert_eq!(
+            late_paths,
+            ["z-first(1).bin", "a-dir(1)", "empty(1)"].map(|name| base.join(name))
+        );
         assert_eq!(fs::read(&late_paths[0]).unwrap(), vec![42; CHUNK_SIZE - 2]);
         assert_eq!(fs::read(late_paths[1].join("a")).unwrap(), b"abcd");
         assert_eq!(fs::read(late_paths[1].join("z")).unwrap(), b"efg");
         let late_row = f.dao.get_loaded_paste_data(late.paste_id).unwrap().unwrap();
         let summary =
             crosspaste_core::paste::reader::get_text(late_row.paste_appear_item.as_ref().unwrap());
-        assert_eq!(summary, "z-first.bin, a-dir, empty");
+        assert_eq!(summary, "z-first(1).bin, a-dir(1), empty(1)");
         f.dao.mark_delete_paste_data(late.paste_id).unwrap();
         f.dao.delete_paste_data(late.paste_id).unwrap();
         assert!(
@@ -1174,7 +1178,7 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         fs::remove_file(&downloads).unwrap();
         let session: PushPrepareResponse = push.decode(push.prepare(&data).await).await;
         let file = &push.file_paths(session.paste_id)[0];
-        assert!(file.starts_with(downloads.join("CrossPaste")));
+        assert_eq!(file, &downloads.join("threshold.bin"));
         assert!(!unavailable.exists());
         assert_eq!(
             push.chunk(&session, 0, vec![13; CHUNK_SIZE]).await.status(),
@@ -1283,7 +1287,7 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
                 .is_complete()
         );
         let path = &f.file_paths(session.paste_id)[0];
-        assert!(path.starts_with(base.join("CrossPaste")));
+        assert_eq!(path, &base.join("clip.png"));
         assert_eq!(fs::read(path).unwrap(), bytes);
 
         let restarted = PushSessionManager::new(

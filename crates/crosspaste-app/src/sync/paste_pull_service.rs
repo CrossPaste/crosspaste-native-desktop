@@ -359,7 +359,7 @@ mod tests {
     use crate::net::plugin::server_encryption::receive_body;
     use crate::net::response::{fail_response, success_json};
     use crate::net::routing::pull::{PullRouting, pull_routing};
-    use crate::sync::files_index::{CHUNK_SIZE, FilesIndex};
+    use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_trigger::PastePullTrigger;
     use crate::sync::push_session_manager::PushSessionManager;
     use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
@@ -1085,11 +1085,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             let remote = paste_dao_at(&phone, phone.database.clone(), source_root.path());
             let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
             let destination = tempfile::tempdir().unwrap();
-            let output = destination
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("CrossPaste");
+            let output = destination.path().canonicalize().unwrap();
             let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
             let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
             let mut files = source_paste(
@@ -1219,7 +1215,21 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                     local.user_data_path_provider(),
                 );
                 assert_eq!(paths.len(), 3);
-                assert!(paths.iter().all(|path| path.starts_with(&output)));
+                // Only the received files land in the destination, under their own names.
+                assert_eq!(
+                    paths,
+                    [
+                        output.join("z.bin"),
+                        output.join("a.bin"),
+                        output.join("folder")
+                    ]
+                );
+                let mut entries: Vec<_> = fs::read_dir(&output)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                entries.sort();
+                assert_eq!(entries, ["a.bin", "folder", "z.bin"]);
                 assert_eq!(fs::read(&paths[0]).unwrap(), first);
                 assert_eq!(fs::read(&paths[1]).unwrap(), tail);
                 assert!(
@@ -1423,7 +1433,6 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             large_file_destination_path: configured.to_str().unwrap().into(),
             ..AppConfig::default()
         };
-        let output = configured.join("CrossPaste");
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         let peer = phone.id();
@@ -1459,22 +1468,28 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
         let destination = FileReceiveDestination::new(&config).with_downloads(downloads.clone());
-        let directory = destination
-            .select(&interrupted, &paths, ExternalReceiveKind::Pull)
-            .unwrap()
-            .unwrap();
-        assert!(
-            dao.bind_external_file_receive(&mut interrupted, directory.to_str().unwrap())
-                .unwrap()
-        );
         let mut directories = Vec::new();
-        let layout = FilesIndex::prepare(&interrupted, &paths, &mut directories).unwrap();
+        let layout = destination
+            .prepare(
+                &mut interrupted,
+                &dao,
+                ExternalReceiveKind::Pull,
+                &mut directories,
+            )
+            .unwrap();
         assert_eq!(directories, file_receive_directories(&interrupted, &paths));
+        assert!(
+            directories
+                .iter()
+                .all(|directory| paths.contains(directory))
+        );
         assert_eq!(layout.chunks.len(), 1);
         let item = interrupted.paste_appear_item.as_ref().unwrap();
         let partial = get_file_paths(item, &paths).pop().unwrap();
+        // Like Kotlin, the file lands directly in the destination.
+        assert_eq!(partial.parent().unwrap(), configured);
         fs::write(&partial, [1]).unwrap();
-        let unrelated = output.join("keep.txt");
+        let unrelated = configured.join("keep.txt");
         fs::write(&unrelated, b"unrelated").unwrap();
         assert!(dao.get_loaded_paste_data(interrupted.id).unwrap().is_none());
         drop(sessions);
@@ -1597,13 +1612,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             rows[0].paste_appear_item.as_ref().unwrap(),
             dao.user_data_path_provider(),
         );
-        let output = if destination_disappears {
-            downloads.join("CrossPaste")
+        if destination_disappears {
+            assert_eq!(paths[0].parent().unwrap(), downloads);
         } else {
-            output
-        };
-        assert!(paths[0].starts_with(output));
-        assert_ne!(paths[0], partial);
+            // Recovery removed the partial file, so the retry reuses its name.
+            assert_eq!(paths[0], partial);
+        }
         assert_eq!(fs::read(&paths[0]).unwrap(), b"456");
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
         assert!(

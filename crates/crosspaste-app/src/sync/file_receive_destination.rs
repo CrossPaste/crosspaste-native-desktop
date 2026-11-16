@@ -1,18 +1,34 @@
-//! Selects and owns external directories for incoming HTTP file transfers.
+//! Selects the external destination for incoming HTTP file transfers and records what
+//! each receive creates there.
+//!
+//! As in Kotlin, received files land directly in the destination and a collision is
+//! renamed to `name(1).ext`. Only the received files are written there. The ownership
+//! record lives in managed storage, in the receive directory the row names.
 
-use std::fs::{self, OpenOptions};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 use crosspaste_core::paste::{PasteData, PasteItem, properties::SYNC_TO_DOWNLOAD};
 use crosspaste_storage::paste::SqlPasteDao;
-use crosspaste_storage::paste::files::{EXTERNAL_RECEIVE_PARENT, ExternalReceiveKind};
+use crosspaste_storage::paste::files::{
+    ExternalReceiveKind, external_record_directory, safe_storage_component,
+};
 use crosspaste_storage::path::UserDataPathProvider;
-use uuid::Uuid;
+use serde_json::{Value, json};
 
+use crate::pairing::lock;
+use crate::sync::files_index::{FilesIndex, ensure_directory};
 use crate::{config::AppConfig, paths::downloads_dir};
 
-const OWNER: &str = ".crosspaste-owner";
+/// Lists the destination and each top-level entry the receive created there.
+const LANDING_RECORD: &str = ".crosspaste-landing";
+
+/// Held while a receive picks free names and creates them, so two receives in this
+/// process never pick the same name.
+static CLAIM: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 pub(super) struct FileReceiveDestination {
@@ -37,34 +53,50 @@ impl FileReceiveDestination {
         self
     }
 
-    pub(super) fn bind(
+    /// Bind a prepared loading row to its landing and allocate its files. Directories in
+    /// managed storage that this creates are appended to `created_directories`. Discarding
+    /// them also removes whatever the receive created in an external destination.
+    pub(super) fn prepare(
         &self,
         paste: &mut PasteData,
         dao: &SqlPasteDao,
         kind: ExternalReceiveKind,
-    ) -> io::Result<()> {
-        if let Some(directory) = self.select(paste, dao.user_data_path_provider(), kind)?
-            && !dao
-                .bind_external_file_receive(
-                    paste,
-                    directory
-                        .to_str()
-                        .expect("external destination checked as UTF-8"),
-                )
-                .map_err(io::Error::other)?
+        created_directories: &mut Vec<PathBuf>,
+    ) -> io::Result<FilesIndex> {
+        let paths = dao.user_data_path_provider();
+        let Some(base) = self.select(paste, paths)? else {
+            return FilesIndex::prepare(paste, paths, created_directories);
+        };
+        let record = external_record_directory(paste, paths, kind)
+            .ok_or_else(|| invalid("file receive has no file item"))?;
+        let _claim = lock(&CLAIM);
+        // The record exists before the row names the destination. Until then a restart
+        // treats the row as a managed receive and removes the same directory.
+        ensure_directory(record.clone(), created_directories)?;
+        let landing = ExternalLanding::create(&record, base)?;
+        let mut taken = HashSet::new();
+        let destination = landing
+            .base
+            .to_str()
+            .expect("external destination checked as UTF-8")
+            .to_owned();
+        if !dao
+            .bind_external_file_receive(paste, &destination, &mut |name| {
+                available_name(&landing.base, name, &mut taken)
+            })
+            .map_err(io::Error::other)?
         {
             return Err(io::Error::other(
                 "File receive no longer owns its loading row",
             ));
         }
-        Ok(())
+        FilesIndex::prepare_external(paste, paths, landing)
     }
 
     pub(super) fn select(
         &self,
         paste: &PasteData,
         paths: &UserDataPathProvider,
-        kind: ExternalReceiveKind,
     ) -> io::Result<Option<PathBuf>> {
         if !self.requires_external(paste) {
             return Ok(None);
@@ -72,9 +104,9 @@ impl FileReceiveDestination {
         if let Some(configured) = &self.configured {
             match configured
                 .canonicalize()
-                .and_then(|base| external_root(&base, paths))
+                .and_then(|base| check_destination(&base, paths).map(|()| base))
             {
-                Ok(root) => return Ok(Some(receive_path(root, kind))),
+                Ok(base) => return Ok(Some(base)),
                 Err(error) => tracing::warn!(path = %configured.display(), %error,
                     "Cannot use the configured file destination, trying Downloads"),
             }
@@ -84,9 +116,8 @@ impl FileReceiveDestination {
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Downloads is unavailable"))?;
         let base = downloads_base(downloads, paths)?;
-        external_root(&base, paths)
-            .map(|root| receive_path(root, kind))
-            .map(Some)
+        check_destination(&base, paths)?;
+        Ok(Some(base))
     }
 
     fn requires_external(&self, paste: &PasteData) -> bool {
@@ -102,6 +133,152 @@ impl FileReceiveDestination {
                 .is_some_and(|value| {
                     value.as_bool() == Some(true) || value.as_str() == Some("true")
                 })
+    }
+}
+
+/// Kotlin `FileUtils.resolveNonConflictFileName`: `name(1).ext`, `name(2).ext`, ... where
+/// the extension starts at the last dot that is not the first character. Names already
+/// picked for this paste are taken too, compared without case for case-insensitive volumes.
+fn available_name(base: &Path, name: &str, taken: &mut HashSet<String>) -> String {
+    let free = |candidate: &str, taken: &HashSet<String>| {
+        !taken.contains(&candidate.to_lowercase())
+            // Only an existing entry is a collision. Any other error, such as a name that
+            // is too long, surfaces when the entry is created.
+            && fs::symlink_metadata(base.join(candidate)).is_err()
+    };
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut candidate = name.to_owned();
+    let mut counter = 1u64;
+    while !free(&candidate, taken) {
+        candidate = format!("{stem}({counter}){extension}");
+        counter += 1;
+    }
+    taken.insert(candidate.to_lowercase());
+    candidate
+}
+
+/// The ownership record of one external receive.
+pub(super) struct ExternalLanding {
+    record: File,
+    pub(super) base: PathBuf,
+    pub(super) entries: Vec<PathBuf>,
+}
+
+impl ExternalLanding {
+    fn create(directory: &Path, base: PathBuf) -> io::Result<Self> {
+        let mut record = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .open(directory.join(LANDING_RECORD))?;
+        writeln!(record, "{}", json!({ "base": base.to_str() }))?;
+        record.sync_all()?;
+        // Make the record durable before anything is created in the destination.
+        #[cfg(unix)]
+        for path in directory.ancestors().take(5) {
+            File::open(path)?.sync_all()?;
+        }
+        Ok(Self {
+            record,
+            base,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Called right after creating a top-level entry in the destination, before writing
+    /// anything into it.
+    pub(super) fn record(&mut self, path: &Path) -> io::Result<()> {
+        let mut append = || {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| invalid("external entry has no UTF-8 name"))?;
+            let identity = identity(&fs::symlink_metadata(path)?);
+            writeln!(
+                self.record,
+                "{}",
+                json!({ "name": name, "identity": identity })
+            )?;
+            self.record.sync_all()
+        };
+        if let Err(error) = append() {
+            // Never leave an entry the record does not name. It was just created empty.
+            let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+            return Err(error);
+        }
+        self.entries.push(path.to_owned());
+        Ok(())
+    }
+}
+
+/// Remove what an unfinished external receive created, as named by the record in
+/// `directory`. The caller deletes `directory` itself afterwards. An entry that was
+/// replaced since it was recorded, or whose destination is gone, is left alone.
+pub(super) fn release_landing(directory: &Path) -> io::Result<()> {
+    let record = match fs::read_to_string(directory.join(LANDING_RECORD)) {
+        Ok(record) => record,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut lines = record.lines().map(serde_json::from_str::<Value>);
+    let Some(base) = lines
+        .next()
+        .and_then(Result::ok)
+        .and_then(|header| header.get("base")?.as_str().map(PathBuf::from))
+        .filter(|base| base.is_absolute())
+    else {
+        return Ok(());
+    };
+    // A torn last line belongs to an entry whose record never became durable.
+    for entry in lines.filter_map(Result::ok) {
+        let (Some(name), Some(expected)) = (entry["name"].as_str(), entry["identity"].as_str())
+        else {
+            continue;
+        };
+        if !safe_storage_component(name) {
+            continue;
+        }
+        let path = base.join(name);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if identity(&metadata) != expected {
+            tracing::warn!(path = %path.display(), "Leaving a received file that was replaced");
+            continue;
+        }
+        let removed = if metadata.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Distinguishes the entry a receive created from one that later took its name.
+fn identity(metadata: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}", metadata.dev(), metadata.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.creation_time().to_string()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        String::new()
     }
 }
 
@@ -131,128 +308,38 @@ fn downloads_base(downloads: &Path, paths: &UserDataPathProvider) -> io::Result<
             ));
         }
         let base = parent.join(suffix);
-        external_root_path(&base, paths)?;
+        check_outside_managed(&base, paths)?;
         fs::create_dir_all(&base)?;
         return base.canonicalize();
     }
     Err(missing)
 }
 
-fn external_root_path(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
-    let root = base.join(EXTERNAL_RECEIVE_PARENT);
-    if paths.contains(base) || paths.contains(&root) || root.to_str().is_none() {
+fn check_outside_managed(base: &Path, paths: &UserDataPathProvider) -> io::Result<()> {
+    if paths.contains(base) || base.to_str().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "external file destination must be outside managed storage and use UTF-8",
         ));
     }
-    Ok(root)
-}
-
-fn external_root(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
-    let root = external_root_path(base, paths)?;
-    tempfile::tempfile_in(base)?;
-    match fs::create_dir(&root) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
-    }
-    check_directory(&root)?;
-    tempfile::tempfile_in(&root)?;
-    Ok(root)
-}
-
-fn receive_path(root: PathBuf, kind: ExternalReceiveKind) -> PathBuf {
-    root.join(format!(
-        "{}{}",
-        kind.directory_prefix(),
-        Uuid::new_v4().simple()
-    ))
-}
-
-fn check_directory(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() && path.canonicalize()? == path {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "external receive path is no longer its original directory",
-    ))
-}
-
-pub(super) fn create_directory(
-    directory: PathBuf,
-    id: i64,
-    created: &mut Vec<PathBuf>,
-) -> io::Result<()> {
-    check_directory(directory.parent().expect("external receive has a parent"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new().mode(0o700).create(&directory)?;
-    }
-    #[cfg(not(unix))]
-    fs::create_dir(&directory)?;
-    created.push(directory.clone());
-    let owner_path = directory.join(OWNER);
-    let mut owner = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&owner_path)
-        .inspect_err(|_| {
-            // We just created this directory. Only remove it if it is still empty.
-            let _ = fs::remove_dir(&directory);
-        })?;
-    if let Err(error) = writeln!(owner, "{id}").and_then(|()| owner.sync_all()) {
-        drop(owner);
-        fs::remove_file(owner_path)?;
-        let _ = fs::remove_dir(&directory);
-        return Err(error);
-    }
-    // Make the ownership record durable before creating any payload paths.
-    #[cfg(unix)]
-    for path in directory.ancestors().take(3) {
-        fs::File::open(path)?.sync_all()?;
-    }
     Ok(())
 }
 
-pub(super) fn remove_directory(directory: &Path, id: i64) -> io::Result<()> {
-    match check_directory(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // The receipt must be retryable even if its former destination never comes back.
-            return Ok(());
-        }
-        Err(error) => return Err(error),
+/// `base` is canonical. It must be a writable directory outside managed storage.
+fn check_destination(base: &Path, paths: &UserDataPathProvider) -> io::Result<()> {
+    check_outside_managed(base, paths)?;
+    if !fs::metadata(base)?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "external file destination is not a directory",
+        ));
     }
-    let owner = directory.join(OWNER);
-    let owned = match fs::symlink_metadata(&owner) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= 21 => {
-            fs::read(&owner)? == format!("{id}\n").as_bytes()
-        }
-        Ok(_) => false,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    if !owned {
-        tracing::warn!(id, path = %directory.display(), "Leaving external directory without a matching ownership record");
-        return Ok(());
-    }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_name() == OWNER {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            fs::remove_dir_all(entry.path())?;
-        } else {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    // Keep proof of ownership until every payload entry has been removed.
-    fs::remove_file(owner)?;
-    fs::remove_dir(directory)
+    tempfile::tempfile_in(base)?;
+    Ok(())
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -299,53 +386,48 @@ mod tests {
             downloads: Some(downloads.clone()),
         };
         let p = paste(1, None);
-        let output = downloads.join(EXTERNAL_RECEIVE_PARENT);
-        assert!(
-            destination
-                .select(&p, &paths, ExternalReceiveKind::Pull)
-                .unwrap()
-                .unwrap()
-                .starts_with(&output)
+        assert_eq!(
+            destination.select(&p, &paths).unwrap(),
+            Some(downloads.clone())
         );
         assert!(!missing.exists());
 
         destination.configured = Some(managed.clone());
-        assert!(
-            destination
-                .select(&p, &paths, ExternalReceiveKind::Pull)
-                .unwrap()
-                .unwrap()
-                .starts_with(&output)
+        assert_eq!(
+            destination.select(&p, &paths).unwrap(),
+            Some(downloads.clone())
         );
-        assert!(!paths.contains(&output));
+
+        let file = base.join("not-a-directory");
+        fs::write(&file, b"x").unwrap();
+        destination.configured = Some(file);
+        assert_eq!(
+            destination.select(&p, &paths).unwrap(),
+            Some(downloads.clone())
+        );
 
         #[cfg(unix)]
         {
             let alias = base.join("alias");
             std::os::unix::fs::symlink(&managed, &alias).unwrap();
             destination.configured = Some(alias);
-            assert!(
-                destination
-                    .select(&p, &paths, ExternalReceiveKind::Pull)
-                    .unwrap()
-                    .unwrap()
-                    .starts_with(&output)
+            assert_eq!(
+                destination.select(&p, &paths).unwrap(),
+                Some(downloads.clone())
             );
-
-            let custom = base.join("custom");
-            fs::create_dir(&custom).unwrap();
-            let linked_root = custom.join(EXTERNAL_RECEIVE_PARENT);
-            std::os::unix::fs::symlink(&managed, &linked_root).unwrap();
-            destination.configured = Some(custom);
-            assert!(
-                destination
-                    .select(&p, &paths, ExternalReceiveKind::Pull)
-                    .unwrap()
-                    .unwrap()
-                    .starts_with(&output)
-            );
-            assert!(fs::read_dir(managed).unwrap().next().is_none());
         }
+
+        let custom = base.join("custom");
+        fs::create_dir(&custom).unwrap();
+        destination.configured = Some(custom.clone());
+        assert_eq!(
+            destination.select(&p, &paths).unwrap(),
+            Some(custom.clone())
+        );
+        // Selecting writes nothing into either directory.
+        assert!(fs::read_dir(&custom).unwrap().next().is_none());
+        assert!(fs::read_dir(&downloads).unwrap().next().is_none());
+        assert!(fs::read_dir(managed).unwrap().next().is_none());
     }
 
     #[test]
@@ -357,17 +439,11 @@ mod tests {
         let destination =
             FileReceiveDestination::new(&AppConfig::default()).with_downloads(downloads.clone());
         assert!(!downloads.exists());
-        let receive = destination
-            .select(
-                &paste(1, Some(true.into())),
-                &paths,
-                ExternalReceiveKind::Pull,
-            )
-            .unwrap()
-            .unwrap();
         assert_eq!(
-            receive.parent().unwrap(),
-            downloads.join(EXTERNAL_RECEIVE_PARENT)
+            destination
+                .select(&paste(1, Some(true.into())), &paths)
+                .unwrap(),
+            Some(downloads.clone())
         );
         assert!(downloads.is_dir());
     }
@@ -387,11 +463,7 @@ mod tests {
             FileReceiveDestination::new(&AppConfig::default()).with_downloads(downloads);
         assert_eq!(
             destination
-                .select(
-                    &paste(1, Some(true.into())),
-                    &paths,
-                    ExternalReceiveKind::Pull
-                )
+                .select(&paste(1, Some(true.into())), &paths)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -400,22 +472,72 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_keeps_an_unowned_directory_and_its_payload() {
-        let base = tempfile::tempdir().unwrap();
-        let root = base
-            .path()
-            .canonicalize()
-            .unwrap()
-            .join(EXTERNAL_RECEIVE_PARENT);
-        fs::create_dir(&root).unwrap();
-        let directory = receive_path(root, ExternalReceiveKind::Pull);
-        let mut created = Vec::new();
-        create_directory(directory.clone(), 7, &mut created).unwrap();
-        let existing = directory.join("existing.bin");
-        fs::write(&existing, b"unrelated").unwrap();
-        remove_directory(&directory, 8).unwrap();
-        assert_eq!(fs::read(existing).unwrap(), b"unrelated");
-        remove_directory(&directory, 7).unwrap();
-        assert!(!directory.exists());
+    fn collisions_are_renamed_like_kotlin() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for existing in [
+            "report.pdf",
+            "report(1).pdf",
+            ".bashrc",
+            "archive.tar.gz",
+            "folder",
+        ] {
+            fs::write(base.join(existing), b"user").unwrap();
+        }
+        let mut taken = HashSet::new();
+        let mut name = |name| available_name(base, name, &mut taken);
+        assert_eq!(name("fresh.txt"), "fresh.txt");
+        assert_eq!(name("report.pdf"), "report(2).pdf");
+        assert_eq!(name(".bashrc"), ".bashrc(1)");
+        assert_eq!(name("archive.tar.gz"), "archive.tar(1).gz");
+        assert_eq!(name("folder"), "folder(1)");
+        // Two items of one paste can carry the same name, and volumes can ignore case.
+        assert_eq!(name("FRESH.txt"), "FRESH(1).txt");
+        assert_eq!(name("fresh.txt"), "fresh(2).txt");
+    }
+
+    #[test]
+    fn release_removes_only_recorded_entries_that_were_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let destination = base.join("Downloads");
+        let record = base.join("record");
+        fs::create_dir(&destination).unwrap();
+        fs::create_dir(&record).unwrap();
+        let mut landing = ExternalLanding::create(&record, destination.clone()).unwrap();
+
+        let file = destination.join("big.apk");
+        fs::write(&file, b"partial").unwrap();
+        landing.record(&file).unwrap();
+        let tree = destination.join("photos");
+        fs::create_dir(&tree).unwrap();
+        landing.record(&tree).unwrap();
+        fs::create_dir(tree.join("2026")).unwrap();
+        fs::write(tree.join("2026/a.png"), b"a").unwrap();
+        let replaced = destination.join("notes.txt");
+        fs::write(&replaced, b"partial").unwrap();
+        landing.record(&replaced).unwrap();
+        let unrecorded = destination.join("user.txt");
+        fs::write(&unrecorded, b"user").unwrap();
+
+        // The user replaced a received file with their own under the same name. Create the
+        // replacement first so it cannot reuse the inode.
+        let keep = destination.join("keep.tmp");
+        fs::write(&keep, b"user").unwrap();
+        fs::remove_file(&replaced).unwrap();
+        fs::rename(&keep, &replaced).unwrap();
+
+        release_landing(&record).unwrap();
+        assert!(!file.exists());
+        assert!(!tree.exists());
+        assert_eq!(fs::read(&replaced).unwrap(), b"user");
+        assert_eq!(fs::read(&unrecorded).unwrap(), b"user");
+        // The destination holds nothing but files.
+        assert!(!destination.join(LANDING_RECORD).exists());
+
+        // A missing destination or record is not an error.
+        fs::remove_dir_all(&destination).unwrap();
+        release_landing(&record).unwrap();
+        release_landing(&base.join("missing")).unwrap();
     }
 }

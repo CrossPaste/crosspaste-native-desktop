@@ -436,12 +436,14 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
     }
 
     /// Record the external landing before allocating files so startup can reclaim it.
+    /// `resolve` picks the name each top-level entry gets in `directory`.
     pub fn bind_external_file_receive(
         &self,
         paste: &mut PasteData,
         directory: &str,
+        resolve: &mut dyn FnMut(&str) -> String,
     ) -> Result<bool> {
-        bind_external_receive_paths(paste, directory);
+        bind_external_receive_paths(paste, directory, resolve);
         update_file_path(&self.database.connection(), paste, true)
     }
 

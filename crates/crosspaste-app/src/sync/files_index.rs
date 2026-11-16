@@ -13,12 +13,11 @@ use crosspaste_core::paste::file_transfer_limits::{
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    file_base_path, file_receive_directories, get_file_paths, is_external_receive_directory,
-    safe_storage_component,
+    file_base_path, file_receive_directories, get_file_paths, safe_storage_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 
-use crate::sync::file_receive_destination;
+use crate::sync::file_receive_destination::{self, ExternalLanding};
 
 /// Kotlin `FilePullService.CHUNK_SIZE`.
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -26,6 +25,8 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 #[derive(Default)]
 pub struct FilesIndex {
     pub chunks: Vec<FilesChunk>,
+    /// The external destination and the top-level entries this receive created in it.
+    external: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 #[derive(Default)]
@@ -126,17 +127,21 @@ impl FilesIndex {
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
         for directory in file_receive_directories(paste, paths) {
-            if is_external_receive_directory(&directory) {
-                file_receive_destination::create_directory(
-                    directory,
-                    paste.id,
-                    created_directories,
-                )?;
-            } else {
-                ensure_directory(directory, created_directories)?;
-            }
+            ensure_directory(directory, created_directories)?;
         }
-        Self::build(paste, paths, CHUNK_SIZE, true)
+        Self::build(paste, paths, CHUNK_SIZE, true, None)
+    }
+
+    /// Allocate a receive bound to an external destination. Each top-level entry is
+    /// recorded in `landing` as soon as it exists.
+    pub(super) fn prepare_external(
+        paste: &PasteData,
+        paths: &UserDataPathProvider,
+        mut landing: ExternalLanding,
+    ) -> io::Result<Self> {
+        let mut index = Self::build(paste, paths, CHUNK_SIZE, true, Some(&mut landing))?;
+        index.external = Some((landing.base, landing.entries));
+        Ok(index)
     }
 
     pub fn for_send(
@@ -152,7 +157,7 @@ impl FilesIndex {
                 "source requires an invalid number or size of chunks",
             ));
         }
-        Self::build(paste, paths, chunk_size, false)
+        Self::build(paste, paths, chunk_size, false, None)
     }
 
     fn build(
@@ -160,6 +165,7 @@ impl FilesIndex {
         paths: &UserDataPathProvider,
         chunk_size: usize,
         receive: bool,
+        mut landing: Option<&mut ExternalLanding>,
     ) -> io::Result<Self> {
         let mut index = Self::default();
         for item in paste.appear_items() {
@@ -183,7 +189,11 @@ impl FilesIndex {
                 Some(Arc::<Path>::from(root.canonicalize()?))
             };
             let bound = get_file_paths(item, paths);
-            if receive && let Some(parent) = bound.first().and_then(|path| path.parent()) {
+            // An external landing puts entries directly in the existing destination.
+            if receive
+                && landing.is_none()
+                && let Some(parent) = bound.first().and_then(|path| path.parent())
+            {
                 fs::create_dir(parent)?;
             }
             for path in bound {
@@ -195,7 +205,13 @@ impl FilesIndex {
                     .file_info_tree_map
                     .get(name)
                     .ok_or_else(|| invalid("bound file is missing from the tree"))?;
-                index.index_tree(path, tree, chunk_size, root.as_ref())?;
+                index.index_tree(
+                    path,
+                    tree,
+                    chunk_size,
+                    root.as_ref(),
+                    landing.as_deref_mut(),
+                )?;
             }
         }
         Ok(index)
@@ -207,6 +223,7 @@ impl FilesIndex {
         tree: &FileInfoTree,
         chunk_size: usize,
         source_root: Option<&Arc<Path>>,
+        landing: Option<&mut ExternalLanding>,
     ) -> io::Result<()> {
         let path = if let Some(root) = source_root {
             source_path(&path, root)?
@@ -223,6 +240,9 @@ impl FilesIndex {
                         .write(true)
                         .create_new(true)
                         .open(&path)?;
+                    if let Some(landing) = landing {
+                        landing.record(&path)?;
+                    }
                     file.set_len(size)?;
                 }
                 self.add_file(path, size, chunk_size, source_root);
@@ -230,11 +250,14 @@ impl FilesIndex {
             FileInfoTree::Dir { .. } => {
                 if source_root.is_none() {
                     fs::create_dir(&path)?;
+                    if let Some(landing) = landing {
+                        landing.record(&path)?;
+                    }
                 } else if !path.is_dir() {
                     return Err(invalid("source directory is missing"));
                 }
                 for (name, child) in tree.sorted_children() {
-                    self.index_tree(path.join(name), child, chunk_size, source_root)?;
+                    self.index_tree(path.join(name), child, chunk_size, source_root, None)?;
                 }
             }
         }
@@ -289,14 +312,18 @@ impl FilesIndex {
             // Commit the directory entries as well as the file contents before SQLite
             // publishes the paste. Sync ancestors affected by creating the landing.
             sync_directory_tree(directory)?;
-            let ancestor_count = if is_external_receive_directory(directory) {
-                2
-            } else {
-                5
-            };
-            for parent in directory.ancestors().skip(1).take(ancestor_count) {
+            for parent in directory.ancestors().skip(1).take(5) {
                 fs::File::open(parent)?.sync_all()?;
             }
+        }
+        #[cfg(unix)]
+        if let Some((base, entries)) = &self.external {
+            for entry in entries {
+                if fs::symlink_metadata(entry)?.is_dir() {
+                    sync_directory_tree(entry)?;
+                }
+            }
+            fs::File::open(base)?.sync_all()?;
         }
         #[cfg(not(unix))]
         let _ = directories;
@@ -383,7 +410,10 @@ fn check_receive_directory(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) -> io::Result<()> {
+pub(super) fn ensure_directory(
+    directory: PathBuf,
+    created_directories: &mut Vec<PathBuf>,
+) -> io::Result<()> {
     check_receive_directory(&directory)?;
     let parent = directory
         .parent()
@@ -414,12 +444,7 @@ fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) 
 
 pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
     for directory in directories {
-        let result = if is_external_receive_directory(directory) {
-            file_receive_destination::remove_directory(directory, id)
-        } else {
-            remove_receive_directory(directory)
-        };
-        if let Err(error) = result {
+        if let Err(error) = remove_receive_directory(directory) {
             tracing::warn!(id, %error, "Failed to remove unfinished received files");
             return false;
         }
@@ -433,6 +458,9 @@ pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[Pa
 
 fn remove_receive_directory(directory: &Path) -> io::Result<()> {
     check_receive_directory(directory)?;
+    // An external receive records what it created elsewhere. Remove that first, while
+    // the record still exists to retry from.
+    file_receive_destination::release_landing(directory)?;
     match fs::remove_dir_all(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
