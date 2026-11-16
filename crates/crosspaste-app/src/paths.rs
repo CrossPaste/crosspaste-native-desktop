@@ -30,6 +30,30 @@ fn non_empty_home(home: Option<PathBuf>) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory not found"))
 }
 
+/// Kotlin Desktop's Downloads default, including its Linux XDG override.
+pub fn downloads_dir() -> io::Result<PathBuf> {
+    let home = home_dir()?;
+    #[cfg(target_os = "linux")]
+    if let Ok(config) = std::fs::read_to_string(home.join(".config/user-dirs.dirs"))
+        && let Some(value) = config
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("XDG_DOWNLOAD_DIR="))
+    {
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        let value = value
+            .replace("${HOME}", &home.to_string_lossy())
+            .replace("$HOME", &home.to_string_lossy());
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+    }
+    Ok(home.join("Downloads"))
+}
+
 /// Kotlin `AppInfo.userName`: the last component of `user.home`. Names the keychain account.
 pub fn home_dir_name() -> io::Result<String> {
     let home = home_dir()?;

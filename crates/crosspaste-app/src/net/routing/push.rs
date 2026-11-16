@@ -298,7 +298,7 @@ mod tests {
                     secure,
                 ),
                 manager.clone(),
-                8,
+                &crate::config::AppConfig::default(),
             ));
             let icon_uploads = Arc::new(AtomicUsize::new(0));
             let routes = paste_routing(Arc::new(
