@@ -67,8 +67,8 @@ pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider)
     receive_directories(paste, provider, &[PUSH_DIRECTORY])
 }
 
-/// The directories owned by Rust file receivers. The marker distinguishes them from Kotlin
-/// paths and lets recovery remove only the files Rust allocated for a transfer.
+/// Managed receive directories and any external landing recorded by a Rust file pull.
+/// Recovery also checks the on-disk ownership record before deleting external files.
 pub fn file_receive_directories(
     paste: &PasteData,
     provider: &UserDataPathProvider,

@@ -2,7 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crosspaste_core::paste::{PasteData, PasteItem, properties::SYNC_TO_DOWNLOAD};
 use crosspaste_storage::paste::files::{EXTERNAL_PULL_PARENT, EXTERNAL_PULL_PREFIX};
@@ -45,7 +45,10 @@ impl PullFileDestination {
             return Ok(None);
         }
         if let Some(configured) = &self.configured {
-            match external_root(configured, paths) {
+            match configured
+                .canonicalize()
+                .and_then(|base| external_root(&base, paths))
+            {
                 Ok(root) => return Ok(Some(receive_path(root))),
                 Err(error) => tracing::warn!(path = %configured.display(), %error,
                     "Cannot use the configured file destination, trying Downloads"),
@@ -55,7 +58,8 @@ impl PullFileDestination {
             .downloads
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Downloads is unavailable"))?;
-        external_root(downloads, paths).map(receive_path).map(Some)
+        let base = downloads_base(downloads, paths)?;
+        external_root(&base, paths).map(receive_path).map(Some)
     }
 
     fn requires_external(&self, paste: &PasteData) -> bool {
@@ -74,16 +78,53 @@ impl PullFileDestination {
     }
 }
 
-fn external_root(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
-    let base = base.canonicalize()?;
+fn downloads_base(downloads: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
+    let missing = match downloads.canonicalize() {
+        Ok(base) => return Ok(base),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => error,
+        Err(error) => return Err(error),
+    };
+    // Resolve symlinked ancestors before creating anything in the fallback location.
+    for ancestor in downloads.ancestors().skip(1) {
+        let parent = match ancestor.canonicalize() {
+            Ok(parent) => parent,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let suffix = downloads
+            .strip_prefix(ancestor)
+            .expect("Downloads ancestor");
+        if !suffix
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Downloads path",
+            ));
+        }
+        let base = parent.join(suffix);
+        external_root_path(&base, paths)?;
+        fs::create_dir_all(&base)?;
+        return base.canonicalize();
+    }
+    Err(missing)
+}
+
+fn external_root_path(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
     let root = base.join(EXTERNAL_PULL_PARENT);
-    if paths.contains(&base) || paths.contains(&root) || root.to_str().is_none() {
+    if paths.contains(base) || paths.contains(&root) || root.to_str().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "external file destination must be outside managed storage and use UTF-8",
         ));
     }
-    tempfile::tempfile_in(&base)?;
+    Ok(root)
+}
+
+fn external_root(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
+    let root = external_root_path(base, paths)?;
+    tempfile::tempfile_in(base)?;
     match fs::create_dir(&root) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -149,8 +190,8 @@ pub(super) fn remove_directory(directory: &Path, id: i64) -> io::Result<()> {
     match check_directory(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // An unavailable mount may come back. Retain the cleanup until its parent is visible.
-            return check_directory(directory.parent().expect("external receive has a parent"));
+            // The receipt must be retryable even if its former destination never comes back.
+            return Ok(());
         }
         Err(error) => return Err(error),
     }
@@ -274,12 +315,48 @@ mod tests {
             );
             assert!(fs::read_dir(managed).unwrap().next().is_none());
         }
+    }
 
-        destination.downloads = Some(missing);
+    #[test]
+    fn default_destination_creates_missing_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let downloads = base.join("home/Downloads");
+        let paths = UserDataPathProvider::new(base.join("managed"));
+        let destination =
+            PullFileDestination::new(&AppConfig::default()).with_downloads(downloads.clone());
+        assert!(!downloads.exists());
+        let receive = destination
+            .select(&paste(1, Some(true.into())), &paths)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            destination.select(&p, &paths).unwrap_err().kind(),
-            io::ErrorKind::NotFound
+            receive.parent().unwrap(),
+            downloads.join(EXTERNAL_PULL_PARENT)
         );
+        assert!(downloads.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_downloads_under_managed_storage_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let managed = base.join("managed");
+        fs::create_dir(&managed).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&managed, &alias).unwrap();
+        let downloads = alias.join("missing/Downloads");
+        let paths = UserDataPathProvider::new(managed.clone());
+        let destination = PullFileDestination::new(&AppConfig::default()).with_downloads(downloads);
+        assert_eq!(
+            destination
+                .select(&paste(1, Some(true.into())), &paths)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(fs::read_dir(managed).unwrap().next().is_none());
     }
 
     #[test]

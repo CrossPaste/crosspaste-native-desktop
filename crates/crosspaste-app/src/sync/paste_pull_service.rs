@@ -1399,15 +1399,29 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
 
     #[tokio::test]
     async fn restart_discards_partial_files_and_push_and_pull_share_the_receipt_claim() {
+        check_interrupted_file_pull_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn restart_releases_file_pull_when_external_destination_disappears() {
+        check_interrupted_file_pull_recovery(true).await;
+    }
+
+    async fn check_interrupted_file_pull_recovery(destination_disappears: bool) {
         let dir = tempfile::tempdir().unwrap();
         let database_path = dir.path().join("pull.db");
         let external = tempfile::tempdir().unwrap();
+        let base = external.path().canonicalize().unwrap();
+        let configured = base.join("configured");
+        let downloads = base.join("Downloads");
+        let detached = base.join("detached");
+        fs::create_dir(&configured).unwrap();
         let config = AppConfig {
             max_backup_file_size: 0,
-            large_file_destination_path: external.path().to_str().unwrap().into(),
+            large_file_destination_path: configured.to_str().unwrap().into(),
             ..AppConfig::default()
         };
-        let output = external.path().canonicalize().unwrap().join("CrossPaste");
+        let output = configured.join("CrossPaste");
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         let peer = phone.id();
@@ -1437,7 +1451,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert_eq!(dao.pull_after_id(peer).unwrap(), None);
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
-        let destination = PullFileDestination::new(&config);
+        let destination = PullFileDestination::new(&config).with_downloads(downloads.clone());
         let directory = destination.select(&interrupted, &paths).unwrap().unwrap();
         assert!(
             dao.bind_external_file_pull(&mut interrupted, directory.to_str().unwrap())
@@ -1456,6 +1470,9 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         drop(sessions);
         drop(dao);
         drop(database);
+        if destination_disappears {
+            fs::rename(&configured, &detached).unwrap();
+        }
 
         let dao = paste_dao_at(
             &desktop,
@@ -1465,7 +1482,16 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let sessions = PushSessionManager::new(dao.clone(), paths, identity);
         sessions.recover_interrupted().unwrap();
         assert!(!partial.exists());
-        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
+        let unrelated = if destination_disappears {
+            assert_eq!(
+                fs::read(detached.join(partial.strip_prefix(&configured).unwrap())).unwrap(),
+                [1]
+            );
+            detached.join(unrelated.strip_prefix(&configured).unwrap())
+        } else {
+            unrelated
+        };
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
         assert!(directories.iter().all(|directory| !directory.exists()));
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(0));
@@ -1514,13 +1540,15 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             ..source
         };
         let mutex = StripedMutex::default();
-        let unavailable = external.path().join("unavailable");
+        let unavailable = base.join("unavailable");
+        let blocked_downloads = base.join("downloads-file");
+        fs::write(&blocked_downloads, b"not a directory").unwrap();
         let unavailable_destination = PullFileDestination::new(&AppConfig {
             max_backup_file_size: 0,
             large_file_destination_path: unavailable.to_str().unwrap().into(),
             ..AppConfig::default()
         })
-        .with_downloads(unavailable.clone());
+        .with_downloads(blocked_downloads);
         assert!(
             FilePullService::new(dao.clone(), unavailable_destination)
                 .download(
@@ -1535,8 +1563,15 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert!(!unavailable.exists());
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(11));
         assert_eq!(dao.reserve_pull_receipts(peer, &[12]).unwrap(), [12]);
-        FilePullService::new(dao.clone(), destination)
-            .download(
+        let pull = FilePullService::new(dao.clone(), destination);
+        if destination_disappears {
+            let claimed = pull.claim_live(source).await.unwrap().unwrap();
+            pull.download_claimed(&client, &address, claimed)
+                .await
+                .unwrap();
+            assert!(!configured.exists());
+        } else {
+            pull.download(
                 &client,
                 &address,
                 source,
@@ -1544,6 +1579,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             )
             .await
             .unwrap();
+        }
         let rows = dao.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].paste_state, paste_state::LOADED);
@@ -1551,6 +1587,11 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             rows[0].paste_appear_item.as_ref().unwrap(),
             dao.user_data_path_provider(),
         );
+        let output = if destination_disappears {
+            downloads.join("CrossPaste")
+        } else {
+            output
+        };
         assert!(paths[0].starts_with(output));
         assert_ne!(paths[0], partial);
         assert_eq!(fs::read(&paths[0]).unwrap(), b"456");
