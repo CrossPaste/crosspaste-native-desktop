@@ -179,20 +179,32 @@ mod tests {
         store: Arc<SqlPasteDao>,
         limit: i64,
     ) -> Router {
+        let config = crate::config::AppConfig {
+            max_non_file_paste_size: limit,
+            ..Default::default()
+        };
         let paths = Arc::new(UserDataPathProvider::new("unused".into()));
         let sessions = Arc::new(PushSessionManager::new(
             store.clone(),
             paths,
             device.secure_store.secure_key_pair().clone(),
-            &crate::config::AppConfig::default(),
+            &config,
         ));
-        paste_routing(Arc::new(PasteRouting::new(
+        let (paste_sync, _) = PasteSyncService::new(
             device.id().into(),
-            manager,
-            store,
-            limit,
-            sessions,
-        )))
+            store.clone(),
+            device.dao.clone(),
+            Arc::new(PasteClient::new(
+                device.id().into(),
+                device.secure_store.clone(),
+            )),
+            Arc::default(),
+            &config,
+        );
+        paste_routing(Arc::new(
+            PasteRouting::new(device.id().into(), manager, store, limit, sessions)
+                .with_paste_sync(Arc::new(paste_sync)),
+        ))
     }
 
     fn text(id: i64, value: &str) -> PasteData {
@@ -848,6 +860,86 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         assert_eq!(store.get_paste_data_list(10).unwrap().len(), 3);
         assert_eq!(store.pull_after_id("phone").unwrap(), Some(7));
         manager.stop();
+    }
+
+    #[tokio::test]
+    async fn a_reused_live_id_with_new_content_lands_and_exact_retries_do_not_rewrite() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+        let store = dao(&desktop);
+        let request = |paste: &PasteData| {
+            Request::post("/sync/paste")
+                .header(HEADER_APP_INSTANCE_ID, "phone")
+                .header(HEADER_TARGET_APP_INSTANCE_ID, "desktop")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(paste).unwrap()))
+                .unwrap()
+        };
+        let send = |router: &Router, paste: &PasteData| {
+            let call = router.clone().oneshot(request(paste));
+            async move { call.await.unwrap().status() }
+        };
+        let contents = |rows: &[PasteData]| {
+            let mut items: Vec<_> = rows
+                .iter()
+                .map(|row| serde_json::to_string(&row.paste_appear_item).unwrap())
+                .collect();
+            items.sort();
+            items
+        };
+        let original = text(7, "old clipboard");
+        let replacement = text(7, "new clipboard");
+        let router = live_routes(&desktop, manager.clone(), store.clone(), 8);
+        for paste in [&original, &replacement] {
+            assert_eq!(send(&router, paste).await, StatusCode::OK);
+        }
+        let before = store.get_paste_data_list(10).unwrap();
+        assert_eq!(before.len(), 2);
+        // The running service recognizes an identical payload under the same ID.
+        for paste in [&original, &replacement] {
+            assert_eq!(send(&router, paste).await, StatusCode::OK);
+        }
+        assert_eq!(store.get_paste_data_list(10).unwrap(), before);
+
+        // After a restart, as in Kotlin, a repeat lands again and retires its older copy.
+        let restarted = live_routes(&desktop, manager.clone(), store.clone(), 8);
+        assert_eq!(send(&restarted, &replacement).await, StatusCode::OK);
+        let rows = store.get_paste_data_list(10).unwrap();
+        assert_eq!(contents(&rows), contents(&before));
+        let after_restart = text(7, "clipboard after restart");
+        assert_eq!(send(&restarted, &after_restart).await, StatusCode::OK);
+        let rows = store.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .any(|row| row.paste_appear_item == after_restart.paste_appear_item)
+        );
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(7));
+        manager.stop();
+    }
+
+    #[test]
+    fn a_live_copy_of_a_completed_history_delivery_replaces_it() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let store = dao(&desktop);
+        let mut pulled = text(7, "already in history");
+        bind_peer(&mut pulled, "phone");
+        assert_eq!(store.reserve_pull_receipts("phone", &[7]).unwrap(), [7]);
+        store.complete_pull_receipt(&pulled, true).unwrap();
+        let history = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+
+        // Kotlin does not deduplicate live deliveries by remote ID. The same-hash
+        // retirement keeps a single visible copy.
+        store.receive_live_paste(&pulled, true).unwrap();
+        let rows = store.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_ne!(rows[0].id, history);
+        assert!(store.get_delete_paste_data(history).unwrap().is_some());
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(7));
     }
 
     #[tokio::test]

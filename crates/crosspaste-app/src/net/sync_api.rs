@@ -4,6 +4,20 @@
 /// The sync protocol version, answered by `/sync/telnet` and the heartbeats.
 pub const VERSION: i32 = 3;
 
+pub const ENDPOINT_PROOF_PREFIX: &str = "/sync/heartbeat/proof/";
+
+/// HTTP discovery authenticates the responder and binds its proof to this probe.
+pub fn endpoint_proof_message(requester: &str, responder: &str, nonce: uuid::Uuid) -> Vec<u8> {
+    let mut message = b"crosspaste-http-endpoint-proof-v1".to_vec();
+    message.extend_from_slice(&VERSION.to_be_bytes());
+    message.extend_from_slice(nonce.as_bytes());
+    for id in [requester, responder] {
+        message.extend_from_slice(&(id.len() as u32).to_be_bytes());
+        message.extend_from_slice(id.as_bytes());
+    }
+    message
+}
+
 /// How this device's protocol version compares with a peer's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionRelation {
