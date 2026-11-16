@@ -184,6 +184,7 @@ mod tests {
             store.clone(),
             paths,
             device.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         ));
         paste_routing(Arc::new(PasteRouting::new(
             device.id().into(),
@@ -248,11 +249,7 @@ mod tests {
             let remote_root = tempfile::tempdir().unwrap();
             let local_root = tempfile::tempdir().unwrap();
             let destination = tempfile::tempdir().unwrap();
-            let output = destination
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("CrossPaste");
+            let output = destination.path().canonicalize().unwrap();
             let remote = Arc::new(SqlPasteDao::new(
                 sender.app_info.clone(),
                 sender.database.clone(),
@@ -343,6 +340,7 @@ mod tests {
                 local.clone(),
                 paths,
                 desktop.secure_store.secure_key_pair().clone(),
+                &crate::config::AppConfig::default(),
             ));
             let server = desktop
                 .serve_routes(
@@ -480,13 +478,22 @@ mod tests {
                 .find(|row| row.paste_state == paste_state::LOADING)
                 .unwrap();
             assert!(local.get_loaded_paste_data(landing.id).unwrap().is_none());
-            let partial = crosspaste_storage::paste::files::file_receive_directories(
+            let record = crosspaste_storage::paste::files::file_receive_directories(
                 &landing,
                 local.user_data_path_provider(),
             )
             .pop()
             .unwrap();
-            assert!(partial.starts_with(&output) && partial.is_dir());
+            assert!(local.user_data_path_provider().contains(&record) && record.is_dir());
+            let partial = get_file_paths(
+                landing.paste_appear_item.as_ref().unwrap(),
+                local.user_data_path_provider(),
+            );
+            assert!(
+                partial
+                    .iter()
+                    .all(|path| path.parent() == Some(output.as_path()) && path.exists())
+            );
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
             assert!(
                 local
@@ -505,7 +512,8 @@ mod tests {
             assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
             gate.add_permits(1);
             wait_until(|| local.get_loading_paste_data(landing.id).unwrap().is_none()).await;
-            assert!(!partial.exists());
+            assert!(!record.exists());
+            assert!(partial.iter().all(|path| !path.exists()));
             assert_eq!(
                 local.pull_after_id(sender.id()).unwrap(),
                 Some(files.id - 1)

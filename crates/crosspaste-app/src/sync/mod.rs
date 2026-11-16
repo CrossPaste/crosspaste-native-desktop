@@ -2,12 +2,12 @@
 
 mod file_pull_service;
 pub mod file_push_service;
+mod file_receive_destination;
 pub mod files_index;
 pub mod paste_pull_service;
 pub mod paste_pull_trigger;
 pub mod paste_receive;
 pub mod paste_sync_service;
-mod pull_file_destination;
 pub mod push_session_manager;
 mod source_icon_pull;
 pub mod sync_event;

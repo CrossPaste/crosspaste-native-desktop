@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use crosspaste_core::dto::pull::PullFileRequest;
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_core::paste::PasteData;
+use crosspaste_storage::paste::files::ExternalReceiveKind;
 use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
 use futures_util::{StreamExt, stream};
 use tokio::runtime::Handle;
@@ -16,8 +17,8 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::pairing::lock;
+use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{FilesIndex, discard_file_receive};
-use crate::sync::pull_file_destination::PullFileDestination;
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
@@ -25,11 +26,11 @@ const CHUNKS_PER_DOWNLOAD: usize = 4;
 pub(super) struct FilePullService {
     cleanup: Arc<PullCleanup>,
     slots: Arc<Semaphore>,
-    destination: PullFileDestination,
+    destination: FileReceiveDestination,
 }
 
 impl FilePullService {
-    pub(super) fn new(dao: Arc<SqlPasteDao>, destination: PullFileDestination) -> Self {
+    pub(super) fn new(dao: Arc<SqlPasteDao>, destination: FileReceiveDestination) -> Self {
         Self {
             cleanup: Arc::new(PullCleanup {
                 dao,
@@ -147,28 +148,18 @@ impl FilePullService {
         landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
         let destination = self.destination.clone();
         let mut download = tokio::task::spawn_blocking(move || {
-            let mut prepare = || {
-                let dao = &landing.cleanup.dao;
-                let paths = dao.user_data_path_provider();
-                if let Some(directory) = destination.select(&paste, paths).map_err(describe)?
-                    && !dao
-                        .bind_external_file_pull(
-                            &mut paste,
-                            directory
-                                .to_str()
-                                .expect("external destination checked as UTF-8"),
-                        )
-                        .map_err(describe)?
-                {
-                    return Err("File pull no longer owns its loading row".into());
-                }
-                FilesIndex::prepare(&paste, paths, &mut landing.directories).map_err(describe)
-            };
-            let files = match prepare() {
+            let dao = &landing.cleanup.dao;
+            let files = destination.prepare(
+                &mut paste,
+                dao,
+                ExternalReceiveKind::Pull,
+                &mut landing.directories,
+            );
+            let files = match files {
                 Ok(files) => files,
                 Err(error) => {
                     landing.discard();
-                    return Err(error);
+                    return Err(describe(error));
                 }
             };
             Ok(Download {

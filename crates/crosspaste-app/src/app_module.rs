@@ -212,6 +212,7 @@ impl AppModule {
             paste_dao.clone(),
             user_data_path_provider,
             secure_store.secure_key_pair().clone(),
+            &bootstrap.config,
         ));
         let paste_routing = Arc::new(
             PasteRouting::new(
@@ -560,6 +561,7 @@ BEGIN SELECT RAISE(ABORT, 'injected startup cleanup failure'); END;",
             received.clone(),
             paths.clone(),
             receiver.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         ));
         let server = receiver
             .serve_routes(

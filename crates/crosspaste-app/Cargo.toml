@@ -38,6 +38,9 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # Drives a router without a socket, for request bodies with no Content-Length.
 tower = { version = "0.5", default-features = false, features = ["util"] }

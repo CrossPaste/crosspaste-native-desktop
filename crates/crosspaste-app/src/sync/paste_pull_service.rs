@@ -18,9 +18,9 @@ use crate::net::sync_api::VersionRelation;
 use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
+use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
-use crate::sync::pull_file_destination::PullFileDestination;
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -52,7 +52,7 @@ impl PastePullService {
         Self {
             file_pull: Arc::new(FilePullService::new(
                 paste_dao.clone(),
-                PullFileDestination::new(config),
+                FileReceiveDestination::new(config),
             )),
             icon_pull: Arc::new(SourceIconPull::new(pull_client.clone(), paste_dao.clone())),
             paste_dao,
@@ -347,7 +347,9 @@ mod tests {
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::Database;
     use crosspaste_storage::paste::SourceIcon;
-    use crosspaste_storage::paste::files::{file_receive_directories, get_file_paths};
+    use crosspaste_storage::paste::files::{
+        ExternalReceiveKind, file_receive_directories, get_file_paths,
+    };
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
@@ -357,7 +359,7 @@ mod tests {
     use crate::net::plugin::server_encryption::receive_body;
     use crate::net::response::{fail_response, success_json};
     use crate::net::routing::pull::{PullRouting, pull_routing};
-    use crate::sync::files_index::{CHUNK_SIZE, FilesIndex};
+    use crate::sync::files_index::CHUNK_SIZE;
     use crate::sync::paste_pull_trigger::PastePullTrigger;
     use crate::sync::push_session_manager::PushSessionManager;
     use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
@@ -1083,11 +1085,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             let remote = paste_dao_at(&phone, phone.database.clone(), source_root.path());
             let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
             let destination = tempfile::tempdir().unwrap();
-            let output = destination
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("CrossPaste");
+            let output = destination.path().canonicalize().unwrap();
             let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
             let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
             let mut files = source_paste(
@@ -1217,7 +1215,21 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                     local.user_data_path_provider(),
                 );
                 assert_eq!(paths.len(), 3);
-                assert!(paths.iter().all(|path| path.starts_with(&output)));
+                // Only the received files land in the destination, under their own names.
+                assert_eq!(
+                    paths,
+                    [
+                        output.join("z.bin"),
+                        output.join("a.bin"),
+                        output.join("folder")
+                    ]
+                );
+                let mut entries: Vec<_> = fs::read_dir(&output)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                entries.sort();
+                assert_eq!(entries, ["a.bin", "folder", "z.bin"]);
                 assert_eq!(fs::read(&paths[0]).unwrap(), first);
                 assert_eq!(fs::read(&paths[1]).unwrap(), tail);
                 assert!(
@@ -1249,6 +1261,106 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             pull.stop_downloads().await;
             manager.stop();
             phone_manager.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn external_pull_rejects_nested_replacement_before_write_or_finalization() {
+        for replace_after_write in [false, true] {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.know_as(phone.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let external = base.join("external");
+            fs::create_dir(&external).unwrap();
+            let dao = paste_dao_at(&desktop, desktop.database.clone(), &base.join("managed"));
+            let destination = FileReceiveDestination::new(&AppConfig {
+                max_backup_file_size: 0,
+                large_file_destination_path: external.to_str().unwrap().into(),
+                ..AppConfig::default()
+            });
+            let original = vec![17; CHUNK_SIZE];
+            let mut paste = source_paste(
+                phone.id(),
+                25,
+                &base,
+                &[("report.bin", &original), ("tail.bin", &[18])],
+                false,
+            );
+            paste.remote = true;
+            let Some(PasteItem::Files(files)) = &mut paste.paste_appear_item else {
+                unreachable!();
+            };
+            let report = files.file_info_tree_map.shift_remove("report.bin").unwrap();
+            files.relative_path_list[0] = "folder".into();
+            files.file_info_tree_map.insert(
+                "folder".into(),
+                FileInfoTree::Dir {
+                    tree: [("report.bin".into(), report)].into_iter().collect(),
+                    size: CHUNK_SIZE as i64,
+                    hash: "folder".into(),
+                },
+            );
+            let path = external.join("folder/report.bin");
+            let parked = external.join("parked-slot");
+            let replacement = vec![91; CHUNK_SIZE];
+            let server = crate::sync::test_support::serve(Router::new().route(
+                FILE_PULL_PATH,
+                post({
+                    let (path, original, replacement) = (
+                        path.clone(),
+                        Arc::new(original),
+                        Arc::new(replacement.clone()),
+                    );
+                    move |Json(request): Json<PullFileRequest>| {
+                        let (path, parked, original, replacement) = (
+                            path.clone(),
+                            parked.clone(),
+                            original.clone(),
+                            replacement.clone(),
+                        );
+                        async move {
+                            assert_eq!(request.id, 25);
+                            if request.chunk_index == i32::from(replace_after_write) {
+                                if replace_after_write {
+                                    wait_until(|| {
+                                        fs::read(&path).is_ok_and(|bytes| bytes == **original)
+                                    })
+                                    .await;
+                                }
+                                fs::rename(&path, &parked).unwrap();
+                                fs::write(&path, replacement.as_slice()).unwrap();
+                            }
+                            let bytes = match request.chunk_index {
+                                0 => original.to_vec(),
+                                1 => vec![18],
+                                index => panic!("unexpected chunk {index}"),
+                            };
+                            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes)
+                        }
+                    }
+                }),
+            ))
+            .await;
+            let client = PullClientApi::new(
+                Arc::new(PasteClient::new(
+                    desktop.id().into(),
+                    desktop.secure_store.clone(),
+                )),
+                false,
+            );
+            let pull = FilePullService::new(dao.clone(), destination);
+            let claim = pull.claim_live(paste).await.unwrap().unwrap();
+            let error = pull
+                .download_claimed(&client, &HostAndPort::new(LOOPBACK, server.port), claim)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "received file was replaced after allocation");
+            assert_eq!(fs::read(&path).unwrap(), replacement);
+            assert!(!external.join("tail.bin").exists());
+            assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+            assert_eq!(dao.reserve_pull_receipts(phone.id(), &[25]).unwrap(), [25]);
         }
     }
 
@@ -1421,7 +1533,6 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             large_file_destination_path: configured.to_str().unwrap().into(),
             ..AppConfig::default()
         };
-        let output = configured.join("CrossPaste");
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         let peer = phone.id();
@@ -1435,7 +1546,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let dao = paste_dao_at(&desktop, database.clone(), dir.path());
         let paths = Arc::new(UserDataPathProvider::new(dir.path().into()));
         let identity = desktop.secure_store.secure_key_pair().clone();
-        let sessions = PushSessionManager::new(dao.clone(), paths.clone(), identity.clone());
+        let sessions = PushSessionManager::new(
+            dao.clone(),
+            paths.clone(),
+            identity.clone(),
+            &AppConfig::default(),
+        );
         let source = PasteData {
             app_instance_id: peer.into(),
             remote: true,
@@ -1451,20 +1567,29 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert_eq!(dao.pull_after_id(peer).unwrap(), None);
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
-        let destination = PullFileDestination::new(&config).with_downloads(downloads.clone());
-        let directory = destination.select(&interrupted, &paths).unwrap().unwrap();
-        assert!(
-            dao.bind_external_file_pull(&mut interrupted, directory.to_str().unwrap())
-                .unwrap()
-        );
+        let destination = FileReceiveDestination::new(&config).with_downloads(downloads.clone());
         let mut directories = Vec::new();
-        let layout = FilesIndex::prepare(&interrupted, &paths, &mut directories).unwrap();
+        let layout = destination
+            .prepare(
+                &mut interrupted,
+                &dao,
+                ExternalReceiveKind::Pull,
+                &mut directories,
+            )
+            .unwrap();
         assert_eq!(directories, file_receive_directories(&interrupted, &paths));
+        assert!(
+            directories
+                .iter()
+                .all(|directory| paths.contains(directory))
+        );
         assert_eq!(layout.chunks.len(), 1);
         let item = interrupted.paste_appear_item.as_ref().unwrap();
         let partial = get_file_paths(item, &paths).pop().unwrap();
+        // Like Kotlin, the file lands directly in the destination.
+        assert_eq!(partial.parent().unwrap(), configured);
         fs::write(&partial, [1]).unwrap();
-        let unrelated = output.join("keep.txt");
+        let unrelated = configured.join("keep.txt");
         fs::write(&unrelated, b"unrelated").unwrap();
         assert!(dao.get_loaded_paste_data(interrupted.id).unwrap().is_none());
         drop(sessions);
@@ -1479,7 +1604,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             Arc::new(Database::open(&database_path).unwrap()),
             dir.path(),
         );
-        let sessions = PushSessionManager::new(dao.clone(), paths, identity);
+        let sessions = PushSessionManager::new(dao.clone(), paths, identity, &AppConfig::default());
         sessions.recover_interrupted().unwrap();
         assert!(!partial.exists());
         let unrelated = if destination_disappears {
@@ -1543,7 +1668,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let unavailable = base.join("unavailable");
         let blocked_downloads = base.join("downloads-file");
         fs::write(&blocked_downloads, b"not a directory").unwrap();
-        let unavailable_destination = PullFileDestination::new(&AppConfig {
+        let unavailable_destination = FileReceiveDestination::new(&AppConfig {
             max_backup_file_size: 0,
             large_file_destination_path: unavailable.to_str().unwrap().into(),
             ..AppConfig::default()
@@ -1587,13 +1712,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             rows[0].paste_appear_item.as_ref().unwrap(),
             dao.user_data_path_provider(),
         );
-        let output = if destination_disappears {
-            downloads.join("CrossPaste")
+        if destination_disappears {
+            assert_eq!(paths[0].parent().unwrap(), downloads);
         } else {
-            output
-        };
-        assert!(paths[0].starts_with(output));
-        assert_ne!(paths[0], partial);
+            // Recovery removed the partial file, so the retry reuses its name.
+            assert_eq!(paths[0], partial);
+        }
         assert_eq!(fs::read(&paths[0]).unwrap(), b"456");
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
         assert!(
