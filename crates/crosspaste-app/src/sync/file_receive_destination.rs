@@ -20,10 +20,10 @@ use crosspaste_storage::path::UserDataPathProvider;
 use serde_json::{Value, json};
 
 use crate::pairing::lock;
-use crate::sync::files_index::{FilesIndex, ensure_directory};
+use crate::sync::files_index::{FilesIndex, ensure_directory, path_identity};
 use crate::{config::AppConfig, paths::downloads_dir};
 
-/// Lists the destination and each top-level entry the receive created there.
+/// Lists the destination and the entries the receive created there.
 const LANDING_RECORD: &str = ".crosspaste-landing";
 
 /// Held while a receive picks free names and creates them, so two receives in this
@@ -187,29 +187,42 @@ impl ExternalLanding {
         })
     }
 
-    /// Called right after creating a top-level entry in the destination, before writing
-    /// anything into it.
-    pub(super) fn record(&mut self, path: &Path) -> io::Result<()> {
+    /// Record each created entry before writing file data, including children of directories.
+    /// `identity` comes from the created entry itself.
+    pub(super) fn record(&mut self, path: &Path, identity: &str) -> io::Result<()> {
+        let top_level = path.parent() == Some(&self.base);
         let mut append = || {
             let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| invalid("external entry has no UTF-8 name"))?;
-            let identity = identity(&fs::symlink_metadata(path)?);
+                .strip_prefix(&self.base)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(|| invalid("external entry is outside its UTF-8 destination"))?
+                .replace('\\', "/");
             writeln!(
                 self.record,
                 "{}",
                 json!({ "name": name, "identity": identity })
             )?;
-            self.record.sync_all()
+            if top_level {
+                self.record.sync_all()?;
+            }
+            Ok(())
         };
         if let Err(error) = append() {
-            // Never leave an entry the record does not name. It was just created empty.
-            let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+            // Best-effort removal of the empty slot while it still belongs to this receive.
+            if path_identity(path).is_ok_and(|current| current == identity) {
+                let _ = fs::remove_file(path).or_else(|_| fs::remove_dir(path));
+            }
             return Err(error);
         }
-        self.entries.push(path.to_owned());
+        if top_level {
+            self.entries.push(path.to_owned());
+        }
         Ok(())
+    }
+
+    pub(super) fn sync_record(&self) -> io::Result<()> {
+        self.record.sync_all()
     }
 }
 
@@ -231,54 +244,73 @@ pub(super) fn release_landing(directory: &Path) -> io::Result<()> {
     else {
         return Ok(());
     };
-    // A torn last line belongs to an entry whose record never became durable.
+    let mut directories = HashSet::new();
+    let mut owned = Vec::new();
+    // Parents are recorded before children. A torn line or replaced directory never
+    // authorizes cleanup of its descendants.
     for entry in lines.filter_map(Result::ok) {
         let (Some(name), Some(expected)) = (entry["name"].as_str(), entry["identity"].as_str())
         else {
             continue;
         };
-        if !safe_storage_component(name) {
+        if !name.split('/').all(safe_storage_component) {
             continue;
         }
-        let path = base.join(name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let relative = Path::new(name);
+        if relative
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty() && !directories.contains(parent))
+        {
+            continue;
+        }
+        let path = base.join(relative);
+        let Some(is_dir) = owned_entry(&path, expected)? else {
+            continue;
         };
-        if identity(&metadata) != expected {
-            tracing::warn!(path = %path.display(), "Leaving a received file that was replaced");
-            continue;
+        if is_dir {
+            directories.insert(relative.to_owned());
         }
-        let removed = if metadata.is_dir() {
-            fs::remove_dir_all(&path)
+        owned.push((path, expected.to_owned()));
+    }
+    for (path, expected) in owned.into_iter().rev() {
+        let Some(is_dir) = owned_entry(&path, &expected)? else {
+            continue;
+        };
+        let removed = if is_dir {
+            // A user may have placed another file in a directory created by the receive.
+            fs::remove_dir(&path)
         } else {
             fs::remove_file(&path)
         };
         match removed {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                return Err(error);
+            }
             _ => {}
         }
     }
     Ok(())
 }
 
-/// Distinguishes the entry a receive created from one that later took its name.
-fn identity(metadata: &fs::Metadata) -> String {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        format!("{}:{}", metadata.dev(), metadata.ino())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.creation_time().to_string()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = metadata;
-        String::new()
+fn owned_entry(path: &Path, expected: &str) -> io::Result<Option<bool>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    match path_identity(path) {
+        Ok(current) if current == expected => Ok(Some(metadata.is_dir())),
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "Leaving a received entry that was replaced");
+            Ok(None)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -505,18 +537,23 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         fs::create_dir(&record).unwrap();
         let mut landing = ExternalLanding::create(&record, destination.clone()).unwrap();
+        let identity = |path: &Path| path_identity(path).unwrap();
 
         let file = destination.join("big.apk");
         fs::write(&file, b"partial").unwrap();
-        landing.record(&file).unwrap();
+        landing.record(&file, &identity(&file)).unwrap();
         let tree = destination.join("photos");
         fs::create_dir(&tree).unwrap();
-        landing.record(&tree).unwrap();
-        fs::create_dir(tree.join("2026")).unwrap();
-        fs::write(tree.join("2026/a.png"), b"a").unwrap();
+        landing.record(&tree, &identity(&tree)).unwrap();
+        let nested = tree.join("2026");
+        fs::create_dir(&nested).unwrap();
+        landing.record(&nested, &identity(&nested)).unwrap();
+        let picture = nested.join("a.png");
+        fs::write(&picture, b"a").unwrap();
+        landing.record(&picture, &identity(&picture)).unwrap();
         let replaced = destination.join("notes.txt");
         fs::write(&replaced, b"partial").unwrap();
-        landing.record(&replaced).unwrap();
+        landing.record(&replaced, &identity(&replaced)).unwrap();
         let unrecorded = destination.join("user.txt");
         fs::write(&unrecorded, b"user").unwrap();
 

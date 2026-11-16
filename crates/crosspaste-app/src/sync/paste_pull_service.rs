@@ -1265,6 +1265,106 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
     }
 
     #[tokio::test]
+    async fn external_pull_rejects_nested_replacement_before_write_or_finalization() {
+        for replace_after_write in [false, true] {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.know_as(phone.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let external = base.join("external");
+            fs::create_dir(&external).unwrap();
+            let dao = paste_dao_at(&desktop, desktop.database.clone(), &base.join("managed"));
+            let destination = FileReceiveDestination::new(&AppConfig {
+                max_backup_file_size: 0,
+                large_file_destination_path: external.to_str().unwrap().into(),
+                ..AppConfig::default()
+            });
+            let original = vec![17; CHUNK_SIZE];
+            let mut paste = source_paste(
+                phone.id(),
+                25,
+                &base,
+                &[("report.bin", &original), ("tail.bin", &[18])],
+                false,
+            );
+            paste.remote = true;
+            let Some(PasteItem::Files(files)) = &mut paste.paste_appear_item else {
+                unreachable!();
+            };
+            let report = files.file_info_tree_map.shift_remove("report.bin").unwrap();
+            files.relative_path_list[0] = "folder".into();
+            files.file_info_tree_map.insert(
+                "folder".into(),
+                FileInfoTree::Dir {
+                    tree: [("report.bin".into(), report)].into_iter().collect(),
+                    size: CHUNK_SIZE as i64,
+                    hash: "folder".into(),
+                },
+            );
+            let path = external.join("folder/report.bin");
+            let parked = external.join("parked-slot");
+            let replacement = vec![91; CHUNK_SIZE];
+            let server = crate::sync::test_support::serve(Router::new().route(
+                FILE_PULL_PATH,
+                post({
+                    let (path, original, replacement) = (
+                        path.clone(),
+                        Arc::new(original),
+                        Arc::new(replacement.clone()),
+                    );
+                    move |Json(request): Json<PullFileRequest>| {
+                        let (path, parked, original, replacement) = (
+                            path.clone(),
+                            parked.clone(),
+                            original.clone(),
+                            replacement.clone(),
+                        );
+                        async move {
+                            assert_eq!(request.id, 25);
+                            if request.chunk_index == i32::from(replace_after_write) {
+                                if replace_after_write {
+                                    wait_until(|| {
+                                        fs::read(&path).is_ok_and(|bytes| bytes == **original)
+                                    })
+                                    .await;
+                                }
+                                fs::rename(&path, &parked).unwrap();
+                                fs::write(&path, replacement.as_slice()).unwrap();
+                            }
+                            let bytes = match request.chunk_index {
+                                0 => original.to_vec(),
+                                1 => vec![18],
+                                index => panic!("unexpected chunk {index}"),
+                            };
+                            ([(header::CONTENT_TYPE, "application/octet-stream")], bytes)
+                        }
+                    }
+                }),
+            ))
+            .await;
+            let client = PullClientApi::new(
+                Arc::new(PasteClient::new(
+                    desktop.id().into(),
+                    desktop.secure_store.clone(),
+                )),
+                false,
+            );
+            let pull = FilePullService::new(dao.clone(), destination);
+            let claim = pull.claim_live(paste).await.unwrap().unwrap();
+            let error = pull
+                .download_claimed(&client, &HostAndPort::new(LOOPBACK, server.port), claim)
+                .await
+                .unwrap_err();
+            assert_eq!(error, "received file was replaced after allocation");
+            assert_eq!(fs::read(&path).unwrap(), replacement);
+            assert!(!external.join("tail.bin").exists());
+            assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+            assert_eq!(dao.reserve_pull_receipts(phone.id(), &[25]).unwrap(), [25]);
+        }
+    }
+
+    #[tokio::test]
     async fn failed_downloads_and_failed_commit_leave_a_retryable_receipt() {
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");

@@ -41,6 +41,9 @@ struct FileSlice {
     size: usize,
     file_size: u64,
     source_root: Option<Arc<Path>>,
+    /// The identity of a received file when it was allocated. Writes go through a fresh
+    /// open of `path`, so each one checks that the path still names that file.
+    identity: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -132,14 +135,15 @@ impl FilesIndex {
         Self::build(paste, paths, CHUNK_SIZE, true, None)
     }
 
-    /// Allocate a receive bound to an external destination. Each top-level entry is
-    /// recorded in `landing` as soon as it exists.
+    /// Allocate a receive bound to an external destination and sync its ownership record
+    /// before returning an index that can write chunks.
     pub(super) fn prepare_external(
         paste: &PasteData,
         paths: &UserDataPathProvider,
         mut landing: ExternalLanding,
     ) -> io::Result<Self> {
         let mut index = Self::build(paste, paths, CHUNK_SIZE, true, Some(&mut landing))?;
+        landing.sync_record()?;
         index.external = Some((landing.base, landing.entries));
         Ok(index)
     }
@@ -223,7 +227,7 @@ impl FilesIndex {
         tree: &FileInfoTree,
         chunk_size: usize,
         source_root: Option<&Arc<Path>>,
-        landing: Option<&mut ExternalLanding>,
+        mut landing: Option<&mut ExternalLanding>,
     ) -> io::Result<()> {
         let path = if let Some(root) = source_root {
             source_path(&path, root)?
@@ -235,29 +239,37 @@ impl FilesIndex {
                 let size = *size as u64;
                 if source_root.is_some() {
                     check_source_file(&path, size)?;
+                    self.add_file(path, size, chunk_size, source_root, None);
                 } else {
                     let file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&path)?;
+                    let identity = Arc::<str>::from(file_identity(&file)?);
                     if let Some(landing) = landing {
-                        landing.record(&path)?;
+                        landing.record(&path, &identity)?;
                     }
                     file.set_len(size)?;
+                    self.add_file(path, size, chunk_size, None, Some(identity));
                 }
-                self.add_file(path, size, chunk_size, source_root);
             }
             FileInfoTree::Dir { .. } => {
                 if source_root.is_none() {
                     fs::create_dir(&path)?;
-                    if let Some(landing) = landing {
-                        landing.record(&path)?;
+                    if let Some(landing) = landing.as_deref_mut() {
+                        landing.record(&path, &path_identity(&path)?)?;
                     }
                 } else if !path.is_dir() {
                     return Err(invalid("source directory is missing"));
                 }
                 for (name, child) in tree.sorted_children() {
-                    self.index_tree(path.join(name), child, chunk_size, source_root, None)?;
+                    self.index_tree(
+                        path.join(name),
+                        child,
+                        chunk_size,
+                        source_root,
+                        landing.as_deref_mut(),
+                    )?;
                 }
             }
         }
@@ -270,6 +282,7 @@ impl FilesIndex {
         size: u64,
         chunk_size: usize,
         source_root: Option<&Arc<Path>>,
+        identity: Option<Arc<str>>,
     ) {
         let mut offset = 0;
         loop {
@@ -288,6 +301,7 @@ impl FilesIndex {
                 size: count,
                 file_size: size,
                 source_root: source_root.cloned(),
+                identity: identity.clone(),
             });
             chunk.size += count;
             offset += count as u64;
@@ -301,10 +315,7 @@ impl FilesIndex {
         // Each file starts with exactly one slice at offset zero, even for empty files.
         for slice in self.chunks.iter().flat_map(|chunk| &chunk.slices) {
             if slice.offset == 0 {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&slice.path)?
-                    .sync_all()?;
+                slice.open_received()?.sync_all()?;
             }
         }
         #[cfg(unix)]
@@ -369,13 +380,117 @@ impl FilesChunk {
         let mut remaining = bytes;
         for slice in &self.slices {
             let (data, rest) = remaining.split_at(slice.size);
-            let mut file = OpenOptions::new().write(true).open(&slice.path)?;
+            let mut file = slice.open_received()?;
             file.seek(SeekFrom::Start(slice.offset))?;
             file.write_all(data)?;
             remaining = rest;
         }
         Ok(())
     }
+}
+
+impl FileSlice {
+    /// Open the allocated file for writing, refusing a file that took its path since.
+    fn open_received(&self) -> io::Result<File> {
+        let file = OpenOptions::new().write(true).open(&self.path)?;
+        if let Some(expected) = &self.identity
+            && file_identity(&file)? != **expected
+        {
+            return Err(invalid("received file was replaced after allocation"));
+        }
+        Ok(file)
+    }
+}
+
+/// Obtain the identity from the opened handle, so a replacement between opening and
+/// validating the path can never redirect a write.
+#[cfg(unix)]
+fn file_identity(file: &File) -> io::Result<String> {
+    Ok(unix_identity(&file.metadata()?))
+}
+
+#[cfg(unix)]
+fn unix_identity(metadata: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    // Birth time distinguishes a reused device/inode pair on filesystems that report it.
+    let born = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(|| "-".to_owned(), |age| age.as_nanos().to_string());
+    format!("{}:{}:{born}", metadata.dev(), metadata.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> io::Result<String> {
+    use std::os::windows::{fs::MetadataExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the borrowed handle remains open and the API writes a FILE_ID_INFO
+    // into the correctly sized writable buffer for the duration of the call.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file ID unavailable",
+        ));
+    }
+    Ok(format!(
+        "{}:{:032x}:{}",
+        info.VolumeSerialNumber,
+        u128::from_be_bytes(info.FileId.Identifier),
+        file.metadata()?.creation_time(),
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_file: &File) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
+}
+
+/// Identify a recorded path without following a replaced final path component.
+#[cfg(unix)]
+pub(super) fn path_identity(path: &Path) -> io::Result<String> {
+    Ok(unix_identity(&fs::symlink_metadata(path)?))
+}
+
+#[cfg(windows)]
+pub(super) fn path_identity(path: &Path) -> io::Result<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn path_identity(_path: &Path) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "file identity unavailable",
+    ))
 }
 
 fn check_source_file(path: &Path, size: u64) -> io::Result<()> {

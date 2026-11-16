@@ -1002,7 +1002,8 @@ mod tests {
             f.file_paths(session.paste_id).try_into().unwrap();
         assert_eq!(first, base.join("z-first.bin"));
         let removed = directory.join("z");
-        fs::remove_file(&removed).unwrap();
+        let parked = base.join("parked-slot");
+        fs::rename(&removed, &parked).unwrap();
         assert_error(
             f.chunk(&session, 1, b"cdefg".to_vec()).await,
             Code::UNKNOWN_ERROR,
@@ -1017,7 +1018,7 @@ mod tests {
                 .missing_chunks,
             [0, 1]
         );
-        fs::write(&removed, [0; 3]).unwrap();
+        fs::rename(&parked, &removed).unwrap();
         assert_eq!(
             f.chunk(&session, 1, b"cdefg".to_vec()).await.status(),
             StatusCode::OK
@@ -1130,6 +1131,86 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         assert_eq!(fs::read(&late_paths[0]).unwrap(), fs::read(first).unwrap());
         assert_eq!(fs::read(late_paths[1].join("z")).unwrap(), b"efg");
         assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
+    }
+
+    #[tokio::test]
+    async fn external_push_rejects_replacement_before_write_or_finalization() {
+        for replace_after_write in [false, true] {
+            let external = tempfile::tempdir().unwrap();
+            let base = external.path().canonicalize().unwrap();
+            let config = AppConfig {
+                max_backup_file_size: 0,
+                large_file_destination_path: base.to_str().unwrap().into(),
+                ..AppConfig::default()
+            };
+            let f = Fixture::with_config(false, false, &config, None).await;
+            let data = paste(
+                25,
+                false,
+                [("report.bin", file(CHUNK_SIZE)), ("tail.bin", file(1))],
+            );
+            let session: PushPrepareResponse = f.decode(f.prepare(&data).await).await;
+            let path = &f.file_paths(session.paste_id)[0];
+            assert_eq!(path, &base.join("report.bin"));
+
+            if replace_after_write {
+                assert_eq!(
+                    f.chunk(&session, 0, vec![17; CHUNK_SIZE]).await.status(),
+                    StatusCode::OK
+                );
+            }
+            let parked = base.join("parked-slot");
+            fs::rename(path, &parked).unwrap();
+            let replacement = vec![91; CHUNK_SIZE];
+            fs::write(path, &replacement).unwrap();
+            if replace_after_write {
+                assert_error(
+                    f.chunk(&session, 1, vec![18]).await,
+                    Code::PUSH_COMPLETE_FAIL,
+                )
+                .await;
+                assert_error(
+                    f.complete(session.paste_id, &session.session_token, f.phone.id())
+                        .await,
+                    Code::PUSH_COMPLETE_FAIL,
+                )
+                .await;
+            } else {
+                assert_error(
+                    f.chunk(&session, 0, vec![17; CHUNK_SIZE]).await,
+                    Code::UNKNOWN_ERROR,
+                )
+                .await;
+                assert_eq!(
+                    f.decode::<PushCompleteResponse>(
+                        f.complete(session.paste_id, &session.session_token, f.phone.id())
+                            .await
+                    )
+                    .await
+                    .missing_chunks,
+                    [0, 1],
+                );
+            }
+            assert_eq!(fs::read(path).unwrap(), replacement);
+            assert!(
+                f.dao
+                    .get_loaded_paste_data(session.paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            f.sessions.stop();
+            assert_eq!(fs::read(path).unwrap(), replacement);
+            assert!(
+                f.dao
+                    .get_loading_paste_data(session.paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                f.dao.reserve_pull_receipts(f.phone.id(), &[25]).unwrap(),
+                [25]
+            );
+        }
     }
 
     #[tokio::test]
