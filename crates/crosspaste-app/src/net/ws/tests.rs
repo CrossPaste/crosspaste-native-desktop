@@ -1350,3 +1350,21 @@ async fn lifecycle_notices_reach_the_peer_over_its_session() {
     client.sessions.stop().await;
     server.sessions.stop().await;
 }
+
+#[tokio::test]
+async fn lifecycle_notices_beyond_the_queue_bound_are_dropped() {
+    let sessions = WsSessionManager::default();
+    let mut notices = sessions.take_notices().unwrap();
+    for i in 0..65 {
+        sessions.notice(PeerNotice::Exit(format!("peer-{i}")));
+    }
+    let mut received = Vec::new();
+    while let Ok(notice) = notices.try_recv() {
+        received.push(notice);
+    }
+    assert_eq!(received.len(), 64);
+    assert_eq!(received[63], PeerNotice::Exit("peer-63".into()));
+    // Draining makes room again.
+    sessions.notice(PeerNotice::Remove("peer".into()));
+    assert_eq!(notices.try_recv(), Ok(PeerNotice::Remove("peer".into())));
+}

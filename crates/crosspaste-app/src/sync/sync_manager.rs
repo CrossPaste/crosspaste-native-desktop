@@ -195,11 +195,13 @@ impl SyncManager {
     }
 
     /// Tells every connected peer this device is leaving, waiting up to five seconds in all,
-    /// and stops each handler. Kotlin does this at the start of `stop`; here shutdown calls
-    /// it first, while the WebSocket sessions are still open.
+    /// then stops every handler, told or not. Kotlin does this at the start of `stop`; here
+    /// shutdown calls it first, while the WebSocket sessions are still open.
     pub async fn notify_exit(&self) {
+        let handlers = self.get_sync_handlers();
         let mut notices = JoinSet::new();
-        for handler in self.get_sync_handlers().into_values() {
+        for handler in handlers.values() {
+            let handler = handler.clone();
             notices.spawn(async move { handler.notify_exit().await });
         }
         if tokio::time::timeout(NOTIFY_EXIT_TIMEOUT, notices.join_all())
@@ -207,6 +209,9 @@ impl SyncManager {
             .is_err()
         {
             tracing::warn!("notifyExit timed out");
+        }
+        for handler in handlers.values() {
+            handler.cancel_scope();
         }
     }
 
@@ -658,8 +663,17 @@ mod tests {
                         .post(&request, Some(target), &url, DEFAULT_TIMEOUT)
                         .await
                         .unwrap()
-                        .status
                 }
+            };
+            // As in Kotlin, every rejection is `DECRYPT_FAIL`.
+            let assert_rejected = |response: crate::net::paste_client::PasteResponse| {
+                assert_eq!(response.status, StatusCode::BAD_REQUEST);
+                let fail: crosspaste_core::net::fail::FailResponse =
+                    serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(
+                    fail.error_code,
+                    crosspaste_core::exception::StandardErrorCode::DECRYPT_FAIL.code()
+                );
             };
             let request = |challenge: ControlChallenge, operation| AuthenticatedControlRequest {
                 challenge_id: challenge.id,
@@ -676,42 +690,29 @@ mod tests {
             assert_eq!(legacy.status, StatusCode::OK);
             // Not encrypted.
             let plain = request(challenge().await, ControlOperation::NotifyRemove);
-            assert!(
-                send(plain, "sync/control/notifyRemove", false)
-                    .await
-                    .is_client_error()
-            );
+            assert_rejected(send(plain, "sync/control/notifyRemove", false).await);
             // Another operation than the route's.
             let exit = request(challenge().await, ControlOperation::NotifyExit);
-            assert!(
-                send(exit, "sync/control/notifyRemove", true)
-                    .await
-                    .is_client_error()
-            );
+            assert_rejected(send(exit, "sync/control/notifyRemove", true).await);
             // Another target.
             let mut other = request(challenge().await, ControlOperation::NotifyRemove);
             other.target_app_instance_id = "someone-else".into();
-            assert!(
-                send(other, "sync/control/notifyRemove", true)
-                    .await
-                    .is_client_error()
-            );
+            assert_rejected(send(other, "sync/control/notifyRemove", true).await);
 
             // A replay. The first notice is an exit, so the device is still there to check.
             let exit = request(challenge().await, ControlOperation::NotifyExit);
             assert_eq!(
-                send(exit.clone(), "sync/control/notifyExit", true).await,
+                send(exit.clone(), "sync/control/notifyExit", true)
+                    .await
+                    .status,
                 StatusCode::OK
             );
+            assert_rejected(send(exit.clone(), "sync/control/notifyExit", true).await);
             let replayed = AuthenticatedControlRequest {
                 operation: ControlOperation::NotifyRemove,
                 ..exit
             };
-            assert!(
-                send(replayed, "sync/control/notifyRemove", true)
-                    .await
-                    .is_client_error()
-            );
+            assert_rejected(send(replayed, "sync/control/notifyRemove", true).await);
 
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(known(&local, peer.id()));
@@ -808,6 +809,98 @@ mod tests {
             );
             manager.stop();
             peer_manager.stop();
+        }
+
+        #[tokio::test]
+        async fn settings_reach_the_device_through_its_handler() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            let (manager, _served) = serving(&local, &peer).await;
+
+            manager.update_allow_send(peer.id(), false);
+            manager.update_allow_receive(peer.id(), false);
+            manager.update_note_name(peer.id(), "Desk".into());
+
+            wait_until(|| {
+                let stored = local.stored(peer.id());
+                !stored.allow_send
+                    && !stored.allow_receive
+                    && stored.note_name.as_deref() == Some("Desk")
+            })
+            .await;
+            // A device with no handler is ignored.
+            manager.update_allow_send("unknown", false);
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn websocket_notices_disconnect_then_remove_the_peer() {
+            use crate::net::ws::{PeerNotice, ws_routing};
+            use crate::sync::test_support::serve;
+            use crosspaste_core::net::ws::message_type;
+
+            // The lower ID dials: the peer connects to this device's WebSocket.
+            let local = Device::new("b-local");
+            let peer = Device::new("a-peer");
+            local.pair(&peer);
+            let (manager, local_ws) = local.sync_manager_with_websocket();
+            let local_ws_server = serve(ws_routing(local_ws.clone())).await;
+            // The peer's HTTP server answers heartbeats until it exits.
+            let peer_http = peer.serve().await;
+            local.know(
+                &peer,
+                peer_http.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            manager.start();
+            wait_until(|| known(&peer, local.id())).await;
+            let peer_ws = crate::net::ws::WsClientConnector::new(
+                peer.app_info.clone(),
+                peer.secure_store.clone(),
+                Arc::default(),
+            );
+            let mut peer_notices = peer_ws.sessions().take_notices().unwrap();
+            peer_ws.connect_after_heartbeat(
+                local.id(),
+                crate::platform_utils::platform(),
+                HostAndPort::new(LOOPBACK, local_ws_server.port),
+            );
+            wait_until(|| {
+                peer_ws.sessions().is_connected(local.id())
+                    && local_ws.sessions().is_connected(peer.id())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(local.state_of(peer.id()), sync_state::CONNECTED);
+            // Without its notice, nothing would tell this device before the next poll.
+            drop(peer_http);
+
+            let exit = peer_ws.sessions().send_control(
+                local.id(),
+                message_type::NOTIFY_EXIT,
+                Duration::from_secs(5),
+            );
+            assert!(exit.await);
+            wait_until(|| local.state_of(peer.id()) == sync_state::DISCONNECTED).await;
+            assert!(local.trusts(peer.id()));
+
+            let remove = peer_ws.sessions().send_control(
+                local.id(),
+                message_type::NOTIFY_REMOVE,
+                Duration::from_secs(5),
+            );
+            assert!(remove.await);
+            wait_until(|| !known(&local, peer.id()) && !local.trusts(peer.id())).await;
+            // Removal tells the peer back over the same session before closing it.
+            let notice = tokio::time::timeout(Duration::from_secs(5), peer_notices.recv())
+                .await
+                .unwrap();
+            assert_eq!(notice, Some(PeerNotice::Remove(local.id().into())));
+            manager.stop();
+            peer_ws.sessions().stop().await;
+            local_ws.sessions().stop().await;
         }
     }
 }

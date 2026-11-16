@@ -22,8 +22,6 @@ pub type EventSender = mpsc::UnboundedSender<SyncEvent>;
 
 /// How long `get_connect_host_address` waits for a resolve to find an address.
 const CONNECT_HOST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long `notify_exit` waits for the peer to be told.
-const NOTIFY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// What the handler's tasks share: everything needed to emit an event with a callback.
 #[derive(Clone)]
@@ -242,16 +240,15 @@ impl SyncHandler {
         });
     }
 
-    /// Tells the peer this device is going offline, waiting up to five seconds, then stops
-    /// the handler.
+    /// Tells the peer this device is going offline and waits until that is done (or the
+    /// manager stopped). The caller sets the deadline and then stops the handler.
     pub async fn notify_exit(&self) {
         let (completion, completed) = oneshot::channel();
         self.emitter.emit(SyncEvent::NotifyExit {
             sync_runtime_info: self.current_sync_runtime_info(),
             completion,
         });
-        let _ = tokio::time::timeout(NOTIFY_EXIT_TIMEOUT, completed).await;
-        self.cancel_scope();
+        let _ = completed.await;
     }
 
     pub fn mark_exit(&self) {

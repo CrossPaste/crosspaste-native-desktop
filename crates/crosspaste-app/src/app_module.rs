@@ -396,8 +396,9 @@ impl AppModule {
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
     /// paste server, CLI server, MCP server, pull trigger, sync manager. Kotlin's sync manager
-    /// tells peers this device is leaving before it closes the WebSocket sessions; here the
-    /// sessions close first, so peers are told first of all.
+    /// tells peers this device is leaving just before it closes the WebSocket sessions. Rust
+    /// closes the sessions near the start of shutdown, so the exit notices are sent before
+    /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
         self.sync_manager.notify_exit().await;
         if let Some(worker) = self.relay_worker.take() {
@@ -503,6 +504,86 @@ mod tests {
         app.shutdown().await;
         let error = cancel().await.unwrap_err();
         assert!(error.is_connect(), "{error}");
+    }
+
+    /// Shutdown tells a connected peer this device is leaving, over the WebSocket session,
+    /// before it closes the sessions and the server.
+    #[tokio::test]
+    async fn shutdown_tells_peers_over_their_session_before_closing_it() {
+        use crate::net::ws::{PeerNotice, WsClientConnector, ws_routing};
+        use crate::sync::test_support::{Device, LOOPBACK, host, wait_until};
+        use crosspaste_storage::secure::SqlSecureDao;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let key_pair = SecureKeyPair::generate();
+        // "module-test" sorts first, so this device dials the peer's WebSocket.
+        let peer = Device::new("zz-peer");
+        peer.secure_store
+            .save_crypt_public_key("module-test", &key_pair.crypt_public_key_bytes())
+            .unwrap();
+        SqlSecureDao::new(Arc::new(
+            Database::open(&data_dir.path().join(DB_NAME)).unwrap(),
+        ))
+        .save_crypt_public_key(
+            peer.id(),
+            &peer.secure_store.secure_key_pair().crypt_public_key_bytes(),
+        )
+        .unwrap();
+        // The peer's manager is not started, so only a WebSocket notice reaches the queue
+        // checked below: an HTTP notice finds no handler and is dropped.
+        let peer_ws = WsClientConnector::new(
+            peer.app_info.clone(),
+            peer.secure_store.clone(),
+            Arc::default(),
+        );
+        let mut notices = peer_ws.sessions().take_notices().unwrap();
+        let peer_server = peer
+            .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
+            .await;
+
+        let mut app = AppModule::new(Bootstrap {
+            user_dir: data_dir.path().into(),
+            data_dir: data_dir.path().into(),
+            app_instance_id: "module-test".into(),
+            secure_key_pair: key_pair,
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                ..AppConfig::default()
+            },
+        })
+        .unwrap();
+        app.start().await.unwrap();
+        let info = peer
+            .sync_info_factory
+            .create_sync_info(vec![host(LOOPBACK, 1)])
+            .await;
+        app.sync_runtime_info_dao
+            .insert_or_update_sync_info(
+                &info,
+                Some(&crosspaste_storage::sync::ConnectInfo {
+                    network_prefix_length: 8,
+                    host_address: LOOPBACK.into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            app.sync_runtime_info_dao
+                .get_sync_runtime_info(peer.id())
+                .unwrap()
+                .unwrap()
+                .port,
+            i32::from(peer_server.port)
+        );
+        wait_until(|| peer_ws.sessions().is_connected("module-test")).await;
+
+        app.shutdown().await;
+
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap();
+        assert_eq!(notice, Some(PeerNotice::Exit("module-test".into())));
+        peer_ws.sessions().stop().await;
     }
 
     #[tokio::test]
