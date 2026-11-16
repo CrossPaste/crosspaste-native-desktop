@@ -116,7 +116,6 @@ impl SyncResolver {
             return Ok(());
         };
         if info.platform.is_extension()
-            || self.ws_sessions().is_connected(peer)
             || !matches!(
                 info.connect_state,
                 sync_state::DISCONNECTED | sync_state::CONNECTED
@@ -181,18 +180,31 @@ impl SyncResolver {
             {
                 continue;
             }
-            if self.ws_sessions().is_connected(peer) {
-                return Ok(());
-            }
-            let Ok(Some(socket)) = tokio::time::timeout_at(
-                deadline,
-                self.ws_connector
-                    .verify_endpoint(peer, &address, key.clone()),
-            )
-            .await
-            else {
-                continue;
+            // A live WebSocket can coexist with a stale HTTP address. Leave it
+            // in place and verify the candidate over HTTP in that case.
+            let socket = if self.ws_sessions().is_connected(peer) {
+                None
+            } else {
+                // Reserve some of the probe budget for peers without a WebSocket server.
+                tokio::time::timeout_at(
+                    deadline - FAST_TIMEOUT,
+                    self.ws_connector
+                        .verify_endpoint(peer, &address, key.clone()),
+                )
+                .await
+                .ok()
+                .flatten()
             };
+            if socket.is_none()
+                && !tokio::time::timeout_at(
+                    deadline,
+                    self.sync_client_api.verify_endpoint(peer, &address, &key),
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             // The proof confirms the endpoint, while the discovery payload may still have
             // been forged. Use the local subnet when recording the connection's prefix.
             let verified_host = HostInfo {
@@ -207,7 +219,7 @@ impl SyncResolver {
                 last_seen: 0,
             };
             let _guard = self.device_mutex.lock(peer).await;
-            if !self.ws_sessions().is_connected(peer)
+            if (socket.is_none() || !self.ws_sessions().is_connected(peer))
                 && self
                     .secure_store
                     .get_message_processor(peer)
@@ -218,7 +230,9 @@ impl SyncResolver {
                     hint.port,
                 )?
             {
-                self.ws_connector.use_verified_endpoint(peer, socket);
+                if let Some(socket) = socket {
+                    self.ws_connector.use_verified_endpoint(peer, socket);
+                }
                 tracing::info!(peer, host = %verified_host.host_address, port = hint.port, "Refreshed paired peer address");
             }
             break;
@@ -857,6 +871,98 @@ mod tests {
             resolver.ws_sessions().stop().await;
         }
         connector.sessions().stop().await;
+    }
+
+    #[tokio::test]
+    async fn discovery_authenticates_and_refreshes_an_http_only_endpoint() {
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let listening = peer.serve().await;
+        let original = local.know(
+            &peer,
+            closed_port().await,
+            vec![host(REFUSING, 0)],
+            sync_state::DISCONNECTED,
+            Some(REFUSING),
+        );
+        let resolver = local.resolver();
+        let changes = local.dao.subscribe();
+        let before = *changes.borrow();
+        resolver
+            .refresh_discovered_peer(DiscoveryHint {
+                peer: peer.id().into(),
+                port: listening.port,
+                addresses: vec![LOOPBACK.parse().unwrap()],
+            })
+            .await;
+        let stored = local.stored(peer.id());
+        assert_eq!(stored.connect_state, sync_state::CONNECTED);
+        assert_eq!(stored.connect_host_address.as_deref(), Some(LOOPBACK));
+        assert_eq!(stored.port, i32::from(listening.port));
+        assert_ne!(stored.port, original.port);
+        assert_eq!(*changes.borrow(), before + 1);
+        assert!(!resolver.ws_sessions().is_connected(peer.id()));
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_unsigned_wrong_key_replayed_and_redirected_http_proofs() {
+        use axum::extract::Path;
+        use axum::response::Redirect;
+
+        use crate::net::sync_api::{ENDPOINT_PROOF_PREFIX, VERSION, endpoint_proof_message};
+
+        let local = Device::new("local");
+        let peer = Device::new("peer");
+        local.pair(&peer);
+        let original = local.know(
+            &peer,
+            closed_port().await,
+            vec![host(REFUSING, 0)],
+            sync_state::DISCONNECTED,
+            Some(REFUSING),
+        );
+        let impostor = Device::new(peer.id());
+        impostor.trust(local.id(), &local);
+        let wrong_key = impostor.serve().await;
+        let unsigned = serve(fake_peer(VERSION, "peer", None)).await;
+        let route = format!("{ENDPOINT_PROOF_PREFIX}{{nonce}}");
+        let stale_proof = peer
+            .secure_store
+            .get_message_processor(local.id())
+            .unwrap()
+            .authentication_code(&endpoint_proof_message(
+                local.id(),
+                peer.id(),
+                uuid::Uuid::nil(),
+            ));
+        let replay = serve(
+            fake_peer(VERSION, "peer", None)
+                .route(&route, get(move || async move { stale_proof.to_vec() })),
+        )
+        .await;
+        let real = peer.serve().await;
+        let redirect = serve(fake_peer(VERSION, "peer", None).route(
+            &route,
+            get(move |Path(nonce): Path<String>| async move {
+                Redirect::temporary(&format!(
+                    "http://{LOOPBACK}:{}{ENDPOINT_PROOF_PREFIX}{nonce}",
+                    real.port
+                ))
+            }),
+        ))
+        .await;
+        let resolver = local.resolver();
+        for listener in [&unsigned, &wrong_key, &replay, &redirect] {
+            resolver
+                .refresh_discovered_peer(DiscoveryHint {
+                    peer: peer.id().into(),
+                    port: listener.port,
+                    addresses: vec![LOOPBACK.parse().unwrap()],
+                })
+                .await;
+            assert_eq!(local.stored(peer.id()), original);
+        }
     }
 
     #[tokio::test]

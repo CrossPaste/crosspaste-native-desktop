@@ -765,7 +765,7 @@ async fn discovery_session_can_exchange_pastes_and_keeps_its_endpoint() {
 }
 
 #[tokio::test]
-async fn discovery_keeps_an_inbound_session_when_the_stored_http_endpoint_is_stale() {
+async fn discovery_refreshes_stale_http_while_preserving_the_inbound_session() {
     use crate::sync::sync_event::DiscoveryHint;
     use crate::sync::sync_resolver::test_support::sync_resolver_with_websocket;
     use crate::sync::test_support::closed_port;
@@ -779,7 +779,7 @@ async fn discovery_keeps_an_inbound_session_when_the_stored_http_endpoint_is_sta
         .serve_routes(peer.sync_manager(), ws_routing(peer_ws.clone()))
         .await;
     let stale_port = closed_port().await;
-    let stored = local.know(
+    local.know(
         &peer,
         stale_port,
         vec![host(LOOPBACK, 0)],
@@ -812,7 +812,9 @@ async fn discovery_keeps_an_inbound_session_when_the_stored_http_endpoint_is_sta
         })
         .await;
 
-    assert_eq!(local.stored(peer.id()), stored);
+    let refreshed = local.stored(peer.id());
+    assert_eq!(refreshed.port, i32::from(candidate.port));
+    assert_eq!(refreshed.connect_state, sync_state::CONNECTED);
     assert!(
         local_ws
             .sessions
