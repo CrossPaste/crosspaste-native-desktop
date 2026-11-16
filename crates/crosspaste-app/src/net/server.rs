@@ -214,6 +214,7 @@ mod tests {
                 paste_dao,
                 paths,
                 secure_store.secure_key_pair().clone(),
+                &crate::config::AppConfig::default(),
             )),
         ));
         let ws_connector = WsClientConnector::new(

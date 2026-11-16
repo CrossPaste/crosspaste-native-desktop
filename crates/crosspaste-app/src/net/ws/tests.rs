@@ -1091,6 +1091,7 @@ async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
         c_dao.clone(),
         paths,
         c.secure_store.secure_key_pair().clone(),
+        &crate::config::AppConfig::default(),
     ));
     let c_routes = paste_routing(Arc::new(
         PasteRouting::new(c.id().into(), manager.clone(), c_dao.clone(), 8, push)

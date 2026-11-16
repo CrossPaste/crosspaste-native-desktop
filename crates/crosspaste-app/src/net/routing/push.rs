@@ -229,7 +229,7 @@ mod tests {
     use serde::de::DeserializeOwned;
 
     use super::*;
-    use crate::config::PasteSyncConfig;
+    use crate::config::{AppConfig, PasteSyncConfig};
     use crate::net::HostAndPort;
     use crate::net::client_api::pull::PullClientApi;
     use crate::net::client_api::push::PushClientApi;
@@ -263,6 +263,15 @@ mod tests {
         }
 
         async fn with_icon_uploads(secure: bool, reject_icon: bool) -> Self {
+            Self::with_config(secure, reject_icon, &AppConfig::default(), None).await
+        }
+
+        async fn with_config(
+            secure: bool,
+            reject_icon: bool,
+            config: &AppConfig,
+            downloads: Option<PathBuf>,
+        ) -> Self {
             let desktop = Device::new("desktop");
             let phone = Device::new("phone");
             desktop.pair(&phone);
@@ -276,11 +285,16 @@ mod tests {
                 desktop.database.clone(),
                 paths.clone(),
             ));
-            let sessions = Arc::new(PushSessionManager::new(
+            let sessions = PushSessionManager::new(
                 dao.clone(),
                 paths.clone(),
                 desktop.secure_store.secure_key_pair().clone(),
-            ));
+                config,
+            );
+            let sessions = Arc::new(match downloads {
+                Some(downloads) => sessions.with_downloads(downloads),
+                None => sessions,
+            });
             let manager = desktop.sync_manager();
             manager.start();
             wait_until(|| {
@@ -923,7 +937,14 @@ mod tests {
 
     #[tokio::test]
     async fn file_push_follows_kotlin_chunk_order_and_retries_missing_or_failed_chunks() {
-        let f = Fixture::new(false).await;
+        let external = tempfile::tempdir().unwrap();
+        let base = external.path().canonicalize().unwrap();
+        let config = AppConfig {
+            max_backup_file_size: 1,
+            large_file_destination_path: base.to_str().unwrap().into(),
+            ..AppConfig::default()
+        };
+        let f = Fixture::with_config(false, false, &config, None).await;
         let directory = FileInfoTree::Dir {
             tree: [("z".into(), file(3)), ("a".into(), file(4))]
                 .into_iter()
@@ -979,8 +1000,10 @@ mod tests {
         .await;
         let [first, directory, empty]: [PathBuf; 3] =
             f.file_paths(session.paste_id).try_into().unwrap();
+        assert_eq!(first, base.join("z-first.bin"));
         let removed = directory.join("z");
-        fs::remove_file(&removed).unwrap();
+        let parked = base.join("parked-slot");
+        fs::rename(&removed, &parked).unwrap();
         assert_error(
             f.chunk(&session, 1, b"cdefg".to_vec()).await,
             Code::UNKNOWN_ERROR,
@@ -995,7 +1018,7 @@ mod tests {
                 .missing_chunks,
             [0, 1]
         );
-        fs::write(&removed, [0; 3]).unwrap();
+        fs::rename(&parked, &removed).unwrap();
         assert_eq!(
             f.chunk(&session, 1, b"cdefg".to_vec()).await.status(),
             StatusCode::OK
@@ -1067,7 +1090,7 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
                 .is_some()
         );
         assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
-        assert_eq!(fs::read(first).unwrap(), vec![42; CHUNK_SIZE - 2]);
+        assert_eq!(fs::read(&first).unwrap(), vec![42; CHUNK_SIZE - 2]);
         assert_eq!(fs::read(directory.join("a")).unwrap(), b"abcd");
         assert_eq!(fs::read(removed).unwrap(), b"efg");
         assert_eq!(fs::metadata(empty).unwrap().len(), 0);
@@ -1078,24 +1101,202 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
         assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
         let mut first_chunk = vec![42; CHUNK_SIZE - 2];
         first_chunk.extend_from_slice(b"ab");
-        let (first, second) = tokio::join!(
+        let (first_reply, second) = tokio::join!(
             f.chunk(&late, 0, first_chunk),
             f.chunk(&late, 1, b"cdefg".to_vec()),
         );
-        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first_reply.status(), StatusCode::OK);
         assert_eq!(second.status(), StatusCode::OK);
+        let late_paths = f.file_paths(late.paste_id);
+        // The same names already exist in the destination, so Kotlin's rename rule applies.
+        assert_eq!(
+            late_paths,
+            ["z-first(1).bin", "a-dir(1)", "empty(1)"].map(|name| base.join(name))
+        );
+        assert_eq!(fs::read(&late_paths[0]).unwrap(), vec![42; CHUNK_SIZE - 2]);
+        assert_eq!(fs::read(late_paths[1].join("a")).unwrap(), b"abcd");
+        assert_eq!(fs::read(late_paths[1].join("z")).unwrap(), b"efg");
         let late_row = f.dao.get_loaded_paste_data(late.paste_id).unwrap().unwrap();
         let summary =
             crosspaste_core::paste::reader::get_text(late_row.paste_appear_item.as_ref().unwrap());
-        assert_eq!(summary, "z-first.bin, a-dir, empty");
+        assert_eq!(summary, "z-first(1).bin, a-dir(1), empty(1)");
+        f.dao.mark_delete_paste_data(late.paste_id).unwrap();
+        f.dao.delete_paste_data(late.paste_id).unwrap();
+        assert!(
+            f.dao
+                .get_no_delete_paste_data(late.paste_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fs::read(&late_paths[0]).unwrap(), fs::read(first).unwrap());
+        assert_eq!(fs::read(late_paths[1].join("z")).unwrap(), b"efg");
         assert_eq!(f.dao.pull_after_id(f.phone.id()).unwrap(), Some(20));
     }
 
     #[tokio::test]
+    async fn external_push_rejects_replacement_before_write_or_finalization() {
+        for replace_after_write in [false, true] {
+            let external = tempfile::tempdir().unwrap();
+            let base = external.path().canonicalize().unwrap();
+            let config = AppConfig {
+                max_backup_file_size: 0,
+                large_file_destination_path: base.to_str().unwrap().into(),
+                ..AppConfig::default()
+            };
+            let f = Fixture::with_config(false, false, &config, None).await;
+            let data = paste(
+                25,
+                false,
+                [("report.bin", file(CHUNK_SIZE)), ("tail.bin", file(1))],
+            );
+            let session: PushPrepareResponse = f.decode(f.prepare(&data).await).await;
+            let path = &f.file_paths(session.paste_id)[0];
+            assert_eq!(path, &base.join("report.bin"));
+
+            if replace_after_write {
+                assert_eq!(
+                    f.chunk(&session, 0, vec![17; CHUNK_SIZE]).await.status(),
+                    StatusCode::OK
+                );
+            }
+            let parked = base.join("parked-slot");
+            fs::rename(path, &parked).unwrap();
+            let replacement = vec![91; CHUNK_SIZE];
+            fs::write(path, &replacement).unwrap();
+            if replace_after_write {
+                assert_error(
+                    f.chunk(&session, 1, vec![18]).await,
+                    Code::PUSH_COMPLETE_FAIL,
+                )
+                .await;
+                assert_error(
+                    f.complete(session.paste_id, &session.session_token, f.phone.id())
+                        .await,
+                    Code::PUSH_COMPLETE_FAIL,
+                )
+                .await;
+            } else {
+                assert_error(
+                    f.chunk(&session, 0, vec![17; CHUNK_SIZE]).await,
+                    Code::UNKNOWN_ERROR,
+                )
+                .await;
+                assert_eq!(
+                    f.decode::<PushCompleteResponse>(
+                        f.complete(session.paste_id, &session.session_token, f.phone.id())
+                            .await
+                    )
+                    .await
+                    .missing_chunks,
+                    [0, 1],
+                );
+            }
+            assert_eq!(fs::read(path).unwrap(), replacement);
+            assert!(
+                f.dao
+                    .get_loaded_paste_data(session.paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            f.sessions.stop();
+            assert_eq!(fs::read(path).unwrap(), replacement);
+            assert!(
+                f.dao
+                    .get_loading_paste_data(session.paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                f.dao.reserve_pull_receipts(f.phone.id(), &[25]).unwrap(),
+                [25]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn push_falls_back_to_downloads_only_above_the_backup_limit() {
+        let external = tempfile::tempdir().unwrap();
+        let base = external.path().canonicalize().unwrap();
+        let unavailable = base.join("unmounted");
+        let downloads = base.join("Downloads");
+        let config = AppConfig {
+            max_backup_file_size: 1,
+            large_file_destination_path: unavailable.to_str().unwrap().into(),
+            ..AppConfig::default()
+        };
+        let push = Fixture::with_config(false, false, &config, Some(downloads.clone())).await;
+
+        for (id, size) in [(1, CHUNK_SIZE - 1), (2, CHUNK_SIZE)] {
+            let data = paste(id, false, [("threshold.bin", file(size))]);
+            let session: PushPrepareResponse = push.decode(push.prepare(&data).await).await;
+            let file = &push.file_paths(session.paste_id)[0];
+            assert!(file.starts_with(push.paths.resolve(AppFileType::File)));
+            assert_eq!(
+                push.chunk(&session, 0, vec![25; size]).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(fs::read(file).unwrap(), vec![25; size]);
+        }
+        assert!(!downloads.exists());
+
+        let data = paste(3, false, [("threshold.bin", file(CHUNK_SIZE + 1))]);
+        fs::write(&downloads, b"not a directory").unwrap();
+        assert_error(push.prepare(&data).await, Code::PUSH_SESSION_REJECTED).await;
+        assert!(
+            push.dao
+                .get_paste_data_list(10)
+                .unwrap()
+                .iter()
+                .all(|row| row.paste_state != crosspaste_core::paste::paste_state::LOADING)
+        );
+        assert_eq!(
+            push.dao
+                .reserve_pull_receipts(push.phone.id(), &[3])
+                .unwrap(),
+            [3]
+        );
+
+        fs::remove_file(&downloads).unwrap();
+        let session: PushPrepareResponse = push.decode(push.prepare(&data).await).await;
+        let file = &push.file_paths(session.paste_id)[0];
+        assert_eq!(file, &downloads.join("threshold.bin"));
+        assert!(!unavailable.exists());
+        assert_eq!(
+            push.chunk(&session, 0, vec![13; CHUNK_SIZE]).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            push.chunk(&session, 1, vec![37]).await.status(),
+            StatusCode::OK
+        );
+        let mut expected = vec![13; CHUNK_SIZE];
+        expected.push(37);
+        assert_eq!(fs::read(file).unwrap(), expected);
+        assert_eq!(push.dao.pull_after_id(push.phone.id()).unwrap(), Some(3));
+    }
+
+    #[tokio::test]
     async fn secure_image_push_survives_a_permission_change_and_confirms_after_restart() {
-        let f = Fixture::new(true).await;
+        let external = tempfile::tempdir().unwrap();
+        let base = external.path().canonicalize().unwrap();
+        let config = AppConfig {
+            large_file_destination_path: base.to_str().unwrap().into(),
+            ..AppConfig::default()
+        };
+        let f = Fixture::with_config(true, false, &config, None).await;
         let bytes = b"image fixture";
-        let paste = paste(21, true, [("clip.png", file(bytes.len()))]);
+        let mut paste = paste(21, true, [("clip.png", file(bytes.len()))]);
+        let Some(PasteItem::Images(image)) = &mut paste.paste_appear_item else {
+            unreachable!()
+        };
+        image.extra_info = Some(
+            [(
+                crosspaste_core::paste::properties::SYNC_TO_DOWNLOAD.into(),
+                true.into(),
+            )]
+            .into_iter()
+            .collect(),
+        );
         let session: PushPrepareResponse = f.decode(f.prepare(&paste).await).await;
         // Drive the router directly to prove authorization runs before any body read,
         // independent of how the HTTP client handles an early response during a write.
@@ -1167,18 +1368,14 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
                 .is_complete()
         );
         let path = &f.file_paths(session.paste_id)[0];
-        assert!(
-            path.starts_with(
-                f.paths
-                    .resolve(crosspaste_storage::path::AppFileType::Image)
-            )
-        );
+        assert_eq!(path, &base.join("clip.png"));
         assert_eq!(fs::read(path).unwrap(), bytes);
 
         let restarted = PushSessionManager::new(
             f.dao.clone(),
             f.paths.clone(),
             f.desktop.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         );
         restarted.recover_interrupted().unwrap();
         assert_eq!(
@@ -1238,6 +1435,7 @@ BEGIN SELECT RAISE(ABORT, 'injected finalize failure'); END;",
             f.dao.clone(),
             f.paths.clone(),
             f.desktop.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         );
         restarted.recover_interrupted().unwrap();
         assert!(!file.exists());

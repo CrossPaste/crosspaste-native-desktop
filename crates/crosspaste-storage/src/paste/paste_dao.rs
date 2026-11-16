@@ -25,7 +25,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
 use super::files::{
-    FileReceiveMode, bind_external_pull_paths, bind_file_receive_paths, clear_paste_data,
+    FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data,
     file_receive_directories,
 };
 use super::{in_list, paste_search_fts_query};
@@ -436,8 +436,14 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
     }
 
     /// Record the external landing before allocating files so startup can reclaim it.
-    pub fn bind_external_file_pull(&self, paste: &mut PasteData, directory: &str) -> Result<bool> {
-        bind_external_pull_paths(paste, directory);
+    /// `resolve` picks the name each top-level entry gets in `directory`.
+    pub fn bind_external_file_receive(
+        &self,
+        paste: &mut PasteData,
+        directory: &str,
+        resolve: &mut dyn FnMut(&str) -> String,
+    ) -> Result<bool> {
+        bind_external_receive_paths(paste, directory, resolve);
         update_file_path(&self.database.connection(), paste, true)
     }
 
