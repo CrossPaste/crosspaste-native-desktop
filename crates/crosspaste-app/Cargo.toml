@@ -30,6 +30,7 @@ mdns-sd = { version = "0.21", default-features = false, features = ["async"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["net", "sync", "time"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 tracing = { workspace = true }
@@ -38,7 +39,6 @@ uuid = { workspace = true }
 zeroize = "1"
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # Drives a router without a socket, for request bodies with no Content-Length.
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tokio = { workspace = true, features = ["io-util", "test-util"] }

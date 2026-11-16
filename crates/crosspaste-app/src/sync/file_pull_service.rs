@@ -1,4 +1,4 @@
-//! Downloads files announced live or in a history batch into managed storage.
+//! Downloads files announced live or in a history batch.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -17,6 +17,7 @@ use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::pairing::lock;
 use crate::sync::files_index::{FilesIndex, discard_file_receive};
+use crate::sync::pull_file_destination::PullFileDestination;
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
@@ -24,16 +25,18 @@ const CHUNKS_PER_DOWNLOAD: usize = 4;
 pub(super) struct FilePullService {
     cleanup: Arc<PullCleanup>,
     slots: Arc<Semaphore>,
+    destination: PullFileDestination,
 }
 
 impl FilePullService {
-    pub(super) fn new(dao: Arc<SqlPasteDao>) -> Self {
+    pub(super) fn new(dao: Arc<SqlPasteDao>, destination: PullFileDestination) -> Self {
         Self {
             cleanup: Arc::new(PullCleanup {
                 dao,
                 pending: Mutex::default(),
             }),
             slots: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
+            destination,
         }
     }
 
@@ -137,21 +140,35 @@ impl FilePullService {
             .expect("download slots stay open");
         let ClaimedDownload {
             mut landing,
-            paste,
+            mut paste,
             remote_id,
         } = claimed;
         let peer = paste.app_instance_id.clone();
         landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
+        let destination = self.destination.clone();
         let mut download = tokio::task::spawn_blocking(move || {
-            let files = match FilesIndex::prepare(
-                &paste,
-                landing.cleanup.dao.user_data_path_provider(),
-                &mut landing.directories,
-            ) {
+            let mut prepare = || {
+                let dao = &landing.cleanup.dao;
+                let paths = dao.user_data_path_provider();
+                if let Some(directory) = destination.select(&paste, paths).map_err(describe)?
+                    && !dao
+                        .bind_external_file_pull(
+                            &mut paste,
+                            directory
+                                .to_str()
+                                .expect("external destination checked as UTF-8"),
+                        )
+                        .map_err(describe)?
+                {
+                    return Err("File pull no longer owns its loading row".into());
+                }
+                FilesIndex::prepare(&paste, paths, &mut landing.directories).map_err(describe)
+            };
+            let files = match prepare() {
                 Ok(files) => files,
                 Err(error) => {
                     landing.discard();
-                    return Err(describe(error));
+                    return Err(error);
                 }
             };
             Ok(Download {

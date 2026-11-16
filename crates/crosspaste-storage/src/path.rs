@@ -73,6 +73,11 @@ impl UserDataPathProvider {
         self.storage_root.join(app_file_type.dir_name())
     }
 
+    /// Whether a destination lies in managed storage, including when reached by an alias.
+    pub fn contains(&self, path: &Path) -> bool {
+        is_inside(path, &self.storage_root)
+    }
+
     /// Deletes the managed-storage directories a paste owns: `<appInstanceId>/<date>/<id>`
     /// under each root that lays files out per paste. Paste ids are AUTOINCREMENT, so such a
     /// directory never holds another paste's files. This reclaims what deleting the listed

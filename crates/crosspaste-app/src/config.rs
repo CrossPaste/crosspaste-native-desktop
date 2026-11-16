@@ -38,6 +38,11 @@ pub struct AppConfig {
     /// Maximum size in MiB of an individual non-file flavor in a received paste.
     #[serde(default = "default_max_non_file_paste_size")]
     pub max_non_file_paste_size: i64,
+    /// File items larger than this many MiB are received outside managed storage.
+    #[serde(default = "default_max_backup_file_size")]
+    pub max_backup_file_size: i64,
+    #[serde(default)]
+    pub large_file_destination_path: String,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -114,6 +119,8 @@ impl Default for AppConfig {
             enable_encrypt_sync: false,
             enable_clipboard_relay: false,
             max_non_file_paste_size: default_max_non_file_paste_size(),
+            max_backup_file_size: default_max_backup_file_size(),
+            large_file_destination_path: String::new(),
             paste_sync: PasteSyncConfig::default(),
         }
     }
@@ -136,6 +143,10 @@ fn default_true() -> bool {
 
 fn default_max_non_file_paste_size() -> i64 {
     8
+}
+
+fn default_max_backup_file_size() -> i64 {
+    32
 }
 
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
@@ -166,7 +177,8 @@ mod tests {
     fn reads_the_used_fields_and_ignores_the_rest() {
         let config = load(
             br#"{"language":"en","port":13130,"useDefaultStoragePath":false,"storagePath":"/data/cp",
-                "enableDiscovery":false,"useNetworkInterfaces":"[\"en0\"]","enableClipboardRelay":true}"#,
+                "enableDiscovery":false,"useNetworkInterfaces":"[\"en0\"]","enableClipboardRelay":true,
+                "maxBackupFileSize":48,"largeFileDestinationPath":"/data/downloads"}"#,
         );
         assert_eq!(
             config,
@@ -177,6 +189,8 @@ mod tests {
                 enable_discovery: false,
                 use_network_interfaces: r#"["en0"]"#.into(),
                 enable_clipboard_relay: true,
+                max_backup_file_size: 48,
+                large_file_destination_path: "/data/downloads".into(),
                 ..AppConfig::default()
             }
         );
