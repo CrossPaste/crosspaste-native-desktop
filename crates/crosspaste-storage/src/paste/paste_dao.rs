@@ -23,6 +23,7 @@ use crosspaste_core::paste::{
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
+use sha2::{Digest, Sha256};
 
 use super::files::{
     FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data,
@@ -226,7 +227,10 @@ VALUES (?, ?)",
         {
             return Ok(());
         }
-        store_and_settle_receipt(&tx, paste, keep)?;
+        if record_delivery(&tx, paste)? && keep {
+            insert_paste_data(&tx, paste, paste_state::LOADED)?;
+        }
+        settle_pull_receipt(&tx, peer, id)?;
         tx.commit()
     }
 
@@ -242,30 +246,8 @@ VALUES (?, ?)",
             Some(true) => {}
         }
 
-        if paste.id > 0 {
-            match pending_paste_state(&tx, peer, paste.id)? {
-                Some(Some(paste_state::LOADED)) => {
-                    settle_pull_receipt(&tx, peer, paste.id)?;
-                    tx.commit()?;
-                    return Ok(LivePasteReceipt::Accepted { local_id: None });
-                }
-                Some(Some(_)) => {
-                    // A legacy Kotlin receipt can already own an unfinished row. Leave
-                    // that row and its receipt in place when acknowledging a retry.
-                    return Ok(LivePasteReceipt::Accepted { local_id: None });
-                }
-                Some(None) => {}
-                None => {
-                    let at_cursor = tx.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM PasteRemoteCursorEntity WHERE appInstanceId = ? AND remotePasteId = ?)",
-                        params![peer, paste.id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if at_cursor {
-                        return Ok(LivePasteReceipt::Accepted { local_id: None });
-                    }
-                }
-            }
+        if !record_delivery(&tx, paste)? {
+            return Ok(LivePasteReceipt::Accepted { local_id: None });
         }
 
         let local_id = if keep {
@@ -276,7 +258,14 @@ VALUES (?, ?)",
             None
         };
         if paste.id > 0 {
-            settle_pull_receipt(&tx, peer, paste.id)?;
+            // A reused ID can already belong to an unfinished file receive. Keep that
+            // receive's claim so it can still finish, or be released by its own cleanup.
+            match pending_paste_state(&tx, peer, paste.id)? {
+                Some(Some(state)) if state != paste_state::LOADED => {
+                    advance_pull_cursor(&tx, peer, paste.id)?;
+                }
+                _ => settle_pull_receipt(&tx, peer, paste.id)?,
+            }
         }
         tx.commit()?;
         Ok(LivePasteReceipt::Accepted { local_id })
@@ -1139,22 +1128,57 @@ WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
     .optional()
 }
 
-fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
-    if keep {
-        insert_paste_data(conn, paste, paste_state::LOADED)?;
+/// Remember a numbered delivery in the same transaction as its outcome. The wire
+/// representation omits receive-local timestamps and state. Hash the actual payload
+/// rather than relying on the sender's clipboard hash to identify a retry.
+fn record_delivery(conn: &Connection, paste: &PasteData) -> Result<bool> {
+    const RECENT_DELIVERY_LIMIT: i64 = 4096;
+
+    if paste.id <= 0 {
+        return Ok(true);
     }
-    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
+    // Create Rust's bounded receipt journal on first use without migrating Kotlin's schema.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS RustPasteDeliveryReceipt (
+            sequence INTEGER PRIMARY KEY,
+            appInstanceId TEXT NOT NULL,
+            remotePasteId INTEGER NOT NULL,
+            fingerprint BLOB NOT NULL,
+            UNIQUE (appInstanceId, remotePasteId, fingerprint)
+        )",
+    )?;
+    let payload = serde_json::to_vec(paste)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let fingerprint = Sha256::digest(payload);
+    let inserted = conn.execute(
+        "INSERT INTO RustPasteDeliveryReceipt(appInstanceId, remotePasteId, fingerprint)
+VALUES (?, ?, ?) ON CONFLICT(appInstanceId, remotePasteId, fingerprint) DO NOTHING",
+        params![paste.app_instance_id, paste.id, fingerprint.as_slice()],
+    )?;
+    if inserted == 0 {
+        return Ok(false);
+    }
+    conn.execute(
+        "DELETE FROM RustPasteDeliveryReceipt WHERE sequence <= ?",
+        [conn.last_insert_rowid() - RECENT_DELIVERY_LIMIT],
+    )?;
+    Ok(true)
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
+    advance_pull_cursor(conn, peer, remote_id)?;
+    conn.execute(
+        "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
+        params![peer, remote_id],
+    )?;
+    Ok(())
+}
+
+fn advance_pull_cursor(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, ?)
 ON CONFLICT(appInstanceId) DO UPDATE SET
     remotePasteId = MAX(PasteRemoteCursorEntity.remotePasteId, excluded.remotePasteId)",
-        params![peer, remote_id],
-    )?;
-    conn.execute(
-        "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
         params![peer, remote_id],
     )?;
     Ok(())

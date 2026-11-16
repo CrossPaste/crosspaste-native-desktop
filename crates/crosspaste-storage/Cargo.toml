@@ -13,6 +13,7 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 crosspaste-core = { path = "../crosspaste-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.11"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }

@@ -1,7 +1,7 @@
 //! Headless non-file delivery over the same HTTP and WebSocket routes used by Kotlin.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::HostInfo;
@@ -18,7 +18,6 @@ use crate::net::client_api::{ClientApiError, ClientApiResult, request_unit};
 use crate::net::paste_client::{PasteClient, Target};
 use crate::net::sync_api::VersionRelation;
 use crate::net::ws::WsSessionManager;
-use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 
 use super::paste_receive::{non_file_limit_bytes, store_live};
@@ -28,7 +27,6 @@ pub const RELAY_SEEN_HEADER: &str = "x-relay-seen";
 const MAX_RELAY_IDS: usize = 256;
 const RELAY_QUEUE_CAPACITY: usize = 32;
 const HTTP_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-const RECENT_RECEIPT_LIMIT: usize = 4096;
 
 pub struct PasteSyncService {
     local_id: String,
@@ -42,29 +40,7 @@ pub struct PasteSyncService {
     max_non_file_bytes: i64,
     relay: mpsc::Sender<Relay>,
     receive_locks: Arc<StripedMutex>,
-    recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
-}
-
-type Receipt = (String, i64);
-
-#[derive(Default)]
-struct RecentReceipts {
-    order: VecDeque<Receipt>,
-    ids: HashSet<Receipt>,
-}
-
-impl RecentReceipts {
-    fn insert(&mut self, receipt: Receipt) {
-        if self.ids.insert(receipt.clone()) {
-            self.order.push_back(receipt);
-        }
-        if self.order.len() > RECENT_RECEIPT_LIMIT
-            && let Some(expired) = self.order.pop_front()
-        {
-            self.ids.remove(&expired);
-        }
-    }
 }
 
 pub struct Relay {
@@ -96,7 +72,6 @@ impl PasteSyncService {
                 max_non_file_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
                 relay,
                 receive_locks: Arc::default(),
-                recent: Arc::default(),
                 sync_manager: OnceLock::new(),
             },
             incoming,
@@ -120,36 +95,15 @@ impl PasteSyncService {
             .map(str::to_owned)
             .collect();
         let dao = self.dao.clone();
-        let peers = self.peers.clone();
         let max_non_file_bytes = self.max_non_file_bytes;
         let enable_relay = self.enable_relay;
         let relay = self.relay.clone();
-        let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
             let _guard = locks.lock(&source).await;
-            let receipt = (paste.id > 0).then(|| (source.clone(), paste.id));
-            if receipt
-                .as_ref()
-                .is_some_and(|receipt| lock(&recent).ids.contains(receipt))
-            {
-                let info =
-                    tokio::task::spawn_blocking(move || peers.get_sync_runtime_info(&source))
-                        .await
-                        .map_err(|_| Code::SYNC_PASTE_ERROR)?
-                        .map_err(|_| Code::SYNC_PASTE_ERROR)?;
-                return match info {
-                    Some(info) if info.allow_receive => Ok(()),
-                    Some(_) => Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER),
-                    None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
-                };
-            }
             let local_id = store_live(dao, paste, max_non_file_bytes).await?;
-            if let Some(receipt) = receipt {
-                lock(&recent).insert(receipt);
-            }
             if enable_relay
                 && let Some(local_paste_id) = local_id
                 && relay
