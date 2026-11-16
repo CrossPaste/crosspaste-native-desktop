@@ -176,7 +176,7 @@ impl AppModule {
             paste_dao.clone(),
             pull_client_api,
             sync_manager.clone(),
-            bootstrap.config.max_non_file_paste_size,
+            &bootstrap.config,
         ));
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),

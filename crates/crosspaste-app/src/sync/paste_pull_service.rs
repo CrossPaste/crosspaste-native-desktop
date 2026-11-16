@@ -11,6 +11,7 @@ use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::config::AppConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
@@ -19,6 +20,7 @@ use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
+use crate::sync::pull_file_destination::PullFileDestination;
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -44,16 +46,19 @@ impl PastePullService {
         paste_dao: Arc<SqlPasteDao>,
         pull_client: PullClientApi,
         sync_manager: Arc<SyncManager>,
-        max_non_file_paste_size: i64,
+        config: &AppConfig,
     ) -> Self {
         let pull_client = Arc::new(pull_client);
         Self {
-            file_pull: Arc::new(FilePullService::new(paste_dao.clone())),
+            file_pull: Arc::new(FilePullService::new(
+                paste_dao.clone(),
+                PullFileDestination::new(config),
+            )),
             icon_pull: Arc::new(SourceIconPull::new(pull_client.clone(), paste_dao.clone())),
             paste_dao,
             pull_client,
             sync_manager,
-            max_non_file_paste_bytes: non_file_limit_bytes(max_non_file_paste_size),
+            max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
             live_downloads: Mutex::new(Some(JoinSet::new())),
@@ -642,7 +647,7 @@ mod tests {
             dao,
             PullClientApi::new(client, secure),
             manager,
-            8,
+            &AppConfig::default(),
         ))
     }
 
@@ -1077,6 +1082,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             let target_root = tempfile::tempdir().unwrap();
             let remote = paste_dao_at(&phone, phone.database.clone(), source_root.path());
             let local = paste_dao_at(&desktop, desktop.database.clone(), target_root.path());
+            let destination = tempfile::tempdir().unwrap();
+            let output = destination
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("CrossPaste");
             let first: Vec<_> = (0..CHUNK_SIZE - 2).map(|i| (i % 251) as u8).collect();
             let tail: Vec<_> = (0..39).map(|i| 255 - i).collect();
             let mut files = source_paste(
@@ -1172,7 +1183,22 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 .await;
             let manager = desktop.sync_manager();
             connect_to(&desktop, &phone, server.port, &manager).await;
-            let pull = service(&desktop, local.clone(), manager.clone(), secure);
+            let pull = PastePullService::new(
+                local.clone(),
+                PullClientApi::new(
+                    Arc::new(PasteClient::new(
+                        desktop.id().into(),
+                        desktop.secure_store.clone(),
+                    )),
+                    secure,
+                ),
+                manager.clone(),
+                &AppConfig {
+                    max_backup_file_size: 1,
+                    large_file_destination_path: destination.path().to_str().unwrap().into(),
+                    ..AppConfig::default()
+                },
+            );
             for _ in 0..2 {
                 pull.pull_device(phone.id()).await;
                 assert_eq!(local.pull_after_id(phone.id()).unwrap(), Some(image_id));
@@ -1191,11 +1217,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                     local.user_data_path_provider(),
                 );
                 assert_eq!(paths.len(), 3);
-                assert!(
-                    paths
-                        .iter()
-                        .all(|path| path.to_string_lossy().contains(".crosspaste-pull"))
-                );
+                assert!(paths.iter().all(|path| path.starts_with(&output)));
                 assert_eq!(fs::read(&paths[0]).unwrap(), first);
                 assert_eq!(fs::read(&paths[1]).unwrap(), tail);
                 assert!(
@@ -1204,6 +1226,17 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                         .is_empty()
                 );
             }
+            let row = local.get_paste_data_list(10).unwrap().pop().unwrap();
+            let paths = get_file_paths(
+                row.paste_appear_item.as_ref().unwrap(),
+                local.user_data_path_provider(),
+            );
+            local.mark_delete_paste_data(row.id).unwrap();
+            local.delete_paste_data(row.id).unwrap();
+            assert!(local.get_no_delete_paste_data(row.id).unwrap().is_none());
+            assert_eq!(fs::read(&paths[0]).unwrap(), first);
+            assert_eq!(fs::read(&paths[1]).unwrap(), tail);
+            assert!(paths[2].join("subfolder/empty.bin").is_file());
             wait_until(|| cached.is_cached().unwrap()).await;
             wait_until(|| missing_requests.load(Ordering::Relaxed) == 1).await;
             assert_eq!(cached.read().unwrap(), icon_bytes);
@@ -1368,6 +1401,13 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
     async fn restart_discards_partial_files_and_push_and_pull_share_the_receipt_claim() {
         let dir = tempfile::tempdir().unwrap();
         let database_path = dir.path().join("pull.db");
+        let external = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            max_backup_file_size: 0,
+            large_file_destination_path: external.path().to_str().unwrap().into(),
+            ..AppConfig::default()
+        };
+        let output = external.path().canonicalize().unwrap().join("CrossPaste");
         let desktop = Device::new("desktop");
         let phone = Device::new("phone");
         let peer = phone.id();
@@ -1397,6 +1437,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert_eq!(dao.pull_after_id(peer).unwrap(), None);
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
+        let destination = PullFileDestination::new(&config);
+        let directory = destination.select(&interrupted, &paths).unwrap().unwrap();
+        assert!(
+            dao.bind_external_file_pull(&mut interrupted, directory.to_str().unwrap())
+                .unwrap()
+        );
         let mut directories = Vec::new();
         let layout = FilesIndex::prepare(&interrupted, &paths, &mut directories).unwrap();
         assert_eq!(directories, file_receive_directories(&interrupted, &paths));
@@ -1404,6 +1450,8 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let item = interrupted.paste_appear_item.as_ref().unwrap();
         let partial = get_file_paths(item, &paths).pop().unwrap();
         fs::write(&partial, [1]).unwrap();
+        let unrelated = output.join("keep.txt");
+        fs::write(&unrelated, b"unrelated").unwrap();
         assert!(dao.get_loaded_paste_data(interrupted.id).unwrap().is_none());
         drop(sessions);
         drop(dao);
@@ -1417,6 +1465,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let sessions = PushSessionManager::new(dao.clone(), paths, identity);
         sessions.recover_interrupted().unwrap();
         assert!(!partial.exists());
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
         assert!(directories.iter().all(|directory| !directory.exists()));
         assert!(dao.get_paste_data_list(10).unwrap().is_empty());
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(0));
@@ -1452,28 +1501,59 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             }),
         ))
         .await;
+        let client = PullClientApi::new(
+            Arc::new(PasteClient::new(
+                desktop.id().into(),
+                desktop.secure_store.clone(),
+            )),
+            false,
+        );
+        let address = HostAndPort::new(LOOPBACK, server.port);
+        let source = PasteData {
+            hash: "different paste".into(),
+            ..source
+        };
         let mutex = StripedMutex::default();
-        FilePullService::new(dao.clone())
+        let unavailable = external.path().join("unavailable");
+        let unavailable_destination = PullFileDestination::new(&AppConfig {
+            max_backup_file_size: 0,
+            large_file_destination_path: unavailable.to_str().unwrap().into(),
+            ..AppConfig::default()
+        })
+        .with_downloads(unavailable.clone());
+        assert!(
+            FilePullService::new(dao.clone(), unavailable_destination)
+                .download(
+                    &client,
+                    &address,
+                    source.clone(),
+                    Arc::new(mutex.lock_owned(peer).await)
+                )
+                .await
+                .is_err()
+        );
+        assert!(!unavailable.exists());
+        assert_eq!(dao.pull_after_id(peer).unwrap(), Some(11));
+        assert_eq!(dao.reserve_pull_receipts(peer, &[12]).unwrap(), [12]);
+        FilePullService::new(dao.clone(), destination)
             .download(
-                &PullClientApi::new(
-                    Arc::new(PasteClient::new(
-                        desktop.id().into(),
-                        desktop.secure_store.clone(),
-                    )),
-                    false,
-                ),
-                &HostAndPort::new(LOOPBACK, server.port),
-                PasteData {
-                    hash: "different paste".into(),
-                    ..source
-                },
+                &client,
+                &address,
+                source,
                 Arc::new(mutex.lock_owned(peer).await),
             )
             .await
             .unwrap();
         let rows = dao.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_landed(&dao, &rows[0], &[b"456"]);
+        assert_eq!(rows[0].paste_state, paste_state::LOADED);
+        let paths = get_file_paths(
+            rows[0].paste_appear_item.as_ref().unwrap(),
+            dao.user_data_path_provider(),
+        );
+        assert!(paths[0].starts_with(output));
+        assert_ne!(paths[0], partial);
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"456");
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
         assert!(
             dao.reserve_pull_receipts(peer, &[12, 13])

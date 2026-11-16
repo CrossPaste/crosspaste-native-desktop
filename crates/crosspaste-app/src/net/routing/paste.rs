@@ -247,6 +247,12 @@ mod tests {
             desktop.pair(&sender);
             let remote_root = tempfile::tempdir().unwrap();
             let local_root = tempfile::tempdir().unwrap();
+            let destination = tempfile::tempdir().unwrap();
+            let output = destination
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("CrossPaste");
             let remote = Arc::new(SqlPasteDao::new(
                 sender.app_info.clone(),
                 sender.database.clone(),
@@ -327,7 +333,11 @@ mod tests {
                     secure,
                 ),
                 manager.clone(),
-                8,
+                &crate::config::AppConfig {
+                    max_backup_file_size: 1,
+                    large_file_destination_path: destination.path().to_str().unwrap().into(),
+                    ..crate::config::AppConfig::default()
+                },
             ));
             let sessions = Arc::new(PushSessionManager::new(
                 local.clone(),
@@ -396,7 +406,14 @@ mod tests {
                             )
                         })
                         .collect(),
-                    None,
+                    image.then(|| {
+                        let mut extra = serde_json::Map::new();
+                        extra.insert(
+                            crosspaste_core::paste::properties::SYNC_TO_DOWNLOAD.into(),
+                            true.into(),
+                        );
+                        extra
+                    }),
                 );
                 let mut paste = PasteData {
                     app_instance_id: sender.id().into(),
@@ -463,6 +480,13 @@ mod tests {
                 .find(|row| row.paste_state == paste_state::LOADING)
                 .unwrap();
             assert!(local.get_loaded_paste_data(landing.id).unwrap().is_none());
+            let partial = crosspaste_storage::paste::files::file_receive_directories(
+                &landing,
+                local.user_data_path_provider(),
+            )
+            .pop()
+            .unwrap();
+            assert!(partial.starts_with(&output) && partial.is_dir());
             assert_eq!(local.pull_after_id(sender.id()).unwrap(), None);
             assert!(
                 local
@@ -481,6 +505,7 @@ mod tests {
             assert_eq!(notify(&files).await.unwrap().status, StatusCode::OK);
             gate.add_permits(1);
             wait_until(|| local.get_loading_paste_data(landing.id).unwrap().is_none()).await;
+            assert!(!partial.exists());
             assert_eq!(
                 local.pull_after_id(sender.id()).unwrap(),
                 Some(files.id - 1)
@@ -505,6 +530,7 @@ mod tests {
                 received.paste_appear_item.as_ref().unwrap(),
                 local.user_data_path_provider(),
             );
+            assert!(paths.iter().all(|path| path.starts_with(&output)));
             assert_eq!(fs::read(&paths[0]).unwrap(), first);
             assert_eq!(fs::read(&paths[1]).unwrap(), tail);
             assert_eq!(notify(&image).await.unwrap().status, StatusCode::OK);
@@ -512,13 +538,15 @@ mod tests {
             let history = || local.get_paste_data_list(10).unwrap();
             let rows = history();
             assert_eq!(rows.len(), 3);
-            let read_image = |row: &PasteData| {
+            let image_path = |row: &PasteData| {
                 let paths = get_file_paths(
                     row.paste_appear_item.as_ref().unwrap(),
                     local.user_data_path_provider(),
                 );
-                fs::read(&paths[0]).unwrap()
+                assert!(paths[0].starts_with(&output));
+                paths.into_iter().next().unwrap()
             };
+            let read_image = |row: &PasteData| fs::read(image_path(row)).unwrap();
             let first_image = rows.iter().find(|row| row.hash == image.hash).unwrap();
             assert_eq!(read_image(first_image), b"image");
             wait_until(|| icon.is_cached().unwrap()).await;
@@ -526,6 +554,7 @@ mod tests {
 
             let tags = SqlPasteTagDao::new(desktop.database.clone());
             let mut previous_id = first_image.id;
+            let mut previous_path = image_path(first_image);
             for tagged in [false, true] {
                 if tagged {
                     let tag = tags.create_paste_tag("Keep image", 0).unwrap();
@@ -547,7 +576,11 @@ mod tests {
                 }
                 let replacement = rows.iter().find(|row| is_new_image(row)).unwrap();
                 assert_eq!(read_image(replacement), b"image");
+                let replacement_path = image_path(replacement);
+                assert_ne!(replacement_path, previous_path);
+                assert_eq!(fs::read(previous_path).unwrap(), b"image");
                 previous_id = replacement.id;
+                previous_path = replacement_path;
             }
 
             // Reject push preparation at the real route, then explicitly send an older
@@ -587,6 +620,7 @@ mod tests {
                 received.paste_appear_item.as_ref().unwrap(),
                 local.user_data_path_provider(),
             );
+            assert!(paths.iter().all(|path| path.starts_with(&output)));
             assert_eq!(fs::read(&paths[0]).unwrap(), old_first);
             assert_eq!(fs::read(&paths[1]).unwrap(), old_tail);
 
@@ -1159,7 +1193,7 @@ BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;",
             local.clone(),
             pull_client,
             manager.clone(),
-            8,
+            &crate::config::AppConfig::default(),
         ));
         manager.start();
         wait_until(|| desktop.state_of(phone.id()) == sync_state::CONNECTED).await;

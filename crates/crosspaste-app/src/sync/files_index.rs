@@ -13,9 +13,12 @@ use crosspaste_core::paste::file_transfer_limits::{
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    file_base_path, file_receive_directories, get_file_paths, safe_storage_component,
+    file_base_path, file_receive_directories, get_file_paths, is_external_pull_directory,
+    safe_storage_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
+
+use crate::sync::pull_file_destination;
 
 /// Kotlin `FilePullService.CHUNK_SIZE`.
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -123,7 +126,11 @@ impl FilesIndex {
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
         for directory in file_receive_directories(paste, paths) {
-            ensure_directory(directory, created_directories)?;
+            if is_external_pull_directory(&directory) {
+                pull_file_destination::create_directory(directory, paste.id, created_directories)?;
+            } else {
+                ensure_directory(directory, created_directories)?;
+            }
         }
         Self::build(paste, paths, CHUNK_SIZE, true)
     }
@@ -276,9 +283,14 @@ impl FilesIndex {
         #[cfg(unix)]
         for directory in directories {
             // Commit the directory entries as well as the file contents before SQLite
-            // publishes the paste. Sync the managed ancestors created during prepare.
+            // publishes the paste. Sync ancestors affected by creating the landing.
             sync_directory_tree(directory)?;
-            for parent in directory.ancestors().skip(1).take(5) {
+            let ancestor_count = if is_external_pull_directory(directory) {
+                2
+            } else {
+                5
+            };
+            for parent in directory.ancestors().skip(1).take(ancestor_count) {
                 fs::File::open(parent)?.sync_all()?;
             }
         }
@@ -398,7 +410,12 @@ fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) 
 
 pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
     for directory in directories {
-        if let Err(error) = remove_receive_directory(directory) {
+        let result = if is_external_pull_directory(directory) {
+            pull_file_destination::remove_directory(directory, id)
+        } else {
+            remove_receive_directory(directory)
+        };
+        if let Err(error) = result {
             tracing::warn!(id, %error, "Failed to remove unfinished received files");
             return false;
         }

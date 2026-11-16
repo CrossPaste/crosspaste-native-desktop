@@ -25,7 +25,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
 use super::files::{
-    FileReceiveMode, bind_file_receive_paths, clear_paste_data, file_receive_directories,
+    FileReceiveMode, bind_external_pull_paths, bind_file_receive_paths, clear_paste_data,
+    file_receive_directories,
 };
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
@@ -333,7 +334,7 @@ VALUES (?, ?)",
         paste.id = insert_paste_data(&tx, paste, paste_state::LOADING)?;
         paste.paste_state = paste_state::LOADING;
         bind_file_receive_paths(paste, mode);
-        update_file_path(&tx, paste)?;
+        update_file_path(&tx, paste, false)?;
         if receipt_bound {
             tx.execute(
                 "INSERT INTO PastePendingReceiveEntity(appInstanceId, remotePasteId, localPasteId)
@@ -410,7 +411,7 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
 
     /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
     /// schedules file cleanup while leaving their pending receipts available for retry.
-    /// Return the rows whose managed files were created by Rust's file receivers.
+    /// Return the rows whose receive paths were bound by Rust's file receivers.
     pub fn discard_interrupted_receives(&self) -> Result<Vec<PasteData>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
@@ -434,10 +435,16 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         Ok(rust_receives)
     }
 
+    /// Record the external landing before allocating files so startup can reclaim it.
+    pub fn bind_external_file_pull(&self, paste: &mut PasteData, directory: &str) -> Result<bool> {
+        bind_external_pull_paths(paste, directory);
+        update_file_path(&self.database.connection(), paste, true)
+    }
+
     /// Kotlin `updateFilePath`: rewrites the items (and so the search text) of a row whose
     /// files moved, by id.
     pub fn update_file_path(&self, paste_data: &PasteData) -> Result<()> {
-        update_file_path(&self.database.connection(), paste_data)
+        update_file_path(&self.database.connection(), paste_data, false).map(|_| ())
     }
 
     /// Replaces the appear item and the collection of a loaded row in one guarded statement.
@@ -1169,10 +1176,10 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     Ok(conn.last_insert_rowid())
 }
 
-fn update_file_path(conn: &Connection, paste: &PasteData) -> Result<()> {
-    conn.execute(
+fn update_file_path(conn: &Connection, paste: &PasteData, loading_only: bool) -> Result<bool> {
+    let updated = conn.execute(
         "UPDATE PasteDataEntity SET pasteAppearItem = ?1, pasteCollection = ?2,
-pasteSearchContent = ?3 WHERE id = ?4",
+pasteSearchContent = ?3 WHERE id = ?4 AND (NOT ?5 OR pasteState = 0)",
         params![
             paste
                 .paste_appear_item
@@ -1181,9 +1188,10 @@ pasteSearchContent = ?3 WHERE id = ?4",
             paste.paste_collection.to_stored_json(),
             search_content(paste),
             paste.id,
+            loading_only,
         ],
     )?;
-    Ok(())
+    Ok(updated == 1)
 }
 
 /// The search text a new or moved row gets: the source app and the appear item's words.

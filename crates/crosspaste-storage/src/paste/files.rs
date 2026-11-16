@@ -2,9 +2,9 @@
 //! `PasteData.clear` (`PasteDataExt.kt`), `PasteCollection.clear` (`PasteCollectionExt.kt`),
 //! `PasteItem.clear` and `UrlPasteItem.clearRenderingFiles` (`PasteItemExt.kt`), and
 //! `PasteFiles.getAppFileType`/`resolveBasePath`/`getFilePaths` (`PasteFilesExt.kt`).
-//! Also binds incoming HTTP file transfers to their own managed directories.
+//! Also binds incoming HTTP file transfers to dedicated receive directories.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
@@ -17,6 +17,8 @@ use crate::path::{
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
 const PULL_DIRECTORY: &str = ".crosspaste-pull";
+pub const EXTERNAL_PULL_PARENT: &str = "CrossPaste";
+pub const EXTERNAL_PULL_PREFIX: &str = "receive-";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileReceiveMode {
@@ -32,6 +34,14 @@ pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMo
     };
     let coordinate = paste.paste_coordinate();
     let directory = create_paste_relative_path(&coordinate, marker).replace('\\', "/");
+    bind_receive_paths(paste, None, &directory);
+}
+
+pub(super) fn bind_external_pull_paths(paste: &mut PasteData, directory: &str) {
+    bind_receive_paths(paste, Some(directory), "");
+}
+
+fn bind_receive_paths(paste: &mut PasteData, base: Option<&str>, prefix: &str) {
     for (index, item) in paste
         .paste_appear_item
         .iter_mut()
@@ -39,11 +49,15 @@ pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMo
         .enumerate()
     {
         if let PasteItem::Files(files) | PasteItem::Images(files) = item {
-            files.base_path = None;
+            files.base_path = base.map(str::to_owned);
             for path in &mut files.relative_path_list {
                 // The receiver checks the basename against the file tree before binding.
                 let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
-                *path = format!("{directory}/{index}/{name}");
+                *path = if base.is_some() {
+                    format!("{index}/{name}")
+                } else {
+                    format!("{prefix}/{index}/{name}")
+                };
             }
         }
     }
@@ -59,7 +73,47 @@ pub fn file_receive_directories(
     paste: &PasteData,
     provider: &UserDataPathProvider,
 ) -> Vec<PathBuf> {
-    receive_directories(paste, provider, &[PUSH_DIRECTORY, PULL_DIRECTORY])
+    let mut directories = receive_directories(paste, provider, &[PUSH_DIRECTORY, PULL_DIRECTORY]);
+    directories.extend(external_pull_directory(paste));
+    directories
+}
+
+/// The generated external directory name is part of the persisted receive layout.
+pub fn is_external_pull_directory(directory: &Path) -> bool {
+    directory.is_absolute()
+        && directory
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == EXTERNAL_PULL_PARENT)
+        && directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(EXTERNAL_PULL_PREFIX))
+            .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn external_pull_directory(paste: &PasteData) -> Option<PathBuf> {
+    let mut directory = None;
+    for (index, item) in paste.appear_items().enumerate() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        let base = Path::new(files.base_path.as_deref()?);
+        if !is_external_pull_directory(base)
+            || directory
+                .as_deref()
+                .is_some_and(|existing| existing != base)
+            || files.relative_path_list.iter().any(|path| {
+                let segments = stored_path_segments(path);
+                !matches!(segments.as_slice(), [slot, name]
+                    if slot.parse::<usize>() == Ok(index) && safe_storage_component(name))
+            })
+        {
+            return None;
+        }
+        directory = Some(base.to_path_buf());
+    }
+    directory
 }
 
 fn receive_directories(
