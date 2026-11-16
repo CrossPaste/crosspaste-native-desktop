@@ -8,7 +8,7 @@ mod session_manager;
 #[cfg(test)]
 mod tests;
 
-pub use session_manager::{SessionChange, WsSessionManager};
+pub use session_manager::{PeerNotice, SessionChange, WsSessionManager};
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -519,6 +519,14 @@ impl WsClientConnector {
                 ));
             }
             message_type::HEARTBEAT_ACK => {}
+            message_type::NOTIFY_EXIT => {
+                tracing::info!(peer, "WS notify exit");
+                self.sessions.notice(PeerNotice::Exit(peer.to_owned()));
+            }
+            message_type::NOTIFY_REMOVE => {
+                tracing::info!(peer, "WS notify remove");
+                self.sessions.notice(PeerNotice::Remove(peer.to_owned()));
+            }
             message_type::PASTE_PUSH_ACK | message_type::ERROR => pending.complete(header, payload),
             message_type::PASTE_PUSH => {
                 let result = self.receive_paste(auth, peer, &header, payload).await;

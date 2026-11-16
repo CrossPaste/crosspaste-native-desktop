@@ -4,8 +4,8 @@
 //!
 //! Only the heartbeat path so far. Not ported yet: the token cache and the v1/v2 trust
 //! handshakes (deferred with the v2 fallback), so a device without a trusted key goes
-//! straight to UNVERIFIED; active mDNS scans;
-//! and the device lifecycle events (settings, exit, removal).
+//! straight to UNVERIFIED; and active mDNS scans. The device settings, exit, and removal
+//! events go to the [`SyncDeviceManager`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,7 @@ use crate::net::telnet_helper::{FAST_TIMEOUT, SLOW_TIMEOUT, TelnetHelper};
 use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::secure::SecureStore;
 use crate::striped_mutex::StripedMutex;
+use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_event::{DiscoveryHint, ResolveCallback, SyncEvent};
 
 const DISCOVERY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
@@ -37,6 +38,7 @@ pub struct SyncResolver {
     network_interface_service: Arc<NetworkInterfaceService>,
     secure_store: Arc<SecureStore>,
     sync_client_api: Arc<SyncClientApi>,
+    sync_device_manager: Arc<SyncDeviceManager>,
     sync_info_factory: Arc<SyncInfoFactory>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     telnet_helper: Arc<TelnetHelper>,
@@ -56,10 +58,13 @@ impl SyncResolver {
         self.ws_connector.sessions()
     }
 
+    /// Kotlin wires these through its DI module; every one is a separate service.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         network_interface_service: Arc<NetworkInterfaceService>,
         secure_store: Arc<SecureStore>,
         sync_client_api: Arc<SyncClientApi>,
+        sync_device_manager: Arc<SyncDeviceManager>,
         sync_info_factory: Arc<SyncInfoFactory>,
         sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
         telnet_helper: Arc<TelnetHelper>,
@@ -69,6 +74,7 @@ impl SyncResolver {
             network_interface_service,
             secure_store,
             sync_client_api,
+            sync_device_manager,
             sync_info_factory,
             sync_runtime_info_dao,
             telnet_helper,
@@ -83,12 +89,12 @@ impl SyncResolver {
     /// Handles `event` under the device's lock, so events for that device run serially. The
     /// event's callback is dropped (completing its waiter) when this returns.
     pub async fn emit_event(&self, event: SyncEvent) {
-        tracing::debug!("Event: {} {}", event_name(&event), event.app_instance_id());
+        tracing::debug!("Event: {} {}", event.name(), event.app_instance_id());
         let _guard = self.device_mutex.lock(event.app_instance_id()).await;
         if let Err(e) = self.process_event(&event).await {
             tracing::error!(
                 "Failed to process event: {} {}: {e}",
-                event_name(&event),
+                event.name(),
                 event.app_instance_id()
             );
         }
@@ -273,6 +279,30 @@ impl SyncResolver {
             SyncEvent::ForceResolve { callback, .. } => {
                 tracing::info!("Force resolve {}", info.app_instance_id);
                 self.resolve(&info, callback).await?;
+            }
+            SyncEvent::UpdateAllowSend { allow_send, .. } => {
+                self.sync_device_manager
+                    .update_allow_send(&info, *allow_send)?;
+            }
+            SyncEvent::UpdateAllowReceive { allow_receive, .. } => {
+                self.sync_device_manager
+                    .update_allow_receive(&info, *allow_receive)?;
+            }
+            SyncEvent::UpdateNoteName { note_name, .. } => {
+                self.sync_device_manager
+                    .update_note_name(&info, note_name.clone())?;
+            }
+            // `completion` is dropped with the event, after this returns.
+            SyncEvent::NotifyExit { .. } => self.sync_device_manager.notify_exit(&info).await,
+            SyncEvent::MarkExit { .. } => {
+                // No heartbeat will come to clear this entry, so a graceful exit leaves
+                // nothing behind and a reconnect advertises again.
+                self.forget_advertised(&info.app_instance_id);
+                self.sync_device_manager.mark_exit(&info)?;
+            }
+            SyncEvent::RemoveDevice { .. } => {
+                self.forget_advertised(&info.app_instance_id);
+                self.sync_device_manager.remove_device(&info).await?;
             }
         }
         Ok(())
@@ -670,6 +700,13 @@ impl SyncResolver {
         }
     }
 
+    fn forget_advertised(&self, app_instance_id: &str) {
+        self.last_heartbeat_advertised
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(app_instance_id);
+    }
+
     fn last_advertised(&self, app_instance_id: &str) -> Option<Vec<HostInfo>> {
         self.last_heartbeat_advertised
             .lock()
@@ -733,16 +770,13 @@ fn port(info: &SyncRuntimeInfo) -> u16 {
     u16::try_from(info.port).unwrap_or(0)
 }
 
-fn event_name(event: &SyncEvent) -> &'static str {
-    match event {
-        SyncEvent::Resolve { .. } => "Resolve",
-        SyncEvent::ForceResolve { .. } => "ForceResolve",
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::path::UserDataPathProvider;
+
     use super::*;
+    use crate::app_info_factory::create_app_info;
     use crate::net::paste_client::PasteClient;
 
     /// A resolver wired as `AppModule` wires it, for the device `app_instance_id`.
@@ -780,10 +814,26 @@ pub(crate) mod test_support {
             app_instance_id.to_owned(),
             secure_store.clone(),
         ));
+        let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            create_app_info(app_instance_id.into()),
+            dao.database().clone(),
+            Arc::new(UserDataPathProvider::new(
+                std::env::temp_dir().join(format!("crosspaste-test-unused-{app_instance_id}")),
+            )),
+        ));
+        let sync_device_manager = Arc::new(SyncDeviceManager::new(
+            paste_dao,
+            secure_store.clone(),
+            sync_client_api.clone(),
+            dao.clone(),
+            ws_connector.sessions().clone(),
+        ));
         SyncResolver::new(
             network_interface_service.clone(),
             secure_store,
-            Arc::new(SyncClientApi::new(paste_client.clone())),
+            sync_client_api,
+            sync_device_manager,
             sync_info_factory.clone(),
             dao,
             Arc::new(TelnetHelper::new(

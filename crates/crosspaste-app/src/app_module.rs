@@ -23,6 +23,7 @@ use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
+use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::routing::paste::PasteRouting;
 use crate::net::routing::pull::PullRouting;
 use crate::net::routing::sync::SyncRouting;
@@ -44,6 +45,7 @@ use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::paste_sync_service::{PasteSyncService, Relay};
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
+use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::paste::SqlPasteDao;
@@ -156,10 +158,18 @@ impl AppModule {
                 .with_paste_sync(paste_sync.clone());
 
         // Sync module
+        let sync_device_manager = Arc::new(SyncDeviceManager::new(
+            paste_dao.clone(),
+            secure_store.clone(),
+            sync_client_api.clone(),
+            sync_runtime_info_dao.clone(),
+            ws_sessions.clone(),
+        ));
         let sync_resolver = Arc::new(SyncResolver::new(
             network_interface_service.clone(),
             secure_store.clone(),
             sync_client_api.clone(),
+            sync_device_manager,
             sync_info_factory.clone(),
             sync_runtime_info_dao.clone(),
             telnet_helper,
@@ -231,6 +241,7 @@ impl AppModule {
             secure_store: secure_store.clone(),
             sync_info_factory,
             sync_manager: sync_manager.clone(),
+            control_challenge_store: ControlChallengeStore::default(),
         });
         let paste_server = PasteServer::new(
             bootstrap.config.port,
@@ -384,8 +395,11 @@ impl AppModule {
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
-    /// paste server, CLI server, MCP server, pull trigger, sync manager.
+    /// paste server, CLI server, MCP server, pull trigger, sync manager. Kotlin's sync manager
+    /// tells peers this device is leaving before it closes the WebSocket sessions; here the
+    /// sessions close first, so peers are told first of all.
     pub async fn shutdown(&mut self) {
+        self.sync_manager.notify_exit().await;
         if let Some(worker) = self.relay_worker.take() {
             worker.abort();
             let _ = worker.await;

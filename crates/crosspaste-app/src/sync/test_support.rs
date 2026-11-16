@@ -154,6 +154,7 @@ impl Device {
             secure_store: self.secure_store.clone(),
             sync_info_factory: self.sync_info_factory.clone(),
             sync_manager: manager,
+            control_challenge_store: Default::default(),
         });
         let router = sync_routing(routing)
             .merge(routes)

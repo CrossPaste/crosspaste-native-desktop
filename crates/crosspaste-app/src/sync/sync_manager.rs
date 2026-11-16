@@ -3,14 +3,14 @@
 //! known device, following the stored device list, and feeds their events to the
 //! [`SyncResolver`].
 //!
-//! Not ported yet: the device lifecycle (settings, removal and its guard against a racing
-//! write, exit notices on stop), the unverified-device and
-//! pairing-credential state for the UI, and `refresh`.
+//! Not ported yet: the unverified-device and pairing-credential state for the UI, and
+//! `refresh`.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crosspaste_core::dto::sync::{HostInfo, SyncInfo};
 use crosspaste_storage::sync::{ConnectInfo, SqlSyncRuntimeInfoDao, SyncRuntimeInfo};
@@ -23,6 +23,8 @@ use crate::sync::sync_resolver::SyncResolver;
 
 const DISCOVERY_QUEUE_CAPACITY: usize = 32;
 const MAX_DISCOVERY_PROBES: usize = 4;
+/// How long shutdown waits for every peer to be told this device is leaving.
+const NOTIFY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
@@ -35,6 +37,12 @@ pub struct SyncManager {
     discovery_sender: mpsc::Sender<DiscoveryHint>,
     discovery_receiver: Mutex<Option<mpsc::Receiver<DiscoveryHint>>>,
     started: AtomicBool,
+    /// Devices with a removal in flight, from the remove request until the device list
+    /// drops the row. Removal tells the peer over the network before deleting, so an
+    /// automatic write started in that window (an inbound heartbeat's `SyncInfo`) would
+    /// otherwise land after the delete and bring the device back. Writes hold this lock, so
+    /// checking the marker and writing are atomic with respect to marking.
+    removing_devices: Mutex<HashSet<String>>,
     /// The event loop and the device-list watcher. This lock also serializes `start` and `stop`.
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -56,6 +64,7 @@ impl SyncManager {
             discovery_sender,
             discovery_receiver: Mutex::new(Some(discovery_receiver)),
             started: AtomicBool::new(false),
+            removing_devices: Mutex::default(),
             tasks: Mutex::default(),
         }
     }
@@ -135,6 +144,19 @@ impl SyncManager {
             }
         });
         tasks.extend([event_loop, watcher, discovery, sessions]);
+        if let Some(mut notices) = self.sync_resolver.ws_sessions().take_notices() {
+            let manager = self.clone();
+            tasks.push(tokio::spawn(async move {
+                use crate::net::ws::PeerNotice;
+
+                while let Some(notice) = notices.recv().await {
+                    match notice {
+                        PeerNotice::Exit(peer) => manager.mark_exit(&peer),
+                        PeerNotice::Remove(peer) => manager.remove_sync_handler(&peer),
+                    }
+                }
+            }));
+        }
     }
 
     /// Queue a discovery hint. Telnet supplies the request IP and Bonjour supplies resolved
@@ -172,8 +194,23 @@ impl SyncManager {
         }
     }
 
-    /// Stops the event loop, the device-list watcher, and every handler. Kotlin first tells
-    /// connected peers this device is leaving (comes with the device lifecycle).
+    /// Tells every connected peer this device is leaving, waiting up to five seconds in all,
+    /// and stops each handler. Kotlin does this at the start of `stop`; here shutdown calls
+    /// it first, while the WebSocket sessions are still open.
+    pub async fn notify_exit(&self) {
+        let mut notices = JoinSet::new();
+        for handler in self.get_sync_handlers().into_values() {
+            notices.spawn(async move { handler.notify_exit().await });
+        }
+        if tokio::time::timeout(NOTIFY_EXIT_TIMEOUT, notices.join_all())
+            .await
+            .is_err()
+        {
+            tracing::warn!("notifyExit timed out");
+        }
+    }
+
+    /// Stops the event loop, the device-list watcher, and every handler.
     pub fn stop(&self) {
         let mut tasks = lock(&self.tasks);
         if !self.started.swap(false, Ordering::SeqCst) {
@@ -204,9 +241,9 @@ impl SyncManager {
     }
 
     fn apply_sync_runtime_infos(&self, list: Vec<SyncRuntimeInfo>) {
-        let current: HashSet<&str> = list
+        let current: HashSet<String> = list
             .iter()
-            .map(|info| info.app_instance_id.as_str())
+            .map(|info| info.app_instance_id.clone())
             .collect();
         let mut handlers = lock(&self.internal_sync_handlers);
         // A watcher refresh can reach this lock after `stop` has drained the handlers.
@@ -214,7 +251,7 @@ impl SyncManager {
             return;
         }
         handlers.retain(|app_instance_id, handler| {
-            let keep = current.contains(app_instance_id.as_str());
+            let keep = current.contains(app_instance_id);
             if !keep {
                 handler.cancel_scope();
                 self.sync_resolver.ws_sessions().close_peer(app_instance_id);
@@ -232,6 +269,9 @@ impl SyncManager {
         }
         drop(handlers);
         self.real_time_sync_runtime_infos.send_replace(list);
+        // Only after publishing the list, which discovery reads to tell whether a device is
+        // still paired.
+        lock(&self.removing_devices).retain(|id| current.contains(id));
     }
 
     pub fn create_sync_handler(&self, sync_runtime_info: SyncRuntimeInfo) -> SyncHandler {
@@ -253,6 +293,39 @@ impl SyncManager {
             .cloned()
     }
 
+    /// The peer said it is going offline.
+    pub fn mark_exit(&self, app_instance_id: &str) {
+        if let Some(handler) = self.get_sync_handler(app_instance_id) {
+            handler.mark_exit();
+        }
+    }
+
+    /// Forgets a device, telling it first: asked by the user, or by the peer itself.
+    pub fn remove_sync_handler(&self, app_instance_id: &str) {
+        if let Some(handler) = self.get_sync_handler(app_instance_id) {
+            lock(&self.removing_devices).insert(app_instance_id.to_owned());
+            handler.remove_device();
+        }
+    }
+
+    pub fn update_allow_send(&self, app_instance_id: &str, allow_send: bool) {
+        if let Some(handler) = self.get_sync_handler(app_instance_id) {
+            handler.update_allow_send(allow_send);
+        }
+    }
+
+    pub fn update_allow_receive(&self, app_instance_id: &str, allow_receive: bool) {
+        if let Some(handler) = self.get_sync_handler(app_instance_id) {
+            handler.update_allow_receive(allow_receive);
+        }
+    }
+
+    pub fn update_note_name(&self, app_instance_id: &str, note_name: String) {
+        if let Some(handler) = self.get_sync_handler(app_instance_id) {
+            handler.update_note_name(note_name);
+        }
+    }
+
     /// Records a trusted peer's `SyncInfo`. With the `host` it reached us at, the peer is
     /// marked connected on its own address in that subnet.
     ///
@@ -271,6 +344,12 @@ impl SyncManager {
                     host_address: host_info.host_address.clone(),
                 })
         });
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let removing = lock(&self.removing_devices);
+        if removing.contains(app_instance_id) {
+            tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+            return;
+        }
         if let Err(e) = self
             .sync_runtime_info_dao
             .insert_or_update_sync_info(sync_info, connect_info.as_ref())
@@ -452,5 +531,283 @@ mod tests {
             Some(LOOPBACK)
         );
         manager.stop();
+    }
+
+    mod lifecycle {
+        use std::time::Duration;
+
+        use axum::Router;
+        use axum::http::StatusCode;
+        use crosspaste_core::dto::sync::{
+            AuthenticatedControlRequest, ControlChallenge, ControlOperation,
+        };
+
+        use super::*;
+        use crate::net::HostAndPort;
+        use crate::net::client_api::sync::SyncClientApi;
+        use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
+        use crate::sync::sync_device_manager::test_support::recording_peer;
+        use crate::sync::test_support::{REFUSING, Served, closed_port};
+
+        /// `local` serving its routes with a started manager that knows `peer`, which it
+        /// cannot reach.
+        async fn serving(local: &Device, peer: &Device) -> (Arc<SyncManager>, Served) {
+            local.pair(peer);
+            local.know(
+                peer,
+                closed_port().await,
+                Vec::new(),
+                sync_state::DISCONNECTED,
+                Some(REFUSING),
+            );
+            let manager = local.sync_manager();
+            let served = local.serve_routes(manager.clone(), Router::new()).await;
+            manager.start();
+            wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+            (manager, served)
+        }
+
+        fn client(device: &Device) -> PasteClient {
+            PasteClient::new(device.id().to_owned(), device.secure_store.clone())
+        }
+
+        fn known(device: &Device, peer: &str) -> bool {
+            device.dao.get_sync_runtime_info(peer).unwrap().is_some()
+        }
+
+        #[tokio::test]
+        async fn an_authenticated_removal_notice_makes_the_peer_forget_this_device() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            let (manager, served) = serving(&local, &peer).await;
+
+            SyncClientApi::new(Arc::new(client(&peer)))
+                .notify_remove(local.id(), &HostAndPort::new(LOOPBACK, served.port))
+                .await
+                .unwrap();
+
+            wait_until(|| !known(&local, peer.id())).await;
+            assert!(!local.trusts(peer.id()));
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn an_authenticated_exit_notice_disconnects_the_peer() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            local.pair(&peer);
+            // The peer answers heartbeats until it exits.
+            let peer_served = peer.serve().await;
+            local.know(
+                &peer,
+                peer_served.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            let manager = local.sync_manager();
+            let served = local.serve_routes(manager.clone(), Router::new()).await;
+            manager.start();
+            // The first heartbeat tells the peer this device's address: the pass is done.
+            wait_until(|| known(&peer, local.id())).await;
+            assert_eq!(local.state_of(peer.id()), sync_state::CONNECTED);
+            drop(peer_served);
+
+            SyncClientApi::new(Arc::new(client(&peer)))
+                .notify_exit(local.id(), &HostAndPort::new(LOOPBACK, served.port))
+                .await
+                .unwrap();
+
+            wait_until(|| local.state_of(peer.id()) == sync_state::DISCONNECTED).await;
+            assert!(local.trusts(peer.id()));
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn unauthenticated_replayed_or_mismatched_notices_change_nothing() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            let (manager, served) = serving(&local, &peer).await;
+            let client = client(&peer);
+            let local_id = local.id();
+            let url = |path: &str| HostAndPort::new(LOOPBACK, served.port).url(path);
+            let challenge = || async {
+                let target = Target {
+                    app_instance_id: local_id,
+                    secure: false,
+                };
+                let response = client
+                    .get(
+                        Some(target),
+                        &url("sync/control/challenge"),
+                        DEFAULT_TIMEOUT,
+                    )
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<ControlChallenge>(&response.body).unwrap()
+            };
+            let send = |request: AuthenticatedControlRequest, path: &'static str, secure| {
+                let client = &client;
+                let url = url(path);
+                async move {
+                    let target = Target {
+                        app_instance_id: local_id,
+                        secure,
+                    };
+                    client
+                        .post(&request, Some(target), &url, DEFAULT_TIMEOUT)
+                        .await
+                        .unwrap()
+                        .status
+                }
+            };
+            let request = |challenge: ControlChallenge, operation| AuthenticatedControlRequest {
+                challenge_id: challenge.id,
+                challenge_nonce: challenge.nonce,
+                target_app_instance_id: local_id.to_owned(),
+                operation,
+            };
+
+            // The legacy notice is acknowledged and ignored.
+            let legacy = client
+                .get(None, &url("sync/notifyRemove"), DEFAULT_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(legacy.status, StatusCode::OK);
+            // Not encrypted.
+            let plain = request(challenge().await, ControlOperation::NotifyRemove);
+            assert!(
+                send(plain, "sync/control/notifyRemove", false)
+                    .await
+                    .is_client_error()
+            );
+            // Another operation than the route's.
+            let exit = request(challenge().await, ControlOperation::NotifyExit);
+            assert!(
+                send(exit, "sync/control/notifyRemove", true)
+                    .await
+                    .is_client_error()
+            );
+            // Another target.
+            let mut other = request(challenge().await, ControlOperation::NotifyRemove);
+            other.target_app_instance_id = "someone-else".into();
+            assert!(
+                send(other, "sync/control/notifyRemove", true)
+                    .await
+                    .is_client_error()
+            );
+
+            // A replay. The first notice is an exit, so the device is still there to check.
+            let exit = request(challenge().await, ControlOperation::NotifyExit);
+            assert_eq!(
+                send(exit.clone(), "sync/control/notifyExit", true).await,
+                StatusCode::OK
+            );
+            let replayed = AuthenticatedControlRequest {
+                operation: ControlOperation::NotifyRemove,
+                ..exit
+            };
+            assert!(
+                send(replayed, "sync/control/notifyRemove", true)
+                    .await
+                    .is_client_error()
+            );
+
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(known(&local, peer.id()));
+            assert!(local.trusts(peer.id()));
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn a_removal_in_flight_drops_a_racing_sync_info_write() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            local.pair(&peer);
+            // The peer is slow to answer the removal notice.
+            let (peer_served, recorded) = recording_peer(Duration::from_millis(200)).await;
+            let info = local.know(
+                &peer,
+                peer_served.port,
+                Vec::new(),
+                sync_state::DISCONNECTED,
+                Some(LOOPBACK),
+            );
+            let manager = local.sync_manager();
+            manager.start();
+            wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+            let sync_info = SyncInfo {
+                app_info: AppInfo {
+                    app_instance_id: peer.id().into(),
+                    ..peer.app_info.clone()
+                },
+                endpoint_info: EndpointInfo {
+                    device_id: "device".into(),
+                    device_name: "Renamed".into(),
+                    platform: info.platform.clone(),
+                    host_info_list: vec![host(LOOPBACK, 1)],
+                    port: info.port,
+                },
+            };
+
+            manager.remove_sync_handler(peer.id());
+            // Arrives while the peer is being told: dropped, or it could land after the
+            // delete and bring the device back.
+            manager.trust_sync_info(&sync_info, Some(LOOPBACK));
+            assert_eq!(local.stored(peer.id()).device_name, info.device_name);
+
+            wait_until(|| !known(&local, peer.id())).await;
+            assert!(
+                recorded
+                    .lock()
+                    .unwrap()
+                    .contains(&"/sync/notifyRemove".to_owned())
+            );
+            // The handler is gone and the marker with it: a later write is a new pairing.
+            wait_until(|| manager.get_sync_handler(peer.id()).is_none()).await;
+            manager.trust_sync_info(&sync_info, Some(LOOPBACK));
+            assert!(known(&local, peer.id()));
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn shutdown_tells_connected_peers_and_stops_their_handlers() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            local.pair(&peer);
+            let peer_manager = peer.sync_manager();
+            let peer_served = peer.serve_routes(peer_manager.clone(), Router::new()).await;
+            local.know(
+                &peer,
+                peer_served.port,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            let manager = local.sync_manager();
+            let local_served = local.serve_routes(manager.clone(), Router::new()).await;
+            manager.start();
+            // The first heartbeat tells the peer this device's address.
+            wait_until(|| known(&peer, local.id())).await;
+            peer_manager.start();
+            wait_until(|| peer_manager.get_sync_handler(local.id()).is_some()).await;
+            // Let the peer's first pass verify this device.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(peer.state_of(local.id()), sync_state::CONNECTED);
+            // Shutting down: nothing serves this device any more, but the peer has not
+            // noticed yet.
+            drop(local_served);
+
+            manager.notify_exit().await;
+
+            wait_until(|| peer.state_of(local.id()) == sync_state::DISCONNECTED).await;
+            assert!(
+                manager
+                    .get_sync_handler(peer.id())
+                    .is_some_and(|handler| { handler.tasks_finished() })
+            );
+            manager.stop();
+            peer_manager.stop();
+        }
     }
 }

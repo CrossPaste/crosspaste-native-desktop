@@ -36,6 +36,11 @@ impl SqlSyncRuntimeInfoDao {
         }
     }
 
+    /// The database the devices are stored in, shared with the other DAOs.
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// Notified after every write that changed a row (the trigger of Kotlin's
     /// `getAllSyncRuntimeInfosFlow`): re-read the list when it fires.
     pub fn subscribe(&self) -> watch::Receiver<u64> {
