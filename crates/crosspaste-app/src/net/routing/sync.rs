@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -45,6 +45,10 @@ const MAX_DISCOVERY_HEADER_BYTES: usize = 8192;
 pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
     Router::new()
         .route("/sync/heartbeat", get(heartbeat))
+        .route(
+            &format!("{}{{nonce}}", sync_api::ENDPOINT_PROOF_PREFIX),
+            get(endpoint_proof),
+        )
         .route("/sync/heartbeat/syncInfo", post(heartbeat_sync_info))
         .route("/sync/syncInfo", get(sync_info))
         .route("/sync/telnet", get(telnet))
@@ -99,6 +103,29 @@ async fn heartbeat(
         Ok(()) => version(),
         Err(code) => fail_response(code),
     }
+}
+
+async fn endpoint_proof(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    headers: HeaderMap,
+    Path(nonce): Path<String>,
+) -> Response {
+    if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
+        return fail_response(code);
+    }
+    let Ok(nonce) = uuid::Uuid::parse_str(&nonce) else {
+        return fail_response(StandardErrorCode::INVALID_PARAMETER);
+    };
+    let Ok(key) = routing.secure_store.get_message_processor(&app_instance_id) else {
+        return fail_response(StandardErrorCode::DECRYPT_FAIL);
+    };
+    let message = sync_api::endpoint_proof_message(
+        &app_instance_id,
+        &routing.app_info.app_instance_id,
+        nonce,
+    );
+    key.authentication_code(&message).to_vec().into_response()
 }
 
 /// A heartbeat that also tells this device the peer's current addresses. Only an encrypted

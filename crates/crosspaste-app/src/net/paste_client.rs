@@ -31,6 +31,7 @@ use crate::net::plugin::encrypted_http_body::{
     decrypt_json_response, too_large,
 };
 use crate::net::response::has_content_type;
+use crate::net::sync_api::ENDPOINT_PROOF_PREFIX;
 use crate::secure::SecureStore;
 
 /// Push responses contain session metadata, an error, or up to 16,384 missing indexes.
@@ -80,13 +81,14 @@ impl PasteClient {
             .timeout(DEFAULT_TIMEOUT)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                // Keep file transfers on the endpoint selected for the peer.
+                // Keep file transfers and discovery proofs on the selected endpoint.
                 if attempt.previous().first().is_some_and(|url| {
                     matches!(
                         url.path(),
                         PUSH_PREPARE_PATH | FILE_PUSH_PATH | PUSH_COMPLETE_PATH | FILE_PULL_PATH
                     ) || url.path().starts_with(ICON_PULL_PREFIX)
                         || url.path().starts_with(ICON_PUSH_PREFIX)
+                        || url.path().starts_with(ENDPOINT_PROOF_PREFIX)
                 }) {
                     attempt.stop()
                 } else {
@@ -100,6 +102,10 @@ impl PasteClient {
             secure_store,
             client,
         }
+    }
+
+    pub(crate) fn app_instance_id(&self) -> &str {
+        &self.app_instance_id
     }
 
     /// Posts `message` as JSON to `url`.

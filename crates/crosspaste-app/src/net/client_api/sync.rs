@@ -5,11 +5,14 @@
 use std::sync::Arc;
 
 use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_crypto::SecureMessageProcessor;
 
 use super::{ClientApiResult, check_response, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
-use crate::net::sync_api::{VersionRelation, parse_version_relation};
+use crate::net::sync_api::{
+    ENDPOINT_PROOF_PREFIX, VersionRelation, endpoint_proof_message, parse_version_relation,
+};
 
 pub struct SyncClientApi {
     paste_client: Arc<PasteClient>,
@@ -67,6 +70,34 @@ impl SyncClientApi {
             );
         }
         Ok(version_relation)
+    }
+
+    /// Verify a fresh proof from an HTTP endpoint using the current pairing key.
+    pub async fn verify_endpoint(
+        &self,
+        peer: &str,
+        to: &HostAndPort,
+        key: &SecureMessageProcessor,
+    ) -> bool {
+        let nonce = uuid::Uuid::new_v4();
+        let path = format!("{}{nonce}", ENDPOINT_PROOF_PREFIX.trim_start_matches('/'));
+        let Ok(url) = to.url(&path).parse() else {
+            return false;
+        };
+        let target = Target {
+            app_instance_id: peer,
+            secure: false,
+        };
+        self.paste_client
+            .get_bounded(target, url, DEFAULT_TIMEOUT, 32)
+            .await
+            .is_ok_and(|response| {
+                response.status == reqwest::StatusCode::OK
+                    && key.verify_authentication(
+                        &endpoint_proof_message(self.paste_client.app_instance_id(), peer, nonce),
+                        &response.body,
+                    )
+            })
     }
 
     /// Asks the peer to show its pairing code, which also opens its acceptance window.

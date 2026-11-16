@@ -46,7 +46,24 @@ pub struct PasteSyncService {
     sync_manager: OnceLock<Weak<SyncManager>>,
 }
 
-type Receipt = (String, i64);
+/// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
+/// content, so only an identical payload under the same ID counts as a retry. The wire
+/// form omits receive-local timestamps and state.
+type Receipt = (String, i64, [u8; 32]);
+
+fn receipt(paste: &PasteData) -> Option<Receipt> {
+    use sha2::{Digest, Sha256};
+
+    if paste.id <= 0 {
+        return None;
+    }
+    let payload = serde_json::to_vec(paste).ok()?;
+    Some((
+        paste.app_instance_id.clone(),
+        paste.id,
+        Sha256::digest(payload).into(),
+    ))
+}
 
 #[derive(Default)]
 struct RecentReceipts {
@@ -130,7 +147,7 @@ impl PasteSyncService {
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
             let _guard = locks.lock(&source).await;
-            let receipt = (paste.id > 0).then(|| (source.clone(), paste.id));
+            let receipt = receipt(&paste);
             if receipt
                 .as_ref()
                 .is_some_and(|receipt| lock(&recent).ids.contains(receipt))

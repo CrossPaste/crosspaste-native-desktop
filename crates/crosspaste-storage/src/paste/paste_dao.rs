@@ -232,6 +232,8 @@ VALUES (?, ?)",
 
     /// ACK a live delivery only after its history and receipt commit together. A live
     /// delivery can arrive behind the cursor, which is a high-water mark for history pulls.
+    /// As in Kotlin, a live delivery is not deduplicated by its remote ID: a peer can reuse
+    /// an ID for new content, and a repeated copy retires the older same-hash row.
     pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
@@ -242,32 +244,6 @@ VALUES (?, ?)",
             Some(true) => {}
         }
 
-        if paste.id > 0 {
-            match pending_paste_state(&tx, peer, paste.id)? {
-                Some(Some(paste_state::LOADED)) => {
-                    settle_pull_receipt(&tx, peer, paste.id)?;
-                    tx.commit()?;
-                    return Ok(LivePasteReceipt::Accepted { local_id: None });
-                }
-                Some(Some(_)) => {
-                    // A legacy Kotlin receipt can already own an unfinished row. Leave
-                    // that row and its receipt in place when acknowledging a retry.
-                    return Ok(LivePasteReceipt::Accepted { local_id: None });
-                }
-                Some(None) => {}
-                None => {
-                    let at_cursor = tx.query_row(
-                        "SELECT EXISTS (SELECT 1 FROM PasteRemoteCursorEntity WHERE appInstanceId = ? AND remotePasteId = ?)",
-                        params![peer, paste.id],
-                        |row| row.get::<_, bool>(0),
-                    )?;
-                    if at_cursor {
-                        return Ok(LivePasteReceipt::Accepted { local_id: None });
-                    }
-                }
-            }
-        }
-
         let local_id = if keep {
             let local_id = insert_paste_data(&tx, paste, paste_state::LOADED)?;
             retire_same_hash(&tx, paste, local_id)?;
@@ -276,7 +252,14 @@ VALUES (?, ?)",
             None
         };
         if paste.id > 0 {
-            settle_pull_receipt(&tx, peer, paste.id)?;
+            // A reused ID can already belong to an unfinished file receive. Keep that
+            // receive's claim so it can still finish, or be released by its own cleanup.
+            match pending_paste_state(&tx, peer, paste.id)? {
+                Some(Some(state)) if state != paste_state::LOADED => {
+                    advance_pull_cursor(&tx, peer, paste.id)?;
+                }
+                _ => settle_pull_receipt(&tx, peer, paste.id)?,
+            }
         }
         tx.commit()?;
         Ok(LivePasteReceipt::Accepted { local_id })
@@ -1147,14 +1130,19 @@ fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) ->
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
+    advance_pull_cursor(conn, peer, remote_id)?;
+    conn.execute(
+        "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
+        params![peer, remote_id],
+    )?;
+    Ok(())
+}
+
+fn advance_pull_cursor(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
     conn.execute(
         "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, ?)
 ON CONFLICT(appInstanceId) DO UPDATE SET
     remotePasteId = MAX(PasteRemoteCursorEntity.remotePasteId, excluded.remotePasteId)",
-        params![peer, remote_id],
-    )?;
-    conn.execute(
-        "DELETE FROM PastePendingReceiveEntity WHERE appInstanceId = ? AND remotePasteId = ?",
         params![peer, remote_id],
     )?;
     Ok(())
