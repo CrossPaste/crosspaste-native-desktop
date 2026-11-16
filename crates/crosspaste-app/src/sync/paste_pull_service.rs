@@ -18,9 +18,9 @@ use crate::net::sync_api::VersionRelation;
 use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::FilePullService;
+use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
-use crate::sync::pull_file_destination::PullFileDestination;
 use crate::sync::source_icon_pull::{IconEndpoint, SourceIconPull};
 use crate::sync::sync_manager::SyncManager;
 
@@ -52,7 +52,7 @@ impl PastePullService {
         Self {
             file_pull: Arc::new(FilePullService::new(
                 paste_dao.clone(),
-                PullFileDestination::new(config),
+                FileReceiveDestination::new(config),
             )),
             icon_pull: Arc::new(SourceIconPull::new(pull_client.clone(), paste_dao.clone())),
             paste_dao,
@@ -347,7 +347,9 @@ mod tests {
     use crosspaste_core::paste::{FileInfoTree, PasteItem, PasteType, create, paste_state};
     use crosspaste_storage::Database;
     use crosspaste_storage::paste::SourceIcon;
-    use crosspaste_storage::paste::files::{file_receive_directories, get_file_paths};
+    use crosspaste_storage::paste::files::{
+        ExternalReceiveKind, file_receive_directories, get_file_paths,
+    };
     use crosspaste_storage::path::UserDataPathProvider;
     use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 
@@ -1435,7 +1437,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let dao = paste_dao_at(&desktop, database.clone(), dir.path());
         let paths = Arc::new(UserDataPathProvider::new(dir.path().into()));
         let identity = desktop.secure_store.secure_key_pair().clone();
-        let sessions = PushSessionManager::new(dao.clone(), paths.clone(), identity.clone());
+        let sessions = PushSessionManager::new(
+            dao.clone(),
+            paths.clone(),
+            identity.clone(),
+            &AppConfig::default(),
+        );
         let source = PasteData {
             app_instance_id: peer.into(),
             remote: true,
@@ -1451,10 +1458,13 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert_eq!(dao.pull_after_id(peer).unwrap(), None);
         assert!(sessions.prepare(source.clone()).is_err());
         assert!(dao.reserve_pull_receipts(peer, &[12]).unwrap().is_empty());
-        let destination = PullFileDestination::new(&config).with_downloads(downloads.clone());
-        let directory = destination.select(&interrupted, &paths).unwrap().unwrap();
+        let destination = FileReceiveDestination::new(&config).with_downloads(downloads.clone());
+        let directory = destination
+            .select(&interrupted, &paths, ExternalReceiveKind::Pull)
+            .unwrap()
+            .unwrap();
         assert!(
-            dao.bind_external_file_pull(&mut interrupted, directory.to_str().unwrap())
+            dao.bind_external_file_receive(&mut interrupted, directory.to_str().unwrap())
                 .unwrap()
         );
         let mut directories = Vec::new();
@@ -1479,7 +1489,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             Arc::new(Database::open(&database_path).unwrap()),
             dir.path(),
         );
-        let sessions = PushSessionManager::new(dao.clone(), paths, identity);
+        let sessions = PushSessionManager::new(dao.clone(), paths, identity, &AppConfig::default());
         sessions.recover_interrupted().unwrap();
         assert!(!partial.exists());
         let unrelated = if destination_disappears {
@@ -1543,7 +1553,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let unavailable = base.join("unavailable");
         let blocked_downloads = base.join("downloads-file");
         fs::write(&blocked_downloads, b"not a directory").unwrap();
-        let unavailable_destination = PullFileDestination::new(&AppConfig {
+        let unavailable_destination = FileReceiveDestination::new(&AppConfig {
             max_backup_file_size: 0,
             large_file_destination_path: unavailable.to_str().unwrap().into(),
             ..AppConfig::default()

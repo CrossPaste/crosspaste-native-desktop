@@ -13,13 +13,17 @@ use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_crypto::SecureKeyPair;
 use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_crypto::signature::{sign_data, verify_data};
-use crosspaste_storage::paste::files::{file_push_directories, file_receive_directories};
+use crosspaste_storage::paste::files::{
+    ExternalReceiveKind, file_push_directories, file_receive_directories,
+};
 use crosspaste_storage::paste::{FileReceivePrepare, SourceIcon, SqlPasteDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::config::AppConfig;
 use crate::pairing::lock;
+use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{
     CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
 };
@@ -32,6 +36,7 @@ pub struct PushSessionManager {
     dao: Arc<SqlPasteDao>,
     paths: Arc<UserDataPathProvider>,
     identity: Arc<SecureKeyPair>,
+    destination: FileReceiveDestination,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -70,16 +75,24 @@ impl PushSessionManager {
         dao: Arc<SqlPasteDao>,
         paths: Arc<UserDataPathProvider>,
         identity: Arc<SecureKeyPair>,
+        config: &AppConfig,
     ) -> Self {
         Self {
             dao,
             paths,
             identity,
+            destination: FileReceiveDestination::new(config),
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
             interrupted: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_downloads(mut self, downloads: PathBuf) -> Self {
+        self.destination = self.destination.with_downloads(downloads);
+        self
     }
 
     pub fn prepare(&self, mut paste: PasteData) -> Result<PushPrepareResponse, Code> {
@@ -113,7 +126,11 @@ impl PushSessionManager {
         };
 
         let mut created_directories = Vec::new();
-        let files = match FilesIndex::prepare(&paste, &self.paths, &mut created_directories) {
+        let files = self
+            .destination
+            .bind(&mut paste, &self.dao, ExternalReceiveKind::Push)
+            .and_then(|()| FilesIndex::prepare(&paste, &self.paths, &mut created_directories));
+        let files = match files {
             Ok(files) => files,
             Err(error) => {
                 if !self.discard(paste.id, &created_directories) {
@@ -461,6 +478,46 @@ mod tests {
     use super::*;
     use crate::sync::test_support::Device;
 
+    use crosspaste_storage::Database;
+    use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
+    use std::fs;
+
+    fn remote_file(id: i64, name: &str) -> PasteData {
+        let files = create::files(
+            Vec::new(),
+            None,
+            vec![name.into()],
+            [(
+                name.into(),
+                FileInfoTree::File {
+                    size: 2,
+                    hash: name.into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        PasteData {
+            id,
+            app_instance_id: "phone".into(),
+            remote: true,
+            paste_type: PasteType::FILE.code,
+            hash: files.hash.clone(),
+            size: files.size,
+            paste_appear_item: Some(PasteItem::Files(files)),
+            ..PasteData::default()
+        }
+    }
+
+    fn external_config(base: &std::path::Path) -> AppConfig {
+        AppConfig {
+            max_backup_file_size: 0,
+            large_file_destination_path: base.to_str().unwrap().into(),
+            ..AppConfig::default()
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn expired_upload_releases_its_slot_and_pending_receipt_is_retryable() {
         let desktop = Device::new("desktop");
@@ -476,32 +533,9 @@ mod tests {
             dao.clone(),
             paths.clone(),
             desktop.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         );
-        let files = create::files(
-            Vec::new(),
-            None,
-            vec!["test.bin".into()],
-            [(
-                "test.bin".into(),
-                FileInfoTree::File {
-                    size: 2,
-                    hash: "file".into(),
-                },
-            )]
-            .into_iter()
-            .collect(),
-            None,
-        );
-        let paste = PasteData {
-            id: 11,
-            app_instance_id: "phone".into(),
-            remote: true,
-            paste_type: PasteType::FILE.code,
-            hash: files.hash.clone(),
-            size: files.size,
-            paste_appear_item: Some(PasteItem::Files(files)),
-            ..PasteData::default()
-        };
+        let paste = remote_file(11, "test.bin");
         let first = sessions.prepare(paste.clone()).unwrap();
         let loading = dao.get_loading_paste_data(first.paste_id).unwrap().unwrap();
         let path = &get_file_paths(loading.paste_appear_item.as_ref().unwrap(), &paths)[0];
@@ -559,5 +593,210 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                 .is_ok()
         );
         assert_eq!(dao.pull_after_id("phone").unwrap(), Some(11));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_preallocation_failure_and_expiry_release_slots_and_receipts() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let storage = tempfile::tempdir().unwrap();
+        let base = storage.path().canonicalize().unwrap();
+        let external = base.join("external");
+        fs::create_dir(&external).unwrap();
+        let paths = Arc::new(UserDataPathProvider::new(base.join("managed")));
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            paths.clone(),
+        ));
+        let sessions = PushSessionManager::new(
+            dao.clone(),
+            paths.clone(),
+            desktop.secure_store.secure_key_pair().clone(),
+            &external_config(&external),
+        );
+        // Metadata accepts this component, but the filesystem cannot preallocate it.
+        let oversized_name = remote_file(11, &"x".repeat(300));
+        assert!(matches!(
+            sessions.prepare(oversized_name),
+            Err(Code::PUSH_SESSION_REJECTED)
+        ));
+        let receives = external.join("CrossPaste");
+        assert!(fs::read_dir(&receives).unwrap().next().is_none());
+        assert!(dao.get_paste_data_list(10).unwrap().is_empty());
+        assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
+        assert_eq!(dao.reserve_pull_receipts("phone", &[11]).unwrap(), [11]);
+
+        let paste = remote_file(11, "test.bin");
+        let session = sessions.prepare(paste.clone()).unwrap();
+        let row = dao
+            .get_loading_paste_data(session.paste_id)
+            .unwrap()
+            .unwrap();
+        let [landing]: [PathBuf; 1] = file_push_directories(&row, &paths).try_into().unwrap();
+        assert!(landing.starts_with(&receives));
+        let unrelated = receives.join("keep.txt");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        tokio::time::advance(SESSION_TTL).await;
+        sessions.sweep_expired();
+        assert!(!landing.exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+        assert!(
+            dao.get_no_delete_paste_data(session.paste_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(sessions.slots.available_permits(), MAX_ACTIVE);
+        assert_eq!(dao.reserve_pull_receipts("phone", &[11]).unwrap(), [11]);
+        let retry = sessions.prepare(paste).unwrap();
+        assert_ne!(retry.paste_id, session.paste_id);
+        sessions
+            .upload_chunk(retry.paste_id, "phone", &retry.session_token, 0, b"ok")
+            .unwrap();
+        assert_eq!(dao.pull_after_id("phone").unwrap(), Some(11));
+    }
+
+    #[tokio::test]
+    async fn external_push_restart_recovers_receipts_and_recognizes_only_push_tokens() {
+        for detach in [false, true] {
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            let storage = tempfile::tempdir().unwrap();
+            let base = storage.path().canonicalize().unwrap();
+            let external = base.join("configured");
+            let downloads = base.join("Downloads");
+            let detached = base.join("detached");
+            fs::create_dir(&external).unwrap();
+            let config = external_config(&external);
+            let paths = Arc::new(UserDataPathProvider::new(base.join("managed")));
+            let database_path = base.join("receipts.db");
+            let db = Arc::new(Database::open(&database_path).unwrap());
+            SqlSyncRuntimeInfoDao::new(db.clone())
+                .insert_or_update_sync_info(
+                    &phone.sync_info_factory.create_sync_info(Vec::new()).await,
+                    None,
+                )
+                .unwrap();
+            let open_dao = |db| {
+                Arc::new(SqlPasteDao::new(
+                    desktop.app_info.clone(),
+                    db,
+                    paths.clone(),
+                ))
+            };
+            let dao = open_dao(db);
+            let identity = desktop.secure_store.secure_key_pair().clone();
+            let start = |dao| {
+                PushSessionManager::new(dao, paths.clone(), identity.clone(), &config)
+                    .with_downloads(downloads.clone())
+            };
+            let sessions = start(dao.clone());
+
+            let complete = sessions.prepare(remote_file(10, "completed.bin")).unwrap();
+            sessions
+                .upload_chunk(
+                    complete.paste_id,
+                    "phone",
+                    &complete.session_token,
+                    0,
+                    b"ok",
+                )
+                .unwrap();
+            let completed = dao
+                .get_loaded_paste_data(complete.paste_id)
+                .unwrap()
+                .unwrap();
+            let [completed_path]: [PathBuf; 1] =
+                get_file_paths(completed.paste_appear_item.as_ref().unwrap(), &paths)
+                    .try_into()
+                    .unwrap();
+            let pending = remote_file(11, "interrupted.bin");
+            let interrupted = sessions.prepare(pending.clone()).unwrap();
+            let row = dao
+                .get_loading_paste_data(interrupted.paste_id)
+                .unwrap()
+                .unwrap();
+            let [partial]: [PathBuf; 1] =
+                get_file_paths(row.paste_appear_item.as_ref().unwrap(), &paths)
+                    .try_into()
+                    .unwrap();
+            fs::write(&partial, b"no").unwrap();
+
+            let mut pull = remote_file(12, "pulled.bin");
+            assert!(matches!(
+                dao.prepare_live_file_pull(&mut pull).unwrap(),
+                FileReceivePrepare::Prepared {
+                    receipt_bound: true
+                },
+            ));
+            sessions
+                .destination
+                .bind(&mut pull, &dao, ExternalReceiveKind::Pull)
+                .unwrap();
+            let mut landing = Vec::new();
+            let index = FilesIndex::prepare(&pull, &paths, &mut landing).unwrap();
+            index.chunks[0].write(b"ok").unwrap();
+            assert!(dao.complete_file_pull(&pull, 12).unwrap());
+            // Even a signature over the right id, timestamp and peer cannot turn a pull into a push.
+            let pull_token =
+                URL_SAFE_NO_PAD.encode(sign_data(&identity.sign.secret, &token_payload(&pull)));
+
+            drop(sessions);
+            drop(dao);
+            if detach {
+                fs::rename(&external, &detached).unwrap();
+            }
+
+            let dao = open_dao(Arc::new(Database::open(&database_path).unwrap()));
+            let restarted = start(dao.clone());
+            restarted.recover_interrupted().unwrap();
+            assert!(!partial.exists());
+            assert!(
+                dao.get_no_delete_paste_data(interrupted.paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            let completed_path = if detach {
+                assert_eq!(
+                    fs::read(detached.join(partial.strip_prefix(&external).unwrap())).unwrap(),
+                    b"no"
+                );
+                detached.join(completed_path.strip_prefix(&external).unwrap())
+            } else {
+                completed_path
+            };
+            assert_eq!(fs::read(completed_path).unwrap(), b"ok");
+            for _ in 0..2 {
+                assert_eq!(
+                    restarted.complete(complete.paste_id, "phone", &complete.session_token),
+                    Ok((Vec::new(), None))
+                );
+            }
+            assert_eq!(
+                restarted.complete(pull.id, "phone", &pull_token),
+                Err(Code::NOT_FOUND_PUSH_SESSION)
+            );
+            assert_eq!(
+                restarted.complete(complete.paste_id, "phone", "invalid-token"),
+                Err(Code::NOT_FOUND_PUSH_SESSION)
+            );
+            assert_eq!(dao.reserve_pull_receipts("phone", &[11]).unwrap(), [11]);
+            let retry = restarted.prepare(pending).unwrap();
+            restarted
+                .upload_chunk(retry.paste_id, "phone", &retry.session_token, 0, b"ok")
+                .unwrap();
+            let row = dao.get_loaded_paste_data(retry.paste_id).unwrap().unwrap();
+            let [path]: [PathBuf; 1] =
+                get_file_paths(row.paste_appear_item.as_ref().unwrap(), &paths)
+                    .try_into()
+                    .unwrap();
+            assert!(path.starts_with(if detach { &downloads } else { &external }));
+            assert_eq!(fs::read(path).unwrap(), b"ok");
+            assert!(
+                dao.reserve_pull_receipts("phone", &[11])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 }

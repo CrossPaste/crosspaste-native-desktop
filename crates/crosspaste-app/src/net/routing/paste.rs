@@ -184,6 +184,7 @@ mod tests {
             store.clone(),
             paths,
             device.secure_store.secure_key_pair().clone(),
+            &crate::config::AppConfig::default(),
         ));
         paste_routing(Arc::new(PasteRouting::new(
             device.id().into(),
@@ -343,6 +344,7 @@ mod tests {
                 local.clone(),
                 paths,
                 desktop.secure_store.secure_key_pair().clone(),
+                &crate::config::AppConfig::default(),
             ));
             let server = desktop
                 .serve_routes(

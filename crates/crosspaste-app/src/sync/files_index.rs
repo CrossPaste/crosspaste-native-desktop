@@ -13,12 +13,12 @@ use crosspaste_core::paste::file_transfer_limits::{
 use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{
-    file_base_path, file_receive_directories, get_file_paths, is_external_pull_directory,
+    file_base_path, file_receive_directories, get_file_paths, is_external_receive_directory,
     safe_storage_component,
 };
 use crosspaste_storage::path::UserDataPathProvider;
 
-use crate::sync::pull_file_destination;
+use crate::sync::file_receive_destination;
 
 /// Kotlin `FilePullService.CHUNK_SIZE`.
 pub const CHUNK_SIZE: usize = 1024 * 1024;
@@ -126,8 +126,12 @@ impl FilesIndex {
         created_directories: &mut Vec<PathBuf>,
     ) -> io::Result<Self> {
         for directory in file_receive_directories(paste, paths) {
-            if is_external_pull_directory(&directory) {
-                pull_file_destination::create_directory(directory, paste.id, created_directories)?;
+            if is_external_receive_directory(&directory) {
+                file_receive_destination::create_directory(
+                    directory,
+                    paste.id,
+                    created_directories,
+                )?;
             } else {
                 ensure_directory(directory, created_directories)?;
             }
@@ -285,7 +289,7 @@ impl FilesIndex {
             // Commit the directory entries as well as the file contents before SQLite
             // publishes the paste. Sync ancestors affected by creating the landing.
             sync_directory_tree(directory)?;
-            let ancestor_count = if is_external_pull_directory(directory) {
+            let ancestor_count = if is_external_receive_directory(directory) {
                 2
             } else {
                 5
@@ -410,8 +414,8 @@ fn ensure_directory(directory: PathBuf, created_directories: &mut Vec<PathBuf>) 
 
 pub(super) fn discard_file_receive(dao: &SqlPasteDao, id: i64, directories: &[PathBuf]) -> bool {
     for directory in directories {
-        let result = if is_external_pull_directory(directory) {
-            pull_file_destination::remove_directory(directory, id)
+        let result = if is_external_receive_directory(directory) {
+            file_receive_destination::remove_directory(directory, id)
         } else {
             remove_receive_directory(directory)
         };

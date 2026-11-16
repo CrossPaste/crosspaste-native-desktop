@@ -17,8 +17,23 @@ use crate::path::{
 const OPEN_GRAPH_IMAGE: &str = "openGraphImage.png";
 const PUSH_DIRECTORY: &str = ".crosspaste-push";
 const PULL_DIRECTORY: &str = ".crosspaste-pull";
-pub const EXTERNAL_PULL_PARENT: &str = "CrossPaste";
-pub const EXTERNAL_PULL_PREFIX: &str = "receive-";
+pub const EXTERNAL_RECEIVE_PARENT: &str = "CrossPaste";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExternalReceiveKind {
+    Push,
+    Pull,
+}
+
+impl ExternalReceiveKind {
+    pub fn directory_prefix(self) -> &'static str {
+        match self {
+            Self::Push => "receive-push-",
+            // Keep recognizing paths written by the original pull receiver.
+            Self::Pull => "receive-",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum FileReceiveMode {
@@ -37,7 +52,7 @@ pub(super) fn bind_file_receive_paths(paste: &mut PasteData, mode: FileReceiveMo
     bind_receive_paths(paste, None, &directory);
 }
 
-pub(super) fn bind_external_pull_paths(paste: &mut PasteData, directory: &str) {
+pub(super) fn bind_external_receive_paths(paste: &mut PasteData, directory: &str) {
     bind_receive_paths(paste, Some(directory), "");
 }
 
@@ -64,45 +79,49 @@ fn bind_receive_paths(paste: &mut PasteData, base: Option<&str>, prefix: &str) {
 }
 
 pub fn file_push_directories(paste: &PasteData, provider: &UserDataPathProvider) -> Vec<PathBuf> {
-    receive_directories(paste, provider, &[PUSH_DIRECTORY])
+    let mut directories = receive_directories(paste, provider, &[PUSH_DIRECTORY]);
+    if let Some((directory, ExternalReceiveKind::Push)) = external_receive_directory(paste) {
+        directories.push(directory);
+    }
+    directories
 }
 
-/// Managed receive directories and any external landing recorded by a Rust file pull.
+/// Managed receive directories and any external landing recorded by a Rust file receive.
 /// Recovery also checks the on-disk ownership record before deleting external files.
 pub fn file_receive_directories(
     paste: &PasteData,
     provider: &UserDataPathProvider,
 ) -> Vec<PathBuf> {
     let mut directories = receive_directories(paste, provider, &[PUSH_DIRECTORY, PULL_DIRECTORY]);
-    directories.extend(external_pull_directory(paste));
+    directories.extend(external_receive_directory(paste).map(|(directory, _)| directory));
     directories
 }
 
-/// The generated external directory name is part of the persisted receive layout.
-pub fn is_external_pull_directory(directory: &Path) -> bool {
-    directory.is_absolute()
-        && directory
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == EXTERNAL_PULL_PARENT)
-        && directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix(EXTERNAL_PULL_PREFIX))
-            .is_some_and(|name| name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+pub fn is_external_receive_directory(directory: &Path) -> bool {
+    external_receive_kind(directory).is_some()
 }
 
-fn external_pull_directory(paste: &PasteData) -> Option<PathBuf> {
+fn external_receive_kind(directory: &Path) -> Option<ExternalReceiveKind> {
+    if !directory.is_absolute() || directory.parent()?.file_name()? != EXTERNAL_RECEIVE_PARENT {
+        return None;
+    }
+    let name = directory.file_name()?.to_str()?;
+    [ExternalReceiveKind::Push, ExternalReceiveKind::Pull]
+        .into_iter()
+        .find(|kind| {
+            name.strip_prefix(kind.directory_prefix())
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+}
+
+fn external_receive_directory(paste: &PasteData) -> Option<(PathBuf, ExternalReceiveKind)> {
     let mut directory = None;
     for (index, item) in paste.appear_items().enumerate() {
         let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
             continue;
         };
         let base = Path::new(files.base_path.as_deref()?);
-        if !is_external_pull_directory(base)
-            || directory
-                .as_deref()
-                .is_some_and(|existing| existing != base)
+        if directory.is_some_and(|existing| existing != base)
             || files.relative_path_list.iter().any(|path| {
                 let segments = stored_path_segments(path);
                 !matches!(segments.as_slice(), [slot, name]
@@ -111,9 +130,10 @@ fn external_pull_directory(paste: &PasteData) -> Option<PathBuf> {
         {
             return None;
         }
-        directory = Some(base.to_path_buf());
+        directory = Some(base);
     }
-    directory
+    let directory = directory?;
+    Some((directory.to_path_buf(), external_receive_kind(directory)?))
 }
 
 fn receive_directories(

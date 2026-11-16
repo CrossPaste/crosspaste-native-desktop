@@ -1,11 +1,12 @@
-//! Selects and owns external directories for incoming HTTP file pulls.
+//! Selects and owns external directories for incoming HTTP file transfers.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crosspaste_core::paste::{PasteData, PasteItem, properties::SYNC_TO_DOWNLOAD};
-use crosspaste_storage::paste::files::{EXTERNAL_PULL_PARENT, EXTERNAL_PULL_PREFIX};
+use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::files::{EXTERNAL_RECEIVE_PARENT, ExternalReceiveKind};
 use crosspaste_storage::path::UserDataPathProvider;
 use uuid::Uuid;
 
@@ -14,13 +15,13 @@ use crate::{config::AppConfig, paths::downloads_dir};
 const OWNER: &str = ".crosspaste-owner";
 
 #[derive(Clone)]
-pub(super) struct PullFileDestination {
+pub(super) struct FileReceiveDestination {
     max_backup_bytes: i64,
     configured: Option<PathBuf>,
     downloads: Option<PathBuf>,
 }
 
-impl PullFileDestination {
+impl FileReceiveDestination {
     pub(super) fn new(config: &AppConfig) -> Self {
         Self {
             max_backup_bytes: config.max_backup_file_size.saturating_mul(1024 * 1024),
@@ -36,10 +37,34 @@ impl PullFileDestination {
         self
     }
 
+    pub(super) fn bind(
+        &self,
+        paste: &mut PasteData,
+        dao: &SqlPasteDao,
+        kind: ExternalReceiveKind,
+    ) -> io::Result<()> {
+        if let Some(directory) = self.select(paste, dao.user_data_path_provider(), kind)?
+            && !dao
+                .bind_external_file_receive(
+                    paste,
+                    directory
+                        .to_str()
+                        .expect("external destination checked as UTF-8"),
+                )
+                .map_err(io::Error::other)?
+        {
+            return Err(io::Error::other(
+                "File receive no longer owns its loading row",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn select(
         &self,
         paste: &PasteData,
         paths: &UserDataPathProvider,
+        kind: ExternalReceiveKind,
     ) -> io::Result<Option<PathBuf>> {
         if !self.requires_external(paste) {
             return Ok(None);
@@ -49,7 +74,7 @@ impl PullFileDestination {
                 .canonicalize()
                 .and_then(|base| external_root(&base, paths))
             {
-                Ok(root) => return Ok(Some(receive_path(root))),
+                Ok(root) => return Ok(Some(receive_path(root, kind))),
                 Err(error) => tracing::warn!(path = %configured.display(), %error,
                     "Cannot use the configured file destination, trying Downloads"),
             }
@@ -59,7 +84,9 @@ impl PullFileDestination {
             .as_deref()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Downloads is unavailable"))?;
         let base = downloads_base(downloads, paths)?;
-        external_root(&base, paths).map(receive_path).map(Some)
+        external_root(&base, paths)
+            .map(|root| receive_path(root, kind))
+            .map(Some)
     }
 
     fn requires_external(&self, paste: &PasteData) -> bool {
@@ -112,7 +139,7 @@ fn downloads_base(downloads: &Path, paths: &UserDataPathProvider) -> io::Result<
 }
 
 fn external_root_path(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBuf> {
-    let root = base.join(EXTERNAL_PULL_PARENT);
+    let root = base.join(EXTERNAL_RECEIVE_PARENT);
     if paths.contains(base) || paths.contains(&root) || root.to_str().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -135,8 +162,12 @@ fn external_root(base: &Path, paths: &UserDataPathProvider) -> io::Result<PathBu
     Ok(root)
 }
 
-fn receive_path(root: PathBuf) -> PathBuf {
-    root.join(format!("{EXTERNAL_PULL_PREFIX}{}", Uuid::new_v4().simple()))
+fn receive_path(root: PathBuf, kind: ExternalReceiveKind) -> PathBuf {
+    root.join(format!(
+        "{}{}",
+        kind.directory_prefix(),
+        Uuid::new_v4().simple()
+    ))
 }
 
 fn check_directory(path: &Path) -> io::Result<()> {
@@ -242,7 +273,7 @@ mod tests {
 
     #[test]
     fn external_storage_requires_a_larger_file_item_or_the_explicit_flag() {
-        let destination = PullFileDestination::new(&AppConfig::default());
+        let destination = FileReceiveDestination::new(&AppConfig::default());
         let limit = 32 * 1024 * 1024;
         assert!(!destination.requires_external(&paste(limit - 1, None)));
         assert!(!destination.requires_external(&paste(limit, None)));
@@ -262,16 +293,16 @@ mod tests {
         fs::create_dir(&managed).unwrap();
         fs::create_dir(&downloads).unwrap();
         let paths = UserDataPathProvider::new(managed.clone());
-        let mut destination = PullFileDestination {
+        let mut destination = FileReceiveDestination {
             max_backup_bytes: 0,
             configured: Some(missing.clone()),
             downloads: Some(downloads.clone()),
         };
         let p = paste(1, None);
-        let output = downloads.join(EXTERNAL_PULL_PARENT);
+        let output = downloads.join(EXTERNAL_RECEIVE_PARENT);
         assert!(
             destination
-                .select(&p, &paths)
+                .select(&p, &paths, ExternalReceiveKind::Pull)
                 .unwrap()
                 .unwrap()
                 .starts_with(&output)
@@ -281,7 +312,7 @@ mod tests {
         destination.configured = Some(managed.clone());
         assert!(
             destination
-                .select(&p, &paths)
+                .select(&p, &paths, ExternalReceiveKind::Pull)
                 .unwrap()
                 .unwrap()
                 .starts_with(&output)
@@ -295,7 +326,7 @@ mod tests {
             destination.configured = Some(alias);
             assert!(
                 destination
-                    .select(&p, &paths)
+                    .select(&p, &paths, ExternalReceiveKind::Pull)
                     .unwrap()
                     .unwrap()
                     .starts_with(&output)
@@ -303,12 +334,12 @@ mod tests {
 
             let custom = base.join("custom");
             fs::create_dir(&custom).unwrap();
-            let linked_root = custom.join(EXTERNAL_PULL_PARENT);
+            let linked_root = custom.join(EXTERNAL_RECEIVE_PARENT);
             std::os::unix::fs::symlink(&managed, &linked_root).unwrap();
             destination.configured = Some(custom);
             assert!(
                 destination
-                    .select(&p, &paths)
+                    .select(&p, &paths, ExternalReceiveKind::Pull)
                     .unwrap()
                     .unwrap()
                     .starts_with(&output)
@@ -324,15 +355,19 @@ mod tests {
         let downloads = base.join("home/Downloads");
         let paths = UserDataPathProvider::new(base.join("managed"));
         let destination =
-            PullFileDestination::new(&AppConfig::default()).with_downloads(downloads.clone());
+            FileReceiveDestination::new(&AppConfig::default()).with_downloads(downloads.clone());
         assert!(!downloads.exists());
         let receive = destination
-            .select(&paste(1, Some(true.into())), &paths)
+            .select(
+                &paste(1, Some(true.into())),
+                &paths,
+                ExternalReceiveKind::Pull,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
             receive.parent().unwrap(),
-            downloads.join(EXTERNAL_PULL_PARENT)
+            downloads.join(EXTERNAL_RECEIVE_PARENT)
         );
         assert!(downloads.is_dir());
     }
@@ -348,10 +383,15 @@ mod tests {
         std::os::unix::fs::symlink(&managed, &alias).unwrap();
         let downloads = alias.join("missing/Downloads");
         let paths = UserDataPathProvider::new(managed.clone());
-        let destination = PullFileDestination::new(&AppConfig::default()).with_downloads(downloads);
+        let destination =
+            FileReceiveDestination::new(&AppConfig::default()).with_downloads(downloads);
         assert_eq!(
             destination
-                .select(&paste(1, Some(true.into())), &paths)
+                .select(
+                    &paste(1, Some(true.into())),
+                    &paths,
+                    ExternalReceiveKind::Pull
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -366,9 +406,9 @@ mod tests {
             .path()
             .canonicalize()
             .unwrap()
-            .join(EXTERNAL_PULL_PARENT);
+            .join(EXTERNAL_RECEIVE_PARENT);
         fs::create_dir(&root).unwrap();
-        let directory = receive_path(root);
+        let directory = receive_path(root, ExternalReceiveKind::Pull);
         let mut created = Vec::new();
         create_directory(directory.clone(), 7, &mut created).unwrap();
         let existing = directory.join("existing.bin");
