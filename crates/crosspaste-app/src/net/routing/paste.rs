@@ -863,7 +863,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
     }
 
     #[tokio::test]
-    async fn a_reused_live_id_with_new_content_lands_and_retries_share_the_receipt() {
+    async fn a_reused_live_id_with_new_content_lands_and_exact_retries_do_not_rewrite() {
         let desktop = Device::new("desktop");
         desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
         let manager = desktop.sync_manager();
@@ -878,52 +878,39 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
                 .body(Body::from(serde_json::to_vec(paste).unwrap()))
                 .unwrap()
         };
+        let send = |router: &Router, paste: &PasteData| {
+            let call = router.clone().oneshot(request(paste));
+            async move { call.await.unwrap().status() }
+        };
+        let contents = |rows: &[PasteData]| {
+            let mut items: Vec<_> = rows
+                .iter()
+                .map(|row| serde_json::to_string(&row.paste_appear_item).unwrap())
+                .collect();
+            items.sort();
+            items
+        };
         let original = text(7, "old clipboard");
         let replacement = text(7, "new clipboard");
         let router = live_routes(&desktop, manager.clone(), store.clone(), 8);
         for paste in [&original, &replacement] {
-            assert_eq!(
-                router
-                    .clone()
-                    .oneshot(request(paste))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::OK
-            );
+            assert_eq!(send(&router, paste).await, StatusCode::OK);
         }
         let before = store.get_paste_data_list(10).unwrap();
         assert_eq!(before.len(), 2);
+        // The running service recognizes an identical payload under the same ID.
         for paste in [&original, &replacement] {
-            assert!(
-                before
-                    .iter()
-                    .any(|row| row.paste_appear_item == paste.paste_appear_item)
-            );
-        }
-        // Rebuild the service to check that retry recognition is stored in SQLite.
-        let restarted = live_routes(&desktop, manager.clone(), store.clone(), 8);
-        for paste in [&original, &replacement] {
-            assert_eq!(
-                restarted
-                    .clone()
-                    .oneshot(request(paste))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::OK
-            );
+            assert_eq!(send(&router, paste).await, StatusCode::OK);
         }
         assert_eq!(store.get_paste_data_list(10).unwrap(), before);
+
+        // After a restart, as in Kotlin, a repeat lands again and retires its older copy.
+        let restarted = live_routes(&desktop, manager.clone(), store.clone(), 8);
+        assert_eq!(send(&restarted, &replacement).await, StatusCode::OK);
+        let rows = store.get_paste_data_list(10).unwrap();
+        assert_eq!(contents(&rows), contents(&before));
         let after_restart = text(7, "clipboard after restart");
-        assert_eq!(
-            restarted
-                .oneshot(request(&after_restart))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        assert_eq!(send(&restarted, &after_restart).await, StatusCode::OK);
         let rows = store.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 3);
         assert!(
@@ -935,7 +922,7 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
     }
 
     #[test]
-    fn a_completed_history_delivery_also_deduplicates_the_same_live_payload() {
+    fn a_live_copy_of_a_completed_history_delivery_replaces_it() {
         let desktop = Device::new("desktop");
         desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
         let store = dao(&desktop);
@@ -943,12 +930,16 @@ BEGIN SELECT RAISE(ABORT, 'injected delete task failure'); END;",
         bind_peer(&mut pulled, "phone");
         assert_eq!(store.reserve_pull_receipts("phone", &[7]).unwrap(), [7]);
         store.complete_pull_receipt(&pulled, true).unwrap();
+        let history = store.get_latest_loaded_paste_data().unwrap().unwrap().id;
+
+        // Kotlin does not deduplicate live deliveries by remote ID. The same-hash
+        // retirement keeps a single visible copy.
+        store.receive_live_paste(&pulled, true).unwrap();
         let rows = store.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 1);
-
-        pulled.create_time += 1;
-        store.receive_live_paste(&pulled, true).unwrap();
-        assert_eq!(store.get_paste_data_list(10).unwrap(), rows);
+        assert_ne!(rows[0].id, history);
+        assert!(store.get_delete_paste_data(history).unwrap().is_some());
+        assert_eq!(store.pull_after_id("phone").unwrap(), Some(7));
     }
 
     #[tokio::test]

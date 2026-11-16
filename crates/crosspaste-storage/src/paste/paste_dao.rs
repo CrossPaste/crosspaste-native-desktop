@@ -23,7 +23,6 @@ use crosspaste_core::paste::{
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
-use sha2::{Digest, Sha256};
 
 use super::files::{
     FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data,
@@ -227,15 +226,14 @@ VALUES (?, ?)",
         {
             return Ok(());
         }
-        if record_delivery(&tx, paste)? && keep {
-            insert_paste_data(&tx, paste, paste_state::LOADED)?;
-        }
-        settle_pull_receipt(&tx, peer, id)?;
+        store_and_settle_receipt(&tx, paste, keep)?;
         tx.commit()
     }
 
     /// ACK a live delivery only after its history and receipt commit together. A live
     /// delivery can arrive behind the cursor, which is a high-water mark for history pulls.
+    /// As in Kotlin, a live delivery is not deduplicated by its remote ID: a peer can reuse
+    /// an ID for new content, and a repeated copy retires the older same-hash row.
     pub fn receive_live_paste(&self, paste: &PasteData, keep: bool) -> Result<LivePasteReceipt> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
@@ -244,10 +242,6 @@ VALUES (?, ?)",
             None => return Ok(LivePasteReceipt::UnknownPeer),
             Some(false) => return Ok(LivePasteReceipt::ReceiveDisabled),
             Some(true) => {}
-        }
-
-        if !record_delivery(&tx, paste)? {
-            return Ok(LivePasteReceipt::Accepted { local_id: None });
         }
 
         let local_id = if keep {
@@ -1128,41 +1122,11 @@ WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
     .optional()
 }
 
-/// Remember a numbered delivery in the same transaction as its outcome. The wire
-/// representation omits receive-local timestamps and state. Hash the actual payload
-/// rather than relying on the sender's clipboard hash to identify a retry.
-fn record_delivery(conn: &Connection, paste: &PasteData) -> Result<bool> {
-    const RECENT_DELIVERY_LIMIT: i64 = 4096;
-
-    if paste.id <= 0 {
-        return Ok(true);
+fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
+    if keep {
+        insert_paste_data(conn, paste, paste_state::LOADED)?;
     }
-    // Create Rust's bounded receipt journal on first use without migrating Kotlin's schema.
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS RustPasteDeliveryReceipt (
-            sequence INTEGER PRIMARY KEY,
-            appInstanceId TEXT NOT NULL,
-            remotePasteId INTEGER NOT NULL,
-            fingerprint BLOB NOT NULL,
-            UNIQUE (appInstanceId, remotePasteId, fingerprint)
-        )",
-    )?;
-    let payload = serde_json::to_vec(paste)
-        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let fingerprint = Sha256::digest(payload);
-    let inserted = conn.execute(
-        "INSERT INTO RustPasteDeliveryReceipt(appInstanceId, remotePasteId, fingerprint)
-VALUES (?, ?, ?) ON CONFLICT(appInstanceId, remotePasteId, fingerprint) DO NOTHING",
-        params![paste.app_instance_id, paste.id, fingerprint.as_slice()],
-    )?;
-    if inserted == 0 {
-        return Ok(false);
-    }
-    conn.execute(
-        "DELETE FROM RustPasteDeliveryReceipt WHERE sequence <= ?",
-        [conn.last_insert_rowid() - RECENT_DELIVERY_LIMIT],
-    )?;
-    Ok(true)
+    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {
