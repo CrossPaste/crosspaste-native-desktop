@@ -66,6 +66,12 @@ pub fn to_color(value: &str) -> Option<i32> {
 /// and any Unicode decimal digit, as here.
 pub fn parse_hex_color(hex: &str) -> Option<i32> {
     let clean = hex.strip_prefix('#').unwrap_or(hex);
+    // A UTF-16 unit never encodes to more than three UTF-8 bytes, so a string longer than the
+    // eight units Kotlin accepts cannot match; reject it before copying it into UTF-16, which
+    // would otherwise allocate two bytes per input byte for a long paste.
+    if clean.len() > 24 {
+        return None;
+    }
     let units: Vec<u16> = clean.encode_utf16().collect();
     let pair = |range: std::ops::Range<usize>| kotlin_hex_to_int(&units[range]);
     let doubled = |index: usize| kotlin_hex_to_int(&[units[index], units[index]]);
@@ -276,14 +282,20 @@ fn parse_hue(part: &str) -> f32 {
         Some(pct) => to_float(pct).unwrap_or(0.0) / 100.0 * 360.0,
         None => to_float(s).unwrap_or(0.0),
     };
-    // Kotlin adds 360 until non-negative, which never ends for -Infinity; stop at 0 instead.
-    if !raw.is_finite() {
-        return 0.0;
-    }
     let mut value = raw;
     while value < 0.0 {
-        value += 360.0;
+        let next = value + 360.0;
+        if next == value {
+            // Kotlin adds 360 until non-negative. For a hue of -Infinity, and for a finite
+            // magnitude too large for the sum to change a `Float`, that never ends. Read the
+            // hue as 0 instead; see the divergences in docs/REWRITE.md.
+            return 0.0;
+        }
+        value = next;
     }
+    // A hue of +Infinity reaches `hslToColor` as NaN here, as it does in Kotlin (`%` of an
+    // infinity is NaN), where every `hue2rgb` comparison is false and the components become
+    // `p`.
     value % 360.0
 }
 
@@ -344,4 +356,51 @@ fn hsl_to_color(h: f32, s: f32, l: f32) -> i32 {
     let g = round_to_int(hue2rgb(h) * 255.0);
     let b = round_to_int(hue2rgb(h - 1.0 / 3.0) * 255.0);
     int_color(r, g, b, 0xFF)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_hex_color, to_color};
+
+    /// Checked against the compiled Kotlin `ColorParser` (JBR 25.0.4.1, Compose 1.12.2): an
+    /// infinite hue is `Infinity % 360`, which is NaN, so every `hue2rgb` comparison fails and
+    /// the color is black rather than hue 0.
+    #[test]
+    fn infinite_hue_is_black_like_kotlin() {
+        let nines = "9".repeat(50);
+        assert_eq!(
+            to_color(&format!("hsl({nines}, 100%, 50%)")),
+            Some(0xFF00_0000_u32 as i32)
+        );
+        assert_eq!(
+            to_color(&format!("hsl({nines}%, 100%, 50%)")),
+            Some(0xFF00_0000_u32 as i32)
+        );
+    }
+
+    /// Kotlin's wrap loop never ends for a hue of -Infinity or for a finite magnitude whose
+    /// `Float` sum with 360 is itself (about 2^33 and up). This port reads those as hue 0, as
+    /// recorded in the divergences of docs/REWRITE.md.
+    #[test]
+    fn unwrappable_negative_hues_read_as_zero() {
+        let zero = to_color("hsl(0, 50%, 50%)");
+        assert!(zero.is_some());
+        assert_eq!(to_color("hsl(-8600000000, 50%, 50%)"), zero);
+        let nines = "9".repeat(50);
+        assert_eq!(to_color(&format!("hsl(-{nines}, 50%, 50%)")), zero);
+    }
+
+    /// A hue that a `Float` can still wrap keeps Kotlin's result.
+    #[test]
+    fn wrappable_negative_hues_keep_kotlins_result() {
+        // kotlin_pasteboard_golden.json `colors`.
+        assert_eq!(to_color("hsl(-30, 50%, 25%)"), Some(-10_477_504));
+        assert_eq!(to_color("hsl(400, 10%, 90%)"), Some(-1_513_757));
+    }
+
+    #[test]
+    fn long_hex_inputs_are_rejected() {
+        assert_eq!(parse_hex_color(&"a".repeat(100_000)), None);
+        assert_eq!(parse_hex_color("#ffffff"), Some(-1));
+    }
 }

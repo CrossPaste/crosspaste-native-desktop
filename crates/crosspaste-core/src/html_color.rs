@@ -2,8 +2,14 @@
 //! HTML paste item records in its `background` extra info. Checked against
 //! `kotlin_pasteboard_golden.json` `htmlBackgrounds`.
 //!
-//! Kotlin parses with ksoup, which builds the tree with scripting off, so this parses the same
-//! way (a `<noscript>` holds markup).
+//! Kotlin parses with ksoup, whose tree builder has no scripting switch. It holds a `<noscript>`
+//! in the head as raw text, as this does with scripting on, and `Document.body()` appends an
+//! empty body when the parse made none. Two ksoup quirks remain: it parses a `<noscript>` inside
+//! `<body>` as markup, and it keeps a `<main>` or `<dialog>` inside an open `<p>` where the HTML
+//! parsing spec closes it, so a malformed document can select a different element (see the
+//! divergences in docs/REWRITE.md).
+
+use std::collections::HashSet;
 
 use ego_tree::NodeRef;
 use html5ever::driver::{self, ParseOpts};
@@ -19,17 +25,25 @@ use crate::text::{is_kotlin_whitespace, java_is_letter, kotlin_trim};
 pub fn get_background_color(html: &str) -> Option<i32> {
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts {
-            scripting_enabled: false,
+            scripting_enabled: true,
             ..Default::default()
         },
         ..Default::default()
     };
+    // html5ever's tree construction is quadratic in the nesting depth of block elements (tens
+    // of thousands of nested `<div>` take seconds), where ksoup's is not. Only a pathological
+    // pasteboard reaches that; the capture could bound the input if it matters.
     let document = driver::parse_document(HtmlTreeSink::new(Html::new_document()), opts).one(html);
     let root = document.root_element();
     // ksoup `body()`: the first `body` or `frameset` child of `html`.
     let body = element_children(*root)
         .into_iter()
-        .find(|child| matches!(tag_name(child), "body" | "frameset"))?;
+        .find(|child| matches!(tag_name(child), "body" | "frameset"));
+    let Some(body) = body else {
+        // ksoup's `Document.body()` appends an empty body to `html` when the parse made none, so
+        // the walk is the one an empty body would make: its only element ancestor is `html`.
+        return color_from_element(&root);
+    };
 
     if let Some(color) = color_from_element(&body) {
         return Some(color);
@@ -147,6 +161,7 @@ fn background_from_style(style: &str) -> Option<i32> {
 /// `!important` is dropped.
 fn parse_declarations(style: &str) -> Vec<(String, String)> {
     let mut declarations: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for declaration in split_top_level(&strip_comments(style), |c| c == ';') {
         let Some(colon) = declaration.find(':') else {
             continue;
@@ -159,10 +174,8 @@ fn parse_declarations(style: &str) -> Vec<(String, String)> {
         if property.is_empty() || value.is_empty() {
             continue;
         }
-        if !declarations
-            .iter()
-            .any(|(existing, _)| *existing == property)
-        {
+        // Kotlin's `distinctBy { it.first }` keeps the first occurrence in linear time.
+        if seen.insert(property.clone()) {
             declarations.push((property, value));
         }
     }
@@ -317,4 +330,41 @@ fn split_top_level(text: &str, is_separator: impl Fn(char) -> bool) -> Vec<Strin
     }
     flush(&mut current, &mut parts);
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_background_color;
+
+    /// ksoup holds a `<noscript>` in the head as raw text, so the markup inside it is never an
+    /// element. The second case pins `Document.body()`: ksoup appends an empty body to `html`,
+    /// whose only element ancestor is `html` itself. Both results come from running the real
+    /// Kotlin `HtmlColorUtils` on ksoup 0.2.6.
+    #[test]
+    fn noscript_content_is_raw_text() {
+        assert_eq!(
+            get_background_color(
+                "<noscript><div style=\"background-color: red\">x</div></noscript>"
+            ),
+            None
+        );
+        assert_eq!(
+            get_background_color(
+                "<html style=\"background-color: red\"><noscript><div style=\"background-color: blue\">x</div></noscript></html>",
+            ),
+            Some(-65536)
+        );
+    }
+
+    /// `parseDeclarations` keeps the first declaration of a property (kotlin_pasteboard_golden
+    /// `htmlBackgrounds`, checked against Kotlin).
+    #[test]
+    fn the_first_declaration_of_a_property_wins() {
+        assert_eq!(
+            get_background_color(
+                "<body style=\"background-color: red; background-color: blue\">x</body>"
+            ),
+            Some(-65536)
+        );
+    }
 }

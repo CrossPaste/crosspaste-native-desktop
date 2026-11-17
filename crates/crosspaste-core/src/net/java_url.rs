@@ -3,8 +3,9 @@
 //!
 //! - [`is_valid_url`]: `DesktopUrlUtils.isValidUrl`, `URI(s).toURL()` succeeding. A text paste
 //!   that passes gets a URL item next to it (`GenerateUrlPlugin`).
-//! - [`url_to_string`]: `URL(s).toString()`, the normalized form a URL item read from the
-//!   pasteboard (`application/x-java-url`) stores.
+//! - [`url_to_string`]: `URL(s).toString()`. Kotlin stores an `application/x-java-url` paste
+//!   verbatim when the transfer data is a `String` and uses this normalization only for a
+//!   `java.net.URL` object (`DesktopUrlTypePlugin`).
 //!
 //! Checked against `kotlin_pasteboard_golden.json` `urls` and `javaUrls`. Both follow the JDK
 //! sources line by line, on UTF-16 units as Java strings are indexed. Only the built-in protocol
@@ -23,9 +24,18 @@ pub fn is_valid_url(string: &str) -> bool {
     let Ok(uri) = UriParser::new(&units).parse() else {
         return false;
     };
+    if !uri.scheme {
+        return false;
+    }
     // `toURL()` requires an absolute URI, then builds `URL(null, uri.toString())`, and
-    // `uri.toString()` is the input.
-    uri.scheme && parse_url(&units).is_ok()
+    // `uri.toString()` is the input. A `url:` URI is special: `URL.of` first re-parses the
+    // spec after the prefix as a URI and fails when that does not parse (`URL.java`). The URL
+    // constructor strips the prefix itself, so this is the one rule `parse_url` does not carry.
+    if region_matches_ignore_case(&units, 0, "url:") && UriParser::new(&units[4..]).parse().is_err()
+    {
+        return false;
+    }
+    parse_url(&units).is_ok()
 }
 
 /// `URL(spec).toString()`, or `None` where the constructor throws.
@@ -322,7 +332,6 @@ impl<'a> UriParser<'a> {
         // requireServerAuthority is false.
         let skip_parse_exception = reg_chars;
         let mut q = p;
-        let mut failed = false;
         if server_chars {
             match self.parse_server(p, n, skip_parse_exception) {
                 Ok(end) => {
@@ -337,7 +346,6 @@ impl<'a> UriParser<'a> {
                     }
                 }
                 Err(()) => {
-                    failed = true;
                     q = p;
                 }
             }
@@ -346,7 +354,6 @@ impl<'a> UriParser<'a> {
             if reg_chars {
                 // A registry-based authority.
             } else {
-                let _ = failed;
                 return Err(());
             }
         }
@@ -862,10 +869,10 @@ fn parse_url_default(
         let spec_str = &spec[start..limit];
         if spec[start] == slash {
             path = Some(spec_str.to_vec());
-        } else if path.as_ref().is_some_and(|p| !p.is_empty()) {
-            // A relative path only arises with a context URL.
-            unreachable!("no context URL");
         } else {
+            // `URLStreamHandler.parseURL` also has a relative-path branch, which needs a
+            // context URL; this parser never passes one, and `path` is only ever the empty
+            // authority path above.
             let mut p = Vec::new();
             if authority.is_some() {
                 p.push(slash);
@@ -1153,4 +1160,29 @@ fn is_ipv4_literal(src: Units<'_>) -> bool {
         }
     }
     !new_octet && value < (1u64 << ((4 - current_byte) * 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_url, url_to_string};
+
+    /// `URL.of` re-parses the spec after a `url:` prefix as a URI before building the URL, so a
+    /// spec whose remainder is not a URI is invalid even though the URL constructor accepts it.
+    /// Every value here is checked against JBR 25.0.4.1.
+    #[test]
+    fn url_prefix_requires_a_parseable_inner_uri() {
+        assert!(!is_valid_url("url:http:"));
+        assert!(!is_valid_url("URL:https://"));
+        assert!(!is_valid_url("url:http:#f"));
+        assert!(!is_valid_url("url:http://a/b[c]"));
+        assert!(!is_valid_url("url:file:/x[y]"));
+        assert!(is_valid_url("url:http://example.com/u"));
+        assert!(is_valid_url("URL:https://example.com"));
+        // The URL build itself is unaffected: only `isValidUrl` re-parses.
+        assert_eq!(url_to_string("url:http:").as_deref(), Some("http:"));
+        assert_eq!(
+            url_to_string("url:http://a/b[c]").as_deref(),
+            Some("http://a/b[c]")
+        );
+    }
 }

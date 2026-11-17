@@ -83,8 +83,8 @@ fn general_category(c: char) -> GeneralCategory {
 
 /// Java `String(bytes, UTF_8)` (`String.decodeUTF8_UTF16`, JDK 25): UTF-8 with each malformed
 /// sequence replaced by U+FFFD. Java groups the bytes of a malformed sequence differently from
-/// [`String::from_utf8_lossy`]: an encoded surrogate (`ED A0 80`) is one replacement, not three,
-/// and a truncated four-byte sequence followed by a byte that cannot continue it is one.
+/// [`String::from_utf8_lossy`] only for an encoded surrogate: `ED A0 80` is one replacement
+/// here, three there. Truncated sequences and the other malformed forms agree.
 pub fn java_utf8_lossy(src: &[u8]) -> String {
     const REPL: char = '\u{FFFD}';
     let not_continuation = |b: u8| b & 0xc0 != 0x80;
