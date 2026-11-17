@@ -1368,3 +1368,216 @@ async fn lifecycle_notices_beyond_the_queue_bound_are_dropped() {
     sessions.notice(PeerNotice::Remove("peer".into()));
     assert_eq!(notices.try_recv(), Ok(PeerNotice::Remove("peer".into())));
 }
+
+mod extension_file_pull {
+    use std::fs;
+
+    use crosspaste_core::dto::pull::WsPullFileRequest;
+    use crosspaste_core::paste::paste_state;
+    use crosspaste_storage::paste::SqlPasteDao;
+    use crosspaste_storage::paste::files::get_file_paths;
+    use crosspaste_storage::path::UserDataPathProvider;
+
+    use super::*;
+    use crate::net::client_api::pull::PullClientApi;
+    use crate::net::paste_client::PasteClient;
+    use crate::net::ws::test_support::{ExtensionSession, extension_file_paste, know_extension};
+    use crate::sync::sync_manager::SyncManager;
+
+    struct Desktop {
+        extension: ExtensionSession,
+        dao: Arc<SqlPasteDao>,
+        database: Arc<crosspaste_storage::Database>,
+        manager: Arc<SyncManager>,
+        ws: WsClientConnector,
+        _pull: Arc<PastePullService>,
+        _storage: tempfile::TempDir,
+    }
+
+    /// A desktop that pulls files, and an authenticated extension session to it.
+    async fn connect() -> Desktop {
+        let extension = Device::new("extension");
+        let desktop = Device::new("desktop");
+        extension.pair(&desktop);
+        know_extension(&desktop, &extension);
+        let storage = tempfile::tempdir().unwrap();
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            Arc::new(UserDataPathProvider::new(storage.path().into())),
+        ));
+        let (manager, ws) = desktop.sync_manager_with_websocket();
+        let pull = Arc::new(
+            PastePullService::new(
+                dao.clone(),
+                PullClientApi::new(
+                    Arc::new(PasteClient::new(
+                        desktop.id().into(),
+                        desktop.secure_store.clone(),
+                    )),
+                    false,
+                ),
+                manager.clone(),
+                &crate::config::AppConfig::default(),
+            )
+            .with_ws_sessions(ws.sessions.clone()),
+        );
+        ws.attach_file_pull(&pull);
+        let listening = serve(ws_routing(ws.clone())).await;
+        manager.start();
+        wait_until(|| manager.get_sync_handler(extension.id()).is_some()).await;
+        let session = ExtensionSession::connect(listening.port, &extension, desktop.id()).await;
+        wait_until(|| ws.sessions.is_connected(extension.id())).await;
+        Desktop {
+            extension: session,
+            dao,
+            database: desktop.database.clone(),
+            manager,
+            ws,
+            _pull: pull,
+            _storage: storage,
+        }
+    }
+
+    impl Desktop {
+        fn rows(&self) -> i64 {
+            self.database
+                .connection()
+                .query_row("SELECT COUNT(*) FROM PasteDataEntity", [], |row| row.get(0))
+                .unwrap()
+        }
+
+        async fn stop(self) {
+            self.manager.stop();
+            self.ws.sessions.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn files_from_an_extension_are_pulled_whole_over_its_session() {
+        let mut desktop = connect().await;
+        // Two files past the first chunk together, so the second lands across its boundary,
+        // around an empty one.
+        let first: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..600 * 1024).map(|i| (i % 241) as u8 ^ 0x5a).collect();
+        let files: [(&str, &[u8]); 3] = [
+            ("first.bin", &first),
+            ("empty.txt", b""),
+            ("second.bin", &second),
+        ];
+        let paste = extension_file_paste("extension", &files);
+        let item_hash = paste.paste_appear_item.as_ref().unwrap().hash().to_owned();
+        desktop.extension.push(&paste).await;
+
+        for (name, content) in files {
+            let request = desktop
+                .extension
+                .answer(|_| (message_type::FILE_PULL_RESPONSE, content.to_vec()))
+                .await;
+            // Kotlin `pullFilesViaWs`: by the item's hash and the file's name only.
+            assert_eq!(
+                request,
+                WsPullFileRequest::Whole {
+                    id: 0,
+                    hash: item_hash.clone(),
+                    file_name: name.into(),
+                    relative_path: None,
+                }
+            );
+        }
+
+        wait_until(|| {
+            desktop
+                .dao
+                .get_paste_data_list(10)
+                .unwrap()
+                .first()
+                .is_some_and(|row| row.paste_state == paste_state::LOADED)
+        })
+        .await;
+        let row = desktop.dao.get_paste_data_list(10).unwrap().remove(0);
+        let paths = get_file_paths(
+            row.paste_appear_item.as_ref().unwrap(),
+            desktop.dao.user_data_path_provider(),
+        );
+        let landed: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+        assert!(landed == [first.clone(), Vec::new(), second.clone()]);
+        assert_eq!(
+            desktop.dao.pull_after_id("extension").unwrap(),
+            Some(paste.id)
+        );
+        desktop.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_or_refused_file_discards_the_receive() {
+        let mut desktop = connect().await;
+        let paste = extension_file_paste("extension", &[("notes.txt", b"hello")]);
+
+        desktop.extension.push(&paste).await;
+        desktop
+            .extension
+            .answer(|_| (message_type::FILE_PULL_RESPONSE, b"HELLO".to_vec()))
+            .await;
+        wait_until(|| desktop.rows() == 0).await;
+
+        // Released for a retry of the same notice, which the extension refuses this time.
+        desktop.extension.push(&paste).await;
+        desktop
+            .extension
+            .answer(|_| (message_type::ERROR, b"Blob not found".to_vec()))
+            .await;
+        wait_until(|| desktop.rows() == 0).await;
+        desktop.extension.heartbeat().await;
+        desktop.stop().await;
+    }
+
+    /// Only a `file_pull_response` completes the request, whatever another reply carries.
+    #[tokio::test]
+    async fn an_error_reply_fails_the_pull_even_with_the_right_bytes() {
+        let mut desktop = connect().await;
+        let paste = extension_file_paste("extension", &[("notes.txt", b"hello")]);
+        desktop.extension.push(&paste).await;
+        desktop
+            .extension
+            .answer(|_| (message_type::ERROR, b"hello".to_vec()))
+            .await;
+        wait_until(|| desktop.rows() == 0).await;
+        desktop.extension.heartbeat().await;
+        assert!(desktop.dao.get_paste_data_list(10).unwrap().is_empty());
+        desktop.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_too_large_for_one_frame_is_not_requested() {
+        let mut desktop = connect().await;
+        let large = vec![0; FRAME_LIMIT + 1];
+        let paste = extension_file_paste("extension", &[("large.bin", &large)]);
+        desktop.extension.push(&paste).await;
+        // The next message is the heartbeat's answer, not a file request.
+        desktop.extension.heartbeat().await;
+        assert_eq!(desktop.rows(), 0);
+        desktop.stop().await;
+    }
+
+    #[tokio::test]
+    async fn file_requests_to_the_desktop_are_answered_with_an_error() {
+        let mut desktop = connect().await;
+        let mut header = WsEnvelopeHeader::new(message_type::FILE_PULL_REQUEST);
+        header.request_id = Some("pull".into());
+        let request = WsPullFileRequest::Whole {
+            id: 1,
+            hash: String::new(),
+            file_name: "notes.txt".into(),
+            relative_path: None,
+        };
+        desktop
+            .extension
+            .send(header, serde_json::to_vec(&request).unwrap())
+            .await;
+        let (reply, _) = desktop.extension.next().await;
+        assert_eq!(reply.kind, message_type::ERROR);
+        assert_eq!(reply.request_id.as_deref(), Some("pull"));
+        desktop.stop().await;
+    }
+}

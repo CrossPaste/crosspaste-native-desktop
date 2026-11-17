@@ -1,4 +1,5 @@
-//! Authenticated Kotlin WebSocket connections and non-file clipboard delivery.
+//! Authenticated Kotlin WebSocket connections, clipboard delivery, and file pulls from
+//! browser extensions.
 
 mod authentication;
 mod delivery;
@@ -6,13 +7,15 @@ mod frames;
 mod session_manager;
 
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use session_manager::{PeerNotice, SessionChange, WsSessionManager};
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -35,6 +38,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::net::HostAndPort;
 use crate::secure::SecureStore;
+use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_receive::bind_peer;
 use crate::sync::paste_sync_service::PasteSyncService;
 use crosspaste_core::exception::StandardErrorCode as Code;
@@ -114,6 +118,9 @@ pub struct WsClientConnector {
     secure_store: Arc<SecureStore>,
     sessions: Arc<WsSessionManager>,
     paste_sync: Option<Arc<PasteSyncService>>,
+    /// Set once the pull service exists, which is built after the connector. Weak, as the
+    /// pull service reaches the connector through the sync manager.
+    file_pull: Arc<OnceLock<Weak<PastePullService>>>,
 }
 
 impl WsClientConnector {
@@ -127,7 +134,13 @@ impl WsClientConnector {
             secure_store,
             sessions,
             paste_sync: None,
+            file_pull: Arc::default(),
         }
+    }
+
+    /// Lets the sessions take file pastes from extensions, pulling the files back over them.
+    pub fn attach_file_pull(&self, file_pull: &Arc<PastePullService>) {
+        let _ = self.file_pull.set(Arc::downgrade(file_pull));
     }
 
     pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {
@@ -527,7 +540,18 @@ impl WsClientConnector {
                 tracing::info!(peer, "WS notify remove");
                 self.sessions.notice(PeerNotice::Remove(peer.to_owned()));
             }
-            message_type::PASTE_PUSH_ACK | message_type::ERROR => pending.complete(header, payload),
+            message_type::PASTE_PUSH_ACK
+            | message_type::FILE_PULL_RESPONSE
+            | message_type::ERROR => pending.complete(header, payload),
+            message_type::FILE_PULL_REQUEST => {
+                // Kotlin serves these to an extension it pushed files to; Rust does not
+                // push files to extensions yet. Answer, so the requester need not time out.
+                tracing::debug!(peer, "Unsupported WebSocket file pull request");
+                let request_id = header.request_id?;
+                let mut reply = WsEnvelopeHeader::new(message_type::ERROR);
+                reply.request_id = Some(request_id);
+                return Some((reply, b"File pull is not supported".to_vec()));
+            }
             message_type::PASTE_PUSH => {
                 let result = self.receive_paste(auth, peer, &header, payload).await;
                 if let Some(request_id) = header.request_id {
@@ -558,7 +582,9 @@ impl WsClientConnector {
         header: &WsEnvelopeHeader,
         payload: Vec<u8>,
     ) -> std::result::Result<(), Code> {
-        let sync = self.paste_sync.as_ref().ok_or(Code::NOT_FOUND_API)?;
+        if self.paste_sync.is_none() && self.file_pull.get().is_none() {
+            return Err(Code::NOT_FOUND_API);
+        }
         let mut paste = tokio::task::spawn_blocking({
             let encrypted = header.encrypted;
             let processor = auth.shared_processor();
@@ -577,8 +603,16 @@ impl WsClientConnector {
         .map_err(|_| Code::SYNC_PASTE_ERROR)??;
         bind_peer(&mut paste, peer);
         if paste.is_file_type() {
-            return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+            // Kotlin `releaseRemotePasteData` claims the receive and schedules the pull, then
+            // acknowledges; the files follow over this session.
+            let file_pull = self
+                .file_pull
+                .get()
+                .and_then(Weak::upgrade)
+                .ok_or(Code::SYNC_PASTE_NOT_FOUND_RESOURCE)?;
+            return file_pull.receive_live_file(paste).await;
         }
+        let sync = self.paste_sync.as_ref().ok_or(Code::NOT_FOUND_API)?;
         sync.receive_live(
             paste,
             header.relay_seen.iter().flatten().map(String::as_str),
