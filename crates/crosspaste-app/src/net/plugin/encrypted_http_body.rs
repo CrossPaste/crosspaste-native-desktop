@@ -192,6 +192,14 @@ mod tests {
         SecureMessageProcessor::new(&ours.crypt.secret, &theirs.crypt.public)
     }
 
+    /// Makes a one-block message (`IV ‖ ciphertext` of `plaintext_len` < 16 bytes) decrypt with
+    /// a final padding byte of 0, which PKCS#7 never accepts. In CBC the IV is XORed into the
+    /// first block's plaintext, so flipping the IV's last byte by the padding value zeroes it.
+    fn break_padding(message: &mut [u8], plaintext_len: usize) {
+        assert!(plaintext_len < 16 && message.len() == 32);
+        message[15] ^= (16 - plaintext_len) as u8;
+    }
+
     fn decode_in_pieces(
         processor: &SecureMessageProcessor,
         body: &[u8],
@@ -324,10 +332,19 @@ mod tests {
             );
         }
 
-        let other_key = encrypt_records(&self::processor(), b"hello");
+        // A record whose padding cannot be valid, whatever the key.
+        let mut tampered = body.clone();
+        break_padding(&mut tampered[RECORD_LENGTH_SIZE..], b"hello".len());
         assert_eq!(
-            decode_in_pieces(&processor, &other_key, 64),
+            decode_in_pieces(&processor, &tampered, 64),
             Err(EncryptedBodyError::Decrypt)
+        );
+        // CBC has no integrity check: another key's record usually fails its padding, but about
+        // 1 in 256 decrypts to garbage. Either way it never yields the plaintext.
+        let other_key = encrypt_records(&self::processor(), b"hello");
+        assert_ne!(
+            decode_in_pieces(&processor, &other_key, 64),
+            Ok(b"hello".to_vec())
         );
     }
 
@@ -339,9 +356,16 @@ mod tests {
             decrypt_json_response(&processor, &encrypted).unwrap(),
             br#"{"a":1}"#
         );
+        let mut tampered = encrypted.clone();
+        break_padding(&mut tampered, br#"{"a":1}"#.len());
         assert_eq!(
-            decrypt_json_response(&self::processor(), &encrypted),
+            decrypt_json_response(&processor, &tampered),
             Err(EncryptedBodyError::Decrypt)
+        );
+        // Another key usually fails the padding check; it never yields the plaintext.
+        assert_ne!(
+            decrypt_json_response(&self::processor(), &encrypted),
+            Ok(br#"{"a":1}"#.to_vec())
         );
     }
 
