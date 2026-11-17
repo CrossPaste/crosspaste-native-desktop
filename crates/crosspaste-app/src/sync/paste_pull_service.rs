@@ -990,6 +990,89 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         );
     }
 
+    fn hashed_text(owner: &str, id: i64, value: &str) -> PasteData {
+        let item = create::text(Vec::new(), value.into(), None);
+        PasteData {
+            id,
+            app_instance_id: owner.into(),
+            hash: item.hash.clone(),
+            size: item.size,
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: Some(PasteItem::Text(item)),
+            ..PasteData::default()
+        }
+    }
+
+    /// Kotlin `releaseRemoteNonFilePaste` runs `markDeleteSameHash` for history pulls too.
+    #[tokio::test]
+    async fn history_pull_keeps_only_the_newest_copy_of_repeated_content() {
+        let desktop = Device::new("desktop");
+        for peer in ["phone", "tablet"] {
+            desktop.know_as(peer, 1, Vec::new(), sync_state::CONNECTED, Some(LOOPBACK));
+        }
+        let dao = paste_dao(&desktop, desktop.database.clone());
+        dao.receive_live_paste(
+            &PasteData {
+                remote: true,
+                ..hashed_text("tablet", 3, "shared")
+            },
+            true,
+        )
+        .unwrap();
+        let tablet_copy = dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
+
+        receive_batch(
+            &dao,
+            "phone",
+            // In remote-ID order, as the pull sorts the batch.
+            vec![
+                hashed_text("phone", 5, "shared"),
+                hashed_text("phone", 6, "other"),
+                hashed_text("phone", 7, "shared"),
+            ],
+            i64::MAX,
+        )
+        .unwrap();
+
+        let rows = dao.get_paste_data_list(10).unwrap();
+        let shown: Vec<_> = rows
+            .iter()
+            .map(|row| (row.app_instance_id.as_str(), row.hash.as_str()))
+            .collect();
+        let hash = |value: &str| hashed_text("", 0, value).hash;
+        // The copy from ID 7 is written last, so it is the one that survives.
+        assert_eq!(
+            shown,
+            [
+                ("phone", hash("shared").as_str()),
+                ("phone", hash("other").as_str())
+            ]
+        );
+        assert!(dao.get_delete_paste_data(tablet_copy).unwrap().is_some());
+        let retired: i64 = desktop
+            .database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteDataEntity WHERE pasteState = -1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retired, 2);
+        let delete_tasks: i64 = desktop
+            .database
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteTaskEntity WHERE pasteDataId IN
+                    (SELECT id FROM PasteDataEntity WHERE pasteState = -1)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(delete_tasks, 2);
+        assert_eq!(dao.pull_after_id("phone").unwrap(), Some(7));
+    }
+
     #[tokio::test]
     async fn invalid_and_oversized_non_file_records_settle_without_history_rows() {
         let desktop = Device::new("desktop");
