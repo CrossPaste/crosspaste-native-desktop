@@ -6,6 +6,10 @@ A native rewrite of [CrossPaste Desktop](https://github.com/CrossPaste/crosspast
 
 Early exploration. Not usable yet.
 
+## First release scope
+
+The first release targets desktop and mobile clients on pairing protocol v3. The browser extension's production build still uses pairing v2, so it is out of scope until it ships v3; peers already paired with the Kotlin desktop keep their trust, and the extension's whole-file receive path remains implemented for those peers and future v3 builds.
+
 ## Run
 
 There is no UI yet. Start the headless service (logs go to stderr; set `RUST_LOG` to change the level):
