@@ -223,9 +223,8 @@ mod tests {
         assert_eq!(decode_in_pieces(&processor, &[], 1).unwrap(), b"");
     }
 
-    /// Bodies the Kotlin `EncryptResponse` hook produced, one record per piece (see "Golden
-    /// fixtures" in docs/REWRITE.md). The server is the crypto fixture's key pair `a`, the client
-    /// `b`.
+    /// Bodies the Kotlin `EncryptResponse` hook produced (see "Golden fixtures" in
+    /// docs/REWRITE.md). The server is the crypto fixture's key pair `a`, the client `b`.
     #[test]
     fn binary_records_match_kotlin() {
         use base64::{Engine, engine::general_purpose::STANDARD};
@@ -233,6 +232,10 @@ mod tests {
 
         let vectors: Value =
             serde_json::from_str(include_str!("kotlin_binary_records_golden.json")).unwrap();
+        assert_eq!(
+            (&vectors["server"], &vectors["client"]),
+            (&"a".into(), &"b".into())
+        );
         let keys: Value = serde_json::from_str(include_str!(
             "../../../../crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json"
         ))
@@ -246,11 +249,11 @@ mod tests {
         let base64 = |value: &Value| STANDARD.decode(value.as_str().unwrap()).unwrap();
 
         let cases = vectors["cases"].as_array().unwrap();
-        assert_eq!(cases.len(), 4);
+        assert_eq!(cases.len(), 5);
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let body = base64(&case["body"]);
-            let pieces: Vec<Vec<u8>> = case["records"]
+            let writes: Vec<Vec<u8>> = case["writes"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -261,12 +264,11 @@ mod tests {
             for split in [1, 7, body.len().max(1)] {
                 assert_eq!(
                     decode_in_pieces(&client, &body, split).unwrap(),
-                    pieces.concat(),
+                    writes.concat(),
                     "{name} in pieces of {split}"
                 );
             }
 
-            // Framing Kotlin's record payloads the Rust way gives Kotlin's body byte for byte.
             let mut payloads = Vec::new();
             let mut rest = body.as_slice();
             while let Some((length, tail)) = rest.split_first_chunk::<RECORD_LENGTH_SIZE>() {
@@ -275,14 +277,19 @@ mod tests {
                 rest = tail;
             }
             assert!(rest.is_empty(), "{name}: trailing bytes");
-            assert_eq!(payloads.len(), pieces.len(), "{name}: one record per piece");
-            let framed: Vec<u8> = pieces
+            if name == "split" {
+                assert!(payloads.len() > 1, "Kotlin split one write into records");
+            } else {
+                assert_eq!(payloads.len(), writes.len(), "{name}: one record per write");
+            }
+
+            // Framing each of Kotlin's records the Rust way gives Kotlin's body byte for byte.
+            let framed: Vec<u8> = payloads
                 .iter()
-                .zip(&payloads)
-                .flat_map(|(piece, payload)| {
-                    assert_eq!(&client.decrypt(payload).unwrap(), piece, "{name}");
-                    frame_records(piece, |chunk| {
-                        assert_eq!(chunk, piece.as_slice());
+                .flat_map(|payload| {
+                    let plaintext = client.decrypt(payload).unwrap();
+                    frame_records(&plaintext, |chunk| {
+                        assert_eq!(chunk, plaintext.as_slice());
                         payload.to_vec()
                     })
                 })

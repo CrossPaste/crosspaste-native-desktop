@@ -674,9 +674,13 @@ class ScratchRustFixtureGenTest {
     /**
      * Binary responses encrypted by the production `EncryptResponse` hook, as `/pull/file` sends
      * them: records of `length (BE i32) ‖ IV ‖ ciphertext`. The server is key pair `a` of the
-     * crypto fixture and the client `b`. Each piece is written and flushed on its own, with a
-     * pause, so the hook seals it as one record (the hook's records follow its reads; the generator
-     * checks the split it got).
+     * crypto fixture and the client `b`.
+     *
+     * The hook seals whatever one read of its channel returns, so record boundaries follow the
+     * writer's flushes and Ktor's channel buffer, not `ENCRYPT_CHUNK_SIZE`. Small writes are
+     * flushed one at a time with a pause, so each becomes one record; the pause makes this timing
+     * dependent, so the generator checks the split it got. The `split` case writes 20 KiB at once,
+     * which the channel buffer cuts into several records (8 KiB of plaintext each with Ktor 3).
      */
     @Test
     fun generateBinaryRecords() =
@@ -698,6 +702,7 @@ class ScratchRustFixtureGenTest {
                     "single" to listOf(bytes(17, 3)),
                     "blockAligned" to listOf(bytes(16, 5), bytes(32, 7)),
                     "several" to listOf(bytes(1, 9), bytes(1000, 19), "加密 record".encodeToByteArray(), bytes(15, 11)),
+                    "split" to listOf(bytes(20 * 1024, 23)),
                 )
             val bodies = mutableMapOf<String, ByteArray>()
             testApplication {
@@ -738,10 +743,14 @@ class ScratchRustFixtureGenTest {
                             buffer.position(buffer.position() + length)
                             records++
                         }
-                        check(records == pieces.size) { "$name: ${pieces.size} pieces became $records records" }
+                        if (name == "split") {
+                            check(records > 1) { "$name: one write stayed one record" }
+                        } else {
+                            check(records == pieces.size) { "$name: ${pieces.size} writes became $records records" }
+                        }
                         add(buildJsonObject {
                             put("name", name)
-                            put("records", buildJsonArray { pieces.forEach { add(JsonPrimitive(codecs.base64Encode(it))) } })
+                            put("writes", buildJsonArray { pieces.forEach { add(JsonPrimitive(codecs.base64Encode(it))) } })
                             put("body", codecs.base64Encode(body))
                         })
                     }
