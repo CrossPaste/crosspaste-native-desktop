@@ -207,7 +207,8 @@ VALUES (?, ?)",
     }
 
     /// Finishes a reserved pull receipt. A policy discard settles the ID without a history
-    /// row. Otherwise the row insert and receipt settlement commit together.
+    /// row. Otherwise the row insert, the retirement of older same-hash rows, and the
+    /// receipt settlement commit together.
     pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<()> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
@@ -1141,9 +1142,12 @@ WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
     .optional()
 }
 
+/// Kotlin `releaseRemoteNonFilePaste`: a kept history paste retires older same-hash rows,
+/// as a live delivery does.
 fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
     if keep {
-        insert_paste_data(conn, paste, paste_state::LOADED)?;
+        let local_id = insert_paste_data(conn, paste, paste_state::LOADED)?;
+        retire_same_hash(conn, paste, local_id)?;
     }
     settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
 }
