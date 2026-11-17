@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,8 +37,12 @@ pub(super) enum FileSource {
         address: HostAndPort,
     },
     /// Kotlin `pullFilesViaWs`: whole files over the peer's WebSocket session, for browser
-    /// extensions, which have no HTTP server.
-    WebSocket(Arc<WsSessionManager>),
+    /// extensions, which have no HTTP server. `files` are resolved by [`whole_files`] from
+    /// the paste as the sender described it, before the receive binds and renames anything.
+    WebSocket {
+        sessions: Arc<WsSessionManager>,
+        files: Vec<WholeFile>,
+    },
 }
 
 /// One file requested whole, with what its bytes must match.
@@ -61,9 +65,11 @@ pub(super) fn whole_files(paste: &PasteData) -> Result<Vec<WholeFile>, &'static 
             return Err("file item has no hash");
         }
         for path in &item.relative_path_list {
-            let name = Path::new(path)
-                .file_name()
-                .and_then(|name| name.to_str())
+            // Both separators, as in `validate_file_transfer_metadata` and the receive binding.
+            let name = path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
                 .ok_or("file has no name")?;
             let Some(FileInfoTree::File { size, hash }) = item.file_info_tree_map.get(name) else {
                 return Err("only single files can be pulled whole");
@@ -211,19 +217,6 @@ impl FilePullService {
         } = claimed;
         let peer = paste.app_instance_id.clone();
         landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
-        // Requested by the sender's names, before binding renames the landing files.
-        let whole = match source {
-            FileSource::Http { .. } => Vec::new(),
-            FileSource::WebSocket(_) => match whole_files(&paste) {
-                Ok(files) => files,
-                Err(error) => {
-                    tokio::task::spawn_blocking(move || landing.discard())
-                        .await
-                        .map_err(describe)?;
-                    return Err(error.to_owned());
-                }
-            },
-        };
         let destination = self.destination.clone();
         let download = tokio::task::spawn_blocking(move || {
             let dao = &landing.cleanup.dao;
@@ -253,8 +246,8 @@ impl FilePullService {
             FileSource::Http { client, address } => {
                 pull_chunks(client, address, &peer, remote_id, download).await?
             }
-            FileSource::WebSocket(sessions) => {
-                pull_whole_files(sessions, &peer, whole, download).await?
+            FileSource::WebSocket { sessions, files } => {
+                pull_whole_files(sessions, &peer, files, download).await?
             }
         };
         tokio::task::spawn_blocking(move || {
@@ -348,7 +341,7 @@ async fn pull_chunks(
 async fn pull_whole_files(
     sessions: &WsSessionManager,
     peer: &str,
-    files: Vec<WholeFile>,
+    files: &[WholeFile],
     mut download: Download,
 ) -> Result<Download, String> {
     let mut offset = 0;
@@ -472,4 +465,45 @@ impl PullCleanup {
 
 fn describe(error: impl Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::paste::{PasteType, create};
+
+    use super::*;
+
+    #[test]
+    fn whole_file_names_split_on_either_separator() {
+        let tree = |name: &str| {
+            (
+                name.into(),
+                FileInfoTree::File {
+                    size: 1,
+                    hash: "h".into(),
+                },
+            )
+        };
+        let item = create::files(
+            Vec::new(),
+            None,
+            vec!["dir/a.txt".into(), "dir\\b.txt".into()],
+            [tree("a.txt"), tree("b.txt")].into_iter().collect(),
+            None,
+        );
+        let paste = PasteData {
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(item)),
+            ..PasteData::default()
+        };
+        let names: Vec<_> = whole_files(&paste)
+            .unwrap()
+            .into_iter()
+            .map(|file| match file.request {
+                WsPullFileRequest::Whole { file_name, .. } => file_name,
+                WsPullFileRequest::Chunk { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+    }
 }

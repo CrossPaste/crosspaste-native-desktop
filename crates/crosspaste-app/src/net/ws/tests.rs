@@ -1456,7 +1456,15 @@ mod extension_file_pull {
     #[tokio::test]
     async fn files_from_an_extension_are_pulled_whole_over_its_session() {
         let mut desktop = connect().await;
-        let files: [(&str, &[u8]); 2] = [("notes.txt", b"hello"), ("empty.txt", b"")];
+        // Two files past the first chunk together, so the second lands across its boundary,
+        // around an empty one.
+        let first: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
+        let second: Vec<u8> = (0..600 * 1024).map(|i| (i % 241) as u8 ^ 0x5a).collect();
+        let files: [(&str, &[u8]); 3] = [
+            ("first.bin", &first),
+            ("empty.txt", b""),
+            ("second.bin", &second),
+        ];
         let paste = extension_file_paste("extension", &files);
         let item_hash = paste.paste_appear_item.as_ref().unwrap().hash().to_owned();
         desktop.extension.push(&paste).await;
@@ -1493,7 +1501,7 @@ mod extension_file_pull {
             desktop.dao.user_data_path_provider(),
         );
         let landed: Vec<_> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
-        assert_eq!(landed, [b"hello".to_vec(), Vec::new()]);
+        assert!(landed == [first.clone(), Vec::new(), second.clone()]);
         assert_eq!(
             desktop.dao.pull_after_id("extension").unwrap(),
             Some(paste.id)
@@ -1521,6 +1529,22 @@ mod extension_file_pull {
             .await;
         wait_until(|| desktop.rows() == 0).await;
         desktop.extension.heartbeat().await;
+        desktop.stop().await;
+    }
+
+    /// Only a `file_pull_response` completes the request, whatever another reply carries.
+    #[tokio::test]
+    async fn an_error_reply_fails_the_pull_even_with_the_right_bytes() {
+        let mut desktop = connect().await;
+        let paste = extension_file_paste("extension", &[("notes.txt", b"hello")]);
+        desktop.extension.push(&paste).await;
+        desktop
+            .extension
+            .answer(|_| (message_type::ERROR, b"hello".to_vec()))
+            .await;
+        wait_until(|| desktop.rows() == 0).await;
+        desktop.extension.heartbeat().await;
+        assert!(desktop.dao.get_paste_data_list(10).unwrap().is_empty());
         desktop.stop().await;
     }
 

@@ -123,11 +123,11 @@ impl PastePullService {
                 tracing::warn!(%peer, remote_id, "Live file pull has no WebSocket session");
                 return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
             };
-            if let Err(error) = whole_files(&paste) {
+            let files = whole_files(&paste).map_err(|error| {
                 tracing::warn!(%peer, remote_id, error, "Extension files cannot be pulled whole");
-                return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
-            }
-            FileSource::WebSocket(sessions)
+                Code::SYNC_PASTE_NOT_FOUND_RESOURCE
+            })?;
+            FileSource::WebSocket { sessions, files }
         } else {
             let (Some(host), Some(port)) = (
                 info.connect_host_address.filter(|host| !host.is_empty()),
