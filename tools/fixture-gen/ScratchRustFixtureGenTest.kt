@@ -117,6 +117,7 @@ import io.ktor.server.testing.testApplication
 import io.ktor.utils.io.writeFully
 import java.nio.ByteBuffer
 import okio.Path.Companion.toOkioPath
+import com.crosspaste.utils.getFileUtils
 import app.cash.sqldelight.db.QueryResult
 import java.nio.file.Files
 import java.io.File
@@ -1011,6 +1012,37 @@ class ScratchRustFixtureGenTest {
      * the sealed interface): `{name, input, output}`, where `output` re-encodes the decoded
      * `input`.
      */
+    /**
+     * File content hashes from the desktop `FileUtils.getFileHash` (streaming MurmurHash3 over
+     * reads of `fileBufferSize`, 80 KiB). Each file holds `bytes(size, seed)`. The sizes cover an
+     * empty file, the 16-byte block edges, and the read buffer's edges.
+     */
+    @Test
+    fun generateFileHashes() {
+        val out = System.getenv("CROSSPASTE_FILE_HASH_FIXTURE_OUT") ?: return
+        val fileUtils = getFileUtils()
+        val dir = Files.createTempDirectory("crosspaste-file-hash")
+        val buffer = fileUtils.fileBufferSize
+        val sizes = listOf(0, 1, 15, 16, 17, 31, 32, 33, buffer - 1, buffer, buffer + 1, 2 * buffer + 17, 1_000_003)
+        val cases = buildJsonArray {
+            sizes.forEachIndexed { index, size ->
+                val seed = 29 + index
+                val file = dir.resolve("file-$size")
+                Files.write(file, bytes(size, seed))
+                add(buildJsonObject {
+                    put("size", size)
+                    put("seed", seed)
+                    put("hash", fileUtils.getFileHash(file.toOkioPath()))
+                })
+            }
+        }
+        val root = buildJsonObject {
+            put("fileBufferSize", buffer)
+            put("cases", cases)
+        }
+        File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), root) + "\n")
+    }
+
     @Test
     fun generateTask() {
         val out = System.getenv("CROSSPASTE_TASK_FIXTURE_OUT") ?: return

@@ -2,11 +2,18 @@
 
 pub mod murmur3;
 
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 /// Seed of the CrossPaste content hash (`CROSS_PASTE_SEED`).
 pub const CROSSPASTE_SEED: u32 = 13_043_025;
+
+/// Kotlin desktop `FileUtils.fileBufferSize`: how much of a file one read takes.
+const FILE_BUFFER_SIZE: usize = 8192 * 10;
 
 pub fn base64_encode(bytes: &[u8]) -> String {
     STANDARD.encode(bytes)
@@ -23,6 +30,33 @@ pub fn hash(bytes: &[u8]) -> String {
         return String::new();
     }
     let (h1, h2) = murmur3::hash128_x64(bytes, CROSSPASTE_SEED);
+    hex128(h1, h2)
+}
+
+/// Kotlin `FileUtils.getFileHash` (`CodecsUtils.hash(path)`): the content hash of a file, read
+/// in pieces. Unlike [`hash`], an empty file hashes to its MurmurHash3, not the empty string.
+pub fn hash_file(path: &Path) -> io::Result<String> {
+    hash_reader(File::open(path)?)
+}
+
+/// [`hash_file`] of whatever `reader` yields.
+pub fn hash_reader(mut reader: impl Read) -> io::Result<String> {
+    let mut streaming = murmur3::StreamingMurmurHash3::new(CROSSPASTE_SEED);
+    let mut buffer = vec![0; FILE_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => streaming.update(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (h1, h2) = streaming.finish();
+    Ok(hex128(h1, h2))
+}
+
+/// Kotlin `appendHex(h1)` then `appendHex(h2)`: each half's bytes little-endian, lowercase.
+fn hex128(h1: u64, h2: u64) -> String {
     let mut out = String::with_capacity(32);
     for byte in h1.to_le_bytes().iter().chain(h2.to_le_bytes().iter()) {
         out.push_str(&format!("{byte:02x}"));
