@@ -15,9 +15,10 @@ use crate::config::AppConfig;
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
+use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
 use crate::striped_mutex::StripedMutex;
-use crate::sync::file_pull_service::FilePullService;
+use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::validate_file_transfer_metadata;
 use crate::sync::paste_receive::{PasteDisposition, classify, non_file_limit_bytes};
@@ -36,6 +37,9 @@ pub struct PastePullService {
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
+    /// The sessions extensions' files are pulled over. Without them, extensions' file
+    /// pastes are refused.
+    ws_sessions: Option<Arc<WsSessionManager>>,
     live_downloads: Mutex<Option<JoinSet<()>>>,
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
@@ -61,9 +65,15 @@ impl PastePullService {
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
+            ws_sessions: None,
             live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
         }
+    }
+
+    pub fn with_ws_sessions(mut self, sessions: Arc<WsSessionManager>) -> Self {
+        self.ws_sessions = Some(sessions);
+        self
     }
 
     pub async fn receive_live_file(&self, paste: PasteData) -> Result<(), StandardErrorCode> {
@@ -89,9 +99,6 @@ impl PastePullService {
             .sync_manager
             .get_sync_handler(&peer)
             .ok_or(Code::NOT_FOUND_APP_INSTANCE_ID)?;
-        if handler.current_sync_runtime_info().platform.is_extension() {
-            return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
-        }
         let slot = self
             .live_slots
             .clone()
@@ -101,18 +108,39 @@ impl PastePullService {
         if !info.allow_receive {
             return Err(Code::SYNC_NOT_ALLOW_RECEIVE_BY_USER);
         }
-        let (Some(host), Some(port)) = (
-            info.connect_host_address.filter(|host| !host.is_empty()),
-            u16::try_from(info.port).ok().filter(|&port| port != 0),
-        ) else {
-            tracing::warn!(%peer, remote_id, "Live file pull has no usable peer endpoint");
-            return Err(Code::SYNC_PASTE_ERROR);
-        };
         if info.connect_state != sync_state::CONNECTED {
             tracing::warn!(%peer, remote_id, "Live file pull peer is disconnected");
             return Err(Code::SYNC_PASTE_ERROR);
         }
-        let address = HostAndPort::new(host, port);
+        // Kotlin `FilePullService.pullFiles`: an extension has no HTTP server, so its files
+        // come whole over its WebSocket session.
+        let source = if info.platform.is_extension() {
+            let Some(sessions) = self
+                .ws_sessions
+                .clone()
+                .filter(|sessions| sessions.is_connected(&peer))
+            else {
+                tracing::warn!(%peer, remote_id, "Live file pull has no WebSocket session");
+                return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+            };
+            if let Err(error) = whole_files(&paste) {
+                tracing::warn!(%peer, remote_id, error, "Extension files cannot be pulled whole");
+                return Err(Code::SYNC_PASTE_NOT_FOUND_RESOURCE);
+            }
+            FileSource::WebSocket(sessions)
+        } else {
+            let (Some(host), Some(port)) = (
+                info.connect_host_address.filter(|host| !host.is_empty()),
+                u16::try_from(info.port).ok().filter(|&port| port != 0),
+            ) else {
+                tracing::warn!(%peer, remote_id, "Live file pull has no usable peer endpoint");
+                return Err(Code::SYNC_PASTE_ERROR);
+            };
+            FileSource::Http {
+                client: self.pull_client.clone(),
+                address: HostAndPort::new(host, port),
+            }
+        };
         let Some(claimed) = self.file_pull.claim_live(paste).await? else {
             return Ok(());
         };
@@ -124,12 +152,16 @@ impl PastePullService {
             }
         }
         let service = self.file_pull.clone();
-        let client = self.pull_client.clone();
         let icons = self.icon_pull.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            match service.download_claimed(&client, &address, claimed).await {
-                Ok(Some(source)) => icons.schedule(&peer, source, IconEndpoint::Resolved(address)),
+            match service.download_claimed(&source, claimed).await {
+                // An extension serves no icons.
+                Ok(Some(icon)) => {
+                    if let FileSource::Http { address, .. } = source {
+                        icons.schedule(&peer, icon, IconEndpoint::Resolved(address));
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => tracing::warn!(%peer, remote_id, %error, "Live file pull failed"),
             }
@@ -269,13 +301,13 @@ impl PastePullService {
                 return;
             }
         };
+        let source = FileSource::Http {
+            client: self.pull_client.clone(),
+            address: endpoint.1.clone(),
+        };
         for paste in downloads {
             let id = paste.id;
-            match self
-                .file_pull
-                .download(&self.pull_client, &endpoint.1, paste, guard.clone())
-                .await
-            {
+            match self.file_pull.download(&source, paste, guard.clone()).await {
                 Ok(Some(source)) => self.icon_pull.schedule(
                     peer,
                     source,
@@ -1434,10 +1466,11 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             );
             let pull = FilePullService::new(dao.clone(), destination);
             let claim = pull.claim_live(paste).await.unwrap().unwrap();
-            let error = pull
-                .download_claimed(&client, &HostAndPort::new(LOOPBACK, server.port), claim)
-                .await
-                .unwrap_err();
+            let source = FileSource::Http {
+                client: Arc::new(client),
+                address: HostAndPort::new(LOOPBACK, server.port),
+            };
+            let error = pull.download_claimed(&source, claim).await.unwrap_err();
             assert_eq!(error, "received file was replaced after allocation");
             assert_eq!(fs::read(&path).unwrap(), replacement);
             assert!(!external.join("tail.bin").exists());
@@ -1741,7 +1774,10 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             )),
             false,
         );
-        let address = HostAndPort::new(LOOPBACK, server.port);
+        let http = FileSource::Http {
+            client: Arc::new(client),
+            address: HostAndPort::new(LOOPBACK, server.port),
+        };
         let source = PasteData {
             hash: "different paste".into(),
             ..source
@@ -1759,8 +1795,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         assert!(
             FilePullService::new(dao.clone(), unavailable_destination)
                 .download(
-                    &client,
-                    &address,
+                    &http,
                     source.clone(),
                     Arc::new(mutex.lock_owned(peer).await)
                 )
@@ -1773,19 +1808,12 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         let pull = FilePullService::new(dao.clone(), destination);
         if destination_disappears {
             let claimed = pull.claim_live(source).await.unwrap().unwrap();
-            pull.download_claimed(&client, &address, claimed)
-                .await
-                .unwrap();
+            pull.download_claimed(&http, claimed).await.unwrap();
             assert!(!configured.exists());
         } else {
-            pull.download(
-                &client,
-                &address,
-                source,
-                Arc::new(mutex.lock_owned(peer).await),
-            )
-            .await
-            .unwrap();
+            pull.download(&http, source, Arc::new(mutex.lock_owned(peer).await))
+                .await
+                .unwrap();
         }
         let rows = dao.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 2);

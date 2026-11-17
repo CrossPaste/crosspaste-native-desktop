@@ -311,6 +311,30 @@ impl FilesIndex {
         }
     }
 
+    /// Writes `bytes` at `offset` of the index's files laid end to end, in index order: how a
+    /// whole file received on its own lands, wherever the chunk boundaries fall.
+    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| invalid("write extends past the indexed files"))?;
+        let mut position = 0u64;
+        for slice in self.chunks.iter().flat_map(|chunk| &chunk.slices) {
+            let slice_end = position + slice.size as u64;
+            let (from, to) = (offset.max(position), end.min(slice_end));
+            if from < to {
+                let data = &bytes[(from - offset) as usize..(to - offset) as usize];
+                let mut file = slice.open_received()?;
+                file.seek(SeekFrom::Start(slice.offset + (from - position)))?;
+                file.write_all(data)?;
+            }
+            position = slice_end;
+        }
+        if end > position {
+            return Err(invalid("write extends past the indexed files"));
+        }
+        Ok(())
+    }
+
     pub fn sync_files(&self, directories: &[PathBuf]) -> io::Result<()> {
         // Each file starts with exactly one slice at offset zero, even for empty files.
         for slice in self.chunks.iter().flat_map(|chunk| &chunk.slices) {
@@ -599,4 +623,40 @@ fn remove_receive_directory(directory: &Path) -> io::Result<()> {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_files_land_at_their_offsets_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents: [&[u8]; 4] = [b"abc", b"defghi", b"", b"jklmn"];
+        let mut index = FilesIndex::default();
+        for (number, content) in contents.iter().enumerate() {
+            let path = dir.path().join(number.to_string());
+            File::create(&path)
+                .unwrap()
+                .set_len(content.len() as u64)
+                .unwrap();
+            index.add_file(path, content.len() as u64, 4, None, None);
+        }
+        assert!(index.chunks.len() > 2, "files span chunk boundaries");
+
+        let mut offset = 0;
+        for content in contents {
+            index.write_at(offset, content).unwrap();
+            offset += content.len() as u64;
+        }
+
+        for (number, content) in contents.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.path().join(number.to_string())).unwrap(),
+                *content
+            );
+        }
+        assert!(index.write_at(offset - 1, b"no").is_err());
+        assert!(index.write_at(u64::MAX, b"x").is_err());
+    }
 }
