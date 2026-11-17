@@ -246,6 +246,8 @@ impl AppModule {
             sync_info_factory,
             sync_manager: sync_manager.clone(),
             control_challenge_store: ControlChallengeStore::default(),
+            enable_remote_show_pairing_code: bootstrap.config.enable_remote_show_pairing_code,
+            acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
         });
         let paste_server = PasteServer::new(
             bootstrap.config.port,

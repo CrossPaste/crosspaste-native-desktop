@@ -43,6 +43,10 @@ pub struct AppConfig {
     pub max_backup_file_size: i64,
     #[serde(default)]
     pub large_file_destination_path: String,
+    /// Whether a nearby device may ask this one to show its pairing PIN
+    /// (`/sync/showPairingCode`), which opens the pairing v3 acceptance window.
+    #[serde(default = "default_true")]
+    pub enable_remote_show_pairing_code: bool,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -121,6 +125,7 @@ impl Default for AppConfig {
             max_non_file_paste_size: default_max_non_file_paste_size(),
             max_backup_file_size: default_max_backup_file_size(),
             large_file_destination_path: String::new(),
+            enable_remote_show_pairing_code: true,
             paste_sync: PasteSyncConfig::default(),
         }
     }
@@ -233,6 +238,12 @@ mod tests {
         assert!(!config.enable_auto_paste_pull);
         assert!(config.enable_encrypt_sync);
         assert_eq!(config.max_non_file_paste_size, 4);
+    }
+
+    #[test]
+    fn reads_the_remote_show_pairing_code_switch() {
+        assert!(AppConfig::default().enable_remote_show_pairing_code);
+        assert!(!load(br#"{"enableRemoteShowPairingCode":false}"#).enable_remote_show_pairing_code);
     }
 
     #[test]

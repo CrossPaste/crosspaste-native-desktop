@@ -1,10 +1,10 @@
-//! Port of Kotlin `SyncRouting` without pairing: `/sync/telnet`, `/sync/heartbeat`,
+//! Port of Kotlin `SyncRouting`: `/sync/telnet`, `/sync/heartbeat`,
 //! `/sync/heartbeat/syncInfo`, and `/sync/syncInfo`, which a paired peer polls to stay
-//! connected to this device, and the authenticated exit and removal notices under
-//! `/sync/control`.
+//! connected to this device, the authenticated exit and removal notices under
+//! `/sync/control`, and `/sync/showPairingCode`, which a pairing v3 initiator calls to open
+//! this device's acceptance window.
 //!
-//! Not ported yet: `showPairingCode`, the v1/v2 trust routes (deferred with the v2
-//! fallback), and `showToken`.
+//! Not ported yet: the v1/v2 trust routes and `showToken` (deferred with the v2 fallback).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -30,6 +30,9 @@ use crate::net::response::{
 use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::sync_api;
 use crate::net::sync_info_factory::SyncInfoFactory;
+use crate::pairing::acceptance_window::{
+    DEFAULT_WINDOW_DURATION_MILLIS, PairingAcceptanceWindow, WindowOpenSource,
+};
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
 
@@ -41,6 +44,11 @@ pub struct SyncRouting {
     pub sync_info_factory: Arc<SyncInfoFactory>,
     pub sync_manager: Arc<SyncManager>,
     pub control_challenge_store: ControlChallengeStore,
+    /// Kotlin `configManager.getCurrentConfig().enableRemoteShowPairingCode`, read at startup.
+    pub enable_remote_show_pairing_code: bool,
+    /// The pairing v3 service's window. Kotlin passes `openPairingV3AcceptanceWindow`, a
+    /// lambda that opens it with `WindowOpenSource.REMOTE`.
+    pub acceptance_window: Arc<PairingAcceptanceWindow>,
 }
 
 type Routing = State<Arc<SyncRouting>>;
@@ -54,6 +62,7 @@ pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
             get(endpoint_proof),
         )
         .route("/sync/heartbeat/syncInfo", post(heartbeat_sync_info))
+        .route("/sync/showPairingCode", get(show_pairing_code))
         .route("/sync/syncInfo", get(sync_info))
         .route("/sync/telnet", get(telnet))
         .route("/sync/notifyExit", get(legacy_notify_exit))
@@ -286,6 +295,27 @@ async fn authenticated_control(
     success_response()
 }
 
+/// Kotlin `get("/sync/showPairingCode")`: a pairing v3 initiator asks this device to accept
+/// pairing. Kotlin then calls `appTokenApi.showPairingCode()` to bring its window forward;
+/// there is no UI yet, so the headless service shows a session's PIN once its intent arrives
+/// (see `pin_display`).
+async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Response {
+    let host = request_host(&headers).unwrap_or_default();
+    if !routing.enable_remote_show_pairing_code {
+        tracing::info!("show pairing code rejected (disabled) from {host}");
+        return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED);
+    }
+    if !routing
+        .acceptance_window
+        .open(WindowOpenSource::Remote, DEFAULT_WINDOW_DURATION_MILLIS)
+    {
+        tracing::info!("show pairing code rejected (window locked) from {host}");
+        return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED);
+    }
+    tracing::info!("show pairing code requested from {host}");
+    success_response()
+}
+
 /// This device's `SyncInfo`, with the address the caller dialed.
 async fn sync_info(State(routing): Routing, headers: HeaderMap) -> Response {
     let host = request_host(&headers).unwrap_or_default();
@@ -377,6 +407,24 @@ pub(crate) mod test_support {
         secure_store: Arc<SecureStore>,
         enable_discovery: bool,
     ) -> Fixture {
+        fixture_with_pairing(
+            app_instance_id,
+            secure_store,
+            enable_discovery,
+            true,
+            Arc::new(PairingAcceptanceWindow::with_defaults(
+                crate::pairing::system_clock(),
+            )),
+        )
+    }
+
+    pub fn fixture_with_pairing(
+        app_instance_id: &str,
+        secure_store: Arc<SecureStore>,
+        enable_discovery: bool,
+        enable_remote_show_pairing_code: bool,
+        acceptance_window: Arc<PairingAcceptanceWindow>,
+    ) -> Fixture {
         let dao = Arc::new(SqlSyncRuntimeInfoDao::new(Arc::new(
             Database::open_in_memory().unwrap(),
         )));
@@ -416,6 +464,8 @@ pub(crate) mod test_support {
             sync_info_factory,
             sync_manager,
             control_challenge_store: ControlChallengeStore::default(),
+            enable_remote_show_pairing_code,
+            acceptance_window,
         });
         Fixture {
             routing,
@@ -880,6 +930,66 @@ mod tests {
             &sync_info.endpoint_info.platform,
             crate::platform_utils::platform()
         );
+    }
+
+    async fn show_pairing_code(enabled: bool, window: &Arc<PairingAcceptanceWindow>) -> Response {
+        let fixture = super::test_support::fixture_with_pairing(
+            SERVER_ID,
+            Arc::new(SecureStore::in_memory()),
+            true,
+            enabled,
+            window.clone(),
+        );
+        let request = axum::http::Request::get("/sync/showPairingCode")
+            .header(header::HOST, "192.168.1.5:13129")
+            .body(Body::empty())
+            .unwrap();
+        sync_routing(fixture.routing)
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    fn acceptance_window() -> Arc<PairingAcceptanceWindow> {
+        Arc::new(PairingAcceptanceWindow::with_defaults(
+            crate::pairing::system_clock(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn show_pairing_code_opens_the_acceptance_window() {
+        let window = acceptance_window();
+        assert!(!window.is_open());
+        let response = show_pairing_code(true, &window).await;
+        assert_eq!(response.status(), 200);
+        assert!(window.is_open());
+    }
+
+    #[tokio::test]
+    async fn show_pairing_code_is_refused_when_disabled() {
+        let window = acceptance_window();
+        let response = show_pairing_code(false, &window).await;
+        assert_eq!(
+            error_code(response).await,
+            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code()
+        );
+        assert!(!window.is_open());
+    }
+
+    #[tokio::test]
+    async fn show_pairing_code_cannot_unlock_a_locked_window() {
+        let window = acceptance_window();
+        window.open(WindowOpenSource::Local, DEFAULT_WINDOW_DURATION_MILLIS);
+        while !window.is_locked() {
+            window.try_begin_proof_attempt().unwrap().record_failure();
+        }
+        let response = show_pairing_code(true, &window).await;
+        assert_eq!(
+            error_code(response).await,
+            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code()
+        );
+        assert!(window.is_locked());
+        assert!(!window.is_open());
     }
 
     #[test]

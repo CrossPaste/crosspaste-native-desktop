@@ -14,6 +14,8 @@ mod pair_command;
 mod pairing;
 mod paths;
 mod persist;
+// The acceptor's PIN until the UI shows it.
+mod pin_display;
 mod platform_utils;
 // Trusted-key queries come with sync.
 #[allow(dead_code)]
@@ -177,8 +179,14 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
         app.shutdown().await;
         return ExitCode::FAILURE;
     }
+    let pins = tokio::spawn(pin_display::run(
+        app.pairing_protocol_v3_service
+            .session_store()
+            .subscribe_ui_sessions(),
+    ));
     tracing::info!("CrossPaste started in headless mode");
     shutdown_signal().await;
+    pins.abort();
     app.shutdown().await;
     tracing::info!("CrossPaste stopped");
     ExitCode::SUCCESS
