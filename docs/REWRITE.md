@@ -25,7 +25,7 @@ The first release supports **pairing protocol v3 only**. A peer that advertises 
 |---|---|
 | Kotlin Desktop 2.3.1+ | Supported. Advertises pairing v3; degrades to v2 only when its bundled libcrypto cannot load, in which case it cannot pair with Rust. |
 | CrossPaste mobile 2.3.1+ | Supported. Android 2.3.1 paired with Rust over v3; iOS still to verify. |
-| Browser extension | **Not a first-release client.** Its production build advertises pairing v2 (the Kotlin/JS SPAKE2 backend is not constant-time), so a new pairing is refused. The whole-file receive path (`file_pull_request`/`file_pull_response`) stays implemented for extensions already trusted by the Kotlin desktop and for future v3 builds, but it is not part of the release matrix or gate. Desktop-to-extension file sends, the extension image-size fix, and real-extension verification are post-first-release work. |
+| Browser extension | **Not a first-release client.** Its production build gate (`PAIRING_V3_ENABLED` in `web/src/shared/sync/protocol-version.ts`) caps the advertised pairing version at v2, so a new pairing is refused. The whole-file receive path (`file_pull_request`/`file_pull_response`) stays implemented for extensions already trusted by the Kotlin desktop and for future v3 builds, but it is not part of the release matrix or gate. Desktop-to-extension file sends, the extension image-size fix, and real-extension verification are post-first-release work. |
 
 Migration keeps the existing identity and trust (`appInstanceId`, `secure.data`), so peers already paired with the Kotlin desktop do not re-pair. An already-trusted extension may keep working through that inherited trust, but it is not a supported or verified first-release client.
 
