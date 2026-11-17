@@ -177,6 +177,12 @@ impl Device {
             sync_info_factory: self.sync_info_factory.clone(),
             sync_manager: manager,
             control_challenge_store: Default::default(),
+            enable_remote_show_pairing_code: true,
+            acceptance_window: Arc::new(
+                crate::pairing::acceptance_window::PairingAcceptanceWindow::with_defaults(
+                    crate::pairing::system_clock(),
+                ),
+            ),
         });
         let router = sync_routing(routing)
             .merge(routes)

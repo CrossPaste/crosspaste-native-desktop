@@ -189,8 +189,13 @@ mod tests {
         let (service, secure_io, key_pair) =
             service(ACCEPTOR_ID, Options::default(), http_transport(ACCEPTOR_ID));
         let secure_store = Arc::new(SecureStore::new(key_pair, secure_io.clone()));
-        let sync =
-            crate::net::routing::sync::test_support::fixture(ACCEPTOR_ID, secure_store.clone());
+        let sync = crate::net::routing::sync::test_support::fixture_with_pairing(
+            ACCEPTOR_ID,
+            secure_store.clone(),
+            true,
+            true,
+            service.acceptance_window().clone(),
+        );
         let paths = Arc::new(crosspaste_storage::path::UserDataPathProvider::new(
             "unused".into(),
         ));
@@ -330,6 +335,52 @@ mod tests {
                 .unwrap()
         );
         assert!(initiator_io.exist_crypt_public_key(ACCEPTOR_ID).unwrap());
+    }
+
+    /// Kotlin `PairingV3UiController.startPairing`: the initiator first asks the acceptor to show
+    /// its pairing code, which opens the window its intent needs.
+    #[tokio::test]
+    async fn show_pairing_code_opens_the_window_for_the_initiator() {
+        let acceptor = acceptor().await;
+        acceptor.service.acceptance_window().close();
+        let (initiator, _, _) = service(
+            INITIATOR_ID,
+            Options::default(),
+            http_transport(INITIATOR_ID),
+        );
+
+        let refused = initiator
+            .start_pairing(ACCEPTOR_ID, "Acceptor", &acceptor.to)
+            .await;
+        assert_eq!(
+            refused,
+            PairingV3StartResult::Refused(
+                crosspaste_core::dto::pairing_v3::PairingV3ErrorCode::PairingDisabled
+            )
+        );
+
+        let shown = http()
+            .get(acceptor.to.url("sync/showPairingCode"))
+            .header("appInstanceId", INITIATOR_ID)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(shown.status(), 200);
+        let started = initiator
+            .start_pairing(ACCEPTOR_ID, "Acceptor", &acceptor.to)
+            .await;
+        let PairingV3StartResult::Started { session_id, .. } = started else {
+            panic!("not started: {started:?}");
+        };
+        let result = initiator
+            .submit_pin(&session_id, &acceptor.displayed_pin(), &acceptor.to)
+            .await;
+        assert_eq!(
+            result,
+            PairingV3PinResult::Paired {
+                peer_app_instance_id: ACCEPTOR_ID.into()
+            }
+        );
     }
 
     #[tokio::test]
