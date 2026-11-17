@@ -248,8 +248,6 @@ impl PastePullService {
         if pastes.is_empty() {
             return;
         }
-        pastes.sort_by_key(|paste| paste.id);
-        pastes.dedup_by_key(|paste| paste.id);
         let dao = self.paste_dao.clone();
         let peer_id = peer.to_owned();
         let max_bytes = self.max_non_file_paste_bytes;
@@ -302,6 +300,10 @@ fn receive_batch(
     mut pastes: Vec<PasteData>,
     max_non_file_bytes: i64,
 ) -> Result<Vec<PasteData>, crosspaste_storage::Error> {
+    // Written in remote-ID order: of two same-hash copies, the later one retires the
+    // earlier, so the newest survives.
+    pastes.sort_by_key(|paste| paste.id);
+    pastes.dedup_by_key(|paste| paste.id);
     let ids: Vec<_> = pastes.iter().map(|paste| paste.id).collect();
     let selected = dao.reserve_pull_receipts(peer, &ids)?;
     pastes.retain(|paste| selected.contains(&paste.id));
@@ -1021,55 +1023,52 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         .unwrap();
         let tablet_copy = dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
 
+        // The source app tells the copies apart without changing their hash.
+        let from = |id: i64, value: &str| PasteData {
+            source: Some(format!("app-{id}")),
+            ..hashed_text("phone", id, value)
+        };
         receive_batch(
             &dao,
             "phone",
-            // In remote-ID order, as the pull sorts the batch.
-            vec![
-                hashed_text("phone", 5, "shared"),
-                hashed_text("phone", 6, "other"),
-                hashed_text("phone", 7, "shared"),
-            ],
+            // Out of order: the batch is sorted by remote ID before it is written.
+            vec![from(7, "shared"), from(6, "other"), from(5, "shared")],
             i64::MAX,
         )
         .unwrap();
 
+        let ids = |sql: &str| -> Vec<i64> {
+            let conn = desktop.database.connection();
+            let mut statement = conn.prepare(sql).unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
         let rows = dao.get_paste_data_list(10).unwrap();
         let shown: Vec<_> = rows
             .iter()
-            .map(|row| (row.app_instance_id.as_str(), row.hash.as_str()))
+            .map(|row| (row.source.as_deref().unwrap(), row.hash.clone()))
             .collect();
-        let hash = |value: &str| hashed_text("", 0, value).hash;
-        // The copy from ID 7 is written last, so it is the one that survives.
+        let hash = |value: &str| create::text(Vec::new(), value.into(), None).hash;
+        assert_eq!(shown, [("app-7", hash("shared")), ("app-6", hash("other"))]);
+        let [phone_5] = ids("SELECT id FROM PasteDataEntity WHERE source = 'app-5'")[..] else {
+            panic!("the copy from ID 5 was stored once");
+        };
+        let mut retired = vec![tablet_copy, phone_5];
+        retired.sort();
         assert_eq!(
-            shown,
-            [
-                ("phone", hash("shared").as_str()),
-                ("phone", hash("other").as_str())
-            ]
+            ids("SELECT id FROM PasteDataEntity WHERE pasteState = -1 ORDER BY id"),
+            retired
         );
-        assert!(dao.get_delete_paste_data(tablet_copy).unwrap().is_some());
-        let retired: i64 = desktop
-            .database
-            .connection()
-            .query_row(
-                "SELECT COUNT(*) FROM PasteDataEntity WHERE pasteState = -1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(retired, 2);
-        let delete_tasks: i64 = desktop
-            .database
-            .connection()
-            .query_row(
-                "SELECT COUNT(*) FROM PasteTaskEntity WHERE pasteDataId IN
-                    (SELECT id FROM PasteDataEntity WHERE pasteState = -1)",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(delete_tasks, 2);
+        assert_eq!(
+            ids(&format!(
+                "SELECT pasteDataId FROM PasteTaskEntity WHERE taskType = {} ORDER BY pasteDataId",
+                crosspaste_storage::task::task_type::DELETE_PASTE_TASK
+            )),
+            retired
+        );
         assert_eq!(dao.pull_after_id("phone").unwrap(), Some(7));
     }
 
