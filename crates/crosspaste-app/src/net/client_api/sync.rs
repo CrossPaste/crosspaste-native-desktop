@@ -1,13 +1,15 @@
-//! Port of Kotlin `SyncClientApi` (`syncInfo`, `heartbeat`, and `showPairingCode` so far; the
-//! exit and removal notices come with the device lifecycle, the v1/v2 trust calls with the v2
-//! fallback).
+//! Port of Kotlin `SyncClientApi`: `syncInfo`, `heartbeat`, `showPairingCode`, and the exit
+//! and removal notices. The v1/v2 trust calls come with the v2 fallback.
 
 use std::sync::Arc;
 
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::dto::sync::{
+    AuthenticatedControlRequest, ControlChallenge, ControlOperation, SyncInfo,
+};
+use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_crypto::SecureMessageProcessor;
 
-use super::{ClientApiResult, check_response, request_json, request_unit};
+use super::{ClientApiError, ClientApiResult, check_response, request_json, request_unit};
 use crate::net::HostAndPort;
 use crate::net::paste_client::{DEFAULT_TIMEOUT, PasteClient, Target};
 use crate::net::sync_api::{
@@ -104,5 +106,83 @@ impl SyncClientApi {
     pub async fn show_pairing_code(&self, to: &HostAndPort) -> ClientApiResult<()> {
         let url = to.url("sync/showPairingCode");
         request_unit(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)
+    }
+
+    /// Tells a paired peer this device is going offline.
+    pub async fn notify_exit(
+        &self,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        self.notify_control(
+            target_app_instance_id,
+            ControlOperation::NotifyExit,
+            "notifyExit",
+            to,
+        )
+        .await
+    }
+
+    /// Tells a paired peer this device removed it, so it forgets this device too.
+    pub async fn notify_remove(
+        &self,
+        target_app_instance_id: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        self.notify_control(
+            target_app_instance_id,
+            ControlOperation::NotifyRemove,
+            "notifyRemove",
+            to,
+        )
+        .await
+    }
+
+    /// Fetches a challenge, then sends the notice encrypted with it. A peer without the
+    /// challenge route gets the old unauthenticated GET instead.
+    async fn notify_control(
+        &self,
+        target_app_instance_id: &str,
+        operation: ControlOperation,
+        legacy_path: &str,
+        to: &HostAndPort,
+    ) -> ClientApiResult<()> {
+        let challenge_url = to.url("sync/control/challenge");
+        let plain = Target {
+            app_instance_id: target_app_instance_id,
+            secure: false,
+        };
+        let challenge: ClientApiResult<ControlChallenge> = request_json(
+            self.paste_client
+                .get(Some(plain), &challenge_url, DEFAULT_TIMEOUT)
+                .await,
+        );
+        match challenge {
+            Ok(challenge) => {
+                let request = AuthenticatedControlRequest {
+                    challenge_id: challenge.id,
+                    challenge_nonce: challenge.nonce,
+                    target_app_instance_id: target_app_instance_id.to_owned(),
+                    operation,
+                };
+                let secure = Target {
+                    app_instance_id: target_app_instance_id,
+                    secure: true,
+                };
+                let url = to.url(&format!("sync/control/{legacy_path}"));
+                request_unit(
+                    self.paste_client
+                        .post(&request, Some(secure), &url, DEFAULT_TIMEOUT)
+                        .await,
+                )
+            }
+            Err(ClientApiError::Failure(fail))
+                if fail.error_code == StandardErrorCode::NOT_FOUND_API.code() =>
+            {
+                let url = to.url(&format!("sync/{legacy_path}"));
+                request_unit(self.paste_client.get(None, &url, DEFAULT_TIMEOUT).await)
+            }
+            Err(error) => Err(error),
+        }
     }
 }

@@ -1,10 +1,10 @@
-//! Port of the liveness half of Kotlin `SyncRouting`: `/sync/telnet`, `/sync/heartbeat`,
+//! Port of Kotlin `SyncRouting` without pairing: `/sync/telnet`, `/sync/heartbeat`,
 //! `/sync/heartbeat/syncInfo`, and `/sync/syncInfo`, which a paired peer polls to stay
-//! connected to this device.
+//! connected to this device, and the authenticated exit and removal notices under
+//! `/sync/control`.
 //!
-//! Not ported yet: the exit and removal notices, the authenticated control routes, and
-//! `showPairingCode` (with the sync manager's device lifecycle), the v1/v2 trust routes
-//! (deferred with the v2 fallback), and `showToken`.
+//! Not ported yet: `showPairingCode`, the v1/v2 trust routes (deferred with the v2
+//! fallback), and `showToken`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::app_info::AppInfo;
-use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::dto::sync::{AuthenticatedControlRequest, ControlOperation, SyncInfo};
 use crosspaste_core::exception::StandardErrorCode;
 use crosspaste_core::net::sync_info_header;
 
@@ -24,7 +24,10 @@ use crate::net::paste_client::{
     HEADER_APP_INSTANCE_ID, HEADER_SECURE, HEADER_TARGET_APP_INSTANCE_ID,
 };
 use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
-use crate::net::response::{AppInstanceId, fail_response, receive_json, success_json};
+use crate::net::response::{
+    AppInstanceId, fail_response, receive_json, success_json, success_response,
+};
+use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::sync_api;
 use crate::net::sync_info_factory::SyncInfoFactory;
 use crate::secure::SecureStore;
@@ -37,6 +40,7 @@ pub struct SyncRouting {
     pub secure_store: Arc<SecureStore>,
     pub sync_info_factory: Arc<SyncInfoFactory>,
     pub sync_manager: Arc<SyncManager>,
+    pub control_challenge_store: ControlChallengeStore,
 }
 
 type Routing = State<Arc<SyncRouting>>;
@@ -52,6 +56,11 @@ pub fn sync_routing(routing: Arc<SyncRouting>) -> Router {
         .route("/sync/heartbeat/syncInfo", post(heartbeat_sync_info))
         .route("/sync/syncInfo", get(sync_info))
         .route("/sync/telnet", get(telnet))
+        .route("/sync/notifyExit", get(legacy_notify_exit))
+        .route("/sync/notifyRemove", get(legacy_notify_remove))
+        .route("/sync/control/challenge", get(control_challenge))
+        .route("/sync/control/notifyExit", post(notify_exit))
+        .route("/sync/control/notifyRemove", post(notify_remove))
         .with_state(routing)
 }
 
@@ -174,6 +183,107 @@ async fn heartbeat_sync_info(
         routing.app_info.app_instance_id
     );
     version()
+}
+
+/// The unauthenticated notices of older peers. Anyone on the network could send them, so
+/// they are acknowledged and ignored.
+async fn legacy_notify_exit(AppInstanceId(app_instance_id): AppInstanceId) -> Response {
+    tracing::warn!("Ignoring unauthenticated legacy notifyExit from {app_instance_id}");
+    success_response()
+}
+
+async fn legacy_notify_remove(AppInstanceId(app_instance_id): AppInstanceId) -> Response {
+    tracing::warn!("Ignoring unauthenticated legacy notifyRemove from {app_instance_id}");
+    success_response()
+}
+
+/// A single-use challenge the paired peer must echo, encrypted, in its next notice.
+async fn control_challenge(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    headers: HeaderMap,
+) -> Response {
+    match routing.validate_heartbeat(&app_instance_id, &headers) {
+        Ok(()) => success_json(routing.control_challenge_store.issue(&app_instance_id)),
+        Err(code) => fail_response(code),
+    }
+}
+
+async fn notify_exit(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    request: Request,
+) -> Response {
+    authenticated_control(
+        &routing,
+        app_instance_id,
+        request,
+        ControlOperation::NotifyExit,
+    )
+    .await
+}
+
+async fn notify_remove(
+    State(routing): Routing,
+    AppInstanceId(app_instance_id): AppInstanceId,
+    request: Request,
+) -> Response {
+    authenticated_control(
+        &routing,
+        app_instance_id,
+        request,
+        ControlOperation::NotifyRemove,
+    )
+    .await
+}
+
+/// Kotlin `handleAuthenticatedControl`: the notice must be encrypted with the peer's key,
+/// name this device and the route's operation, and carry a live challenge issued to the
+/// peer. Every failure answers `DECRYPT_FAIL`, as in Kotlin.
+async fn authenticated_control(
+    routing: &SyncRouting,
+    app_instance_id: String,
+    request: Request,
+    expected: ControlOperation,
+) -> Response {
+    if request
+        .headers()
+        .get(HEADER_SECURE)
+        .map(HeaderValue::as_bytes)
+        != Some(b"1")
+    {
+        return fail_response(StandardErrorCode::DECRYPT_FAIL);
+    }
+    let headers = request.headers().clone();
+    if let Err(code) = routing.validate_heartbeat(&app_instance_id, &headers) {
+        return fail_response(code);
+    }
+    let control = match receive_body(request).await {
+        Ok(body) => receive_json::<AuthenticatedControlRequest>(&headers, &body),
+        Err(e) => {
+            tracing::warn!("Authenticated control request failed for {app_instance_id}: {e:?}");
+            None
+        }
+    };
+    let valid = control.is_some_and(|control| {
+        control.target_app_instance_id == routing.app_info.app_instance_id
+            && control.operation == expected
+            && routing.control_challenge_store.consume(
+                &app_instance_id,
+                &control.challenge_id,
+                &control.challenge_nonce,
+            )
+    });
+    if !valid {
+        return fail_response(StandardErrorCode::DECRYPT_FAIL);
+    }
+    match expected {
+        ControlOperation::NotifyExit => routing.sync_manager.mark_exit(&app_instance_id),
+        ControlOperation::NotifyRemove => {
+            routing.sync_manager.remove_sync_handler(&app_instance_id)
+        }
+    }
+    success_response()
 }
 
 /// This device's `SyncInfo`, with the address the caller dialed.
@@ -305,6 +415,7 @@ pub(crate) mod test_support {
             secure_store,
             sync_info_factory,
             sync_manager,
+            control_challenge_store: ControlChallengeStore::default(),
         });
         Fixture {
             routing,

@@ -132,6 +132,28 @@ impl Device {
         )
     }
 
+    /// A manager whose WebSocket sessions are those of the returned connector, so the
+    /// connector's sessions feed the manager (as in `AppModule`).
+    pub fn sync_manager_with_websocket(
+        &self,
+    ) -> (Arc<SyncManager>, crate::net::ws::WsClientConnector) {
+        let connector = crate::net::ws::WsClientConnector::new(
+            self.app_info.clone(),
+            self.secure_store.clone(),
+            Arc::default(),
+        );
+        let resolver = super::sync_resolver::test_support::sync_resolver_with_websocket(
+            self.id(),
+            self.dao.clone(),
+            self.secure_store.clone(),
+            self.network_interface_service.clone(),
+            self.sync_info_factory.clone(),
+            connector.clone(),
+        );
+        let manager = Arc::new(SyncManager::new(Arc::new(resolver), self.dao.clone()));
+        (manager, connector)
+    }
+
     pub fn resolver(&self) -> SyncResolver {
         super::sync_resolver::test_support::sync_resolver(
             self.id(),
@@ -154,6 +176,7 @@ impl Device {
             secure_store: self.secure_store.clone(),
             sync_info_factory: self.sync_info_factory.clone(),
             sync_manager: manager,
+            control_challenge_store: Default::default(),
         });
         let router = sync_routing(routing)
             .merge(routes)

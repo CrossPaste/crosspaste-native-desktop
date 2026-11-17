@@ -392,6 +392,25 @@ AND EXISTS (SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState = 0)",
         tx.commit()
     }
 
+    /// Kotlin `PastePullCursorManager.removeDevice`: forget what was pulled from a removed
+    /// peer (both cursors and its pending receipts), so pairing again starts afresh. Pastes
+    /// already received are kept.
+    pub fn delete_remote_paste_cursors(&self, app_instance_id: &str) -> Result<()> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        for table in [
+            "PasteRemoteCursorEntity",
+            "PastePendingReceiveEntity",
+            "PastePullCursorEntity",
+        ] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE appInstanceId = ?"),
+                [app_instance_id],
+            )?;
+        }
+        tx.commit()
+    }
+
     /// Kotlin `discardInterruptedReceives` marks interrupted legacy rows deleted and
     /// schedules file cleanup while leaving their pending receipts available for retry.
     /// Return the rows whose receive paths were bound by Rust's file receivers.
@@ -2263,6 +2282,46 @@ mod tests {
         let mut expected: Vec<i64> = ids.iter().copied().filter(|&id| id != tagged).collect();
         expected.sort_unstable();
         assert_eq!(task_paste_ids, expected);
+    }
+
+    #[test]
+    fn removing_a_peer_forgets_only_its_cursors_and_receipts() {
+        let f = fixture();
+        let local = f.insert_text("kept");
+        reserve_receive(&f, "removed", 7, local);
+        reserve_receive(&f, "other", 8, local);
+        {
+            let conn = f.database.connection();
+            for peer in ["removed", "other"] {
+                conn.execute(
+                    "INSERT INTO PasteRemoteCursorEntity(appInstanceId, remotePasteId) VALUES (?, 5)",
+                    [peer],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO PastePullCursorEntity(appInstanceId, maxCreateTime) VALUES (?, 5)",
+                    [peer],
+                )
+                .unwrap();
+            }
+        }
+
+        f.dao.delete_remote_paste_cursors("removed").unwrap();
+
+        assert_eq!(remote_cursor(&f, "removed"), None);
+        assert_eq!(remote_cursor(&f, "other"), Some(5));
+        assert_eq!(pending_receives(&f), [("other".to_string(), 8)]);
+        let pull_cursors: Vec<String> = f
+            .database
+            .connection()
+            .prepare("SELECT appInstanceId FROM PastePullCursorEntity")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_>>()
+            .unwrap();
+        assert_eq!(pull_cursors, ["other"]);
+        assert!(f.dao.get_no_delete_paste_data(local).unwrap().is_some());
     }
 
     /// Clearing the history ends the downloads of the rows it deletes (Kotlin

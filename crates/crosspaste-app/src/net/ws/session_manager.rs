@@ -13,7 +13,21 @@ pub struct WsSessionManager {
     state: Mutex<State>,
     finished: Notify,
     changes: broadcast::Sender<SessionChange>,
+    notices: mpsc::Sender<PeerNotice>,
+    notice_receiver: Mutex<Option<mpsc::Receiver<PeerNotice>>>,
 }
+
+/// A device lifecycle message an authenticated peer sent over its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerNotice {
+    /// `notify_exit`: the peer is going offline.
+    Exit(String),
+    /// `notify_remove`: the peer removed this device.
+    Remove(String),
+}
+
+/// Notices are rare; a peer flooding them only loses its own.
+const NOTICE_CAPACITY: usize = 64;
 
 #[derive(Clone)]
 pub enum SessionChange {
@@ -23,10 +37,13 @@ pub enum SessionChange {
 
 impl Default for WsSessionManager {
     fn default() -> Self {
+        let (notices, notice_receiver) = mpsc::channel(NOTICE_CAPACITY);
         Self {
             state: Mutex::default(),
             finished: Notify::new(),
             changes: broadcast::channel(128).0,
+            notices,
+            notice_receiver: Mutex::new(Some(notice_receiver)),
         }
     }
 }
@@ -100,6 +117,17 @@ impl WsSessionManager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionChange> {
         self.changes.subscribe()
+    }
+
+    /// The peers' lifecycle notices. Only the first caller (the sync manager) gets them.
+    pub fn take_notices(&self) -> Option<mpsc::Receiver<PeerNotice>> {
+        lock(&self.notice_receiver).take()
+    }
+
+    pub(super) fn notice(&self, notice: PeerNotice) {
+        if let Err(error) = self.notices.try_send(notice) {
+            tracing::warn!(%error, "Dropped a WebSocket lifecycle notice");
+        }
     }
 
     pub(super) fn session(&self, peer: &str) -> Option<Session> {

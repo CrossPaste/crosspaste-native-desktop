@@ -1,8 +1,8 @@
 //! Ports of Kotlin `SyncEvent` and `ResolveCallback`: what a device's handler asks the
 //! resolver to do.
 //!
-//! Discovery supplies candidate endpoints for existing peers. Active mDNS lookup, pairing,
-//! settings, exit, and removal are pending.
+//! Discovery supplies candidate endpoints for existing peers. Active mDNS lookup and the v2
+//! pairing events are pending.
 
 use std::sync::Arc;
 
@@ -25,6 +25,27 @@ pub enum SyncEvent {
         sync_runtime_info: SyncRuntimeInfo,
         callback: ResolveCallback,
     },
+    UpdateAllowSend {
+        sync_runtime_info: SyncRuntimeInfo,
+        allow_send: bool,
+    },
+    UpdateAllowReceive {
+        sync_runtime_info: SyncRuntimeInfo,
+        allow_receive: bool,
+    },
+    UpdateNoteName {
+        sync_runtime_info: SyncRuntimeInfo,
+        note_name: String,
+    },
+    /// Tell the peer this device is going offline. `completion` is dropped when done.
+    NotifyExit {
+        sync_runtime_info: SyncRuntimeInfo,
+        completion: oneshot::Sender<()>,
+    },
+    /// The peer said it is going offline.
+    MarkExit { sync_runtime_info: SyncRuntimeInfo },
+    /// Forget the device, telling it first.
+    RemoveDevice { sync_runtime_info: SyncRuntimeInfo },
 }
 
 /// Discovery data used for probing. Other advertised metadata remains unverified.
@@ -37,13 +58,44 @@ pub struct DiscoveryHint {
 
 impl SyncEvent {
     pub fn app_instance_id(&self) -> &str {
+        &self.sync_runtime_info().app_instance_id
+    }
+
+    pub fn sync_runtime_info(&self) -> &SyncRuntimeInfo {
         match self {
             Self::Resolve {
                 sync_runtime_info, ..
             }
             | Self::ForceResolve {
                 sync_runtime_info, ..
-            } => &sync_runtime_info.app_instance_id,
+            }
+            | Self::UpdateAllowSend {
+                sync_runtime_info, ..
+            }
+            | Self::UpdateAllowReceive {
+                sync_runtime_info, ..
+            }
+            | Self::UpdateNoteName {
+                sync_runtime_info, ..
+            }
+            | Self::NotifyExit {
+                sync_runtime_info, ..
+            }
+            | Self::MarkExit { sync_runtime_info }
+            | Self::RemoveDevice { sync_runtime_info } => sync_runtime_info,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Resolve { .. } => "Resolve",
+            Self::ForceResolve { .. } => "ForceResolve",
+            Self::UpdateAllowSend { .. } => "UpdateAllowSend",
+            Self::UpdateAllowReceive { .. } => "UpdateAllowReceive",
+            Self::UpdateNoteName { .. } => "UpdateNoteName",
+            Self::NotifyExit { .. } => "NotifyExit",
+            Self::MarkExit { .. } => "MarkExit",
+            Self::RemoveDevice { .. } => "RemoveDevice",
         }
     }
 }
