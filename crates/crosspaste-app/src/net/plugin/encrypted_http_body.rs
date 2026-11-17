@@ -93,9 +93,15 @@ pub fn decrypt_json_response(
 /// The server half of a binary response: `plaintext` as records of at most
 /// [`ENCRYPT_CHUNK_SIZE`] bytes each. Empty input gives no record.
 pub fn encrypt_records(processor: &SecureMessageProcessor, plaintext: &[u8]) -> Vec<u8> {
+    frame_records(plaintext, |chunk| processor.encrypt(chunk))
+}
+
+/// Kotlin `EncryptResponse`'s framing: each chunk becomes its encryption (`IV ‖ ciphertext`)
+/// prefixed by that length as a big-endian `i32`.
+fn frame_records(plaintext: &[u8], mut encrypt: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let mut out = Vec::new();
     for chunk in plaintext.chunks(ENCRYPT_CHUNK_SIZE) {
-        let encrypted = processor.encrypt(chunk);
+        let encrypted = encrypt(chunk);
         let length = i32::try_from(encrypted.len()).expect("a record is at most 256 KiB");
         out.extend_from_slice(&length.to_be_bytes());
         out.extend_from_slice(&encrypted);
@@ -215,6 +221,74 @@ mod tests {
         }
         assert!(encrypt_records(&processor, &[]).is_empty());
         assert_eq!(decode_in_pieces(&processor, &[], 1).unwrap(), b"");
+    }
+
+    /// Bodies the Kotlin `EncryptResponse` hook produced, one record per piece (see "Golden
+    /// fixtures" in docs/REWRITE.md). The server is the crypto fixture's key pair `a`, the client
+    /// `b`.
+    #[test]
+    fn binary_records_match_kotlin() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use serde_json::Value;
+
+        let vectors: Value =
+            serde_json::from_str(include_str!("kotlin_binary_records_golden.json")).unwrap();
+        let keys: Value = serde_json::from_str(include_str!(
+            "../../../../crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json"
+        ))
+        .unwrap();
+        let key = |index: usize| {
+            let encoded = keys["keyPairs"][index]["secureKeyPair"].as_str().unwrap();
+            SecureKeyPair::from_bytes(&STANDARD.decode(encoded).unwrap()).unwrap()
+        };
+        let (server, client) = (key(0), key(1));
+        let client = SecureMessageProcessor::new(&client.crypt.secret, &server.crypt.public);
+        let base64 = |value: &Value| STANDARD.decode(value.as_str().unwrap()).unwrap();
+
+        let cases = vectors["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let body = base64(&case["body"]);
+            let pieces: Vec<Vec<u8>> = case["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(base64)
+                .collect();
+
+            // The client decodes Kotlin's body however it arrives.
+            for split in [1, 7, body.len().max(1)] {
+                assert_eq!(
+                    decode_in_pieces(&client, &body, split).unwrap(),
+                    pieces.concat(),
+                    "{name} in pieces of {split}"
+                );
+            }
+
+            // Framing Kotlin's record payloads the Rust way gives Kotlin's body byte for byte.
+            let mut payloads = Vec::new();
+            let mut rest = body.as_slice();
+            while let Some((length, tail)) = rest.split_first_chunk::<RECORD_LENGTH_SIZE>() {
+                let (payload, tail) = tail.split_at(i32::from_be_bytes(*length) as usize);
+                payloads.push(payload);
+                rest = tail;
+            }
+            assert!(rest.is_empty(), "{name}: trailing bytes");
+            assert_eq!(payloads.len(), pieces.len(), "{name}: one record per piece");
+            let framed: Vec<u8> = pieces
+                .iter()
+                .zip(&payloads)
+                .flat_map(|(piece, payload)| {
+                    assert_eq!(&client.decrypt(payload).unwrap(), piece, "{name}");
+                    frame_records(piece, |chunk| {
+                        assert_eq!(chunk, piece.as_slice());
+                        payload.to_vec()
+                    })
+                })
+                .collect();
+            assert_eq!(framed, body, "{name}");
+        }
     }
 
     #[test]

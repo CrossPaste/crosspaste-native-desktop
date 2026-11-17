@@ -102,6 +102,20 @@ import kotlinx.serialization.json.put
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
+import com.crosspaste.db.secure.MemorySecureIO
+import com.crosspaste.net.plugin.ServerEncryptPluginFactory
+import com.crosspaste.secure.GeneralSecureStore
+import com.crosspaste.utils.successResponse
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.statement.bodyAsBytes
+import io.ktor.server.application.install
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
+import io.ktor.utils.io.writeFully
+import java.nio.ByteBuffer
 import okio.Path.Companion.toOkioPath
 import app.cash.sqldelight.db.QueryResult
 import java.nio.file.Files
@@ -653,6 +667,85 @@ class ScratchRustFixtureGenTest {
                 put("serverMac", codecs.base64Encode(processor.authenticationCode(serverProof)))
                 put("envelope", codecs.base64Encode(message))
                 put("envelopeMac", codecs.base64Encode(processor.authenticationCode(message)))
+            }
+            File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), vectors) + "\n")
+        }
+
+    /**
+     * Binary responses encrypted by the production `EncryptResponse` hook, as `/pull/file` sends
+     * them: records of `length (BE i32) ‖ IV ‖ ciphertext`. The server is key pair `a` of the
+     * crypto fixture and the client `b`. Each piece is written and flushed on its own, with a
+     * pause, so the hook seals it as one record (the hook's records follow its reads; the generator
+     * checks the split it got).
+     */
+    @Test
+    fun generateBinaryRecords() =
+        runBlocking {
+            val out = System.getenv("CROSSPASTE_RECORDS_FIXTURE_OUT") ?: return@runBlocking
+            val keyFixture = System.getenv("CROSSPASTE_CRYPTO_FIXTURE_IN") ?: error("Set CROSSPASTE_CRYPTO_FIXTURE_IN")
+            val keys = (Json.parseToJsonElement(File(keyFixture).readText()) as JsonObject)["keyPairs"] as JsonArray
+            val (a, b) = keys.take(2).map { entry ->
+                val key = (entry as JsonObject)["secureKeyPair"] as JsonPrimitive
+                keySerializer.decodeSecureKeyPair(codecs.base64Decode(key.content))
+            }
+            val clientId = "fixture-client"
+            val serverIO = MemorySecureIO()
+            serverIO.saveCryptPublicKey(clientId, keySerializer.encodeCryptPublicKey(b.cryptKeyPair.publicKey))
+            val serverStore = GeneralSecureStore(a, keySerializer, serverIO)
+            val cases =
+                listOf(
+                    "empty" to emptyList(),
+                    "single" to listOf(bytes(17, 3)),
+                    "blockAligned" to listOf(bytes(16, 5), bytes(32, 7)),
+                    "several" to listOf(bytes(1, 9), bytes(1000, 19), "加密 record".encodeToByteArray(), bytes(15, 11)),
+                )
+            val bodies = mutableMapOf<String, ByteArray>()
+            testApplication {
+                application {
+                    install(ServerEncryptPluginFactory(serverStore).createPlugin())
+                    routing {
+                        cases.forEach { (name, pieces) ->
+                            get("/records/$name") {
+                                successResponse(call) {
+                                    pieces.forEach { piece ->
+                                        writeFully(piece)
+                                        flush()
+                                        delay(200)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cases.forEach { (name, _) ->
+                    bodies[name] =
+                        client.get("/records/$name") {
+                            header("appInstanceId", clientId)
+                            header("secure", "1")
+                        }.bodyAsBytes()
+                }
+            }
+            val vectors = buildJsonObject {
+                put("server", "a")
+                put("client", "b")
+                put("cases", buildJsonArray {
+                    cases.forEach { (name, pieces) ->
+                        val body = bodies.getValue(name)
+                        val buffer = ByteBuffer.wrap(body)
+                        var records = 0
+                        while (buffer.hasRemaining()) {
+                            val length = buffer.getInt()
+                            buffer.position(buffer.position() + length)
+                            records++
+                        }
+                        check(records == pieces.size) { "$name: ${pieces.size} pieces became $records records" }
+                        add(buildJsonObject {
+                            put("name", name)
+                            put("records", buildJsonArray { pieces.forEach { add(JsonPrimitive(codecs.base64Encode(it))) } })
+                            put("body", codecs.base64Encode(body))
+                        })
+                    }
+                })
             }
             File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), vectors) + "\n")
         }
