@@ -19,6 +19,7 @@ use crate::net::client_api::ClientApiError;
 use crate::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
+use crate::terminal_text::terminal_safe;
 
 pub const PAIR_COMMAND: &str = "pair";
 
@@ -64,11 +65,16 @@ pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
         .await
         .map_err(|e| format!("cannot reach {to}: {e:?}"))?;
     let peer_id = peer.app_info.app_instance_id;
-    let peer_name = peer.endpoint_info.device_name;
+    let device_name = peer.endpoint_info.device_name;
+    // The peer's own claims, printed terminal-safe; the pairing itself uses them as sent.
+    let peer_name = terminal_safe(&device_name).into_owned();
     if peer.app_info.pairing_version.unwrap_or(0) < PROTOCOL_VERSION {
         return Err(format!("{peer_name} does not support pairing v3"));
     }
-    println!("Pairing with {peer_name} ({peer_id}) at {to}");
+    println!(
+        "Pairing with {peer_name} ({}) at {to}",
+        terminal_safe(&peer_id)
+    );
 
     // Kotlin `showPairingCode`: the peer shows its PIN and opens its acceptance window.
     if let Err(e) = app.sync_client_api.show_pairing_code(to).await {
@@ -76,7 +82,7 @@ pub async fn run_pair(app: &AppModule, to: &HostAndPort) -> Result<(), String> {
     }
 
     let service = &app.pairing_protocol_v3_service;
-    let session_id = match service.start_pairing(&peer_id, &peer_name, to).await {
+    let session_id = match service.start_pairing(&peer_id, &device_name, to).await {
         PairingV3StartResult::Started {
             session_id,
             peer_key_fingerprint_display,

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use crate::bootstrap::Bootstrap;
 use crate::net::client_api::ClientApiError;
 use crate::sync::file_push_service::FileSendOutcome;
+use crate::terminal_text::terminal_safe;
 
 pub const SEND_COMMAND: &str = "send-file";
 const USAGE: &str = "usage: crosspaste send-file <paste-id> <peer-id>\n\
@@ -55,7 +56,12 @@ pub async fn run(bootstrap: Bootstrap, command: SendFile) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(ClientApiError::Failure(error)) => {
-            eprintln!("File send failed ({}): {}", error.error_code, error.message);
+            // The message is the peer's, printed terminal-safe.
+            eprintln!(
+                "File send failed ({}): {}",
+                error.error_code,
+                terminal_safe(&error.message)
+            );
             ExitCode::FAILURE
         }
         Err(error) => {
