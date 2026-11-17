@@ -4,10 +4,13 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use crosspaste_core::dto::pull::PullFileRequest;
+use crosspaste_core::codec;
+use crosspaste_core::dto::pull::{PullFileRequest, WsPullFileRequest};
 use crosspaste_core::exception::StandardErrorCode as Code;
-use crosspaste_core::paste::PasteData;
+use crosspaste_core::net::ws::{WS_MAX_FRAME_SIZE, message_type};
+use crosspaste_core::paste::{FileInfoTree, PasteData, PasteItem};
 use crosspaste_storage::paste::files::ExternalReceiveKind;
 use crosspaste_storage::paste::{FileReceivePrepare, SqlPasteDao};
 use futures_util::{StreamExt, stream};
@@ -16,12 +19,82 @@ use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::net::HostAndPort;
 use crate::net::client_api::pull::PullClientApi;
+use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{FilesIndex, discard_file_receive};
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
+/// Kotlin `WsPendingRequests.DEFAULT_TIMEOUT_MS`.
+const WS_FILE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Where a download's bytes come from.
+pub(super) enum FileSource {
+    /// Kotlin `pullFilesViaHttp`: the peer's file route, chunk by chunk.
+    Http {
+        client: Arc<PullClientApi>,
+        address: HostAndPort,
+    },
+    /// Kotlin `pullFilesViaWs`: whole files over the peer's WebSocket session, for browser
+    /// extensions, which have no HTTP server. `files` are resolved by [`whole_files`] from
+    /// the paste as the sender described it, before the receive binds and renames anything.
+    WebSocket {
+        sessions: Arc<WsSessionManager>,
+        files: Vec<WholeFile>,
+    },
+}
+
+/// One file requested whole, with what its bytes must match.
+pub(super) struct WholeFile {
+    request: WsPullFileRequest,
+    size: u64,
+    hash: String,
+}
+
+/// The whole-file requests for `paste`, in index order. Kotlin looks the file up by its
+/// item's hash and its name, and checks the bytes against the file's size and hash. The
+/// extension answers in a single frame, so a larger file would close the session.
+pub(super) fn whole_files(paste: &PasteData) -> Result<Vec<WholeFile>, &'static str> {
+    let mut files = Vec::new();
+    for item in paste.appear_items() {
+        let (PasteItem::Files(item) | PasteItem::Images(item)) = item else {
+            continue;
+        };
+        if item.hash.is_empty() {
+            return Err("file item has no hash");
+        }
+        for path in &item.relative_path_list {
+            // Both separators, as in `validate_file_transfer_metadata` and the receive binding.
+            let name = path
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .ok_or("file has no name")?;
+            let Some(FileInfoTree::File { size, hash }) = item.file_info_tree_map.get(name) else {
+                return Err("only single files can be pulled whole");
+            };
+            let size = u64::try_from(*size).map_err(|_| "file has a negative size")?;
+            if size > WS_MAX_FRAME_SIZE as u64 {
+                return Err("file exceeds a single WebSocket frame");
+            }
+            files.push(WholeFile {
+                request: WsPullFileRequest::Whole {
+                    id: 0,
+                    hash: item.hash.clone(),
+                    file_name: name.to_owned(),
+                    relative_path: None,
+                },
+                size,
+                hash: hash.clone(),
+            });
+        }
+    }
+    if files.is_empty() {
+        return Err("paste has no files");
+    }
+    Ok(files)
+}
 
 pub(super) struct FilePullService {
     cleanup: Arc<PullCleanup>,
@@ -47,8 +120,7 @@ impl FilePullService {
 
     pub(super) async fn download(
         &self,
-        client: &PullClientApi,
-        address: &HostAndPort,
+        source: &FileSource,
         paste: PasteData,
         guard: Arc<OwnedMutexGuard<()>>,
     ) -> Result<Option<String>, String> {
@@ -59,7 +131,7 @@ impl FilePullService {
         else {
             return Ok(None);
         };
-        self.download_claimed(client, address, download).await
+        self.download_claimed(source, download).await
     }
 
     pub(super) async fn claim_live(
@@ -129,8 +201,7 @@ impl FilePullService {
 
     pub(super) async fn download_claimed(
         &self,
-        client: &PullClientApi,
-        address: &HostAndPort,
+        source: &FileSource,
         claimed: ClaimedDownload,
     ) -> Result<Option<String>, String> {
         let slot = self
@@ -147,7 +218,7 @@ impl FilePullService {
         let peer = paste.app_instance_id.clone();
         landing.permits.as_mut().expect("claimed file pull").slot = Some(slot);
         let destination = self.destination.clone();
-        let mut download = tokio::task::spawn_blocking(move || {
+        let download = tokio::task::spawn_blocking(move || {
             let dao = &landing.cleanup.dao;
             let files = destination.prepare(
                 &mut paste,
@@ -171,50 +242,14 @@ impl FilePullService {
         .await
         .map_err(describe)??;
 
-        let sizes: Vec<_> = download
-            .files
-            .chunks
-            .iter()
-            .map(|chunk| chunk.size)
-            .collect();
-        let peer = peer.as_str();
-        let mut responses = stream::iter(sizes.into_iter().enumerate())
-            .map(|(index, expected)| async move {
-                let request = PullFileRequest {
-                    id: remote_id,
-                    chunk_index: index as i32,
-                };
-                client
-                    .pull_file_chunk(&request, peer, address, expected)
-                    .await
-                    .map(|bytes| (index, bytes))
-                    .map_err(|error| format!("Chunk {index} request failed: {error:?}"))
-            })
-            .buffer_unordered(CHUNKS_PER_DOWNLOAD);
-        while let Some(response) = responses.next().await {
-            match response {
-                Ok((index, bytes)) => {
-                    // The blocking write owns the landing until it finishes, even if
-                    // the async caller is cancelled while awaiting the write.
-                    download = tokio::task::spawn_blocking(move || {
-                        if let Err(error) = download.files.chunks[index].write(&bytes) {
-                            download.landing.discard();
-                            return Err(describe(error));
-                        }
-                        Ok(download)
-                    })
-                    .await
-                    .map_err(describe)??;
-                }
-                Err(error) => {
-                    drop(responses);
-                    tokio::task::spawn_blocking(move || download.landing.discard())
-                        .await
-                        .map_err(describe)?;
-                    return Err(error);
-                }
+        let mut download = match source {
+            FileSource::Http { client, address } => {
+                pull_chunks(client, address, &peer, remote_id, download).await?
             }
-        }
+            FileSource::WebSocket { sessions, files } => {
+                pull_whole_files(sessions, &peer, files, download).await?
+            }
+        };
         tokio::task::spawn_blocking(move || {
             match download
                 .files
@@ -245,6 +280,111 @@ impl FilePullService {
         .await
         .map_err(describe)?
     }
+}
+
+/// Fetches every chunk, writing each as it arrives. On failure the landing is discarded.
+async fn pull_chunks(
+    client: &PullClientApi,
+    address: &HostAndPort,
+    peer: &str,
+    remote_id: i64,
+    mut download: Download,
+) -> Result<Download, String> {
+    let sizes: Vec<_> = download
+        .files
+        .chunks
+        .iter()
+        .map(|chunk| chunk.size)
+        .collect();
+    let mut responses = stream::iter(sizes.into_iter().enumerate())
+        .map(|(index, expected)| async move {
+            let request = PullFileRequest {
+                id: remote_id,
+                chunk_index: index as i32,
+            };
+            client
+                .pull_file_chunk(&request, peer, address, expected)
+                .await
+                .map(|bytes| (index, bytes))
+                .map_err(|error| format!("Chunk {index} request failed: {error:?}"))
+        })
+        .buffer_unordered(CHUNKS_PER_DOWNLOAD);
+    while let Some(response) = responses.next().await {
+        match response {
+            Ok((index, bytes)) => {
+                // The blocking write owns the landing until it finishes, even if
+                // the async caller is cancelled while awaiting the write.
+                download = tokio::task::spawn_blocking(move || {
+                    if let Err(error) = download.files.chunks[index].write(&bytes) {
+                        download.landing.discard();
+                        return Err(describe(error));
+                    }
+                    Ok(download)
+                })
+                .await
+                .map_err(describe)??;
+            }
+            Err(error) => {
+                drop(responses);
+                tokio::task::spawn_blocking(move || download.landing.discard())
+                    .await
+                    .map_err(describe)?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(download)
+}
+
+/// Kotlin `pullFilesViaWs`: requests the files one at a time and writes each after checking
+/// it against its size and hash. On failure the landing is discarded.
+async fn pull_whole_files(
+    sessions: &WsSessionManager,
+    peer: &str,
+    files: &[WholeFile],
+    mut download: Download,
+) -> Result<Download, String> {
+    let mut offset = 0;
+    for file in files {
+        let request = serde_json::to_vec(&file.request).map_err(describe)?;
+        let bytes = sessions
+            .request(
+                peer,
+                message_type::FILE_PULL_REQUEST,
+                request,
+                message_type::FILE_PULL_RESPONSE,
+                WS_FILE_TIMEOUT,
+            )
+            .await
+            .map_err(|error| format!("Whole-file request failed: {error:?}"))
+            .and_then(|bytes| {
+                if bytes.len() as u64 == file.size && codec::hash(&bytes) == file.hash {
+                    Ok(bytes)
+                } else {
+                    Err("Whole-file response failed size/hash validation".to_owned())
+                }
+            });
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tokio::task::spawn_blocking(move || download.landing.discard())
+                    .await
+                    .map_err(describe)?;
+                return Err(error);
+            }
+        };
+        download = tokio::task::spawn_blocking(move || {
+            if let Err(error) = download.files.write_at(offset, &bytes) {
+                download.landing.discard();
+                return Err(describe(error));
+            }
+            Ok(download)
+        })
+        .await
+        .map_err(describe)??;
+        offset += file.size;
+    }
+    Ok(download)
 }
 
 struct Download {
@@ -325,4 +465,45 @@ impl PullCleanup {
 
 fn describe(error: impl Display) -> String {
     error.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_core::paste::{PasteType, create};
+
+    use super::*;
+
+    #[test]
+    fn whole_file_names_split_on_either_separator() {
+        let tree = |name: &str| {
+            (
+                name.into(),
+                FileInfoTree::File {
+                    size: 1,
+                    hash: "h".into(),
+                },
+            )
+        };
+        let item = create::files(
+            Vec::new(),
+            None,
+            vec!["dir/a.txt".into(), "dir\\b.txt".into()],
+            [tree("a.txt"), tree("b.txt")].into_iter().collect(),
+            None,
+        );
+        let paste = PasteData {
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(item)),
+            ..PasteData::default()
+        };
+        let names: Vec<_> = whole_files(&paste)
+            .unwrap()
+            .into_iter()
+            .map(|file| match file.request {
+                WsPullFileRequest::Whole { file_name, .. } => file_name,
+                WsPullFileRequest::Chunk { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(names, ["a.txt", "b.txt"]);
+    }
 }

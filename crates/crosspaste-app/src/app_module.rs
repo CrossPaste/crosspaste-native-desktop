@@ -182,12 +182,16 @@ impl AppModule {
         paste_sync.attach_sync_manager(&sync_manager);
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
-        let paste_pull_service = Arc::new(PastePullService::new(
-            paste_dao.clone(),
-            pull_client_api,
-            sync_manager.clone(),
-            &bootstrap.config,
-        ));
+        let paste_pull_service = Arc::new(
+            PastePullService::new(
+                paste_dao.clone(),
+                pull_client_api,
+                sync_manager.clone(),
+                &bootstrap.config,
+            )
+            .with_ws_sessions(ws_sessions.clone()),
+        );
+        ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
             paste_pull_service.clone(),
@@ -590,6 +594,86 @@ mod tests {
             .unwrap();
         assert_eq!(notice, Some(PeerNotice::Exit("module-test".into())));
         peer_ws.sessions().stop().await;
+    }
+
+    /// An extension's file paste arrives over the session it opened, and the files are pulled
+    /// back over it.
+    #[tokio::test]
+    async fn files_from_an_extension_are_pulled_over_its_session() {
+        use crate::net::ws::test_support::{ExtensionSession, extension_file_paste};
+        use crate::sync::test_support::{Device, wait_until};
+        use crosspaste_core::net::ws::message_type;
+        use crosspaste_core::paste::paste_state;
+        use crosspaste_core::platform::Platform;
+        use crosspaste_storage::secure::SqlSecureDao;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let key_pair = SecureKeyPair::generate();
+        let extension = Device::new("extension");
+        extension
+            .secure_store
+            .save_crypt_public_key("module-test", &key_pair.crypt_public_key_bytes())
+            .unwrap();
+        SqlSecureDao::new(Arc::new(
+            Database::open(&data_dir.path().join(DB_NAME)).unwrap(),
+        ))
+        .save_crypt_public_key(
+            extension.id(),
+            &extension
+                .secure_store
+                .secure_key_pair()
+                .crypt_public_key_bytes(),
+        )
+        .unwrap();
+        let mut app = AppModule::new(Bootstrap {
+            user_dir: data_dir.path().into(),
+            data_dir: data_dir.path().into(),
+            app_instance_id: "module-test".into(),
+            secure_key_pair: key_pair,
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                ..AppConfig::default()
+            },
+        })
+        .unwrap();
+        let port = app.start().await.unwrap();
+        let mut info = extension
+            .sync_info_factory
+            .create_sync_info(Vec::new())
+            .await;
+        info.endpoint_info.platform.name = Platform::CHROME_EXTENSION.into();
+        app.sync_runtime_info_dao
+            .insert_or_update_sync_info(&info, None)
+            .unwrap();
+        wait_until(|| app.sync_manager.get_sync_handler(extension.id()).is_some()).await;
+
+        let mut session = ExtensionSession::connect(port, &extension, "module-test").await;
+        wait_until(|| {
+            app.sync_runtime_info_dao
+                .get_sync_runtime_info(extension.id())
+                .unwrap()
+                .is_some_and(|info| info.connect_state == sync_state::CONNECTED)
+        })
+        .await;
+        session
+            .push(&extension_file_paste(
+                extension.id(),
+                &[("notes.txt", b"hello")],
+            ))
+            .await;
+        session
+            .answer(|_| (message_type::FILE_PULL_RESPONSE, b"hello".to_vec()))
+            .await;
+        wait_until(|| {
+            app.paste_dao
+                .get_paste_data_list(10)
+                .unwrap()
+                .first()
+                .is_some_and(|row| row.paste_state == paste_state::LOADED)
+        })
+        .await;
+        app.shutdown().await;
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
-//! WebSocket paste sends wait for an acknowledgement on the session that sent them.
+//! WebSocket sends wait for their reply on the session that sent them: a paste for its
+//! acknowledgement, a request for its response.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -39,7 +40,10 @@ pub(super) struct OutgoingPaste {
     pub(super) header: WsEnvelopeHeader,
     pub(super) payload: Vec<u8>,
     mode: PayloadMode,
-    pub(super) response: oneshot::Sender<ClientApiResult<()>>,
+    /// The message type that completes a correlated send. Any other reply fails it.
+    reply: &'static str,
+    /// The reply's payload, or empty once an uncorrelated message is written.
+    pub(super) response: oneshot::Sender<ClientApiResult<Vec<u8>>>,
 }
 
 impl WsSessionManager {
@@ -106,6 +110,41 @@ impl WsSessionManager {
                 header,
                 payload,
                 mode,
+                reply: message_type::PASTE_PUSH_ACK,
+                response,
+            });
+            received.await.map_err(|_| unavailable())?.map(drop)
+        })
+        .await
+        .map_err(|_| ClientApiError::RequestTimeout)?
+    }
+
+    /// Kotlin `wsSessionManager.request`: a correlated message whose answer is a `reply`
+    /// message, returned as its payload. An `error` answer fails with the peer's detail.
+    pub(crate) async fn request(
+        &self,
+        peer: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        reply: &'static str,
+        deadline: Duration,
+    ) -> ClientApiResult<Vec<u8>> {
+        let unavailable = || ClientApiError::ConnectionRefused;
+        let session = self.session(peer).ok_or_else(unavailable)?;
+        let mut header = WsEnvelopeHeader::new(kind);
+        header.request_id = Some(uuid::Uuid::new_v4().to_string());
+        let (response, received) = oneshot::channel();
+        timeout(deadline, async {
+            let slot = session
+                .outgoing
+                .reserve()
+                .await
+                .map_err(|_| unavailable())?;
+            slot.send(OutgoingPaste {
+                header,
+                payload,
+                mode: PayloadMode::SingleFrame,
+                reply,
                 response,
             });
             received.await.map_err(|_| unavailable())?
@@ -130,17 +169,20 @@ impl WsSessionManager {
                 header: WsEnvelopeHeader::new(kind),
                 payload: Vec::new(),
                 mode: PayloadMode::SingleFrame,
+                reply: "",
                 response,
             });
             received.await.ok()
         })
         .await;
-        matches!(sent, Ok(Some(Ok(()))))
+        matches!(sent, Ok(Some(Ok(_))))
     }
 }
 
+type Reply = oneshot::Sender<ClientApiResult<Vec<u8>>>;
+
 #[derive(Default)]
-pub(super) struct PendingRequests(HashMap<String, oneshot::Sender<ClientApiResult<()>>>);
+pub(super) struct PendingRequests(HashMap<String, (&'static str, Reply)>);
 
 impl PendingRequests {
     pub(super) async fn prepare(
@@ -151,7 +193,7 @@ impl PendingRequests {
         if command.response.is_closed() {
             return Ok(None);
         }
-        self.0.retain(|_, reply| !reply.is_closed());
+        self.0.retain(|_, (_, response)| !response.is_closed());
         // Only correlated sends wait here; an uncorrelated notice completes once written.
         if command.header.request_id.is_some() && self.0.len() >= OUTGOING_CAPACITY {
             let _ = command.response.send(Err(ClientApiError::with_code(
@@ -175,7 +217,7 @@ impl PendingRequests {
         // Track before writing the last frame. A full-duplex peer can answer as soon
         // as the transport accepts it.
         let response = if let Some(id) = request_id {
-            self.0.insert(id, command.response);
+            self.0.insert(id, (command.reply, command.response));
             None
         } else {
             Some(command.response)
@@ -185,14 +227,14 @@ impl PendingRequests {
 
     pub(super) fn sent(&mut self, batch: SendingPaste) {
         if let Some(response) = batch.response {
-            let _ = response.send(Ok(()));
+            let _ = response.send(Ok(Vec::new()));
         }
     }
 
     pub(super) fn complete(&mut self, header: WsEnvelopeHeader, payload: Vec<u8>) {
-        if let Some(response) = header.request_id.and_then(|id| self.0.remove(&id)) {
-            let result = if header.kind == message_type::PASTE_PUSH_ACK {
-                Ok(())
+        if let Some((reply, response)) = header.request_id.and_then(|id| self.0.remove(&id)) {
+            let result = if header.kind == reply {
+                Ok(payload)
             } else {
                 let detail = String::from_utf8_lossy(&payload);
                 Err(ClientApiError::with_code(
@@ -207,7 +249,7 @@ impl PendingRequests {
 
 pub(super) struct SendingPaste {
     writer: EnvelopeWriter,
-    response: Option<oneshot::Sender<ClientApiResult<()>>>,
+    response: Option<Reply>,
 }
 
 impl SendingPaste {
