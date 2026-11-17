@@ -23,6 +23,7 @@ mod secure;
 mod secure_store;
 mod send_command;
 mod striped_mutex;
+mod terminal_text;
 // The handler queries and manual resolves are driven by the UI, mDNS, and sync.
 #[allow(dead_code)]
 mod sync;
