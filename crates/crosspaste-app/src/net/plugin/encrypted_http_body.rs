@@ -250,6 +250,7 @@ mod tests {
 
         let cases = vectors["cases"].as_array().unwrap();
         assert_eq!(cases.len(), 5);
+        let mut split_writes = 0;
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let body = base64(&case["body"]);
@@ -277,10 +278,10 @@ mod tests {
                 rest = tail;
             }
             assert!(rest.is_empty(), "{name}: trailing bytes");
-            if name == "split" {
-                assert!(payloads.len() > 1, "Kotlin split one write into records");
-            } else {
-                assert_eq!(payloads.len(), writes.len(), "{name}: one record per write");
+            // Kotlin never merges flushed writes; it may cut one write into several records.
+            assert!(payloads.len() >= writes.len(), "{name}: writes merged");
+            if payloads.len() > writes.len() {
+                split_writes += 1;
             }
 
             // Framing each of Kotlin's records the Rust way gives Kotlin's body byte for byte.
@@ -296,6 +297,10 @@ mod tests {
                 .collect();
             assert_eq!(framed, body, "{name}");
         }
+        assert!(
+            split_writes > 0,
+            "no case has a write Kotlin cut into records"
+        );
     }
 
     #[test]
