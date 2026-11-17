@@ -1299,3 +1299,72 @@ async fn http_liveness_resumes_after_the_websocket_closes() {
     manager.stop();
     local_ws.sessions.stop().await;
 }
+
+#[tokio::test]
+async fn lifecycle_notices_reach_the_peer_over_its_session() {
+    let client = Device::new("client");
+    let server = Device::new("server");
+    client.pair(&server);
+    let server = connector(&server);
+    let client = connector(&client);
+    let mut notices = server.sessions.take_notices().unwrap();
+    assert!(server.sessions.take_notices().is_none());
+    let server_listening = serve(ws_routing(server.clone())).await;
+
+    // No session yet: the caller falls back to HTTP.
+    assert!(
+        !client
+            .sessions
+            .send_control("server", message_type::NOTIFY_EXIT, Duration::from_secs(1))
+            .await
+    );
+    client.connect_after_heartbeat(
+        "server",
+        crate::platform_utils::platform(),
+        HostAndPort::new(LOOPBACK, server_listening.port),
+    );
+    wait_until(|| client.sessions.is_connected("server") && server.sessions.is_connected("client"))
+        .await;
+
+    for (kind, expected) in [
+        (message_type::NOTIFY_EXIT, PeerNotice::Exit("client".into())),
+        (
+            message_type::NOTIFY_REMOVE,
+            PeerNotice::Remove("client".into()),
+        ),
+    ] {
+        assert!(
+            client
+                .sessions
+                .send_control("server", kind, Duration::from_secs(5))
+                .await
+        );
+        let notice = timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notice, expected);
+    }
+    // The session survives a notice; the receiver decides what to do with the peer.
+    assert!(server.sessions.is_connected("client"));
+    client.sessions.stop().await;
+    server.sessions.stop().await;
+}
+
+#[tokio::test]
+async fn lifecycle_notices_beyond_the_queue_bound_are_dropped() {
+    let sessions = WsSessionManager::default();
+    let mut notices = sessions.take_notices().unwrap();
+    for i in 0..65 {
+        sessions.notice(PeerNotice::Exit(format!("peer-{i}")));
+    }
+    let mut received = Vec::new();
+    while let Ok(notice) = notices.try_recv() {
+        received.push(notice);
+    }
+    assert_eq!(received.len(), 64);
+    assert_eq!(received[63], PeerNotice::Exit("peer-63".into()));
+    // Draining makes room again.
+    sessions.notice(PeerNotice::Remove("peer".into()));
+    assert_eq!(notices.try_recv(), Ok(PeerNotice::Remove("peer".into())));
+}

@@ -1,9 +1,10 @@
 //! Port of Kotlin `GeneralSyncHandler` (with its single-implementation `SyncHandler`
 //! interface): one per known device. It watches the device's stored record and asks the
 //! resolver to act when the record changes in a way that needs it, and polls on the
-//! [`SyncPollingManager`] schedule.
+//! [`SyncPollingManager`] schedule. Settings, exit, and removal requests go through the
+//! resolver as events, like resolves, so they run under the device's lock.
 //!
-//! The pairing, settings, exit, and removal requests come with the device lifecycle.
+//! The v2 pairing requests come with the v2 fallback.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -218,6 +219,50 @@ impl SyncHandler {
         self.force_resolve();
     }
 
+    pub fn update_allow_send(&self, allow_send: bool) {
+        self.emitter.emit(SyncEvent::UpdateAllowSend {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            allow_send,
+        });
+    }
+
+    pub fn update_allow_receive(&self, allow_receive: bool) {
+        self.emitter.emit(SyncEvent::UpdateAllowReceive {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            allow_receive,
+        });
+    }
+
+    pub fn update_note_name(&self, note_name: String) {
+        self.emitter.emit(SyncEvent::UpdateNoteName {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            note_name,
+        });
+    }
+
+    /// Tells the peer this device is going offline and waits until that is done (or the
+    /// manager stopped). The caller sets the deadline and then stops the handler.
+    pub async fn notify_exit(&self) {
+        let (completion, completed) = oneshot::channel();
+        self.emitter.emit(SyncEvent::NotifyExit {
+            sync_runtime_info: self.current_sync_runtime_info(),
+            completion,
+        });
+        let _ = completed.await;
+    }
+
+    pub fn mark_exit(&self) {
+        self.emitter.emit(SyncEvent::MarkExit {
+            sync_runtime_info: self.current_sync_runtime_info(),
+        });
+    }
+
+    pub fn remove_device(&self) {
+        self.emitter.emit(SyncEvent::RemoveDevice {
+            sync_runtime_info: self.current_sync_runtime_info(),
+        });
+    }
+
     /// Stops watching and polling (Kotlin `cancelScope`). Also done on drop.
     pub fn cancel_scope(&self) {
         for task in self
@@ -228,6 +273,14 @@ impl SyncHandler {
         {
             task.abort();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tasks_finished(&self) -> bool {
+        self.tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     #[cfg(test)]
@@ -276,10 +329,7 @@ mod tests {
                 .await
                 .expect("an event")
                 .expect("the channel is open");
-            match event {
-                SyncEvent::Resolve { .. } => "Resolve",
-                SyncEvent::ForceResolve { .. } => "ForceResolve",
-            }
+            event.name()
         }
 
         async fn assert_quiet(&mut self) {

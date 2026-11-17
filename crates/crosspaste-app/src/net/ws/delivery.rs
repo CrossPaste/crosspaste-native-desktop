@@ -115,6 +115,30 @@ impl WsSessionManager {
     }
 }
 
+impl WsSessionManager {
+    /// Kotlin `wsSessionManager.send(peer, WsEnvelope(type = kind))` for an empty control
+    /// message such as `notify_exit`. True once the message was written to the peer's
+    /// current session; false when there is none or it did not go out within `deadline`.
+    pub async fn send_control(&self, peer: &str, kind: &str, deadline: Duration) -> bool {
+        let Some(session) = self.session(peer) else {
+            return false;
+        };
+        let (response, received) = oneshot::channel();
+        let sent = timeout(deadline, async {
+            let slot = session.outgoing.reserve().await.ok()?;
+            slot.send(OutgoingPaste {
+                header: WsEnvelopeHeader::new(kind),
+                payload: Vec::new(),
+                mode: PayloadMode::SingleFrame,
+                response,
+            });
+            received.await.ok()
+        })
+        .await;
+        matches!(sent, Ok(Some(Ok(()))))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PendingRequests(HashMap<String, oneshot::Sender<ClientApiResult<()>>>);
 
@@ -128,7 +152,8 @@ impl PendingRequests {
             return Ok(None);
         }
         self.0.retain(|_, reply| !reply.is_closed());
-        if self.0.len() >= OUTGOING_CAPACITY {
+        // Only correlated sends wait here; an uncorrelated notice completes once written.
+        if command.header.request_id.is_some() && self.0.len() >= OUTGOING_CAPACITY {
             let _ = command.response.send(Err(ClientApiError::with_code(
                 Code::SYNC_PASTE_ERROR,
                 "Too many pending WebSocket deliveries",
