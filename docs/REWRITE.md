@@ -53,7 +53,8 @@ Status: ✅ done (fixtures pass) · 🚧 in progress · ⬜ not started
 
 | Kotlin (crosspaste-desktop) | Rust (`crosspaste-core`) | Status |
 |---|---|---|
-| `core/.../utils/MurmurHash3.kt` (128x64) | `codec::murmur3` | ✅ |
+| `core/.../utils/MurmurHash3.kt` (128x64, with `StreamingMurmurHash3`) | `codec::murmur3::{hash128_x64, StreamingMurmurHash3}` | ✅ |
+| `shared/.../utils/FileUtils.getFileHash` (`CodecsUtils.hash(path)`) | `codec::{hash_file, hash_reader}` | ✅ (matches `kotlin_file_hash_golden.json`; an empty file hashes to its MurmurHash3, not to `""` as the in-memory `hash` does) |
 | `core/.../utils/CodecsUtils.kt`, `StringUtils.appendHex` | `codec::{hash, hash_str, hash_strings, base64_*}` | ✅ |
 | `core/.../serializer/Base64ByteArraySerializer.kt` | `codec::{base64_bytes, base64_bytes_opt}` | ✅ |
 | `core/.../paste/PasteType.kt`, `PasteState.kt`, `item/PasteItemProperties.kt` | `paste::{PasteType, paste_state, properties}` | ✅ |
@@ -210,7 +211,8 @@ On 2026-11-14, the Rust headless module and Kotlin Desktop 2.3.1 `DesktopPasteBo
 | Area | Kotlin | Status |
 |---|---|---|
 | Reuse the live receive rules to retire older matching copies when storing a non-file history pull in `complete_pull_receipt`. Use one transaction for the insert, retirement, and receipt settlement. | `PasteReleaseService.releaseRemoteNonFilePaste`, `markDeleteSameHash` | ✅ |
-| Streaming MurmurHash3 for file hashing | `MurmurHash3` streaming API, desktop `FileUtils` | ⬜ |
+| Streaming MurmurHash3 for file hashing | `MurmurHash3` streaming API, desktop `FileUtils` | ✅ (`codec::hash_file`) |
+| File info trees for local file and image pastes | `FileUtils.getFileInfoTree`, `FileInfoTreeBuilder` | ⬜ (with clipboard capture in phase 6. Kotlin reads metadata through okio's `NioSystemFileSystem` with `NOFOLLOW_LINKS`, so a symlink is a single file whose size is the link's own size, while `getFileHash` opens the link and hashes its target. A symlink to a directory therefore fails to hash. Decide whether to match this before porting) |
 | Pairing v2 (SAS) fallback for older clients | `app/.../sync/PairingCredential.kt`, `SyncResolver.kt` (v2 path) | ⬜ (deferred, not in the first release) |
 | WebSocket non-file clipboard dispatch, acknowledgements, relay and liveness integration | `app/.../net/ws/WsMessageHandler.kt`, `WsPendingRequests.kt`, `sync/SyncResolver.kt`, `GeneralSyncManager.kt` | ✅ (headless live receive and explicit in-process send, with managed sessions and HTTP fallback) |
 | Item updates: `copy(extraInfo)`, `copy(update)`, `updateExtraInfo`, `applyRenameMap` + `PasteFiles.computeRenamedFileData`; port the `copy` tests in `CreatePasteItemHelperTest` with them | `core/.../paste/item/*PasteItem.kt`, `PasteFiles.kt` | ⬜ (when UI/sync needs them) |
@@ -226,6 +228,8 @@ On 2026-11-14, the Rust headless module and Kotlin Desktop 2.3.1 `DesktopPasteBo
 - `wire`: `{name, type, input, output}`. Rust decodes `input`, re-encodes it, and must produce `output` exactly. Cases where `input != output` cover decode tolerance (unknown keys, missing defaults, legacy shapes).
 - `stored`: the same for the legacy database/import JSON.
 - `hashes`, `hashArrays`: content hash vectors (all tail lengths 0 to 40, Unicode, large input).
+
+`crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json` holds file hashes from the desktop `FileUtils.getFileHash`, which streams a file through MurmurHash3 in 80 KiB reads (checked by `crates/crosspaste-core/tests/kotlin_file_hash_golden.rs`). Each file holds the generator's `bytes(size, seed)` pattern, and the sizes cover an empty file, the 16-byte block edges, and the read buffer's edges.
 - `txtRecords`: mDNS TXT chunking.
 - `searchTerms`: the search words and search text `DesktopSearchContentService` makes of non-CJK inputs.
 - `htmlTexts`, `rtfTexts`: the text `HtmlUtils.getHtmlText` and Swing's RTF reader extract, including their quirks (backslash-n in HTML text, `<noscript>` in the head and the body, `<pre>` losing a leading line break in the second parse, which elements hold data (HTML `script`/`style`/`iframe`/`xmp`/`noembed`/`noframes`, SVG `script`) and which hold text (SVG and MathML `style`, MathML `script`), nested `\rtf`, `\*` groups and stylesheet-defined styles, RTF code pages, `\bin`, unclosed groups, a stray `}`).
@@ -258,7 +262,7 @@ To regenerate (after the Kotlin side changes, or to add cases):
    CROSSPASTE_FIXTURE_OUT=<this repo>/crates/crosspaste-core/tests/fixtures/kotlin_golden.json \
      ./gradlew app:desktopTest --tests "com.crosspaste.rustfixture.*" --rerun
    ```
-   For the crypto fixtures, run the `generateCrypto` test with `CROSSPASTE_CRYPTO_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json`. Keys and IVs are random, so every run rewrites the whole file. For the SPAKE2 fixtures, run the `generatePake` test with `CROSSPASTE_PAKE_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_pake_golden.json`; its scalars are fixed, so the output is stable. For the schema fixture, run the `generateSchema` test with `CROSSPASTE_SCHEMA_FIXTURE_OUT=<this repo>/crates/crosspaste-storage/tests/fixtures/kotlin_schema.json`. For the task fixture, run the `generateTask` test with `CROSSPASTE_TASK_FIXTURE_OUT=<this repo>/crates/crosspaste-storage/tests/fixtures/kotlin_task_golden.json`.
+   For the crypto fixtures, run the `generateCrypto` test with `CROSSPASTE_CRYPTO_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_crypto_golden.json`. Keys and IVs are random, so every run rewrites the whole file. For the SPAKE2 fixtures, run the `generatePake` test with `CROSSPASTE_PAKE_FIXTURE_OUT=<this repo>/crates/crosspaste-crypto/tests/fixtures/kotlin_pake_golden.json`; its scalars are fixed, so the output is stable. For the schema fixture, run the `generateSchema` test with `CROSSPASTE_SCHEMA_FIXTURE_OUT=<this repo>/crates/crosspaste-storage/tests/fixtures/kotlin_schema.json`. For the task fixture, run the `generateTask` test with `CROSSPASTE_TASK_FIXTURE_OUT=<this repo>/crates/crosspaste-storage/tests/fixtures/kotlin_task_golden.json`. For the file hash fixture, run the `generateFileHashes` test with `CROSSPASTE_FILE_HASH_FIXTURE_OUT=<this repo>/crates/crosspaste-core/tests/fixtures/kotlin_file_hash_golden.json`; its output is stable.
 3. Copy the generator back here if you changed it, then run `cargo test`.
 
 To regenerate the WebSocket vectors, run the generator's `generateWebSocketAuthentication` test with `CROSSPASTE_CRYPTO_FIXTURE_IN` set to the existing Kotlin crypto fixture and `CROSSPASTE_WS_FIXTURE_OUT` set to the WebSocket fixture path. Regenerate the WebSocket vectors whenever the crypto fixture's keys change.
