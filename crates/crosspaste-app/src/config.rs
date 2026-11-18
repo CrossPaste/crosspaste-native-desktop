@@ -27,7 +27,7 @@ pub struct AppConfig {
     pub enable_discovery: bool,
     /// The interface names the user chose, as a JSON array inside a string (Kotlin stores it
     /// so); `[]` lets the app pick one.
-    #[serde(default = "default_use_network_interfaces")]
+    #[serde(default = "default_empty_json_list")]
     pub use_network_interfaces: String,
     #[serde(default = "default_true")]
     pub enable_auto_paste_pull: bool,
@@ -47,6 +47,22 @@ pub struct AppConfig {
     /// (`/sync/showPairingCode`), which opens the pairing v3 acceptance window.
     #[serde(default = "default_true")]
     pub enable_remote_show_pairing_code: bool,
+    /// Whether the clipboard is captured at all.
+    #[serde(default = "default_true")]
+    pub enable_pasteboard_listening: bool,
+    /// Whether the content already on the clipboard at launch is ignored.
+    #[serde(default = "default_true")]
+    pub enable_skip_pre_launch_pasteboard_content: bool,
+    /// The macOS change count when capture last stopped (Kotlin writes it; -1 before that).
+    #[serde(default = "default_last_pasteboard_change_count")]
+    pub last_pasteboard_change_count: i64,
+    /// Applications never captured from: exact names, as a JSON array inside a string.
+    #[serde(default = "default_empty_json_list")]
+    pub source_exclusions: String,
+    /// Case-insensitive substrings of excluded application names, as a JSON array inside a
+    /// string.
+    #[serde(default = "default_empty_json_list")]
+    pub source_exclusion_patterns: String,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -118,7 +134,7 @@ impl Default for AppConfig {
             storage_path: String::new(),
             port: DEFAULT_PORT.into(),
             enable_discovery: true,
-            use_network_interfaces: default_use_network_interfaces(),
+            use_network_interfaces: default_empty_json_list(),
             enable_auto_paste_pull: true,
             enable_encrypt_sync: false,
             enable_clipboard_relay: false,
@@ -126,12 +142,17 @@ impl Default for AppConfig {
             max_backup_file_size: default_max_backup_file_size(),
             large_file_destination_path: String::new(),
             enable_remote_show_pairing_code: true,
+            enable_pasteboard_listening: true,
+            enable_skip_pre_launch_pasteboard_content: true,
+            last_pasteboard_change_count: default_last_pasteboard_change_count(),
+            source_exclusions: default_empty_json_list(),
+            source_exclusion_patterns: default_empty_json_list(),
             paste_sync: PasteSyncConfig::default(),
         }
     }
 }
 
-fn default_use_network_interfaces() -> String {
+fn default_empty_json_list() -> String {
     "[]".into()
 }
 
@@ -144,6 +165,10 @@ fn default_port() -> i32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_last_pasteboard_change_count() -> i64 {
+    -1
 }
 
 fn default_max_non_file_paste_size() -> i64 {
@@ -199,6 +224,28 @@ mod tests {
                 ..AppConfig::default()
             }
         );
+    }
+
+    /// The capture settings under Kotlin's names, and Kotlin's defaults when absent.
+    #[test]
+    fn reads_the_capture_settings() {
+        let config = load(
+            br#"{"enablePasteboardListening":false,"enableSkipPreLaunchPasteboardContent":false,
+                "lastPasteboardChangeCount":4711,"sourceExclusions":"[\"Bitwarden\"]",
+                "sourceExclusionPatterns":"[\"pass\"]"}"#,
+        );
+        assert!(!config.enable_pasteboard_listening);
+        assert!(!config.enable_skip_pre_launch_pasteboard_content);
+        assert_eq!(config.last_pasteboard_change_count, 4711);
+        assert_eq!(config.source_exclusions, r#"["Bitwarden"]"#);
+        assert_eq!(config.source_exclusion_patterns, r#"["pass"]"#);
+
+        let defaults = AppConfig::default();
+        assert!(defaults.enable_pasteboard_listening);
+        assert!(defaults.enable_skip_pre_launch_pasteboard_content);
+        assert_eq!(defaults.last_pasteboard_change_count, -1);
+        assert_eq!(defaults.source_exclusions, "[]");
+        assert_eq!(defaults.source_exclusion_patterns, "[]");
     }
 
     #[test]

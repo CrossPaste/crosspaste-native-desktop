@@ -7,6 +7,7 @@
 use ego_tree::{NodeId, NodeRef};
 use html5ever::driver::{self, ParseOpts};
 use html5ever::tendril::TendrilSink;
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{QualName, local_name, ns};
 use scraper::{ElementRef, Html, HtmlTreeSink, Node};
@@ -28,7 +29,14 @@ use crate::text::kotlin_trim;
 /// Kotlin returns `null` only when ksoup throws, which the HTML5 parser never does here, so
 /// this always returns `Some`.
 pub fn get_html_text(html: &str) -> Option<String> {
-    let mut document = Html::parse_document(html);
+    let mut document = driver::parse_document(
+        HtmlTreeSink::new(Html::new_document()),
+        ParseOpts {
+            tokenizer: keep_bom(),
+            ..Default::default()
+        },
+    )
+    .one(html);
     let Some(body) = document.root_element().children().find(
         |node| matches!(node.value(), Node::Element(e) if matches!(e.name(), "body" | "frameset")),
     ) else {
@@ -116,13 +124,21 @@ fn insert_line_markers(document: &mut Html, body: NodeId) {
 }
 
 /// `Jsoup.parseBodyFragment`, with `<noscript>` read as markup as ksoup does in a body.
+/// ksoup keeps a leading byte-order mark as text; html5ever drops it unless told not to.
+fn keep_bom() -> TokenizerOpts {
+    TokenizerOpts {
+        discard_bom: false,
+        ..Default::default()
+    }
+}
+
 fn parse_body_fragment(html: &str) -> Html {
     let opts = ParseOpts {
+        tokenizer: keep_bom(),
         tree_builder: TreeBuilderOpts {
             scripting_enabled: false,
             ..Default::default()
         },
-        ..Default::default()
     };
     driver::parse_fragment(
         HtmlTreeSink::new(Html::new_fragment()),
@@ -188,6 +204,16 @@ fn is_html_like(node: NodeRef<Node>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ksoup keeps a leading byte-order mark as a text node before the first block (checked
+    /// against Kotlin, `kotlin_pasteboard_golden.json` `html_bom`).
+    #[test]
+    fn a_leading_byte_order_mark_is_text() {
+        assert_eq!(
+            get_html_text("\u{FEFF}<p>bom</p>").as_deref(),
+            Some("\u{FEFF}\nbom")
+        );
+    }
 
     #[test]
     fn keeps_text_and_breaks_lines_at_br_and_p() {

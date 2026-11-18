@@ -1,0 +1,71 @@
+//! The platform layer of clipboard capture, shared by every OS.
+//!
+//! Each platform reads its clipboard with its own native API behind [`Pasteboard`]: change
+//! detection, the markers that decide whether a change is recorded at all, the content
+//! normalized into [`PasteboardContents`], and the application in front. The capture pipeline
+//! in `crosspaste-app` turns the contents into `PasteData` the same way on every platform, so
+//! platform formats (a macOS URL, a Windows `CF_HTML` header) are unwrapped here.
+
+/// Content another Apple device put on the pasteboard (Kotlin `getPasteboardChangeCount`'s
+/// `remote` value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSource {
+    /// Copied on this device.
+    Local,
+    /// Universal Clipboard (`com.apple.is-remote-clipboard`).
+    UniversalClipboard,
+    /// Xcode's pasteboard sync with an attached device (`com.apple.coredevice.dtpasteboardd.sync`).
+    DeviceSync,
+}
+
+impl RemoteSource {
+    pub fn is_remote(self) -> bool {
+        self != RemoteSource::Local
+    }
+}
+
+/// One look at the clipboard's change counter, with the markers of the content it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteboardChange {
+    pub change_count: i64,
+    /// The markers below are scanned only when the count moved; otherwise they are unset.
+    pub remote: RemoteSource,
+    /// CrossPaste wrote this content itself (`com.crosspaste`).
+    pub from_crosspaste: bool,
+    /// A password manager or private source marked the content as secret or transient
+    /// (nspasteboard.org types, 1Password); it is never recorded.
+    pub concealed: bool,
+}
+
+/// One representation of the clipboard content, decoded to text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Representation {
+    Text(String),
+    Html(String),
+    Rtf(String),
+    Url(String),
+}
+
+/// What the capture pipeline reads from the clipboard. At most one representation of each
+/// kind; an empty list is content of types CrossPaste does not record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasteboardContents {
+    pub representations: Vec<Representation>,
+}
+
+/// One platform's clipboard. Every method is cheap enough to call from a polling loop, but may
+/// block on the window server, so callers run it off the async executor.
+pub trait Pasteboard: Send + Sync {
+    /// The change counter alone.
+    fn change_count(&self) -> i64;
+
+    /// The change counter, with the markers scanned when it differs from `known`.
+    fn change(&self, known: i64) -> PasteboardChange;
+
+    /// The content, or `None` while the clipboard has no item with a type yet (an app that
+    /// cleared it has not written the new content), which the caller retries.
+    fn read(&self) -> Option<PasteboardContents>;
+
+    /// The localized name of the application in front, the source of a capture.
+    fn active_app_name(&self) -> Option<String>;
+}
