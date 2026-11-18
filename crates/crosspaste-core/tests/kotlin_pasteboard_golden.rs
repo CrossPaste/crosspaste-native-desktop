@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use crosspaste_core::html_color::get_background_color;
-use crosspaste_core::net::java_url::is_valid_url;
+use crosspaste_core::net::url_validity::is_valid_url;
 use crosspaste_core::paste::color_parser::{parse_hex_color, to_color};
 use serde_json::Value;
 
@@ -77,16 +77,54 @@ fn html_backgrounds_match_kotlin() {
     assert_eq!(divergent, HTML_BACKGROUND_DIVERGENCES.len());
 }
 
+/// Inputs where the `url` crate and Kotlin's `URI(value).toURL()` disagree. The crate accepts
+/// some text Kotlin rejects (invalid percent escapes and `|`, which the crate percent-encodes; a
+/// `jar:` without `!/`; an empty `mailto:`; a second `#` in the fragment; a Windows path after
+/// `file:`), and rejects some Kotlin accepts (out-of-range, signed, and non-ASCII ports, IPv6
+/// zone ids, IPv4-shaped hostnames like `256.1.1.1`, an empty host, and the `url:` prefix).
+/// Neither direction touches a well-formed http(s) URL. See "Known, intentional divergences" in
+/// `docs/REWRITE.md`.
+const URL_DIVERGENCES: &[&str] = &[
+    "https://example.com/%zz",
+    "https://example.com/|pipe",
+    "http://example.com:99999",
+    "http://example.com:-1",
+    "http://[::1%en0]/",
+    "http://[fe80::1%25en0]/",
+    "http://1.2.3.4.5/",
+    "http://256.1.1.1/",
+    "http://host:+80/",
+    "http://host:\u{0668}\u{0660}/",
+    "http://host/p?q=1#f#g",
+    "http://:80/",
+    "http:?q",
+    "jar:http://x/a.jar",
+    "jar:jar:http://x!/a!/b",
+    "file:C:\\x",
+    "mailto:",
+    "url:http://example.com/u",
+    "URL:https://example.com",
+    "url:mailto:a@b",
+];
+
 #[test]
-fn url_validity_matches_kotlin() {
+fn url_validity_matches_kotlin_except_the_listed_divergences() {
+    let mut divergent = 0;
     for case in cases("urls") {
         let input = case["input"].as_str().unwrap();
-        assert_eq!(
-            is_valid_url(input),
-            case["valid"].as_bool().unwrap(),
-            "{input:?}"
-        );
+        let kotlin = case["valid"].as_bool().unwrap();
+        if URL_DIVERGENCES.contains(&input) {
+            divergent += 1;
+            assert_ne!(
+                is_valid_url(input),
+                kotlin,
+                "no longer divergent: {input:?}"
+            );
+        } else {
+            assert_eq!(is_valid_url(input), kotlin, "{input:?}");
+        }
     }
+    assert_eq!(divergent, URL_DIVERGENCES.len());
 }
 
 /// Kotlin converts an RTF paste to HTML (Swing's `MinimalHTMLWriter`) only to read a background

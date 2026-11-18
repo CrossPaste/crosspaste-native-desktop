@@ -1,7 +1,7 @@
 # Licensing and third-party provenance
 
 CrossPaste Native Desktop is AGPL-3.0. That licence is incompatible with code derived from
-GPLv2-only sources, so this repository does not translate such sources into Rust.
+GPLv2-only sources, so new code must not translate such sources into Rust.
 
 ## Rules for matching another implementation
 
@@ -17,10 +17,8 @@ GPLv2-only sources, so this repository does not translate such sources into Rust
 
 ## Current state
 
-- `crosspaste-core::net::java_url` is implemented from RFC 2396/3986, RFC 2732, and the JVM's
-  documented and observable behaviour. It reuses no JDK source text, structure, or masks, and is
-  checked against `kotlin_pasteboard_golden.json` `urls` and by differential testing against JBR
-  25 (the JVM CrossPaste ships).
+- URL validity (`crosspaste-core::net::url_validity`) comes from the MIT/Apache-2.0 `url` crate;
+  no JDK code is involved.
 - `crosspaste-core::rtf` (and the character tables in `rtf/charsets.rs`) is still a close port of
   Swing's `RTFParser`/`RTFReader` and of the JDK's `charsets/*.txt` tables. It has to be
   reimplemented from the RTF specification (and the tables regenerated from the Unicode

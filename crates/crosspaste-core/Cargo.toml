@@ -24,3 +24,5 @@ html5ever = "0.40"
 scraper = "0.29"
 # The `\fcharset` code pages of RTF text (Kotlin uses the JDK charsets).
 encoding_rs = "0.8"
+# URL validity for the URL-item heuristic (Kotlin uses `java.net.URI`/`URL`).
+url = "2"
