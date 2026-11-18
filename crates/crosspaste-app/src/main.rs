@@ -14,6 +14,8 @@ mod pair_command;
 mod pairing;
 mod paths;
 mod persist;
+// Local clipboard capture.
+mod paste;
 // The acceptor's PIN until the UI shows it.
 mod pin_display;
 mod platform_utils;

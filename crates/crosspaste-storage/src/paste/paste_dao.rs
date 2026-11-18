@@ -842,6 +842,62 @@ LIMIT ?3",
         }
     }
 
+    /// Kotlin `updatePasteDataToLoaded` (`PasteReleaseService.writeLoadedRow`): a locally
+    /// collected row gets its final items and becomes loaded. `false` when no row has this id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_paste_data_to_loaded(
+        &self,
+        id: i64,
+        paste_appear_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_type: i32,
+        paste_search_content: &str,
+        size: i64,
+        hash: &str,
+    ) -> Result<bool> {
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteState = 1,
+    pasteType = :pasteType,
+    pasteSearchContent = :pasteSearchContent,
+    size = :size,
+    hash = :hash
+WHERE id = :id",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_appear_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteType": paste_type,
+                ":pasteSearchContent": paste_search_content,
+                ":size": size,
+                ":hash": hash,
+                ":id": id,
+            },
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Kotlin `PasteReleaseService.markDeleteSameHash` without reference files: a new local
+    /// paste retires the loaded, untagged rows of the same type and hash from the last day. The
+    /// probe and the marks share one write transaction, so a concurrent release of the same
+    /// content sees this one's result. Returns the queued delete tasks.
+    pub fn mark_delete_same_hash(&self, id: i64, paste_type: i32, hash: &str) -> Result<Vec<i64>> {
+        if hash.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let ids = same_hash_paste_data_ids(&tx, hash, paste_type, id)?;
+        let tasks = if ids.is_empty() {
+            Vec::new()
+        } else {
+            mark_deleted_and_queue_tasks(&tx, &ids, false)?
+        };
+        tx.commit()?;
+        Ok(tasks)
+    }
+
     /// Kotlin `markDeletePasteData`: the user deleted the row. It is marked deleted, a receive
     /// it was the landing row of is settled (so the remote paste is not pulled again), and its
     /// delete task is queued. Returns the queued task.

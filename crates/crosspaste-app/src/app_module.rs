@@ -37,12 +37,20 @@ use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
+use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
+use crate::paste::paste_release_service::PasteReleaseService;
+use crate::paste::plugin::process_plugin::process_plugins;
+use crate::paste::plugin::type_plugin::type_plugins;
+use crate::paste::source_exclusion::DesktopSourceExclusionService;
+use crate::paste::system_pasteboard;
+use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
+use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_service::{PasteSyncService, Relay};
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
@@ -76,6 +84,9 @@ pub struct AppModule {
         tokio::task::JoinHandle<()>,
     )>,
     paste_server: PasteServer,
+    /// `None` on platforms without a clipboard reader yet.
+    pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    enable_pasteboard_listening: bool,
 }
 
 impl AppModule {
@@ -96,6 +107,35 @@ impl AppModule {
             database.clone(),
             user_data_path_provider.clone(),
         ));
+
+        // Paste component module: local clipboard capture
+        let config = &bootstrap.config;
+        let paste_release_service = Arc::new(PasteReleaseService::new(
+            paste_dao.clone(),
+            process_plugins(non_file_limit_bytes(config.max_non_file_paste_size)),
+        ));
+        let transferable_consumer = Arc::new(TransferableConsumer::new(
+            app_info.app_instance_id.clone(),
+            paste_dao.clone(),
+            paste_release_service,
+            type_plugins(),
+        ));
+        let pasteboard_service = system_pasteboard().map(|pasteboard| {
+            Arc::new(MacosPasteboardService::new(
+                pasteboard,
+                transferable_consumer,
+                DesktopSourceExclusionService::new(
+                    &config.source_exclusions,
+                    &config.source_exclusion_patterns,
+                ),
+                PasteboardConfig {
+                    enable_skip_pre_launch_pasteboard_content: config
+                        .enable_skip_pre_launch_pasteboard_content,
+                    last_pasteboard_change_count: config.last_pasteboard_change_count,
+                },
+            ))
+        });
+        let enable_pasteboard_listening = config.enable_pasteboard_listening;
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
         // paste server; here the server publishes it on this channel once it listens.
@@ -280,6 +320,8 @@ impl AppModule {
             relay_worker: None,
             push_sweep: None,
             paste_server,
+            pasteboard_service,
+            enable_pasteboard_listening,
         })
     }
 
@@ -358,6 +400,12 @@ impl AppModule {
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&mut self) -> io::Result<u16> {
+        // Kotlin starts the pasteboard service first, when listening is enabled.
+        if self.enable_pasteboard_listening
+            && let Some(pasteboard_service) = &self.pasteboard_service
+        {
+            pasteboard_service.start();
+        }
         if self.push_sweep.is_none() {
             let push_sessions = self.push_sessions.clone();
             match tokio::task::spawn_blocking(move || push_sessions.recover_interrupted()).await {
@@ -413,6 +461,9 @@ impl AppModule {
         }
         // Upgraded sockets run outside the HTTP server's graceful shutdown.
         self.ws_sessions.stop().await;
+        if let Some(pasteboard_service) = &self.pasteboard_service {
+            pasteboard_service.stop();
+        }
         if let Some(discovery) = &mut self.discovery {
             discovery.stop().await;
         }
@@ -456,6 +507,7 @@ mod tests {
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
+                enable_pasteboard_listening: false,
                 ..AppConfig::default()
             },
         })
@@ -555,6 +607,7 @@ mod tests {
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
+                enable_pasteboard_listening: false,
                 ..AppConfig::default()
             },
         })
@@ -635,6 +688,7 @@ mod tests {
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
+                enable_pasteboard_listening: false,
                 ..AppConfig::default()
             },
         })
@@ -689,6 +743,7 @@ mod tests {
             config: AppConfig {
                 port: 0,
                 enable_discovery: false,
+                enable_pasteboard_listening: false,
                 ..AppConfig::default()
             },
         })
