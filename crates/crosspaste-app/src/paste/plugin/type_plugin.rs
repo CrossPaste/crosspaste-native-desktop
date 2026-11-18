@@ -541,6 +541,325 @@ mod tests {
         let text = Representation::Text("x".into());
         assert!(DesktopTextTypePlugin.accepts(&text));
         assert!(!DesktopHtmlTypePlugin.accepts(&text));
-        assert!(load(&DesktopUrlTypePlugin, text).is_none());
+        assert!(load(&DesktopUrlTypePlugin, text.clone()).is_none());
+
+        let (dir, files_plugin, image_plugin, _) = file_and_image_plugins(1);
+        assert!(!files_plugin.accepts(&text));
+        assert!(!image_plugin.accepts(&text));
+        assert!(load(&files_plugin, text.clone()).is_none());
+        assert!(load(&image_plugin, text).is_none());
+        drop(dir);
+    }
+
+    use crate::paste::image_handler::tests::Recorder;
+    use crosspaste_core::codec;
+    use crosspaste_core::paste::FileInfoTree;
+
+    fn file_and_image_plugins(
+        max_backup_file_size: i64,
+    ) -> (
+        tempfile::TempDir,
+        DesktopFilesTypePlugin,
+        DesktopImageTypePlugin,
+        Arc<Recorder>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
+        let recorder = Arc::new(Recorder::default());
+        let files = DesktopFilesTypePlugin {
+            app_instance_id: "app".into(),
+            max_backup_file_size,
+            user_data_path_provider: storage.clone(),
+        };
+        let image = DesktopImageTypePlugin {
+            app_instance_id: "app".into(),
+            image_handler: DesktopImageHandler::new(recorder.clone()),
+            user_data_path_provider: storage,
+        };
+        (dir, files, image, recorder)
+    }
+
+    fn load_in(
+        plugin: &dyn PasteTypePlugin,
+        paste_id: i64,
+        representations: Vec<Representation>,
+        target: usize,
+    ) -> LoadResult {
+        let contents = PasteboardContents { representations };
+        let context = LoadContext {
+            paste_id,
+            contents: &contents,
+        };
+        plugin.load_representation(
+            &context,
+            &plugin.create_pre_paste_item(),
+            &contents.representations[target],
+        )
+    }
+
+    #[test]
+    fn image_plugin_names_and_encodes_from_html_or_falls_back_to_png() {
+        let (dir, _, plugin, recorder) = file_and_image_plugins(1);
+        let storage = dir.path().join("storage");
+
+        // Named from <img src>, keeping its case in the file name while lowercasing the format.
+        let PasteItem::Images(jpg) = load_in(
+            &plugin,
+            7,
+            vec![
+                Representation::Html("<img src=\"https://example.com/a/Photo.JPG?x=1\">".into()),
+                Representation::Image(b"pixels".to_vec()),
+            ],
+            1,
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("not images");
+        };
+        assert_eq!(jpg.identifiers, ["image/x-java-image"]);
+        assert_eq!(jpg.base_path, None);
+        assert_eq!(jpg.relative_path_list.len(), 1);
+        assert!(jpg.relative_path_list[0].starts_with("app/"));
+        assert!(jpg.relative_path_list[0].ends_with("/7/Photo.JPG"));
+        let written = storage.join("images").join(&jpg.relative_path_list[0]);
+        assert_eq!(
+            jpg.file_info_tree_map.get("Photo.JPG"),
+            Some(&FileInfoTree::File {
+                size: std::fs::metadata(&written).unwrap().len() as i64,
+                hash: codec::hash_file(&written).unwrap(),
+            })
+        );
+
+        // Missing extension, non-image extension, and illegal characters in the decoded segment.
+        for (id, src, expected_name) in [
+            (8, "https://example.com/pictures/cat", "cat.png"),
+            (9, "https://example.com/i/readme.txt", "readme.txt.png"),
+            (10, "https://example.com/l/a%3Ab%7Cc.png", "a_b_c.png"),
+            (11, "https://example.com/f.webp", "f.webp"),
+        ] {
+            let PasteItem::Images(item) = load_in(
+                &plugin,
+                id,
+                vec![
+                    Representation::Html(format!("<img src=\"{src}\">")),
+                    Representation::Image(b"pixels".to_vec()),
+                ],
+                1,
+            )
+            .unwrap()
+            .unwrap() else {
+                panic!("not images for {src}");
+            };
+            assert!(
+                item.relative_path_list[0].ends_with(&format!("/{id}/{expected_name}")),
+                "{:?}",
+                item.relative_path_list
+            );
+            assert!(item.file_info_tree_map.contains_key(expected_name));
+            assert!(
+                storage
+                    .join("images")
+                    .join(&item.relative_path_list[0])
+                    .is_file()
+            );
+        }
+        assert_eq!(*recorder.0.lock().unwrap(), ["jpg", "png", "png", "png"]);
+
+        // No HTML, opaque URI, or invalid URI falls back to `{uuid}.png`.
+        for (id, html) in [
+            (12, None),
+            (13, Some("<p>no image tag</p>")),
+            (14, Some("<img src=\"data:image/png;base64,AAAA\">")),
+            (15, Some("<img src=\"https://example.com/a[1].png\">")),
+        ] {
+            let mut reps = Vec::new();
+            if let Some(html) = html {
+                reps.push(Representation::Html(html.into()));
+            }
+            reps.push(Representation::Image(b"pixels".to_vec()));
+            let idx = reps.len() - 1;
+            let PasteItem::Images(item) = load_in(&plugin, id, reps, idx).unwrap().unwrap() else {
+                panic!("not images for {id}");
+            };
+            let (name, _) = item.file_info_tree_map.iter().next().unwrap();
+            let stem = name.strip_suffix(".png").expect("png fallback");
+            assert!(uuid::Uuid::parse_str(stem).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn image_plugin_skips_file_icons_and_unwritable_formats() {
+        let (dir, _, plugin, recorder) = file_and_image_plugins(1);
+        let storage = dir.path().join("storage");
+
+        // Next to files, the image is their icon and is not written.
+        assert!(
+            load_in(
+                &plugin,
+                1,
+                vec![
+                    Representation::Files(vec![dir.path().join("any.txt")]),
+                    Representation::Image(b"pixels".to_vec()),
+                ],
+                1,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(recorder.0.lock().unwrap().is_empty());
+        assert!(!storage.join("images").exists());
+
+        // Unsupported extensions (HEIC, SVG) and undecodable bytes leave the placeholder.
+        for (id, html, data) in [
+            (
+                2,
+                "<img src=\"https://example.com/g.heic\">",
+                &b"pixels"[..],
+            ),
+            (3, "<img src=\"https://example.com/h.svg\">", &b"pixels"[..]),
+            (4, "<img src=\"https://example.com/i.png\">", &b""[..]),
+        ] {
+            assert!(
+                load_in(
+                    &plugin,
+                    id,
+                    vec![
+                        Representation::Html(html.into()),
+                        Representation::Image(data.to_vec()),
+                    ],
+                    1,
+                )
+                .unwrap()
+                .is_none(),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_plugin_copies_and_normalizes_in_limit_files_and_trees() {
+        let (dir, plugin, _, _) = file_and_image_plugins(1);
+        let storage = dir.path().join("storage");
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("sub")).unwrap();
+        // A dotfile is legal on every OS filesystem and normalized to `unnamed.<ext>`.
+        let awkward = source.join(".config");
+        std::fs::write(&awkward, b"hello").unwrap();
+        std::fs::write(source.join("sub/nested.bin"), [1, 2, 3, 4]).unwrap();
+
+        assert!(
+            load_in(&plugin, 1, vec![Representation::Files(Vec::new())], 0)
+                .unwrap()
+                .is_none()
+        );
+
+        let PasteItem::Files(item) = load_in(
+            &plugin,
+            5,
+            vec![Representation::Files(vec![awkward, source.join("sub")])],
+            0,
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("not files");
+        };
+        assert_eq!(item.identifiers, ["application/x-java-file-list"]);
+        assert_eq!(item.base_path, None);
+        assert_eq!(item.relative_path_list.len(), 2);
+        assert!(item.relative_path_list[0].ends_with("/5/unnamed.config"));
+        assert!(item.relative_path_list[1].ends_with("/5/sub"));
+        assert_eq!(
+            item.file_info_tree_map.keys().collect::<Vec<_>>(),
+            ["unnamed.config", "sub"]
+        );
+        assert_eq!(
+            std::fs::read(storage.join("files").join(&item.relative_path_list[0])).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(
+                storage
+                    .join("files")
+                    .join(&item.relative_path_list[1])
+                    .join("nested.bin")
+            )
+            .unwrap(),
+            [1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn files_plugin_keeps_oversized_or_managed_files_by_reference() {
+        // `max_backup_file_size = 0` (0 bytes) makes any non-empty file exceed the limit.
+        let (dir, zero_limit, _, _) = file_and_image_plugins(0);
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let awkward = source.join(".config");
+        std::fs::write(&awkward, b"oversized").unwrap();
+
+        let PasteItem::Files(oversized) = load_in(
+            &zero_limit,
+            1,
+            vec![Representation::Files(vec![awkward])],
+            0,
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("not files");
+        };
+        assert_eq!(
+            oversized.base_path.as_deref(),
+            Some(source.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            oversized.relative_path_list,
+            [".config"],
+            "reference pastes keep the original file name on disk"
+        );
+        assert!(oversized.file_info_tree_map.contains_key(".config"));
+        assert!(!dir.path().join("storage/files").exists());
+
+        // Small file already inside managed storage is also kept by reference, never re-copied.
+        let (dir, generous, _, _) = file_and_image_plugins(32);
+        let managed_dir = dir.path().join("storage/files/other/2026-01-01/1");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_file = managed_dir.join("kept.txt");
+        std::fs::write(&managed_file, b"ok").unwrap();
+
+        let PasteItem::Files(referenced) = load_in(
+            &generous,
+            2,
+            vec![Representation::Files(vec![managed_file])],
+            0,
+        )
+        .unwrap()
+        .unwrap() else {
+            panic!("not files");
+        };
+        assert_eq!(
+            referenced.base_path.as_deref(),
+            Some(managed_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(referenced.relative_path_list, ["kept.txt"]);
+    }
+
+    #[test]
+    fn files_plugin_returns_err_when_copy_or_hashing_fails() {
+        let (dir, plugin, _, _) = file_and_image_plugins(1);
+        let missing = dir.path().join("missing.txt");
+        let err = load_in(&plugin, 1, vec![Representation::Files(vec![missing])], 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        let (dir, zero_limit, _, _) = file_and_image_plugins(0);
+        let missing = dir.path().join("missing_ref.txt");
+        assert!(
+            load_in(
+                &zero_limit,
+                1,
+                vec![Representation::Files(vec![missing])],
+                0
+            )
+            .is_err()
+        );
     }
 }

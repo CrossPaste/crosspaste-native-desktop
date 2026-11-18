@@ -6,9 +6,10 @@
 //! here that can fail is [`FilesToImagesPlugin`] (moving files), which puts back what it moved
 //! and keeps the item as it was.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crosspaste_core::file_utils::can_preview_image;
@@ -240,11 +241,17 @@ fn multi_images(group: Vec<PasteItem>, provider: &UserDataPathProvider) -> Vec<P
             best
         }
     });
+    let kept_paths: HashSet<PathBuf> = get_file_paths(&group[largest], provider)
+        .into_iter()
+        .collect();
     let mut kept = None;
     for (index, item) in group.into_iter().enumerate() {
         if index == largest {
             kept = Some(item);
-        } else {
+        } else if !get_file_paths(&item, provider)
+            .iter()
+            .any(|path| kept_paths.contains(path))
+        {
             clear_paste_item(&item, true, provider);
         }
     }
@@ -577,9 +584,11 @@ impl PasteProcessPlugin for SortPlugin {
     }
 }
 
-/// Ports of Kotlin `RemoveInvalidPluginTest`, `DiscardOversizedNonFilePluginTest` (the non-file
-/// cases), `DistinctPluginTest`, `GenerateTextPluginTest`, `GenerateUrlPluginTest`,
-/// `TextToColorPluginTest`, and `SortPluginTest`.
+/// Ports of Kotlin `RemoveInvalidPluginTest`, `DiscardOversizedNonFilePluginTest`,
+/// `DistinctPluginTest` (with `MultiFilesPlugin` and `MultiImagesPlugin`),
+/// `GenerateTextPluginTest`, `GenerateUrlPluginTest`, `TextToColorPluginTest`,
+/// `FilesToImagesPluginTest`, `FileToUrlPlugin`, `RemoveFolderImagePlugin`,
+/// `RemoveHtmlImagePluginTest`, and `SortPluginTest`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1056,26 @@ mod tests {
             panic!("{merged:?}");
         };
         assert_eq!(images.relative_path_list, ["r/s.png", "r/f.png"]);
+
+        let (dir, provider) = storage();
+        let plugin = DistinctPlugin {
+            user_data_path_provider: provider,
+        };
+        let dropped_file = write(dir.path(), "images/app/d/1/small.png", "s");
+        let kept_file = write(dir.path(), "images/app/d/1/shared.png", "large");
+        let result = run(
+            &plugin,
+            vec![
+                image("image/png", 1, "app/d/1/small.png"),
+                image("image/x-java-image", 9, "app/d/1/shared.png"),
+                image("image/png", 5, "app/d/1/shared.png"),
+            ],
+        );
+        assert_eq!(
+            result,
+            vec![image("image/x-java-image", 9, "app/d/1/shared.png")]
+        );
+        assert!(!dropped_file.exists(), "distinct dropped image is removed");
+        assert!(kept_file.exists(), "shared path with the kept image stays");
     }
 }

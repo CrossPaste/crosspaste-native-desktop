@@ -1,5 +1,7 @@
-//! Port of Kotlin `HtmlUtils.getHtmlText` (ksoup): the plain text of an HTML document, used for
-//! summaries and the search index. Checked against `kotlin_golden.json` `htmlTexts`.
+//! Ports of Kotlin `HtmlUtils.getHtmlText` (ksoup: the plain text of an HTML document, used for
+//! summaries and the search index; checked against `kotlin_golden.json` `htmlTexts`) and the
+//! capture helpers `first_img_src` (`DesktopImageTypePlugin.getImageNameFromHtml`) and
+//! `is_single_img_in_body` (`RemoveHtmlImagePlugin.isSingleImgInBody`).
 //!
 //! The rest of `HtmlUtils` (preview truncation, rich-text sanitizing, charset meta) comes with
 //! the UI.
@@ -276,18 +278,35 @@ mod img_tests {
             first_img_src("<p>x</p><img src=\"a/b.png\"><img src=\"c.png\">").as_deref(),
             Some("a/b.png")
         );
-        assert_eq!(first_img_src("<img alt=x>").as_deref(), Some(""));
+        assert_eq!(
+            first_img_src(
+                "<div><a href=\"x\"><IMG SRC='https://e.com/p.jpg?a=1&amp;b=2'></a></div>"
+            )
+            .as_deref(),
+            Some("https://e.com/p.jpg?a=1&b=2")
+        );
+        assert_eq!(
+            first_img_src("<img alt=x><img src=\"second.png\">").as_deref(),
+            Some(""),
+            "Kotlin checks only the first <img>, even when its src is missing"
+        );
+        assert_eq!(first_img_src("<img src=\"\">").as_deref(), Some(""));
+        assert_eq!(first_img_src("<svg><image href=\"a.png\"/></svg>"), None);
         assert_eq!(first_img_src("<p>none</p>"), None);
+        assert_eq!(first_img_src(""), None);
     }
 
     #[test]
     fn a_single_img_in_the_body() {
         assert!(is_single_img_in_body("<img src=\"a.png\">"));
         assert!(is_single_img_in_body(
-            "<html><body> text <img src=\"a.png\"> </body></html>"
+            "<html><head><meta charset='utf-8'></head><body><!-- c --> text <IMG src=\"a.png\"> </body></html>"
         ));
         assert!(!is_single_img_in_body("<p><img src=\"a.png\"></p>"));
         assert!(!is_single_img_in_body("<img src=a><img src=b>"));
+        assert!(!is_single_img_in_body("<img src=a><br>"));
         assert!(!is_single_img_in_body("<p>text</p>"));
+        assert!(!is_single_img_in_body("<frameset><frame></frameset>"));
+        assert!(!is_single_img_in_body(""));
     }
 }

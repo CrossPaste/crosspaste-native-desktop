@@ -6,15 +6,17 @@
 //! touched.
 //!
 //! The file cases' files are recreated at the fixture's `fixtureFiles` path from its `files`.
-//! Kotlin re-encodes a copied image with the JDK's ImageIO, so an image's bytes (its hash and
-//! size) cannot match; images are compared by format and pixel size instead, and random file
-//! names and the date directory are masked.
+//! Kotlin re-encodes a copied clipboard image (`image/...` identifiers) with the JDK's ImageIO,
+//! so its bytes (hash and size) cannot match; re-encoded images are compared by format and pixel
+//! size instead, while copied image files (`FilesToImagesPlugin`) keep their exact bytes. Random
+//! file names and the date directory are masked.
 //!
 //! The content is written by `tools/fixture-gen/pasteboard.js` in a separate `osascript`
 //! process, as the Kotlin fixture generator wrote it and as another application would. Written
 //! from this process, AppKit would serve some types itself (plain text converted from RTF-only
 //! content, requested synchronously from a background thread), which no capture sees.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -217,10 +219,43 @@ fn mask_uuids(text: &str) -> String {
     out
 }
 
-/// A stored item with an image's re-encoded bytes (its hash and sizes) masked.
+/// Whether a stored item was re-encoded from clipboard image pixels (`DesktopImageTypePlugin`,
+/// whose identifiers start with `image`) rather than copied as files (`FilesToImagesPlugin`).
+fn is_reencoded_image(item: &Value) -> bool {
+    item["type"] == 4
+        && item["identifiers"]
+            .as_str()
+            .is_some_and(|ids| ids.split(',').any(|id| id.starts_with("image")))
+}
+
+/// The `images/...` storage paths belonging to re-encoded image items in `released` (with UUIDs
+/// already masked and `{date}` substituted).
+fn reencoded_image_paths(released: &Value) -> HashSet<String> {
+    let mut paths = HashSet::new();
+    if released.is_null() {
+        return paths;
+    }
+    let mut items = vec![released["pasteAppearItem"].as_str().unwrap().to_owned()];
+    let collection: Vec<String> =
+        serde_json::from_str(released["pasteCollection"].as_str().unwrap()).unwrap();
+    items.extend(collection);
+    for raw in items {
+        let item: Value = serde_json::from_str(&mask_uuids(&raw)).unwrap();
+        if is_reencoded_image(&item)
+            && let Some(rel_list) = item["relativePathList"].as_array()
+        {
+            for rel in rel_list.iter().filter_map(Value::as_str) {
+                paths.insert(format!("images/{rel}"));
+            }
+        }
+    }
+    paths
+}
+
+/// A stored item with a re-encoded image's bytes (its hash and sizes) masked.
 fn mask_item(stored: &str) -> Value {
     let mut item: Value = serde_json::from_str(&mask_uuids(stored)).unwrap();
-    if item["type"] == 4 {
+    if is_reencoded_image(&item) {
         item["hash"] = json!("*");
         item["size"] = json!("*");
         if let Some(trees) = item["fileInfoTreeMap"].as_object_mut() {
@@ -234,7 +269,7 @@ fn mask_item(stored: &str) -> Value {
 }
 
 /// A released row as the comparison sees it: items parsed and masked, and the row's hash and
-/// size masked when an image contributes to them.
+/// size masked only when a re-encoded image contributes to them.
 fn mask_released(released: &Value) -> Value {
     if released.is_null() {
         return Value::Null;
@@ -243,13 +278,14 @@ fn mask_released(released: &Value) -> Value {
     let collection: Vec<String> =
         serde_json::from_str(released["pasteCollection"].as_str().unwrap()).unwrap();
     let collection: Vec<Value> = collection.iter().map(|item| mask_item(item)).collect();
-    let has_image = appear["type"] == 4 || collection.iter().any(|item| item["type"] == 4);
+    let appear_reencoded = is_reencoded_image(&appear);
+    let any_reencoded = appear_reencoded || collection.iter().any(is_reencoded_image);
     json!({
         "pasteAppearItem": appear,
         "pasteCollection": collection,
         "pasteType": released["pasteType"],
-        "size": if has_image { json!("*") } else { released["size"].clone() },
-        "hash": if appear["type"] == 4 { json!("*") } else { released["hash"].clone() },
+        "size": if any_reencoded { json!("*") } else { released["size"].clone() },
+        "hash": if appear_reencoded { json!("*") } else { released["hash"].clone() },
     })
 }
 
@@ -280,9 +316,10 @@ fn image_format(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Every file left in storage: the path under the storage root, with, for a file, its size and
-/// hash, and for an image, its format and pixel size.
-fn stored_files(storage: &Path) -> Vec<Value> {
+/// Every file left in storage: the path under the storage root, with, for a copied file (or a
+/// copied image file moved by `FilesToImagesPlugin`), its exact size and hash, and for a
+/// re-encoded clipboard image, its format and pixel size.
+fn stored_files(storage: &Path, reencoded_paths: &HashSet<String>) -> Vec<Value> {
     fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -304,16 +341,21 @@ fn stored_files(storage: &Path) -> Vec<Value> {
         .map(|path| {
             let relative = path.strip_prefix(storage).unwrap().to_string_lossy();
             let bytes = std::fs::read(path).unwrap();
-            stored_file(&relative, &bytes, None)
+            stored_file(&relative, &bytes, None, reencoded_paths)
         })
         .collect()
 }
 
 /// One stored file as the comparison sees it. `kotlin` is the fixture's entry (with the first
 /// bytes and the size Kotlin's ImageIO read) when the file is Kotlin's.
-fn stored_file(path: &str, bytes: &[u8], kotlin: Option<&Value>) -> Value {
+fn stored_file(
+    path: &str,
+    bytes: &[u8],
+    kotlin: Option<&Value>,
+    reencoded_paths: &HashSet<String>,
+) -> Value {
     let path = mask_uuids(&path.replace(&local_ymd(now_epoch_millis()), "{date}"));
-    if path.starts_with("images/") {
+    if reencoded_paths.contains(&path) {
         let (format, size) = match kotlin {
             Some(kotlin) => (
                 image_format(&hex(kotlin["magic"].as_str().unwrap())),
@@ -346,12 +388,19 @@ fn hex(text: &str) -> Vec<u8> {
 }
 
 /// What Kotlin left in storage, in the form [`stored_files`] gives.
-fn kotlin_stored_files(case: &Value) -> Vec<Value> {
+fn kotlin_stored_files(case: &Value, reencoded_paths: &HashSet<String>) -> Vec<Value> {
     let mut files: Vec<Value> = case["storedFiles"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|file| stored_file(file["path"].as_str().unwrap(), &[], Some(file)))
+        .map(|file| {
+            stored_file(
+                file["path"].as_str().unwrap(),
+                &[],
+                Some(file),
+                reencoded_paths,
+            )
+        })
         .collect();
     files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     files
@@ -386,7 +435,11 @@ fn capture(items: &Value, name: &str) -> Value {
                 "hash": row.hash,
             })
         });
-    json!({ "released": mask_released(&released), "storedFiles": stored_files(storage.path()) })
+    let reencoded_paths = reencoded_image_paths(&released);
+    json!({
+        "released": mask_released(&released),
+        "storedFiles": stored_files(storage.path(), &reencoded_paths),
+    })
 }
 
 #[test]
@@ -397,9 +450,10 @@ fn captures_release_what_kotlin_released() {
     for case in golden["pasteboards"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let rust = capture(&case["items"], name);
+        let kotlin_reencoded = reencoded_image_paths(&case["released"]);
         let kotlin = json!({
             "released": mask_released(&case["released"]),
-            "storedFiles": kotlin_stored_files(case),
+            "storedFiles": kotlin_stored_files(case, &kotlin_reencoded),
         });
         let divergent = DIVERGENCES.iter().any(|(n, _)| *n == name);
         if divergent {
@@ -461,4 +515,52 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
     service.stop();
     pasteboard.release();
     assert_eq!(texts, ["after start"]);
+}
+
+#[test]
+fn masks_only_reencoded_images_not_copied_image_files() {
+    let copied_image = json!({
+        "pasteAppearItem": "{\"type\":4,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"item-h\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/one.png\"],\"fileInfoTreeMap\":{\"one.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"file-h\"}}}",
+        "pasteCollection": "[]",
+        "pasteType": 4,
+        "size": 104,
+        "hash": "item-h",
+    });
+    let masked_copy = mask_released(&copied_image);
+    assert_eq!(masked_copy["hash"], "item-h");
+    assert_eq!(masked_copy["size"], 104);
+    assert_eq!(masked_copy["pasteAppearItem"]["hash"], "item-h");
+    let copy_paths = reencoded_image_paths(&copied_image);
+    assert!(copy_paths.is_empty());
+    assert_eq!(
+        stored_file(
+            "images/fixture-app/{date}/1/one.png",
+            b"png",
+            None,
+            &copy_paths
+        )["size"],
+        3
+    );
+
+    let reencoded = json!({
+        "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"enc-h\",\"size\":660,\"relativePathList\":[\"fixture-app/{date}/1/photo.jpg\"],\"fileInfoTreeMap\":{\"photo.jpg\":{\"type\":\"file\",\"size\":660,\"hash\":\"jpg-h\"}}}",
+        "pasteCollection": "[]",
+        "pasteType": 4,
+        "size": 660,
+        "hash": "enc-h",
+    });
+    let masked_reencoded = mask_released(&reencoded);
+    assert_eq!(masked_reencoded["hash"], "*");
+    assert_eq!(masked_reencoded["size"], "*");
+    assert_eq!(masked_reencoded["pasteAppearItem"]["hash"], "*");
+    let enc_paths = reencoded_image_paths(&reencoded);
+    assert_eq!(
+        stored_file(
+            "images/fixture-app/{date}/1/photo.jpg",
+            b"\xFF\xD8\xFF",
+            None,
+            &enc_paths,
+        )["format"],
+        "jpeg"
+    );
 }

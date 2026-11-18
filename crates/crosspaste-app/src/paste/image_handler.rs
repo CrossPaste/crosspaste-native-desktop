@@ -59,19 +59,30 @@ fn encode_webp(image: &RgbaImage) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use super::*;
 
-    /// Records the formats it is asked to write and decodes everything to one 2x2 image.
+    const FORMATS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "bmp", "tiff"];
+
+    /// Records the formats it is asked to write, writes deterministic bytes for the formats
+    /// Kotlin's ImageIO supports, and decodes non-empty input to one 2x2 image.
     #[derive(Default)]
-    struct Recorder(Mutex<Vec<String>>);
+    pub(crate) struct Recorder(pub(crate) Mutex<Vec<String>>);
 
     impl ImageWriter for Recorder {
-        fn write_image(&self, _: &[u8], format: &str, _: &Path) -> bool {
+        fn write_image(&self, data: &[u8], format: &str, path: &Path) -> bool {
             self.0.lock().unwrap().push(format.to_owned());
-            true
+            if data.is_empty() || !FORMATS.contains(&format) {
+                return false;
+            }
+            if let Some(parent) = path.parent()
+                && std::fs::create_dir_all(parent).is_err()
+            {
+                return false;
+            }
+            std::fs::write(path, format!("{format}:{}", data.len())).is_ok()
         }
 
         fn decode_rgba(&self, data: &[u8]) -> Option<RgbaImage> {
@@ -96,6 +107,7 @@ mod tests {
         let webp = std::fs::read(path).unwrap();
         assert_eq!((&webp[..4], &webp[8..12]), (&b"RIFF"[..], &b"WEBP"[..]));
         assert!(!handler.write_image(b"", "webp", &dir.path().join("c.webp")));
-        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        assert!(!handler.write_image(b"x", "heic", &dir.path().join("d.heic")));
+        assert_eq!(*recorder.0.lock().unwrap(), ["jpeg", "heic"]);
     }
 }

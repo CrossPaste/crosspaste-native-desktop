@@ -138,9 +138,8 @@ impl<'a> PasteCollector<'a> {
 }
 
 /// Ports of Kotlin `PasteCollectorTest`, against an in-memory database instead of mocks. The
-/// `collectError` cases have no counterpart (see the module comment), and the "release throws"
-/// case is not ported: the release only fails when the database does, and the delete that
-/// follows would fail with it.
+/// "release throws" case is not ported: the release only fails when the database does, and the
+/// delete that follows would fail with it.
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
