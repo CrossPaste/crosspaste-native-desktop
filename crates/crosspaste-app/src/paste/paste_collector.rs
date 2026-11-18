@@ -1,0 +1,267 @@
+//! Port of Kotlin `PasteCollector`: the items one capture collects, per representation and
+//! plugin, the LOADING row they are first stored in, and the hand-off to the release.
+//!
+//! Kotlin also records per-item read errors (`collectError`), since AWT reads each flavor while
+//! collecting. Here the platform layer has read the content before collection starts and a
+//! type plugin cannot fail, so there is nothing to record.
+
+use std::collections::HashSet;
+
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, PasteType, paste_state};
+use crosspaste_storage::paste::SqlPasteDao;
+use indexmap::IndexMap;
+use tracing::error;
+
+use super::PasteSourceContext;
+use super::paste_release_service::PasteReleaseService;
+
+pub struct PasteCollector<'a> {
+    pre_collectors: Vec<IndexMap<&'static str, PasteItem>>,
+    update_collectors: Vec<HashSet<&'static str>>,
+    app_instance_id: &'a str,
+    dao: &'a SqlPasteDao,
+    release_service: &'a PasteReleaseService,
+    source_context: PasteSourceContext,
+}
+
+impl<'a> PasteCollector<'a> {
+    pub fn new(
+        item_count: usize,
+        app_instance_id: &'a str,
+        dao: &'a SqlPasteDao,
+        release_service: &'a PasteReleaseService,
+        source_context: PasteSourceContext,
+    ) -> Self {
+        Self {
+            pre_collectors: vec![IndexMap::new(); item_count],
+            update_collectors: vec![HashSet::new(); item_count],
+            app_instance_id,
+            dao,
+            release_service,
+            source_context,
+        }
+    }
+
+    pub fn need_pre_collection_item(&self, item_index: usize, plugin: &'static str) -> bool {
+        !self.pre_collectors[item_index].contains_key(plugin)
+    }
+
+    pub fn need_update_collect_item(&self, item_index: usize, plugin: &'static str) -> bool {
+        !self.update_collectors[item_index].contains(plugin)
+    }
+
+    pub fn pre_collect_item(&mut self, item_index: usize, plugin: &'static str, item: PasteItem) {
+        self.pre_collectors[item_index].insert(plugin, item);
+    }
+
+    pub fn pre_collected_item(
+        &self,
+        item_index: usize,
+        plugin: &'static str,
+    ) -> Option<&PasteItem> {
+        self.pre_collectors[item_index].get(plugin)
+    }
+
+    /// Replaces a pre-collected item; nothing happens when none was collected.
+    pub fn update_collect_item(
+        &mut self,
+        item_index: usize,
+        plugin: &'static str,
+        update: impl FnOnce(&PasteItem) -> PasteItem,
+    ) {
+        if let Some(item) = self.pre_collectors[item_index].get_mut(plugin) {
+            self.update_collectors[item_index].insert(plugin);
+            *item = update(item);
+        }
+    }
+
+    fn items(&self) -> Vec<PasteItem> {
+        self.pre_collectors
+            .iter()
+            .flat_map(|collector| collector.values().cloned())
+            .collect()
+    }
+
+    /// The LOADING row of the placeholders, or `None` when nothing was collected.
+    pub fn create_pre_paste_data(&self) -> Result<Option<i64>, crosspaste_storage::Error> {
+        if self.pre_collectors.iter().all(IndexMap::is_empty) {
+            return Ok(None);
+        }
+        let paste_data = PasteData {
+            app_instance_id: self.app_instance_id.to_owned(),
+            paste_collection: PasteCollection {
+                paste_items: self.items(),
+            },
+            paste_type: PasteType::INVALID.code,
+            source: self.source_context.source.clone(),
+            size: 0,
+            hash: String::new(),
+            paste_state: paste_state::LOADING,
+            remote: self.source_context.remote,
+            ..PasteData::default()
+        };
+        self.dao.create_paste_data(&paste_data, None).map(Some)
+    }
+
+    /// Releases the collected items, or deletes the row when nothing was collected or the
+    /// release failed.
+    pub fn complete_collect(&self, id: i64) {
+        if self.pre_collectors.iter().all(IndexMap::is_empty) {
+            self.mark_delete_paste_data(id);
+            return;
+        }
+        if let Err(e) = self
+            .release_service
+            .release_local_paste_data(id, self.items())
+        {
+            error!("Failed to complete paste {id}: {e}");
+            self.mark_delete_paste_data(id);
+        }
+    }
+
+    fn mark_delete_paste_data(&self, id: i64) {
+        if let Err(e) = self.dao.mark_delete_paste_data(id) {
+            error!("Failed to mark delete paste {id}: {e}");
+        }
+    }
+}
+
+/// Ports of Kotlin `PasteCollectorTest`, against an in-memory database instead of mocks. The
+/// `collectError` cases have no counterpart (see the module comment), and the "release throws"
+/// case is not ported: the release only fails when the database does, and the delete that
+/// follows would fail with it.
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::paste::create;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::path::UserDataPathProvider;
+
+    use super::*;
+
+    const PLUGIN: &str = "TestPasteTypePlugin";
+
+    struct Fixture {
+        dao: Arc<SqlPasteDao>,
+        release: PasteReleaseService,
+    }
+
+    fn fixture() -> Fixture {
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let storage = Arc::new(UserDataPathProvider::new(
+            std::env::temp_dir().join("crosspaste-test-unused-storage"),
+        ));
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage));
+        let release = PasteReleaseService::new(dao.clone(), Vec::new());
+        Fixture { dao, release }
+    }
+
+    fn collector<'a>(fixture: &'a Fixture, count: usize) -> PasteCollector<'a> {
+        PasteCollector::new(
+            count,
+            "test-instance",
+            &fixture.dao,
+            &fixture.release,
+            PasteSourceContext::default(),
+        )
+    }
+
+    fn text(value: &str) -> PasteItem {
+        PasteItem::Text(create::text(Vec::new(), value.into(), None))
+    }
+
+    fn state(fixture: &Fixture, id: i64) -> Option<i32> {
+        fixture
+            .dao
+            .get_delete_paste_data(id)
+            .unwrap()
+            .map(|p| p.paste_state)
+            .or_else(|| {
+                fixture
+                    .dao
+                    .get_no_delete_paste_data(id)
+                    .unwrap()
+                    .map(|p| p.paste_state)
+            })
+    }
+
+    #[test]
+    fn pre_collection_is_tracked_per_index_and_plugin() {
+        let fixture = fixture();
+        let mut collector = collector(&fixture, 3);
+        assert!(collector.need_pre_collection_item(0, PLUGIN));
+        collector.pre_collect_item(1, PLUGIN, text("item2"));
+        assert!(collector.need_pre_collection_item(0, PLUGIN));
+        assert!(!collector.need_pre_collection_item(1, PLUGIN));
+        assert!(collector.need_pre_collection_item(2, PLUGIN));
+    }
+
+    #[test]
+    fn an_update_applies_to_a_pre_collected_item_only() {
+        let fixture = fixture();
+        let mut collector = collector(&fixture, 1);
+        assert!(collector.need_update_collect_item(0, PLUGIN));
+        collector.update_collect_item(0, PLUGIN, |item| item.clone());
+        assert!(collector.need_update_collect_item(0, PLUGIN));
+        collector.pre_collect_item(0, PLUGIN, text("original"));
+        collector.update_collect_item(0, PLUGIN, |_| text("updated"));
+        assert!(!collector.need_update_collect_item(0, PLUGIN));
+        assert_eq!(collector.items(), vec![text("updated")]);
+    }
+
+    #[test]
+    fn the_loading_row_exists_only_with_items() {
+        let fixture = fixture();
+        assert_eq!(
+            collector(&fixture, 1).create_pre_paste_data().unwrap(),
+            None
+        );
+        let mut collector = PasteCollector::new(
+            1,
+            "test-instance",
+            &fixture.dao,
+            &fixture.release,
+            PasteSourceContext {
+                source: Some("source".into()),
+                remote: false,
+            },
+        );
+        collector.pre_collect_item(0, PLUGIN, text("test"));
+        let id = collector.create_pre_paste_data().unwrap().unwrap();
+        let row = fixture.dao.get_loading_paste_data(id).unwrap().unwrap();
+        assert_eq!(row.source.as_deref(), Some("source"));
+        assert_eq!(row.paste_type, PasteType::INVALID.code);
+    }
+
+    #[test]
+    fn completing_without_items_deletes_the_row() {
+        let fixture = fixture();
+        let mut seed = collector(&fixture, 1);
+        seed.pre_collect_item(0, PLUGIN, text("test"));
+        let id = seed.create_pre_paste_data().unwrap().unwrap();
+        collector(&fixture, 1).complete_collect(id);
+        assert_eq!(state(&fixture, id), Some(paste_state::DELETED));
+    }
+
+    #[test]
+    fn completing_with_items_releases_them() {
+        let fixture = fixture();
+        let mut collector = collector(&fixture, 2);
+        collector.pre_collect_item(0, PLUGIN, text("test0"));
+        collector.pre_collect_item(1, PLUGIN, text("test1"));
+        let id = collector.create_pre_paste_data().unwrap().unwrap();
+        collector.complete_collect(id);
+        let row = fixture.dao.get_loaded_paste_data(id).unwrap().unwrap();
+        assert_eq!(row.paste_appear_item, Some(text("test0")));
+        assert_eq!(row.paste_collection.paste_items, vec![text("test1")]);
+    }
+}
