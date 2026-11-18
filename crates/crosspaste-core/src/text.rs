@@ -1,5 +1,7 @@
 //! String semantics that must match Kotlin/JVM exactly.
 
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use std::cmp::Ordering;
 
 /// Kotlin `String` ordering: lexicographic by UTF-16 code unit (differs from Rust's
@@ -31,4 +33,33 @@ pub fn take_utf16(s: &str, max: usize) -> &str {
         }
     }
     s
+}
+
+/// Java `Character.digit(c, 10)` for a Unicode decimal digit (general category Nd). Unicode
+/// lays every decimal digit set out as ten consecutive code points from zero.
+pub fn java_decimal_digit(c: char) -> Option<u32> {
+    if c.is_ascii_digit() {
+        return Some(c as u32 - '0' as u32);
+    }
+    let is_digit = |cp: u32| {
+        char::from_u32(cp).is_some_and(|c| general_category(c) == GeneralCategory::DecimalNumber)
+    };
+    let cp = c as u32;
+    if !is_digit(cp) {
+        return None;
+    }
+    let mut start = cp;
+    while start > 0 && is_digit(start - 1) {
+        start -= 1;
+    }
+    Some((cp - start) % 10)
+}
+
+/// Java `Character.isLetter` (general category L*).
+pub fn java_is_letter(c: char) -> bool {
+    GeneralCategoryGroup::Letter.contains(general_category(c))
+}
+
+fn general_category(c: char) -> GeneralCategory {
+    CodePointMapData::<GeneralCategory>::new().get(c)
 }

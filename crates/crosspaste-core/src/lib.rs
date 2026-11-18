@@ -10,6 +10,7 @@ pub mod codec;
 pub mod dto;
 pub mod exception;
 pub mod html;
+pub mod html_color;
 pub mod net;
 pub mod paste;
 pub mod platform;
