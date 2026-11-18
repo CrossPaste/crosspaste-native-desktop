@@ -77,16 +77,13 @@ fn html_backgrounds_match_kotlin() {
     assert_eq!(divergent, HTML_BACKGROUND_DIVERGENCES.len());
 }
 
-/// Inputs where the `url` crate and Kotlin's `URI(value).toURL()` disagree. The crate accepts
-/// some text Kotlin rejects (invalid percent escapes and `|`, which the crate percent-encodes; a
-/// `jar:` without `!/`; an empty `mailto:`; a second `#` in the fragment; a Windows path after
-/// `file:`), and rejects some Kotlin accepts (out-of-range, signed, and non-ASCII ports, IPv6
-/// zone ids, IPv4-shaped hostnames like `256.1.1.1`, an empty host, and the `url:` prefix).
-/// Neither direction touches a well-formed http(s) URL. See "Known, intentional divergences" in
-/// `docs/REWRITE.md`.
+/// Inputs where `is_valid_url` (the `url` crate plus RFC 2396's character rules) and Kotlin's
+/// `URI(value).toURL()` disagree. Rust accepts a `jar:` without `!/`, an empty `mailto:`, and a
+/// `[`/`]` in the path; it rejects out-of-range, signed, and non-ASCII ports, IPv6 zone ids,
+/// IPv4-shaped hostnames like `256.1.1.1`, an empty or escaped host, an empty IDNA label, a
+/// scheme with only a query, and the `url:` prefix. Neither direction touches a well-formed
+/// http(s) URL. See "Known, intentional divergences" in `docs/REWRITE.md`.
 const URL_DIVERGENCES: &[&str] = &[
-    "https://example.com/%zz",
-    "https://example.com/|pipe",
     "http://example.com:99999",
     "http://example.com:-1",
     "http://[::1%en0]/",
@@ -95,16 +92,17 @@ const URL_DIVERGENCES: &[&str] = &[
     "http://256.1.1.1/",
     "http://host:+80/",
     "http://host:\u{0668}\u{0660}/",
-    "http://host/p?q=1#f#g",
-    "http://:80/",
-    "http:?q",
-    "jar:http://x/a.jar",
-    "jar:jar:http://x!/a!/b",
-    "file:C:\\x",
-    "mailto:",
     "url:http://example.com/u",
     "URL:https://example.com",
+    "jar:http://x/a.jar",
+    "jar:jar:http://x!/a!/b",
+    "mailto:",
+    "http:?q",
+    "http://:80/",
     "url:mailto:a@b",
+    "https://example.com/a[b]",
+    "https://exa%20mple.com/",
+    "https://xn--/",
 ];
 
 #[test]

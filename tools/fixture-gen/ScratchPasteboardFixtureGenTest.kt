@@ -340,6 +340,19 @@ class ScratchPasteboardFixtureGenTest {
             "http://host:/", "http://:80/", "http://%41/", "https://a.b.c.d.e.f.g/", "https://xn--fsq.com/",
             "url:jar:http://x/a.jar!/b", "url:jar:file:/a.jar!/", "URL:jar:http://x/a.jar", "url:jar:#x",
             "url:jar:jar:http://x!/a!/b", "url:mailto:a@b", "url:mailto:", "url:file:/x[y]",
+            "https://example.com/{id}", "https://example.com/a<b>", "https://example.com/a\"b",
+            "https://example.com/a^b", "https://example.com/a`b", "http:\\\\example.com\\a",
+            "https://example.com\\path", "https://example.com/a[b]", "https://example.com/?q=[1]",
+            "https://example.com/#a{b}", "https://example.com/?q={x}", "https://example.com/?q=a|b",
+            "https://example.com/#a\"b", "https://u{s}@example.com/", "https://exa{m}ple.com/",
+            "http://example.com/%", "http://example.com/%2", "http://example.com/?q=%",
+            "http://example.com/#%zz", "http://example.com/%E4%BD%A0", "https://user@@example.com/",
+            "https://exa%20mple.com/", "http://0x7f.1/", "http://127.1/", "https://EXAMPLE.com:443/",
+            "https://example.com:/", "file:/C:/x", "file://server/share", "mailto:a@b,c@d", "https://xn--/",
+            "https://a..b/", "https://-a-.com/", "ftp://a:b@c:21/d;type=i", "https://example.com/a%2Fb",
+            "https://例子.测试/a{b}", "jar:file:/a.jar!/b{c}", "HTTP://example.com", "https:example.com",
+            "http:/example.com/a", "https://example.com/a#b#c", "https://example.com/a?b#c?d",
+            "https://example.com/\u00A0", "https://example.com/\u2028", "https://example.com/\u0085",
         )
 
     private val htmlBackgroundInputs =

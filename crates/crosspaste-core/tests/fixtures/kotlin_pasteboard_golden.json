@@ -2512,6 +2512,182 @@
         {
             "input": "url:file:/x[y]",
             "valid": false
+        },
+        {
+            "input": "https://example.com/{id}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a<b>",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a\"b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a^b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a`b",
+            "valid": false
+        },
+        {
+            "input": "http:\\\\example.com\\a",
+            "valid": false
+        },
+        {
+            "input": "https://example.com\\path",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a[b]",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q=[1]",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/#a{b}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q={x}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q=a|b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/#a\"b",
+            "valid": false
+        },
+        {
+            "input": "https://u{s}@example.com/",
+            "valid": false
+        },
+        {
+            "input": "https://exa{m}ple.com/",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%2",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/?q=%",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/#%zz",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%E4%BD%A0",
+            "valid": true
+        },
+        {
+            "input": "https://user@@example.com/",
+            "valid": true
+        },
+        {
+            "input": "https://exa%20mple.com/",
+            "valid": true
+        },
+        {
+            "input": "http://0x7f.1/",
+            "valid": true
+        },
+        {
+            "input": "http://127.1/",
+            "valid": true
+        },
+        {
+            "input": "https://EXAMPLE.com:443/",
+            "valid": true
+        },
+        {
+            "input": "https://example.com:/",
+            "valid": true
+        },
+        {
+            "input": "file:/C:/x",
+            "valid": true
+        },
+        {
+            "input": "file://server/share",
+            "valid": true
+        },
+        {
+            "input": "mailto:a@b,c@d",
+            "valid": true
+        },
+        {
+            "input": "https://xn--/",
+            "valid": true
+        },
+        {
+            "input": "https://a..b/",
+            "valid": true
+        },
+        {
+            "input": "https://-a-.com/",
+            "valid": true
+        },
+        {
+            "input": "ftp://a:b@c:21/d;type=i",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/a%2Fb",
+            "valid": true
+        },
+        {
+            "input": "https://例子.测试/a{b}",
+            "valid": false
+        },
+        {
+            "input": "jar:file:/a.jar!/b{c}",
+            "valid": false
+        },
+        {
+            "input": "HTTP://example.com",
+            "valid": true
+        },
+        {
+            "input": "https:example.com",
+            "valid": true
+        },
+        {
+            "input": "http:/example.com/a",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/a#b#c",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a?b#c?d",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/ ",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/ ",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/",
+            "valid": false
         }
     ],
     "htmlBackgrounds": [

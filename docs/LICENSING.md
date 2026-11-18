@@ -17,8 +17,9 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
 
 ## Current state
 
-- URL validity (`crosspaste-core::net::url_validity`) comes from the MIT/Apache-2.0 `url` crate;
-  no JDK code is involved.
+- URL validity (`crosspaste-core::net::url_validity`) comes from the MIT/Apache-2.0 `url` crate
+  plus character rules written from RFC 2396, with the JDK used only as a black box for the
+  fixture; no JDK code is involved.
 - `crosspaste-core::rtf` (and the character tables in `rtf/charsets.rs`) is still a close port of
   Swing's `RTFParser`/`RTFReader` and of the JDK's `charsets/*.txt` tables. It has to be
   reimplemented from the RTF specification (and the tables regenerated from the Unicode

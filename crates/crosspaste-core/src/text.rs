@@ -60,23 +60,6 @@ pub fn java_is_letter(c: char) -> bool {
     GeneralCategoryGroup::Letter.contains(general_category(c))
 }
 
-/// Java `Character.isLetterOrDigit`.
-pub fn java_is_letter_or_digit(c: char) -> bool {
-    java_is_letter(c) || general_category(c) == GeneralCategory::DecimalNumber
-}
-
-/// Java `Character.isSpaceChar` (Zs, Zl, Zp).
-pub fn java_is_space_char(c: char) -> bool {
-    GeneralCategoryGroup::Separator.contains(general_category(c))
-}
-
-/// Java `Character.isWhitespace`: separators other than the no-break spaces, and the ASCII
-/// controls `\t`..`\r` and `\u001C`..`\u001F`.
-pub fn java_is_whitespace(c: char) -> bool {
-    matches!(c, '\t'..='\r' | '\u{1C}'..='\u{1F}')
-        || (java_is_space_char(c) && !matches!(c, '\u{A0}' | '\u{2007}' | '\u{202F}'))
-}
-
 fn general_category(c: char) -> GeneralCategory {
     CodePointMapData::<GeneralCategory>::new().get(c)
 }
