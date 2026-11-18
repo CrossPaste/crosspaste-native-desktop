@@ -40,10 +40,10 @@ use crate::pairing::system_clock;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::plugin::process_plugin::process_plugins;
-use crate::paste::plugin::type_plugin::type_plugins;
+use crate::paste::plugin::type_plugin::{FilePluginDependencies, type_plugins};
 use crate::paste::source_exclusion::DesktopSourceExclusionService;
-use crate::paste::system_pasteboard;
 use crate::paste::transferable_consumer::TransferableConsumer;
+use crate::paste::{system_image_writer, system_pasteboard};
 use crate::paths;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
@@ -112,13 +112,22 @@ impl AppModule {
         let config = &bootstrap.config;
         let paste_release_service = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
-            process_plugins(non_file_limit_bytes(config.max_non_file_paste_size)),
+            user_data_path_provider.clone(),
+            process_plugins(
+                non_file_limit_bytes(config.max_non_file_paste_size),
+                user_data_path_provider.clone(),
+            ),
         ));
         let transferable_consumer = Arc::new(TransferableConsumer::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             paste_release_service,
-            type_plugins(),
+            type_plugins(FilePluginDependencies {
+                app_instance_id: app_info.app_instance_id.clone(),
+                max_backup_file_size: config.max_backup_file_size,
+                user_data_path_provider: user_data_path_provider.clone(),
+                image_writer: system_image_writer(),
+            }),
         ));
         let pasteboard_service = system_pasteboard().map(|pasteboard| {
             Arc::new(MacosPasteboardService::new(

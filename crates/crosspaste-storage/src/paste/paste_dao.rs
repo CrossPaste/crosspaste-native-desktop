@@ -883,17 +883,80 @@ WHERE id = :id",
     /// probe and the marks share one write transaction, so a concurrent release of the same
     /// content sees this one's result. Returns the queued delete tasks.
     pub fn mark_delete_same_hash(&self, id: i64, paste_type: i32, hash: &str) -> Result<Vec<i64>> {
+        self.mark_delete_same_hash_unless(id, paste_type, hash, |_| false)
+    }
+
+    /// [`Self::mark_delete_same_hash`], keeping the rows `keep` selects (Kotlin's `ownsAnyFile`
+    /// for a reference to files another row owns). `keep` runs inside the write transaction.
+    pub fn mark_delete_same_hash_unless(
+        &self,
+        id: i64,
+        paste_type: i32,
+        hash: &str,
+        keep: impl Fn(&PasteData) -> bool,
+    ) -> Result<Vec<i64>> {
         if hash.is_empty() {
             return Ok(Vec::new());
         }
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
-        let ids = same_hash_paste_data_ids(&tx, hash, paste_type, id)?;
+        let mut ids = Vec::new();
+        for same in same_hash_paste_data_ids(&tx, hash, paste_type, id)? {
+            let row = tx
+                .query_row(
+                    "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState != -1",
+                    [same],
+                    paste_data_from_row,
+                )
+                .optional()?;
+            if !row.as_ref().is_some_and(&keep) {
+                ids.push(same);
+            }
+        }
         let tasks = if ids.is_empty() {
             Vec::new()
         } else {
             mark_deleted_and_queue_tasks(&tx, &ids, false)?
         };
+        tx.commit()?;
+        Ok(tasks)
+    }
+
+    /// Kotlin's discard of a duplicate local image (`releaseLocalImageDeduped`): the row gets its
+    /// final items, so deleting it clears the files just written, and is marked deleted with
+    /// its delete task, in one transaction. Returns the queued task.
+    #[allow(clippy::too_many_arguments)]
+    pub fn discard_loaded_duplicate(
+        &self,
+        id: i64,
+        paste_appear_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_type: i32,
+        size: i64,
+        hash: &str,
+    ) -> Result<Vec<i64>> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        tx.execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteState = 1,
+    pasteType = :pasteType,
+    pasteSearchContent = NULL,
+    size = :size,
+    hash = :hash
+WHERE id = :id",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_appear_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteType": paste_type,
+                ":size": size,
+                ":hash": hash,
+                ":id": id,
+            },
+        )?;
+        let tasks = mark_deleted_and_queue_tasks(&tx, &[id], false)?;
         tx.commit()?;
         Ok(tasks)
     }

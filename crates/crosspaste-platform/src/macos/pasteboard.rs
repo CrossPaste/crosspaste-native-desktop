@@ -4,12 +4,14 @@
 //! The Kotlin desktop reads it through AWT, whose `DataFlavor` mapping and decoding add values
 //! of their own (see "Known, intentional divergences" in `docs/REWRITE.md`). This reader takes
 //! the content as the pasteboard gives it, normalized the way the capture pipeline expects:
-//! the text of every item joined by a newline (as AppKit's pasteboard-level string is), and the
-//! HTML, RTF, and URL of the first item that has one.
+//! the text of every item joined by a newline (as AppKit's pasteboard-level string is), the
+//! HTML, RTF, and URL of the first item that has one, the file of every item with a file URL,
+//! and the PNG (else TIFF) image of the first item with one that decodes.
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSWorkspace};
 use objc2_foundation::{NSString, NSURL};
+use std::path::PathBuf;
 
 use crate::pasteboard::{
     Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
@@ -20,6 +22,9 @@ const UTF16_TEXT: &str = "public.utf16-plain-text";
 const HTML: &str = "public.html";
 const RTF: &str = "public.rtf";
 const URL: &str = "public.url";
+const FILE_URL: &str = "public.file-url";
+const PNG: &str = "public.png";
+const TIFF: &str = "public.tiff";
 
 /// Universal Clipboard content.
 const REMOTE_CLIPBOARD: &str = "com.apple.is-remote-clipboard";
@@ -121,13 +126,37 @@ fn item_text(item: &NSPasteboardItem, types: &[String]) -> Option<String> {
 
 /// The URL as `NSURL` reads it: AppKit percent-encodes what a URL cannot hold (a space). Text
 /// that is not an absolute URL is not one. The scheme is lowercased, its canonical form
-/// (RFC 3986 section 6.2.2.1), which `NSURL` leaves as written.
+/// (RFC 3986 section 6.2.2.1), which `NSURL` leaves as written. An empty authority is dropped
+/// (`file:///tmp` is `file:/tmp`), as `java.net.URL` writes it, so a URL item hashes as one
+/// another CrossPaste desktop captured.
 fn normalize_url(text: &str) -> Option<String> {
     let url = NSURL::URLWithString(&NSString::from_str(text))?;
     let scheme = url.scheme()?.to_string();
     let absolute = url.absoluteString()?.to_string();
     let rest = absolute.get(scheme.len()..)?;
+    let rest = match rest.strip_prefix("://") {
+        Some(path) if path.starts_with('/') => format!(":{path}"),
+        _ => rest.to_owned(),
+    };
     Some(format!("{}{rest}", scheme.to_ascii_lowercase()))
+}
+
+/// The local path of a `public.file-url` item, decoded.
+fn file_path(data: &[u8]) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(&NSString::from_str(&String::from_utf8_lossy(data)))?;
+    if !url.isFileURL() {
+        return None;
+    }
+    Some(PathBuf::from(url.path()?.to_string()))
+}
+
+/// The item's PNG, else its TIFF, when ImageIO decodes it.
+fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
+    [PNG, TIFF]
+        .into_iter()
+        .filter(|t| types.iter().any(|have| have == t))
+        .filter_map(|t| item_data(item, t))
+        .find(|data| super::image::decode(data).is_some())
 }
 
 impl Pasteboard for MacosPasteboard {
@@ -173,7 +202,8 @@ impl Pasteboard for MacosPasteboard {
             let items = self.pasteboard().pasteboardItems()?;
             let mut has_type = false;
             let mut texts = Vec::new();
-            let (mut html, mut rtf, mut url) = (None, None, None);
+            let (mut html, mut rtf, mut url, mut image) = (None, None, None, None);
+            let (mut files, mut file_url) = (Vec::new(), None);
             for item in items.iter() {
                 let types = item_types(&item);
                 has_type |= !types.is_empty();
@@ -191,6 +221,18 @@ impl Pasteboard for MacosPasteboard {
                     url = item_data(&item, URL)
                         .and_then(|d| normalize_url(&String::from_utf8_lossy(&d)));
                 }
+                if has(FILE_URL)
+                    && let Some(data) = item_data(&item, FILE_URL)
+                    && let Some(path) = file_path(&data)
+                {
+                    if file_url.is_none() {
+                        file_url = normalize_url(&String::from_utf8_lossy(&data));
+                    }
+                    files.push(path);
+                }
+                if image.is_none() {
+                    image = item_image(&item, &types);
+                }
             }
             if !has_type {
                 return None;
@@ -201,7 +243,13 @@ impl Pasteboard for MacosPasteboard {
             if !texts.is_empty() {
                 representations.push(Representation::Text(texts.join("\n")));
             }
-            representations.extend(url.map(Representation::Url));
+            // As AWT's `x-java-url` flavor, a file URL stands for the first file when no item
+            // has a URL of its own.
+            representations.extend(url.or(file_url).map(Representation::Url));
+            if !files.is_empty() {
+                representations.push(Representation::Files(files));
+            }
+            representations.extend(image.map(Representation::Image));
             Some(PasteboardContents { representations })
         })
     }
@@ -353,9 +401,53 @@ mod tests {
     fn a_url_that_is_not_absolute_is_dropped() {
         assert_eq!(normalize_url("not a url"), None);
         assert_eq!(
+            normalize_url("file:///tmp/a%20b").as_deref(),
+            Some("file:/tmp/a%20b")
+        );
+        assert_eq!(
+            normalize_url("file://host/a").as_deref(),
+            Some("file://host/a")
+        );
+        assert_eq!(
             normalize_url("HTTPS://EXAMPLE.COM/Path").as_deref(),
             Some("https://EXAMPLE.COM/Path")
         );
+    }
+
+    #[test]
+    fn reads_files_and_images() {
+        let png = super::super::image::tests_support::sample("png");
+        let tiff = super::super::image::tests_support::sample("tiff");
+        with_pasteboard(|pasteboard| {
+            pasteboard
+                .set_items(&[
+                    vec![
+                        entry(FILE_URL, b"file:///tmp/a%20b.txt"),
+                        entry(UTF8_TEXT, b"a b.txt"),
+                        entry(TIFF, &tiff),
+                    ],
+                    vec![entry(FILE_URL, b"file:///tmp/c.png"), entry(PNG, b"junk")],
+                ])
+                .unwrap();
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![
+                    Representation::Text("a b.txt".into()),
+                    Representation::Url("file:/tmp/a%20b.txt".into()),
+                    Representation::Files(vec!["/tmp/a b.txt".into(), "/tmp/c.png".into()]),
+                    Representation::Image(tiff.clone()),
+                ]
+            );
+            pasteboard
+                .set_items(&[vec![entry(PNG, &png), entry(TIFF, &tiff)]])
+                .unwrap();
+            assert_eq!(
+                pasteboard.read().unwrap().representations,
+                vec![Representation::Image(png.clone())]
+            );
+            pasteboard.set_items(&[vec![entry(PNG, b"junk")]]).unwrap();
+            assert_eq!(pasteboard.read(), Some(PasteboardContents::default()));
+        });
     }
 
     #[test]

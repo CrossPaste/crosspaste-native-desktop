@@ -1,9 +1,9 @@
 //! Port of Kotlin `PasteCollector`: the items one capture collects, per representation and
 //! plugin, the LOADING row they are first stored in, and the hand-off to the release.
 //!
-//! Kotlin also records per-item read errors (`collectError`), since AWT reads each flavor while
-//! collecting. Here the platform layer has read the content before collection starts and a
-//! type plugin cannot fail, so there is nothing to record.
+//! A plugin that fails (a file that cannot be copied or hashed) records the error for its
+//! representation (`collectError`); when every representation failed, the row is deleted
+//! instead of released.
 
 use std::collections::HashSet;
 
@@ -18,6 +18,7 @@ use super::paste_release_service::PasteReleaseService;
 pub struct PasteCollector<'a> {
     pre_collectors: Vec<IndexMap<&'static str, PasteItem>>,
     update_collectors: Vec<HashSet<&'static str>>,
+    update_errors: Vec<bool>,
     app_instance_id: &'a str,
     dao: &'a SqlPasteDao,
     release_service: &'a PasteReleaseService,
@@ -35,6 +36,7 @@ impl<'a> PasteCollector<'a> {
         Self {
             pre_collectors: vec![IndexMap::new(); item_count],
             update_collectors: vec![HashSet::new(); item_count],
+            update_errors: vec![false; item_count],
             app_instance_id,
             dao,
             release_service,
@@ -75,6 +77,12 @@ impl<'a> PasteCollector<'a> {
         }
     }
 
+    /// Kotlin `collectError`: the representation at `item_index` failed to load.
+    pub fn collect_error(&mut self, paste_id: i64, item_index: usize, error: &std::io::Error) {
+        error!("Failed to collect item {item_index} of pasteId {paste_id}: {error}");
+        self.update_errors[item_index] = true;
+    }
+
     fn items(&self) -> Vec<PasteItem> {
         self.pre_collectors
             .iter()
@@ -103,10 +111,13 @@ impl<'a> PasteCollector<'a> {
         self.dao.create_paste_data(&paste_data, None).map(Some)
     }
 
-    /// Releases the collected items, or deletes the row when nothing was collected or the
-    /// release failed.
+    /// Releases the collected items, or deletes the row when nothing was collected, every
+    /// collected representation failed, or the release failed.
     pub fn complete_collect(&self, id: i64) {
-        if self.pre_collectors.iter().all(IndexMap::is_empty) {
+        let mut active =
+            (0..self.pre_collectors.len()).filter(|&i| !self.pre_collectors[i].is_empty());
+        let none_active = active.clone().next().is_none();
+        if none_active || active.all(|i| self.update_errors[i]) {
             self.mark_delete_paste_data(id);
             return;
         }
@@ -160,8 +171,8 @@ mod tests {
         let storage = Arc::new(UserDataPathProvider::new(
             std::env::temp_dir().join("crosspaste-test-unused-storage"),
         ));
-        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage));
-        let release = PasteReleaseService::new(dao.clone(), Vec::new());
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = PasteReleaseService::new(dao.clone(), storage, Vec::new());
         Fixture { dao, release }
     }
 
@@ -250,6 +261,32 @@ mod tests {
         let id = seed.create_pre_paste_data().unwrap().unwrap();
         collector(&fixture, 1).complete_collect(id);
         assert_eq!(state(&fixture, id), Some(paste_state::DELETED));
+    }
+
+    #[test]
+    fn completing_when_every_item_failed_deletes_the_row() {
+        let fixture = fixture();
+        let mut collector = collector(&fixture, 2);
+        collector.pre_collect_item(0, PLUGIN, text("test0"));
+        collector.pre_collect_item(1, PLUGIN, text("test1"));
+        let id = collector.create_pre_paste_data().unwrap().unwrap();
+        let error = std::io::Error::other("boom");
+        collector.collect_error(id, 0, &error);
+        collector.collect_error(id, 1, &error);
+        collector.complete_collect(id);
+        assert_eq!(state(&fixture, id), Some(paste_state::DELETED));
+    }
+
+    #[test]
+    fn completing_when_some_items_failed_releases_the_rest() {
+        let fixture = fixture();
+        let mut collector = collector(&fixture, 2);
+        collector.pre_collect_item(0, PLUGIN, text("test0"));
+        collector.pre_collect_item(1, PLUGIN, text("test1"));
+        let id = collector.create_pre_paste_data().unwrap().unwrap();
+        collector.collect_error(id, 0, &std::io::Error::other("boom"));
+        collector.complete_collect(id);
+        assert_eq!(state(&fixture, id), Some(paste_state::LOADED));
     }
 
     #[test]

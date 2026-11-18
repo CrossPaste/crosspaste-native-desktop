@@ -37,13 +37,20 @@ pub struct PasteboardChange {
     pub concealed: bool,
 }
 
-/// One representation of the clipboard content, decoded to text.
+/// One representation of the clipboard content: text decoded, files as paths, an image as the
+/// bytes the pasteboard holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Representation {
     Text(String),
     Html(String),
     Rtf(String),
     Url(String),
+    /// The files of every item, in order (Kotlin `javaFileListFlavor`).
+    Files(Vec<std::path::PathBuf>),
+    /// Encoded image data the platform's [`ImageWriter`] decodes (Kotlin `imageFlavor`).
+    ///
+    /// [`ImageWriter`]: crate::image::ImageWriter
+    Image(Vec<u8>),
 }
 
 /// What the capture pipeline reads from the clipboard. At most one representation of each
@@ -51,6 +58,21 @@ pub enum Representation {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PasteboardContents {
     pub representations: Vec<Representation>,
+}
+
+impl PasteboardContents {
+    pub fn html(&self) -> Option<&str> {
+        self.representations.iter().find_map(|r| match r {
+            Representation::Html(html) => Some(html.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn has_files(&self) -> bool {
+        self.representations
+            .iter()
+            .any(|r| matches!(r, Representation::Files(_)))
+    }
 }
 
 /// One platform's clipboard. Every method is cheap enough to call from a polling loop, but may

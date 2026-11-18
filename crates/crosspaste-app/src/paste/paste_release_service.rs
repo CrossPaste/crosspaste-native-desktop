@@ -2,39 +2,69 @@
 //! runs through the process plugins and its LOADING row becomes LOADED, retiring older rows of
 //! the same content.
 //!
-//! Not yet: the sync task (auto-sync on capture), the rendering task and `CurrentPaste` (UI),
-//! and the file and image paths (reference files, the image dedup window), which come with
-//! those features.
+//! Not yet: the sync task (auto-sync on capture) and the rendering task and `CurrentPaste`
+//! (UI), which come with those features.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::paste::search_content::create_search_content;
-use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
 use crosspaste_storage::paste::SqlPasteDao;
-use tracing::debug;
+use crosspaste_storage::paste::files::{clear_paste_item, get_file_paths};
+use crosspaste_storage::path::UserDataPathProvider;
+use tracing::{debug, info};
 
 use super::plugin::process_plugin::PasteProcessPlugin;
 
+/// Kotlin `IMAGE_DEDUP_WINDOW`: identical local images created this close together are one
+/// clipboard operation that fired several events.
+pub const IMAGE_DEDUP_WINDOW_MILLIS: i64 = 5_000;
+
+const IMAGE_DEDUP_STRIPES: usize = 32;
+
 pub struct PasteReleaseService {
     dao: Arc<SqlPasteDao>,
+    user_data_path_provider: Arc<UserDataPathProvider>,
     plugins: Vec<Box<dyn PasteProcessPlugin>>,
+    /// Kotlin `imageDedupMutex`, blocking: releases run on blocking threads.
+    image_dedup_mutex: Vec<Mutex<()>>,
+    hasher: RandomState,
+}
+
+fn files(item: &PasteItem) -> Option<&crosspaste_core::paste::FilesPasteItem> {
+    match item {
+        PasteItem::Files(files) | PasteItem::Images(files) => Some(files),
+        _ => None,
+    }
 }
 
 impl PasteReleaseService {
-    pub fn new(dao: Arc<SqlPasteDao>, plugins: Vec<Box<dyn PasteProcessPlugin>>) -> Self {
-        Self { dao, plugins }
+    pub fn new(
+        dao: Arc<SqlPasteDao>,
+        user_data_path_provider: Arc<UserDataPathProvider>,
+        plugins: Vec<Box<dyn PasteProcessPlugin>>,
+    ) -> Self {
+        Self {
+            dao,
+            user_data_path_provider,
+            plugins,
+            image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
+            hasher: RandomState::new(),
+        }
     }
 
-    /// Finishes the LOADING row `id` with `items`. Nothing happens when the row is no longer
-    /// loading (deleted meanwhile); an empty result after the plugins deletes it.
+    /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the
+    /// files the items copied are deleted; an empty result after the plugins deletes the row.
     pub fn release_local_paste_data(
         &self,
         id: i64,
         items: Vec<PasteItem>,
     ) -> Result<(), crosspaste_storage::Error> {
         let Some(paste_data) = self.dao.get_loading_paste_data(id)? else {
-            // Kotlin clears the items' files here; non-file items own none.
-            return Ok(());
+            return self.discard_collected_items_of_deleted_row(id, &items);
         };
         let coordinate = paste_data.paste_coordinate();
         let source = paste_data.source.as_deref();
@@ -50,22 +80,125 @@ impl PasteReleaseService {
         let size = items.iter().map(PasteItem::size).sum();
         // The first item is the appear item, the rest the collection.
         let first = items.remove(0);
+        let collection = PasteCollection { paste_items: items };
         let hash = first.hash().to_owned();
         let paste_type = first.paste_type();
-        let search_content =
-            create_search_content(source, reader::get_search_content(&first).as_deref());
-        let changed = self.dao.update_paste_data_to_loaded(
-            id,
-            &first,
-            &PasteCollection { paste_items: items },
-            paste_type.code,
+        let ref_files = files(&first).filter(|f| f.base_path.is_some());
+
+        let is_local_non_ref_image = !paste_data.remote
+            && matches!(first, PasteItem::Images(_))
+            && ref_files.is_none()
+            && !hash.is_empty();
+        let changed = if is_local_non_ref_image {
+            let stripe = self.hasher.hash_one(format!("{}:{hash}", paste_type.code)) as usize
+                % self.image_dedup_mutex.len();
+            let _guard = self.image_dedup_mutex[stripe]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let kept = self.dao.get_recent_same_hash_local_paste_id(
+                &hash,
+                paste_type.code,
+                paste_data.create_time - IMAGE_DEDUP_WINDOW_MILLIS,
+                paste_data.create_time + IMAGE_DEDUP_WINDOW_MILLIS,
+                id,
+            )?;
+            if let Some(kept) = kept {
+                info!(
+                    "Discarding duplicate local image paste id={id}, keeping recent record id={kept}"
+                );
+                self.dao.discard_loaded_duplicate(
+                    id,
+                    &first,
+                    &collection,
+                    paste_type.code,
+                    size,
+                    &hash,
+                )?;
+                return Ok(());
+            }
+            self.persist_loaded(&paste_data, &first, &collection, size)?
+        } else {
+            self.persist_loaded(&paste_data, &first, &collection, size)?
+        };
+
+        if changed {
+            let retired = match files(&first) {
+                // Files kept in managed storage are never retired by content: another row's
+                // files may be in use (Kotlin #2693).
+                Some(_) if ref_files.is_none() => Vec::new(),
+                Some(_) => {
+                    let referenced = self.canonical_file_paths(&first);
+                    self.dao
+                        .mark_delete_same_hash_unless(id, paste_type.code, &hash, |row| {
+                            self.owns_any_file(row, &referenced)
+                        })?
+                }
+                None => self.dao.mark_delete_same_hash(id, paste_type.code, &hash)?,
+            };
+            debug!("Released paste {id}; retired the same content in tasks {retired:?}");
+        }
+        Ok(())
+    }
+
+    fn persist_loaded(
+        &self,
+        paste_data: &PasteData,
+        first: &PasteItem,
+        collection: &PasteCollection,
+        size: i64,
+    ) -> Result<bool, crosspaste_storage::Error> {
+        let search_content = create_search_content(
+            paste_data.source.as_deref(),
+            reader::get_search_content(first).as_deref(),
+        );
+        self.dao.update_paste_data_to_loaded(
+            paste_data.id,
+            first,
+            collection,
+            first.paste_type().code,
             &search_content,
             size,
-            &hash,
-        )?;
-        if changed {
-            let retired = self.dao.mark_delete_same_hash(id, paste_type.code, &hash)?;
-            debug!("Released paste {id}; retired the same content in tasks {retired:?}");
+            first.hash(),
+        )
+    }
+
+    /// Kotlin `PasteFiles.canonicalFilePaths`: the item's files, resolved through links where
+    /// they exist.
+    fn canonical_file_paths(&self, item: &PasteItem) -> HashSet<PathBuf> {
+        get_file_paths(item, &self.user_data_path_provider)
+            .into_iter()
+            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+            .collect()
+    }
+
+    /// Kotlin `ownsAnyFile`: copying a file out of managed storage (after "reveal in file
+    /// manager") makes a reference to files another row owns. Deleting that owner would delete
+    /// the files the new row refers to, so it is kept.
+    fn owns_any_file(&self, row: &PasteData, referenced: &HashSet<PathBuf>) -> bool {
+        row.paste_appear_item
+            .iter()
+            .chain(&row.paste_collection.paste_items)
+            .filter(|item| files(item).is_some_and(|f| f.base_path.is_none()))
+            .any(|item| {
+                self.canonical_file_paths(item)
+                    .iter()
+                    .any(|path| referenced.contains(path))
+            })
+    }
+
+    /// Kotlin `discardCollectedItemsOfDeletedRow`: the row was deleted while it was still being
+    /// collected, so its delete task found only the placeholder items and none of the files
+    /// copied since.
+    fn discard_collected_items_of_deleted_row(
+        &self,
+        id: i64,
+        items: &[PasteItem],
+    ) -> Result<(), crosspaste_storage::Error> {
+        if self.dao.get_no_delete_paste_data(id)?.is_some() {
+            return Ok(());
+        }
+        for item in items {
+            clear_paste_item(item, true, &self.user_data_path_provider);
         }
         Ok(())
     }
@@ -82,6 +215,10 @@ mod tests {
     use crate::paste::plugin::process_plugin::process_plugins;
 
     fn service() -> (Arc<SqlPasteDao>, PasteReleaseService) {
+        service_in(std::env::temp_dir().join("crosspaste-test-unused-storage"))
+    }
+
+    fn service_in(storage_root: std::path::PathBuf) -> (Arc<SqlPasteDao>, PasteReleaseService) {
         let database = Arc::new(Database::open_in_memory().unwrap());
         let app_info = AppInfo {
             app_instance_id: "test-instance".into(),
@@ -90,11 +227,13 @@ mod tests {
             user_name: "testUser".into(),
             pairing_version: None,
         };
-        let storage = Arc::new(UserDataPathProvider::new(
-            std::env::temp_dir().join("crosspaste-test-unused-storage"),
-        ));
-        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage));
-        let release = PasteReleaseService::new(dao.clone(), process_plugins(1 << 20));
+        let storage = Arc::new(UserDataPathProvider::new(storage_root));
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage),
+        );
         (dao, release)
     }
 
@@ -153,5 +292,210 @@ mod tests {
             .release_local_paste_data(deleted, vec![text("late")])
             .unwrap();
         assert!(dao.get_loaded_paste_data(deleted).unwrap().is_none());
+    }
+
+    // Ports of Kotlin `PasteReleaseServiceImageDedupTest` (without the sync and rendering tasks,
+    // which come with auto-sync and the UI).
+
+    use crosspaste_core::paste::{FileInfoTree, PasteCollection};
+    use crosspaste_core::time::now_epoch_millis;
+    use indexmap::IndexMap;
+
+    fn image_item(base_path: Option<&std::path::Path>, relative: &str) -> PasteItem {
+        PasteItem::Images(create::files(
+            vec!["image/png".into()],
+            base_path.map(|p| p.to_string_lossy().into_owned()),
+            vec![relative.into()],
+            IndexMap::from([(
+                "a.png".to_owned(),
+                FileInfoTree::File {
+                    size: 10,
+                    hash: "file-hash".into(),
+                },
+            )]),
+            None,
+        ))
+    }
+
+    fn managed_image() -> PasteItem {
+        image_item(None, "img/a.png")
+    }
+
+    fn loaded_record(dao: &SqlPasteDao, item: PasteItem, create_time: i64, remote: bool) -> i64 {
+        let paste = PasteData {
+            app_instance_id: if remote {
+                "remote-device"
+            } else {
+                "test-instance"
+            }
+            .into(),
+            paste_type: item.paste_type().code,
+            size: item.size(),
+            hash: item.hash().to_owned(),
+            paste_appear_item: Some(item),
+            paste_collection: PasteCollection::default(),
+            create_time,
+            paste_state: paste_state::LOADED,
+            remote,
+            ..PasteData::default()
+        };
+        dao.create_paste_data(&paste, None).unwrap()
+    }
+
+    fn loading_record_at(dao: &SqlPasteDao, create_time: i64) -> i64 {
+        let paste = PasteData {
+            app_instance_id: "test-instance".into(),
+            paste_type: PasteType::INVALID.code,
+            create_time,
+            paste_state: paste_state::LOADING,
+            ..PasteData::default()
+        };
+        dao.create_paste_data(&paste, None).unwrap()
+    }
+
+    fn is_loaded(dao: &SqlPasteDao, id: i64) -> bool {
+        dao.get_loaded_paste_data(id).unwrap().is_some()
+    }
+
+    fn is_deleted(dao: &SqlPasteDao, id: i64) -> bool {
+        dao.get_delete_paste_data(id).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_duplicate_local_image_within_the_window_is_discarded_keeping_the_first() {
+        let (dao, release) = service();
+        let kept = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
+        let id = loading_record_at(&dao, now_epoch_millis());
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        let discarded = dao.get_delete_paste_data(id).unwrap().unwrap();
+        let Some(PasteItem::Images(item)) = discarded.paste_appear_item else {
+            panic!("the final item is stored so the delete task finds its files");
+        };
+        assert_eq!(item.relative_path_list, ["img/a.png"]);
+        assert_eq!(discarded.hash, managed_image().hash());
+        assert!(is_loaded(&dao, kept));
+    }
+
+    #[test]
+    fn an_identical_image_outside_the_window_or_from_a_remote_is_kept() {
+        let (dao, release) = service();
+        let outside = now_epoch_millis() - IMAGE_DEDUP_WINDOW_MILLIS - 1000;
+        let old = loaded_record(&dao, managed_image(), outside, false);
+        let id = loading_record_at(&dao, now_epoch_millis());
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        assert!(is_loaded(&dao, id));
+        assert!(
+            is_loaded(&dao, old),
+            "managed files are never retired by content"
+        );
+
+        let (dao, release) = service();
+        loaded_record(&dao, managed_image(), now_epoch_millis(), true);
+        let id = loading_record_at(&dao, now_epoch_millis());
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        assert!(is_loaded(&dao, id));
+    }
+
+    #[test]
+    fn the_window_compares_record_create_times() {
+        let now = now_epoch_millis();
+        let (dao, release) = service();
+        loaded_record(&dao, managed_image(), now - 8000, false);
+        let id = loading_record_at(&dao, now - 7950);
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        assert!(is_deleted(&dao, id));
+
+        let (dao, release) = service();
+        loaded_record(&dao, managed_image(), now, false);
+        let id = loading_record_at(&dao, now - 10_000);
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        assert!(is_loaded(&dao, id));
+    }
+
+    #[test]
+    fn concurrent_duplicate_releases_keep_exactly_one_record() {
+        let (dao, release) = service();
+        let release = Arc::new(release);
+        let ids = [
+            loading_record_at(&dao, now_epoch_millis()),
+            loading_record_at(&dao, now_epoch_millis()),
+        ];
+        let threads: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let release = release.clone();
+                std::thread::spawn(move || {
+                    release
+                        .release_local_paste_data(id, vec![managed_image()])
+                        .unwrap()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loaded: Vec<_> = ids.iter().filter(|&&id| is_loaded(&dao, id)).collect();
+        assert_eq!(loaded.len(), 1);
+    }
+
+    #[test]
+    fn a_reference_into_managed_storage_keeps_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let owned = storage.join("images/img/a.png");
+        std::fs::create_dir_all(owned.parent().unwrap()).unwrap();
+        std::fs::write(&owned, "png").unwrap();
+        let (dao, release) = service_in(storage);
+        let original = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
+        let id = loading_record_at(&dao, now_epoch_millis());
+        release
+            .release_local_paste_data(id, vec![image_item(owned.parent(), "a.png")])
+            .unwrap();
+        assert!(is_loaded(&dao, original));
+        assert!(is_loaded(&dao, id));
+        assert!(owned.exists());
+    }
+
+    #[test]
+    fn a_reference_outside_managed_storage_retires_the_same_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("a.png"), "png").unwrap();
+        let (dao, release) = service_in(dir.path().join("storage"));
+        let original = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
+        let id = loading_record_at(&dao, now_epoch_millis());
+        release
+            .release_local_paste_data(id, vec![image_item(Some(&downloads), "a.png")])
+            .unwrap();
+        assert!(is_deleted(&dao, original));
+    }
+
+    #[test]
+    fn files_collected_for_a_row_deleted_mid_collect_are_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dao, release) = service_in(dir.path().to_path_buf());
+        let id = loading_record_at(&dao, now_epoch_millis());
+        dao.mark_delete_paste_data(id).unwrap();
+        let copied = dir.path().join("images/img/a.png");
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::write(&copied, "copied").unwrap();
+        release
+            .release_local_paste_data(id, vec![managed_image()])
+            .unwrap();
+        assert!(
+            !copied.exists(),
+            "the copy made after the delete must not be orphaned"
+        );
     }
 }

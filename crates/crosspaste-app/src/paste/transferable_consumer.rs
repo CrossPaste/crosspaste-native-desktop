@@ -11,7 +11,7 @@ use crosspaste_storage::paste::SqlPasteDao;
 use super::PasteSourceContext;
 use super::paste_collector::PasteCollector;
 use super::paste_release_service::PasteReleaseService;
-use super::plugin::type_plugin::PasteTypePlugin;
+use super::plugin::type_plugin::{LoadContext, PasteTypePlugin};
 
 pub struct TransferableConsumer {
     app_instance_id: String,
@@ -69,6 +69,10 @@ impl TransferableConsumer {
         let Some(id) = collector.create_pre_paste_data()? else {
             return Ok(());
         };
+        let context = LoadContext {
+            paste_id: id,
+            contents,
+        };
         for (index, representation) in representations.iter().enumerate() {
             let Some(plugin) = self.plugin(representation) else {
                 continue;
@@ -76,11 +80,13 @@ impl TransferableConsumer {
             if !collector.need_update_collect_item(index, plugin.name()) {
                 continue;
             }
-            let loaded = collector
-                .pre_collected_item(index, plugin.name())
-                .and_then(|pre| plugin.load_representation(pre, representation));
-            if let Some(item) = loaded {
-                collector.update_collect_item(index, plugin.name(), |_| item);
+            let Some(pre) = collector.pre_collected_item(index, plugin.name()) else {
+                continue;
+            };
+            match plugin.load_representation(&context, pre, representation) {
+                Ok(Some(item)) => collector.update_collect_item(index, plugin.name(), |_| item),
+                Ok(None) => {}
+                Err(error) => collector.collect_error(id, index, &error),
             }
         }
         collector.complete_collect(id);

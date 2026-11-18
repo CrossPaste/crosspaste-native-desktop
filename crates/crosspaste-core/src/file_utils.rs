@@ -148,9 +148,16 @@ fn copy_directory(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// okio `FileSystem.copy`: the source's bytes into `dest`, replacing it.
+/// okio `FileSystem.copy`: the source's bytes into `dest`, replacing it. A source that opens as
+/// a directory (a link to one) fails before `dest` is created, as the JDK's file stream does.
 fn copy_file(src: &Path, dest: &Path) -> io::Result<()> {
     let mut source = fs::File::open(src)?;
+    if source.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("{} is a directory", src.display()),
+        ));
+    }
     let mut sink = fs::File::create(dest)?;
     io::copy(&mut source, &mut sink)?;
     Ok(())
@@ -284,5 +291,6 @@ mod tests {
         assert!(!fs::symlink_metadata(&dest).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(&dest).unwrap(), "linked");
         assert!(copy_path(&dir.path().join("dirLink"), &dir.path().join("copyDir")).is_err());
+        assert!(!dir.path().join("copyDir").exists());
     }
 }

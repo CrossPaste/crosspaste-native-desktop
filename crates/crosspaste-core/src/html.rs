@@ -14,6 +14,40 @@ use scraper::{ElementRef, Html, HtmlTreeSink, Node};
 
 use crate::text::kotlin_trim;
 
+/// The `<body>` (or `<frameset>`) of a parsed document, as ksoup's `Document.body()` finds it.
+fn body_of(document: &Html) -> Option<ElementRef<'_>> {
+    document
+        .root_element()
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|e| matches!(e.value().name(), "body" | "frameset"))
+}
+
+/// Kotlin `Ksoup.parse(html).select("img").first()?.attr("src")`: the `src` of the document's
+/// first `<img>` (empty when it has none), as `DesktopImageTypePlugin` names a copied image.
+pub fn first_img_src(html: &str) -> Option<String> {
+    let document = Html::parse_document(html);
+    let selector = scraper::Selector::parse("img").expect("a valid selector");
+    document
+        .select(&selector)
+        .next()
+        .map(|img| img.value().attr("src").unwrap_or_default().to_owned())
+}
+
+/// Kotlin `RemoveHtmlImagePlugin.isSingleImgInBody`: the body's only element child is an
+/// `<img>` (text around it does not count).
+pub fn is_single_img_in_body(html: &str) -> bool {
+    let document = Html::parse_document(html);
+    let Some(body) = body_of(&document) else {
+        return false;
+    };
+    let mut children = body.children().filter_map(ElementRef::wrap);
+    matches!(
+        (children.next(), children.next()),
+        (Some(only), None) if only.value().name() == "img"
+    )
+}
+
 /// Kotlin's steps, in two parses:
 ///
 /// 1. Parse the document, put a literal `\n` (backslash, n) text node before every `<br>` and
@@ -229,5 +263,31 @@ mod tests {
             get_html_text("<frameset><frame></frameset>").as_deref(),
             Some("")
         );
+    }
+}
+
+#[cfg(test)]
+mod img_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_img_src() {
+        assert_eq!(
+            first_img_src("<p>x</p><img src=\"a/b.png\"><img src=\"c.png\">").as_deref(),
+            Some("a/b.png")
+        );
+        assert_eq!(first_img_src("<img alt=x>").as_deref(), Some(""));
+        assert_eq!(first_img_src("<p>none</p>"), None);
+    }
+
+    #[test]
+    fn a_single_img_in_the_body() {
+        assert!(is_single_img_in_body("<img src=\"a.png\">"));
+        assert!(is_single_img_in_body(
+            "<html><body> text <img src=\"a.png\"> </body></html>"
+        ));
+        assert!(!is_single_img_in_body("<p><img src=\"a.png\"></p>"));
+        assert!(!is_single_img_in_body("<img src=a><img src=b>"));
+        assert!(!is_single_img_in_body("<p>text</p>"));
     }
 }
