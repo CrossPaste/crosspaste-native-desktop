@@ -276,6 +276,7 @@ class ScratchPasteboardFixtureGenTest {
             val items = collected
             if (items == null) {
                 put("collected", JsonNull)
+                put("released", JsonNull)
                 return@buildJsonObject
             }
             put("collected", buildJsonArray { items.forEach { add(itemJson(it)) } })
@@ -313,6 +314,8 @@ class ScratchPasteboardFixtureGenTest {
             "add", "cafe", "bad", " red ", "#+12345", "#-1ffff", "Rgb(1,2,3)", "rgb(1,2,3) ", "hsla(1,2%,3%,.5)",
             "#\uFF26\uFF260000", "#\u0660\u0661\u0662\u0663\u0664\u0665", "hsl(0, 0, 0)", "hsl(1,05,3%)",
             "rgb(.,1,2)", "rgba(1,2,3,)", "hsl(50%, 100%, 50%)", "rgb(1e2,2,3)", "rgb(1,2,3)x",
+            "#FF8800FF", "#ff8800aa", "#80FF8800", "#F80F", "hsla(-30, 50%, 25%, 0.5)", "hsla(-400, 50%, 25%, 80%)",
+            "hsla(50%, 100%, 50%, 0.5)", "hsl(-50%, 100%, 50%)",
         )
 
     private val urlInputs =
@@ -335,6 +338,8 @@ class ScratchPasteboardFixtureGenTest {
             "http:?q", "http://h/a\tb", "  http://example.com/  ", "http://example.com/\u0000",
             "https://example.com/\uD83D\uDE00", "ftp://user:@host/", "http://[::1]x/", "jrt:/java.base/x",
             "http://host:/", "http://:80/", "http://%41/", "https://a.b.c.d.e.f.g/", "https://xn--fsq.com/",
+            "url:jar:http://x/a.jar!/b", "url:jar:file:/a.jar!/", "URL:jar:http://x/a.jar", "url:jar:#x",
+            "url:jar:jar:http://x!/a!/b", "url:mailto:a@b", "url:mailto:", "url:file:/x[y]",
         )
 
     private val htmlBackgroundInputs =
@@ -351,6 +356,11 @@ class ScratchPasteboardFixtureGenTest {
             "<div style=\"background-color: transparent\">t</div>",
             "<div style=\"/* c */ background-color: red; background-color: blue\">d</div>",
             "<table bgcolor=\"#FF0000\"><tr><td>t</td></tr></table>",
+            "<div style=\"background: url('a;b.png') #00ff00\">q</div>",
+            "<div style='background: url(\"x;y.png\"), linear-gradient(red, blue); background-color: #010203'>g</div>",
+            "<div style=\"background-image: url(a.png); background-color: rgb(1, 2, 3)\">s</div>",
+            "<p style=\"background-color:#abc\">x<main style=\"background-color:#ff0000\">y</main>",
+            "<p style=\"background-color:#abc\">x<dialog style=\"background-color:#ff0000\">y</dialog>",
             "",
         )
 

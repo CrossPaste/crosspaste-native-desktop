@@ -1199,7 +1199,8 @@
                     }
                 ]
             ],
-            "collected": null
+            "collected": null,
+            "released": null
         },
         {
             "name": "text_and_unknown",
@@ -2121,6 +2122,46 @@
             "input": "rgb(1,2,3)x",
             "toColor": null,
             "parseHexColor": null
+        },
+        {
+            "input": "#FF8800FF",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "#ff8800aa",
+            "toColor": -1426094080,
+            "parseHexColor": -1426094080
+        },
+        {
+            "input": "#80FF8800",
+            "toColor": 8454024,
+            "parseHexColor": 8454024
+        },
+        {
+            "input": "#F80F",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "hsla(-30, 50%, 25%, 0.5)",
+            "toColor": -2141183936,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(-400, 50%, 25%, 80%)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(50%, 100%, 50%, 0.5)",
+            "toColor": -2147418113,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(-50%, 100%, 50%)",
+            "toColor": -16711681,
+            "parseHexColor": null
         }
     ],
     "urls": [
@@ -2439,6 +2480,38 @@
         {
             "input": "https://xn--fsq.com/",
             "valid": true
+        },
+        {
+            "input": "url:jar:http://x/a.jar!/b",
+            "valid": false
+        },
+        {
+            "input": "url:jar:file:/a.jar!/",
+            "valid": false
+        },
+        {
+            "input": "URL:jar:http://x/a.jar",
+            "valid": false
+        },
+        {
+            "input": "url:jar:#x",
+            "valid": false
+        },
+        {
+            "input": "url:jar:jar:http://x!/a!/b",
+            "valid": false
+        },
+        {
+            "input": "url:mailto:a@b",
+            "valid": true
+        },
+        {
+            "input": "url:mailto:",
+            "valid": false
+        },
+        {
+            "input": "url:file:/x[y]",
+            "valid": false
         }
     ],
     "htmlBackgrounds": [
@@ -2489,6 +2562,26 @@
         {
             "input": "<table bgcolor=\"#FF0000\"><tr><td>t</td></tr></table>",
             "background": -65536
+        },
+        {
+            "input": "<div style=\"background: url('a;b.png') #00ff00\">q</div>",
+            "background": -16711936
+        },
+        {
+            "input": "<div style='background: url(\"x;y.png\"), linear-gradient(red, blue); background-color: #010203'>g</div>",
+            "background": -16711165
+        },
+        {
+            "input": "<div style=\"background-image: url(a.png); background-color: rgb(1, 2, 3)\">s</div>",
+            "background": -16711165
+        },
+        {
+            "input": "<p style=\"background-color:#abc\">x<main style=\"background-color:#ff0000\">y</main>",
+            "background": -5588020
+        },
+        {
+            "input": "<p style=\"background-color:#abc\">x<dialog style=\"background-color:#ff0000\">y</dialog>",
+            "background": -5588020
         },
         {
             "input": "",

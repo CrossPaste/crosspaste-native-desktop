@@ -40,16 +40,41 @@ fn colors_parse_as_in_kotlin() {
     }
 }
 
+/// Inputs where ksoup's tree differs from the HTML parsing spec, with Rust's result. ksoup keeps
+/// a `<main>` or `<dialog>` inside an open `<p>`, so Kotlin reads the `<p>`; the spec closes the
+/// `<p>` first, which leaves the body with the `<main>` (a main container) or with a `<p>` and a
+/// `<dialog>` (no single container). See "Known, intentional divergences" in `docs/REWRITE.md`.
+const HTML_BACKGROUND_DIVERGENCES: &[(&str, Option<i32>)] = &[
+    (
+        "<p style=\"background-color:#abc\">x<main style=\"background-color:#ff0000\">y</main>",
+        Some(-65536),
+    ),
+    (
+        "<p style=\"background-color:#abc\">x<dialog style=\"background-color:#ff0000\">y</dialog>",
+        None,
+    ),
+];
+
 #[test]
 fn html_backgrounds_match_kotlin() {
+    let mut divergent = 0;
     for case in cases("htmlBackgrounds") {
         let input = case["input"].as_str().unwrap();
-        assert_eq!(
-            get_background_color(input),
-            optional_int(&case["background"]),
-            "{input:?}"
-        );
+        let kotlin = optional_int(&case["background"]);
+        let rust = get_background_color(input);
+        match HTML_BACKGROUND_DIVERGENCES
+            .iter()
+            .find(|(i, _)| *i == input)
+        {
+            Some(&(_, expected)) => {
+                divergent += 1;
+                assert_ne!(kotlin, expected, "no longer divergent: {input:?}");
+                assert_eq!(rust, expected, "{input:?}");
+            }
+            None => assert_eq!(rust, kotlin, "{input:?}"),
+        }
     }
+    assert_eq!(divergent, HTML_BACKGROUND_DIVERGENCES.len());
 }
 
 #[test]
