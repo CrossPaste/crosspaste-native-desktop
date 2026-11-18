@@ -28,3 +28,7 @@ A native Rust rewrite of CrossPaste Desktop. The Kotlin original lives at `~/cro
 - Changes go through a branch and a PR, never directly to `main`.
 - Never put AI or session attribution in commits, PRs, or issues.
 - License is AGPL-3.0.
+- Never translate GPL-incompatible third-party source into this repository (the JDK and Swing are
+  GPLv2-only with the Classpath Exception, which covers linking rather than translation). Implement
+  from public specifications or permissively licensed data, pin the behaviour with golden fixtures,
+  and see `docs/LICENSING.md`.

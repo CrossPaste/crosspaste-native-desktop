@@ -1,5 +1,6 @@
 //! Paste model: item types, paste data, file trees, tags.
 
+pub mod color_parser;
 pub mod create;
 pub mod file_info_tree;
 pub mod file_transfer_limits;

@@ -1,0 +1,2829 @@
+{
+    "pasteboards": [
+        {
+            "name": "text_ascii",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "aGVsbG8gd29ybGQ="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "4de31d6aad51702c6596448e475340ff",
+                    "size": 11,
+                    "text": "hello world"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "4de31d6aad51702c6596448e475340ff",
+                    "size": 11,
+                    "text": "hello world"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"4de31d6aad51702c6596448e475340ff\",\"size\":11,\"text\":\"hello world\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 11,
+                "hash": "4de31d6aad51702c6596448e475340ff"
+            }
+        },
+        {
+            "name": "text_unicode",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "5Lit5paHIPCfmIAgdGVzdApsaW5lMg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "7cfb29132913e9930f20bc5905dbb851",
+                    "size": 22,
+                    "text": "中文 😀 test\nline2"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "7cfb29132913e9930f20bc5905dbb851",
+                    "size": 22,
+                    "text": "中文 😀 test\nline2"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"7cfb29132913e9930f20bc5905dbb851\",\"size\":22,\"text\":\"中文 😀 test\\nline2\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 22,
+                "hash": "7cfb29132913e9930f20bc5905dbb851"
+            }
+        },
+        {
+            "name": "text_whitespace",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ICAg"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "8ec8cf12b17a37bfc36e95493a8ea23a",
+                    "size": 3,
+                    "text": "   "
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "8ec8cf12b17a37bfc36e95493a8ea23a",
+                    "size": 3,
+                    "text": "   "
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"8ec8cf12b17a37bfc36e95493a8ea23a\",\"size\":3,\"text\":\"   \"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 3,
+                "hash": "8ec8cf12b17a37bfc36e95493a8ea23a"
+            }
+        },
+        {
+            "name": "text_empty",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": ""
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": null
+        },
+        {
+            "name": "text_url",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "aHR0cHM6Ly9jcm9zc3Bhc3RlLmNvbS9lbi9kb3dubG9hZD94PTEjdG9w"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "35b16b63ecb28943acf6a2ebc49ad0b9",
+                    "size": 42,
+                    "text": "https://crosspaste.com/en/download?x=1#top"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "35b16b63ecb28943acf6a2ebc49ad0b9",
+                    "size": 42,
+                    "text": "https://crosspaste.com/en/download?x=1#top"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"35b16b63ecb28943acf6a2ebc49ad0b9\",\"size\":42,\"url\":\"https://crosspaste.com/en/download?x=1#top\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"35b16b63ecb28943acf6a2ebc49ad0b9\\\",\\\"size\\\":42,\\\"text\\\":\\\"https://crosspaste.com/en/download?x=1#top\\\"}\"]",
+                "pasteType": 1,
+                "size": 84,
+                "hash": "35b16b63ecb28943acf6a2ebc49ad0b9"
+            }
+        },
+        {
+            "name": "text_url_padded",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ICBodHRwczovL2V4YW1wbGUuY29tL3BhdGggIA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "f3baa9fd0386d7f6047af0d0cbabb9a1",
+                    "size": 28,
+                    "text": "  https://example.com/path  "
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "f3baa9fd0386d7f6047af0d0cbabb9a1",
+                    "size": 28,
+                    "text": "  https://example.com/path  "
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"6b7461956b9c01e06a0f10c5319c6ad4\",\"size\":24,\"url\":\"https://example.com/path\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"f3baa9fd0386d7f6047af0d0cbabb9a1\\\",\\\"size\\\":28,\\\"text\\\":\\\"  https://example.com/path  \\\"}\"]",
+                "pasteType": 1,
+                "size": 52,
+                "hash": "6b7461956b9c01e06a0f10c5319c6ad4"
+            }
+        },
+        {
+            "name": "text_url_no_scheme",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "d3d3LmV4YW1wbGUuY29t"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "d7112d7c6e12eca2167e6afdfcf11eed",
+                    "size": 15,
+                    "text": "www.example.com"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "d7112d7c6e12eca2167e6afdfcf11eed",
+                    "size": 15,
+                    "text": "www.example.com"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"d7112d7c6e12eca2167e6afdfcf11eed\",\"size\":15,\"text\":\"www.example.com\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 15,
+                "hash": "d7112d7c6e12eca2167e6afdfcf11eed"
+            }
+        },
+        {
+            "name": "text_file_url",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ZmlsZTovLy9Vc2Vycy9maXh0dXJlL2EudHh0"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "34a3672758b52adda01741bcacfe6c3f",
+                    "size": 27,
+                    "text": "file:///Users/fixture/a.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "34a3672758b52adda01741bcacfe6c3f",
+                    "size": 27,
+                    "text": "file:///Users/fixture/a.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"34a3672758b52adda01741bcacfe6c3f\",\"size\":27,\"url\":\"file:///Users/fixture/a.txt\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"34a3672758b52adda01741bcacfe6c3f\\\",\\\"size\\\":27,\\\"text\\\":\\\"file:///Users/fixture/a.txt\\\"}\"]",
+                "pasteType": 1,
+                "size": 54,
+                "hash": "34a3672758b52adda01741bcacfe6c3f"
+            }
+        },
+        {
+            "name": "text_mailto",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "bWFpbHRvOnNvbWVvbmVAZXhhbXBsZS5jb20="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "cd53bb71718bfc4e1c2c4fcb64cc02a2",
+                    "size": 26,
+                    "text": "mailto:someone@example.com"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "cd53bb71718bfc4e1c2c4fcb64cc02a2",
+                    "size": 26,
+                    "text": "mailto:someone@example.com"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"cd53bb71718bfc4e1c2c4fcb64cc02a2\",\"size\":26,\"url\":\"mailto:someone@example.com\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"cd53bb71718bfc4e1c2c4fcb64cc02a2\\\",\\\"size\\\":26,\\\"text\\\":\\\"mailto:someone@example.com\\\"}\"]",
+                "pasteType": 1,
+                "size": 52,
+                "hash": "cd53bb71718bfc4e1c2c4fcb64cc02a2"
+            }
+        },
+        {
+            "name": "text_color_hex",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "I0ZGODgwMA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "afa1b760efb6bdce602bb5b3f5dc89b7",
+                    "size": 7,
+                    "text": "#FF8800"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "afa1b760efb6bdce602bb5b3f5dc89b7",
+                    "size": 7,
+                    "text": "#FF8800"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-30720\",\"size\":8,\"color\":-30720}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"afa1b760efb6bdce602bb5b3f5dc89b7\\\",\\\"size\\\":7,\\\"text\\\":\\\"#FF8800\\\"}\"]",
+                "pasteType": 6,
+                "size": 15,
+                "hash": "-30720"
+            }
+        },
+        {
+            "name": "text_color_rgb",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "cmdiKDEyLCAzNCwgNTYp"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "d83d002b9af3e4860d15f1a3bdaa7e07",
+                    "size": 15,
+                    "text": "rgb(12, 34, 56)"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "d83d002b9af3e4860d15f1a3bdaa7e07",
+                    "size": 15,
+                    "text": "rgb(12, 34, 56)"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-15982024\",\"size\":8,\"color\":-15982024}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d83d002b9af3e4860d15f1a3bdaa7e07\\\",\\\"size\\\":15,\\\"text\\\":\\\"rgb(12, 34, 56)\\\"}\"]",
+                "pasteType": 6,
+                "size": 23,
+                "hash": "-15982024"
+            }
+        },
+        {
+            "name": "text_color_name",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "cmVk"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "7c1ef674f6924b54a0ea676908a7c070",
+                    "size": 3,
+                    "text": "red"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "7c1ef674f6924b54a0ea676908a7c070",
+                    "size": 3,
+                    "text": "red"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-65536\",\"size\":8,\"color\":-65536}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"7c1ef674f6924b54a0ea676908a7c070\\\",\\\"size\\\":3,\\\"text\\\":\\\"red\\\"}\"]",
+                "pasteType": 6,
+                "size": 11,
+                "hash": "-65536"
+            }
+        },
+        {
+            "name": "text_utf16_only",
+            "items": [
+                [
+                    {
+                        "type": "public.utf16-plain-text",
+                        "data": "dQB0AGYAMQA2ACAAh2UsZw=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "59a84941b7f7a7743e9fd52eed23e1e6",
+                    "size": 12,
+                    "text": "utf16 文本"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "59a84941b7f7a7743e9fd52eed23e1e6",
+                    "size": 12,
+                    "text": "utf16 文本"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"59a84941b7f7a7743e9fd52eed23e1e6\",\"size\":12,\"text\":\"utf16 文本\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 12,
+                "hash": "59a84941b7f7a7743e9fd52eed23e1e6"
+            }
+        },
+        {
+            "name": "text_invalid_utf8",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "Yf9iww=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "16e0773563c98405ebf27257fa53affe",
+                    "size": 8,
+                    "text": "a�b�"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "16e0773563c98405ebf27257fa53affe",
+                    "size": 8,
+                    "text": "a�b�"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"16e0773563c98405ebf27257fa53affe\",\"size\":8,\"text\":\"a�b�\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 8,
+                "hash": "16e0773563c98405ebf27257fa53affe"
+            }
+        },
+        {
+            "name": "two_items",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "Zmlyc3Q="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "c2Vjb25k"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "066c23c4fad907c7d9739ccb6af21e32",
+                    "size": 12,
+                    "text": "first\nsecond"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "066c23c4fad907c7d9739ccb6af21e32",
+                    "size": 12,
+                    "text": "first\nsecond"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"066c23c4fad907c7d9739ccb6af21e32\",\"size\":12,\"text\":\"first\\nsecond\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 12,
+                "hash": "066c23c4fad907c7d9739ccb6af21e32"
+            }
+        },
+        {
+            "name": "html_and_text",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PG1ldGEgY2hhcnNldD0ndXRmLTgnPjxiPkJvbGQ8L2I+IHRleHQ="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "Qm9sZCB0ZXh0"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "5d5ea2dbb13d7f91e9f4b4db447feaab",
+                    "size": 38,
+                    "html": "<meta charset='utf-8'><b>Bold</b> text",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "345e63760a371c0def258964d2c78e74",
+                    "size": 9,
+                    "text": "Bold text"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "345e63760a371c0def258964d2c78e74",
+                    "size": 9,
+                    "text": "Bold text"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"5d5ea2dbb13d7f91e9f4b4db447feaab\",\"size\":38,\"html\":\"<meta charset='utf-8'><b>Bold</b> text\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"345e63760a371c0def258964d2c78e74\\\",\\\"size\\\":9,\\\"text\\\":\\\"Bold text\\\"}\"]",
+                "pasteType": 2,
+                "size": 47,
+                "hash": "5d5ea2dbb13d7f91e9f4b4db447feaab"
+            }
+        },
+        {
+            "name": "html_only",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+SGVsbG8gPGk+d29ybGQ8L2k+PC9wPg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "0489fe120c4bcddc9902f8cb3a7cc24d",
+                    "size": 25,
+                    "html": "<p>Hello <i>world</i></p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"0489fe120c4bcddc9902f8cb3a7cc24d\",\"size\":25,\"html\":\"<p>Hello <i>world</i></p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"28293cdd1a2040adbee459aa19d837d8\\\",\\\"size\\\":11,\\\"text\\\":\\\"Hello world\\\"}\"]",
+                "pasteType": 2,
+                "size": 36,
+                "hash": "0489fe120c4bcddc9902f8cb3a7cc24d"
+            }
+        },
+        {
+            "name": "html_background",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGRpdiBzdHlsZT0iYmFja2dyb3VuZC1jb2xvcjogIzEyMzQ1NiI+eDwvZGl2Pg=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "eA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "b5ecc8b0a0aeabc06649fb5c0271c1b5",
+                    "size": 46,
+                    "html": "<div style=\"background-color: #123456\">x</div>",
+                    "extraInfo": {
+                        "background": -15584170
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "de3a75d5ce1ccf21431e53780f25137f",
+                    "size": 1,
+                    "text": "x"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "de3a75d5ce1ccf21431e53780f25137f",
+                    "size": 1,
+                    "text": "x"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"b5ecc8b0a0aeabc06649fb5c0271c1b5\",\"size\":46,\"html\":\"<div style=\\\"background-color: #123456\\\">x</div>\",\"extraInfo\":{\"background\":-15584170}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"de3a75d5ce1ccf21431e53780f25137f\\\",\\\"size\\\":1,\\\"text\\\":\\\"x\\\"}\"]",
+                "pasteType": 2,
+                "size": 47,
+                "hash": "b5ecc8b0a0aeabc06649fb5c0271c1b5"
+            }
+        },
+        {
+            "name": "html_body_bgcolor",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGJvZHkgYmdjb2xvcj0idGVhbCI+PHA+eTwvcD48L2JvZHk+"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "ef1cd4d85216a9535236dc73998f61a2",
+                    "size": 36,
+                    "html": "<body bgcolor=\"teal\"><p>y</p></body>",
+                    "extraInfo": {
+                        "background": -16744320
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"ef1cd4d85216a9535236dc73998f61a2\",\"size\":36,\"html\":\"<body bgcolor=\\\"teal\\\"><p>y</p></body>\",\"extraInfo\":{\"background\":-16744320}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"f058e393e72580dfbb2d9d91cf45ae68\\\",\\\"size\\\":1,\\\"text\\\":\\\"y\\\"}\"]",
+                "pasteType": 2,
+                "size": 37,
+                "hash": "ef1cd4d85216a9535236dc73998f61a2"
+            }
+        },
+        {
+            "name": "html_ms_format",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "VmVyc2lvbjowLjkNClN0YXJ0SFRNTDowMDAwMDAwMTA1DQpFbmRIVE1MOjAwMDAwMDAxOTkNCjxodG1sPjxib2R5PjwhLS1TdGFydEZyYWdtZW50LS0+PGI+bXM8L2I+PCEtLUVuZEZyYWdtZW50LS0+PC9ib2R5PjwvaHRtbD4="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "803b81befe8063f6abc4d56909cdf1c7",
+                    "size": 196,
+                    "html": "<html>\n <head>\n  <meta charset=\"UTF-8\">\n  <meta http-equiv=\"Content-Type\" content=\"text/html; charset=UTF-8\">\n </head>\n <body>\n  <!--StartFragment-->\n  <b>ms</b><!--EndFragment-->\n </body>\n</html>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"803b81befe8063f6abc4d56909cdf1c7\",\"size\":196,\"html\":\"<html>\\n <head>\\n  <meta charset=\\\"UTF-8\\\">\\n  <meta http-equiv=\\\"Content-Type\\\" content=\\\"text/html; charset=UTF-8\\\">\\n </head>\\n <body>\\n  <!--StartFragment-->\\n  <b>ms</b><!--EndFragment-->\\n </body>\\n</html>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"c2c2e3b08d3dffe27afb61a82b8e2348\\\",\\\"size\\\":2,\\\"text\\\":\\\"ms\\\"}\"]",
+                "pasteType": 2,
+                "size": 198,
+                "hash": "803b81befe8063f6abc4d56909cdf1c7"
+            }
+        },
+        {
+            "name": "html_empty_text",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vYS5wbmciPg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "758d4755c378678232ba120d217c22be",
+                    "size": 37,
+                    "html": "<img src=\"https://example.com/a.png\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"758d4755c378678232ba120d217c22be\",\"size\":37,\"html\":\"<img src=\\\"https://example.com/a.png\\\">\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[]",
+                "pasteType": 2,
+                "size": 37,
+                "hash": "758d4755c378678232ba120d217c22be"
+            }
+        },
+        {
+            "name": "rtf_and_text",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyCntcZm9udHRibFxmMFxmc3dpc3NcZmNoYXJzZXQwIEhlbHZldGljYTt9CntcY29sb3J0Ymw7XHJlZDI1NVxncmVlbjI1NVxibHVlMjU1O1xyZWQyNTVcZ3JlZW4wXGJsdWUwO30KXGYwXGZzMjQgXGNmMiBIZWxsbyBSVEZ9"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "SGVsbG8gUlRG"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "a775ed54cea0b43bf4eba0886f554619",
+                    "size": 162,
+                    "rtf": "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n{\\colortbl;\\red255\\green255\\blue255;\\red255\\green0\\blue0;}\n\\f0\\fs24 \\cf2 Hello RTF}",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "d319c2e020b531d89ec6206742f34451",
+                    "size": 9,
+                    "text": "Hello RTF"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "d319c2e020b531d89ec6206742f34451",
+                    "size": 9,
+                    "text": "Hello RTF"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a775ed54cea0b43bf4eba0886f554619\",\"size\":162,\"rtf\":\"{\\\\rtf1\\\\ansi\\\\ansicpg1252\\\\cocoartf2822\\n{\\\\fonttbl\\\\f0\\\\fswiss\\\\fcharset0 Helvetica;}\\n{\\\\colortbl;\\\\red255\\\\green255\\\\blue255;\\\\red255\\\\green0\\\\blue0;}\\n\\\\f0\\\\fs24 \\\\cf2 Hello RTF}\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d319c2e020b531d89ec6206742f34451\\\",\\\"size\\\":9,\\\"text\\\":\\\"Hello RTF\\\"}\"]",
+                "pasteType": 5,
+                "size": 171,
+                "hash": "a775ed54cea0b43bf4eba0886f554619"
+            }
+        },
+        {
+            "name": "rtf_only",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyCntcZm9udHRibFxmMFxmc3dpc3NcZmNoYXJzZXQwIEhlbHZldGljYTt9CntcY29sb3J0Ymw7XHJlZDI1NVxncmVlbjI1NVxibHVlMjU1O1xyZWQyNTVcZ3JlZW4wXGJsdWUwO30KXGYwXGZzMjQgXGNmMiBIZWxsbyBSVEZ9"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "a775ed54cea0b43bf4eba0886f554619",
+                    "size": 162,
+                    "rtf": "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n{\\colortbl;\\red255\\green255\\blue255;\\red255\\green0\\blue0;}\n\\f0\\fs24 \\cf2 Hello RTF}",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a775ed54cea0b43bf4eba0886f554619\",\"size\":162,\"rtf\":\"{\\\\rtf1\\\\ansi\\\\ansicpg1252\\\\cocoartf2822\\n{\\\\fonttbl\\\\f0\\\\fswiss\\\\fcharset0 Helvetica;}\\n{\\\\colortbl;\\\\red255\\\\green255\\\\blue255;\\\\red255\\\\green0\\\\blue0;}\\n\\\\f0\\\\fs24 \\\\cf2 Hello RTF}\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"aad95d225c8667ded43df547112837d1\\\",\\\"size\\\":10,\\\"text\\\":\\\"Hello RTF\\\\n\\\"}\"]",
+                "pasteType": 5,
+                "size": 172,
+                "hash": "a775ed54cea0b43bf4eba0886f554619"
+            }
+        },
+        {
+            "name": "rtf_highlight",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxXGFuc2l7XGZvbnR0YmxcZjAgSGVsdmV0aWNhO317XGNvbG9ydGJsO1xyZWQyNTVcZ3JlZW4yNTVcYmx1ZTA7fVxmMFxjYjFcaGlnaGxpZ2h0MSBNYXJrZWR9"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "TWFya2Vk"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "a2abb734f3371ded8a93008e9b1ac44d",
+                    "size": 96,
+                    "rtf": "{\\rtf1\\ansi{\\fonttbl\\f0 Helvetica;}{\\colortbl;\\red255\\green255\\blue0;}\\f0\\cb1\\highlight1 Marked}",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "11202c181cc6d870d5de135f83a0bda2",
+                    "size": 6,
+                    "text": "Marked"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "11202c181cc6d870d5de135f83a0bda2",
+                    "size": 6,
+                    "text": "Marked"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a2abb734f3371ded8a93008e9b1ac44d\",\"size\":96,\"rtf\":\"{\\\\rtf1\\\\ansi{\\\\fonttbl\\\\f0 Helvetica;}{\\\\colortbl;\\\\red255\\\\green255\\\\blue0;}\\\\f0\\\\cb1\\\\highlight1 Marked}\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"11202c181cc6d870d5de135f83a0bda2\\\",\\\"size\\\":6,\\\"text\\\":\\\"Marked\\\"}\"]",
+                "pasteType": 5,
+                "size": 102,
+                "hash": "a2abb734f3371ded8a93008e9b1ac44d"
+            }
+        },
+        {
+            "name": "rtf_html_text",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxXGFuc2lcYW5zaWNwZzEyNTJcY29jb2FydGYyODIyCntcZm9udHRibFxmMFxmc3dpc3NcZmNoYXJzZXQwIEhlbHZldGljYTt9CntcY29sb3J0Ymw7XHJlZDI1NVxncmVlbjI1NVxibHVlMjU1O1xyZWQyNTVcZ3JlZW4wXGJsdWUwO30KXGYwXGZzMjQgXGNmMiBIZWxsbyBSVEZ9"
+                    },
+                    {
+                        "type": "public.html",
+                        "data": "PHA+SGVsbG8gPGI+UlRGPC9iPjwvcD4="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "SGVsbG8gUlRG"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "fd8b61f8f026886e16223b2ebfef9799",
+                    "size": 23,
+                    "html": "<p>Hello <b>RTF</b></p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "a775ed54cea0b43bf4eba0886f554619",
+                    "size": 162,
+                    "rtf": "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n{\\colortbl;\\red255\\green255\\blue255;\\red255\\green0\\blue0;}\n\\f0\\fs24 \\cf2 Hello RTF}",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "d319c2e020b531d89ec6206742f34451",
+                    "size": 9,
+                    "text": "Hello RTF"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "d319c2e020b531d89ec6206742f34451",
+                    "size": 9,
+                    "text": "Hello RTF"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"fd8b61f8f026886e16223b2ebfef9799\",\"size\":23,\"html\":\"<p>Hello <b>RTF</b></p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":5,\\\"identifiers\\\":\\\"text/rtf\\\",\\\"hash\\\":\\\"a775ed54cea0b43bf4eba0886f554619\\\",\\\"size\\\":162,\\\"rtf\\\":\\\"{\\\\\\\\rtf1\\\\\\\\ansi\\\\\\\\ansicpg1252\\\\\\\\cocoartf2822\\\\n{\\\\\\\\fonttbl\\\\\\\\f0\\\\\\\\fswiss\\\\\\\\fcharset0 Helvetica;}\\\\n{\\\\\\\\colortbl;\\\\\\\\red255\\\\\\\\green255\\\\\\\\blue255;\\\\\\\\red255\\\\\\\\green0\\\\\\\\blue0;}\\\\n\\\\\\\\f0\\\\\\\\fs24 \\\\\\\\cf2 Hello RTF}\\\",\\\"extraInfo\\\":{\\\"background\\\":0}}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d319c2e020b531d89ec6206742f34451\\\",\\\"size\\\":9,\\\"text\\\":\\\"Hello RTF\\\"}\"]",
+                "pasteType": 2,
+                "size": 194,
+                "hash": "fd8b61f8f026886e16223b2ebfef9799"
+            }
+        },
+        {
+            "name": "url_safari",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "aHR0cHM6Ly93d3cuYXBwbGUuY29tLw=="
+                    },
+                    {
+                        "type": "public.url-name",
+                        "data": "QXBwbGU="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "aHR0cHM6Ly93d3cuYXBwbGUuY29tLw=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "029fb126a7ed12442586da8544dc1142",
+                    "size": 22,
+                    "text": "https://www.apple.com/"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "029fb126a7ed12442586da8544dc1142",
+                    "size": 22,
+                    "text": "https://www.apple.com/"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "029fb126a7ed12442586da8544dc1142",
+                    "size": 22,
+                    "url": "https://www.apple.com/"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"029fb126a7ed12442586da8544dc1142\",\"size\":22,\"url\":\"https://www.apple.com/\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"029fb126a7ed12442586da8544dc1142\\\",\\\"size\\\":22,\\\"text\\\":\\\"https://www.apple.com/\\\"}\"]",
+                "pasteType": 1,
+                "size": 44,
+                "hash": "029fb126a7ed12442586da8544dc1142"
+            }
+        },
+        {
+            "name": "url_only",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "aHR0cHM6Ly9leGFtcGxlLmNvbS9vbmx5"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "477569657ddd135f9b98619e292233b6",
+                    "size": 24,
+                    "url": "https://example.com/only"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"477569657ddd135f9b98619e292233b6\",\"size\":24,\"url\":\"https://example.com/only\"}",
+                "pasteCollection": "[]",
+                "pasteType": 1,
+                "size": 24,
+                "hash": "477569657ddd135f9b98619e292233b6"
+            }
+        },
+        {
+            "name": "url_with_title_text",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "aHR0cHM6Ly9leGFtcGxlLmNvbS90"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "RXhhbXBsZSB0aXRsZQ=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "3dd8924f0422196acf6384f0a5e08a66",
+                    "size": 13,
+                    "text": "Example title"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "3dd8924f0422196acf6384f0a5e08a66",
+                    "size": 13,
+                    "text": "Example title"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "50ddd668c1f271ff2cc7d2ce449288bc",
+                    "size": 21,
+                    "url": "https://example.com/t"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"50ddd668c1f271ff2cc7d2ce449288bc\",\"size\":21,\"url\":\"https://example.com/t\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"3dd8924f0422196acf6384f0a5e08a66\\\",\\\"size\\\":13,\\\"text\\\":\\\"Example title\\\"}\"]",
+                "pasteType": 1,
+                "size": 34,
+                "hash": "50ddd668c1f271ff2cc7d2ce449288bc"
+            }
+        },
+        {
+            "name": "unknown_type_only",
+            "items": [
+                [
+                    {
+                        "type": "com.example.private",
+                        "data": "c2VjcmV0"
+                    }
+                ]
+            ],
+            "collected": null,
+            "released": null
+        },
+        {
+            "name": "text_and_unknown",
+            "items": [
+                [
+                    {
+                        "type": "com.example.private",
+                        "data": "c2VjcmV0"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "dmlzaWJsZQ=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "bcba7f7a4354ccc5c1bfc623cae22d72",
+                    "size": 7,
+                    "text": "visible"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "bcba7f7a4354ccc5c1bfc623cae22d72",
+                    "size": 7,
+                    "text": "visible"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"bcba7f7a4354ccc5c1bfc623cae22d72\",\"size\":7,\"text\":\"visible\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 7,
+                "hash": "bcba7f7a4354ccc5c1bfc623cae22d72"
+            }
+        },
+        {
+            "name": "text_crlf",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YQ0KYgpjDWQ="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "990ba2d2db62c2337f8c1a4a89ec1719",
+                    "size": 8,
+                    "text": "a\r\nb\nc\rd"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "990ba2d2db62c2337f8c1a4a89ec1719",
+                    "size": 8,
+                    "text": "a\r\nb\nc\rd"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"990ba2d2db62c2337f8c1a4a89ec1719\",\"size\":8,\"text\":\"a\\r\\nb\\nc\\rd\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 8,
+                "hash": "990ba2d2db62c2337f8c1a4a89ec1719"
+            }
+        },
+        {
+            "name": "text_bom",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "77u/Ym9t"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "e0535a464940716f8b5a6fa220a9d102",
+                    "size": 6,
+                    "text": "﻿bom"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "e0535a464940716f8b5a6fa220a9d102",
+                    "size": 6,
+                    "text": "﻿bom"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"e0535a464940716f8b5a6fa220a9d102\",\"size\":6,\"text\":\"﻿bom\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 6,
+                "hash": "e0535a464940716f8b5a6fa220a9d102"
+            }
+        },
+        {
+            "name": "text_nul",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YQBi"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "153781faab2aeca1c565de7ff54478ed",
+                    "size": 3,
+                    "text": "a\u0000b"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "153781faab2aeca1c565de7ff54478ed",
+                    "size": 3,
+                    "text": "a\u0000b"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"153781faab2aeca1c565de7ff54478ed\",\"size\":3,\"text\":\"a\\u0000b\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 3,
+                "hash": "153781faab2aeca1c565de7ff54478ed"
+            }
+        },
+        {
+            "name": "text_invalid_sequences",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "QeCAgELwn5hD7aCARMCvRfSQgIBG4oI="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "2cd9b34f0a14ff961dd8e56dc4dbe6a4",
+                    "size": 42,
+                    "text": "A���B�C�D��E����F�"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "2cd9b34f0a14ff961dd8e56dc4dbe6a4",
+                    "size": 42,
+                    "text": "A���B�C�D��E����F�"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"2cd9b34f0a14ff961dd8e56dc4dbe6a4\",\"size\":42,\"text\":\"A���B�C�D��E����F�\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 42,
+                "hash": "2cd9b34f0a14ff961dd8e56dc4dbe6a4"
+            }
+        },
+        {
+            "name": "html_crlf",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+YTwvcD4NCjxwPmI8L3A+DQ=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "0bca369d3ba2d606d56e2cba0aefd509",
+                    "size": 18,
+                    "html": "<p>a</p>\n<p>b</p>\r",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"0bca369d3ba2d606d56e2cba0aefd509\",\"size\":18,\"html\":\"<p>a</p>\\n<p>b</p>\\r\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"1c0c0fcbdfd3e4fcb97b097534cd675e\\\",\\\"size\\\":4,\\\"text\\\":\\\"a\\\\n\\\\nb\\\"}\"]",
+                "pasteType": 2,
+                "size": 22,
+                "hash": "0bca369d3ba2d606d56e2cba0aefd509"
+            }
+        },
+        {
+            "name": "html_nul",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+eDwvcD4APHA+anVuazwvcD4="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "ec9ec01d64915b7294be292b39135fe1",
+                    "size": 8,
+                    "html": "<p>x</p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"ec9ec01d64915b7294be292b39135fe1\",\"size\":8,\"html\":\"<p>x</p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"de3a75d5ce1ccf21431e53780f25137f\\\",\\\"size\\\":1,\\\"text\\\":\\\"x\\\"}\"]",
+                "pasteType": 2,
+                "size": 9,
+                "hash": "ec9ec01d64915b7294be292b39135fe1"
+            }
+        },
+        {
+            "name": "html_bom",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "77u/PHA+Ym9tPC9wPg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "476ece8ae0e8d7ea2f93e58573bf3979",
+                    "size": 13,
+                    "html": "﻿<p>bom</p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"476ece8ae0e8d7ea2f93e58573bf3979\",\"size\":13,\"html\":\"﻿<p>bom</p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"ad025c28bd9dc0d15aac16d391297e71\\\",\\\"size\\\":7,\\\"text\\\":\\\"﻿\\\\nbom\\\"}\"]",
+                "pasteType": 2,
+                "size": 20,
+                "hash": "476ece8ae0e8d7ea2f93e58573bf3979"
+            }
+        },
+        {
+            "name": "html_two_items",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+b25lPC9wPg=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+dHdvPC9wPg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "5898cb20ab993cbe468c1444882d2393",
+                    "size": 10,
+                    "html": "<p>one</p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"5898cb20ab993cbe468c1444882d2393\",\"size\":10,\"html\":\"<p>one</p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"c5fa13a0ca55dc2d363845d5bef7d4b1\\\",\\\"size\\\":3,\\\"text\\\":\\\"one\\\"}\"]",
+                "pasteType": 2,
+                "size": 13,
+                "hash": "5898cb20ab993cbe468c1444882d2393"
+            }
+        },
+        {
+            "name": "text_then_html_items",
+            "items": [
+                [
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "cGxhaW4gaXRlbQ=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+aHRtbCBpdGVtPC9wPg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "cd728f2e7228ca4c38ac87b7630e4afe",
+                    "size": 16,
+                    "html": "<p>html item</p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "76f56d32cb80884f7784eb8582a7e4f3",
+                    "size": 10,
+                    "text": "plain item"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "76f56d32cb80884f7784eb8582a7e4f3",
+                    "size": 10,
+                    "text": "plain item"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"cd728f2e7228ca4c38ac87b7630e4afe\",\"size\":16,\"html\":\"<p>html item</p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"76f56d32cb80884f7784eb8582a7e4f3\\\",\\\"size\\\":10,\\\"text\\\":\\\"plain item\\\"}\"]",
+                "pasteType": 2,
+                "size": 26,
+                "hash": "cd728f2e7228ca4c38ac87b7630e4afe"
+            }
+        },
+        {
+            "name": "rtf_stray_brace",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxIGF9fQ=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YQ=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "",
+                    "size": 0,
+                    "rtf": ""
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "e5b5a38b54de6e62dd0a13f60a31e0a8",
+                    "size": 1,
+                    "text": "a"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "e5b5a38b54de6e62dd0a13f60a31e0a8",
+                    "size": 1,
+                    "text": "a"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"e5b5a38b54de6e62dd0a13f60a31e0a8\",\"size\":1,\"text\":\"a\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 1,
+                "hash": "e5b5a38b54de6e62dd0a13f60a31e0a8"
+            }
+        },
+        {
+            "name": "rtf_non_ascii",
+            "items": [
+                [
+                    {
+                        "type": "public.rtf",
+                        "data": "e1xydGYxIGNhZsOpIOS4rX0="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 5,
+                    "identifiers": "text/rtf",
+                    "hash": "c3c633dc81afaf5327b1b2ecafcebea7",
+                    "size": 17,
+                    "rtf": "{\\rtf1 café 中}",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"c3c633dc81afaf5327b1b2ecafcebea7\",\"size\":17,\"rtf\":\"{\\\\rtf1 café 中}\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"6bb148d4bba436438337859503806f16\\\",\\\"size\\\":15,\\\"text\\\":\\\"cafÃ© ä¸­\\\\n\\\"}\"]",
+                "pasteType": 5,
+                "size": 32,
+                "hash": "c3c633dc81afaf5327b1b2ecafcebea7"
+            }
+        },
+        {
+            "name": "url_space",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "aHR0cHM6Ly9leGFtcGxlLmNvbS9hIGI="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "f319f271c76fae664eb47312b51ca08b",
+                    "size": 25,
+                    "url": "https://example.com/a%20b"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"f319f271c76fae664eb47312b51ca08b\",\"size\":25,\"url\":\"https://example.com/a%20b\"}",
+                "pasteCollection": "[]",
+                "pasteType": 1,
+                "size": 25,
+                "hash": "f319f271c76fae664eb47312b51ca08b"
+            }
+        },
+        {
+            "name": "url_invalid",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "bm90IGEgdXJs"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "bm90IGEgdXJs"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "693d9a6561752888bf6daf6bbaef975e",
+                    "size": 9,
+                    "text": "not a url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "693d9a6561752888bf6daf6bbaef975e",
+                    "size": 9,
+                    "text": "not a url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "",
+                    "size": 0,
+                    "url": ""
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"693d9a6561752888bf6daf6bbaef975e\",\"size\":9,\"text\":\"not a url\"}",
+                "pasteCollection": "[]",
+                "pasteType": 0,
+                "size": 9,
+                "hash": "693d9a6561752888bf6daf6bbaef975e"
+            }
+        },
+        {
+            "name": "url_uppercase",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "SFRUUFM6Ly9FWEFNUExFLkNPTS9QYXRo"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "133765d90598d782791738263caf45b1",
+                    "size": 24,
+                    "url": "https://EXAMPLE.COM/Path"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"133765d90598d782791738263caf45b1\",\"size\":24,\"url\":\"https://EXAMPLE.COM/Path\"}",
+                "pasteCollection": "[]",
+                "pasteType": 1,
+                "size": 24,
+                "hash": "133765d90598d782791738263caf45b1"
+            }
+        },
+        {
+            "name": "url_file",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "ZmlsZTovLy90bXAveCB5LnR4dA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "16154ba3c04fcb6ab61e3aae9778a039",
+                    "size": 19,
+                    "url": "file:/tmp/x%20y.txt"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"16154ba3c04fcb6ab61e3aae9778a039\",\"size\":19,\"url\":\"file:/tmp/x%20y.txt\"}",
+                "pasteCollection": "[]",
+                "pasteType": 1,
+                "size": 19,
+                "hash": "16154ba3c04fcb6ab61e3aae9778a039"
+            }
+        },
+        {
+            "name": "url_mailto",
+            "items": [
+                [
+                    {
+                        "type": "public.url",
+                        "data": "bWFpbHRvOmFAZXhhbXBsZS5jb20="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "7bd03e528f5783e3a7b6fa2f5c602604",
+                    "size": 20,
+                    "url": "mailto:a@example.com"
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"7bd03e528f5783e3a7b6fa2f5c602604\",\"size\":20,\"url\":\"mailto:a@example.com\"}",
+                "pasteCollection": "[]",
+                "pasteType": 1,
+                "size": 20,
+                "hash": "7bd03e528f5783e3a7b6fa2f5c602604"
+            }
+        }
+    ],
+    "colors": [
+        {
+            "input": "#FF8800",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "#f80",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "#F808",
+            "toColor": -1996519424,
+            "parseHexColor": -1996519424
+        },
+        {
+            "input": "#11223344",
+            "toColor": 1141973555,
+            "parseHexColor": 1141973555
+        },
+        {
+            "input": "#12345",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "#GG0000",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "FF8800",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "red",
+            "toColor": -65536,
+            "parseHexColor": null
+        },
+        {
+            "input": "Red",
+            "toColor": -65536,
+            "parseHexColor": null
+        },
+        {
+            "input": "transparent",
+            "toColor": 0,
+            "parseHexColor": null
+        },
+        {
+            "input": "rebeccapurple",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(12, 34, 56)",
+            "toColor": -15982024,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(300,-5,12.6)",
+            "toColor": -65523,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(10%,50%,100%)",
+            "toColor": -15040257,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb( 1 , 2 , 3 )",
+            "toColor": -16711165,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgba(1,2,3,0.5)",
+            "toColor": -2147417597,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgba(1,2,3,1.5)",
+            "toColor": -16711165,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgba(255,255,255,.25)",
+            "toColor": 1090519039,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(120, 100%, 50%)",
+            "toColor": -16711936,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(-30, 50%, 25%)",
+            "toColor": -10477504,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(400, 10%, 90%)",
+            "toColor": -1513757,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(240, 100%, 50%, 0.3)",
+            "toColor": 1291845887,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(0,0%,50%)",
+            "toColor": -8355712,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(1,2)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": " #FF0000",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "#FF0000 ",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "  ",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "inherit",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(1,2,3",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "RGB(1,2,3)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(1,2,3)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(+5,-0,.5)",
+            "toColor": -16449535,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgba(0,0,0,0)",
+            "toColor": 0,
+            "parseHexColor": null
+        },
+        {
+            "input": "#000",
+            "toColor": -16777216,
+            "parseHexColor": -16777216
+        },
+        {
+            "input": "#ffffff",
+            "toColor": -1,
+            "parseHexColor": -1
+        },
+        {
+            "input": "lightgoldenrodyellow",
+            "toColor": -329006,
+            "parseHexColor": null
+        },
+        {
+            "input": "grey",
+            "toColor": -8355712,
+            "parseHexColor": null
+        },
+        {
+            "input": "gray",
+            "toColor": -8355712,
+            "parseHexColor": null
+        },
+        {
+            "input": "add",
+            "toColor": -5579299,
+            "parseHexColor": -5579299
+        },
+        {
+            "input": "cafe",
+            "toColor": -288576769,
+            "parseHexColor": -288576769
+        },
+        {
+            "input": "bad",
+            "toColor": -4478243,
+            "parseHexColor": -4478243
+        },
+        {
+            "input": " red ",
+            "toColor": -65536,
+            "parseHexColor": null
+        },
+        {
+            "input": "#+12345",
+            "toColor": -16702651,
+            "parseHexColor": -16702651
+        },
+        {
+            "input": "#-1ffff",
+            "toColor": -1,
+            "parseHexColor": -1
+        },
+        {
+            "input": "Rgb(1,2,3)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(1,2,3) ",
+            "toColor": -16711165,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(1,2%,3%,.5)",
+            "toColor": -2146957305,
+            "parseHexColor": null
+        },
+        {
+            "input": "#ＦＦ0000",
+            "toColor": -65536,
+            "parseHexColor": -65536
+        },
+        {
+            "input": "#٠١٢٣٤٥",
+            "toColor": -16702651,
+            "parseHexColor": -16702651
+        },
+        {
+            "input": "hsl(0, 0, 0)",
+            "toColor": -16777216,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(1,05,3%)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(.,1,2)",
+            "toColor": -16776958,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgba(1,2,3,)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(50%, 100%, 50%)",
+            "toColor": -16711681,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(1e2,2,3)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "rgb(1,2,3)x",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "#FF8800FF",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "#ff8800aa",
+            "toColor": -1426094080,
+            "parseHexColor": -1426094080
+        },
+        {
+            "input": "#80FF8800",
+            "toColor": 8454024,
+            "parseHexColor": 8454024
+        },
+        {
+            "input": "#F80F",
+            "toColor": -30720,
+            "parseHexColor": -30720
+        },
+        {
+            "input": "hsla(-30, 50%, 25%, 0.5)",
+            "toColor": -2141183936,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(-400, 50%, 25%, 80%)",
+            "toColor": null,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsla(50%, 100%, 50%, 0.5)",
+            "toColor": -2147418113,
+            "parseHexColor": null
+        },
+        {
+            "input": "hsl(-50%, 100%, 50%)",
+            "toColor": -16711681,
+            "parseHexColor": null
+        }
+    ],
+    "urls": [
+        {
+            "input": "https://crosspaste.com/en/download?x=1#top",
+            "valid": true
+        },
+        {
+            "input": "http://example.com",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/a b",
+            "valid": false
+        },
+        {
+            "input": "https://例子.测试/路径",
+            "valid": true
+        },
+        {
+            "input": "ftp://example.com/file",
+            "valid": true
+        },
+        {
+            "input": "file:///Users/fixture/a.txt",
+            "valid": true
+        },
+        {
+            "input": "file:/tmp/x",
+            "valid": true
+        },
+        {
+            "input": "mailto:someone@example.com",
+            "valid": true
+        },
+        {
+            "input": "jar:file:/a.jar!/b",
+            "valid": true
+        },
+        {
+            "input": "javascript:alert(1)",
+            "valid": false
+        },
+        {
+            "input": "data:text/plain,hi",
+            "valid": false
+        },
+        {
+            "input": "www.example.com",
+            "valid": false
+        },
+        {
+            "input": "example.com",
+            "valid": false
+        },
+        {
+            "input": "https://",
+            "valid": false
+        },
+        {
+            "input": "http://[::1]:8080/",
+            "valid": true
+        },
+        {
+            "input": "http://user:pw@host:99/p?q#f",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/%zz",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/%20",
+            "valid": true
+        },
+        {
+            "input": "custom-scheme://x",
+            "valid": false
+        },
+        {
+            "input": "tel:+123",
+            "valid": false
+        },
+        {
+            "input": "news:comp",
+            "valid": false
+        },
+        {
+            "input": "HTTPS://EXAMPLE.COM",
+            "valid": true
+        },
+        {
+            "input": "http://exa mple.com",
+            "valid": false
+        },
+        {
+            "input": "http://example.com:99999",
+            "valid": true
+        },
+        {
+            "input": "http://example.com:-1",
+            "valid": true
+        },
+        {
+            "input": "",
+            "valid": false
+        },
+        {
+            "input": "   ",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/é",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/|pipe",
+            "valid": false
+        },
+        {
+            "input": "urn:isbn:0451450523",
+            "valid": false
+        },
+        {
+            "input": "http:example.com",
+            "valid": true
+        },
+        {
+            "input": "http:/example.com",
+            "valid": true
+        },
+        {
+            "input": "http://",
+            "valid": false
+        },
+        {
+            "input": "/relative/path",
+            "valid": false
+        },
+        {
+            "input": "#fragment",
+            "valid": false
+        },
+        {
+            "input": "http://[::1%en0]/",
+            "valid": true
+        },
+        {
+            "input": "http://[fe80::1%25en0]/",
+            "valid": true
+        },
+        {
+            "input": "http://[::ffff:1.2.3.4]/",
+            "valid": true
+        },
+        {
+            "input": "http://[1:2:3:4:5:6:7:8:9]/",
+            "valid": false
+        },
+        {
+            "input": "http://1.2.3.4.5/",
+            "valid": true
+        },
+        {
+            "input": "http://256.1.1.1/",
+            "valid": true
+        },
+        {
+            "input": "http://a_b.example.com/",
+            "valid": true
+        },
+        {
+            "input": "http://-a.example.com/",
+            "valid": true
+        },
+        {
+            "input": "http://a-.example.com/",
+            "valid": true
+        },
+        {
+            "input": "http://1a.example.com/",
+            "valid": true
+        },
+        {
+            "input": "http://a@b@c/",
+            "valid": true
+        },
+        {
+            "input": "http://host:+80/",
+            "valid": true
+        },
+        {
+            "input": "http://host:٨٠/",
+            "valid": true
+        },
+        {
+            "input": "http://host:2147483648/",
+            "valid": false
+        },
+        {
+            "input": "http://ex%41mple.com/",
+            "valid": true
+        },
+        {
+            "input": "HTTP://例子.cn",
+            "valid": true
+        },
+        {
+            "input": "url:http://example.com/u",
+            "valid": true
+        },
+        {
+            "input": "URL:https://example.com",
+            "valid": true
+        },
+        {
+            "input": "jar:http://x/a.jar!/b#r",
+            "valid": true
+        },
+        {
+            "input": "jar:http://x/a.jar",
+            "valid": false
+        },
+        {
+            "input": "  jar:#x",
+            "valid": false
+        },
+        {
+            "input": "jar:jar:http://x!/a!/b",
+            "valid": false
+        },
+        {
+            "input": "file:C:\\x",
+            "valid": false
+        },
+        {
+            "input": "mailto:",
+            "valid": false
+        },
+        {
+            "input": "mailto:  ",
+            "valid": false
+        },
+        {
+            "input": "mailto:a@b#frag",
+            "valid": true
+        },
+        {
+            "input": "mailto:a@b?subject=hi",
+            "valid": true
+        },
+        {
+            "input": "http://user name@host/",
+            "valid": false
+        },
+        {
+            "input": "http://host/p?q=1#f#g",
+            "valid": false
+        },
+        {
+            "input": "http://host#",
+            "valid": true
+        },
+        {
+            "input": "http://host?",
+            "valid": true
+        },
+        {
+            "input": "http:?q",
+            "valid": true
+        },
+        {
+            "input": "http://h/a\tb",
+            "valid": false
+        },
+        {
+            "input": "  http://example.com/  ",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/\u0000",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/😀",
+            "valid": true
+        },
+        {
+            "input": "ftp://user:@host/",
+            "valid": true
+        },
+        {
+            "input": "http://[::1]x/",
+            "valid": false
+        },
+        {
+            "input": "jrt:/java.base/x",
+            "valid": true
+        },
+        {
+            "input": "http://host:/",
+            "valid": true
+        },
+        {
+            "input": "http://:80/",
+            "valid": true
+        },
+        {
+            "input": "http://%41/",
+            "valid": true
+        },
+        {
+            "input": "https://a.b.c.d.e.f.g/",
+            "valid": true
+        },
+        {
+            "input": "https://xn--fsq.com/",
+            "valid": true
+        },
+        {
+            "input": "url:jar:http://x/a.jar!/b",
+            "valid": false
+        },
+        {
+            "input": "url:jar:file:/a.jar!/",
+            "valid": false
+        },
+        {
+            "input": "URL:jar:http://x/a.jar",
+            "valid": false
+        },
+        {
+            "input": "url:jar:#x",
+            "valid": false
+        },
+        {
+            "input": "url:jar:jar:http://x!/a!/b",
+            "valid": false
+        },
+        {
+            "input": "url:mailto:a@b",
+            "valid": true
+        },
+        {
+            "input": "url:mailto:",
+            "valid": false
+        },
+        {
+            "input": "url:file:/x[y]",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/{id}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a<b>",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a\"b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a^b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a`b",
+            "valid": false
+        },
+        {
+            "input": "http:\\\\example.com\\a",
+            "valid": false
+        },
+        {
+            "input": "https://example.com\\path",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a[b]",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q=[1]",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/#a{b}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q={x}",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/?q=a|b",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/#a\"b",
+            "valid": false
+        },
+        {
+            "input": "https://u{s}@example.com/",
+            "valid": false
+        },
+        {
+            "input": "https://exa{m}ple.com/",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%2",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/?q=%",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/#%zz",
+            "valid": false
+        },
+        {
+            "input": "http://example.com/%E4%BD%A0",
+            "valid": true
+        },
+        {
+            "input": "https://user@@example.com/",
+            "valid": true
+        },
+        {
+            "input": "https://exa%20mple.com/",
+            "valid": true
+        },
+        {
+            "input": "http://0x7f.1/",
+            "valid": true
+        },
+        {
+            "input": "http://127.1/",
+            "valid": true
+        },
+        {
+            "input": "https://EXAMPLE.com:443/",
+            "valid": true
+        },
+        {
+            "input": "https://example.com:/",
+            "valid": true
+        },
+        {
+            "input": "file:/C:/x",
+            "valid": true
+        },
+        {
+            "input": "file://server/share",
+            "valid": true
+        },
+        {
+            "input": "mailto:a@b,c@d",
+            "valid": true
+        },
+        {
+            "input": "https://xn--/",
+            "valid": true
+        },
+        {
+            "input": "https://a..b/",
+            "valid": true
+        },
+        {
+            "input": "https://-a-.com/",
+            "valid": true
+        },
+        {
+            "input": "ftp://a:b@c:21/d;type=i",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/a%2Fb",
+            "valid": true
+        },
+        {
+            "input": "https://例子.测试/a{b}",
+            "valid": false
+        },
+        {
+            "input": "jar:file:/a.jar!/b{c}",
+            "valid": false
+        },
+        {
+            "input": "HTTP://example.com",
+            "valid": true
+        },
+        {
+            "input": "https:example.com",
+            "valid": true
+        },
+        {
+            "input": "http:/example.com/a",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/a#b#c",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/a?b#c?d",
+            "valid": true
+        },
+        {
+            "input": "https://example.com/ ",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/ ",
+            "valid": false
+        },
+        {
+            "input": "https://example.com/",
+            "valid": false
+        }
+    ],
+    "htmlBackgrounds": [
+        {
+            "input": "<div style=\"background-color: #123456\">x</div>",
+            "background": -15584170
+        },
+        {
+            "input": "<body bgcolor=\"teal\"><p>y</p></body>",
+            "background": -16744320
+        },
+        {
+            "input": "<body style=\"background: linear-gradient(red, blue)\">z</body>",
+            "background": -65536
+        },
+        {
+            "input": "<div>a</div><div style=\"background:#fff\">b</div>",
+            "background": null
+        },
+        {
+            "input": "<main style=\"background-color: rgb(1,2,3)\">m</main><p>other</p>",
+            "background": -16711165
+        },
+        {
+            "input": "<div class=\"container\" style=\"background-color: hsl(120,100%,50%) !important\">c</div><p>p</p>",
+            "background": -16711936
+        },
+        {
+            "input": "<p>plain</p>",
+            "background": null
+        },
+        {
+            "input": "<html style=\"background-color: #abc\"><body><p>h</p><p>i</p></body></html>",
+            "background": -5588020
+        },
+        {
+            "input": "<div style=\"background: url(x.png) #00ff00\">u</div>",
+            "background": -16711936
+        },
+        {
+            "input": "<div style=\"background-color: transparent\">t</div>",
+            "background": 0
+        },
+        {
+            "input": "<div style=\"/* c */ background-color: red; background-color: blue\">d</div>",
+            "background": -65536
+        },
+        {
+            "input": "<table bgcolor=\"#FF0000\"><tr><td>t</td></tr></table>",
+            "background": -65536
+        },
+        {
+            "input": "<div style=\"background: url('a;b.png') #00ff00\">q</div>",
+            "background": -16711936
+        },
+        {
+            "input": "<div style='background: url(\"x;y.png\"), linear-gradient(red, blue); background-color: #010203'>g</div>",
+            "background": -16711165
+        },
+        {
+            "input": "<div style=\"background-image: url(a.png); background-color: rgb(1, 2, 3)\">s</div>",
+            "background": -16711165
+        },
+        {
+            "input": "<p style=\"background-color:#abc\">x<main style=\"background-color:#ff0000\">y</main>",
+            "background": -5588020
+        },
+        {
+            "input": "<p style=\"background-color:#abc\">x<dialog style=\"background-color:#ff0000\">y</dialog>",
+            "background": -5588020
+        },
+        {
+            "input": "",
+            "background": null
+        }
+    ],
+    "rtfHtml": [
+        {
+            "input": "{\\rtf1\\ansi\\ansicpg1252\\cocoartf2822\n{\\fonttbl\\f0\\fswiss\\fcharset0 Helvetica;}\n{\\colortbl;\\red255\\green255\\blue255;\\red255\\green0\\blue0;}\n\\f0\\fs24 \\cf2 Hello RTF}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      <span style=\"color: #ff0000; font-size: 12pt; font-family: Helvetica\">\n        Hello RTF\n      </span>\n    </p>\n  </body>\n</html>\n",
+            "text": "Hello RTF\n",
+            "background": null
+        },
+        {
+            "input": "{\\rtf1\\ansi{\\fonttbl\\f0 Helvetica;}{\\colortbl;\\red255\\green255\\blue0;}\\f0\\cb1\\highlight1 Marked}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      <span style=\"font-family: Helvetica\">\n        Marked\n      </span>\n    </p>\n  </body>\n</html>\n",
+            "text": "Marked\n",
+            "background": null
+        },
+        {
+            "input": "{\\rtf1 plain}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      <span style=\"color: #000000\">\n        plain\n      </span>\n    </p>\n  </body>\n</html>\n",
+            "text": "plain\n",
+            "background": null
+        },
+        {
+            "input": "{\\rtf1\\ansi{\\colortbl;\\red0\\green0\\blue255;}\\cb1 blue background}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      blue background\n    </p>\n  </body>\n</html>\n",
+            "text": "blue background\n",
+            "background": null
+        },
+        {
+            "input": "not rtf at all",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      \n    </p>\n  </body>\n</html>\n",
+            "text": "",
+            "background": null
+        },
+        {
+            "input": "{\\rtf1 a}}",
+            "html": null,
+            "text": null,
+            "background": null
+        },
+        {
+            "input": "{\\rtf1 café 中}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      <span style=\"color: #000000\">\n        café 中\n      </span>\n    </p>\n  </body>\n</html>\n",
+            "text": "cafÃ© ä¸­\n",
+            "background": null
+        },
+        {
+            "input": "}",
+            "html": null,
+            "text": null,
+            "background": null
+        },
+        {
+            "input": "{\\rtf1 {\\b bold} and {\\i italic}\\par next}",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      <span style=\"color: #000000\">\n        <b>bold</b>\n      </span>\n      <span style=\"color: #000000\">\n         and \n      </span>\n      <span style=\"color: #000000\">\n        <i>italic</i>\n      </span>\n      <span style=\"color: #000000\">\n        \n      </span>\n    </p>\n    <p class=default>\n      <span style=\"color: #000000\">\n        next\n      </span>\n    </p>\n  </body>\n</html>\n",
+            "text": "bold and italic\nnext\n",
+            "background": null
+        },
+        {
+            "input": "",
+            "html": "<html>\n  <head>\n    <style>\n      <!--\n      -->\n    </style>\n  </head>\n  <body>\n    <p class=default>\n      \n    </p>\n  </body>\n</html>\n",
+            "text": "",
+            "background": null
+        }
+    ]
+}

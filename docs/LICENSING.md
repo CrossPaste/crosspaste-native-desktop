@@ -1,0 +1,26 @@
+# Licensing and third-party provenance
+
+CrossPaste Native Desktop is AGPL-3.0. That licence is incompatible with code derived from
+GPLv2-only sources, so new code must not translate such sources into Rust.
+
+## Rules for matching another implementation
+
+- Do not translate GPL-incompatible source. The JDK and Swing are GPLv2-only with the Classpath
+  Exception, and the exception covers linking, not translation. AGPL-3.0 cannot absorb the result.
+- Implement from the specifications (RFCs, format specifications) or from permissively licensed
+  data, and pin the behaviour with the golden fixtures.
+- Where the specification leaves room, derive the behaviour by asking the reference implementation
+  as a black box, and record it in the fixture or in a test that says where the value came from.
+- Unmatched behaviour goes in "Known, intentional divergences" in [`REWRITE.md`](REWRITE.md), with
+  the concrete input.
+- Record the provenance of ported or generated data (the source and its licence) next to the file.
+
+## Current state
+
+- URL validity (`crosspaste-core::net::url_validity`) comes from the MIT/Apache-2.0 `url` crate
+  plus character rules written from RFC 2396, with the JDK used only as a black box for the
+  fixture; no JDK code is involved.
+- `crosspaste-core::rtf` (and the character tables in `rtf/charsets.rs`) is still a close port of
+  Swing's `RTFParser`/`RTFReader` and of the JDK's `charsets/*.txt` tables. It has to be
+  reimplemented from the RTF specification (and the tables regenerated from the Unicode
+  Consortium's mapping data, with its notice) before the first binary release.
