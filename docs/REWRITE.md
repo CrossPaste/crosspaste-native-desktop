@@ -385,6 +385,12 @@ These differences cover sync behavior, local storage, and how each implementatio
 - **Transport failures log their cause at debug.** Kotlin's `safeApiCall` logs the exception with its stack at error (warn for a timeout); Rust logs the error kind at that level and the cause chain at debug, so the telnet probe, which expects failures, stays quiet as in Kotlin.
 - **One database connection instead of a pool.** Kotlin opens up to ten pooled connections (HikariCP); Rust shares one behind a mutex, with the same pragmas (WAL, `synchronous=NORMAL`, `busy_timeout=10000`, `BEGIN IMMEDIATE`) and foreign keys explicitly off, as sqlite-jdbc leaves them (the bundled SQLite turns them on by default). Revisit if a long read is seen to stall writes.
 
+## After the migration
+
+Improvements over Kotlin's behavior wait until the Rust desktop has replaced it: during the migration the port matches Kotlin (or records the divergence) rather than mixing in optimizations. Deferred so far:
+
+- **Bound the HTML parsed for text at capture.** html5ever's tree construction is quadratic in nesting depth, and a capture still parses the whole HTML (up to `maxNonFilePasteSize`) for its search text and, when the paste has no text, for the text `GenerateTextPlugin` derives. Only the background color is bounded (128 KiB, see divergences). Bounding the text too (by size, or by nesting depth before parsing) would keep a pathological document from holding a capture worker, at the cost of search content that differs from Kotlin's for very large HTML.
+
 ## Steps
 
 Each phase has a gate that must pass before the next one starts.
