@@ -242,19 +242,6 @@ class ScratchPasteboardFixtureGenTest {
         setPasteboard(helper, items)
         Thread.sleep(100)
         val contents = Toolkit.getDefaultToolkit().systemClipboard.getContents(null)
-        val flavors =
-            buildJsonArray {
-                contents?.transferDataFlavors?.forEach { flavor ->
-                    add(
-                        buildJsonObject {
-                            put("name", flavor.humanPresentableName)
-                            put("mime", flavor.mimeType)
-                            put("class", flavor.representationClass.name)
-                        },
-                    )
-                }
-            }
-
         val configManager = configManager()
         val userDataPathProvider = mockk<UserDataPathProvider>(relaxed = true)
         val platform = getPlatformUtils().platform
@@ -286,7 +273,6 @@ class ScratchPasteboardFixtureGenTest {
         }
 
         return buildJsonObject {
-            put("flavors", flavors)
             val items = collected
             if (items == null) {
                 put("collected", JsonNull)
@@ -425,20 +411,6 @@ class ScratchPasteboardFixtureGenTest {
                                 buildJsonObject {
                                     put("input", input)
                                     put("valid", DesktopUrlUtils.isValidUrl(input))
-                                },
-                            )
-                        }
-                    },
-                )
-                put(
-                    "javaUrls",
-                    buildJsonArray {
-                        urlInputs.forEach { input ->
-                            add(
-                                buildJsonObject {
-                                    put("input", input)
-                                    @Suppress("DEPRECATION")
-                                    put("url", runCatching { java.net.URL(input).toString() }.getOrNull())
                                 },
                             )
                         }

@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use crosspaste_core::html_color::get_background_color;
-use crosspaste_core::net::java_url::{is_valid_url, url_to_string};
+use crosspaste_core::net::java_url::is_valid_url;
 use crosspaste_core::paste::color_parser::{parse_hex_color, to_color};
 use serde_json::Value;
 
@@ -59,18 +59,6 @@ fn url_validity_matches_kotlin() {
         assert_eq!(
             is_valid_url(input),
             case["valid"].as_bool().unwrap(),
-            "{input:?}"
-        );
-    }
-}
-
-#[test]
-fn java_urls_normalize_as_in_kotlin() {
-    for case in cases("javaUrls") {
-        let input = case["input"].as_str().unwrap();
-        assert_eq!(
-            url_to_string(input).as_deref(),
-            case["url"].as_str(),
             "{input:?}"
         );
     }

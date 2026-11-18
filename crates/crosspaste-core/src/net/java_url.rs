@@ -1,14 +1,9 @@
-//! The parts of `java.net.URI` and `java.net.URL` (JDK 25) that the Kotlin desktop relies on
-//! when it collects a pasteboard:
+//! The parts of `java.net.URI` and `java.net.URL` (JDK 25) behind [`is_valid_url`], the Kotlin
+//! desktop's `DesktopUrlUtils.isValidUrl` (`URI(s).toURL()` succeeding). A text paste that
+//! passes gets a URL item next to it (`GenerateUrlPlugin`).
 //!
-//! - [`is_valid_url`]: `DesktopUrlUtils.isValidUrl`, `URI(s).toURL()` succeeding. A text paste
-//!   that passes gets a URL item next to it (`GenerateUrlPlugin`).
-//! - [`url_to_string`]: `URL(s).toString()`. Kotlin stores an `application/x-java-url` paste
-//!   verbatim when the transfer data is a `String` and uses this normalization only for a
-//!   `java.net.URL` object (`DesktopUrlTypePlugin`).
-//!
-//! Checked against `kotlin_pasteboard_golden.json` `urls` and `javaUrls`. Both follow the JDK
-//! sources line by line, on UTF-16 units as Java strings are indexed. Only the built-in protocol
+//! Checked against `kotlin_pasteboard_golden.json` `urls`. It follows the JDK sources line by
+//! line, on UTF-16 units as Java strings are indexed. Only the built-in protocol
 //! handlers exist (`file`, `ftp`, `http`, `https`, `jar`, `jmod`, `jrt`, `mailto`), and the
 //! default `jdk.net.url.delayParsing=false` applies, so hosts, user info, and authorities are
 //! checked while parsing.
@@ -36,12 +31,6 @@ pub fn is_valid_url(string: &str) -> bool {
         return false;
     }
     parse_url(&units).is_ok()
-}
-
-/// `URL(spec).toString()`, or `None` where the constructor throws.
-pub fn url_to_string(spec: &str) -> Option<String> {
-    let units: Vec<u16> = spec.encode_utf16().collect();
-    parse_url(&units).ok().map(|url| url.external_form())
 }
 
 type Units<'a> = &'a [u16];
@@ -613,39 +602,6 @@ impl<'a> UriParser<'a> {
 
 // ---- java.net.URL ----
 
-/// The fields of a parsed `URL`, as `toExternalForm` reads them.
-struct Url {
-    protocol: String,
-    authority: Option<Vec<u16>>,
-    path: Option<Vec<u16>>,
-    query: Option<Vec<u16>>,
-    reference: Option<Vec<u16>>,
-}
-
-impl Url {
-    /// `URLStreamHandler.toExternalForm`; no built-in handler overrides it.
-    fn external_form(&self) -> String {
-        let mut out: Vec<u16> = self.protocol.encode_utf16().collect();
-        out.push(unit(':'));
-        if let Some(authority) = self.authority.as_ref().filter(|a| !a.is_empty()) {
-            out.extend("//".encode_utf16());
-            out.extend(authority);
-        }
-        if let Some(path) = &self.path {
-            out.extend(path);
-        }
-        if let Some(query) = &self.query {
-            out.push(unit('?'));
-            out.extend(query);
-        }
-        if let Some(reference) = &self.reference {
-            out.push(unit('#'));
-            out.extend(reference);
-        }
-        String::from_utf16_lossy(&out)
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Handler {
     /// `URLStreamHandler.parseURL` as is: `ftp`, `http`, `https`, `jmod`, `jrt`.
@@ -696,8 +652,9 @@ fn is_valid_protocol(protocol: &[u16]) -> bool {
         })
 }
 
-/// `new URL(null, spec, null)`.
-fn parse_url(spec: Units<'_>) -> Parse<Url> {
+/// `new URL(null, spec, null)` succeeds. Only the checks that can make it throw are kept: the
+/// URL's fields are never read.
+fn parse_url(spec: Units<'_>) -> Parse<()> {
     let mut limit = spec.len();
     while limit > 0 && spec[limit - 1] <= unit(' ') {
         limit -= 1;
@@ -732,74 +689,55 @@ fn parse_url(spec: Units<'_>) -> Parse<Url> {
     let protocol = protocol.ok_or(())?;
     let handler = handler_for(&protocol).ok_or(())?;
 
-    let mut reference = None;
     if let Some(i) = index_of(spec, '#', start) {
         if i + 1 > limit {
             return Err(());
         }
-        reference = Some(spec[i + 1..limit].to_vec());
         limit = i;
     }
 
     match handler {
-        Handler::Default => parse_url_default(&protocol, spec, start, limit, reference),
+        Handler::Default => parse_url_default(spec, start, limit),
         Handler::File => {
             if cfg!(windows) {
                 let replaced: Vec<u16> = spec
                     .iter()
                     .map(|&u| if u == unit('\\') { unit('/') } else { u })
                     .collect();
-                parse_url_default(&protocol, &replaced, start, limit, reference)
+                parse_url_default(&replaced, start, limit)
             } else {
-                parse_url_default(&protocol, spec, start, limit, reference)
+                parse_url_default(spec, start, limit)
             }
         }
         Handler::Mailto => {
-            let file = if start < limit {
-                spec[start..limit].to_vec()
-            } else {
-                Vec::new()
-            };
-            let blank = file
+            let file = &spec[start.min(limit)..limit];
+            if file
                 .iter()
-                .all(|&u| as_char(u).is_some_and(java_is_whitespace));
-            if blank {
+                .all(|&u| as_char(u).is_some_and(java_is_whitespace))
+            {
                 return Err(());
             }
-            // The handler passes no reference, so a `#...` is dropped.
-            set_url_file(&protocol, Some(&file), None)
+            // `setURL` with an empty host, which always passes `checkHost`.
+            Ok(())
         }
         Handler::Jar => parse_url_jar(spec, start, limit),
     }
 }
 
 /// `URLStreamHandler.parseURL` without a context URL.
-fn parse_url_default(
-    protocol: &str,
-    spec: Units<'_>,
-    mut start: usize,
-    mut limit: usize,
-    reference: Option<Vec<u16>>,
-) -> Parse<Url> {
+fn parse_url_default(spec: Units<'_>, mut start: usize, mut limit: usize) -> Parse<()> {
     let mut spec = spec;
     let mut authority: Option<Vec<u16>> = None;
     let mut user_info: Option<Vec<u16>> = None;
     let mut host: Option<Vec<u16>> = None;
     let mut port: i32 = -1;
-    let mut path: Option<Vec<u16>> = None;
-    let mut query: Option<Vec<u16>> = None;
-    let mut query_only = false;
 
-    if start < limit {
-        let query_start = index_of(spec, '?', 0);
-        query_only = query_start == Some(start);
-        if let Some(q) = query_start
-            && q < limit
-        {
-            query = Some(spec[q + 1..limit].to_vec());
-            limit = q;
-            spec = &spec[..q];
-        }
+    if start < limit
+        && let Some(q) = index_of(spec, '?', 0)
+        && q < limit
+    {
+        limit = q;
+        spec = &spec[..q];
     }
 
     let slash = unit('/');
@@ -856,76 +794,17 @@ fn parse_url_default(
         if port < -1 {
             return Err(());
         }
-        start = i;
-        if !auth.is_empty() {
-            path = Some(Vec::new());
-        }
         authority = Some(auth);
     }
 
-    let host = host.unwrap_or_default();
-
-    if start < limit {
-        let spec_str = &spec[start..limit];
-        if spec[start] == slash {
-            path = Some(spec_str.to_vec());
-        } else {
-            // `URLStreamHandler.parseURL` also has a relative-path branch, which needs a
-            // context URL; this parser never passes one, and `path` is only ever the empty
-            // authority path above.
-            let mut p = Vec::new();
-            if authority.is_some() {
-                p.push(slash);
-            }
-            p.extend(spec_str);
-            path = Some(p);
-        }
-    } else if query_only && let Some(p) = &path {
-        path = Some(match last_index_of(p, '/') {
-            None => vec![slash],
-            Some(ind) => p[..ind + 1].to_vec(),
-        });
-    }
-    let path = path.unwrap_or_default();
-
-    set_url(
-        protocol,
-        Some(&host),
-        authority,
-        user_info,
-        Some(path),
-        query,
-        reference,
-    )
-}
-
-/// `URLStreamHandler.setURL(u, protocol, host, port, file, ref)` with an empty host, as the
-/// `jar` and `mailto` handlers call it: the file splits at its last `?`.
-fn set_url_file(protocol: &str, file: Option<&[u16]>, reference: Option<Vec<u16>>) -> Parse<Url> {
-    let (path, query) = match file {
-        None => (None, None),
-        Some(file) => match last_index_of(file, '?') {
-            Some(q) => (Some(file[..q].to_vec()), Some(file[q + 1..].to_vec())),
-            None => (Some(file.to_vec()), None),
-        },
-    };
-    set_url(protocol, Some(&[]), None, None, path, query, reference)
+    // The path (and the relative-path branch, which needs a context URL) cannot fail.
+    set_url(&host.unwrap_or_default(), authority, user_info)
 }
 
 /// `URLStreamHandler.setURL` with early URL parsing: built-in handlers check the host, user
 /// info, and authority.
-fn set_url(
-    protocol: &str,
-    host: Option<&[u16]>,
-    authority: Option<Vec<u16>>,
-    user_info: Option<Vec<u16>>,
-    path: Option<Vec<u16>>,
-    query: Option<Vec<u16>>,
-    reference: Option<Vec<u16>>,
-) -> Parse<Url> {
-    if let Some(host) = host {
-        check_host(host)?;
-    }
+fn set_url(host: &[u16], authority: Option<Vec<u16>>, user_info: Option<Vec<u16>>) -> Parse<()> {
+    check_host(host)?;
     if let Some(user_info) = &user_info
         && ip_scan(user_info, L_EXCLUDE & !L_COLON, H_EXCLUDE & !H_COLON, false).is_some()
     {
@@ -942,21 +821,13 @@ fn set_url(
     {
         return Err(());
     }
-    Ok(Url {
-        protocol: protocol.to_owned(),
-        authority,
-        path,
-        query,
-        reference,
-    })
+    Ok(())
 }
 
 /// The `jar` handler without a context URL: only an absolute `jar:...!/...` whose inner URL
 /// parses.
-fn parse_url_jar(spec: Units<'_>, start: usize, limit: usize) -> Parse<Url> {
-    let ref_pos = index_of(spec, '#', limit);
-    let ref_only = ref_pos == Some(start);
-    let reference = ref_pos.map(|r| spec[r + 1..].to_vec());
+fn parse_url_jar(spec: Units<'_>, start: usize, limit: usize) -> Parse<()> {
+    let ref_only = index_of(spec, '#', limit) == Some(start);
     // `absoluteSpec` looks at the untrimmed spec.
     let absolute = region_matches_ignore_case(spec, 0, "jar:");
     let spec = &spec[start..limit];
@@ -964,17 +835,15 @@ fn parse_url_jar(spec: Units<'_>, start: usize, limit: usize) -> Parse<Url> {
         // `checkNestedProtocol`: nested jar URLs are refused.
         return Err(());
     }
-    // Without a context URL the file starts out null.
-    let mut file = None;
     if absolute {
         let bang_slash = index_of_bang_slash(spec).ok_or(())?;
         parse_url(&spec[..bang_slash - 1])?;
-        file = Some(spec);
     } else if !ref_only {
         // `parseContextSpec` reads the context URL's file, which is null here.
         return Err(());
     }
-    set_url_file("jar", file, reference)
+    // `setURL` with an empty host, which always passes `checkHost`.
+    Ok(())
 }
 
 /// `jar.Handler.indexOfBangSlash`: just past the last `!/`.
@@ -1164,7 +1033,7 @@ fn is_ipv4_literal(src: Units<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_url, url_to_string};
+    use super::is_valid_url;
 
     /// `URL.of` re-parses the spec after a `url:` prefix as a URI before building the URL, so a
     /// spec whose remainder is not a URI is invalid even though the URL constructor accepts it.
@@ -1178,11 +1047,5 @@ mod tests {
         assert!(!is_valid_url("url:file:/x[y]"));
         assert!(is_valid_url("url:http://example.com/u"));
         assert!(is_valid_url("URL:https://example.com"));
-        // The URL build itself is unaffected: only `isValidUrl` re-parses.
-        assert_eq!(url_to_string("url:http:").as_deref(), Some("http:"));
-        assert_eq!(
-            url_to_string("url:http://a/b[c]").as_deref(),
-            Some("http://a/b[c]")
-        );
     }
 }
