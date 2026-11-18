@@ -6,7 +6,8 @@
 //! The logic runs against any [`Pasteboard`]; only the macOS reader exists so far. Not yet:
 //! writing the pasteboard (and so the ownership check against our own last write), the
 //! Universal Clipboard notice and sync-target narrowing (with the UI and auto-sync), sound,
-//! and saving `lastPasteboardChangeCount` on stop (config writes).
+//! saving the source app's icon when its name is looked up (Kotlin's `saveImagePathByApp`,
+//! with source icons), and saving `lastPasteboardChangeCount` on stop (config writes).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -139,9 +140,15 @@ impl MacosPasteboardService {
     async fn run(self: Arc<Self>) {
         let mut first_read = true;
         loop {
-            // A capture runs on its own; the poll only waits for the decision.
-            let _ = self.poll_pasteboard(first_read).await;
-            first_read = false;
+            // Each poll runs as its own task, so a panic in it (an AppKit call or the code
+            // around it) is logged and the next poll still runs, as Kotlin's `runCatching`
+            // around each poll does. A capture runs on its own; the poll only waits for the
+            // decision.
+            let service = self.clone();
+            match tokio::spawn(async move { service.poll_pasteboard(first_read).await }).await {
+                Ok(_) => first_read = false,
+                Err(e) => error!("Failed to poll the pasteboard: {e}"),
+            }
             sleep(POLL_INTERVAL).await;
         }
     }
@@ -256,6 +263,8 @@ mod tests {
         app: Option<String>,
         /// Writes that land while the content is read.
         writes_during_read: i64,
+        /// The next change lookup panics.
+        panic_once: bool,
     }
 
     impl FakePasteboard {
@@ -274,7 +283,11 @@ mod tests {
         }
 
         fn change(&self, known: i64) -> PasteboardChange {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if std::mem::take(&mut state.panic_once) {
+                drop(state);
+                panic!("change lookup failed");
+            }
             let moved = state.change_count != known;
             PasteboardChange {
                 change_count: state.change_count,
@@ -298,7 +311,7 @@ mod tests {
     struct Fixture {
         pasteboard: Arc<FakePasteboard>,
         dao: Arc<SqlPasteDao>,
-        service: MacosPasteboardService,
+        service: Arc<MacosPasteboardService>,
     }
 
     fn fixture(config: PasteboardConfig, exclusions: &str) -> Fixture {
@@ -325,12 +338,12 @@ mod tests {
             type_plugins(),
         ));
         let pasteboard = Arc::new(FakePasteboard::default());
-        let service = MacosPasteboardService::new(
+        let service = Arc::new(MacosPasteboardService::new(
             pasteboard.clone(),
             consumer,
             DesktopSourceExclusionService::new(exclusions, "[]"),
             config,
-        );
+        ));
         Fixture {
             pasteboard,
             dao,
@@ -470,5 +483,24 @@ mod tests {
             .await;
         assert_eq!(never, None);
         assert_eq!(start.elapsed(), READ_RETRY_BUDGET);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_poll_is_logged_and_polling_goes_on() {
+        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
+        fixture.pasteboard.state.lock().unwrap().panic_once = true;
+        fixture.pasteboard.copy("after a failed poll");
+        fixture.service.start();
+        let mut recorded = Vec::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            recorded = texts(&fixture);
+            if !recorded.is_empty() {
+                break;
+            }
+        }
+        fixture.service.stop();
+        assert!(!fixture.pasteboard.state.lock().unwrap().panic_once);
+        assert_eq!(recorded, ["after a failed poll"]);
     }
 }

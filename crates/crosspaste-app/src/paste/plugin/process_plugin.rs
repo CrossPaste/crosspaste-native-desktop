@@ -24,7 +24,8 @@ pub trait PasteProcessPlugin: Send + Sync {
 }
 
 /// The plugins in Kotlin's order. Sort must stay last: the first item decides the row's type,
-/// hash, and search content.
+/// hash, and search content. Kotlin reads `maxNonFilePasteSize` on every release; the config
+/// is read-only here, so the limit is fixed at construction until config writes land.
 pub fn process_plugins(max_non_file_bytes: i64) -> Vec<Box<dyn PasteProcessPlugin>> {
     vec![
         Box::new(RemoveInvalidPlugin),

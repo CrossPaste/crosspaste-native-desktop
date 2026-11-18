@@ -226,6 +226,28 @@ mod tests {
         );
     }
 
+    /// The capture settings under Kotlin's names, and Kotlin's defaults when absent.
+    #[test]
+    fn reads_the_capture_settings() {
+        let config = load(
+            br#"{"enablePasteboardListening":false,"enableSkipPreLaunchPasteboardContent":false,
+                "lastPasteboardChangeCount":4711,"sourceExclusions":"[\"Bitwarden\"]",
+                "sourceExclusionPatterns":"[\"pass\"]"}"#,
+        );
+        assert!(!config.enable_pasteboard_listening);
+        assert!(!config.enable_skip_pre_launch_pasteboard_content);
+        assert_eq!(config.last_pasteboard_change_count, 4711);
+        assert_eq!(config.source_exclusions, r#"["Bitwarden"]"#);
+        assert_eq!(config.source_exclusion_patterns, r#"["pass"]"#);
+
+        let defaults = AppConfig::default();
+        assert!(defaults.enable_pasteboard_listening);
+        assert!(defaults.enable_skip_pre_launch_pasteboard_content);
+        assert_eq!(defaults.last_pasteboard_change_count, -1);
+        assert_eq!(defaults.source_exclusions, "[]");
+        assert_eq!(defaults.source_exclusion_patterns, "[]");
+    }
+
     #[test]
     fn missing_fields_use_kotlin_defaults() {
         assert_eq!(load(br#"{"language":"en"}"#), AppConfig::default());

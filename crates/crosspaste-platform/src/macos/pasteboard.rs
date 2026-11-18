@@ -8,9 +8,8 @@
 //! HTML, RTF, and URL of the first item that has one.
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSWorkspace};
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSWorkspace};
+use objc2_foundation::{NSString, NSURL};
 
 use crate::pasteboard::{
     Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
@@ -64,34 +63,6 @@ impl MacosPasteboard {
             None => NSPasteboard::generalPasteboard(),
             Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)),
         }
-    }
-
-    /// Replaces the content with these items, each a list of (type, data), and returns the new
-    /// change count. For tests and harnesses; capture never writes.
-    pub fn set_items(&self, items: &[Vec<(String, Vec<u8>)>]) -> Option<i64> {
-        autoreleasepool(|_| {
-            let pasteboard = self.pasteboard();
-            pasteboard.clearContents();
-            let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
-                .iter()
-                .map(|entries| {
-                    let item = NSPasteboardItem::new();
-                    for (data_type, data) in entries {
-                        item.setData_forType(
-                            &NSData::with_bytes(data),
-                            &NSString::from_str(data_type),
-                        );
-                    }
-                    ProtocolObject::from_retained(item)
-                })
-                .collect();
-            if !objects.is_empty()
-                && !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects))
-            {
-                return None;
-            }
-            Some(pasteboard.changeCount() as i64)
-        })
     }
 
     /// Drops a named pasteboard from the pasteboard server. No effect on the general one.
@@ -238,6 +209,9 @@ impl Pasteboard for MacosPasteboard {
     fn active_app_name(&self) -> Option<String> {
         autoreleasepool(|_| {
             let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+            // As Kotlin's `getCurrentActiveAppInfo`: an app without a bundle identifier is no
+            // source.
+            app.bundleIdentifier()?;
             Some(app.localizedName()?.to_string())
         })
     }
@@ -246,6 +220,41 @@ impl Pasteboard for MacosPasteboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboardWriting;
+    use objc2_foundation::{NSArray, NSData};
+
+    impl MacosPasteboard {
+        /// Replaces the content with these items, each a list of (type, data), and returns the new
+        /// change count. Written from this process, AppKit serves some conversions itself (plain
+        /// text for RTF-only content), so cross-process tests write through
+        /// `tools/fixture-gen/pasteboard.js` instead.
+        fn set_items(&self, items: &[Vec<(String, Vec<u8>)>]) -> Option<i64> {
+            autoreleasepool(|_| {
+                let pasteboard = self.pasteboard();
+                pasteboard.clearContents();
+                let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+                    .iter()
+                    .map(|entries| {
+                        let item = NSPasteboardItem::new();
+                        for (data_type, data) in entries {
+                            item.setData_forType(
+                                &NSData::with_bytes(data),
+                                &NSString::from_str(data_type),
+                            );
+                        }
+                        ProtocolObject::from_retained(item)
+                    })
+                    .collect();
+                if !objects.is_empty()
+                    && !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects))
+                {
+                    return None;
+                }
+                Some(pasteboard.changeCount() as i64)
+            })
+        }
+    }
 
     fn with_pasteboard(test: impl FnOnce(&MacosPasteboard)) {
         let name = format!("com.crosspaste.test.{}", uuid_like());

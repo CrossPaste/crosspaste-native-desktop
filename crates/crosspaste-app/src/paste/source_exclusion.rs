@@ -40,7 +40,11 @@ fn decode(key: &str, json: &str) -> Vec<String> {
     })
 }
 
-/// Kotlin `Char.equals(other, ignoreCase = true)` with single-character case mappings.
+/// Kotlin `Char.equals(other, ignoreCase = true)`, which compares the JDK's simple (one-char)
+/// case mappings. Rust offers only the full mappings, so a character whose full mapping has
+/// several characters is kept as is: where its simple mapping differs (`İ` lowercases to `i`,
+/// the Greek letters with iota subscript uppercase to their title-case forms), a pattern may
+/// miss a source Kotlin would exclude.
 fn char_eq_ignore_case(a: char, b: char) -> bool {
     fn single(mut mapped: impl Iterator<Item = char>, c: char) -> char {
         match (mapped.next(), mapped.next()) {
