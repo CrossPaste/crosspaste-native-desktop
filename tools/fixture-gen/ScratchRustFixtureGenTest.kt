@@ -118,6 +118,7 @@ import io.ktor.utils.io.writeFully
 import java.nio.ByteBuffer
 import okio.Path.Companion.toOkioPath
 import com.crosspaste.utils.getFileUtils
+import com.crosspaste.utils.FileNameNormalizer
 import app.cash.sqldelight.db.QueryResult
 import java.nio.file.Files
 import java.io.File
@@ -1041,6 +1042,153 @@ class ScratchRustFixtureGenTest {
             put("cases", cases)
         }
         File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), root) + "\n")
+    }
+
+    /**
+     * What the desktop capture computes from the files on a pasteboard, before it stores them:
+     * `FileUtils.getFileInfoTree` and `calculateTotalSizeWithLimit` over a directory the
+     * generator builds (`entries`: files of `bytes(size, seed)`, directories, and symbolic
+     * links), and `FileNameNormalizer.normalize`. Names come back as UTF-16 code units, since
+     * Kotlin can produce a lone surrogate.
+     */
+    @Test
+    fun generateFileInfoTrees() {
+        val out = System.getenv("CROSSPASTE_FILE_TREE_FIXTURE_OUT") ?: return
+        val fileUtils = getFileUtils()
+        val json = getJsonUtils().JSON
+        val root = Files.createTempDirectory("crosspaste-file-tree")
+
+        // (relative path, kind, size, seed, link target)
+        data class Entry(val path: String, val kind: String, val size: Int = 0, val seed: Int = 0, val target: String? = null)
+        val entries = listOf(
+            Entry("plain.txt", "file", 10, 1),
+            Entry("empty.txt", "file", 0, 0),
+            Entry("emptyDir", "dir"),
+            Entry("nested", "dir"),
+            Entry("nested/B.txt", "file", 5, 2),
+            Entry("nested/a.txt", "file", 7, 3),
+            Entry("nested/é.txt", "file", 3, 4),
+            Entry("nested/中.txt", "file", 4, 5),
+            Entry("nested/.hidden", "file", 2, 6),
+            Entry("nested/a b", "file", 1, 7),
+            Entry("nested/a-b", "file", 1, 8),
+            Entry("nested/Z", "dir"),
+            Entry("nested/Z/deep.bin", "file", 100_000, 9),
+            Entry("nested/Z/empty", "dir"),
+            Entry("links", "dir"),
+            Entry("links/toFile", "link", target = "../plain.txt"),
+            Entry("links/inner", "dir"),
+            Entry("links/inner/toFile", "link", target = "../../nested/a.txt"),
+            Entry("dirLink", "link", target = "nested"),
+            Entry("withDirLink", "dir"),
+            Entry("withDirLink/x.txt", "file", 1, 10),
+            Entry("withDirLink/d", "link", target = "../nested"),
+            Entry("dangling", "link", target = "missing"),
+        )
+        for (entry in entries) {
+            val path = root.resolve(entry.path)
+            when (entry.kind) {
+                "file" -> Files.write(path, bytes(entry.size, entry.seed))
+                "dir" -> Files.createDirectories(path)
+                "link" -> Files.createSymbolicLink(path, java.nio.file.Path.of(entry.target!!))
+            }
+        }
+
+        val treePaths = listOf(
+            "plain.txt", "empty.txt", "emptyDir", "nested", "nested/Z", "links", "links/toFile",
+            "dirLink", "withDirLink", "dangling",
+        )
+        val trees = buildJsonArray {
+            for (relative in treePaths) {
+                add(buildJsonObject {
+                    put("path", relative)
+                    runCatching { fileUtils.getFileInfoTree(root.resolve(relative).toOkioPath()) }
+                        .onSuccess { put("tree", json.parseToJsonElement(json.encodeToString(FileInfoTree.serializer(), it))) }
+                        .onFailure { put("error", it::class.java.name) }
+                })
+            }
+        }
+
+        val sizeCases = listOf(
+            listOf("plain.txt"),
+            listOf("nested"),
+            listOf("plain.txt", "nested", "emptyDir"),
+            listOf("links", "dirLink", "dangling"),
+            listOf("withDirLink"),
+            listOf("missing"),
+        )
+        val totals = buildJsonArray {
+            for (paths in sizeCases) {
+                val okioPaths = paths.map { root.resolve(it).toOkioPath() }
+                add(buildJsonObject {
+                    put("paths", buildJsonArray { paths.forEach { add(JsonPrimitive(it)) } })
+                    put("total", fileUtils.calculateTotalSizeWithLimit(okioPaths, Long.MAX_VALUE))
+                    // Whether a limit is exceeded does not depend on the listing order.
+                    put("exceeds", buildJsonArray {
+                        for (limit in listOf(0L, 9L, 10L, 100_000L, 200_000L)) {
+                            add(buildJsonObject {
+                                put("limit", limit)
+                                put("exceeded", limit < fileUtils.calculateTotalSizeWithLimit(okioPaths, limit))
+                            })
+                        }
+                    })
+                })
+            }
+        }
+
+        val names = listOf(
+            "test.txt", "archive.tar.gz", "test<file.txt", "test\u0000file.txt", "test\u007Ffile.txt",
+            "CON", "PRN.txt", "con", "con ", " con", "CON.txt.bak", "lpt9.", "COM0",
+            " test.txt ", ".test.txt.", "  ..test.txt..  ", "   ", "...", "", "\t\n",
+            "\u001C", "\u001F", " ", "\u0085", " ", "​", "　", "a\u0085b.txt",
+            "test.tx<t", "test.*xt", ". .txt", "file. ", " .txt", ".", "..", ".txt", ".config", ". ",
+            "test .txt", "version.1.2.3", "测试.txt", "🚀<test.txt",
+            "Meeting Notes/Jan/15.txt", "a.b\u0001c", "name.",
+            "a".repeat(300) + ".txt",
+            "a".repeat(250) + ".txt",
+            "a".repeat(251) + ".txt",
+            "a".repeat(252) + ".txt",
+            "x.".repeat(10) + "e".repeat(220),
+            "b".repeat(100) + "." + "e".repeat(220),
+            "é".repeat(130) + ".txt",
+            "🚀".repeat(70) + ".txt",
+            "a".repeat(250) + "🚀.txt",
+            "a".repeat(249) + "🚀.txt",
+            "a".repeat(260),
+            ".".repeat(5) + "a".repeat(300),
+        )
+        fun units(s: String) = buildJsonArray { s.forEach { add(JsonPrimitive(it.code)) } }
+        val normalized = buildJsonArray {
+            for (name in names) {
+                add(buildJsonObject {
+                    put("input", units(name))
+                    put("output", units(FileNameNormalizer.normalize(name)))
+                    put("noExtension", units(FileNameNormalizer.normalize(name, preserveExtension = false)))
+                    put("dash", units(FileNameNormalizer.normalize(name, replacement = '-')))
+                })
+            }
+        }
+
+        val fixture = buildJsonObject {
+            put("entries", buildJsonArray {
+                for (entry in entries) {
+                    add(buildJsonObject {
+                        put("path", entry.path)
+                        put("kind", entry.kind)
+                        if (entry.kind == "file") {
+                            put("size", entry.size)
+                            put("seed", entry.seed)
+                        }
+                        entry.target?.let { put("target", it) }
+                    })
+                }
+            })
+            put("trees", trees)
+            put("totals", totals)
+            put("normalized", normalized)
+        }
+        File(out).writeText(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), fixture) + "\n")
+        root.toFile().walkBottomUp().forEach { Files.deleteIfExists(it.toPath()) }
     }
 
     @Test
