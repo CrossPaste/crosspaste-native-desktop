@@ -12,6 +12,8 @@ use crate::paths;
 use crate::persist::OneFilePersist;
 
 /// macOS bundle identifier used by Kotlin (`-Dmac.bundleID=com.crosspaste.mac`).
+/// The packaged macOS app's `CFBundleIdentifier` must match this value (or read it from
+/// `NSBundle.mainBundle.bundleIdentifier` once app bundling lands).
 pub const MACOS_BUNDLE_ID: &str = "com.crosspaste.mac";
 const LAUNCH_AGENTS_REL_DIR: &str = "Library/LaunchAgents";
 const MINIMIZE_ARG: &str = "--minimize";
@@ -109,13 +111,19 @@ pub struct DesktopAppStartUpService {
 
 impl DesktopAppStartUpService {
     pub fn for_current_app() -> io::Result<Self> {
+        if cfg!(debug_assertions) {
+            return Ok(Self {
+                is_production: false,
+                macos: None,
+            });
+        }
         let macos = if cfg!(target_os = "macos") {
             Some(MacAppStartUpService::for_current_app()?)
         } else {
             None
         };
         Ok(Self {
-            is_production: !cfg!(debug_assertions),
+            is_production: true,
             macos,
         })
     }
@@ -204,6 +212,7 @@ fn escape_xml(input: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Matches Kotlin `MacAppStartUpService.makeAutoStartUp` (`DesktopAppStartUpService.kt:95-113`).
     #[test]
     fn plist_matches_kotlin_format() {
         let home = tempfile::tempdir().unwrap();
@@ -283,10 +292,43 @@ mod tests {
         );
 
         service.make_auto_start_up();
-        let plist = fs::read_to_string(service.plist_path()).unwrap();
-        assert!(plist.contains(
-            "<string>/Users/A&amp;B/&lt;Apps&gt;/CrossPaste.app/Contents/MacOS/CrossPaste</string>"
-        ));
+        let expected = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.crosspaste.mac</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/A&amp;B/&lt;Apps&gt;/CrossPaste.app/Contents/MacOS/CrossPaste</string>
+        <string>--minimize</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+</dict>
+</plist>"#;
+        assert_eq!(fs::read_to_string(service.plist_path()).unwrap(), expected);
+    }
+
+    #[test]
+    fn production_service_delegates_to_backend() {
+        let home = tempfile::tempdir().unwrap();
+        let macos = MacAppStartUpService::new(
+            home.path(),
+            MACOS_BUNDLE_ID,
+            "/Applications/CrossPaste.app/Contents/MacOS/CrossPaste",
+        );
+        let plist_path = macos.plist_path().to_path_buf();
+        let prod = DesktopAppStartUpService::with_macos(true, macos);
+
+        assert!(!prod.is_auto_start_up());
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        assert!(plist_path.exists());
+
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
+        assert!(!plist_path.exists());
     }
 
     #[test]
