@@ -15,6 +15,9 @@ pub const CONFIG_FILE_NAME: &str = "appConfig.json";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    /// Whether the GUI app registers itself to launch at login (Kotlin `enableAutoStartUp`).
+    #[serde(default = "default_true")]
+    pub enable_auto_start_up: bool,
     #[serde(default = "default_true")]
     pub use_default_storage_path: bool,
     #[serde(default)]
@@ -137,6 +140,7 @@ impl Default for PasteSyncConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            enable_auto_start_up: true,
             use_default_storage_path: true,
             storage_path: String::new(),
             port: DEFAULT_PORT.into(),
@@ -302,6 +306,12 @@ mod tests {
     fn reads_the_remote_show_pairing_code_switch() {
         assert!(AppConfig::default().enable_remote_show_pairing_code);
         assert!(!load(br#"{"enableRemoteShowPairingCode":false}"#).enable_remote_show_pairing_code);
+    }
+
+    #[test]
+    fn reads_the_auto_startup_switch() {
+        assert!(AppConfig::default().enable_auto_start_up);
+        assert!(!load(br#"{"enableAutoStartUp":false}"#).enable_auto_start_up);
     }
 
     #[test]
