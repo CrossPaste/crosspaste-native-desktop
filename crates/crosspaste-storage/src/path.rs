@@ -6,7 +6,7 @@
 //! provider is created, since Rust does not change the config at runtime yet. Kotlin's
 //! `resolve` creates the root directory it returns (`autoCreate`); this one never does, because
 //! only deleting uses it so far (see "Deleting a paste never creates directories" in
-//! `docs/REWRITE.md`).
+//! `docs/rewrite/divergences/data-and-storage.md`).
 
 use std::path::{Path, PathBuf};
 

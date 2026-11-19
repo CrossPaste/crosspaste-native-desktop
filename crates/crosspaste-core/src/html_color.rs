@@ -7,7 +7,7 @@
 //! empty body when the parse made none. Two ksoup quirks remain: it parses a `<noscript>` inside
 //! `<body>` as markup, and it keeps a `<main>` or `<dialog>` inside an open `<p>` where the HTML
 //! parsing spec closes it, so a malformed document can select a different element (see the
-//! divergences in docs/REWRITE.md).
+//! divergences in docs/rewrite/divergences/capture.md).
 
 use std::collections::HashSet;
 
@@ -33,7 +33,7 @@ pub fn get_background_color(html: &str) -> Option<i32> {
     // html5ever's tree construction is quadratic in the nesting depth of block elements (tens
     // of thousands of nested `<div>` take seconds), where ksoup's is not. Only a pathological
     // pasteboard reaches that, but any pasted HTML lands here, so the capture bounds the input
-    // and keeps this off the UI thread (Phase 6 acceptance in docs/REWRITE.md).
+    // and keeps this off the UI thread (phase 6 gate in docs/rewrite/plan.md).
     let document = driver::parse_document(HtmlTreeSink::new(Html::new_document()), opts).one(html);
     let root = document.root_element();
     // ksoup `body()`: the first `body` or `frameset` child of `html`.

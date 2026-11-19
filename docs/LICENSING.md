@@ -11,8 +11,8 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   data, and pin the behaviour with the golden fixtures.
 - Where the specification leaves room, derive the behaviour by asking the reference implementation
   as a black box, and record it in the fixture or in a test that says where the value came from.
-- Unmatched behaviour goes in "Known, intentional divergences" in [`REWRITE.md`](REWRITE.md), with
-  the concrete input.
+- Unmatched behaviour goes in the [divergences](rewrite/divergences/README.md) file for its area,
+  with the concrete input.
 - Record the provenance of ported or generated data (the source and its licence) next to the file.
 
 ## Current state

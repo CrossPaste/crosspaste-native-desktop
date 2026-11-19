@@ -1,6 +1,6 @@
 //! Task extra infos must decode and re-encode as Kotlin's `SharedJsonUtils.JSON` does
 //! (`tests/fixtures/kotlin_task_golden.json`, from the Kotlin `generateTask` fixture test; see
-//! "Golden fixtures" in `docs/REWRITE.md`).
+//! "Golden fixtures" in `docs/rewrite/golden-fixtures.md`).
 
 use crosspaste_storage::task::PasteTaskExtraInfo;
 use serde_json::Value;

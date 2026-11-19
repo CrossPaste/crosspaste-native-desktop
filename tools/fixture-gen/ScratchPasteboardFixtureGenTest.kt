@@ -71,7 +71,7 @@ import kotlin.test.Test
 
 /**
  * Pasteboard fixtures: what the Kotlin desktop collects from a given native macOS pasteboard,
- * and the pure helpers that collection uses. See "Golden fixtures" in docs/REWRITE.md.
+ * and the pure helpers that collection uses. See docs/rewrite/golden-fixtures.md.
  *
  * The pasteboard cases write the system pasteboard through `pasteboard.js`, read it back with
  * AWT, and run the production type plugins and process plugins (the DAO and release service are

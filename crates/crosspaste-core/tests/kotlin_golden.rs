@@ -263,7 +263,7 @@ fn url_create_trims_like_kotlin() {
 }
 
 /// Search index words for non-CJK text match Kotlin's ICU4J segmentation. CJK and Hangul
-/// differ by design (see "Known, intentional divergences" in `docs/REWRITE.md`).
+/// differ by design (see `docs/rewrite/divergences/capture.md`).
 #[test]
 fn search_terms_and_content_match_kotlin() {
     use crosspaste_core::paste::search_content::{create_search_content, create_search_terms};
@@ -279,8 +279,8 @@ fn search_terms_and_content_match_kotlin() {
     }
 }
 
-/// Inputs where Rust differs by design ("Known, intentional divergences" in
-/// `docs/REWRITE.md`), with the Rust result, so a change in either side is noticed.
+/// Inputs where Rust differs by design (see `docs/rewrite/divergences/`), with the Rust result,
+/// so a change in either side is noticed.
 const HTML_DIVERGENCES: &[(&str, &str)] = &[
     // html5ever drops the line break after `<textarea>` in each parse; ksoup never does.
     ("a<textarea>\n\nx</textarea>", "ax"),

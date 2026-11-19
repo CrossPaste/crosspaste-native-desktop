@@ -4,7 +4,7 @@
 //! Kotlin works on UTF-16 code units, and the length limit counts each unit's UTF-8 bytes, so a
 //! surrogate half counts one byte (the JDK encodes a lone surrogate as `?`). The limit is
 //! counted the same way here; where Kotlin would keep only the high half of a pair, this port
-//! drops the whole character (see "Known, intentional divergences" in `docs/REWRITE.md`).
+//! drops the whole character (see `docs/rewrite/divergences/capture.md`).
 
 const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",

@@ -2,8 +2,8 @@
 //!
 //! Only the fields the Rust app uses so far are read, including the pull sender's sync
 //! settings. This phase never writes the file,
-//! so a corrupt file is not quarantined yet and defaults are used; see "Known,
-//! intentional divergences" in docs/REWRITE.md.
+//! so a corrupt file is not quarantined yet and defaults are used; see
+//! `docs/rewrite/divergences/data-and-storage.md`.
 
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
 use serde::Deserialize;
