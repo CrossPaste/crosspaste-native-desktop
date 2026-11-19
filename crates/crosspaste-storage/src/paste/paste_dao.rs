@@ -209,7 +209,7 @@ VALUES (?, ?)",
     /// Finishes a reserved pull receipt. A policy discard settles the ID without a history
     /// row. Otherwise the row insert, the retirement of older same-hash rows, and the
     /// receipt settlement commit together.
-    pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<()> {
+    pub fn complete_pull_receipt(&self, paste: &PasteData, keep: bool) -> Result<Option<i64>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         let peer = &paste.app_instance_id;
@@ -225,10 +225,11 @@ VALUES (?, ?)",
                 |row| row.get::<_, bool>(0),
             )?
         {
-            return Ok(());
+            return Ok(None);
         }
-        store_and_settle_receipt(&tx, paste, keep)?;
-        tx.commit()
+        let local_id = store_and_settle_receipt(&tx, paste, keep)?;
+        tx.commit()?;
+        Ok(local_id)
     }
 
     /// ACK a live delivery only after its history and receipt commit together. A live
@@ -1263,12 +1264,20 @@ WHERE receipt.appInstanceId = ? AND receipt.remotePasteId = ?",
 
 /// Kotlin `releaseRemoteNonFilePaste`: a kept history paste retires older same-hash rows,
 /// as a live delivery does.
-fn store_and_settle_receipt(conn: &Connection, paste: &PasteData, keep: bool) -> Result<()> {
-    if keep {
+fn store_and_settle_receipt(
+    conn: &Connection,
+    paste: &PasteData,
+    keep: bool,
+) -> Result<Option<i64>> {
+    let local_id = if keep {
         let local_id = insert_paste_data(conn, paste, paste_state::LOADED)?;
         retire_same_hash(conn, paste, local_id)?;
-    }
-    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)
+        Some(local_id)
+    } else {
+        None
+    };
+    settle_pull_receipt(conn, &paste.app_instance_id, paste.id)?;
+    Ok(local_id)
 }
 
 fn settle_pull_receipt(conn: &Connection, peer: &str, remote_id: i64) -> Result<()> {

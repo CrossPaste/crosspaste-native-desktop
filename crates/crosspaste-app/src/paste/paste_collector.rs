@@ -121,10 +121,11 @@ impl<'a> PasteCollector<'a> {
             self.mark_delete_paste_data(id);
             return;
         }
-        if let Err(e) = self
-            .release_service
-            .release_local_paste_data(id, self.items())
-        {
+        if let Err(e) = self.release_service.release_local_paste_data(
+            id,
+            self.items(),
+            self.source_context.target_app_instance_ids.clone(),
+        ) {
             error!("Failed to complete paste {id}: {e}");
             self.mark_delete_paste_data(id);
         }
@@ -243,6 +244,7 @@ mod tests {
             PasteSourceContext {
                 source: Some("source".into()),
                 remote: false,
+                target_app_instance_ids: None,
             },
         );
         collector.pre_collect_item(0, PLUGIN, text("test"));

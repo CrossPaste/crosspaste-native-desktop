@@ -1,14 +1,13 @@
 //! The local half of Kotlin `PasteReleaseService.releaseLocalPasteData`: a collected capture
 //! runs through the process plugins and its LOADING row becomes LOADED, retiring older rows of
-//! the same content.
+//! the same content and queueing automatic sync to connected peers.
 //!
-//! Not yet: the sync task (auto-sync on capture) and the rendering task and `CurrentPaste`
-//! (UI), which come with those features.
+//! Not yet: the rendering task and `CurrentPaste` (UI), which come with those features.
 
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, reader};
@@ -16,6 +15,8 @@ use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::paste::files::{clear_paste_item, get_file_paths};
 use crosspaste_storage::path::UserDataPathProvider;
 use tracing::{debug, info};
+
+use crate::sync::paste_sync_service::PasteSyncService;
 
 use super::plugin::process_plugin::PasteProcessPlugin;
 
@@ -32,6 +33,7 @@ pub struct PasteReleaseService {
     /// Kotlin `imageDedupMutex`, blocking: releases run on blocking threads.
     image_dedup_mutex: Vec<Mutex<()>>,
     hasher: RandomState,
+    paste_sync: OnceLock<Weak<PasteSyncService>>,
 }
 
 fn files(item: &PasteItem) -> Option<&crosspaste_core::paste::FilesPasteItem> {
@@ -53,15 +55,23 @@ impl PasteReleaseService {
             plugins,
             image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: RandomState::new(),
+            paste_sync: OnceLock::new(),
         }
+    }
+
+    pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
+        let _ = self.paste_sync.set(Arc::downgrade(sync));
     }
 
     /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the
     /// files the items copied are deleted; an empty result after the plugins deletes the row.
+    /// `target_app_instance_ids`: `None` syncs to all eligible peers; `Some(empty)` skips syncing
+    /// (e.g. Universal Clipboard content when only Apple peers are paired).
     pub fn release_local_paste_data(
         &self,
         id: i64,
         items: Vec<PasteItem>,
+        target_app_instance_ids: Option<HashSet<String>>,
     ) -> Result<(), crosspaste_storage::Error> {
         let Some(paste_data) = self.dao.get_loading_paste_data(id)? else {
             return self.discard_collected_items_of_deleted_row(id, &items);
@@ -122,6 +132,15 @@ impl PasteReleaseService {
         };
 
         if changed {
+            let has_valid_sync_targets = target_app_instance_ids
+                .as_ref()
+                .is_none_or(|targets| !targets.is_empty());
+            if !paste_data.remote
+                && has_valid_sync_targets
+                && let Some(sync) = self.paste_sync.get().and_then(Weak::upgrade)
+            {
+                sync.enqueue_local_sync(id, target_app_instance_ids);
+            }
             let retired = match files(&first) {
                 // Files kept in managed storage are never retired by content: another row's
                 // files may be in use (Kotlin #2693).
@@ -261,7 +280,7 @@ mod tests {
         let (dao, release) = service();
         let first = loading_row(&dao);
         release
-            .release_local_paste_data(first, vec![text("#FF0000")])
+            .release_local_paste_data(first, vec![text("#FF0000")], None)
             .unwrap();
         let row = dao.get_loaded_paste_data(first).unwrap().unwrap();
         // TextToColor added a color, which Sort put first.
@@ -271,7 +290,7 @@ mod tests {
 
         let second = loading_row(&dao);
         release
-            .release_local_paste_data(second, vec![text("#FF0000")])
+            .release_local_paste_data(second, vec![text("#FF0000")], None)
             .unwrap();
         assert!(dao.get_loaded_paste_data(second).unwrap().is_some());
         assert!(dao.get_delete_paste_data(first).unwrap().is_some());
@@ -282,14 +301,14 @@ mod tests {
         let (dao, release) = service();
         let empty = loading_row(&dao);
         release
-            .release_local_paste_data(empty, vec![text("")])
+            .release_local_paste_data(empty, vec![text("")], None)
             .unwrap();
         assert!(dao.get_delete_paste_data(empty).unwrap().is_some());
 
         let deleted = loading_row(&dao);
         dao.mark_delete_paste_data(deleted).unwrap();
         release
-            .release_local_paste_data(deleted, vec![text("late")])
+            .release_local_paste_data(deleted, vec![text("late")], None)
             .unwrap();
         assert!(dao.get_loaded_paste_data(deleted).unwrap().is_none());
     }
@@ -367,7 +386,7 @@ mod tests {
         let kept = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
         let id = loading_record_at(&dao, now_epoch_millis());
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         let discarded = dao.get_delete_paste_data(id).unwrap().unwrap();
         let Some(PasteItem::Images(item)) = discarded.paste_appear_item else {
@@ -385,7 +404,7 @@ mod tests {
         let old = loaded_record(&dao, managed_image(), outside, false);
         let id = loading_record_at(&dao, now_epoch_millis());
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         assert!(is_loaded(&dao, id));
         assert!(
@@ -397,7 +416,7 @@ mod tests {
         loaded_record(&dao, managed_image(), now_epoch_millis(), true);
         let id = loading_record_at(&dao, now_epoch_millis());
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         assert!(is_loaded(&dao, id));
     }
@@ -409,7 +428,7 @@ mod tests {
         loaded_record(&dao, managed_image(), now - 8000, false);
         let id = loading_record_at(&dao, now - 7950);
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         assert!(is_deleted(&dao, id));
 
@@ -417,7 +436,7 @@ mod tests {
         loaded_record(&dao, managed_image(), now, false);
         let id = loading_record_at(&dao, now - 10_000);
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         assert!(is_loaded(&dao, id));
     }
@@ -436,7 +455,7 @@ mod tests {
                 let release = release.clone();
                 std::thread::spawn(move || {
                     release
-                        .release_local_paste_data(id, vec![managed_image()])
+                        .release_local_paste_data(id, vec![managed_image()], None)
                         .unwrap()
                 })
             })
@@ -459,7 +478,7 @@ mod tests {
         let original = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
         let id = loading_record_at(&dao, now_epoch_millis());
         release
-            .release_local_paste_data(id, vec![image_item(owned.parent(), "a.png")])
+            .release_local_paste_data(id, vec![image_item(owned.parent(), "a.png")], None)
             .unwrap();
         assert!(is_loaded(&dao, original));
         assert!(is_loaded(&dao, id));
@@ -476,7 +495,7 @@ mod tests {
         let original = loaded_record(&dao, managed_image(), now_epoch_millis(), false);
         let id = loading_record_at(&dao, now_epoch_millis());
         release
-            .release_local_paste_data(id, vec![image_item(Some(&downloads), "a.png")])
+            .release_local_paste_data(id, vec![image_item(Some(&downloads), "a.png")], None)
             .unwrap();
         assert!(is_deleted(&dao, original));
     }
@@ -491,7 +510,7 @@ mod tests {
         std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
         std::fs::write(&copied, "copied").unwrap();
         release
-            .release_local_paste_data(id, vec![managed_image()])
+            .release_local_paste_data(id, vec![managed_image()], None)
             .unwrap();
         assert!(
             !copied.exists(),
