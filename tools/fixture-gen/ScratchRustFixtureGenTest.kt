@@ -484,7 +484,7 @@ class ScratchRustFixtureGenTest {
         }
 
     // Search index words. CJK and Hangul inputs are left out on purpose: the Rust segmenter
-    // differs there (see "Known, intentional divergences" in docs/REWRITE.md).
+    // differs there (see docs/rewrite/divergences/capture.md).
     private fun searchTerms(): JsonArray =
         buildJsonArray {
             val service = DesktopSearchContentService()

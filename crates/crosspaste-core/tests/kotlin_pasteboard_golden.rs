@@ -43,7 +43,7 @@ fn colors_parse_as_in_kotlin() {
 /// Inputs where ksoup's tree differs from the HTML parsing spec, with Rust's result. ksoup keeps
 /// a `<main>` or `<dialog>` inside an open `<p>`, so Kotlin reads the `<p>`; the spec closes the
 /// `<p>` first, which leaves the body with the `<main>` (a main container) or with a `<p>` and a
-/// `<dialog>` (no single container). See "Known, intentional divergences" in `docs/REWRITE.md`.
+/// `<dialog>` (no single container). See `docs/rewrite/divergences/capture.md`.
 const HTML_BACKGROUND_DIVERGENCES: &[(&str, Option<i32>)] = &[
     (
         "<p style=\"background-color:#abc\">x<main style=\"background-color:#ff0000\">y</main>",
@@ -82,7 +82,7 @@ fn html_backgrounds_match_kotlin() {
 /// `[`/`]` in the path; it rejects out-of-range, signed, and non-ASCII ports, IPv6 zone ids,
 /// IPv4-shaped hostnames like `256.1.1.1`, an empty or escaped host, an empty IDNA label, a
 /// scheme with only a query, and the `url:` prefix. Neither direction touches a well-formed
-/// http(s) URL. See "Known, intentional divergences" in `docs/REWRITE.md`.
+/// http(s) URL. See `docs/rewrite/divergences/capture.md`.
 const URL_DIVERGENCES: &[&str] = &[
     "http://example.com:99999",
     "http://example.com:-1",

@@ -1,6 +1,6 @@
 //! The schema a new Rust database gets must be the one a new Kotlin database gets, down to the
 //! statement text and the order of `sqlite_master` (`tests/fixtures/kotlin_schema.json`, from
-//! the Kotlin `DesktopDriverFactory`; see "Golden fixtures" in `docs/REWRITE.md`).
+//! the Kotlin `DesktopDriverFactory`; see "Golden fixtures" in `docs/rewrite/golden-fixtures.md`).
 
 use crosspaste_storage::{DB_NAME, Database};
 use serde_json::{Value, json};

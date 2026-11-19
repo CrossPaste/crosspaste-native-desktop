@@ -3,9 +3,10 @@
 //! The desktop's rule is that `java.net.URI(value).toURL()` does not throw; this uses the `url`
 //! crate, which implements the WHATWG URL standard, behind the checks the desktop relies on: a
 //! protocol whitelist (only the handlers CrossPaste ships), and RFC 2396's character rules, which
-//! the crate does not apply because WHATWG percent-encodes what RFC 2396 forbids. The two rules still differ on malformed and exotic input — see "Known, intentional
-//! divergences" in `docs/REWRITE.md`. `kotlin_pasteboard_golden.json` `urls` keeps Kotlin's
-//! answers, and `kotlin_pasteboard_golden.rs` pins both sides.
+//! the crate does not apply because WHATWG percent-encodes what RFC 2396 forbids. The two rules
+//! still differ on malformed and exotic input (see `docs/rewrite/divergences/capture.md`).
+//! `kotlin_pasteboard_golden.json` `urls` keeps Kotlin's answers, and
+//! `kotlin_pasteboard_golden.rs` pins both sides.
 
 use url::Url;
 

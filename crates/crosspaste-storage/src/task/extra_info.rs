@@ -2,7 +2,7 @@
 //! `PasteTaskEntity.extraInfo` (`SharedJsonUtils.JSON`: polymorphic over the sealed interface
 //! with a `type` discriminator, defaults encoded, unknown keys ignored). Field order is wire
 //! order: the constructor properties, then the ones declared in the class body. Kotlin `Set`
-//! fields are `Vec`s (see "Sets are `Vec`s" in `docs/REWRITE.md`).
+//! fields are `Vec`s (see "Sets are `Vec`s" in `docs/rewrite/divergences/data-and-storage.md`).
 
 use serde::{Deserialize, Serialize};
 

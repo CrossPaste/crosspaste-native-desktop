@@ -128,7 +128,8 @@ pub fn encode_private_key(key: &SecretKey) -> Vec<u8> {
 
 /// Kotlin: `decodeSignPrivateKey` / `decodeCryptPrivateKey`. Accepts any well-formed PKCS#8
 /// P-256 key, with or without an embedded public key. An embedded public key that does not match
-/// the scalar is rejected (the JDK ignores it); see "Known, intentional divergences".
+/// the scalar is rejected (the JDK ignores it); see
+/// `docs/rewrite/divergences/identity-and-pairing.md`.
 pub fn decode_private_key(der: &[u8]) -> Result<SecretKey, Error> {
     SecretKey::from_pkcs8_der(der).map_err(|_| Error::InvalidKey("private key"))
 }

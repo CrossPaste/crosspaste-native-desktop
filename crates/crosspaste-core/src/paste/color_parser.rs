@@ -288,7 +288,7 @@ fn parse_hue(part: &str) -> f32 {
         if next == value {
             // Kotlin adds 360 until non-negative. For a hue of -Infinity, and for a finite
             // magnitude too large for the sum to change a `Float`, that never ends. Read the
-            // hue as 0 instead; see the divergences in docs/REWRITE.md.
+            // hue as 0 instead; see the divergences in docs/rewrite/divergences/capture.md.
             return 0.0;
         }
         value = next;
@@ -380,7 +380,7 @@ mod tests {
 
     /// Kotlin's wrap loop never ends for a hue of -Infinity or for a finite magnitude whose
     /// `Float` sum with 360 is itself (about 2^33 and up). This port reads those as hue 0, as
-    /// recorded in the divergences of docs/REWRITE.md.
+    /// recorded in the divergences of docs/rewrite/divergences/capture.md.
     #[test]
     fn unwrappable_negative_hues_read_as_zero() {
         let zero = to_color("hsl(0, 50%, 50%)");

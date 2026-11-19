@@ -58,8 +58,8 @@ const APP_INSTANCE_ID: &str = "fixture-app";
 const GOLDEN: &str =
     include_str!("../../../crosspaste-core/tests/fixtures/kotlin_pasteboard_golden.json");
 
-/// Cases whose released row differs from Kotlin's (see "Known, intentional divergences" in
-/// docs/REWRITE.md), with the reason. The test fails if one starts to match.
+/// Cases whose released row differs from Kotlin's (see `docs/rewrite/divergences/capture.md`),
+/// with the reason. The test fails if one starts to match.
 const DIVERGENCES: &[(&str, &str)] = &[
     (
         "text_invalid_sequences",

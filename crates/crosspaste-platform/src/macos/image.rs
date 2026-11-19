@@ -5,9 +5,9 @@
 //! JPEG, GIF, BMP, and TIFF (WebP is encoded by the capture layer from
 //! [`ImageWriter::decode_rgba`]). JPEG and BMP have no alpha, so, as Kotlin
 //! redraws such an image on an opaque RGB image, transparent pixels are composited over black.
-//! HEIC, HEIF, and SVG are not written, as in Kotlin (see "After the migration" in
-//! `docs/REWRITE.md`). The image is decoded at its pixel size; AWT scales a TIFF by its
-//! resolution, which this does not (see "Known, intentional divergences").
+//! HEIC, HEIF, and SVG are not written, as in Kotlin (see `docs/rewrite/after-migration.md`).
+//! The image is decoded at its pixel size; AWT scales a TIFF by its resolution, which this does
+//! not (see `docs/rewrite/divergences/capture.md`).
 
 use std::ffi::c_void;
 use std::path::Path;
