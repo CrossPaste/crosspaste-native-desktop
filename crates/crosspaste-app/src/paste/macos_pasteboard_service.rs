@@ -8,19 +8,19 @@
 //!   incoming remote pastes.
 //!
 //! The logic runs against any [`Pasteboard`]; only the macOS implementation exists so far.
-//! Not yet: the Universal Clipboard notice and sync-target narrowing (with the UI and
-//! auto-sync), sound, saving the source app's icon when its name is looked up (Kotlin's
-//! `saveImagePathByApp`, with source icons), `CurrentPaste` tracking (with the UI), and saving
-//! `lastPasteboardChangeCount` on stop (config writes).
+//! Not yet: the Universal Clipboard UI notice, sound, `CurrentPaste` tracking (with the UI), and
+//! saving `lastPasteboardChangeCount` on stop (config writes).
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crosspaste_core::app_info::APP_NAME;
 use crosspaste_core::paste::{PasteData, PasteItem};
-use crosspaste_platform::pasteboard::{Pasteboard, PasteboardContents, RemoteSource};
+use crosspaste_platform::pasteboard::{ActiveApp, Pasteboard, PasteboardContents, RemoteSource};
+use crosspaste_storage::paste::SourceIcon;
+use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -42,6 +42,14 @@ const MIN_SOURCE_LOOKUP: Duration = Duration::from_millis(20);
 /// (Kotlin `exponentialBackoffUntilValid(20, 1000)`).
 const READ_RETRY_INITIAL: Duration = Duration::from_millis(20);
 const READ_RETRY_BUDGET: Duration = Duration::from_millis(1000);
+
+/// Serial FIFO queue with name-level deduplication for background source app icon saves
+/// (matching Kotlin's `@Synchronized saveImagePathByApp`, avoiding concurrent ~74 MB TIFF buffers).
+#[derive(Default)]
+struct IconSaveQueue {
+    pending: VecDeque<(String, String)>,
+    tracked: HashSet<String>,
+}
 
 /// The pasteboard settings of `appConfig.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +80,14 @@ pub struct MacosPasteboardService {
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
     sync_manager: OnceLock<Weak<SyncManager>>,
+    /// When set, locally captured source applications have their icon cached under
+    /// `icons/<local_app_instance_id>/<source>.png` (Kotlin `saveImagePathByApp`).
+    local_icon_cache: Option<(String, Arc<UserDataPathProvider>)>,
+    icon_save_queue: Arc<Mutex<IconSaveQueue>>,
+    icon_save_notify: Notify,
     job: Mutex<Option<JoinHandle<()>>>,
     remote_writer_job: Mutex<Option<JoinHandle<()>>>,
+    icon_saver_job: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Runs a pasteboard call on the blocking pool: AppKit can wait on the window server.
@@ -155,13 +169,26 @@ impl MacosPasteboardService {
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
             sync_manager: OnceLock::new(),
+            local_icon_cache: None,
+            icon_save_queue: Arc::new(Mutex::new(IconSaveQueue::default())),
+            icon_save_notify: Notify::new(),
             job: Mutex::new(None),
             remote_writer_job: Mutex::new(None),
+            icon_saver_job: Mutex::new(None),
         }
     }
 
     pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
         let _ = self.sync_manager.set(Arc::downgrade(manager));
+    }
+
+    pub fn with_local_icon_cache(
+        mut self,
+        local_app_instance_id: String,
+        paths: Arc<UserDataPathProvider>,
+    ) -> Self {
+        self.local_icon_cache = Some((local_app_instance_id, paths));
+        self
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -174,6 +201,13 @@ impl MacosPasteboardService {
         if remote_job.as_ref().is_none_or(JoinHandle::is_finished) {
             *remote_job = Some(tokio::spawn(self.clone().run_remote_writer()));
         }
+        drop(remote_job);
+        if self.local_icon_cache.is_some() {
+            let mut icon_job = self.icon_saver_job.lock().unwrap();
+            if icon_job.as_ref().is_none_or(JoinHandle::is_finished) {
+                *icon_job = Some(tokio::spawn(self.clone().run_icon_saver()));
+            }
+        }
     }
 
     pub fn stop(&self) {
@@ -183,6 +217,15 @@ impl MacosPasteboardService {
         if let Some(job) = self.remote_writer_job.lock().unwrap().take() {
             job.abort();
         }
+        if let Some(job) = self.icon_saver_job.lock().unwrap().take() {
+            job.abort();
+        }
+        let mut queue = self
+            .icon_save_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.pending.clear();
+        queue.tracked.clear();
     }
 
     /// Whether CrossPaste's last write is still the active content on the clipboard. Updated by
@@ -360,10 +403,14 @@ impl MacosPasteboardService {
         first_change: bool,
         remote: bool,
     ) -> Option<JoinHandle<()>> {
-        let source = self.resolve_source(first_change).await;
+        let active = self.resolve_source(first_change).await;
+        let source = active.as_ref().map(|app| app.name.clone());
         if self.source_exclusion.is_excluded(source.as_deref()) {
             debug!("Ignoring excluded source: {source:?}");
             return None;
+        }
+        if let Some(app) = active {
+            self.schedule_save_app_icon(app.bundle_id, app.name);
         }
 
         let contents: PasteboardContents = read_unchanged_snapshot(
@@ -403,19 +450,115 @@ impl MacosPasteboardService {
             .collect()
     }
 
-    async fn resolve_source(&self, first_change: bool) -> Option<String> {
+    async fn resolve_source(&self, first_change: bool) -> Option<ActiveApp> {
         let start = Instant::now();
-        let source = blocking(&self.pasteboard, |p| p.active_app_name()).await;
+        let active = blocking(&self.pasteboard, |p| p.active_app()).await;
         if let Some(remaining) = MIN_SOURCE_LOOKUP.checked_sub(start.elapsed()) {
             sleep(remaining).await;
         }
         // CrossPaste in front on the first read is the app that was just launched, not the
         // content's source (crosspaste-desktop#1874).
-        if first_change && source.as_deref() == Some(APP_NAME) {
+        if first_change && active.as_ref().map(|a| a.name.as_str()) == Some(APP_NAME) {
             None
         } else {
-            source
+            active
         }
+    }
+
+    /// Enqueues a best-effort background save of the active application's icon into managed local
+    /// icon storage (Kotlin `MacAppWindowManager.saveImagePathByApp`), so peers can fetch it via
+    /// `/pull/icon/{source}` or receive it on file push. Processed serially by [`Self::run_icon_saver`].
+    fn schedule_save_app_icon(&self, bundle_id: String, name: String) {
+        let Some((local_id, paths)) = &self.local_icon_cache else {
+            return;
+        };
+        if SourceIcon::new(paths, local_id, &name).is_none() {
+            debug!("Skipping source icon save for unsafe name: {name:?}");
+            return;
+        }
+        let mut queue = self
+            .icon_save_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if queue.tracked.insert(name.clone()) {
+            queue.pending.push_back((bundle_id, name));
+            drop(queue);
+            self.icon_save_notify.notify_one();
+        }
+    }
+
+    async fn run_icon_saver(self: Arc<Self>) {
+        loop {
+            let next = {
+                self.icon_save_queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .pending
+                    .pop_front()
+            };
+            let Some((bundle_id, name)) = next else {
+                self.icon_save_notify.notified().await;
+                continue;
+            };
+            if let Some((local_id, paths)) = self.local_icon_cache.clone() {
+                let pasteboard = self.pasteboard.clone();
+                let name_for_task = name.clone();
+                if let Err(error) = tokio::task::spawn_blocking(move || {
+                    save_app_icon_blocking(
+                        pasteboard.as_ref(),
+                        &paths,
+                        &local_id,
+                        &bundle_id,
+                        &name_for_task,
+                    );
+                })
+                .await
+                {
+                    error!("Failed to save app icon for {name}: {error}");
+                }
+            }
+            self.icon_save_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .tracked
+                .remove(&name);
+        }
+    }
+
+    #[cfg(test)]
+    fn is_icon_save_idle(&self) -> bool {
+        self.icon_save_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .tracked
+            .is_empty()
+    }
+}
+
+fn save_app_icon_blocking(
+    pasteboard: &dyn Pasteboard,
+    paths: &UserDataPathProvider,
+    local_id: &str,
+    bundle_id: &str,
+    name: &str,
+) {
+    let Some(icon) = SourceIcon::new(paths, local_id, name) else {
+        return;
+    };
+    match icon.is_cached() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            warn!("Failed to inspect cached icon for {name} ({bundle_id}): {error}");
+            return;
+        }
+    }
+    let Some(png) = pasteboard.app_icon_png(bundle_id) else {
+        debug!("No icon available for {name} ({bundle_id})");
+        return;
+    };
+    if let Err(error) = icon.store(&png) {
+        warn!("Failed to save app icon for {name} ({bundle_id}): {error}");
     }
 }
 
@@ -458,7 +601,7 @@ pub(crate) fn recording_pasteboard_service(
             None
         }
 
-        fn active_app_name(&self) -> Option<String> {
+        fn active_app(&self) -> Option<ActiveApp> {
             None
         }
 
@@ -550,6 +693,9 @@ mod tests {
         from_crosspaste: bool,
         contents: Option<PasteboardContents>,
         app: Option<String>,
+        app_bundle_id: Option<String>,
+        icon_png: Option<Vec<u8>>,
+        icon_requested_bundle_ids: Vec<String>,
         /// Writes that land while the content is read.
         writes_during_read: i64,
         /// The next change lookup panics.
@@ -598,8 +744,20 @@ mod tests {
             state.contents.clone()
         }
 
-        fn active_app_name(&self) -> Option<String> {
-            self.state.lock().unwrap().app.clone()
+        fn active_app(&self) -> Option<ActiveApp> {
+            let state = self.state.lock().unwrap();
+            let name = state.app.clone()?;
+            let bundle_id = state
+                .app_bundle_id
+                .clone()
+                .unwrap_or_else(|| format!("com.example.{}", name.to_lowercase()));
+            Some(ActiveApp { bundle_id, name })
+        }
+
+        fn app_icon_png(&self, bundle_id: &str) -> Option<Vec<u8>> {
+            let mut state = self.state.lock().unwrap();
+            state.icon_requested_bundle_ids.push(bundle_id.to_owned());
+            state.icon_png.clone()
         }
 
         fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
@@ -1179,5 +1337,123 @@ mod tests {
         worker.abort();
         let _ = worker.await;
         manager.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_capture_caches_source_app_icon_once_and_skips_excluded_and_unsafe_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "local-mac".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "local-mac".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage.clone(),
+            image_writer: crate::paste::system_image_writer(),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            "local-mac".into(),
+            dao,
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let pasteboard = Arc::new(FakePasteboard::default());
+        let service = Arc::new(
+            MacosPasteboardService::new(
+                pasteboard.clone(),
+                consumer,
+                producer,
+                DesktopSourceExclusionService::new(r#"["1Password"]"#, "[]"),
+                RECORD_PRE_LAUNCH,
+            )
+            .with_local_icon_cache("local-mac".into(), storage.clone()),
+        );
+        // Spawn only the icon saver worker (not the 280 ms polling loop) so the test drives
+        // `poll_pasteboard` deterministically while verifying serial background icon saving.
+        let icon_worker = tokio::spawn(service.clone().run_icon_saver());
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-icon".to_vec();
+
+        // 1. First copy from Notes saves its icon to icons/local-mac/Notes.png.
+        {
+            let mut state = pasteboard.state.lock().unwrap();
+            state.app = Some("Notes".into());
+            state.app_bundle_id = Some("com.apple.Notes".into());
+            state.icon_png = Some(png_bytes.clone());
+        }
+        pasteboard.copy("first");
+        service.poll_pasteboard(true).await.unwrap().await.unwrap();
+
+        let icon = SourceIcon::new(&storage, "local-mac", "Notes").unwrap();
+        for _ in 0..50 {
+            if icon.is_cached().unwrap_or(false) && service.is_icon_save_idle() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.is_icon_save_idle());
+        assert_eq!(icon.read().unwrap(), png_bytes);
+        assert_eq!(
+            pasteboard.state.lock().unwrap().icon_requested_bundle_ids,
+            vec!["com.apple.Notes"]
+        );
+
+        // 2. Second copy from Notes after the worker is idle goes through the worker again,
+        //    hits `icon.is_cached() == Ok(true)`, and does NOT re-render the icon.
+        pasteboard.copy("second");
+        service.poll_pasteboard(false).await.unwrap().await.unwrap();
+        for _ in 0..50 {
+            if service.is_icon_save_idle() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(service.is_icon_save_idle());
+        assert_eq!(
+            pasteboard.state.lock().unwrap().icon_requested_bundle_ids,
+            vec!["com.apple.Notes"]
+        );
+
+        // 3. Excluded source does not save an icon.
+        pasteboard.state.lock().unwrap().app = Some("1Password".into());
+        pasteboard.copy("secret");
+        assert!(service.poll_pasteboard(false).await.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            pasteboard.state.lock().unwrap().icon_requested_bundle_ids,
+            vec!["com.apple.Notes"]
+        );
+        assert!(
+            !SourceIcon::new(&storage, "local-mac", "1Password")
+                .unwrap()
+                .is_cached()
+                .unwrap()
+        );
+
+        // 4. Unsafe source name is skipped without error or extra icon requests.
+        pasteboard.state.lock().unwrap().app = Some("../evil".into());
+        pasteboard.copy("weird");
+        service.poll_pasteboard(false).await.unwrap().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            pasteboard.state.lock().unwrap().icon_requested_bundle_ids,
+            vec!["com.apple.Notes"]
+        );
+
+        icon_worker.abort();
+        let _ = icon_worker.await;
     }
 }

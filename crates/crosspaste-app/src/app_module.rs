@@ -133,24 +133,30 @@ impl AppModule {
         ));
         let transferable_producer = Arc::new(TransferableProducer::new(plugins));
         let pasteboard_service = system_pasteboard().map(|pasteboard| {
-            Arc::new(MacosPasteboardService::new(
-                pasteboard,
-                transferable_consumer,
-                transferable_producer,
-                DesktopSourceExclusionService::new(
-                    &config.source_exclusions,
-                    &config.source_exclusion_patterns,
-                ),
-                PasteboardConfig {
-                    enable_pasteboard_listening: config.enable_pasteboard_listening,
-                    enable_skip_pre_launch_pasteboard_content: config
-                        .enable_skip_pre_launch_pasteboard_content,
-                    last_pasteboard_change_count: config.last_pasteboard_change_count,
-                    paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
-                        config.paste_primary_type_only,
+            Arc::new(
+                MacosPasteboardService::new(
+                    pasteboard,
+                    transferable_consumer,
+                    transferable_producer,
+                    DesktopSourceExclusionService::new(
+                        &config.source_exclusions,
+                        &config.source_exclusion_patterns,
                     ),
-                },
-            ))
+                    PasteboardConfig {
+                        enable_pasteboard_listening: config.enable_pasteboard_listening,
+                        enable_skip_pre_launch_pasteboard_content: config
+                            .enable_skip_pre_launch_pasteboard_content,
+                        last_pasteboard_change_count: config.last_pasteboard_change_count,
+                        paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
+                            config.paste_primary_type_only,
+                        ),
+                    },
+                )
+                .with_local_icon_cache(
+                    app_info.app_instance_id.clone(),
+                    user_data_path_provider.clone(),
+                ),
+            )
         });
         let enable_pasteboard_listening = config.enable_pasteboard_listening;
 
