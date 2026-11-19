@@ -3,6 +3,7 @@
 
 #[cfg(windows)]
 pub mod dpapi;
+pub mod image;
 #[cfg(target_os = "macos")]
 pub mod keychain;
 #[cfg(target_os = "macos")]

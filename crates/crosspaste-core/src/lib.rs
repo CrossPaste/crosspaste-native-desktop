@@ -9,6 +9,8 @@ pub mod app_info;
 pub mod codec;
 pub mod dto;
 pub mod exception;
+pub mod file_name_normalizer;
+pub mod file_utils;
 pub mod html;
 pub mod html_color;
 pub mod net;

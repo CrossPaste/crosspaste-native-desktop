@@ -33,7 +33,16 @@ import com.crosspaste.paste.plugin.type.DesktopImageTypePlugin
 import com.crosspaste.paste.plugin.type.DesktopRtfTypePlugin
 import com.crosspaste.paste.plugin.type.DesktopTextTypePlugin
 import com.crosspaste.paste.plugin.type.DesktopUrlTypePlugin
+import com.crosspaste.image.DesktopImageHandler
+import com.crosspaste.path.PlatformUserDataPathProvider
 import com.crosspaste.path.UserDataPathProvider
+import com.crosspaste.utils.getFileUtils
+import okio.Path.Companion.toOkioPath
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.time.LocalDate
+import javax.imageio.ImageIO
 import com.crosspaste.utils.ColorParser
 import com.crosspaste.utils.DesktopUrlUtils
 import com.crosspaste.utils.HtmlColorUtils
@@ -103,8 +112,137 @@ class ScratchPasteboardFixtureGenTest {
     private val rtfHighlight = "{\\rtf1\\ansi{\\fonttbl\\f0 Helvetica;}{\\colortbl;\\red255\\green255\\blue0;}" +
         "\\f0\\cb1\\highlight1 Marked}"
 
+    // ---- files and images ----
+
+    /** Where the file cases' files live; the Rust test recreates them from `files`. */
+    private val fixtureFiles = "/private/tmp/crosspaste-pasteboard-fixture"
+
+    /** (path under [fixtureFiles], kind, size, seed, link target) */
+    private data class FixtureFile(val path: String, val kind: String, val size: Int = 0, val seed: Int = 0, val target: String? = null)
+
+    private val files =
+        listOf(
+            FixtureFile("a.txt", "file", 12, 1),
+            FixtureFile("b c.md", "file", 30, 2),
+            FixtureFile("dir", "dir"),
+            FixtureFile("dir/x.bin", "file", 100, 3),
+            FixtureFile("dir/sub", "dir"),
+            FixtureFile("dir/sub/y.txt", "file", 5, 4),
+            FixtureFile("one.png", "png"),
+            FixtureFile("two.JPG", "file", 64, 5),
+            FixtureFile("link.url", "text", target = "[InternetShortcut]\r\nURL=https://example.com/shortcut\r\n"),
+            FixtureFile("plain.url", "text", target = "not a shortcut"),
+            FixtureFile("big.bin", "file", 1_200_000, 6),
+            FixtureFile("dirLink", "link", target = "dir"),
+            FixtureFile("CON.txt", "file", 3, 7),
+        )
+
+    private fun bytes(
+        len: Int,
+        seed: Int,
+    ) = ByteArray(len) { ((it * 31 + seed) and 0xff).toByte() }
+
+    /** A 4x3 image with a gradient, half-transparent pixels, and one fully transparent pixel. */
+    private val sampleImage: BufferedImage by lazy {
+        val image = BufferedImage(4, 3, BufferedImage.TYPE_INT_ARGB)
+        for (y in 0 until 3) {
+            for (x in 0 until 4) {
+                val alpha = if (x == 0 && y == 0) 0 else if (x == 3) 0x80 else 0xFF
+                image.setRGB(x, y, (alpha shl 24) or ((x * 60) shl 16) or ((y * 100) shl 8) or 0x40)
+            }
+        }
+        image
+    }
+
+    private fun encoded(format: String): ByteArray =
+        ByteArrayOutputStream().also { check(ImageIO.write(sampleImage, format, it)) { "no $format writer" } }.toByteArray()
+
+    private val png by lazy { encoded("png") }
+
+    private val tiff by lazy { encoded("tiff") }
+
+    private fun createFixtureFiles() {
+        val root = File(fixtureFiles)
+        root.deleteRecursively()
+        root.mkdirs()
+        for (file in files) {
+            val path = File(root, file.path).toPath()
+            when (file.kind) {
+                "file" -> Files.write(path, bytes(file.size, file.seed))
+                "png" -> Files.write(path, png)
+                "text" -> Files.write(path, file.target!!.encodeToByteArray())
+                "dir" -> Files.createDirectories(path)
+                "link" -> Files.createSymbolicLink(path, java.nio.file.Path.of(file.target!!))
+            }
+        }
+    }
+
+    private fun fileUrl(name: String) =
+        utf8("public.file-url", "file://" + java.net.URI(null, null, "$fixtureFiles/$name", null).rawPath)
+
+    /** What Finder puts on the pasteboard for each file: its URL, its name as text, its icon. */
+    private fun finder(vararg names: String): List<List<JsonObject>> =
+        names.mapIndexed { index, name ->
+            buildList {
+                add(fileUrl(name))
+                if (index == 0) add(text(names.joinToString("\r")))
+                add(entry("public.tiff", tiff))
+            }
+        }
+
+    private fun fileCases(): List<Pair<String, List<List<JsonObject>>>> =
+        listOf(
+            "file_single" to finder("a.txt"),
+            "file_two" to finder("a.txt", "b c.md"),
+            "file_url_only" to listOf(listOf(fileUrl("a.txt"))),
+            "file_directory" to finder("dir"),
+            "file_directory_and_file" to finder("dir", "a.txt"),
+            "file_images" to finder("one.png", "two.JPG"),
+            "file_image_and_text_file" to finder("one.png", "a.txt"),
+            "file_internet_shortcut" to finder("link.url"),
+            "file_not_a_shortcut" to finder("plain.url"),
+            "file_large_reference" to finder("big.bin"),
+            "file_link_to_directory" to finder("dirLink"),
+            "file_reserved_name" to finder("CON.txt"),
+            "file_missing" to finder("missing.txt"),
+            "image_png" to listOf(listOf(entry("public.png", png))),
+            "image_tiff" to listOf(listOf(entry("public.tiff", tiff))),
+            "image_png_and_tiff" to listOf(listOf(entry("public.png", png), entry("public.tiff", tiff))),
+            "image_html_jpg" to
+                listOf(listOf(html("<img src=\"https://example.com/a/photo.jpg?x=1\">"), entry("public.png", png))),
+            "image_html_jpeg_upper" to
+                listOf(listOf(html("<img src=\"https://example.com/b/Photo.JPEG\">"), entry("public.tiff", tiff))),
+            "image_html_gif" to listOf(listOf(html("<img src=\"https://example.com/c.gif\">"), entry("public.png", png))),
+            "image_html_bmp" to listOf(listOf(html("<img src=\"https://example.com/d.bmp\">"), entry("public.png", png))),
+            "image_html_tiff" to listOf(listOf(html("<img src=\"https://example.com/e.tiff\">"), entry("public.png", png))),
+            "image_html_webp" to listOf(listOf(html("<img src=\"https://example.com/f.webp\">"), entry("public.png", png))),
+            "image_html_heic" to listOf(listOf(html("<img src=\"https://example.com/g.heic\">"), entry("public.png", png))),
+            "image_html_svg" to listOf(listOf(html("<img src=\"https://example.com/h.svg\">"), entry("public.png", png))),
+            "image_html_no_extension" to
+                listOf(listOf(html("<img src=\"https://example.com/pictures/cat\">"), entry("public.png", png))),
+            "image_html_text_extension" to
+                listOf(listOf(html("<img src=\"https://example.com/i/readme.txt\">"), entry("public.png", png))),
+            "image_html_trailing_slash" to
+                listOf(listOf(html("<img src=\"https://example.com/j/k/\">"), entry("public.png", png))),
+            "image_html_illegal_name" to
+                listOf(listOf(html("<img src=\"https://example.com/l/a%3Ab%7Cc.png\">"), entry("public.png", png))),
+            "image_html_relative" to listOf(listOf(html("<img src=\"m/n.png\">"), entry("public.png", png))),
+            "image_html_data_uri" to
+                listOf(listOf(html("<img src=\"data:image/png;base64,AAAA\">"), entry("public.png", png))),
+            "image_html_bad_uri" to listOf(listOf(html("<img src=\"https://exa mple.com/o p.png\">"), entry("public.png", png))),
+            "image_html_no_img" to listOf(listOf(html("<p>caption</p>"), entry("public.png", png))),
+            "image_html_with_text" to
+                listOf(listOf(html("<p>see</p><img src=\"https://example.com/q.png\">"), entry("public.png", png), text("see"))),
+            "image_and_text" to listOf(listOf(entry("public.png", png), text("caption"))),
+            "image_invalid_data" to listOf(listOf(entry("public.png", byteArrayOf(1, 2, 3)))),
+            "image_with_file" to listOf(listOf(fileUrl("a.txt"), entry("public.png", png))),
+        )
+
     /** Each case: a name and the pasteboard items, each a list of (type, data). */
     private fun pasteboardCases(): List<Pair<String, List<List<JsonObject>>>> =
+        textCases() + fileCases()
+
+    private fun textCases(): List<Pair<String, List<List<JsonObject>>>> =
         listOf(
             "text_ascii" to listOf(listOf(text("hello world"))),
             "text_unicode" to listOf(listOf(text("中文 😀 test\nline2"))),
@@ -190,8 +328,15 @@ class ScratchPasteboardFixtureGenTest {
             "url_mailto" to listOf(listOf(utf8("public.url", "mailto:a@example.com"))),
         )
 
-    private fun configManager(): CommonConfigManager {
-        val config = DesktopAppConfig(language = "en")
+    private fun configManager(storage: File): CommonConfigManager {
+        // A 1 MB backup limit, so `big.bin` is kept by reference.
+        val config =
+            DesktopAppConfig(
+                language = "en",
+                maxBackupFileSize = 1,
+                useDefaultStoragePath = false,
+                storagePath = storage.absolutePath,
+            )
         val manager = mockk<CommonConfigManager>(relaxed = true)
         every { manager.getCurrentConfig() } returns config
         return manager
@@ -216,6 +361,35 @@ class ScratchPasteboardFixtureGenTest {
         )
 
     private fun itemJson(item: PasteItem): JsonElement = Json.parseToJsonElement(item.toStoredJson())
+
+    /** The date directory of managed paths, which the Rust test fills in with its own. */
+    private val DATE = "{date}"
+
+    private val today = LocalDate.now().toString()
+
+    private fun masked(element: JsonElement): JsonElement = Json.parseToJsonElement(element.toString().replace(today, DATE))
+
+    /**
+     * Every file left in managed storage once the process plugins ran: its path under the storage
+     * root, size, hash, first bytes, and the image's dimensions when ImageIO reads it.
+     */
+    private fun storedFiles(storage: File): JsonArray =
+        buildJsonArray {
+            storage.walkTopDown().filter { it.isFile }.sortedBy { it.relativeTo(storage).path }.forEach { file ->
+                val bytes = file.readBytes()
+                add(
+                    buildJsonObject {
+                        put("path", file.relativeTo(storage).path.replace(today, DATE))
+                        put("size", bytes.size)
+                        put("hash", getFileUtils().getFileHash(file.toOkioPath()))
+                        put("magic", bytes.take(12).joinToString("") { "%02x".format(it) })
+                        val image = runCatching { ImageIO.read(file) }.getOrNull()
+                        put("width", image?.width)
+                        put("height", image?.height)
+                    },
+                )
+            }
+        }
 
     private fun setPasteboard(
         helper: String,
@@ -242,8 +416,9 @@ class ScratchPasteboardFixtureGenTest {
         setPasteboard(helper, items)
         Thread.sleep(100)
         val contents = Toolkit.getDefaultToolkit().systemClipboard.getContents(null)
-        val configManager = configManager()
-        val userDataPathProvider = mockk<UserDataPathProvider>(relaxed = true)
+        val storage = Files.createTempDirectory("crosspaste-pasteboard-storage").toFile()
+        val configManager = configManager(storage)
+        val userDataPathProvider = UserDataPathProvider(configManager, mockk<PlatformUserDataPathProvider>(relaxed = true))
         val platform = getPlatformUtils().platform
         val pasteDao = mockk<PasteDao>(relaxed = true)
         coEvery { pasteDao.createPasteData(any()) } returns 1L
@@ -262,7 +437,7 @@ class ScratchPasteboardFixtureGenTest {
                     DesktopFilesTypePlugin(appInfo, configManager, platform, userDataPathProvider),
                     DesktopHtmlTypePlugin(platform),
                     DesktopRtfTypePlugin(),
-                    DesktopImageTypePlugin(appInfo, mockk(relaxed = true), platform, userDataPathProvider),
+                    DesktopImageTypePlugin(appInfo, DesktopImageHandler, platform, userDataPathProvider),
                     DesktopTextTypePlugin(),
                     DesktopUrlTypePlugin(platform),
                 ),
@@ -277,14 +452,18 @@ class ScratchPasteboardFixtureGenTest {
             if (items == null) {
                 put("collected", JsonNull)
                 put("released", JsonNull)
+                put("storedFiles", storedFiles(storage))
+                storage.deleteRecursively()
                 return@buildJsonObject
             }
-            put("collected", buildJsonArray { items.forEach { add(itemJson(it)) } })
+            put("collected", buildJsonArray { items.forEach { add(masked(itemJson(it))) } })
             var processed: List<PasteItem> = items
             val coordinate = PasteCoordinate(id = 1L, appInstanceId = appInfo.appInstanceId)
             for (plugin in processPlugins(configManager, userDataPathProvider)) {
                 processed = runCatching { plugin.process(coordinate, processed, source) }.getOrElse { processed }
             }
+            put("storedFiles", storedFiles(storage))
+            storage.deleteRecursively()
             if (processed.isEmpty()) {
                 put("released", JsonNull)
                 return@buildJsonObject
@@ -293,8 +472,8 @@ class ScratchPasteboardFixtureGenTest {
             put(
                 "released",
                 buildJsonObject {
-                    put("pasteAppearItem", first.toStoredJson())
-                    put("pasteCollection", PasteCollection(processed.drop(1)).toStoredJson())
+                    put("pasteAppearItem", first.toStoredJson().replace(today, DATE))
+                    put("pasteCollection", PasteCollection(processed.drop(1)).toStoredJson().replace(today, DATE))
                     put("pasteType", first.getPasteType().type)
                     put("size", processed.sumOf { it.size })
                     put("hash", first.hash)
@@ -396,8 +575,29 @@ class ScratchPasteboardFixtureGenTest {
         val out = System.getenv("CROSSPASTE_PASTEBOARD_FIXTURE_OUT") ?: return
         val helper = System.getenv("CROSSPASTE_PASTEBOARD_HELPER") ?: error("Set CROSSPASTE_PASTEBOARD_HELPER")
         val rtfUtils = getRtfUtils()
+        createFixtureFiles()
         val root =
             buildJsonObject {
+                put("fixtureFiles", fixtureFiles)
+                put(
+                    "files",
+                    buildJsonArray {
+                        files.forEach { file ->
+                            add(
+                                buildJsonObject {
+                                    put("path", file.path)
+                                    put("kind", file.kind)
+                                    if (file.kind == "file") {
+                                        put("size", file.size)
+                                        put("seed", file.seed)
+                                    }
+                                    if (file.kind == "png") put("data", b64(png))
+                                    file.target?.let { put("target", it) }
+                                },
+                            )
+                        }
+                    },
+                )
                 put(
                     "pasteboards",
                     buildJsonArray {

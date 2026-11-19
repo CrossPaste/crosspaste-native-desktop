@@ -1,4 +1,77 @@
 {
+    "fixtureFiles": "/private/tmp/crosspaste-pasteboard-fixture",
+    "files": [
+        {
+            "path": "a.txt",
+            "kind": "file",
+            "size": 12,
+            "seed": 1
+        },
+        {
+            "path": "b c.md",
+            "kind": "file",
+            "size": 30,
+            "seed": 2
+        },
+        {
+            "path": "dir",
+            "kind": "dir"
+        },
+        {
+            "path": "dir/x.bin",
+            "kind": "file",
+            "size": 100,
+            "seed": 3
+        },
+        {
+            "path": "dir/sub",
+            "kind": "dir"
+        },
+        {
+            "path": "dir/sub/y.txt",
+            "kind": "file",
+            "size": 5,
+            "seed": 4
+        },
+        {
+            "path": "one.png",
+            "kind": "png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+        },
+        {
+            "path": "two.JPG",
+            "kind": "file",
+            "size": 64,
+            "seed": 5
+        },
+        {
+            "path": "link.url",
+            "kind": "text",
+            "target": "[InternetShortcut]\r\nURL=https://example.com/shortcut\r\n"
+        },
+        {
+            "path": "plain.url",
+            "kind": "text",
+            "target": "not a shortcut"
+        },
+        {
+            "path": "big.bin",
+            "kind": "file",
+            "size": 1200000,
+            "seed": 6
+        },
+        {
+            "path": "dirLink",
+            "kind": "link",
+            "target": "dir"
+        },
+        {
+            "path": "CON.txt",
+            "kind": "file",
+            "size": 3,
+            "seed": 7
+        }
+    ],
     "pasteboards": [
         {
             "name": "text_ascii",
@@ -33,6 +106,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"4de31d6aad51702c6596448e475340ff\",\"size\":11,\"text\":\"hello world\"}",
                 "pasteCollection": "[]",
@@ -74,6 +148,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"7cfb29132913e9930f20bc5905dbb851\",\"size\":22,\"text\":\"中文 😀 test\\nline2\"}",
                 "pasteCollection": "[]",
@@ -115,6 +190,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"8ec8cf12b17a37bfc36e95493a8ea23a\",\"size\":3,\"text\":\"   \"}",
                 "pasteCollection": "[]",
@@ -156,6 +232,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": null
         },
         {
@@ -191,6 +268,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"35b16b63ecb28943acf6a2ebc49ad0b9\",\"size\":42,\"url\":\"https://crosspaste.com/en/download?x=1#top\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"35b16b63ecb28943acf6a2ebc49ad0b9\\\",\\\"size\\\":42,\\\"text\\\":\\\"https://crosspaste.com/en/download?x=1#top\\\"}\"]",
@@ -232,6 +310,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"6b7461956b9c01e06a0f10c5319c6ad4\",\"size\":24,\"url\":\"https://example.com/path\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"f3baa9fd0386d7f6047af0d0cbabb9a1\\\",\\\"size\\\":28,\\\"text\\\":\\\"  https://example.com/path  \\\"}\"]",
@@ -273,6 +352,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"d7112d7c6e12eca2167e6afdfcf11eed\",\"size\":15,\"text\":\"www.example.com\"}",
                 "pasteCollection": "[]",
@@ -314,6 +394,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"34a3672758b52adda01741bcacfe6c3f\",\"size\":27,\"url\":\"file:///Users/fixture/a.txt\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"34a3672758b52adda01741bcacfe6c3f\\\",\\\"size\\\":27,\\\"text\\\":\\\"file:///Users/fixture/a.txt\\\"}\"]",
@@ -355,6 +436,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"Unicode String\",\"hash\":\"cd53bb71718bfc4e1c2c4fcb64cc02a2\",\"size\":26,\"url\":\"mailto:someone@example.com\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"cd53bb71718bfc4e1c2c4fcb64cc02a2\\\",\\\"size\\\":26,\\\"text\\\":\\\"mailto:someone@example.com\\\"}\"]",
@@ -396,6 +478,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-30720\",\"size\":8,\"color\":-30720}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"afa1b760efb6bdce602bb5b3f5dc89b7\\\",\\\"size\\\":7,\\\"text\\\":\\\"#FF8800\\\"}\"]",
@@ -437,6 +520,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-15982024\",\"size\":8,\"color\":-15982024}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d83d002b9af3e4860d15f1a3bdaa7e07\\\",\\\"size\\\":15,\\\"text\\\":\\\"rgb(12, 34, 56)\\\"}\"]",
@@ -478,6 +562,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":6,\"identifiers\":\"Unicode String\",\"hash\":\"-65536\",\"size\":8,\"color\":-65536}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"7c1ef674f6924b54a0ea676908a7c070\\\",\\\"size\\\":3,\\\"text\\\":\\\"red\\\"}\"]",
@@ -519,6 +604,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"59a84941b7f7a7743e9fd52eed23e1e6\",\"size\":12,\"text\":\"utf16 文本\"}",
                 "pasteCollection": "[]",
@@ -560,6 +646,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"16e0773563c98405ebf27257fa53affe\",\"size\":8,\"text\":\"a�b�\"}",
                 "pasteCollection": "[]",
@@ -607,6 +694,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"066c23c4fad907c7d9739ccb6af21e32\",\"size\":12,\"text\":\"first\\nsecond\"}",
                 "pasteCollection": "[]",
@@ -662,6 +750,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"5d5ea2dbb13d7f91e9f4b4db447feaab\",\"size\":38,\"html\":\"<meta charset='utf-8'><b>Bold</b> text\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"345e63760a371c0def258964d2c78e74\\\",\\\"size\\\":9,\\\"text\\\":\\\"Bold text\\\"}\"]",
@@ -692,6 +781,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"0489fe120c4bcddc9902f8cb3a7cc24d\",\"size\":25,\"html\":\"<p>Hello <i>world</i></p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"28293cdd1a2040adbee459aa19d837d8\\\",\\\"size\\\":11,\\\"text\\\":\\\"Hello world\\\"}\"]",
@@ -747,6 +837,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"b5ecc8b0a0aeabc06649fb5c0271c1b5\",\"size\":46,\"html\":\"<div style=\\\"background-color: #123456\\\">x</div>\",\"extraInfo\":{\"background\":-15584170}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"de3a75d5ce1ccf21431e53780f25137f\\\",\\\"size\\\":1,\\\"text\\\":\\\"x\\\"}\"]",
@@ -777,6 +868,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"ef1cd4d85216a9535236dc73998f61a2\",\"size\":36,\"html\":\"<body bgcolor=\\\"teal\\\"><p>y</p></body>\",\"extraInfo\":{\"background\":-16744320}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"f058e393e72580dfbb2d9d91cf45ae68\\\",\\\"size\\\":1,\\\"text\\\":\\\"y\\\"}\"]",
@@ -807,6 +899,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"803b81befe8063f6abc4d56909cdf1c7\",\"size\":196,\"html\":\"<html>\\n <head>\\n  <meta charset=\\\"UTF-8\\\">\\n  <meta http-equiv=\\\"Content-Type\\\" content=\\\"text/html; charset=UTF-8\\\">\\n </head>\\n <body>\\n  <!--StartFragment-->\\n  <b>ms</b><!--EndFragment-->\\n </body>\\n</html>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"c2c2e3b08d3dffe27afb61a82b8e2348\\\",\\\"size\\\":2,\\\"text\\\":\\\"ms\\\"}\"]",
@@ -837,6 +930,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"758d4755c378678232ba120d217c22be\",\"size\":37,\"html\":\"<img src=\\\"https://example.com/a.png\\\">\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[]",
@@ -892,6 +986,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a775ed54cea0b43bf4eba0886f554619\",\"size\":162,\"rtf\":\"{\\\\rtf1\\\\ansi\\\\ansicpg1252\\\\cocoartf2822\\n{\\\\fonttbl\\\\f0\\\\fswiss\\\\fcharset0 Helvetica;}\\n{\\\\colortbl;\\\\red255\\\\green255\\\\blue255;\\\\red255\\\\green0\\\\blue0;}\\n\\\\f0\\\\fs24 \\\\cf2 Hello RTF}\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d319c2e020b531d89ec6206742f34451\\\",\\\"size\\\":9,\\\"text\\\":\\\"Hello RTF\\\"}\"]",
@@ -922,6 +1017,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a775ed54cea0b43bf4eba0886f554619\",\"size\":162,\"rtf\":\"{\\\\rtf1\\\\ansi\\\\ansicpg1252\\\\cocoartf2822\\n{\\\\fonttbl\\\\f0\\\\fswiss\\\\fcharset0 Helvetica;}\\n{\\\\colortbl;\\\\red255\\\\green255\\\\blue255;\\\\red255\\\\green0\\\\blue0;}\\n\\\\f0\\\\fs24 \\\\cf2 Hello RTF}\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"aad95d225c8667ded43df547112837d1\\\",\\\"size\\\":10,\\\"text\\\":\\\"Hello RTF\\\\n\\\"}\"]",
@@ -977,6 +1073,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"a2abb734f3371ded8a93008e9b1ac44d\",\"size\":96,\"rtf\":\"{\\\\rtf1\\\\ansi{\\\\fonttbl\\\\f0 Helvetica;}{\\\\colortbl;\\\\red255\\\\green255\\\\blue0;}\\\\f0\\\\cb1\\\\highlight1 Marked}\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"11202c181cc6d870d5de135f83a0bda2\\\",\\\"size\\\":6,\\\"text\\\":\\\"Marked\\\"}\"]",
@@ -1046,6 +1143,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"fd8b61f8f026886e16223b2ebfef9799\",\"size\":23,\"html\":\"<p>Hello <b>RTF</b></p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":5,\\\"identifiers\\\":\\\"text/rtf\\\",\\\"hash\\\":\\\"a775ed54cea0b43bf4eba0886f554619\\\",\\\"size\\\":162,\\\"rtf\\\":\\\"{\\\\\\\\rtf1\\\\\\\\ansi\\\\\\\\ansicpg1252\\\\\\\\cocoartf2822\\\\n{\\\\\\\\fonttbl\\\\\\\\f0\\\\\\\\fswiss\\\\\\\\fcharset0 Helvetica;}\\\\n{\\\\\\\\colortbl;\\\\\\\\red255\\\\\\\\green255\\\\\\\\blue255;\\\\\\\\red255\\\\\\\\green0\\\\\\\\blue0;}\\\\n\\\\\\\\f0\\\\\\\\fs24 \\\\\\\\cf2 Hello RTF}\\\",\\\"extraInfo\\\":{\\\"background\\\":0}}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d319c2e020b531d89ec6206742f34451\\\",\\\"size\\\":9,\\\"text\\\":\\\"Hello RTF\\\"}\"]",
@@ -1102,6 +1200,7 @@
                     "url": "https://www.apple.com/"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"029fb126a7ed12442586da8544dc1142\",\"size\":22,\"url\":\"https://www.apple.com/\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"029fb126a7ed12442586da8544dc1142\\\",\\\"size\\\":22,\\\"text\\\":\\\"https://www.apple.com/\\\"}\"]",
@@ -1129,6 +1228,7 @@
                     "url": "https://example.com/only"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"477569657ddd135f9b98619e292233b6\",\"size\":24,\"url\":\"https://example.com/only\"}",
                 "pasteCollection": "[]",
@@ -1181,6 +1281,7 @@
                     "url": "https://example.com/t"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"50ddd668c1f271ff2cc7d2ce449288bc\",\"size\":21,\"url\":\"https://example.com/t\"}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"3dd8924f0422196acf6384f0a5e08a66\\\",\\\"size\\\":13,\\\"text\\\":\\\"Example title\\\"}\"]",
@@ -1200,7 +1301,8 @@
                 ]
             ],
             "collected": null,
-            "released": null
+            "released": null,
+            "storedFiles": []
         },
         {
             "name": "text_and_unknown",
@@ -1239,6 +1341,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"bcba7f7a4354ccc5c1bfc623cae22d72\",\"size\":7,\"text\":\"visible\"}",
                 "pasteCollection": "[]",
@@ -1280,6 +1383,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"990ba2d2db62c2337f8c1a4a89ec1719\",\"size\":8,\"text\":\"a\\r\\nb\\nc\\rd\"}",
                 "pasteCollection": "[]",
@@ -1321,6 +1425,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"e0535a464940716f8b5a6fa220a9d102\",\"size\":6,\"text\":\"﻿bom\"}",
                 "pasteCollection": "[]",
@@ -1362,6 +1467,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"153781faab2aeca1c565de7ff54478ed\",\"size\":3,\"text\":\"a\\u0000b\"}",
                 "pasteCollection": "[]",
@@ -1403,6 +1509,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"2cd9b34f0a14ff961dd8e56dc4dbe6a4\",\"size\":42,\"text\":\"A���B�C�D��E����F�\"}",
                 "pasteCollection": "[]",
@@ -1433,6 +1540,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"0bca369d3ba2d606d56e2cba0aefd509\",\"size\":18,\"html\":\"<p>a</p>\\n<p>b</p>\\r\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"1c0c0fcbdfd3e4fcb97b097534cd675e\\\",\\\"size\\\":4,\\\"text\\\":\\\"a\\\\n\\\\nb\\\"}\"]",
@@ -1463,6 +1571,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"ec9ec01d64915b7294be292b39135fe1\",\"size\":8,\"html\":\"<p>x</p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"de3a75d5ce1ccf21431e53780f25137f\\\",\\\"size\\\":1,\\\"text\\\":\\\"x\\\"}\"]",
@@ -1493,6 +1602,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"476ece8ae0e8d7ea2f93e58573bf3979\",\"size\":13,\"html\":\"﻿<p>bom</p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"ad025c28bd9dc0d15aac16d391297e71\\\",\\\"size\\\":7,\\\"text\\\":\\\"﻿\\\\nbom\\\"}\"]",
@@ -1529,6 +1639,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"5898cb20ab993cbe468c1444882d2393\",\"size\":10,\"html\":\"<p>one</p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"c5fa13a0ca55dc2d363845d5bef7d4b1\\\",\\\"size\\\":3,\\\"text\\\":\\\"one\\\"}\"]",
@@ -1586,6 +1697,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"cd728f2e7228ca4c38ac87b7630e4afe\",\"size\":16,\"html\":\"<p>html item</p>\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"76f56d32cb80884f7784eb8582a7e4f3\\\",\\\"size\\\":10,\\\"text\\\":\\\"plain item\\\"}\"]",
@@ -1638,6 +1750,7 @@
                     "text": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"e5b5a38b54de6e62dd0a13f60a31e0a8\",\"size\":1,\"text\":\"a\"}",
                 "pasteCollection": "[]",
@@ -1668,6 +1781,7 @@
                     }
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":5,\"identifiers\":\"text/rtf\",\"hash\":\"c3c633dc81afaf5327b1b2ecafcebea7\",\"size\":17,\"rtf\":\"{\\\\rtf1 café 中}\",\"extraInfo\":{\"background\":0}}",
                 "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"6bb148d4bba436438337859503806f16\\\",\\\"size\\\":15,\\\"text\\\":\\\"cafÃ© ä¸­\\\\n\\\"}\"]",
@@ -1695,6 +1809,7 @@
                     "url": "https://example.com/a%20b"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"f319f271c76fae664eb47312b51ca08b\",\"size\":25,\"url\":\"https://example.com/a%20b\"}",
                 "pasteCollection": "[]",
@@ -1747,6 +1862,7 @@
                     "url": ""
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":0,\"identifiers\":\"Unicode String\",\"hash\":\"693d9a6561752888bf6daf6bbaef975e\",\"size\":9,\"text\":\"not a url\"}",
                 "pasteCollection": "[]",
@@ -1774,6 +1890,7 @@
                     "url": "https://EXAMPLE.COM/Path"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"133765d90598d782791738263caf45b1\",\"size\":24,\"url\":\"https://EXAMPLE.COM/Path\"}",
                 "pasteCollection": "[]",
@@ -1801,6 +1918,7 @@
                     "url": "file:/tmp/x%20y.txt"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"16154ba3c04fcb6ab61e3aae9778a039\",\"size\":19,\"url\":\"file:/tmp/x%20y.txt\"}",
                 "pasteCollection": "[]",
@@ -1828,12 +1946,2569 @@
                     "url": "mailto:a@example.com"
                 }
             ],
+            "storedFiles": [],
             "released": {
                 "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"7bd03e528f5783e3a7b6fa2f5c602604\",\"size\":20,\"url\":\"mailto:a@example.com\"}",
                 "pasteCollection": "[]",
                 "pasteType": 1,
                 "size": 20,
                 "hash": "7bd03e528f5783e3a7b6fa2f5c602604"
+            }
+        },
+        {
+            "name": "file_single",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YS50eHQ="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "85217592864b2671f756c611ee032b05",
+                    "size": 5,
+                    "text": "a.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "85217592864b2671f756c611ee032b05",
+                    "size": 5,
+                    "text": "a.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "62c58fa63a1fd68d97db7e1789afec40",
+                    "size": 53,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/a.txt"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "6045e468281dbe6e122405ffe6ed5295",
+                    "size": 12,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/a.txt"
+                    ],
+                    "fileInfoTreeMap": {
+                        "a.txt": {
+                            "type": "file",
+                            "size": 12,
+                            "hash": "2bb3daee767db4563205fa101b6f75b9"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/a.txt",
+                    "size": 12,
+                    "hash": "2bb3daee767db4563205fa101b6f75b9",
+                    "magic": "01203f5e7d9cbbdaf9183756",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"6045e468281dbe6e122405ffe6ed5295\",\"size\":12,\"relativePathList\":[\"fixture-app/{date}/1/a.txt\"],\"fileInfoTreeMap\":{\"a.txt\":{\"type\":\"file\",\"size\":12,\"hash\":\"2bb3daee767db4563205fa101b6f75b9\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"62c58fa63a1fd68d97db7e1789afec40\\\",\\\"size\\\":53,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/a.txt\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"85217592864b2671f756c611ee032b05\\\",\\\"size\\\":5,\\\"text\\\":\\\"a.txt\\\"}\"]",
+                "pasteType": 3,
+                "size": 70,
+                "hash": "6045e468281dbe6e122405ffe6ed5295"
+            }
+        },
+        {
+            "name": "file_two",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YS50eHQNYiBjLm1k"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9iJTIwYy5tZA=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "d81f5b3b296e06d125ce0b08dda979c8",
+                    "size": 12,
+                    "text": "a.txt\rb c.md"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "d81f5b3b296e06d125ce0b08dda979c8",
+                    "size": 12,
+                    "text": "a.txt\rb c.md"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "62c58fa63a1fd68d97db7e1789afec40",
+                    "size": 53,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/a.txt"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 2,
+                    "hash": "e682ea4d32ea5c38b144f96a4bd62e1e",
+                    "size": 42,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/a.txt",
+                        "fixture-app/{date}/1/b c.md"
+                    ],
+                    "fileInfoTreeMap": {
+                        "a.txt": {
+                            "type": "file",
+                            "size": 12,
+                            "hash": "2bb3daee767db4563205fa101b6f75b9"
+                        },
+                        "b c.md": {
+                            "type": "file",
+                            "size": 30,
+                            "hash": "e27e26868f2ccd470ae57686b85015fd"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/a.txt",
+                    "size": 12,
+                    "hash": "2bb3daee767db4563205fa101b6f75b9",
+                    "magic": "01203f5e7d9cbbdaf9183756",
+                    "width": null,
+                    "height": null
+                },
+                {
+                    "path": "files/fixture-app/{date}/1/b c.md",
+                    "size": 30,
+                    "hash": "e27e26868f2ccd470ae57686b85015fd",
+                    "magic": "0221405f7e9dbcdbfa193857",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":2,\"hash\":\"e682ea4d32ea5c38b144f96a4bd62e1e\",\"size\":42,\"relativePathList\":[\"fixture-app/{date}/1/a.txt\",\"fixture-app/{date}/1/b c.md\"],\"fileInfoTreeMap\":{\"a.txt\":{\"type\":\"file\",\"size\":12,\"hash\":\"2bb3daee767db4563205fa101b6f75b9\"},\"b c.md\":{\"type\":\"file\",\"size\":30,\"hash\":\"e27e26868f2ccd470ae57686b85015fd\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"62c58fa63a1fd68d97db7e1789afec40\\\",\\\"size\\\":53,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/a.txt\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"d81f5b3b296e06d125ce0b08dda979c8\\\",\\\"size\\\":12,\\\"text\\\":\\\"a.txt\\\\rb c.md\\\"}\"]",
+                "pasteType": 3,
+                "size": 107,
+                "hash": "e682ea4d32ea5c38b144f96a4bd62e1e"
+            }
+        },
+        {
+            "name": "file_url_only",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "62c58fa63a1fd68d97db7e1789afec40",
+                    "size": 53,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/a.txt"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "6045e468281dbe6e122405ffe6ed5295",
+                    "size": 12,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/a.txt"
+                    ],
+                    "fileInfoTreeMap": {
+                        "a.txt": {
+                            "type": "file",
+                            "size": 12,
+                            "hash": "2bb3daee767db4563205fa101b6f75b9"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/a.txt",
+                    "size": 12,
+                    "hash": "2bb3daee767db4563205fa101b6f75b9",
+                    "magic": "01203f5e7d9cbbdaf9183756",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"6045e468281dbe6e122405ffe6ed5295\",\"size\":12,\"relativePathList\":[\"fixture-app/{date}/1/a.txt\"],\"fileInfoTreeMap\":{\"a.txt\":{\"type\":\"file\",\"size\":12,\"hash\":\"2bb3daee767db4563205fa101b6f75b9\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"62c58fa63a1fd68d97db7e1789afec40\\\",\\\"size\\\":53,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/a.txt\\\"}\"]",
+                "pasteType": 3,
+                "size": 65,
+                "hash": "6045e468281dbe6e122405ffe6ed5295"
+            }
+        },
+        {
+            "name": "file_directory",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9kaXI="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ZGly"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "cf4b4bc758a92d282b18fdaa51d0a8ef",
+                    "size": 3,
+                    "text": "dir"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "cf4b4bc758a92d282b18fdaa51d0a8ef",
+                    "size": 3,
+                    "text": "dir"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "4c9ba7c1e43492ff4186964050ee6148",
+                    "size": 51,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/dir"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 2,
+                    "hash": "944ec4751bd6ff3e6aa5e498c05b7f43",
+                    "size": 105,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/dir"
+                    ],
+                    "fileInfoTreeMap": {
+                        "dir": {
+                            "type": "dir",
+                            "tree": {
+                                "sub": {
+                                    "type": "dir",
+                                    "tree": {
+                                        "y.txt": {
+                                            "type": "file",
+                                            "size": 5,
+                                            "hash": "ae7a4a2253a947e3e2c58ace9ca3db3f"
+                                        }
+                                    },
+                                    "size": 5,
+                                    "hash": "566ff7867d55eb920675d9ac882f1941"
+                                },
+                                "x.bin": {
+                                    "type": "file",
+                                    "size": 100,
+                                    "hash": "65f3e27efc23debcbec01b503f92ea5c"
+                                }
+                            },
+                            "size": 105,
+                            "hash": "d2689ec07b534b7ae5959e3d3dc403e1"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/dir/sub/y.txt",
+                    "size": 5,
+                    "hash": "ae7a4a2253a947e3e2c58ace9ca3db3f",
+                    "magic": "0423426180",
+                    "width": null,
+                    "height": null
+                },
+                {
+                    "path": "files/fixture-app/{date}/1/dir/x.bin",
+                    "size": 100,
+                    "hash": "65f3e27efc23debcbec01b503f92ea5c",
+                    "magic": "032241607f9ebddcfb1a3958",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":2,\"hash\":\"944ec4751bd6ff3e6aa5e498c05b7f43\",\"size\":105,\"relativePathList\":[\"fixture-app/{date}/1/dir\"],\"fileInfoTreeMap\":{\"dir\":{\"type\":\"dir\",\"tree\":{\"sub\":{\"type\":\"dir\",\"tree\":{\"y.txt\":{\"type\":\"file\",\"size\":5,\"hash\":\"ae7a4a2253a947e3e2c58ace9ca3db3f\"}},\"size\":5,\"hash\":\"566ff7867d55eb920675d9ac882f1941\"},\"x.bin\":{\"type\":\"file\",\"size\":100,\"hash\":\"65f3e27efc23debcbec01b503f92ea5c\"}},\"size\":105,\"hash\":\"d2689ec07b534b7ae5959e3d3dc403e1\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"4c9ba7c1e43492ff4186964050ee6148\\\",\\\"size\\\":51,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/dir\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"cf4b4bc758a92d282b18fdaa51d0a8ef\\\",\\\"size\\\":3,\\\"text\\\":\\\"dir\\\"}\"]",
+                "pasteType": 3,
+                "size": 159,
+                "hash": "944ec4751bd6ff3e6aa5e498c05b7f43"
+            }
+        },
+        {
+            "name": "file_directory_and_file",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9kaXI="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ZGlyDWEudHh0"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "320e22f566fd00849bcaf286d6d77fa3",
+                    "size": 9,
+                    "text": "dir\ra.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "320e22f566fd00849bcaf286d6d77fa3",
+                    "size": 9,
+                    "text": "dir\ra.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "4c9ba7c1e43492ff4186964050ee6148",
+                    "size": 51,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/dir"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 3,
+                    "hash": "bfc42f4b1816dedb39d9c8a750d779d1",
+                    "size": 117,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/dir",
+                        "fixture-app/{date}/1/a.txt"
+                    ],
+                    "fileInfoTreeMap": {
+                        "dir": {
+                            "type": "dir",
+                            "tree": {
+                                "sub": {
+                                    "type": "dir",
+                                    "tree": {
+                                        "y.txt": {
+                                            "type": "file",
+                                            "size": 5,
+                                            "hash": "ae7a4a2253a947e3e2c58ace9ca3db3f"
+                                        }
+                                    },
+                                    "size": 5,
+                                    "hash": "566ff7867d55eb920675d9ac882f1941"
+                                },
+                                "x.bin": {
+                                    "type": "file",
+                                    "size": 100,
+                                    "hash": "65f3e27efc23debcbec01b503f92ea5c"
+                                }
+                            },
+                            "size": 105,
+                            "hash": "d2689ec07b534b7ae5959e3d3dc403e1"
+                        },
+                        "a.txt": {
+                            "type": "file",
+                            "size": 12,
+                            "hash": "2bb3daee767db4563205fa101b6f75b9"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/a.txt",
+                    "size": 12,
+                    "hash": "2bb3daee767db4563205fa101b6f75b9",
+                    "magic": "01203f5e7d9cbbdaf9183756",
+                    "width": null,
+                    "height": null
+                },
+                {
+                    "path": "files/fixture-app/{date}/1/dir/sub/y.txt",
+                    "size": 5,
+                    "hash": "ae7a4a2253a947e3e2c58ace9ca3db3f",
+                    "magic": "0423426180",
+                    "width": null,
+                    "height": null
+                },
+                {
+                    "path": "files/fixture-app/{date}/1/dir/x.bin",
+                    "size": 100,
+                    "hash": "65f3e27efc23debcbec01b503f92ea5c",
+                    "magic": "032241607f9ebddcfb1a3958",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":3,\"hash\":\"bfc42f4b1816dedb39d9c8a750d779d1\",\"size\":117,\"relativePathList\":[\"fixture-app/{date}/1/dir\",\"fixture-app/{date}/1/a.txt\"],\"fileInfoTreeMap\":{\"dir\":{\"type\":\"dir\",\"tree\":{\"sub\":{\"type\":\"dir\",\"tree\":{\"y.txt\":{\"type\":\"file\",\"size\":5,\"hash\":\"ae7a4a2253a947e3e2c58ace9ca3db3f\"}},\"size\":5,\"hash\":\"566ff7867d55eb920675d9ac882f1941\"},\"x.bin\":{\"type\":\"file\",\"size\":100,\"hash\":\"65f3e27efc23debcbec01b503f92ea5c\"}},\"size\":105,\"hash\":\"d2689ec07b534b7ae5959e3d3dc403e1\"},\"a.txt\":{\"type\":\"file\",\"size\":12,\"hash\":\"2bb3daee767db4563205fa101b6f75b9\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"4c9ba7c1e43492ff4186964050ee6148\\\",\\\"size\\\":51,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/dir\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"320e22f566fd00849bcaf286d6d77fa3\\\",\\\"size\\\":9,\\\"text\\\":\\\"dir\\\\ra.txt\\\"}\"]",
+                "pasteType": 3,
+                "size": 177,
+                "hash": "bfc42f4b1816dedb39d9c8a750d779d1"
+            }
+        },
+        {
+            "name": "file_images",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9vbmUucG5n"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "b25lLnBuZw10d28uSlBH"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS90d28uSlBH"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "6805c3c4397e7200a9e39bbf58c4075f",
+                    "size": 15,
+                    "text": "one.png\rtwo.JPG"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "6805c3c4397e7200a9e39bbf58c4075f",
+                    "size": 15,
+                    "text": "one.png\rtwo.JPG"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "93e4967fb2e1bf38d4b339b1d656af33",
+                    "size": 55,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/one.png"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "cb63a8d031d4202e842f7cdd1038342f",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/one.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "one.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "caaf1de4b644ff7e0c9c273c953973cf"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/one.png",
+                    "size": 104,
+                    "hash": "caaf1de4b644ff7e0c9c273c953973cf",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"cb63a8d031d4202e842f7cdd1038342f\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/one.png\"],\"fileInfoTreeMap\":{\"one.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"caaf1de4b644ff7e0c9c273c953973cf\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"93e4967fb2e1bf38d4b339b1d656af33\\\",\\\"size\\\":55,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/one.png\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"6805c3c4397e7200a9e39bbf58c4075f\\\",\\\"size\\\":15,\\\"text\\\":\\\"one.png\\\\rtwo.JPG\\\"}\"]",
+                "pasteType": 4,
+                "size": 174,
+                "hash": "cb63a8d031d4202e842f7cdd1038342f"
+            }
+        },
+        {
+            "name": "file_image_and_text_file",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9vbmUucG5n"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "b25lLnBuZw1hLnR4dA=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ],
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "c4569be323f138e2f42f7423813d7de4",
+                    "size": 13,
+                    "text": "one.png\ra.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "c4569be323f138e2f42f7423813d7de4",
+                    "size": 13,
+                    "text": "one.png\ra.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "93e4967fb2e1bf38d4b339b1d656af33",
+                    "size": 55,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/one.png"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "cb63a8d031d4202e842f7cdd1038342f",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/one.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "one.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "caaf1de4b644ff7e0c9c273c953973cf"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/one.png",
+                    "size": 104,
+                    "hash": "caaf1de4b644ff7e0c9c273c953973cf",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"cb63a8d031d4202e842f7cdd1038342f\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/one.png\"],\"fileInfoTreeMap\":{\"one.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"caaf1de4b644ff7e0c9c273c953973cf\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"93e4967fb2e1bf38d4b339b1d656af33\\\",\\\"size\\\":55,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/one.png\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"c4569be323f138e2f42f7423813d7de4\\\",\\\"size\\\":13,\\\"text\\\":\\\"one.png\\\\ra.txt\\\"}\"]",
+                "pasteType": 4,
+                "size": 172,
+                "hash": "cb63a8d031d4202e842f7cdd1038342f"
+            }
+        },
+        {
+            "name": "file_internet_shortcut",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9saW5rLnVybA=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "bGluay51cmw="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "c9b1cdd1f25fcb6dccacaca5b5f8b86e",
+                    "size": 8,
+                    "text": "link.url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "c9b1cdd1f25fcb6dccacaca5b5f8b86e",
+                    "size": 8,
+                    "text": "link.url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "52a924a403deb0a1f256d3f5161ecd51",
+                    "size": 56,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/link.url"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "9e7e525338cc79d5c6da3dd5ff15d594",
+                    "size": 54,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/link.url"
+                    ],
+                    "fileInfoTreeMap": {
+                        "link.url": {
+                            "type": "file",
+                            "size": 54,
+                            "hash": "5bded6bbceb65fa1a63e585fc8ef3a6b"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"52a924a403deb0a1f256d3f5161ecd51\",\"size\":56,\"url\":\"file:/private/tmp/crosspaste-pasteboard-fixture/link.url\"}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-file-list\\\",\\\"hash\\\":\\\"6bc2946cb68efbfd68ea60773c555a3f\\\",\\\"size\\\":28,\\\"url\\\":\\\"https://example.com/shortcut\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"c9b1cdd1f25fcb6dccacaca5b5f8b86e\\\",\\\"size\\\":8,\\\"text\\\":\\\"link.url\\\"}\"]",
+                "pasteType": 1,
+                "size": 92,
+                "hash": "52a924a403deb0a1f256d3f5161ecd51"
+            }
+        },
+        {
+            "name": "file_not_a_shortcut",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9wbGFpbi51cmw="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "cGxhaW4udXJs"
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "3bc19ae47011236aebe196399e147aab",
+                    "size": 9,
+                    "text": "plain.url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "3bc19ae47011236aebe196399e147aab",
+                    "size": 9,
+                    "text": "plain.url"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "09e2a21ccdc8ae0a705310752e119919",
+                    "size": 57,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/plain.url"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "312f7bb83a7a31e3c25c5d659606cecb",
+                    "size": 14,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/plain.url"
+                    ],
+                    "fileInfoTreeMap": {
+                        "plain.url": {
+                            "type": "file",
+                            "size": 14,
+                            "hash": "da3352a343c6e4a566983b9a429256aa"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/plain.url",
+                    "size": 14,
+                    "hash": "da3352a343c6e4a566983b9a429256aa",
+                    "magic": "6e6f7420612073686f727463",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"312f7bb83a7a31e3c25c5d659606cecb\",\"size\":14,\"relativePathList\":[\"fixture-app/{date}/1/plain.url\"],\"fileInfoTreeMap\":{\"plain.url\":{\"type\":\"file\",\"size\":14,\"hash\":\"da3352a343c6e4a566983b9a429256aa\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"09e2a21ccdc8ae0a705310752e119919\\\",\\\"size\\\":57,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/plain.url\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"3bc19ae47011236aebe196399e147aab\\\",\\\"size\\\":9,\\\"text\\\":\\\"plain.url\\\"}\"]",
+                "pasteType": 3,
+                "size": 80,
+                "hash": "312f7bb83a7a31e3c25c5d659606cecb"
+            }
+        },
+        {
+            "name": "file_large_reference",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9iaWcuYmlu"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "YmlnLmJpbg=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "73a57eb0d35ce284a6604be4ae99a228",
+                    "size": 7,
+                    "text": "big.bin"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "73a57eb0d35ce284a6604be4ae99a228",
+                    "size": 7,
+                    "text": "big.bin"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "3cf0d752140b5294bea0946f8b6509cd",
+                    "size": 55,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/big.bin"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "5f09cfc113e7947c426377917f894a43",
+                    "size": 1200000,
+                    "basePath": "/private/tmp/crosspaste-pasteboard-fixture",
+                    "relativePathList": [
+                        "big.bin"
+                    ],
+                    "fileInfoTreeMap": {
+                        "big.bin": {
+                            "type": "file",
+                            "size": 1200000,
+                            "hash": "800bbde2651fe606b1bcedf546c52f3c"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"5f09cfc113e7947c426377917f894a43\",\"size\":1200000,\"basePath\":\"/private/tmp/crosspaste-pasteboard-fixture\",\"relativePathList\":[\"big.bin\"],\"fileInfoTreeMap\":{\"big.bin\":{\"type\":\"file\",\"size\":1200000,\"hash\":\"800bbde2651fe606b1bcedf546c52f3c\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"3cf0d752140b5294bea0946f8b6509cd\\\",\\\"size\\\":55,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/big.bin\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"73a57eb0d35ce284a6604be4ae99a228\\\",\\\"size\\\":7,\\\"text\\\":\\\"big.bin\\\"}\"]",
+                "pasteType": 3,
+                "size": 1200062,
+                "hash": "5f09cfc113e7947c426377917f894a43"
+            }
+        },
+        {
+            "name": "file_link_to_directory",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9kaXJMaW5r"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "ZGlyTGluaw=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "634c5df770775603686ce6f120ac9ab3",
+                    "size": 7,
+                    "text": "dirLink"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "634c5df770775603686ce6f120ac9ab3",
+                    "size": 7,
+                    "text": "dirLink"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "18fb97968e34cdbf2151dbd63dbb1a6f",
+                    "size": 55,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/dirLink"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [],
+            "released": {
+                "pasteAppearItem": "{\"type\":1,\"identifiers\":\"application/x-java-url\",\"hash\":\"18fb97968e34cdbf2151dbd63dbb1a6f\",\"size\":55,\"url\":\"file:/private/tmp/crosspaste-pasteboard-fixture/dirLink\"}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"634c5df770775603686ce6f120ac9ab3\\\",\\\"size\\\":7,\\\"text\\\":\\\"dirLink\\\"}\"]",
+                "pasteType": 1,
+                "size": 62,
+                "hash": "18fb97968e34cdbf2151dbd63dbb1a6f"
+            }
+        },
+        {
+            "name": "file_reserved_name",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9DT04udHh0"
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "Q09OLnR4dA=="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "705e128c8119b85e788d259bf65bc6e9",
+                    "size": 7,
+                    "text": "CON.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "705e128c8119b85e788d259bf65bc6e9",
+                    "size": 7,
+                    "text": "CON.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "22afa0d0ff6f5b1a37bda182a10ab8d8",
+                    "size": 55,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/CON.txt"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "396ba91595c6194efde4b5801195659d",
+                    "size": 3,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/CON_.txt"
+                    ],
+                    "fileInfoTreeMap": {
+                        "CON_.txt": {
+                            "type": "file",
+                            "size": 3,
+                            "hash": "c688a6b8985f740f0c85505868d0c6e3"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/CON_.txt",
+                    "size": 3,
+                    "hash": "c688a6b8985f740f0c85505868d0c6e3",
+                    "magic": "072645",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"396ba91595c6194efde4b5801195659d\",\"size\":3,\"relativePathList\":[\"fixture-app/{date}/1/CON_.txt\"],\"fileInfoTreeMap\":{\"CON_.txt\":{\"type\":\"file\",\"size\":3,\"hash\":\"c688a6b8985f740f0c85505868d0c6e3\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"22afa0d0ff6f5b1a37bda182a10ab8d8\\\",\\\"size\\\":55,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/CON.txt\\\"}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"705e128c8119b85e788d259bf65bc6e9\\\",\\\"size\\\":7,\\\"text\\\":\\\"CON.txt\\\"}\"]",
+                "pasteType": 3,
+                "size": 65,
+                "hash": "396ba91595c6194efde4b5801195659d"
+            }
+        },
+        {
+            "name": "file_missing",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9taXNzaW5nLnR4dA=="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "bWlzc2luZy50eHQ="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "849f5ca57cd71bfef4eef40c155274e9",
+                    "size": 11,
+                    "text": "missing.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "849f5ca57cd71bfef4eef40c155274e9",
+                    "size": 11,
+                    "text": "missing.txt"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "bd94767e828624c3c70921666d39d13e",
+                    "size": 11506,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/8788219b-de19-497b-a80d-285741ae1d61.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "8788219b-de19-497b-a80d-285741ae1d61.png": {
+                            "type": "file",
+                            "size": 11506,
+                            "hash": "00a5c3e008aff56afb2733fc22ba0d99"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/8788219b-de19-497b-a80d-285741ae1d61.png",
+                    "size": 11506,
+                    "hash": "00a5c3e008aff56afb2733fc22ba0d99",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 288,
+                    "height": 216
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"bd94767e828624c3c70921666d39d13e\",\"size\":11506,\"relativePathList\":[\"fixture-app/{date}/1/8788219b-de19-497b-a80d-285741ae1d61.png\"],\"fileInfoTreeMap\":{\"8788219b-de19-497b-a80d-285741ae1d61.png\":{\"type\":\"file\",\"size\":11506,\"hash\":\"00a5c3e008aff56afb2733fc22ba0d99\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"849f5ca57cd71bfef4eef40c155274e9\\\",\\\"size\\\":11,\\\"text\\\":\\\"missing.txt\\\"}\"]",
+                "pasteType": 4,
+                "size": 11517,
+                "hash": "bd94767e828624c3c70921666d39d13e"
+            }
+        },
+        {
+            "name": "image_png",
+            "items": [
+                [
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/921b2b5a-5139-4900-acc5-d1c1bfe01bd3.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "921b2b5a-5139-4900-acc5-d1c1bfe01bd3.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/921b2b5a-5139-4900-acc5-d1c1bfe01bd3.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/921b2b5a-5139-4900-acc5-d1c1bfe01bd3.png\"],\"fileInfoTreeMap\":{\"921b2b5a-5139-4900-acc5-d1c1bfe01bd3.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_tiff",
+            "items": [
+                [
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "bd94767e828624c3c70921666d39d13e",
+                    "size": 11506,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/cbbc1f19-aa7a-4be7-88bd-5c4b8551fbe4.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "cbbc1f19-aa7a-4be7-88bd-5c4b8551fbe4.png": {
+                            "type": "file",
+                            "size": 11506,
+                            "hash": "00a5c3e008aff56afb2733fc22ba0d99"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/cbbc1f19-aa7a-4be7-88bd-5c4b8551fbe4.png",
+                    "size": 11506,
+                    "hash": "00a5c3e008aff56afb2733fc22ba0d99",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 288,
+                    "height": 216
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"bd94767e828624c3c70921666d39d13e\",\"size\":11506,\"relativePathList\":[\"fixture-app/{date}/1/cbbc1f19-aa7a-4be7-88bd-5c4b8551fbe4.png\"],\"fileInfoTreeMap\":{\"cbbc1f19-aa7a-4be7-88bd-5c4b8551fbe4.png\":{\"type\":\"file\",\"size\":11506,\"hash\":\"00a5c3e008aff56afb2733fc22ba0d99\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 11506,
+                "hash": "bd94767e828624c3c70921666d39d13e"
+            }
+        },
+        {
+            "name": "image_png_and_tiff",
+            "items": [
+                [
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/5b4d3384-d2ea-464e-bf28-cf498a800b52.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "5b4d3384-d2ea-464e-bf28-cf498a800b52.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/5b4d3384-d2ea-464e-bf28-cf498a800b52.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/5b4d3384-d2ea-464e-bf28-cf498a800b52.png\"],\"fileInfoTreeMap\":{\"5b4d3384-d2ea-464e-bf28-cf498a800b52.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_jpg",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vYS9waG90by5qcGc/eD0xIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "6b0da32c0c3414221e3986a5341dffd7",
+                    "size": 47,
+                    "html": "<img src=\"https://example.com/a/photo.jpg?x=1\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "7f33f4e8b42b3a11a82419914623d7b8",
+                    "size": 660,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/photo.jpg"
+                    ],
+                    "fileInfoTreeMap": {
+                        "photo.jpg": {
+                            "type": "file",
+                            "size": 660,
+                            "hash": "63cbb3e932010ef45b3455f9372b1cdb"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/photo.jpg",
+                    "size": 660,
+                    "hash": "63cbb3e932010ef45b3455f9372b1cdb",
+                    "magic": "ffd8ffe000104a4649460001",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"7f33f4e8b42b3a11a82419914623d7b8\",\"size\":660,\"relativePathList\":[\"fixture-app/{date}/1/photo.jpg\"],\"fileInfoTreeMap\":{\"photo.jpg\":{\"type\":\"file\",\"size\":660,\"hash\":\"63cbb3e932010ef45b3455f9372b1cdb\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 660,
+                "hash": "7f33f4e8b42b3a11a82419914623d7b8"
+            }
+        },
+        {
+            "name": "image_html_jpeg_upper",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vYi9QaG90by5KUEVHIj4="
+                    },
+                    {
+                        "type": "public.tiff",
+                        "data": "TU0AKgAAAAgADQEAAAMAAAABAAQAAAEBAAMAAAABAAMAAAECAAMAAAAEAAAArAEDAAMAAAABAAEAAAEGAAMAAAABAAIAAAERAAQAAAABAAAAxAEVAAMAAAABAAQAAAEWAAMAAAABAAMAAAEXAAQAAAABAAAAMAEaAAUAAAABAAAAtAEbAAUAAAABAAAAvAEoAAMAAAABAAEAAAFSAAMAAAABAAIAAAAAAAAAAAAIAAgACAAIAAAAAQAAAAEAAAABAAAAAQAAQAA8AED/eABA/7QAQIAAZED/PGRA/3hkQP+0ZECAAMhA/zzIQP94yED/tMhAgA=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "9fc055b25a5c3ad50d2e46d2baf9bcf6",
+                    "size": 44,
+                    "html": "<img src=\"https://example.com/b/Photo.JPEG\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "272fdc0d1ed187857061a559c729f210",
+                    "size": 4295,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/Photo.JPEG"
+                    ],
+                    "fileInfoTreeMap": {
+                        "Photo.JPEG": {
+                            "type": "file",
+                            "size": 4295,
+                            "hash": "5800c6c43a1f1f83bc76989cf528eacc"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/Photo.JPEG",
+                    "size": 4295,
+                    "hash": "5800c6c43a1f1f83bc76989cf528eacc",
+                    "magic": "ffd8ffe000104a4649460001",
+                    "width": 288,
+                    "height": 216
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"272fdc0d1ed187857061a559c729f210\",\"size\":4295,\"relativePathList\":[\"fixture-app/{date}/1/Photo.JPEG\"],\"fileInfoTreeMap\":{\"Photo.JPEG\":{\"type\":\"file\",\"size\":4295,\"hash\":\"5800c6c43a1f1f83bc76989cf528eacc\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 4295,
+                "hash": "272fdc0d1ed187857061a559c729f210"
+            }
+        },
+        {
+            "name": "image_html_gif",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vYy5naWYiPg=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "0e4dcbc3141c3e9adad18bacda4a83bc",
+                    "size": 37,
+                    "html": "<img src=\"https://example.com/c.gif\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "6c21c281e07dde4f60f6ae4dd6bad912",
+                    "size": 99,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/c.gif"
+                    ],
+                    "fileInfoTreeMap": {
+                        "c.gif": {
+                            "type": "file",
+                            "size": 99,
+                            "hash": "d7296e4ad771df71fb5412324c845bcf"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/c.gif",
+                    "size": 99,
+                    "hash": "d7296e4ad771df71fb5412324c845bcf",
+                    "magic": "47494638396104000300f300",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"6c21c281e07dde4f60f6ae4dd6bad912\",\"size\":99,\"relativePathList\":[\"fixture-app/{date}/1/c.gif\"],\"fileInfoTreeMap\":{\"c.gif\":{\"type\":\"file\",\"size\":99,\"hash\":\"d7296e4ad771df71fb5412324c845bcf\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 99,
+                "hash": "6c21c281e07dde4f60f6ae4dd6bad912"
+            }
+        },
+        {
+            "name": "image_html_bmp",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vZC5ibXAiPg=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "7be314e70cfc6a7a4ec4ba68c3c30be7",
+                    "size": 37,
+                    "html": "<img src=\"https://example.com/d.bmp\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "33142f9932bf811515eb2d560495fd8b",
+                    "size": 90,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/d.bmp"
+                    ],
+                    "fileInfoTreeMap": {
+                        "d.bmp": {
+                            "type": "file",
+                            "size": 90,
+                            "hash": "17e2d5d2b9677c4ee7679110a993fce9"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/d.bmp",
+                    "size": 90,
+                    "hash": "17e2d5d2b9677c4ee7679110a993fce9",
+                    "magic": "424d5a000000000000003600",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"33142f9932bf811515eb2d560495fd8b\",\"size\":90,\"relativePathList\":[\"fixture-app/{date}/1/d.bmp\"],\"fileInfoTreeMap\":{\"d.bmp\":{\"type\":\"file\",\"size\":90,\"hash\":\"17e2d5d2b9677c4ee7679110a993fce9\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 90,
+                "hash": "33142f9932bf811515eb2d560495fd8b"
+            }
+        },
+        {
+            "name": "image_html_tiff",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vZS50aWZmIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "6fac187beacbe9f98706a40348167257",
+                    "size": 38,
+                    "html": "<img src=\"https://example.com/e.tiff\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "60d13bb9dc92ba7814b38211b92631a4",
+                    "size": 244,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/e.tiff"
+                    ],
+                    "fileInfoTreeMap": {
+                        "e.tiff": {
+                            "type": "file",
+                            "size": 244,
+                            "hash": "8d2b5c8671670225c90d5bac6584b65c"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/e.tiff",
+                    "size": 244,
+                    "hash": "8d2b5c8671670225c90d5bac6584b65c",
+                    "magic": "4d4d002a00000008000d0100",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"60d13bb9dc92ba7814b38211b92631a4\",\"size\":244,\"relativePathList\":[\"fixture-app/{date}/1/e.tiff\"],\"fileInfoTreeMap\":{\"e.tiff\":{\"type\":\"file\",\"size\":244,\"hash\":\"8d2b5c8671670225c90d5bac6584b65c\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 244,
+                "hash": "60d13bb9dc92ba7814b38211b92631a4"
+            }
+        },
+        {
+            "name": "image_html_webp",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vZi53ZWJwIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "ec859bac45d327771d1853d8545ce203",
+                    "size": 38,
+                    "html": "<img src=\"https://example.com/f.webp\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "e21b79cf5afa4a4a0222610ca222df49",
+                    "size": 142,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/f.webp"
+                    ],
+                    "fileInfoTreeMap": {
+                        "f.webp": {
+                            "type": "file",
+                            "size": 142,
+                            "hash": "009fcd44b9e3e9867b0f63ab2f2fbe5c"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/f.webp",
+                    "size": 142,
+                    "hash": "009fcd44b9e3e9867b0f63ab2f2fbe5c",
+                    "magic": "524946468600000057454250",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"e21b79cf5afa4a4a0222610ca222df49\",\"size\":142,\"relativePathList\":[\"fixture-app/{date}/1/f.webp\"],\"fileInfoTreeMap\":{\"f.webp\":{\"type\":\"file\",\"size\":142,\"hash\":\"009fcd44b9e3e9867b0f63ab2f2fbe5c\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 142,
+                "hash": "e21b79cf5afa4a4a0222610ca222df49"
+            }
+        },
+        {
+            "name": "image_html_heic",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vZy5oZWljIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "b3fec5b49276247af46700495d28bab5",
+                    "size": 38,
+                    "html": "<img src=\"https://example.com/g.heic\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"b3fec5b49276247af46700495d28bab5\",\"size\":38,\"html\":\"<img src=\\\"https://example.com/g.heic\\\">\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[]",
+                "pasteType": 2,
+                "size": 38,
+                "hash": "b3fec5b49276247af46700495d28bab5"
+            }
+        },
+        {
+            "name": "image_html_svg",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vaC5zdmciPg=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "4d03b9c31624da72f6eb0a6d75b34c82",
+                    "size": 37,
+                    "html": "<img src=\"https://example.com/h.svg\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"4d03b9c31624da72f6eb0a6d75b34c82\",\"size\":37,\"html\":\"<img src=\\\"https://example.com/h.svg\\\">\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[]",
+                "pasteType": 2,
+                "size": 37,
+                "hash": "4d03b9c31624da72f6eb0a6d75b34c82"
+            }
+        },
+        {
+            "name": "image_html_no_extension",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vcGljdHVyZXMvY2F0Ij4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "0d8034bbbe99be6fe800b832fd33775d",
+                    "size": 44,
+                    "html": "<img src=\"https://example.com/pictures/cat\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/cat.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "cat.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/cat.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/cat.png\"],\"fileInfoTreeMap\":{\"cat.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_text_extension",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vaS9yZWFkbWUudHh0Ij4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "8cb1c636a7c72e1660e7119a519385b6",
+                    "size": 44,
+                    "html": "<img src=\"https://example.com/i/readme.txt\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/readme.txt.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "readme.txt.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/readme.txt.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/readme.txt.png\"],\"fileInfoTreeMap\":{\"readme.txt.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_trailing_slash",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vai9rLyI+"
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "447f3fda653c568762373a5d1d3d0ace",
+                    "size": 36,
+                    "html": "<img src=\"https://example.com/j/k/\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/k.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "k.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/k.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/k.png\"],\"fileInfoTreeMap\":{\"k.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_illegal_name",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhbXBsZS5jb20vbC9hJTNBYiU3Q2MucG5nIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "0aa106d4f8ad50817035dd5687e71228",
+                    "size": 47,
+                    "html": "<img src=\"https://example.com/l/a%3Ab%7Cc.png\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/a_b_c.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "a_b_c.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/a_b_c.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/a_b_c.png\"],\"fileInfoTreeMap\":{\"a_b_c.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_relative",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Im0vbi5wbmciPg=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "f89f8f744fac7d786780c227b6643cef",
+                    "size": 19,
+                    "html": "<img src=\"m/n.png\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/n.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "n.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/n.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/n.png\"],\"fileInfoTreeMap\":{\"n.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_data_uri",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9ImRhdGE6aW1hZ2UvcG5nO2Jhc2U2NCxBQUFBIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "7c0900676024b1f2d7bd2fcea3b91e93",
+                    "size": 38,
+                    "html": "<img src=\"data:image/png;base64,AAAA\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/03a01041-1d23-4e72-86c5-1713990ce577.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "03a01041-1d23-4e72-86c5-1713990ce577.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/03a01041-1d23-4e72-86c5-1713990ce577.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/03a01041-1d23-4e72-86c5-1713990ce577.png\"],\"fileInfoTreeMap\":{\"03a01041-1d23-4e72-86c5-1713990ce577.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_bad_uri",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PGltZyBzcmM9Imh0dHBzOi8vZXhhIG1wbGUuY29tL28gcC5wbmciPg=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "dd5a77c2c9c00bc810861f8e229a503a",
+                    "size": 40,
+                    "html": "<img src=\"https://exa mple.com/o p.png\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/552bcec6-caa7-4cc6-b6f9-f6ed09e54358.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "552bcec6-caa7-4cc6-b6f9-f6ed09e54358.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/552bcec6-caa7-4cc6-b6f9-f6ed09e54358.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/552bcec6-caa7-4cc6-b6f9-f6ed09e54358.png\"],\"fileInfoTreeMap\":{\"552bcec6-caa7-4cc6-b6f9-f6ed09e54358.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[]",
+                "pasteType": 4,
+                "size": 104,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_html_no_img",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+Y2FwdGlvbjwvcD4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "42dacad26635a143c82688fd84131e51",
+                    "size": 14,
+                    "html": "<p>caption</p>",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/745509a5-bbf7-4d78-b8b4-40a94f6b5adc.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "745509a5-bbf7-4d78-b8b4-40a94f6b5adc.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/745509a5-bbf7-4d78-b8b4-40a94f6b5adc.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"42dacad26635a143c82688fd84131e51\",\"size\":14,\"html\":\"<p>caption</p>\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":4,\\\"identifiers\\\":\\\"image/x-java-image\\\",\\\"count\\\":1,\\\"hash\\\":\\\"0b981b7e2426b6a7120bc67ab1db324e\\\",\\\"size\\\":104,\\\"relativePathList\\\":[\\\"fixture-app/{date}/1/745509a5-bbf7-4d78-b8b4-40a94f6b5adc.png\\\"],\\\"fileInfoTreeMap\\\":{\\\"745509a5-bbf7-4d78-b8b4-40a94f6b5adc.png\\\":{\\\"type\\\":\\\"file\\\",\\\"size\\\":104,\\\"hash\\\":\\\"a62e6700335c3bca52f625a40dcb40ca\\\"}}}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"\\\",\\\"hash\\\":\\\"4a200eb2b4f01f4f4857ff64a408bac0\\\",\\\"size\\\":7,\\\"text\\\":\\\"caption\\\"}\"]",
+                "pasteType": 2,
+                "size": 125,
+                "hash": "42dacad26635a143c82688fd84131e51"
+            }
+        },
+        {
+            "name": "image_html_with_text",
+            "items": [
+                [
+                    {
+                        "type": "public.html",
+                        "data": "PHA+c2VlPC9wPjxpbWcgc3JjPSJodHRwczovL2V4YW1wbGUuY29tL3EucG5nIj4="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "c2Vl"
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 2,
+                    "identifiers": "text/html",
+                    "hash": "f600100750b8a6c92d031958f68dcec7",
+                    "size": 47,
+                    "html": "<p>see</p><img src=\"https://example.com/q.png\">",
+                    "extraInfo": {
+                        "background": 0
+                    }
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "01273b6cf910a5e4a6c40403a9df815a",
+                    "size": 3,
+                    "text": "see"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "01273b6cf910a5e4a6c40403a9df815a",
+                    "size": 3,
+                    "text": "see"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/q.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "q.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/q.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":2,\"identifiers\":\"text/html\",\"hash\":\"f600100750b8a6c92d031958f68dcec7\",\"size\":47,\"html\":\"<p>see</p><img src=\\\"https://example.com/q.png\\\">\",\"extraInfo\":{\"background\":0}}",
+                "pasteCollection": "[\"{\\\"type\\\":4,\\\"identifiers\\\":\\\"image/x-java-image\\\",\\\"count\\\":1,\\\"hash\\\":\\\"0b981b7e2426b6a7120bc67ab1db324e\\\",\\\"size\\\":104,\\\"relativePathList\\\":[\\\"fixture-app/{date}/1/q.png\\\"],\\\"fileInfoTreeMap\\\":{\\\"q.png\\\":{\\\"type\\\":\\\"file\\\",\\\"size\\\":104,\\\"hash\\\":\\\"a62e6700335c3bca52f625a40dcb40ca\\\"}}}\",\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"01273b6cf910a5e4a6c40403a9df815a\\\",\\\"size\\\":3,\\\"text\\\":\\\"see\\\"}\"]",
+                "pasteType": 2,
+                "size": 154,
+                "hash": "f600100750b8a6c92d031958f68dcec7"
+            }
+        },
+        {
+            "name": "image_and_text",
+            "items": [
+                [
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    },
+                    {
+                        "type": "public.utf8-plain-text",
+                        "data": "Y2FwdGlvbg=="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 0,
+                    "identifiers": "Unicode String",
+                    "hash": "4a200eb2b4f01f4f4857ff64a408bac0",
+                    "size": 7,
+                    "text": "caption"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "text/plain",
+                    "hash": "4a200eb2b4f01f4f4857ff64a408bac0",
+                    "size": 7,
+                    "text": "caption"
+                },
+                {
+                    "type": 0,
+                    "identifiers": "Plain Text",
+                    "hash": "",
+                    "size": 0,
+                    "text": ""
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 1,
+                    "hash": "0b981b7e2426b6a7120bc67ab1db324e",
+                    "size": 104,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/d287e14f-95d7-429e-bdd8-cc86efc89d4f.png"
+                    ],
+                    "fileInfoTreeMap": {
+                        "d287e14f-95d7-429e-bdd8-cc86efc89d4f.png": {
+                            "type": "file",
+                            "size": 104,
+                            "hash": "a62e6700335c3bca52f625a40dcb40ca"
+                        }
+                    }
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "images/fixture-app/{date}/1/d287e14f-95d7-429e-bdd8-cc86efc89d4f.png",
+                    "size": 104,
+                    "hash": "a62e6700335c3bca52f625a40dcb40ca",
+                    "magic": "89504e470d0a1a0a0000000d",
+                    "width": 4,
+                    "height": 3
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":4,\"identifiers\":\"image/x-java-image\",\"count\":1,\"hash\":\"0b981b7e2426b6a7120bc67ab1db324e\",\"size\":104,\"relativePathList\":[\"fixture-app/{date}/1/d287e14f-95d7-429e-bdd8-cc86efc89d4f.png\"],\"fileInfoTreeMap\":{\"d287e14f-95d7-429e-bdd8-cc86efc89d4f.png\":{\"type\":\"file\",\"size\":104,\"hash\":\"a62e6700335c3bca52f625a40dcb40ca\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":0,\\\"identifiers\\\":\\\"Unicode String\\\",\\\"hash\\\":\\\"4a200eb2b4f01f4f4857ff64a408bac0\\\",\\\"size\\\":7,\\\"text\\\":\\\"caption\\\"}\"]",
+                "pasteType": 4,
+                "size": 111,
+                "hash": "0b981b7e2426b6a7120bc67ab1db324e"
+            }
+        },
+        {
+            "name": "image_invalid_data",
+            "items": [
+                [
+                    {
+                        "type": "public.png",
+                        "data": "AQID"
+                    }
+                ]
+            ],
+            "collected": null,
+            "released": null,
+            "storedFiles": []
+        },
+        {
+            "name": "image_with_file",
+            "items": [
+                [
+                    {
+                        "type": "public.file-url",
+                        "data": "ZmlsZTovLy9wcml2YXRlL3RtcC9jcm9zc3Bhc3RlLXBhc3RlYm9hcmQtZml4dHVyZS9hLnR4dA=="
+                    },
+                    {
+                        "type": "public.png",
+                        "data": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAL0lEQVR4XhXIMQEAMAgEsRPG8GIQwYgoROCKfocsAUSgKxvUkLqwsskf67CyWfUDyR8VYY50NvUAAAAASUVORK5CYII="
+                    }
+                ]
+            ],
+            "collected": [
+                {
+                    "type": 1,
+                    "identifiers": "application/x-java-url",
+                    "hash": "62c58fa63a1fd68d97db7e1789afec40",
+                    "size": 53,
+                    "url": "file:/private/tmp/crosspaste-pasteboard-fixture/a.txt"
+                },
+                {
+                    "type": 3,
+                    "identifiers": "application/x-java-file-list",
+                    "count": 1,
+                    "hash": "6045e468281dbe6e122405ffe6ed5295",
+                    "size": 12,
+                    "relativePathList": [
+                        "fixture-app/{date}/1/a.txt"
+                    ],
+                    "fileInfoTreeMap": {
+                        "a.txt": {
+                            "type": "file",
+                            "size": 12,
+                            "hash": "2bb3daee767db4563205fa101b6f75b9"
+                        }
+                    }
+                },
+                {
+                    "type": 4,
+                    "identifiers": "image/x-java-image",
+                    "count": 0,
+                    "hash": "",
+                    "size": 0,
+                    "relativePathList": [],
+                    "fileInfoTreeMap": {}
+                }
+            ],
+            "storedFiles": [
+                {
+                    "path": "files/fixture-app/{date}/1/a.txt",
+                    "size": 12,
+                    "hash": "2bb3daee767db4563205fa101b6f75b9",
+                    "magic": "01203f5e7d9cbbdaf9183756",
+                    "width": null,
+                    "height": null
+                }
+            ],
+            "released": {
+                "pasteAppearItem": "{\"type\":3,\"identifiers\":\"application/x-java-file-list\",\"count\":1,\"hash\":\"6045e468281dbe6e122405ffe6ed5295\",\"size\":12,\"relativePathList\":[\"fixture-app/{date}/1/a.txt\"],\"fileInfoTreeMap\":{\"a.txt\":{\"type\":\"file\",\"size\":12,\"hash\":\"2bb3daee767db4563205fa101b6f75b9\"}}}",
+                "pasteCollection": "[\"{\\\"type\\\":1,\\\"identifiers\\\":\\\"application/x-java-url\\\",\\\"hash\\\":\\\"62c58fa63a1fd68d97db7e1789afec40\\\",\\\"size\\\":53,\\\"url\\\":\\\"file:/private/tmp/crosspaste-pasteboard-fixture/a.txt\\\"}\"]",
+                "pasteType": 3,
+                "size": 65,
+                "hash": "6045e468281dbe6e122405ffe6ed5295"
             }
         }
     ],

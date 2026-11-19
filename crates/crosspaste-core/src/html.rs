@@ -1,5 +1,7 @@
-//! Port of Kotlin `HtmlUtils.getHtmlText` (ksoup): the plain text of an HTML document, used for
-//! summaries and the search index. Checked against `kotlin_golden.json` `htmlTexts`.
+//! Ports of Kotlin `HtmlUtils.getHtmlText` (ksoup: the plain text of an HTML document, used for
+//! summaries and the search index; checked against `kotlin_golden.json` `htmlTexts`) and the
+//! capture helpers `first_img_src` (`DesktopImageTypePlugin.getImageNameFromHtml`) and
+//! `is_single_img_in_body` (`RemoveHtmlImagePlugin.isSingleImgInBody`).
 //!
 //! The rest of `HtmlUtils` (preview truncation, rich-text sanitizing, charset meta) comes with
 //! the UI.
@@ -13,6 +15,40 @@ use html5ever::{QualName, local_name, ns};
 use scraper::{ElementRef, Html, HtmlTreeSink, Node};
 
 use crate::text::kotlin_trim;
+
+/// The `<body>` (or `<frameset>`) of a parsed document, as ksoup's `Document.body()` finds it.
+fn body_of(document: &Html) -> Option<ElementRef<'_>> {
+    document
+        .root_element()
+        .children()
+        .filter_map(ElementRef::wrap)
+        .find(|e| matches!(e.value().name(), "body" | "frameset"))
+}
+
+/// Kotlin `Ksoup.parse(html).select("img").first()?.attr("src")`: the `src` of the document's
+/// first `<img>` (empty when it has none), as `DesktopImageTypePlugin` names a copied image.
+pub fn first_img_src(html: &str) -> Option<String> {
+    let document = Html::parse_document(html);
+    let selector = scraper::Selector::parse("img").expect("a valid selector");
+    document
+        .select(&selector)
+        .next()
+        .map(|img| img.value().attr("src").unwrap_or_default().to_owned())
+}
+
+/// Kotlin `RemoveHtmlImagePlugin.isSingleImgInBody`: the body's only element child is an
+/// `<img>` (text around it does not count).
+pub fn is_single_img_in_body(html: &str) -> bool {
+    let document = Html::parse_document(html);
+    let Some(body) = body_of(&document) else {
+        return false;
+    };
+    let mut children = body.children().filter_map(ElementRef::wrap);
+    matches!(
+        (children.next(), children.next()),
+        (Some(only), None) if only.value().name() == "img"
+    )
+}
 
 /// Kotlin's steps, in two parses:
 ///
@@ -229,5 +265,48 @@ mod tests {
             get_html_text("<frameset><frame></frameset>").as_deref(),
             Some("")
         );
+    }
+}
+
+#[cfg(test)]
+mod img_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_img_src() {
+        assert_eq!(
+            first_img_src("<p>x</p><img src=\"a/b.png\"><img src=\"c.png\">").as_deref(),
+            Some("a/b.png")
+        );
+        assert_eq!(
+            first_img_src(
+                "<div><a href=\"x\"><IMG SRC='https://e.com/p.jpg?a=1&amp;b=2'></a></div>"
+            )
+            .as_deref(),
+            Some("https://e.com/p.jpg?a=1&b=2")
+        );
+        assert_eq!(
+            first_img_src("<img alt=x><img src=\"second.png\">").as_deref(),
+            Some(""),
+            "Kotlin checks only the first <img>, even when its src is missing"
+        );
+        assert_eq!(first_img_src("<img src=\"\">").as_deref(), Some(""));
+        assert_eq!(first_img_src("<svg><image href=\"a.png\"/></svg>"), None);
+        assert_eq!(first_img_src("<p>none</p>"), None);
+        assert_eq!(first_img_src(""), None);
+    }
+
+    #[test]
+    fn a_single_img_in_the_body() {
+        assert!(is_single_img_in_body("<img src=\"a.png\">"));
+        assert!(is_single_img_in_body(
+            "<html><head><meta charset='utf-8'></head><body><!-- c --> text <IMG src=\"a.png\"> </body></html>"
+        ));
+        assert!(!is_single_img_in_body("<p><img src=\"a.png\"></p>"));
+        assert!(!is_single_img_in_body("<img src=a><img src=b>"));
+        assert!(!is_single_img_in_body("<img src=a><br>"));
+        assert!(!is_single_img_in_body("<p>text</p>"));
+        assert!(!is_single_img_in_body("<frameset><frame></frameset>"));
+        assert!(!is_single_img_in_body(""));
     }
 }
