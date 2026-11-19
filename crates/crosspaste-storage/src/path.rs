@@ -68,6 +68,11 @@ impl UserDataPathProvider {
         Self { storage_root }
     }
 
+    /// Kotlin `getUserDataPath()`: the storage root.
+    pub fn storage_root(&self) -> &Path {
+        &self.storage_root
+    }
+
     /// The directory of `app_file_type` under the storage root (not created).
     pub fn resolve(&self, app_file_type: AppFileType) -> PathBuf {
         self.storage_root.join(app_file_type.dir_name())

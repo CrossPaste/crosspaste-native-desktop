@@ -26,3 +26,6 @@ scraper = "0.29"
 encoding_rs = "0.8"
 # URL validity for the URL-item heuristic (Kotlin uses `java.net.URI`/`URL`).
 url = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

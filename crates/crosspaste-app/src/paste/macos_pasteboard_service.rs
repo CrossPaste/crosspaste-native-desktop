@@ -247,7 +247,7 @@ mod tests {
     use super::*;
     use crate::paste::paste_release_service::PasteReleaseService;
     use crate::paste::plugin::process_plugin::process_plugins;
-    use crate::paste::plugin::type_plugin::type_plugins;
+    use crate::paste::plugin::type_plugin::{FilePluginDependencies, type_plugins};
 
     #[derive(Default)]
     struct FakePasteboard {
@@ -326,16 +326,22 @@ mod tests {
         let storage = Arc::new(UserDataPathProvider::new(
             std::env::temp_dir().join("crosspaste-test-unused-storage"),
         ));
-        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage));
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
         let release = Arc::new(PasteReleaseService::new(
             dao.clone(),
-            process_plugins(1 << 20),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
         ));
         let consumer = Arc::new(TransferableConsumer::new(
             "test-instance".into(),
             dao.clone(),
             release,
-            type_plugins(),
+            type_plugins(FilePluginDependencies {
+                app_instance_id: "test-instance".into(),
+                max_backup_file_size: 32,
+                user_data_path_provider: storage,
+                image_writer: crate::paste::system_image_writer(),
+            }),
         ));
         let pasteboard = Arc::new(FakePasteboard::default());
         let service = Arc::new(MacosPasteboardService::new(

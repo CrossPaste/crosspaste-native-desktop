@@ -12,6 +12,7 @@
 //! [`PasteCollector`]: paste_collector::PasteCollector
 //! [`PasteReleaseService`]: paste_release_service::PasteReleaseService
 
+pub mod image_handler;
 pub mod macos_pasteboard_service;
 pub mod paste_collector;
 pub mod paste_release_service;
@@ -24,6 +25,7 @@ mod capture_golden_tests;
 
 use std::sync::Arc;
 
+use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::Pasteboard;
 
 /// This platform's clipboard, or `None` where no reader exists yet (Windows and Linux).
@@ -37,6 +39,28 @@ pub fn system_pasteboard() -> Option<Arc<dyn Pasteboard>> {
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// This platform's image codecs, or one that writes nothing where none exists yet.
+pub fn system_image_writer() -> Arc<dyn ImageWriter> {
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(crosspaste_platform::macos::image::MacosImageWriter)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        struct NoImageWriter;
+        impl ImageWriter for NoImageWriter {
+            fn write_image(&self, _: &[u8], _: &str, _: &std::path::Path) -> bool {
+                false
+            }
+
+            fn decode_rgba(&self, _: &[u8]) -> Option<crosspaste_platform::image::RgbaImage> {
+                None
+            }
+        }
+        Arc::new(NoImageWriter)
     }
 }
 
