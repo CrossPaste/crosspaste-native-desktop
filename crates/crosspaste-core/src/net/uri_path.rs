@@ -144,6 +144,12 @@ pub fn last_path_segment(value: &str) -> Option<String> {
     Some(path.rsplit('/').next().unwrap_or(path).to_owned())
 }
 
+/// Converts an absolute local file path to a `file://` URL string (matching Kotlin
+/// `File.toURI().toURL()`). Returns `None` for relative or non-representable paths.
+pub fn file_path_to_url(path: &std::path::Path) -> Option<String> {
+    url::Url::from_file_path(path).ok().map(String::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

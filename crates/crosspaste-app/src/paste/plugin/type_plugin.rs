@@ -1,14 +1,12 @@
 //! Ports of the Kotlin desktop type plugins (`DesktopTextTypePlugin`, `DesktopHtmlTypePlugin`,
 //! `DesktopRtfTypePlugin`, `DesktopUrlTypePlugin`, `DesktopFilesTypePlugin`,
-//! `DesktopImageTypePlugin`): each turns one representation of the
-//! clipboard into a paste item. As in Kotlin, a plugin first collects an empty placeholder
-//! item (`createPrePasteItem`), which the LOADING row stores, then fills it from the
-//! representation (`loadRepresentation`).
+//! `DesktopImageTypePlugin`): each turns one representation of the clipboard into a paste item
+//! (`createPrePasteItem` + `loadRepresentation`) and turns a paste item back into clipboard
+//! representations (`buildTransferable`).
 //!
 //! The identifiers are Kotlin's plugin identities, so a captured item's `identifiers` match a
-//! Kotlin capture of the same content. `DesktopColorTypePlugin` reads no representation on
-//! desktop (colors come from text, see `TextToColorPlugin`), and the write side
-//! (`buildTransferable`) comes with clipboard writes.
+//! Kotlin capture of the same content. `DesktopColorTypePlugin` reads and writes no
+//! representation on desktop (colors come from text, see `TextToColorPlugin`).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,12 +18,15 @@ use crosspaste_core::file_utils::{
 };
 use crosspaste_core::html::first_img_src;
 use crosspaste_core::html_color::get_background_color;
-use crosspaste_core::net::uri_path::last_path_segment;
-use crosspaste_core::paste::{ExtraInfo, PasteCoordinate, PasteItem, create, properties};
+use crosspaste_core::net::uri_path::{file_path_to_url, last_path_segment};
+use crosspaste_core::paste::{
+    ExtraInfo, PasteCoordinate, PasteItem, PasteType, create, properties,
+};
 use crosspaste_core::rtf;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+use crosspaste_storage::paste::files::get_file_paths;
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider, create_paste_relative_path};
 
 use crate::paste::image_handler::DesktopImageHandler;
@@ -51,10 +52,101 @@ pub struct LoadContext<'a> {
 /// records with `collectError`.
 pub type LoadResult = io::Result<Option<PasteItem>>;
 
-/// Kotlin `PasteTypePlugin`, the capture half.
+/// Kotlin `PasteWriteScope`: which items of a paste are written to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteWriteScope {
+    /// Only items in the primary item's category (files vs non-file content).
+    PrimaryCategory,
+    /// Every item regardless of category; file/image plugins also offer text and URL flavors.
+    All,
+}
+
+impl PasteWriteScope {
+    pub fn from_paste_primary_type_only(paste_primary_type_only: bool) -> Self {
+        if paste_primary_type_only {
+            Self::PrimaryCategory
+        } else {
+            Self::All
+        }
+    }
+}
+
+/// Accumulates clipboard representations across items of a paste (Kotlin
+/// `DesktopWriteTransferableBuilder`). Items are fed in reverse order so the primary item lands
+/// last and overwrites any overlapping representation; [`Self::set_text_if_absent`] preserves an
+/// earlier item's text (Kotlin `DesktopUrlTypePlugin`'s `putIfAbsent`).
+#[derive(Debug, Default)]
+pub struct PasteboardWriteBuilder {
+    html: Option<String>,
+    rtf: Option<String>,
+    text: Option<String>,
+    url: Option<String>,
+    files: Option<Vec<PathBuf>>,
+    image: Option<Vec<u8>>,
+}
+
+impl PasteboardWriteBuilder {
+    pub fn is_empty(&self) -> bool {
+        self.html.is_none()
+            && self.rtf.is_none()
+            && self.text.is_none()
+            && self.url.is_none()
+            && self.files.is_none()
+            && self.image.is_none()
+    }
+
+    pub fn set_html(&mut self, html: String) {
+        self.html = Some(html);
+    }
+
+    pub fn set_rtf(&mut self, rtf: String) {
+        self.rtf = Some(rtf);
+    }
+
+    pub fn set_text(&mut self, text: String) {
+        self.text = Some(text);
+    }
+
+    pub fn set_text_if_absent(&mut self, text: String) {
+        self.text.get_or_insert(text);
+    }
+
+    pub fn set_url(&mut self, url: String) {
+        self.url = Some(url);
+    }
+
+    pub fn set_files(&mut self, files: Vec<PathBuf>) {
+        if !files.is_empty() {
+            self.files = Some(files);
+        }
+    }
+
+    pub fn set_image(&mut self, image: Vec<u8>) {
+        if !image.is_empty() {
+            self.image = Some(image);
+        }
+    }
+
+    pub fn build(self) -> PasteboardContents {
+        let mut representations = Vec::new();
+        representations.extend(self.html.map(Representation::Html));
+        representations.extend(self.rtf.map(Representation::Rtf));
+        representations.extend(self.text.map(Representation::Text));
+        representations.extend(self.url.map(Representation::Url));
+        representations.extend(self.files.map(Representation::Files));
+        representations.extend(self.image.map(Representation::Image));
+        PasteboardContents { representations }
+    }
+}
+
+/// Kotlin `PasteTypePlugin`: capture (`create_pre_paste_item`, `load_representation`) and write
+/// (`build_transferable`).
 pub trait PasteTypePlugin: Send + Sync {
     /// The plugin's identity, which Kotlin keys collected items by (its class).
     fn name(&self) -> &'static str;
+
+    /// The [`PasteType`] this plugin handles (Kotlin `getPasteType`).
+    fn paste_type(&self) -> PasteType;
 
     /// Whether this plugin reads the representation.
     fn accepts(&self, representation: &Representation) -> bool;
@@ -70,6 +162,14 @@ pub trait PasteTypePlugin: Send + Sync {
         pre_item: &PasteItem,
         representation: &Representation,
     ) -> LoadResult;
+
+    /// Adds clipboard representations for `item` to `builder` (Kotlin `buildTransferable`).
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        scope: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    );
 }
 
 /// What the file and image plugins need, injected by the caller.
@@ -83,22 +183,22 @@ pub struct FilePluginDependencies {
 }
 
 /// The type plugins in Kotlin's registration order.
-pub fn type_plugins(dependencies: FilePluginDependencies) -> Vec<Box<dyn PasteTypePlugin>> {
+pub fn type_plugins(dependencies: FilePluginDependencies) -> Vec<Arc<dyn PasteTypePlugin>> {
     vec![
-        Box::new(DesktopFilesTypePlugin {
+        Arc::new(DesktopFilesTypePlugin {
             app_instance_id: dependencies.app_instance_id.clone(),
             max_backup_file_size: dependencies.max_backup_file_size,
             user_data_path_provider: dependencies.user_data_path_provider.clone(),
         }),
-        Box::new(DesktopHtmlTypePlugin),
-        Box::new(DesktopRtfTypePlugin),
-        Box::new(DesktopImageTypePlugin {
+        Arc::new(DesktopHtmlTypePlugin),
+        Arc::new(DesktopRtfTypePlugin),
+        Arc::new(DesktopImageTypePlugin {
             app_instance_id: dependencies.app_instance_id,
             image_handler: DesktopImageHandler::new(dependencies.image_writer),
             user_data_path_provider: dependencies.user_data_path_provider,
         }),
-        Box::new(DesktopTextTypePlugin),
-        Box::new(DesktopUrlTypePlugin),
+        Arc::new(DesktopTextTypePlugin),
+        Arc::new(DesktopUrlTypePlugin),
     ]
 }
 
@@ -132,6 +232,26 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Next to items of the other category (`PasteWriteScope::All`), offer files as their names in
+/// plain text and, for a single file, as a `file://` URL (matching Kotlin
+/// `DesktopFilesTypePlugin` and `DesktopImageTypePlugin`).
+fn add_file_all_scope_fallbacks(paths: &[PathBuf], builder: &mut PasteboardWriteBuilder) {
+    if paths.is_empty() {
+        return;
+    }
+    let names = paths
+        .iter()
+        .map(|path| file_name(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    builder.set_text(names);
+    if paths.len() == 1
+        && let Some(url) = file_path_to_url(&paths[0])
+    {
+        builder.set_url(url);
+    }
+}
+
 fn with_background(extra_info: Option<&ExtraInfo>, background: i32) -> Option<ExtraInfo> {
     let mut extra_info = extra_info.cloned().unwrap_or_default();
     extra_info.insert(properties::BACKGROUND.into(), background.into());
@@ -149,6 +269,10 @@ impl DesktopTextTypePlugin {
 impl PasteTypePlugin for DesktopTextTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopTextTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::TEXT
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -178,6 +302,17 @@ impl PasteTypePlugin for DesktopTextTypePlugin {
             pre_item.extra_info().cloned(),
         ))))
     }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        _: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if let PasteItem::Text(text) = item {
+            builder.set_text(text.text.clone());
+        }
+    }
 }
 
 pub struct DesktopHtmlTypePlugin;
@@ -189,6 +324,10 @@ impl DesktopHtmlTypePlugin {
 impl PasteTypePlugin for DesktopHtmlTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopHtmlTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::HTML
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -223,6 +362,17 @@ impl PasteTypePlugin for DesktopHtmlTypePlugin {
             with_background(pre_item.extra_info(), background),
         ))))
     }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        _: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if let PasteItem::Html(html) = item {
+            builder.set_html(html.html.clone());
+        }
+    }
 }
 
 pub struct DesktopRtfTypePlugin;
@@ -234,6 +384,10 @@ impl DesktopRtfTypePlugin {
 impl PasteTypePlugin for DesktopRtfTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopRtfTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::RTF
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -266,6 +420,17 @@ impl PasteTypePlugin for DesktopRtfTypePlugin {
             with_background(pre_item.extra_info(), 0),
         ))))
     }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        _: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if let PasteItem::Rtf(rtf) = item {
+            builder.set_rtf(rtf.rtf.clone());
+        }
+    }
 }
 
 pub struct DesktopUrlTypePlugin;
@@ -277,6 +442,10 @@ impl DesktopUrlTypePlugin {
 impl PasteTypePlugin for DesktopUrlTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopUrlTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::URL
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -302,6 +471,19 @@ impl PasteTypePlugin for DesktopUrlTypePlugin {
             pre_item.extra_info().cloned(),
         ))))
     }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        _: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if let PasteItem::Url(url) = item {
+            builder.set_url(url.url.clone());
+            // Offer the URL as plain text too, keeping any text another item already wrote.
+            builder.set_text_if_absent(url.url.clone());
+        }
+    }
 }
 
 /// Copied files. They are copied into managed storage, or, when they add up to more than
@@ -319,6 +501,10 @@ impl DesktopFilesTypePlugin {
 impl PasteTypePlugin for DesktopFilesTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopFilesTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::FILE
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -387,6 +573,25 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
             pre_item.extra_info().cloned(),
         ))))
     }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        scope: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if !matches!(item, PasteItem::Files(_)) {
+            return;
+        }
+        let paths = get_file_paths(item, &self.user_data_path_provider);
+        if paths.is_empty() {
+            return;
+        }
+        if scope == PasteWriteScope::All {
+            add_file_all_scope_fallbacks(&paths, builder);
+        }
+        builder.set_files(paths);
+    }
 }
 
 /// A copied image (not a copied image file, which [`DesktopFilesTypePlugin`] keeps): written to
@@ -410,6 +615,10 @@ impl DesktopImageTypePlugin {
 impl PasteTypePlugin for DesktopImageTypePlugin {
     fn name(&self) -> &'static str {
         "DesktopImageTypePlugin"
+    }
+
+    fn paste_type(&self) -> PasteType {
+        PasteType::IMAGE
     }
 
     fn accepts(&self, representation: &Representation) -> bool {
@@ -473,6 +682,30 @@ impl PasteTypePlugin for DesktopImageTypePlugin {
             IndexMap::from([(name, tree)]),
             pre_item.extra_info().cloned(),
         ))))
+    }
+
+    fn build_transferable(
+        &self,
+        item: &PasteItem,
+        scope: PasteWriteScope,
+        builder: &mut PasteboardWriteBuilder,
+    ) {
+        if !matches!(item, PasteItem::Images(_)) {
+            return;
+        }
+        let paths = get_file_paths(item, &self.user_data_path_provider);
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1
+            && let Some(png) = self.image_handler.read_image_png(&paths[0])
+        {
+            builder.set_image(png);
+        }
+        if scope == PasteWriteScope::All {
+            add_file_all_scope_fallbacks(&paths, builder);
+        }
+        builder.set_files(paths);
     }
 }
 

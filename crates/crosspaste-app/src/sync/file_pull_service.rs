@@ -131,7 +131,9 @@ impl FilePullService {
         else {
             return Ok(None);
         };
-        self.download_claimed(source, download).await
+        self.download_claimed(source, download)
+            .await
+            .map(|paste| paste.and_then(|p| p.source))
     }
 
     pub(super) async fn claim_live(
@@ -203,7 +205,7 @@ impl FilePullService {
         &self,
         source: &FileSource,
         claimed: ClaimedDownload,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<PasteData>, String> {
         let slot = self
             .slots
             .clone()
@@ -265,7 +267,7 @@ impl FilePullService {
                 }) {
                 Ok(true) => {
                     download.landing.permits.take();
-                    Ok(download.paste.source)
+                    Ok(Some(download.paste))
                 }
                 Ok(false) => {
                     download.landing.discard();

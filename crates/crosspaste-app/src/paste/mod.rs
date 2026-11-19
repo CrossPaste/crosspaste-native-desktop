@@ -19,6 +19,7 @@ pub mod paste_release_service;
 pub mod plugin;
 pub mod source_exclusion;
 pub mod transferable_consumer;
+pub mod transferable_producer;
 
 #[cfg(all(test, target_os = "macos"))]
 mod capture_golden_tests;
@@ -57,6 +58,10 @@ pub fn system_image_writer() -> Arc<dyn ImageWriter> {
             }
 
             fn decode_rgba(&self, _: &[u8]) -> Option<crosspaste_platform::image::RgbaImage> {
+                None
+            }
+
+            fn encode_png(&self, _: &[u8]) -> Option<Vec<u8>> {
                 None
             }
         }

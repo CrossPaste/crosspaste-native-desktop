@@ -43,6 +43,19 @@ impl DesktopImageHandler {
             }
         }
     }
+
+    /// Reads the image file at `path` and encodes it as PNG bytes for clipboard writes.
+    /// Returns `None` when the file cannot be read or decoded.
+    pub fn read_image_png(&self, path: &Path) -> Option<Vec<u8>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                warn!("Failed to read image {}: {e}", path.display());
+                return None;
+            }
+        };
+        self.writer.encode_png(&bytes)
+    }
 }
 
 fn encode_webp(image: &RgbaImage) -> Option<Vec<u8>> {
@@ -91,6 +104,10 @@ pub(crate) mod tests {
                 height: 2,
                 pixels: vec![255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 9, 9, 9, 255],
             })
+        }
+
+        fn encode_png(&self, data: &[u8]) -> Option<Vec<u8>> {
+            (!data.is_empty()).then(|| data.to_vec())
         }
     }
 
