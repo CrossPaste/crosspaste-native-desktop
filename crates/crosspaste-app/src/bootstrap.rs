@@ -1,12 +1,14 @@
 //! Startup steps that run before any service (Kotlin `CrossPaste.bootstrap` and
-//! `DesktopBootstrap.preClassLoad`): user directory, identity, app config, data dir, and
-//! the device key pair. Kotlin creates the key pair lazily, after the single-instance lock is
-//! acquired; Rust has no lock yet, and the lock must come before this step when it lands.
+//! `DesktopBootstrap.preClassLoad`): user directory, optional single-instance lock,
+//! identity, app config, data dir, and the device key pair. For long-lived runs
+//! (`--headless`, later the GUI), [`bootstrap_single_instance`] acquires `app.lock`
+//! before touching `.metadata`, `appConfig.json`, `secure.data`, or the platform key store.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::app_lock::AppLock;
 use crate::config::{self, AppConfig, CONFIG_FILE_NAME};
 use crate::device;
 use crate::metadata::{self, METADATA_FILE_NAME};
@@ -25,12 +27,54 @@ pub struct Bootstrap {
     pub config: AppConfig,
 }
 
+/// Startup result for a long-lived instance that owns the single-instance lock.
+pub struct SingleInstanceBootstrap {
+    pub bootstrap: Bootstrap,
+    pub app_lock: AppLock,
+    #[allow(dead_code)] // Used by first-launch onboarding once the UI exists.
+    pub first_launch: bool,
+}
+
+/// Bootstraps without acquiring `app.lock`, for short-lived CLI commands (`pair`, `send-file`)
+/// that run alongside the long-lived service.
 pub fn bootstrap() -> io::Result<Bootstrap> {
     bootstrap_in(
         paths::user_dir()?,
         device::create_app_instance_id,
         secure_store::platform_protector,
     )
+}
+
+/// Acquires `app.lock` before resolving the identity or loading the key pair, so a second
+/// instance exits without touching the platform key store or the running instance's files.
+pub fn bootstrap_single_instance() -> io::Result<SingleInstanceBootstrap> {
+    bootstrap_single_instance_in(
+        paths::user_dir()?,
+        device::create_app_instance_id,
+        secure_store::platform_protector,
+    )
+}
+
+fn bootstrap_single_instance_in(
+    user_dir: PathBuf,
+    create_id: impl FnOnce() -> io::Result<String>,
+    protector: impl FnOnce(&str) -> io::Result<Box<dyn Protector>>,
+) -> io::Result<SingleInstanceBootstrap> {
+    create_dir(&user_dir)?;
+    let mut app_lock = AppLock::new(&user_dir);
+    let lock_state = app_lock.acquire_lock();
+    if !lock_state.acquired_lock {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "another instance of CrossPaste is already running",
+        ));
+    }
+    let bootstrap = bootstrap_in(user_dir, create_id, protector)?;
+    Ok(SingleInstanceBootstrap {
+        bootstrap,
+        app_lock,
+        first_launch: lock_state.first_launch,
+    })
 }
 
 /// Same order as Kotlin: the legacy id is migrated before the identity is read, so a
@@ -211,5 +255,43 @@ mod tests {
 
         assert_eq!(bootstrap.data_dir, user_dir.join("data"));
         assert!(!live.exists());
+    }
+
+    #[test]
+    fn single_instance_bootstrap_rejects_second_instance_before_loading_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = root.path().join("CrossPaste");
+
+        let first = bootstrap_single_instance_in(user_dir.clone(), generated, plain).unwrap();
+        assert!(first.first_launch);
+
+        let must_not_protect = |_: &str| -> io::Result<Box<dyn Protector>> {
+            panic!("key store must not be touched when another instance holds app.lock");
+        };
+        let error = bootstrap_single_instance_in(user_dir, must_not_generate, must_not_protect)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn single_instance_bootstrap_releases_lock_on_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let user_dir = root.path().join("CrossPaste");
+        let failing_protector = |_: &str| -> io::Result<Box<dyn Protector>> {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "keychain denied",
+            ))
+        };
+
+        let error = bootstrap_single_instance_in(user_dir.clone(), generated, failing_protector)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let second = bootstrap_single_instance_in(user_dir, must_not_generate, plain).unwrap();
+        assert!(!second.first_launch);
+        assert_eq!(second.bootstrap.app_instance_id, "generated-id");
     }
 }
