@@ -1,27 +1,35 @@
-//! Port of Kotlin `MacosPasteboardService`, the capture half: poll the change count every
-//! 280 ms, decide whether a change is recorded (not CrossPaste's own write, not a password
-//! manager's secret, not content from before launch, not an excluded source), read it whole,
-//! and hand it to the consumer.
+//! Port of Kotlin `MacosPasteboardService` (with `AbstractPasteboardService`):
+//! - Capture: poll the change count every 280 ms, decide whether a change is recorded (not
+//!   CrossPaste's own write, not a password manager's secret, not content from before launch,
+//!   not an excluded source), read it whole, and hand it to the consumer.
+//! - Write: produce clipboard representations via [`TransferableProducer`], write them to the
+//!   platform [`Pasteboard`] with optional `local_only` (`com.crosspaste`) marking, track
+//!   clipboard ownership so own writes are never re-captured, and drain a conflated queue for
+//!   incoming remote pastes.
 //!
-//! The logic runs against any [`Pasteboard`]; only the macOS reader exists so far. Not yet:
-//! writing the pasteboard (and so the ownership check against our own last write), the
-//! Universal Clipboard notice and sync-target narrowing (with the UI and auto-sync), sound,
-//! saving the source app's icon when its name is looked up (Kotlin's `saveImagePathByApp`,
-//! with source icons), and saving `lastPasteboardChangeCount` on stop (config writes).
+//! The logic runs against any [`Pasteboard`]; only the macOS implementation exists so far.
+//! Not yet: the Universal Clipboard notice and sync-target narrowing (with the UI and
+//! auto-sync), sound, saving the source app's icon when its name is looked up (Kotlin's
+//! `saveImagePathByApp`, with source icons), `CurrentPaste` tracking (with the UI), and saving
+//! `lastPasteboardChangeCount` on stop (config writes).
 
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::app_info::APP_NAME;
+use crosspaste_core::paste::{PasteData, PasteItem};
 use crosspaste_platform::pasteboard::{Pasteboard, PasteboardContents, RemoteSource};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
 
 use super::PasteSourceContext;
+use super::plugin::type_plugin::PasteWriteScope;
 use super::source_exclusion::DesktopSourceExclusionService;
 use super::transferable_consumer::TransferableConsumer;
+use super::transferable_producer::{PasteboardWrite, TransferableProducer};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(280);
 /// The source lookup takes at least this long, so the activation that came with the copy has
@@ -35,17 +43,27 @@ const READ_RETRY_BUDGET: Duration = Duration::from_millis(1000);
 /// The pasteboard settings of `appConfig.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteboardConfig {
+    pub enable_pasteboard_listening: bool,
     pub enable_skip_pre_launch_pasteboard_content: bool,
     pub last_pasteboard_change_count: i64,
+    pub paste_write_scope: PasteWriteScope,
 }
 
 pub struct MacosPasteboardService {
     pasteboard: Arc<dyn Pasteboard>,
     consumer: Arc<TransferableConsumer>,
+    producer: Arc<TransferableProducer>,
     source_exclusion: DesktopSourceExclusionService,
     config: PasteboardConfig,
     change_count: AtomicI64,
+    /// The change count of our last clipboard write while we still own the clipboard (`None` once
+    /// another app writes to the clipboard).
+    owner_change_count: Mutex<Option<i64>>,
+    /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
+    remote_write_slot: Mutex<Option<PasteData>>,
+    remote_write_notify: Notify,
     job: Mutex<Option<JoinHandle<()>>>,
+    remote_writer_job: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Runs a pasteboard call on the blocking pool: AppKit can wait on the window server.
@@ -111,16 +129,22 @@ impl MacosPasteboardService {
     pub fn new(
         pasteboard: Arc<dyn Pasteboard>,
         consumer: Arc<TransferableConsumer>,
+        producer: Arc<TransferableProducer>,
         source_exclusion: DesktopSourceExclusionService,
         config: PasteboardConfig,
     ) -> Self {
         Self {
             pasteboard,
             consumer,
+            producer,
             source_exclusion,
             change_count: AtomicI64::new(config.last_pasteboard_change_count),
             config,
+            owner_change_count: Mutex::new(None),
+            remote_write_slot: Mutex::new(None),
+            remote_write_notify: Notify::new(),
             job: Mutex::new(None),
+            remote_writer_job: Mutex::new(None),
         }
     }
 
@@ -129,11 +153,114 @@ impl MacosPasteboardService {
         if job.as_ref().is_none_or(JoinHandle::is_finished) {
             *job = Some(tokio::spawn(self.clone().run()));
         }
+        drop(job);
+        let mut remote_job = self.remote_writer_job.lock().unwrap();
+        if remote_job.as_ref().is_none_or(JoinHandle::is_finished) {
+            *remote_job = Some(tokio::spawn(self.clone().run_remote_writer()));
+        }
     }
 
     pub fn stop(&self) {
         if let Some(job) = self.job.lock().unwrap().take() {
             job.abort();
+        }
+        if let Some(job) = self.remote_writer_job.lock().unwrap().take() {
+            job.abort();
+        }
+    }
+
+    /// Whether CrossPaste's last write is still the active content on the clipboard.
+    #[allow(dead_code)] // Used by the UI and clipboard ownership checks once wired.
+    pub fn is_owner(&self) -> bool {
+        self.owner_change_count.lock().unwrap().is_some()
+    }
+
+    /// Writes a single [`PasteItem`] to the clipboard (Kotlin `tryWritePasteboard(pasteItem)`).
+    /// Returns `true` when the clipboard was updated.
+    #[allow(dead_code)] // Used by the UI (single-item copy / context menu) once wired.
+    pub async fn try_write_pasteboard_item(&self, item: &PasteItem, local_only: bool) -> bool {
+        let producer = self.producer.clone();
+        let item = item.clone();
+        let write =
+            match tokio::task::spawn_blocking(move || producer.produce_item(&item, local_only))
+                .await
+            {
+                Ok(Some(write)) => write,
+                Ok(None) => return false,
+                Err(e) => {
+                    error!("Failed to produce paste item for clipboard write: {e}");
+                    return false;
+                }
+            };
+        self.write_prepared(write).await
+    }
+
+    /// Writes a [`PasteData`] to the clipboard (Kotlin `tryWritePasteboard(pasteData)`). When
+    /// `scope` is `None`, uses the configured `paste_write_scope`. Returns `true` when the
+    /// clipboard was updated.
+    pub async fn try_write_pasteboard(
+        &self,
+        paste: &PasteData,
+        local_only: bool,
+        scope: Option<PasteWriteScope>,
+    ) -> bool {
+        let producer = self.producer.clone();
+        let paste = paste.clone();
+        let scope = scope.unwrap_or(self.config.paste_write_scope);
+        let write = match tokio::task::spawn_blocking(move || {
+            producer.produce_paste(&paste, local_only, scope)
+        })
+        .await
+        {
+            Ok(Some(write)) => write,
+            Ok(None) => return false,
+            Err(e) => {
+                error!("Failed to produce paste data for clipboard write: {e}");
+                return false;
+            }
+        };
+        self.write_prepared(write).await
+    }
+
+    async fn write_prepared(&self, write: PasteboardWrite) -> bool {
+        let written = blocking(&self.pasteboard, move |p| {
+            p.write(&write.contents, write.local_only)
+        })
+        .await;
+        match written {
+            Some(new_change_count) => {
+                *self.owner_change_count.lock().unwrap() = Some(new_change_count);
+                true
+            }
+            None => {
+                warn!("Failed to write contents to the pasteboard");
+                false
+            }
+        }
+    }
+
+    /// Queues a received remote paste to be written to the clipboard on the background writer
+    /// task. Conflated: if another remote paste arrives before the previous one is picked up,
+    /// only the newest one is written (matching Kotlin `Channel.CONFLATED`).
+    pub fn enqueue_remote_paste(&self, paste: PasteData) {
+        if !self.config.enable_pasteboard_listening {
+            return;
+        }
+        *self.remote_write_slot.lock().unwrap() = Some(paste);
+        self.remote_write_notify.notify_one();
+    }
+
+    async fn run_remote_writer(self: Arc<Self>) {
+        loop {
+            let next = { self.remote_write_slot.lock().unwrap().take() };
+            match next {
+                Some(paste) => {
+                    if self.config.enable_pasteboard_listening {
+                        self.try_write_pasteboard(&paste, true, None).await;
+                    }
+                }
+                None => self.remote_write_notify.notified().await,
+            }
         }
     }
 
@@ -168,13 +295,23 @@ impl MacosPasteboardService {
         self.change_count
             .store(change.change_count, Ordering::Relaxed);
 
+        let is_own_write = {
+            let mut owner = self.owner_change_count.lock().unwrap();
+            if *owner == Some(change.change_count) {
+                true
+            } else {
+                *owner = None;
+                false
+            }
+        };
+
         if change.remote == RemoteSource::UniversalClipboard {
             debug!("Universal Clipboard content");
         }
         if first_change && self.config.enable_skip_pre_launch_pasteboard_content {
             debug!("Ignoring prior pasteboard");
             None
-        } else if change.from_crosspaste {
+        } else if is_own_write || change.from_crosspaste {
             debug!("Ignoring crosspaste change");
             None
         } else if change.concealed {
@@ -306,6 +443,18 @@ mod tests {
         fn active_app_name(&self) -> Option<String> {
             self.state.lock().unwrap().app.clone()
         }
+
+        fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+            if contents.representations.is_empty() {
+                return None;
+            }
+            let mut state = self.state.lock().unwrap();
+            state.change_count += 1;
+            state.from_crosspaste = local_only;
+            state.concealed = false;
+            state.contents = Some(contents.clone());
+            Some(state.change_count)
+        }
     }
 
     struct Fixture {
@@ -332,21 +481,24 @@ mod tests {
             storage.clone(),
             process_plugins(1 << 20, storage.clone()),
         ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "test-instance".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: crate::paste::system_image_writer(),
+        });
         let consumer = Arc::new(TransferableConsumer::new(
             "test-instance".into(),
             dao.clone(),
             release,
-            type_plugins(FilePluginDependencies {
-                app_instance_id: "test-instance".into(),
-                max_backup_file_size: 32,
-                user_data_path_provider: storage,
-                image_writer: crate::paste::system_image_writer(),
-            }),
+            plugins.clone(),
         ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
         let pasteboard = Arc::new(FakePasteboard::default());
         let service = Arc::new(MacosPasteboardService::new(
             pasteboard.clone(),
             consumer,
+            producer,
             DesktopSourceExclusionService::new(exclusions, "[]"),
             config,
         ));
@@ -358,8 +510,10 @@ mod tests {
     }
 
     const RECORD_PRE_LAUNCH: PasteboardConfig = PasteboardConfig {
+        enable_pasteboard_listening: true,
         enable_skip_pre_launch_pasteboard_content: false,
         last_pasteboard_change_count: -1,
+        paste_write_scope: PasteWriteScope::PrimaryCategory,
     };
 
     async fn poll(fixture: &Fixture, first_read: bool) -> bool {
@@ -402,8 +556,10 @@ mod tests {
     async fn the_content_from_before_launch_is_skipped_when_configured() {
         let fixture = fixture(
             PasteboardConfig {
+                enable_pasteboard_listening: true,
                 enable_skip_pre_launch_pasteboard_content: true,
                 last_pasteboard_change_count: -1,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
             },
             "[]",
         );
@@ -508,5 +664,97 @@ mod tests {
         fixture.service.stop();
         assert!(!fixture.pasteboard.state.lock().unwrap().panic_once);
         assert_eq!(recorded, ["after a failed poll"]);
+    }
+
+    fn text_paste(text: &str) -> PasteData {
+        let item = PasteItem::Text(crosspaste_core::paste::create::text(
+            vec!["Unicode String".into()],
+            text.into(),
+            None,
+        ));
+        PasteData {
+            id: 1,
+            app_instance_id: "peer".into(),
+            paste_type: item.paste_type().code,
+            paste_appear_item: Some(item),
+            ..PasteData::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn own_writes_track_ownership_and_are_never_recaptured() {
+        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
+        assert!(!fixture.service.is_owner());
+
+        // Write with local_only = false: even without the com.crosspaste marker, ownership
+        // keeps the poll loop from recapturing our own write.
+        let paste = text_paste("from crosspaste");
+        assert!(
+            fixture
+                .service
+                .try_write_pasteboard(&paste, false, None)
+                .await
+        );
+        assert!(fixture.service.is_owner());
+        assert!(!poll(&fixture, false).await);
+        assert!(fixture.service.is_owner());
+        assert!(texts(&fixture).is_empty());
+
+        // Another app copies: ownership is lost and the new content is captured.
+        fixture.pasteboard.copy("from another app");
+        assert!(poll(&fixture, false).await);
+        assert!(!fixture.service.is_owner());
+        assert_eq!(texts(&fixture), ["from another app"]);
+
+        // Single-item write with local_only = true sets both ownership and the marker.
+        let item = PasteItem::Text(crosspaste_core::paste::create::text(
+            vec!["Unicode String".into()],
+            "single item".into(),
+            None,
+        ));
+        assert!(fixture.service.try_write_pasteboard_item(&item, true).await);
+        assert!(fixture.service.is_owner());
+        assert!(fixture.pasteboard.state.lock().unwrap().from_crosspaste);
+        assert!(!poll(&fixture, false).await);
+        assert_eq!(texts(&fixture), ["from another app"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enqueue_remote_paste_conflates_and_writes_newest() {
+        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
+        fixture.service.enqueue_remote_paste(text_paste("first"));
+        fixture.service.enqueue_remote_paste(text_paste("second"));
+        fixture.service.start();
+        for _ in 0..30 {
+            let contents = fixture.pasteboard.state.lock().unwrap().contents.clone();
+            if contents
+                .as_ref()
+                .is_some_and(|c| c.representations == [Representation::Text("second".into())])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fixture.service.stop();
+        assert_eq!(
+            fixture.pasteboard.state.lock().unwrap().contents,
+            Some(PasteboardContents {
+                representations: vec![Representation::Text("second".into())],
+            })
+        );
+        assert!(fixture.pasteboard.state.lock().unwrap().from_crosspaste);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn enqueue_remote_paste_is_ignored_when_listening_is_disabled() {
+        let fixture = fixture(
+            PasteboardConfig {
+                enable_pasteboard_listening: false,
+                ..RECORD_PRE_LAUNCH
+            },
+            "[]",
+        );
+        fixture.service.enqueue_remote_paste(text_paste("ignored"));
+        assert!(fixture.service.remote_write_slot.lock().unwrap().is_none());
     }
 }

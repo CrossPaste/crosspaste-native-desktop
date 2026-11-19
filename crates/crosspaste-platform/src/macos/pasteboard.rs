@@ -9,8 +9,9 @@
 //! and the PNG (else TIFF) image of the first item with one that decodes.
 
 use objc2::rc::{Retained, autoreleasepool};
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSWorkspace};
-use objc2_foundation::{NSString, NSURL};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSWorkspace};
+use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use std::path::PathBuf;
 
 use crate::pasteboard::{
@@ -270,14 +271,126 @@ impl Pasteboard for MacosPasteboard {
             Some(app.localizedName()?.to_string())
         })
     }
+
+    fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+        autoreleasepool(|_| {
+            let mut text: Option<&str> = None;
+            let mut html: Option<&str> = None;
+            let mut rtf: Option<&str> = None;
+            let mut url: Option<&str> = None;
+            let mut files: Option<&[PathBuf]> = None;
+            let mut image: Option<&[u8]> = None;
+
+            for rep in &contents.representations {
+                match rep {
+                    Representation::Text(s) => text = Some(s.as_str()),
+                    Representation::Html(s) => html = Some(s.as_str()),
+                    Representation::Rtf(s) => rtf = Some(s.as_str()),
+                    Representation::Url(s) => url = Some(s.as_str()),
+                    Representation::Files(paths) if !paths.is_empty() => {
+                        files = Some(paths.as_slice());
+                    }
+                    Representation::Files(_) => {}
+                    Representation::Image(bytes) if !bytes.is_empty() => {
+                        image = Some(bytes.as_slice());
+                    }
+                    Representation::Image(_) => {}
+                }
+            }
+
+            let has_non_file = text.is_some()
+                || html.is_some()
+                || rtf.is_some()
+                || url.is_some()
+                || image.is_some();
+            if files.is_none() && !has_non_file {
+                return None;
+            }
+
+            let populate_primary = |item: &NSPasteboardItem| {
+                if let Some(html) = html {
+                    item.setData_forType(
+                        &NSData::with_bytes(html.as_bytes()),
+                        &NSString::from_str(HTML),
+                    );
+                }
+                if let Some(rtf) = rtf {
+                    item.setData_forType(
+                        &NSData::with_bytes(rtf.as_bytes()),
+                        &NSString::from_str(RTF),
+                    );
+                }
+                if let Some(text) = text {
+                    item.setData_forType(
+                        &NSData::with_bytes(text.as_bytes()),
+                        &NSString::from_str(UTF8_TEXT),
+                    );
+                }
+                if let Some(url) = url {
+                    item.setData_forType(
+                        &NSData::with_bytes(url.as_bytes()),
+                        &NSString::from_str(URL),
+                    );
+                }
+                if let Some(image) = image {
+                    item.setData_forType(&NSData::with_bytes(image), &NSString::from_str(PNG));
+                }
+            };
+
+            let mark_local_only = |item: &NSPasteboardItem| {
+                if local_only {
+                    item.setData_forType(&NSData::new(), &NSString::from_str(CROSSPASTE));
+                }
+            };
+
+            let mut objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = Vec::new();
+            if let Some(paths) = files {
+                for path in paths {
+                    let Some(path_str) = path.to_str() else {
+                        continue;
+                    };
+                    let file_url = NSURL::fileURLWithPath(&NSString::from_str(path_str));
+                    let Some(abs_url) = file_url.absoluteString() else {
+                        continue;
+                    };
+                    let item = NSPasteboardItem::new();
+                    item.setString_forType(&abs_url, &NSString::from_str(FILE_URL));
+                    if objects.is_empty() {
+                        populate_primary(&item);
+                    }
+                    mark_local_only(&item);
+                    objects.push(ProtocolObject::from_retained(item));
+                }
+                if objects.is_empty() && has_non_file {
+                    let item = NSPasteboardItem::new();
+                    populate_primary(&item);
+                    mark_local_only(&item);
+                    objects.push(ProtocolObject::from_retained(item));
+                }
+            } else {
+                let item = NSPasteboardItem::new();
+                populate_primary(&item);
+                mark_local_only(&item);
+                objects.push(ProtocolObject::from_retained(item));
+            }
+
+            if objects.is_empty() {
+                return None;
+            }
+
+            let pasteboard = self.pasteboard();
+            pasteboard.clearContents();
+            if !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+                return None;
+            }
+            Some(pasteboard.changeCount() as i64)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2::runtime::ProtocolObject;
-    use objc2_app_kit::NSPasteboardWriting;
-    use objc2_foundation::{NSArray, NSData};
 
     impl MacosPasteboard {
         /// Replaces the content with these items, each a list of (type, data), and returns the new
@@ -484,5 +597,81 @@ mod tests {
         assert_eq!(decode_utf16(&[0xFE, 0xFF, 0, 0x61]), "a");
         assert_eq!(decode_utf16(&[0xFF, 0xFE, 0x61, 0]), "a");
         assert_eq!(decode_utf16(&[0x61, 0]), "a");
+    }
+
+    #[test]
+    fn writes_text_html_rtf_and_url_and_marks_local_only() {
+        with_pasteboard(|pasteboard| {
+            let contents = PasteboardContents {
+                representations: vec![
+                    Representation::Html("<b>hello</b>".into()),
+                    Representation::Rtf("{\\rtf1 hello}".into()),
+                    Representation::Text("hello".into()),
+                    Representation::Url("https://example.com/a%20b".into()),
+                ],
+            };
+            let count = pasteboard.write(&contents, true).unwrap();
+            let change = pasteboard.change(count - 1);
+            assert_eq!(change.change_count, count);
+            assert!(change.from_crosspaste);
+            assert!(!change.concealed);
+            assert_eq!(change.remote, RemoteSource::Local);
+            assert_eq!(pasteboard.read(), Some(contents.clone()));
+
+            let shared_count = pasteboard.write(&contents, false).unwrap();
+            assert!(shared_count > count);
+            let shared_change = pasteboard.change(count);
+            assert!(!shared_change.from_crosspaste);
+        });
+    }
+
+    #[test]
+    fn writes_multiple_files_and_images_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let first = dir.join("a b.txt");
+        let second = dir.join("测试.png");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "two").unwrap();
+        let png = super::super::image::tests_support::sample("png");
+
+        with_pasteboard(|pasteboard| {
+            let contents = PasteboardContents {
+                representations: vec![
+                    Representation::Files(vec![first.clone(), second.clone()]),
+                    Representation::Text("a b.txt\n测试.png".into()),
+                    Representation::Image(png.clone()),
+                ],
+            };
+            let count = pasteboard.write(&contents, true).unwrap();
+            assert!(pasteboard.change(count - 1).from_crosspaste);
+
+            let read = pasteboard.read().unwrap();
+            assert!(
+                read.representations
+                    .contains(&Representation::Text("a b.txt\n测试.png".into()))
+            );
+            assert!(
+                read.representations
+                    .contains(&Representation::Files(vec![first, second]))
+            );
+            assert!(read.representations.contains(&Representation::Image(png)));
+        });
+    }
+
+    #[test]
+    fn writing_empty_contents_returns_none() {
+        with_pasteboard(|pasteboard| {
+            assert_eq!(pasteboard.write(&PasteboardContents::default(), true), None);
+            assert_eq!(
+                pasteboard.write(
+                    &PasteboardContents {
+                        representations: vec![Representation::Files(Vec::new())],
+                    },
+                    true
+                ),
+                None
+            );
+        });
     }
 }

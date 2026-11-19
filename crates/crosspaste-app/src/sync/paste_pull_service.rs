@@ -17,6 +17,7 @@ use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
 use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
+use crate::paste::macos_pasteboard_service::MacosPasteboardService;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
@@ -34,6 +35,7 @@ pub struct PastePullService {
     file_pull: Arc<FilePullService>,
     icon_pull: Arc<SourceIconPull>,
     sync_manager: Arc<SyncManager>,
+    pasteboard: Option<Arc<MacosPasteboardService>>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
@@ -62,6 +64,7 @@ impl PastePullService {
             paste_dao,
             pull_client,
             sync_manager,
+            pasteboard: None,
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
@@ -73,6 +76,11 @@ impl PastePullService {
 
     pub fn with_ws_sessions(mut self, sessions: Arc<WsSessionManager>) -> Self {
         self.ws_sessions = Some(sessions);
+        self
+    }
+
+    pub fn with_pasteboard(mut self, pasteboard: Arc<MacosPasteboardService>) -> Self {
+        self.pasteboard = Some(pasteboard);
         self
     }
 
@@ -153,13 +161,19 @@ impl PastePullService {
         }
         let service = self.file_pull.clone();
         let icons = self.icon_pull.clone();
+        let pasteboard = self.pasteboard.clone();
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&source, claimed).await {
-                // An extension serves no icons.
-                Ok(Some(icon)) => {
-                    if let FileSource::Http { address, .. } = source {
+                Ok(Some(paste)) => {
+                    // An extension serves no icons.
+                    if let Some(icon) = paste.source.clone()
+                        && let FileSource::Http { address, .. } = source
+                    {
                         icons.schedule(&peer, icon, IconEndpoint::Resolved(address));
+                    }
+                    if let Some(pasteboard) = pasteboard {
+                        pasteboard.enqueue_remote_paste(paste);
                     }
                 }
                 Ok(None) => {}

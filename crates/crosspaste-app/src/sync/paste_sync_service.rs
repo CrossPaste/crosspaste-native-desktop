@@ -44,6 +44,7 @@ pub struct PasteSyncService {
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
+    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
 }
 
 /// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
@@ -115,9 +116,18 @@ impl PasteSyncService {
                 receive_locks: Arc::default(),
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
+                pasteboard: None,
             },
             incoming,
         )
+    }
+
+    pub fn with_pasteboard(
+        mut self,
+        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
+    ) -> Self {
+        self.pasteboard = Some(pasteboard);
+        self
     }
 
     pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
@@ -143,6 +153,7 @@ impl PasteSyncService {
         let relay = self.relay.clone();
         let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
+        let pasteboard = self.pasteboard.clone();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
@@ -163,9 +174,17 @@ impl PasteSyncService {
                     None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
                 };
             }
+            let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
             let local_id = store_live(dao, paste, max_non_file_bytes).await?;
             if let Some(receipt) = receipt {
                 lock(&recent).insert(receipt);
+            }
+            if let Some(local_paste_id) = local_id
+                && let Some(pasteboard) = pasteboard
+                && let Some(mut stored) = clipboard_paste
+            {
+                stored.id = local_paste_id;
+                pasteboard.enqueue_remote_paste(stored);
             }
             if enable_relay
                 && let Some(local_paste_id) = local_id

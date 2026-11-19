@@ -171,6 +171,16 @@ impl ImageWriter for MacosImageWriter {
         objc2::rc::autoreleasepool(|_| rgba(&*decode(data)?))
     }
 
+    fn encode_png(&self, data: &[u8]) -> Option<Vec<u8>> {
+        objc2::rc::autoreleasepool(|_| {
+            let image = decode(data)?;
+            if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Some(data.to_vec());
+            }
+            encode(&image, "png")
+        })
+    }
+
     fn write_image(&self, data: &[u8], format: &str, path: &Path) -> bool {
         let encoded =
             objc2::rc::autoreleasepool(|_| decode(data).and_then(|image| encode(&image, format)));
@@ -278,5 +288,26 @@ mod tests {
         let mut pixels = [64, 32, 0, 128, 10, 10, 10, 0, 1, 2, 3, 255];
         unpremultiply(&mut pixels);
         assert_eq!(pixels, [128, 64, 0, 128, 10, 10, 10, 0, 1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn encodes_supported_formats_to_png_and_rejects_corrupt_data() {
+        let png = sample_png();
+        assert_eq!(
+            MacosImageWriter.encode_png(&png).as_deref(),
+            Some(png.as_slice())
+        );
+
+        for format in ["jpeg", "gif", "bmp", "tiff"] {
+            let encoded = MacosImageWriter.encode_png(&written(format)).expect(format);
+            assert_eq!(&encoded[..4], b"\x89PNG", "{format}");
+            assert_eq!(image_size(&encoded), Some((2, 1)), "{format}");
+        }
+
+        assert_eq!(MacosImageWriter.encode_png(b"not an image"), None);
+        assert_eq!(
+            MacosImageWriter.encode_png(b"\x89PNG\r\n\x1a\ncorrupt"),
+            None
+        );
     }
 }

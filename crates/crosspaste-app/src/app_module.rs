@@ -40,9 +40,10 @@ use crate::pairing::system_clock;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::plugin::process_plugin::process_plugins;
-use crate::paste::plugin::type_plugin::{FilePluginDependencies, type_plugins};
+use crate::paste::plugin::type_plugin::{FilePluginDependencies, PasteWriteScope, type_plugins};
 use crate::paste::source_exclusion::DesktopSourceExclusionService;
 use crate::paste::transferable_consumer::TransferableConsumer;
+use crate::paste::transferable_producer::TransferableProducer;
 use crate::paste::{system_image_writer, system_pasteboard};
 use crate::paths;
 use crate::platform_utils::platform;
@@ -118,29 +119,36 @@ impl AppModule {
                 user_data_path_provider.clone(),
             ),
         ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: app_info.app_instance_id.clone(),
+            max_backup_file_size: config.max_backup_file_size,
+            user_data_path_provider: user_data_path_provider.clone(),
+            image_writer: system_image_writer(),
+        });
         let transferable_consumer = Arc::new(TransferableConsumer::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             paste_release_service,
-            type_plugins(FilePluginDependencies {
-                app_instance_id: app_info.app_instance_id.clone(),
-                max_backup_file_size: config.max_backup_file_size,
-                user_data_path_provider: user_data_path_provider.clone(),
-                image_writer: system_image_writer(),
-            }),
+            plugins.clone(),
         ));
+        let transferable_producer = Arc::new(TransferableProducer::new(plugins));
         let pasteboard_service = system_pasteboard().map(|pasteboard| {
             Arc::new(MacosPasteboardService::new(
                 pasteboard,
                 transferable_consumer,
+                transferable_producer,
                 DesktopSourceExclusionService::new(
                     &config.source_exclusions,
                     &config.source_exclusion_patterns,
                 ),
                 PasteboardConfig {
+                    enable_pasteboard_listening: config.enable_pasteboard_listening,
                     enable_skip_pre_launch_pasteboard_content: config
                         .enable_skip_pre_launch_pasteboard_content,
                     last_pasteboard_change_count: config.last_pasteboard_change_count,
+                    paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
+                        config.paste_primary_type_only,
+                    ),
                 },
             ))
         });
@@ -193,7 +201,7 @@ impl AppModule {
             sync_info_factory.clone(),
         ));
         let ws_sessions = Arc::new(WsSessionManager::default());
-        let (paste_sync, relay_queue) = PasteSyncService::new(
+        let (mut paste_sync, relay_queue) = PasteSyncService::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             sync_runtime_info_dao.clone(),
@@ -201,6 +209,9 @@ impl AppModule {
             ws_sessions.clone(),
             &bootstrap.config,
         );
+        if let Some(pasteboard) = &pasteboard_service {
+            paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
+        }
         let paste_sync = Arc::new(paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
@@ -231,15 +242,17 @@ impl AppModule {
         paste_sync.attach_sync_manager(&sync_manager);
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
-        let paste_pull_service = Arc::new(
-            PastePullService::new(
-                paste_dao.clone(),
-                pull_client_api,
-                sync_manager.clone(),
-                &bootstrap.config,
-            )
-            .with_ws_sessions(ws_sessions.clone()),
-        );
+        let mut paste_pull_service = PastePullService::new(
+            paste_dao.clone(),
+            pull_client_api,
+            sync_manager.clone(),
+            &bootstrap.config,
+        )
+        .with_ws_sessions(ws_sessions.clone());
+        if let Some(pasteboard) = &pasteboard_service {
+            paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
+        }
+        let paste_pull_service = Arc::new(paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
@@ -271,12 +284,16 @@ impl AppModule {
             sync_manager.clone(),
             bootstrap.config.paste_sync.clone(),
         ));
-        let push_sessions = Arc::new(PushSessionManager::new(
+        let mut push_sessions = PushSessionManager::new(
             paste_dao.clone(),
             user_data_path_provider,
             secure_store.secure_key_pair().clone(),
             &bootstrap.config,
-        ));
+        );
+        if let Some(pasteboard) = &pasteboard_service {
+            push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
+        }
+        let push_sessions = Arc::new(push_sessions);
         let paste_routing = Arc::new(
             PasteRouting::new(
                 app_info.app_instance_id.clone(),

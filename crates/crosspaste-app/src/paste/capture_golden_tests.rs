@@ -472,7 +472,9 @@ fn captures_release_what_kotlin_released() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
     use super::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
+    use super::plugin::type_plugin::{FilePluginDependencies, PasteWriteScope, type_plugins};
     use super::source_exclusion::DesktopSourceExclusionService;
+    use super::transferable_producer::TransferableProducer;
 
     let name = "polling";
     let text = |value: &str| {
@@ -483,13 +485,26 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
 
     let storage = tempfile::tempdir().unwrap();
     let (dao, consumer) = consumer(storage.path());
+    let producer = Arc::new(TransferableProducer::new(type_plugins(
+        FilePluginDependencies {
+            app_instance_id: "fixture-app".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: Arc::new(UserDataPathProvider::new(
+                storage.path().to_path_buf(),
+            )),
+            image_writer: super::system_image_writer(),
+        },
+    )));
     let service = Arc::new(MacosPasteboardService::new(
         Arc::new(pasteboard.clone()),
         consumer,
+        producer,
         DesktopSourceExclusionService::new("[]", "[]"),
         PasteboardConfig {
+            enable_pasteboard_listening: true,
             enable_skip_pre_launch_pasteboard_content: false,
             last_pasteboard_change_count: -1,
+            paste_write_scope: PasteWriteScope::PrimaryCategory,
         },
     ));
     service.start();
@@ -512,9 +527,30 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
             break;
         }
     }
+    assert_eq!(texts, ["after start"]);
+
+    // Writing through the service updates the real named pasteboard and is not re-captured.
+    let written_item = PasteItem::Text(crosspaste_core::paste::create::text(
+        vec!["Unicode String".into()],
+        "written by crosspaste".into(),
+        None,
+    ));
+    assert!(service.try_write_pasteboard_item(&written_item, true).await);
+    assert!(service.is_owner());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let after_write_texts: Vec<String> = dao
+        .get_paste_data_list(10)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.paste_state == paste_state::LOADED)
+        .filter_map(|p| match p.paste_appear_item {
+            Some(PasteItem::Text(t)) => Some(t.text),
+            _ => None,
+        })
+        .collect();
     service.stop();
     pasteboard.release();
-    assert_eq!(texts, ["after start"]);
+    assert_eq!(after_write_texts, ["after start"]);
 }
 
 #[test]

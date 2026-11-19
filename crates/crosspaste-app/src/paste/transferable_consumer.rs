@@ -17,7 +17,7 @@ pub struct TransferableConsumer {
     app_instance_id: String,
     dao: Arc<SqlPasteDao>,
     release_service: Arc<PasteReleaseService>,
-    plugins: Vec<Box<dyn PasteTypePlugin>>,
+    plugins: Vec<Arc<dyn PasteTypePlugin>>,
 }
 
 impl TransferableConsumer {
@@ -25,7 +25,7 @@ impl TransferableConsumer {
         app_instance_id: String,
         dao: Arc<SqlPasteDao>,
         release_service: Arc<PasteReleaseService>,
-        plugins: Vec<Box<dyn PasteTypePlugin>>,
+        plugins: Vec<Arc<dyn PasteTypePlugin>>,
     ) -> Self {
         Self {
             app_instance_id,
@@ -39,7 +39,7 @@ impl TransferableConsumer {
         self.plugins
             .iter()
             .find(|p| p.accepts(representation))
-            .map(Box::as_ref)
+            .map(Arc::as_ref)
     }
 
     /// Records the contents as a paste. Blocks on the database and on HTML parsing.

@@ -37,6 +37,7 @@ pub struct PushSessionManager {
     paths: Arc<UserDataPathProvider>,
     identity: Arc<SecureKeyPair>,
     destination: FileReceiveDestination,
+    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -82,11 +83,20 @@ impl PushSessionManager {
             paths,
             identity,
             destination: FileReceiveDestination::new(config),
+            pasteboard: None,
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
             interrupted: Mutex::default(),
         }
+    }
+
+    pub fn with_pasteboard(
+        mut self,
+        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
+    ) -> Self {
+        self.pasteboard = Some(pasteboard);
+        self
     }
 
     #[cfg(test)]
@@ -359,6 +369,9 @@ impl PushSessionManager {
         }
         lock(&session.progress).state = SessionState::Complete;
         lock(&self.sessions).remove(&id);
+        if let Some(pasteboard) = &self.pasteboard {
+            pasteboard.enqueue_remote_paste(session.paste.clone());
+        }
         Ok(())
     }
 

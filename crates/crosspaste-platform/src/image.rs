@@ -24,4 +24,7 @@ pub trait ImageWriter: Send + Sync {
 
     /// The pixels of the first image of `data`.
     fn decode_rgba(&self, data: &[u8]) -> Option<RgbaImage>;
+
+    /// Decodes `data` and encodes the first image as PNG bytes (for clipboard writes).
+    fn encode_png(&self, data: &[u8]) -> Option<Vec<u8>>;
 }
