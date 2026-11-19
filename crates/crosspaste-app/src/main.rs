@@ -1,6 +1,9 @@
 mod app_info_factory;
 mod app_lock;
 mod app_module;
+// Launch-at-login is only used by interactive GUI sessions and Settings, never --headless.
+#[allow(dead_code)]
+mod app_startup;
 mod bootstrap;
 mod config;
 mod device;

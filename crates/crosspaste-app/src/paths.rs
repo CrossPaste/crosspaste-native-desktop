@@ -19,7 +19,7 @@ pub fn user_dir() -> io::Result<PathBuf> {
 
 /// Like Kotlin's `user.home`: `HOME` / `USERPROFILE`, else the account's profile
 /// directory (passwd entry on Unix, `GetUserProfileDirectory` on Windows).
-fn home_dir() -> io::Result<PathBuf> {
+pub fn home_dir() -> io::Result<PathBuf> {
     non_empty_home(std::env::home_dir())
 }
 
