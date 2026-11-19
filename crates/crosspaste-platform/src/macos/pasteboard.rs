@@ -10,12 +10,16 @@
 
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSWorkspace};
+use objc2_app_kit::{
+    NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
+};
 use objc2_foundation::{NSArray, NSData, NSString, NSURL};
 use std::path::PathBuf;
 
+use crate::image::ImageWriter;
+use crate::macos::image::MacosImageWriter;
 use crate::pasteboard::{
-    Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
+    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
 };
 
 const UTF8_TEXT: &str = "public.utf8-plain-text";
@@ -262,13 +266,28 @@ impl Pasteboard for MacosPasteboard {
         })
     }
 
-    fn active_app_name(&self) -> Option<String> {
+    fn active_app(&self) -> Option<ActiveApp> {
         autoreleasepool(|_| {
             let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
             // As Kotlin's `getCurrentActiveAppInfo`: an app without a bundle identifier is no
             // source.
-            app.bundleIdentifier()?;
-            Some(app.localizedName()?.to_string())
+            let bundle_id = app.bundleIdentifier()?.to_string();
+            let name = app.localizedName()?.to_string();
+            Some(ActiveApp { bundle_id, name })
+        })
+    }
+
+    fn app_icon_png(&self, bundle_id: &str) -> Option<Vec<u8>> {
+        autoreleasepool(|_| {
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(bundle_id),
+            );
+            let app = apps.firstObject()?;
+            let icon = app.icon()?;
+            let tiff = icon.TIFFRepresentation()?;
+            // SAFETY: `tiff` is an immutable `NSData` kept alive for the entire `encode_png` call.
+            let bytes = unsafe { tiff.as_bytes_unchecked() };
+            MacosImageWriter.encode_png(bytes)
         })
     }
 
@@ -673,5 +692,32 @@ mod tests {
                 None
             );
         });
+    }
+
+    #[test]
+    fn app_icon_png_renders_running_app_icon_and_skips_missing_bundle() {
+        let pasteboard = MacosPasteboard::general();
+        assert_eq!(
+            pasteboard.app_icon_png("com.crosspaste.nonexistent.bundle.id"),
+            None
+        );
+        // Finder is always running on a desktop macOS session; if running, its icon must encode
+        // to valid PNG bytes.
+        let finder_running = autoreleasepool(|_| {
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+                "com.apple.finder",
+            ))
+            .firstObject()
+            .is_some()
+        });
+        if finder_running {
+            let png = pasteboard
+                .app_icon_png("com.apple.finder")
+                .expect("Finder icon should encode to PNG");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(crate::macos::image::image_size(&png).is_some());
+        } else {
+            eprintln!("skipping live Finder icon assertion: com.apple.finder is not running");
+        }
     }
 }

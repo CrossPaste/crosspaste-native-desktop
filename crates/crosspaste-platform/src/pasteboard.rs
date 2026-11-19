@@ -75,6 +75,13 @@ impl PasteboardContents {
     }
 }
 
+/// The application in front when a clipboard change occurred.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveApp {
+    pub bundle_id: String,
+    pub name: String,
+}
+
 /// One platform's clipboard. Every method is cheap enough to call from a polling loop, but may
 /// block on the window server, so callers run it off the async executor.
 pub trait Pasteboard: Send + Sync {
@@ -88,8 +95,13 @@ pub trait Pasteboard: Send + Sync {
     /// cleared it has not written the new content), which the caller retries.
     fn read(&self) -> Option<PasteboardContents>;
 
-    /// The localized name of the application in front, the source of a capture.
-    fn active_app_name(&self) -> Option<String>;
+    /// The application in front, the source of a capture.
+    fn active_app(&self) -> Option<ActiveApp>;
+
+    /// Renders a running application's icon as PNG bytes (Kotlin `MacosApi.saveAppIcon`).
+    fn app_icon_png(&self, _bundle_id: &str) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Replaces the clipboard with `contents`, returning the new change count on success, or
     /// `None` when `contents` has nothing writable or the OS write failed. When `local_only` is
