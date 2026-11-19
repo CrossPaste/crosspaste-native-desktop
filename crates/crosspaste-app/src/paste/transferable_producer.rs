@@ -415,7 +415,9 @@ mod tests {
         assert!(single.local_only);
     }
 
-    // ---- Ports of Kotlin DesktopUrlTypePluginTest, DesktopFilesTypePluginTest, DesktopImageTypePluginTest ----
+    // ---- Ports of Kotlin DesktopUrlTypePluginTest, DesktopFilesTypePluginTest (macOS
+    // representations; text/uri-list and gnome-copied-files belong to Linux), and
+    // DesktopImageTypePluginTest ----
 
     #[test]
     fn url_plugin_offers_plain_text_fallback_without_overwriting_existing_text() {

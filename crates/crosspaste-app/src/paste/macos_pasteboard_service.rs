@@ -56,6 +56,10 @@ pub struct MacosPasteboardService {
     source_exclusion: DesktopSourceExclusionService,
     config: PasteboardConfig,
     change_count: AtomicI64,
+    /// Serializes clipboard writes against `poll_pasteboard`'s change-count/ownership check so a
+    /// poll can never observe a new `changeCount` from `write()` before `owner_change_count` is
+    /// recorded (especially when `local_only == false`).
+    write_lock: tokio::sync::Mutex<()>,
     /// The change count of our last clipboard write while we still own the clipboard (`None` once
     /// another app writes to the clipboard).
     owner_change_count: Mutex<Option<i64>>,
@@ -140,6 +144,7 @@ impl MacosPasteboardService {
             source_exclusion,
             change_count: AtomicI64::new(config.last_pasteboard_change_count),
             config,
+            write_lock: tokio::sync::Mutex::new(()),
             owner_change_count: Mutex::new(None),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
@@ -169,7 +174,8 @@ impl MacosPasteboardService {
         }
     }
 
-    /// Whether CrossPaste's last write is still the active content on the clipboard.
+    /// Whether CrossPaste's last write is still the active content on the clipboard. Updated by
+    /// the 280 ms polling loop, so an external copy can leave this `true` until the next poll.
     #[allow(dead_code)] // Used by the UI and clipboard ownership checks once wired.
     pub fn is_owner(&self) -> bool {
         self.owner_change_count.lock().unwrap().is_some()
@@ -223,6 +229,7 @@ impl MacosPasteboardService {
     }
 
     async fn write_prepared(&self, write: PasteboardWrite) -> bool {
+        let _guard = self.write_lock.lock().await;
         let written = blocking(&self.pasteboard, move |p| {
             p.write(&write.contents, write.local_only)
         })
@@ -256,7 +263,16 @@ impl MacosPasteboardService {
             match next {
                 Some(paste) => {
                     if self.config.enable_pasteboard_listening {
-                        self.try_write_pasteboard(&paste, true, None).await;
+                        // Run each write in its own task so a panic in an AppKit/platform call is
+                        // logged and does not kill the remote writer loop.
+                        let service = self.clone();
+                        if let Err(e) = tokio::spawn(async move {
+                            service.try_write_pasteboard(&paste, true, None).await;
+                        })
+                        .await
+                        {
+                            error!("Failed to write remote paste to the pasteboard: {e}");
+                        }
                     }
                 }
                 None => self.remote_write_notify.notified().await,
@@ -282,27 +298,31 @@ impl MacosPasteboardService {
 
     /// One poll of the change count. Returns the capture it started, if any.
     async fn poll_pasteboard(&self, first_read: bool) -> Option<JoinHandle<()>> {
-        let known = self.change_count.load(Ordering::Relaxed);
-        let change = blocking(&self.pasteboard, move |p| p.change(known)).await;
-        if change.change_count == known {
-            return None;
-        }
-        info!(
-            "currentChangeCount {} changeCount {known}",
-            change.change_count
-        );
-        let first_change = first_read && known == self.config.last_pasteboard_change_count;
-        self.change_count
-            .store(change.change_count, Ordering::Relaxed);
-
-        let is_own_write = {
-            let mut owner = self.owner_change_count.lock().unwrap();
-            if *owner == Some(change.change_count) {
-                true
-            } else {
-                *owner = None;
-                false
+        let (change, first_change, is_own_write) = {
+            let _guard = self.write_lock.lock().await;
+            let known = self.change_count.load(Ordering::Relaxed);
+            let change = blocking(&self.pasteboard, move |p| p.change(known)).await;
+            if change.change_count == known {
+                return None;
             }
+            info!(
+                "currentChangeCount {} changeCount {known}",
+                change.change_count
+            );
+            let first_change = first_read && known == self.config.last_pasteboard_change_count;
+            self.change_count
+                .store(change.change_count, Ordering::Relaxed);
+
+            let is_own_write = {
+                let mut owner = self.owner_change_count.lock().unwrap();
+                if *owner == Some(change.change_count) {
+                    true
+                } else {
+                    *owner = None;
+                    false
+                }
+            };
+            (change, first_change, is_own_write)
         };
 
         if change.remote == RemoteSource::UniversalClipboard {
@@ -371,6 +391,108 @@ impl MacosPasteboardService {
 }
 
 #[cfg(test)]
+pub(crate) type RecordedWrites = Arc<Mutex<Vec<(PasteboardContents, bool)>>>;
+
+#[cfg(test)]
+pub(crate) fn recording_pasteboard_service(
+    storage: Arc<crosspaste_storage::path::UserDataPathProvider>,
+) -> (Arc<MacosPasteboardService>, RecordedWrites) {
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_platform::pasteboard::PasteboardChange;
+    use crosspaste_storage::Database;
+    use crosspaste_storage::paste::SqlPasteDao;
+
+    use crate::paste::paste_release_service::PasteReleaseService;
+    use crate::paste::plugin::process_plugin::process_plugins;
+    use crate::paste::plugin::type_plugin::{FilePluginDependencies, type_plugins};
+
+    struct RecordingPasteboard {
+        writes: Arc<Mutex<Vec<(PasteboardContents, bool)>>>,
+        change_count: AtomicI64,
+    }
+
+    impl Pasteboard for RecordingPasteboard {
+        fn change_count(&self) -> i64 {
+            self.change_count.load(Ordering::Relaxed)
+        }
+
+        fn change(&self, _known: i64) -> PasteboardChange {
+            PasteboardChange {
+                change_count: self.change_count.load(Ordering::Relaxed),
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+            }
+        }
+
+        fn read(&self) -> Option<PasteboardContents> {
+            None
+        }
+
+        fn active_app_name(&self) -> Option<String> {
+            None
+        }
+
+        fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+            if contents.representations.is_empty() {
+                return None;
+            }
+            self.writes
+                .lock()
+                .unwrap()
+                .push((contents.clone(), local_only));
+            Some(self.change_count.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+    }
+
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let pasteboard = Arc::new(RecordingPasteboard {
+        writes: writes.clone(),
+        change_count: AtomicI64::new(0),
+    });
+    let database = Arc::new(Database::open_in_memory().unwrap());
+    let app_info = AppInfo {
+        app_instance_id: "test-instance".into(),
+        app_version: "1.0.0".into(),
+        app_revision: "abc".into(),
+        user_name: "testUser".into(),
+        pairing_version: None,
+    };
+    let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+    let release = Arc::new(PasteReleaseService::new(
+        dao.clone(),
+        storage.clone(),
+        process_plugins(1 << 20, storage.clone()),
+    ));
+    let plugins = type_plugins(FilePluginDependencies {
+        app_instance_id: "test-instance".into(),
+        max_backup_file_size: 32,
+        user_data_path_provider: storage,
+        image_writer: crate::paste::system_image_writer(),
+    });
+    let consumer = Arc::new(TransferableConsumer::new(
+        "test-instance".into(),
+        dao,
+        release,
+        plugins.clone(),
+    ));
+    let producer = Arc::new(TransferableProducer::new(plugins));
+    let service = Arc::new(MacosPasteboardService::new(
+        pasteboard,
+        consumer,
+        producer,
+        DesktopSourceExclusionService::new("[]", "[]"),
+        PasteboardConfig {
+            enable_pasteboard_listening: true,
+            enable_skip_pre_launch_pasteboard_content: true,
+            last_pasteboard_change_count: 0,
+            paste_write_scope: PasteWriteScope::PrimaryCategory,
+        },
+    ));
+    (service, writes)
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
 
@@ -402,6 +524,8 @@ mod tests {
         writes_during_read: i64,
         /// The next change lookup panics.
         panic_once: bool,
+        /// The next clipboard write panics.
+        panic_write_once: bool,
     }
 
     impl FakePasteboard {
@@ -445,10 +569,14 @@ mod tests {
         }
 
         fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+            let mut state = self.state.lock().unwrap();
+            if std::mem::take(&mut state.panic_write_once) {
+                drop(state);
+                panic!("clipboard write failed");
+            }
             if contents.representations.is_empty() {
                 return None;
             }
-            let mut state = self.state.lock().unwrap();
             state.change_count += 1;
             state.from_crosspaste = local_only;
             state.concealed = false;
@@ -756,5 +884,41 @@ mod tests {
         );
         fixture.service.enqueue_remote_paste(text_paste("ignored"));
         assert!(fixture.service.remote_write_slot.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_remote_write_is_logged_and_subsequent_writes_still_run() {
+        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
+        fixture.pasteboard.state.lock().unwrap().panic_write_once = true;
+        fixture.service.start();
+        fixture.service.enqueue_remote_paste(text_paste("panics"));
+        for _ in 0..30 {
+            if !fixture.pasteboard.state.lock().unwrap().panic_write_once {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!fixture.pasteboard.state.lock().unwrap().panic_write_once);
+
+        fixture
+            .service
+            .enqueue_remote_paste(text_paste("after panic"));
+        for _ in 0..30 {
+            let contents = fixture.pasteboard.state.lock().unwrap().contents.clone();
+            if contents
+                .as_ref()
+                .is_some_and(|c| c.representations == [Representation::Text("after panic".into())])
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fixture.service.stop();
+        assert_eq!(
+            fixture.pasteboard.state.lock().unwrap().contents,
+            Some(PasteboardContents {
+                representations: vec![Representation::Text("after panic".into())],
+            })
+        );
     }
 }
