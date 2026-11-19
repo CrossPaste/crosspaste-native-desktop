@@ -1,8 +1,6 @@
 mod app_info_factory;
 mod app_lock;
 mod app_module;
-// Launch-at-login is only used by interactive GUI startup (Kotlin `CrossPaste.kt`), never --headless.
-#[allow(dead_code)]
 mod app_startup;
 mod bootstrap;
 mod config;
@@ -34,6 +32,7 @@ mod terminal_text;
 // The handler queries and manual resolves are driven by the UI, mDNS, and sync.
 #[allow(dead_code)]
 mod sync;
+mod ui_service;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -43,32 +42,26 @@ use base64::engine::general_purpose::STANDARD;
 use tracing_subscriber::EnvFilter;
 
 const HEADLESS_FLAG: &str = "--headless";
+const MINIMIZE_FLAG: &str = "--minimize";
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchMode {
+    SendFile(send_command::SendFile),
+    Pair(net::HostAndPort),
+    Headless,
+    Gui { minimize: bool },
+}
 
 fn main() -> ExitCode {
     init_logging();
 
-    let file_send = match send_command::parse(std::env::args_os()) {
-        Ok(command) => command,
+    let mode = match parse_launch_mode(std::env::args_os()) {
+        Ok(mode) => mode,
         Err(error) => {
             tracing::error!("{error}");
             return ExitCode::FAILURE;
         }
     };
-    let pair_target = match pair_target(std::env::args_os()) {
-        Ok(target) => target,
-        Err(e) => {
-            tracing::error!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if file_send.is_none() && pair_target.is_none() && !is_headless(std::env::args_os()) {
-        tracing::error!(
-            "the UI is not implemented yet; use {HEADLESS_FLAG}, `{} <host>[:port]`, or `{} <paste-id> <peer-id>` with the headless service running and the peer connected",
-            pair_command::PAIR_COMMAND,
-            send_command::SEND_COMMAND,
-        );
-        return ExitCode::FAILURE;
-    }
 
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -77,8 +70,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match (file_send, pair_target) {
-        (Some(command), _) => {
+
+    match mode {
+        LaunchMode::SendFile(command) => {
             let bootstrap = match bootstrap::bootstrap() {
                 Ok(bootstrap) => bootstrap,
                 Err(e) => {
@@ -88,7 +82,7 @@ fn main() -> ExitCode {
             };
             runtime.block_on(send_command::run(bootstrap, command))
         }
-        (_, Some(to)) => {
+        LaunchMode::Pair(to) => {
             let bootstrap = match bootstrap::bootstrap() {
                 Ok(bootstrap) => bootstrap,
                 Err(e) => {
@@ -98,25 +92,71 @@ fn main() -> ExitCode {
             };
             runtime.block_on(run_pair(bootstrap, to))
         }
-        _ => {
-            let single = match bootstrap::bootstrap_single_instance() {
+        LaunchMode::Headless => {
+            let single = match resolve_single_instance(true, bootstrap::bootstrap_single_instance())
+            {
                 Ok(single) => single,
-                Err(bootstrap::BootstrapError::AlreadyRunning { running_pid }) => {
-                    let pid = running_pid
-                        .map(|pid| format!(" (pid {pid})"))
-                        .unwrap_or_default();
-                    eprintln!(
-                        "Error: another CrossPaste instance is already running{pid}. \
-                         Only one CrossPaste process (desktop app or headless daemon) can run per user."
-                    );
-                    return ExitCode::FAILURE;
-                }
-                Err(bootstrap::BootstrapError::Io(e)) => {
-                    tracing::error!("CrossPaste failed to bootstrap: {e}");
-                    return ExitCode::FAILURE;
-                }
+                Err(code) => return code,
             };
             runtime.block_on(run_headless(single))
+        }
+        LaunchMode::Gui { minimize } => {
+            let single =
+                match resolve_single_instance(false, bootstrap::bootstrap_single_instance()) {
+                    Ok(single) => single,
+                    Err(code) => return code,
+                };
+            run_gui(runtime, single, minimize)
+        }
+    }
+}
+
+fn parse_launch_mode(args: impl IntoIterator<Item = OsString>) -> Result<LaunchMode, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if let Some(command) = send_command::parse(args.iter().cloned())? {
+        return Ok(LaunchMode::SendFile(command));
+    }
+    if let Some(target) = pair_target(args.iter().cloned())? {
+        return Ok(LaunchMode::Pair(target));
+    }
+    if is_headless(args.iter().cloned()) {
+        return Ok(LaunchMode::Headless);
+    }
+    Ok(LaunchMode::Gui {
+        minimize: is_minimize(args),
+    })
+}
+
+/// Maps single-instance bootstrap results to the Kotlin exit-code contract:
+/// - GUI second instance exits silently with code 0 (`CrossPaste.kt:293`).
+/// - Headless second instance prints an error to stderr and exits with code 1 (`CrossPaste.kt:285-291`).
+fn resolve_single_instance(
+    headless: bool,
+    result: Result<bootstrap::SingleInstanceBootstrap, bootstrap::BootstrapError>,
+) -> Result<bootstrap::SingleInstanceBootstrap, ExitCode> {
+    match result {
+        Ok(single) => Ok(single),
+        Err(bootstrap::BootstrapError::AlreadyRunning { running_pid }) => {
+            if headless {
+                let pid = running_pid
+                    .map(|pid| format!(" (pid {pid})"))
+                    .unwrap_or_default();
+                eprintln!(
+                    "Error: another CrossPaste instance is already running{pid}. \
+                     Only one CrossPaste process (desktop app or headless daemon) can run per user."
+                );
+                Err(ExitCode::FAILURE)
+            } else {
+                tracing::debug!(
+                    running_pid = running_pid.as_deref().unwrap_or("unknown"),
+                    "Another CrossPaste instance is already running; exiting silently"
+                );
+                Err(ExitCode::SUCCESS)
+            }
+        }
+        Err(bootstrap::BootstrapError::Io(e)) => {
+            tracing::error!("CrossPaste failed to bootstrap: {e}");
+            Err(ExitCode::FAILURE)
         }
     }
 }
@@ -177,6 +217,12 @@ fn is_headless(args: impl IntoIterator<Item = OsString>) -> bool {
     args.into_iter().any(|arg| arg == HEADLESS_FLAG)
 }
 
+/// Launch-at-login switch passed by macOS LaunchAgent plists (both Kotlin-migrated and Rust-created).
+/// Uses `OsString` so a non-UTF-8 argument cannot panic.
+fn is_minimize(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter().any(|arg| arg == MINIMIZE_FLAG)
+}
+
 /// Logs go to stderr so stdout stays free for CLI output.
 fn init_logging() {
     let (filter, invalid) = match EnvFilter::try_from_default_env() {
@@ -195,6 +241,60 @@ fn init_logging() {
             "invalid {}, falling back to info: {e}",
             EnvFilter::DEFAULT_ENV
         );
+    }
+}
+
+fn run_gui(
+    runtime: tokio::runtime::Runtime,
+    single: bootstrap::SingleInstanceBootstrap,
+    minimize: bool,
+) -> ExitCode {
+    let (bootstrap, mut app_lock) = single.into_parts();
+    let enable_auto_start_up = bootstrap.config.enable_auto_start_up;
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        app_instance_id = %bootstrap.app_instance_id,
+        user_dir = %bootstrap.user_dir.display(),
+        data_dir = %bootstrap.data_dir.display(),
+        minimize,
+        "CrossPaste starting in GUI mode"
+    );
+    let Some(mut app) = app_module(bootstrap) else {
+        app_lock.release_lock();
+        return ExitCode::FAILURE;
+    };
+    if let Err(e) = runtime.block_on(app.start_gui()) {
+        tracing::error!("CrossPaste failed to start: {e}");
+        runtime.block_on(app.shutdown());
+        drop(app);
+        app_lock.release_lock();
+        return ExitCode::FAILURE;
+    }
+
+    // Kotlin `CrossPaste.kt` (!headless): reconcile OS login-item registration with config.
+    // Debug builds are a no-op inside `DesktopAppStartUpService`.
+    match app_startup::DesktopAppStartUpService::for_current_app() {
+        Ok(startup_service) => startup_service.follow_config(enable_auto_start_up),
+        Err(e) => tracing::warn!("Failed to initialize auto-startup service: {e}"),
+    }
+
+    let ui_service = app.ui_service(runtime.handle().clone());
+    let ui_result = crosspaste_ui::run(ui_service.clone(), crosspaste_ui::UiOptions { minimize });
+    drop(ui_service);
+
+    runtime.block_on(app.shutdown());
+    drop(app);
+    app_lock.release_lock();
+
+    match ui_result {
+        Ok(()) => {
+            tracing::info!("CrossPaste stopped");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            tracing::error!("CrossPaste UI exited with an error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -290,6 +390,71 @@ mod tests {
     }
 
     #[test]
+    fn minimize_flag_anywhere_in_args() {
+        assert!(is_minimize(args(&["crosspaste", "--minimize"])));
+        assert!(is_minimize(args(&["crosspaste", "x", "--minimize", "y"])));
+    }
+
+    #[test]
+    fn no_minimize_flag() {
+        assert!(!is_minimize(args(&["crosspaste"])));
+        assert!(!is_minimize(args(&[
+            "crosspaste",
+            "--minimize=true",
+            "minimize"
+        ])));
+    }
+
+    #[test]
+    fn parse_launch_mode_routes_cli_and_gui() {
+        assert_eq!(
+            parse_launch_mode(args(&["crosspaste"])),
+            Ok(LaunchMode::Gui { minimize: false })
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["crosspaste", "--minimize"])),
+            Ok(LaunchMode::Gui { minimize: true })
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["crosspaste", "--headless"])),
+            Ok(LaunchMode::Headless)
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["crosspaste", "--headless", "--minimize"])),
+            Ok(LaunchMode::Headless)
+        );
+        assert_eq!(
+            parse_launch_mode(args(&["crosspaste", "pair", "10.0.0.5:13200"])),
+            Ok(LaunchMode::Pair(net::HostAndPort::new("10.0.0.5", 13200)))
+        );
+    }
+
+    #[test]
+    fn resolve_single_instance_exits_silently_for_gui_and_fails_for_headless() {
+        let gui_conflict = resolve_single_instance(
+            false,
+            Err(bootstrap::BootstrapError::AlreadyRunning {
+                running_pid: Some("12345".into()),
+            }),
+        );
+        assert_eq!(gui_conflict.err(), Some(ExitCode::SUCCESS));
+
+        let headless_conflict = resolve_single_instance(
+            true,
+            Err(bootstrap::BootstrapError::AlreadyRunning {
+                running_pid: Some("12345".into()),
+            }),
+        );
+        assert_eq!(headless_conflict.err(), Some(ExitCode::FAILURE));
+
+        let io_failure = resolve_single_instance(
+            false,
+            Err(bootstrap::BootstrapError::Io(std::io::Error::other("boom"))),
+        );
+        assert_eq!(io_failure.err(), Some(ExitCode::FAILURE));
+    }
+
+    #[test]
     fn pair_command_takes_a_target() {
         assert_eq!(pair_target(args(&["crosspaste", "--headless"])), Ok(None));
         assert_eq!(pair_target(args(&["crosspaste"])), Ok(None));
@@ -307,6 +472,8 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let bad = OsString::from_vec(vec![0xff, 0xfe]);
         assert!(is_headless(vec![bad.clone(), OsString::from("--headless")]));
-        assert!(!is_headless(vec![bad]));
+        assert!(!is_headless(vec![bad.clone()]));
+        assert!(is_minimize(vec![bad.clone(), OsString::from("--minimize")]));
+        assert!(!is_minimize(vec![bad]));
     }
 }

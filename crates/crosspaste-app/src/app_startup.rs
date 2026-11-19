@@ -48,6 +48,7 @@ impl MacAppStartUpService {
         Ok(Self::new(&home_dir, MACOS_BUNDLE_ID, executable_path))
     }
 
+    #[cfg(test)]
     pub fn plist_path(&self) -> &Path {
         &self.plist_path
     }
@@ -145,6 +146,7 @@ impl DesktopAppStartUpService {
         }
     }
 
+    #[allow(dead_code)] // Used by the Settings UI launch-at-login toggle once wired.
     pub fn is_auto_start_up(&self) -> bool {
         if !self.is_production {
             return false;
@@ -154,6 +156,7 @@ impl DesktopAppStartUpService {
             .is_some_and(MacAppStartUpService::is_auto_start_up)
     }
 
+    #[allow(dead_code)] // Used by the Settings UI launch-at-login toggle once wired.
     pub fn make_auto_start_up(&self) {
         if !self.is_production {
             return;
@@ -163,6 +166,7 @@ impl DesktopAppStartUpService {
         }
     }
 
+    #[allow(dead_code)] // Used by the Settings UI launch-at-login toggle once wired.
     pub fn remove_auto_start_up(&self) {
         if !self.is_production {
             return;

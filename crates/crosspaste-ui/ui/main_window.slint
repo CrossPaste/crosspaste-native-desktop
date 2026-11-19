@@ -1,0 +1,222 @@
+import { Button, LineEdit, ListView, Palette } from "std-widgets.slint";
+
+export struct PasteItemModel {
+    preview: string,
+    type-label: string,
+    source: string,
+    remote: bool,
+    loading: bool,
+}
+
+export component MainWindow inherits Window {
+    title: "CrossPaste";
+    preferred-width: 560px;
+    preferred-height: 680px;
+    min-width: 380px;
+    min-height: 420px;
+
+    in-out property <string> search-query: "";
+    in property <[PasteItemModel]> items: [];
+    in property <int> selected-index: -1;
+    in property <string> status-text: "Click an item to copy it back to the clipboard";
+
+    callback search-changed(string);
+    callback refresh-requested();
+    callback reload-items();
+    callback select-index(int);
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 10px;
+
+        // Header
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Text {
+                    text: "CrossPaste";
+                    font-size: 18px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    background: Palette.alternate-background;
+                    border-radius: 10px;
+                    height: 22px;
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: root.items.length + " items";
+                            font-size: 11px;
+                            color: Palette.foreground;
+                            opacity: 0.75;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            Button {
+                text: "Refresh";
+                clicked => {
+                    root.refresh-requested();
+                }
+            }
+        }
+
+        // Search box
+        LineEdit {
+            text <=> root.search-query;
+            placeholder-text: "Search clipboard history...";
+            edited(text) => {
+                root.search-changed(text);
+            }
+            accepted(text) => {
+                root.search-changed(text);
+            }
+        }
+
+        // Clipboard list
+        if root.items.length == 0: Rectangle {
+            vertical-stretch: 1;
+            border-radius: 8px;
+            background: Palette.alternate-background;
+
+            Text {
+                text: root.search-query == "" ? "No clipboard items yet. Copy something in any app." : "No matching clipboard items.";
+                color: Palette.foreground;
+                opacity: 0.65;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.items.length > 0: ListView {
+            vertical-stretch: 1;
+
+            for item[idx] in root.items: Rectangle {
+                height: 76px;
+                border-radius: 8px;
+                background: idx == root.selected-index
+                    ? Palette.selection-background.with-alpha(0.18)
+                    : touch.has-hover
+                        ? Palette.alternate-background
+                        : transparent;
+                border-width: idx == root.selected-index ? 1px : 0px;
+                border-color: Palette.accent-background;
+
+                touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.select-index(idx);
+                    }
+                }
+
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 4px;
+
+                    // Metadata row
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        Rectangle {
+                            background: Palette.accent-background.with-alpha(0.16);
+                            border-radius: 4px;
+                            height: 18px;
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: item.type-label;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Palette.foreground;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if item.source != "": Text {
+                            text: item.source;
+                            font-size: 11px;
+                            color: Palette.foreground;
+                            opacity: 0.65;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if item.remote: Rectangle {
+                            background: Palette.alternate-background;
+                            border-radius: 4px;
+                            height: 18px;
+
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: "Remote";
+                                    font-size: 11px;
+                                    color: Palette.foreground;
+                                    opacity: 0.8;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+
+                        if item.loading: Text {
+                            text: "Loading...";
+                            font-size: 11px;
+                            color: Palette.foreground;
+                            opacity: 0.6;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // Preview text
+                    Text {
+                        text: item.preview;
+                        font-size: 13px;
+                        color: Palette.foreground;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        // Status bar
+        Rectangle {
+            height: 26px;
+            border-radius: 6px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+
+                Text {
+                    text: root.status-text;
+                    font-size: 12px;
+                    color: Palette.foreground;
+                    opacity: 0.8;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+}

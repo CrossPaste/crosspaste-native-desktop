@@ -34,6 +34,7 @@ pub struct PasteReleaseService {
     image_dedup_mutex: Vec<Mutex<()>>,
     hasher: RandomState,
     paste_sync: OnceLock<Weak<PasteSyncService>>,
+    change_notifier: OnceLock<tokio::sync::broadcast::Sender<()>>,
 }
 
 fn files(item: &PasteItem) -> Option<&crosspaste_core::paste::FilesPasteItem> {
@@ -56,11 +57,16 @@ impl PasteReleaseService {
             image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: RandomState::new(),
             paste_sync: OnceLock::new(),
+            change_notifier: OnceLock::new(),
         }
     }
 
     pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
         let _ = self.paste_sync.set(Arc::downgrade(sync));
+    }
+
+    pub fn attach_change_notifier(&self, notifier: tokio::sync::broadcast::Sender<()>) {
+        let _ = self.change_notifier.set(notifier);
     }
 
     /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the
@@ -155,6 +161,9 @@ impl PasteReleaseService {
                 None => self.dao.mark_delete_same_hash(id, paste_type.code, &hash)?,
             };
             debug!("Released paste {id}; retired the same content in tasks {retired:?}");
+            if let Some(notifier) = self.change_notifier.get() {
+                let _ = notifier.send(());
+            }
         }
         Ok(())
     }

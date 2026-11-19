@@ -58,6 +58,7 @@ use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
+use crate::ui_service::UiService;
 use crosspaste_storage::paste::SqlPasteDao;
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::secure::SqlSecureDao;
@@ -88,6 +89,7 @@ pub struct AppModule {
     paste_server: PasteServer,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    paste_changes: tokio::sync::broadcast::Sender<()>,
     enable_pasteboard_listening: bool,
     pid_file: DesktopPidFileService,
 }
@@ -113,6 +115,7 @@ impl AppModule {
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
+        let (paste_changes, _) = tokio::sync::broadcast::channel(32);
         let paste_release_service = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
             user_data_path_provider.clone(),
@@ -121,6 +124,7 @@ impl AppModule {
                 user_data_path_provider.clone(),
             ),
         ));
+        paste_release_service.attach_change_notifier(paste_changes.clone());
         let plugins = type_plugins(FilePluginDependencies {
             app_instance_id: app_info.app_instance_id.clone(),
             max_backup_file_size: config.max_backup_file_size,
@@ -360,9 +364,20 @@ impl AppModule {
             push_sweep: None,
             paste_server,
             pasteboard_service,
+            paste_changes,
             enable_pasteboard_listening,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
+    }
+
+    /// Creates the query/command facade used by `crosspaste-ui`.
+    pub fn ui_service(&self, runtime_handle: tokio::runtime::Handle) -> Arc<UiService> {
+        Arc::new(UiService::new(
+            self.paste_dao.clone(),
+            self.pasteboard_service.clone(),
+            runtime_handle,
+            self.paste_changes.clone(),
+        ))
     }
 
     /// Explicitly send a loaded local non-file paste to one peer through this running
@@ -441,6 +456,18 @@ impl AppModule {
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&mut self) -> io::Result<u16> {
+        self.start_inner(true)
+            .await
+            .map(|port| port.expect("headless start requires a bound server port"))
+    }
+
+    /// Starts the application in GUI mode: if the sync server fails to bind, logs a warning and
+    /// continues so local clipboard management remains usable (Kotlin `CrossPaste.kt`).
+    pub async fn start_gui(&mut self) -> io::Result<Option<u16>> {
+        self.start_inner(false).await
+    }
+
+    async fn start_inner(&mut self, fail_on_server_error: bool) -> io::Result<Option<u16>> {
         // Kotlin starts the pasteboard service first, when listening is enabled.
         if self.enable_pasteboard_listening
             && let Some(pasteboard_service) = &self.pasteboard_service
@@ -457,7 +484,14 @@ impl AppModule {
         }
         self.sync_manager.start();
         self.paste_pull_trigger.start();
-        let port = self.paste_server.start().await?;
+        let port = match self.paste_server.start().await {
+            Ok(port) => Some(port),
+            Err(error) if !fail_on_server_error => {
+                tracing::warn!(%error, "Sync server unavailable for this session");
+                None
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(queue) = self.sync_queue.take() {
             let paste_sync = self.paste_sync.clone();
             self.sync_worker = Some(tokio::spawn(async move {
