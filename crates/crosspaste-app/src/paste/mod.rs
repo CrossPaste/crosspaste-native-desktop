@@ -24,6 +24,7 @@ pub mod transferable_producer;
 #[cfg(all(test, target_os = "macos"))]
 mod capture_golden_tests;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crosspaste_platform::image::ImageWriter;
@@ -69,11 +70,12 @@ pub fn system_image_writer() -> Arc<dyn ImageWriter> {
     }
 }
 
-/// Kotlin `PasteSourceContext` for a local capture: the application the content came from.
-/// (`remote` is a paste received from a peer, never a capture; drag and drop and sync targets
-/// come with those features.)
+/// Kotlin `PasteSourceContext` for a local capture: the application the content came from and
+/// the peers it should sync to (`None` = all eligible peers; `Some(empty)` = skip syncing, e.g.
+/// Universal Clipboard content when only Apple peers are paired).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PasteSourceContext {
     pub source: Option<String>,
     pub remote: bool,
+    pub target_app_instance_ids: Option<HashSet<String>>,
 }

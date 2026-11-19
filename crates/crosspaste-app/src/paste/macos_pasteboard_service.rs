@@ -13,8 +13,9 @@
 //! `saveImagePathByApp`, with source icons), `CurrentPaste` tracking (with the UI), and saving
 //! `lastPasteboardChangeCount` on stop (config writes).
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use crosspaste_core::app_info::APP_NAME;
@@ -24,6 +25,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
+
+use crate::sync::sync_manager::SyncManager;
 
 use super::PasteSourceContext;
 use super::plugin::type_plugin::PasteWriteScope;
@@ -68,6 +71,7 @@ pub struct MacosPasteboardService {
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
+    sync_manager: OnceLock<Weak<SyncManager>>,
     job: Mutex<Option<JoinHandle<()>>>,
     remote_writer_job: Mutex<Option<JoinHandle<()>>>,
 }
@@ -150,9 +154,14 @@ impl MacosPasteboardService {
             owner_change_count: Mutex::new(None),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
+            sync_manager: OnceLock::new(),
             job: Mutex::new(None),
             remote_writer_job: Mutex::new(None),
         }
+    }
+
+    pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
+        let _ = self.sync_manager.set(Arc::downgrade(manager));
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -340,7 +349,8 @@ impl MacosPasteboardService {
             debug!("Ignoring concealed pasteboard content");
             None
         } else {
-            self.consume_change(change.change_count, first_change).await
+            self.consume_change(change.change_count, first_change, change.remote.is_remote())
+                .await
         }
     }
 
@@ -348,6 +358,7 @@ impl MacosPasteboardService {
         &self,
         expected_change_count: i64,
         first_change: bool,
+        remote: bool,
     ) -> Option<JoinHandle<()>> {
         let source = self.resolve_source(first_change).await;
         if self.source_exclusion.is_excluded(source.as_deref()) {
@@ -364,16 +375,32 @@ impl MacosPasteboardService {
         )
         .await?;
 
+        // Content that arrived via Universal Clipboard (or Xcode device sync) is already on
+        // every Apple device; only push it to non-Apple peers (Kotlin `nonAppleSyncTargets`).
+        let target_app_instance_ids = remote.then(|| self.non_apple_sync_targets());
         let consumer = self.consumer.clone();
         let context = PasteSourceContext {
             source,
             remote: false,
+            target_app_instance_ids,
         };
         Some(tokio::task::spawn_blocking(move || {
             if let Err(e) = consumer.consume(&contents, context) {
                 error!("Failed to consume pasteboard contents: {e}");
             }
         }))
+    }
+
+    fn non_apple_sync_targets(&self) -> HashSet<String> {
+        let Some(manager) = self.sync_manager.get().and_then(Weak::upgrade) else {
+            return HashSet::new();
+        };
+        manager
+            .get_sync_handlers()
+            .into_iter()
+            .filter(|(_, handler)| !handler.current_sync_runtime_info().platform.is_apple())
+            .map(|(id, _)| id)
+            .collect()
     }
 
     async fn resolve_source(&self, first_change: bool) -> Option<String> {
@@ -518,6 +545,7 @@ mod tests {
     #[derive(Default)]
     struct FakeState {
         change_count: i64,
+        remote: Option<RemoteSource>,
         concealed: bool,
         from_crosspaste: bool,
         contents: Option<PasteboardContents>,
@@ -554,7 +582,11 @@ mod tests {
             let moved = state.change_count != known;
             PasteboardChange {
                 change_count: state.change_count,
-                remote: RemoteSource::Local,
+                remote: if moved {
+                    state.remote.unwrap_or(RemoteSource::Local)
+                } else {
+                    RemoteSource::Local
+                },
                 from_crosspaste: moved && state.from_crosspaste,
                 concealed: moved && state.concealed,
             }
@@ -922,5 +954,230 @@ mod tests {
                 representations: vec![Representation::Text("after panic".into())],
             })
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn universal_clipboard_narrows_sync_targets_to_non_apple_peers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::routing::post;
+        use crosspaste_core::platform::Platform;
+        use crosspaste_storage::sync::sync_state;
+
+        use crate::config::AppConfig;
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::paste_client::PasteClient;
+        use crate::net::response::success_response;
+        use crate::net::routing::sync::{SyncRouting, sync_routing};
+        use crate::net::sync_info_factory::SyncInfoFactory;
+        use crate::net::ws::WsSessionManager;
+        use crate::paste::image_handler::tests::Recorder;
+        use crate::sync::paste_sync_service::PasteSyncService;
+        use crate::sync::test_support::{Device, LOOPBACK, serve, wait_until};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let desktop = Device::new("desktop");
+        let iphone = Device::new("iphone");
+        let pixel = Device::new("pixel");
+        desktop.pair(&iphone);
+        desktop.pair(&pixel);
+
+        let serve_peer = |peer: &Device, platform_name: &str, hits: Arc<AtomicUsize>| {
+            let mut platform = crate::platform_utils::platform().clone();
+            platform.name = platform_name.into();
+            let (port_tx, port_rx) = tokio::sync::watch::channel(0);
+            let sync_info_factory = Arc::new(SyncInfoFactory::new(
+                peer.app_info.clone(),
+                EndpointInfoFactory::new(port_rx, platform),
+            ));
+            let routing = Arc::new(SyncRouting {
+                app_info: peer.app_info.clone(),
+                network_interface_service: peer.network_interface_service.clone(),
+                secure_store: peer.secure_store.clone(),
+                sync_info_factory,
+                sync_manager: peer.sync_manager(),
+                control_challenge_store: Default::default(),
+                enable_remote_show_pairing_code: true,
+                acceptance_window: Arc::new(
+                    crate::pairing::acceptance_window::PairingAcceptanceWindow::with_defaults(
+                        crate::pairing::system_clock(),
+                    ),
+                ),
+            });
+            let router = sync_routing(routing)
+                .route(
+                    "/sync/paste",
+                    post(move || {
+                        let hits = hits.clone();
+                        async move {
+                            hits.fetch_add(1, Ordering::Relaxed);
+                            success_response()
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    peer.secure_store.clone(),
+                    crate::net::plugin::server_encryption::server_encryption,
+                ));
+            async move {
+                let served = serve(router).await;
+                port_tx.send_replace(served.port);
+                served
+            }
+        };
+
+        let apple_hits = Arc::new(AtomicUsize::new(0));
+        let apple_peer = serve_peer(&iphone, Platform::IPHONE, apple_hits.clone()).await;
+
+        let android_hits = Arc::new(AtomicUsize::new(0));
+        let android_peer = serve_peer(&pixel, Platform::ANDROID, android_hits.clone()).await;
+
+        let save_platform = |peer: &str, port: u16, platform_name: &str| {
+            use crosspaste_core::dto::sync::{EndpointInfo, SyncInfo};
+            let mut platform = crate::platform_utils::platform().clone();
+            platform.name = platform_name.into();
+            let sync_info = SyncInfo {
+                app_info: crate::app_info_factory::create_app_info(peer.into()),
+                endpoint_info: EndpointInfo {
+                    device_id: "device".into(),
+                    device_name: "Peer".into(),
+                    platform,
+                    host_info_list: Vec::new(),
+                    port: i32::from(port),
+                },
+            };
+            desktop
+                .dao
+                .insert_or_update_sync_info(&sync_info, None)
+                .unwrap();
+        };
+        let iphone_info = desktop.know(
+            &iphone,
+            apple_peer.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        save_platform(iphone.id(), apple_peer.port, Platform::IPHONE);
+        desktop.dao.update_connect_info(&iphone_info).unwrap();
+
+        let pixel_info = desktop.know(
+            &pixel,
+            android_peer.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        save_platform(pixel.id(), android_peer.port, Platform::ANDROID);
+        desktop.dao.update_connect_info(&pixel_info).unwrap();
+
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler("iphone").is_some()
+                && manager.get_sync_handler("pixel").is_some()
+        })
+        .await;
+
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            storage.clone(),
+        ));
+        let client = Arc::new(PasteClient::new(
+            desktop.id().into(),
+            desktop.secure_store.clone(),
+        ));
+        let (sync_service, queue) = PasteSyncService::new(
+            desktop.id().into(),
+            dao.clone(),
+            desktop.dao.clone(),
+            client,
+            Arc::new(WsSessionManager::default()),
+            &AppConfig::default(),
+        );
+        let sync_service = Arc::new(sync_service);
+        sync_service.attach_sync_manager(&manager);
+        let worker = tokio::spawn(sync_service.clone().run_sync_jobs(queue));
+
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(8 << 20, storage.clone()),
+        ));
+        release.attach_paste_sync(&sync_service);
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: desktop.id().into(),
+            max_backup_file_size: 1,
+            user_data_path_provider: storage,
+            image_writer: Arc::new(Recorder::default()),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            desktop.id().into(),
+            dao.clone(),
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let pasteboard = Arc::new(FakePasteboard::default());
+        let service = Arc::new(MacosPasteboardService::new(
+            pasteboard.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            RECORD_PRE_LAUNCH,
+        ));
+        service.attach_sync_manager(&manager);
+
+        {
+            let mut state = pasteboard.state.lock().unwrap();
+            state.change_count = 1;
+            state.remote = Some(RemoteSource::UniversalClipboard);
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Text("from iphone".into())],
+            });
+        }
+
+        assert_eq!(
+            service.non_apple_sync_targets(),
+            HashSet::from(["pixel".to_owned()])
+        );
+        let task = service.poll_pasteboard(true).await.unwrap();
+        task.await.unwrap();
+        assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(
+            manager
+                .get_sync_handler("pixel")
+                .unwrap()
+                .current_sync_runtime_info()
+                .connect_state,
+            sync_state::CONNECTED
+        );
+
+        wait_until(|| android_hits.load(Ordering::Relaxed) == 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(apple_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);
+
+        // Xcode DeviceSync also counts as remote and narrows to non-Apple peers.
+        {
+            let mut state = pasteboard.state.lock().unwrap();
+            state.change_count = 2;
+            state.remote = Some(RemoteSource::DeviceSync);
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Text("from xcode device".into())],
+            });
+        }
+        let task = service.poll_pasteboard(false).await.unwrap();
+        task.await.unwrap();
+        wait_until(|| android_hits.load(Ordering::Relaxed) == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(apple_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 2);
+
+        worker.abort();
+        let _ = worker.await;
+        manager.stop();
     }
 }

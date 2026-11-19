@@ -31,6 +31,9 @@ pub struct AppConfig {
     pub use_network_interfaces: String,
     #[serde(default = "default_true")]
     pub enable_auto_paste_pull: bool,
+    /// Whether the newest item from a history pull is written to the system clipboard.
+    #[serde(default)]
+    pub enable_auto_pull_write_clipboard: bool,
     #[serde(default)]
     pub enable_encrypt_sync: bool,
     #[serde(default)]
@@ -140,6 +143,7 @@ impl Default for AppConfig {
             enable_discovery: true,
             use_network_interfaces: default_empty_json_list(),
             enable_auto_paste_pull: true,
+            enable_auto_pull_write_clipboard: false,
             enable_encrypt_sync: false,
             enable_clipboard_relay: false,
             max_non_file_paste_size: default_max_non_file_paste_size(),
@@ -285,11 +289,13 @@ mod tests {
     #[test]
     fn reads_kotlin_pull_client_settings() {
         let config = load(
-            br#"{"enableAutoPastePull":false,"enableEncryptSync":true,"maxNonFilePasteSize":4}"#,
+            br#"{"enableAutoPastePull":false,"enableAutoPullWriteClipboard":true,"enableEncryptSync":true,"maxNonFilePasteSize":4}"#,
         );
         assert!(!config.enable_auto_paste_pull);
+        assert!(config.enable_auto_pull_write_clipboard);
         assert!(config.enable_encrypt_sync);
         assert_eq!(config.max_non_file_paste_size, 4);
+        assert!(!AppConfig::default().enable_auto_pull_write_clipboard);
     }
 
     #[test]
