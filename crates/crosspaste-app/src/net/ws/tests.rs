@@ -559,7 +559,7 @@ fn paste_service(
 ) -> (
     Arc<PasteSyncService>,
     Arc<crosspaste_storage::paste::SqlPasteDao>,
-    mpsc::Receiver<crate::sync::paste_sync_service::SyncJob>,
+    mpsc::UnboundedReceiver<crate::sync::paste_sync_service::SyncJob>,
 ) {
     use crosspaste_storage::{paste::SqlPasteDao, path::UserDataPathProvider};
 

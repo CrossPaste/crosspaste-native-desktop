@@ -1160,6 +1160,22 @@ mod tests {
         assert_eq!(apple_hits.load(Ordering::Relaxed), 0);
         assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);
 
+        // Xcode DeviceSync also counts as remote and narrows to non-Apple peers.
+        {
+            let mut state = pasteboard.state.lock().unwrap();
+            state.change_count = 2;
+            state.remote = Some(RemoteSource::DeviceSync);
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Text("from xcode device".into())],
+            });
+        }
+        let task = service.poll_pasteboard(false).await.unwrap();
+        task.await.unwrap();
+        wait_until(|| android_hits.load(Ordering::Relaxed) == 2).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(apple_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 2);
+
         worker.abort();
         let _ = worker.await;
         manager.stop();

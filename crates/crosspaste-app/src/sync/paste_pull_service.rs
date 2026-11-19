@@ -2057,7 +2057,6 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         use crosspaste_storage::paste::SourceIcon;
 
         use crate::paste::macos_pasteboard_service::recording_pasteboard_service;
-        use crate::sync::test_support::serve;
 
         let make_text = |id: i64, value: &str| {
             let item = PasteItem::Text(create::text(
@@ -2082,6 +2081,8 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             let dir = tempfile::tempdir().unwrap();
             let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
             let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.pair(&phone);
 
             let mut older = make_text(10, "older");
             older.source = Some("Notes".into());
@@ -2089,38 +2090,41 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             newer.source = Some("Safari".into());
             let batch = vec![older, newer];
 
-            let peer = serve(
-                Router::new()
-                    .route(
-                        "/pull/pasteBatchById",
-                        get(move || {
-                            let batch = batch.clone();
-                            async move { axum::Json(batch) }
-                        }),
-                    )
-                    .route(
-                        "/pull/icon/Notes",
-                        get(|| async {
-                            (
-                                [(header::CONTENT_TYPE, "application/octet-stream")],
-                                "notes-icon",
-                            )
-                        }),
-                    )
-                    .route(
-                        "/pull/icon/Safari",
-                        get(|| async {
-                            (
-                                [(header::CONTENT_TYPE, "application/octet-stream")],
-                                "safari-icon",
-                            )
-                        }),
-                    ),
-            )
-            .await;
+            let peer_manager = phone.sync_manager();
+            let peer = phone
+                .serve_routes(
+                    peer_manager.clone(),
+                    Router::new()
+                        .route(
+                            "/pull/pasteBatchById",
+                            get(move || {
+                                let batch = batch.clone();
+                                async move { axum::Json(batch) }
+                            }),
+                        )
+                        .route(
+                            "/pull/icon/Notes",
+                            get(|| async {
+                                (
+                                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                                    "notes-icon",
+                                )
+                            }),
+                        )
+                        .route(
+                            "/pull/icon/Safari",
+                            get(|| async {
+                                (
+                                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                                    "safari-icon",
+                                )
+                            }),
+                        ),
+                )
+                .await;
 
-            desktop.know_as(
-                "phone",
+            desktop.know(
+                &phone,
                 peer.port,
                 Vec::new(),
                 sync_state::CONNECTED,
@@ -2189,6 +2193,7 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
             pull.stop_downloads().await;
             pasteboard.stop();
             manager.stop();
+            peer_manager.stop();
         }
     }
 }

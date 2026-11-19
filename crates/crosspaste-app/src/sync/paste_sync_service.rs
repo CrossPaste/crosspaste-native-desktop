@@ -28,7 +28,6 @@ use super::sync_manager::SyncManager;
 
 pub const RELAY_SEEN_HEADER: &str = "x-relay-seen";
 const MAX_RELAY_IDS: usize = 256;
-const SYNC_QUEUE_CAPACITY: usize = 64;
 const MAX_CONCURRENT_SYNCS: usize = 8;
 const MAX_SYNC_ATTEMPTS: usize = 3;
 const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -46,7 +45,7 @@ pub struct PasteSyncService {
     enable_relay: bool,
     max_non_file_bytes: i64,
     retry_base_delay: Duration,
-    sync_jobs: mpsc::Sender<SyncJob>,
+    sync_jobs: mpsc::UnboundedSender<SyncJob>,
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
@@ -116,8 +115,8 @@ impl PasteSyncService {
         client: Arc<PasteClient>,
         sessions: Arc<WsSessionManager>,
         config: &crate::config::AppConfig,
-    ) -> (Self, mpsc::Receiver<SyncJob>) {
-        let (sync_jobs, incoming) = mpsc::channel(SYNC_QUEUE_CAPACITY);
+    ) -> (Self, mpsc::UnboundedReceiver<SyncJob>) {
+        let (sync_jobs, incoming) = mpsc::unbounded_channel();
         (
             Self {
                 local_id,
@@ -171,7 +170,7 @@ impl PasteSyncService {
     ) {
         if self
             .sync_jobs
-            .try_send(SyncJob::Local(LocalSync {
+            .send(SyncJob::Local(LocalSync {
                 paste_id,
                 target_app_instance_ids,
             }))
@@ -179,7 +178,7 @@ impl PasteSyncService {
         {
             tracing::warn!(
                 paste_id,
-                "Local paste released without auto-sync because the queue is unavailable"
+                "Local paste released without auto-sync because the worker has stopped"
             );
         }
     }
@@ -245,7 +244,7 @@ impl PasteSyncService {
                 }
                 if enable_relay
                     && sync_jobs
-                        .try_send(SyncJob::Relay(Relay {
+                        .send(SyncJob::Relay(Relay {
                             local_paste_id,
                             source,
                             seen,
@@ -254,7 +253,7 @@ impl PasteSyncService {
                 {
                     tracing::warn!(
                         local_paste_id,
-                        "Live paste stored without relay because the queue is unavailable"
+                        "Live paste stored without relay because the worker has stopped"
                     );
                 }
             }
@@ -264,7 +263,7 @@ impl PasteSyncService {
         .map_err(|_| Code::SYNC_PASTE_ERROR)?
     }
 
-    pub async fn run_sync_jobs(self: Arc<Self>, mut incoming: mpsc::Receiver<SyncJob>) {
+    pub async fn run_sync_jobs(self: Arc<Self>, mut incoming: mpsc::UnboundedReceiver<SyncJob>) {
         let mut active = JoinSet::new();
         loop {
             tokio::select! {
@@ -294,11 +293,6 @@ impl PasteSyncService {
                         None => break,
                     }
                 }
-            }
-        }
-        while let Some(result) = active.join_next().await {
-            if let Err(error) = result {
-                tracing::warn!(%error, "Sync worker task panicked");
             }
         }
     }
@@ -626,7 +620,6 @@ fn is_non_retriable(error: &ClientApiError) -> bool {
     error.error_code().is_some_and(|code| {
         code == Code::SYNC_NOT_ALLOW_RECEIVE_BY_APP.code()
             || code == Code::SYNC_NOT_ALLOW_SEND_BY_APP.code()
-            || code == Code::SYNC_NOT_ALLOW_SEND_BY_USER.code()
             || code == Code::DECRYPT_FAIL.code()
             || code == Code::SYNC_PASTE_REJECTED_BY_PEER.code()
             || code == Code::NOT_MATCH_APP_INSTANCE_ID.code()
@@ -956,24 +949,31 @@ mod tests {
         use crosspaste_storage::paste::SourceIcon;
 
         use crate::net::client_api::pull::PullClientApi;
-        use crate::sync::test_support::{LOOPBACK, serve, wait_until};
+        use crate::sync::test_support::{LOOPBACK, wait_until};
 
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
         let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
 
-        let peer_server = serve(Router::new().route(
-            "/pull/icon/Notes",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "application/octet-stream")],
-                    "notes-icon-bytes",
-                )
-            }),
-        ))
-        .await;
-        desktop.know_as(
-            "phone",
+        let phone_manager = phone.sync_manager();
+        let peer_server = phone
+            .serve_routes(
+                phone_manager.clone(),
+                Router::new().route(
+                    "/pull/icon/Notes",
+                    get(|| async {
+                        (
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            "notes-icon-bytes",
+                        )
+                    }),
+                ),
+            )
+            .await;
+        desktop.know(
+            &phone,
             peer_server.port,
             Vec::new(),
             sync_state::CONNECTED,
@@ -1021,5 +1021,185 @@ mod tests {
 
         pull_service.stop_downloads().await;
         manager.stop();
+        phone_manager.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_release_honors_sync_policy_delivers_file_metadata_and_skips_extension_files() {
+        use axum::Router;
+        use axum::body::to_bytes;
+        use axum::extract::Request;
+        use axum::routing::post;
+        use crosspaste_core::dto::sync::{EndpointInfo, SyncInfo};
+        use crosspaste_core::paste::FileInfoTree;
+        use crosspaste_core::platform::Platform;
+        use indexmap::IndexMap;
+
+        use crate::net::response::success_response;
+        use crate::paste::paste_release_service::PasteReleaseService;
+        use crate::paste::plugin::process_plugin::process_plugins;
+        use crate::sync::test_support::{LOOPBACK, wait_until};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let desktop = Device::new("desktop");
+        let peer = Device::new("peer");
+        desktop.pair(&peer);
+
+        let received: Arc<Mutex<Vec<PasteData>>> = Arc::default();
+        let peer_manager = peer.sync_manager();
+        let peer_server = {
+            let received = received.clone();
+            peer.serve_routes(
+                peer_manager.clone(),
+                Router::new().route(
+                    "/sync/paste",
+                    post(move |request: Request| {
+                        let received = received.clone();
+                        async move {
+                            let body = to_bytes(request.into_body(), 64 * 1024).await.unwrap();
+                            let paste: PasteData = serde_json::from_slice(&body).unwrap();
+                            received.lock().unwrap().push(paste);
+                            success_response()
+                        }
+                    }),
+                ),
+            )
+            .await
+        };
+        desktop.know(
+            &peer,
+            peer_server.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+
+        // Register a browser extension peer in the DB (no HTTP server; desktop-to-extension file
+        // sends are skipped).
+        let mut ext_platform = crate::platform_utils::platform().clone();
+        ext_platform.name = Platform::CHROME_EXTENSION.into();
+        let ext_info = SyncInfo {
+            app_info: crate::app_info_factory::create_app_info("ext".into()),
+            endpoint_info: EndpointInfo {
+                device_id: "ext-device".into(),
+                device_name: "Chrome".into(),
+                platform: ext_platform,
+                host_info_list: Vec::new(),
+                port: 0,
+            },
+        };
+        desktop
+            .dao
+            .insert_or_update_sync_info(&ext_info, None)
+            .unwrap();
+        let mut ext_runtime = desktop.dao.get_sync_runtime_info("ext").unwrap().unwrap();
+        ext_runtime.connect_state = sync_state::CONNECTED;
+        desktop.dao.update_connect_info(&ext_runtime).unwrap();
+
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler("peer").is_some() && manager.get_sync_handler("ext").is_some()
+        })
+        .await;
+
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            storage.clone(),
+        ));
+        let client = Arc::new(PasteClient::new(
+            desktop.id().into(),
+            desktop.secure_store.clone(),
+        ));
+        let mut config = AppConfig::default();
+        config.paste_sync.enable_sync_text = false;
+        let (service, queue) = PasteSyncService::new(
+            desktop.id().into(),
+            dao.clone(),
+            desktop.dao.clone(),
+            client,
+            Arc::new(WsSessionManager::default()),
+            &config,
+        );
+        let service = Arc::new(service.with_retry_base_delay(Duration::from_millis(10)));
+        service.attach_sync_manager(&manager);
+        let worker = tokio::spawn(service.clone().run_sync_jobs(queue));
+
+        let release = PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        );
+        release.attach_paste_sync(&service);
+
+        let loading = PasteData {
+            app_instance_id: desktop.id().into(),
+            paste_type: PasteType::INVALID.code,
+            paste_state: paste_state::LOADING,
+            ..PasteData::default()
+        };
+
+        // 1. Text sync is disabled in config -> release must not deliver to peer.
+        let text_id = dao.create_paste_data(&loading, None).unwrap();
+        let text_item = PasteItem::Text(create::text(
+            vec!["Unicode String".into()],
+            "policy blocked".into(),
+            None,
+        ));
+        release
+            .release_local_paste_data(text_id, vec![text_item], None)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(received.lock().unwrap().is_empty());
+
+        // 2. File paste release delivers file metadata to regular peer and skips extension.
+        let file_dir = dir.path().join("files");
+        std::fs::create_dir_all(&file_dir).unwrap();
+        std::fs::write(file_dir.join("note.txt"), b"hello").unwrap();
+        let file_id = dao.create_paste_data(&loading, None).unwrap();
+        let file_item = PasteItem::Files(create::files(
+            vec!["application/x-java-file-list".into()],
+            Some(file_dir.to_string_lossy().into_owned()),
+            vec!["note.txt".into()],
+            IndexMap::from([(
+                "note.txt".into(),
+                FileInfoTree::File {
+                    size: 5,
+                    hash: "file-hash".into(),
+                },
+            )]),
+            None,
+        ));
+        let file_paste_preview = PasteData {
+            paste_type: PasteType::FILE.code,
+            ..PasteData::default()
+        };
+        // Verify target filtering skips the extension for file pastes.
+        let targets = service.eligible_local_targets(&manager, &file_paste_preview, None);
+        assert_eq!(
+            targets
+                .iter()
+                .map(|t| t.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["peer"]
+        );
+
+        release
+            .release_local_paste_data(file_id, vec![file_item], None)
+            .unwrap();
+        wait_until(|| !received.lock().unwrap().is_empty()).await;
+        {
+            let got = received.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].id, file_id);
+            assert_eq!(got[0].paste_type(), PasteType::FILE);
+        }
+
+        worker.abort();
+        let _ = worker.await;
+        manager.stop();
+        peer_manager.stop();
     }
 }

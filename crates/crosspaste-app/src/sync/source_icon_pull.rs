@@ -166,11 +166,19 @@ mod tests {
             IconEndpoint::AfterPush(handler.clone()).address().await,
             Some(HostAndPort::new(LOOPBACK, 30404))
         );
+        assert_eq!(
+            IconEndpoint::Live(handler.clone()).address().await,
+            Some(HostAndPort::new(LOOPBACK, 30404))
+        );
 
         let mut info = info;
         info.allow_receive = false;
         handler.update_sync_runtime_info(info);
-        assert_eq!(IconEndpoint::AfterPush(handler).address().await, None);
+        assert_eq!(
+            IconEndpoint::AfterPush(handler.clone()).address().await,
+            None
+        );
+        assert_eq!(IconEndpoint::Live(handler).address().await, None);
     }
 
     #[tokio::test]

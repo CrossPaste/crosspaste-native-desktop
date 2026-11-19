@@ -78,7 +78,7 @@ pub struct AppModule {
     push_sessions: Arc<PushSessionManager>,
     ws_sessions: Arc<WsSessionManager>,
     paste_sync: Arc<PasteSyncService>,
-    sync_queue: Option<tokio::sync::mpsc::Receiver<SyncJob>>,
+    sync_queue: Option<tokio::sync::mpsc::UnboundedReceiver<SyncJob>>,
     sync_worker: Option<tokio::task::JoinHandle<()>>,
     push_sweep: Option<(
         tokio::sync::oneshot::Sender<()>,
@@ -356,8 +356,9 @@ impl AppModule {
         })
     }
 
-    /// Send a loaded local non-file paste through this running application's peer sessions.
-    #[allow(dead_code)] // Used by the application UI once clipboard dispatch is wired.
+    /// Explicitly send a loaded local non-file paste to one peer through this running
+    /// application's peer sessions.
+    #[allow(dead_code)] // Used for explicit per-peer sends once the UI exposes them.
     pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
         self.paste_sync.send_local(paste_id, peer).await
     }
