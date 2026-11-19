@@ -1952,11 +1952,22 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         );
 
         // 2. A live file pull whose download fails (missing remote ID) does not enqueue.
-        let mut missing = remote_paste;
+        let mut missing = remote_paste.clone();
         missing.id = remote_id + 999;
         missing.remote = true;
         pull.receive_live_file(missing).await.unwrap();
         pull.stop_downloads().await;
+
+        // 3. Invalid live file metadata (empty content) is discarded and does not enqueue.
+        let invalid = PasteData {
+            id: remote_id + 1000,
+            app_instance_id: phone.id().into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: None,
+            remote: true,
+            ..PasteData::default()
+        };
+        pull.receive_live_file(invalid).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(writes.lock().unwrap().len(), 1);
 

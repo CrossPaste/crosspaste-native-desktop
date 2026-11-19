@@ -58,7 +58,9 @@ pub struct MacosPasteboardService {
     change_count: AtomicI64,
     /// Serializes clipboard writes against `poll_pasteboard`'s change-count/ownership check so a
     /// poll can never observe a new `changeCount` from `write()` before `owner_change_count` is
-    /// recorded (especially when `local_only == false`).
+    /// recorded (especially when `local_only == false`). Intentionally serializes writes behind
+    /// `change()` — `change()` is a lightweight pasteboard query, and if the window server stalls
+    /// it, `write()` would block there as well.
     write_lock: tokio::sync::Mutex<()>,
     /// The change count of our last clipboard write while we still own the clipboard (`None` once
     /// another app writes to the clipboard).
