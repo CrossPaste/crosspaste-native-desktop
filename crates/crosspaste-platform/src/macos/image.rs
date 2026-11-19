@@ -67,12 +67,24 @@ fn rect(width: usize, height: usize) -> CGRect {
     )
 }
 
+/// The most pixels [`draw`] allocates a bitmap for (16384 x 16384, 1 GiB of RGBA); a larger
+/// image is not drawn.
+const MAX_PIXELS: usize = 16384 * 16384;
+
 /// An 8-bit RGBA bitmap of `image`'s size, drawn over opaque black when `opaque`, and its
 /// pixels (premultiplied when not opaque).
 fn draw(image: &CGImage, opaque: bool) -> Option<(CFRetained<CGContext>, Vec<u8>)> {
     let width = CGImage::width(Some(image));
     let height = CGImage::height(Some(image));
-    let mut pixels = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
+    let pixel_count = width.checked_mul(height)?;
+    if pixel_count > MAX_PIXELS {
+        return None;
+    }
+    // An allocation failure aborts the process, so it is tried first.
+    let len = pixel_count.checked_mul(4)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0u8);
     let alpha = if opaque {
         CGImageAlphaInfo::NoneSkipLast
     } else {

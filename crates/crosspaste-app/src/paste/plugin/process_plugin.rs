@@ -437,7 +437,8 @@ impl FileToUrlPlugin {
     const URL_PREFIX: &'static str = "URL=";
 
     fn extract_url_from_file(path: &Path) -> Option<String> {
-        if fs::symlink_metadata(path).ok()?.len() > Self::MAX_FILE_SIZE {
+        // `fs::read` follows a symlink, so the size checked is the target's.
+        if fs::metadata(path).ok()?.len() > Self::MAX_FILE_SIZE {
             return None;
         }
         let content = String::from_utf8_lossy(&fs::read(path).ok()?).into_owned();
@@ -975,6 +976,29 @@ mod tests {
         );
         let plain = files_item(&["app/d/3/plain.url"], &["plain.url"]);
         assert_eq!(run(&plugin, vec![plain.clone()]), vec![plain]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_shortcut_is_size_checked_by_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big.url");
+        let mut content = "[InternetShortcut]\nURL=https://example.com/x\n".to_owned();
+        content.push_str(&" ".repeat(FileToUrlPlugin::MAX_FILE_SIZE as usize));
+        fs::write(&target, content).unwrap();
+        let link = dir.path().join("link.url");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(FileToUrlPlugin::extract_url_from_file(&target), None);
+        assert_eq!(FileToUrlPlugin::extract_url_from_file(&link), None);
+
+        let small = dir.path().join("small.url");
+        fs::write(&small, "[InternetShortcut]\nURL=https://example.com/x\n").unwrap();
+        let small_link = dir.path().join("small-link.url");
+        std::os::unix::fs::symlink(&small, &small_link).unwrap();
+        assert_eq!(
+            FileToUrlPlugin::extract_url_from_file(&small_link).as_deref(),
+            Some("https://example.com/x")
+        );
     }
 
     fn url_item(value: &str) -> PasteItem {

@@ -141,13 +141,20 @@ fn normalize_url(text: &str) -> Option<String> {
     Some(format!("{}{rest}", scheme.to_ascii_lowercase()))
 }
 
-/// The local path of a `public.file-url` item, decoded.
-fn file_path(data: &[u8]) -> Option<PathBuf> {
+/// The local path of a `public.file-url` item, decoded, and its path-based URL, normalized.
+/// Finder writes a file reference URL (`file:///.file/id=...`), which is resolved to the path it
+/// stands for, as AWT's `x-java-url` gives it.
+fn file_path_and_url(data: &[u8]) -> Option<(PathBuf, Option<String>)> {
     let url = NSURL::URLWithString(&NSString::from_str(&String::from_utf8_lossy(data)))?;
     if !url.isFileURL() {
         return None;
     }
-    Some(PathBuf::from(url.path()?.to_string()))
+    let url = url.filePathURL()?;
+    let path = PathBuf::from(url.path()?.to_string());
+    let normalized = url
+        .absoluteString()
+        .and_then(|s| normalize_url(&s.to_string()));
+    Some((path, normalized))
 }
 
 /// The item's PNG, else its TIFF, when ImageIO decodes it.
@@ -223,10 +230,10 @@ impl Pasteboard for MacosPasteboard {
                 }
                 if has(FILE_URL)
                     && let Some(data) = item_data(&item, FILE_URL)
-                    && let Some(path) = file_path(&data)
+                    && let Some((path, path_url)) = file_path_and_url(&data)
                 {
                     if file_url.is_none() {
-                        file_url = normalize_url(&String::from_utf8_lossy(&data));
+                        file_url = path_url;
                     }
                     files.push(path);
                 }
@@ -395,6 +402,28 @@ mod tests {
                 .unwrap();
             assert_eq!(pasteboard.read(), Some(PasteboardContents::default()));
         });
+    }
+
+    #[test]
+    fn a_file_reference_url_resolves_to_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(dir.path()).unwrap();
+        let file = dir.join("a b.txt");
+        std::fs::write(&file, "x").unwrap();
+        let expected_url = format!("file:{}", file.display()).replace(' ', "%20");
+
+        let url = NSURL::fileURLWithPath(&NSString::from_str(file.to_str().unwrap()));
+        let reference = url.fileReferenceURL().unwrap().absoluteString().unwrap();
+        assert!(reference.to_string().starts_with("file:///.file/id="));
+        for data in [
+            reference.to_string(),
+            url.absoluteString().unwrap().to_string(),
+        ] {
+            let (path, path_url) = file_path_and_url(data.as_bytes()).unwrap();
+            assert_eq!(path, file);
+            assert_eq!(path_url.as_deref(), Some(expected_url.as_str()));
+        }
+        assert_eq!(file_path_and_url(b"https://example.com/a"), None);
     }
 
     #[test]
