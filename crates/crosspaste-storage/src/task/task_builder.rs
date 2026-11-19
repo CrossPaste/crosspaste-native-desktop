@@ -2,7 +2,7 @@
 //! inside the caller's transaction and collects their ids. Kotlin's `TaskSubmitter.submit` then
 //! hands the ids to the `TaskExecutor`; until the executor is ported, the DAO methods that queue
 //! tasks return the ids instead (see "Paste deletes return their task ids" in
-//! `docs/REWRITE.md`).
+//! `docs/rewrite/divergences/data-and-storage.md`).
 //!
 //! Only the delete tasks so far; the sync, pull, icon, and rendering tasks come with sync and
 //! need the app config.

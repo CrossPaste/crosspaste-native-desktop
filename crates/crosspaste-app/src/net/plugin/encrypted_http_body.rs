@@ -231,8 +231,8 @@ mod tests {
         assert_eq!(decode_in_pieces(&processor, &[], 1).unwrap(), b"");
     }
 
-    /// Bodies the Kotlin `EncryptResponse` hook produced (see "Golden fixtures" in
-    /// docs/REWRITE.md). The server is the crypto fixture's key pair `a`, the client `b`.
+    /// Bodies the Kotlin `EncryptResponse` hook produced (see docs/rewrite/golden-fixtures.md).
+    /// The server is the crypto fixture's key pair `a`, the client `b`.
     #[test]
     fn binary_records_match_kotlin() {
         use base64::{Engine, engine::general_purpose::STANDARD};

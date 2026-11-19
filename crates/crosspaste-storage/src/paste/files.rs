@@ -270,7 +270,8 @@ pub fn safe_storage_component(value: &str) -> bool {
 
 /// Kotlin `PasteData.clear`: deletes every file the paste owns in managed storage. Files under
 /// a `basePath` belong to the user and stay, and nothing outside the managed roots is deleted
-/// (see "Deleting a paste only deletes inside the managed roots" in `docs/REWRITE.md`).
+/// (see "Deleting a paste only deletes inside the managed roots" in
+/// `docs/rewrite/divergences/data-and-storage.md`).
 /// Failures are ignored, as in Kotlin.
 pub fn clear_paste_data(paste_data: &PasteData, provider: &UserDataPathProvider) {
     if let Some(item @ PasteItem::Url(_)) = &paste_data.paste_appear_item {

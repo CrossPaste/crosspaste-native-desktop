@@ -4,12 +4,12 @@ Guidance for AI agents working in this repository.
 
 ## What this is
 
-A native Rust rewrite of CrossPaste Desktop. The Kotlin original lives at `~/crosspaste-desktop` (GitHub: CrossPaste/crosspaste-desktop) and is the source of truth for behavior. Read `docs/REWRITE.md` first: it has the ground rules, the Kotlin → Rust map, and progress.
+A native Rust rewrite of CrossPaste Desktop. The Kotlin original lives at `~/crosspaste-desktop` (GitHub: CrossPaste/crosspaste-desktop) and is the source of truth for behavior. Read `docs/REWRITE.md` first: it has the ground rules and the first release scope, and links to the rest of `docs/rewrite/` (the Kotlin → Rust map, golden fixtures, divergences, steps, and verification log).
 
 ## Rules
 
-- **Wire compatibility is mandatory.** Every serialized type must match the Kotlin output byte for byte, verified by golden fixtures (`crates/crosspaste-core/tests/fixtures/kotlin_golden.json`). Do not hand-write expected JSON; generate it from Kotlin (see `docs/REWRITE.md`).
-- When porting a Kotlin type, update the map in `docs/REWRITE.md`. Record any deliberate behavior difference under "Known, intentional divergences".
+- **Wire compatibility is mandatory.** Every serialized type must match the Kotlin output byte for byte, verified by golden fixtures (`crates/crosspaste-core/tests/fixtures/kotlin_golden.json`). Do not hand-write expected JSON; generate it from Kotlin (see `docs/rewrite/golden-fixtures.md`).
+- When porting a Kotlin type, update its phase file in `docs/rewrite/port-map/`. Record any deliberate behavior difference in the matching file under `docs/rewrite/divergences/`, and an improvement deferred until Kotlin is replaced in `docs/rewrite/after-migration.md`.
 - Struct field order is wire order. Do not reorder fields of serialized types.
 - Port the Kotlin tests that cover logic (not just serialization) as Rust unit tests.
 - **macOS is verified locally, not in CI.** GitHub's macOS runners are too expensive for this project; the maintainer runs macOS builds and behaviour on a real Mac. Never suggest adding macOS runners to CI, and never treat their absence as a review blocker. By the same token, verify platform-specific code by running it here (or with a local `cargo check`/`cargo clippy --target <triple> --all-targets`), not by asking for a new CI job.

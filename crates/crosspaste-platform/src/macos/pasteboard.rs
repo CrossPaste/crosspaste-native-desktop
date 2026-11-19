@@ -2,8 +2,8 @@
 //! `NSPasteboardItem` API.
 //!
 //! The Kotlin desktop reads it through AWT, whose `DataFlavor` mapping and decoding add values
-//! of their own (see "Known, intentional divergences" in `docs/REWRITE.md`). This reader takes
-//! the content as the pasteboard gives it, normalized the way the capture pipeline expects:
+//! of their own (see `docs/rewrite/divergences/capture.md`). This reader takes the content as
+//! the pasteboard gives it, normalized the way the capture pipeline expects:
 //! the text of every item joined by a newline (as AppKit's pasteboard-level string is), the
 //! HTML, RTF, and URL of the first item that has one, the file of every item with a file URL,
 //! and the PNG (else TIFF) image of the first item with one that decodes.
