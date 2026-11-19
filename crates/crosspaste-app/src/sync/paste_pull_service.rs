@@ -36,6 +36,7 @@ pub struct PastePullService {
     icon_pull: Arc<SourceIconPull>,
     sync_manager: Arc<SyncManager>,
     pasteboard: Option<Arc<MacosPasteboardService>>,
+    enable_auto_pull_write_clipboard: bool,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
@@ -65,6 +66,7 @@ impl PastePullService {
             pull_client,
             sync_manager,
             pasteboard: None,
+            enable_auto_pull_write_clipboard: config.enable_auto_pull_write_clipboard,
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
@@ -196,6 +198,19 @@ impl PastePullService {
             .schedule(peer, source, IconEndpoint::AfterPush(handler));
     }
 
+    /// Schedule a best-effort icon pull for a live non-file paste when not already cached.
+    pub fn schedule_live_icon(&self, peer: &str, source: String) {
+        let Some(handler) = self.sync_manager.get_sync_handler(peer) else {
+            return;
+        };
+        let info = handler.current_sync_runtime_info();
+        if !info.allow_receive || info.platform.is_extension() {
+            return;
+        }
+        self.icon_pull
+            .schedule(peer, source, IconEndpoint::Live(handler));
+    }
+
     pub async fn stop_downloads(&self) {
         let tasks = lock(&self.live_downloads).take();
         if let Some(mut tasks) = tasks {
@@ -298,14 +313,14 @@ impl PastePullService {
         let peer_id = peer.to_owned();
         let max_bytes = self.max_non_file_paste_bytes;
         let batch_guard = guard.clone();
-        let downloads = match tokio::task::spawn_blocking(move || {
+        let received = match tokio::task::spawn_blocking(move || {
             // A blocking SQLite operation can finish after its async worker is cancelled.
             let _guard = batch_guard;
             receive_batch(&dao, &peer_id, pastes, max_bytes)
         })
         .await
         {
-            Ok(Ok(downloads)) => downloads,
+            Ok(Ok(received)) => received,
             Ok(Err(error)) => {
                 tracing::warn!("Failed to store the pull batch from {peer}: {error}");
                 return;
@@ -315,18 +330,41 @@ impl PastePullService {
                 return;
             }
         };
+        for icon_source in received.icon_sources {
+            self.icon_pull.schedule(
+                peer,
+                icon_source,
+                IconEndpoint::Resolved(endpoint.1.clone()),
+            );
+        }
+        if self.enable_auto_pull_write_clipboard
+            && let Some(paste) = received.clipboard_paste
+            && let Some(pasteboard) = &self.pasteboard
+        {
+            pasteboard.enqueue_remote_paste(paste);
+        }
         let source = FileSource::Http {
             client: self.pull_client.clone(),
             address: endpoint.1.clone(),
         };
-        for paste in downloads {
+        for (paste, write_clipboard) in received.downloads {
             let id = paste.id;
             match self.file_pull.download(&source, paste, guard.clone()).await {
-                Ok(Some(source)) => self.icon_pull.schedule(
-                    peer,
-                    source,
-                    IconEndpoint::Resolved(endpoint.1.clone()),
-                ),
+                Ok(Some(loaded)) => {
+                    if let Some(icon_source) = loaded.source.clone() {
+                        self.icon_pull.schedule(
+                            peer,
+                            icon_source,
+                            IconEndpoint::Resolved(endpoint.1.clone()),
+                        );
+                    }
+                    if write_clipboard
+                        && self.enable_auto_pull_write_clipboard
+                        && let Some(pasteboard) = &self.pasteboard
+                    {
+                        pasteboard.enqueue_remote_paste(loaded);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     tracing::warn!(peer, id, %error, "Failed to download file paste from history")
@@ -340,12 +378,23 @@ pub(super) fn can_pull_from(info: &SyncRuntimeInfo) -> bool {
     info.connect_state == sync_state::CONNECTED && info.allow_receive
 }
 
+struct ReceivedBatch {
+    /// File/image pastes to download, paired with whether this item is the newest in the batch
+    /// (so it may be written to the clipboard on completion when `enable_auto_pull_write_clipboard`
+    /// is enabled).
+    downloads: Vec<(PasteData, bool)>,
+    /// Source app names of stored non-file pastes whose icons should be pulled if missing.
+    icon_sources: Vec<String>,
+    /// The newest item when it is a stored non-file paste (candidate for clipboard writeback).
+    clipboard_paste: Option<PasteData>,
+}
+
 fn receive_batch(
     dao: &SqlPasteDao,
     peer: &str,
     mut pastes: Vec<PasteData>,
     max_non_file_bytes: i64,
-) -> Result<Vec<PasteData>, crosspaste_storage::Error> {
+) -> Result<ReceivedBatch, crosspaste_storage::Error> {
     // Written in remote-ID order: of two same-hash copies, the later one retires the
     // earlier, so the newest survives.
     pastes.sort_by_key(|paste| paste.id);
@@ -354,9 +403,13 @@ fn receive_batch(
     let selected = dao.reserve_pull_receipts(peer, &ids)?;
     pastes.retain(|paste| selected.contains(&paste.id));
     // Keep the order of the remote IDs in local history, independent of the peer's clock.
-    let first_time = now_epoch_millis() - pastes.len() as i64 + 1;
+    let len = pastes.len();
+    let first_time = now_epoch_millis() - len as i64 + 1;
     let mut downloads = Vec::new();
+    let mut icon_sources = Vec::new();
+    let mut clipboard_paste = None;
     for (index, mut paste) in pastes.into_iter().enumerate() {
+        let is_newest = index + 1 == len;
         paste.app_instance_id = peer.to_owned();
         paste.remote = true;
         paste.create_time = first_time + index as i64;
@@ -367,7 +420,7 @@ fn receive_batch(
                 continue;
             }
             match validate_file_transfer_metadata(&paste) {
-                Ok(_) => downloads.push(paste),
+                Ok(_) => downloads.push((paste, is_newest)),
                 Err(error) => {
                     tracing::debug!(peer, id = paste.id, %error, "Discarding invalid file pull metadata");
                     dao.complete_pull_receipt(&paste, false)?;
@@ -375,9 +428,22 @@ fn receive_batch(
             }
             continue;
         }
-        dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
+        let local_id = dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
+        if let Some(local_id) = local_id {
+            if let Some(source) = &paste.source {
+                icon_sources.push(source.clone());
+            }
+            if is_newest {
+                paste.id = local_id;
+                clipboard_paste = Some(paste);
+            }
+        }
     }
-    Ok(downloads)
+    Ok(ReceivedBatch {
+        downloads,
+        icon_sources,
+        clipboard_paste,
+    })
 }
 
 #[cfg(test)]
@@ -1190,7 +1256,11 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         )
         .unwrap();
         assert_eq!(
-            downloads.iter().map(|paste| paste.id).collect::<Vec<_>>(),
+            downloads
+                .downloads
+                .iter()
+                .map(|(paste, _)| paste.id)
+                .collect::<Vec<_>>(),
             [14]
         );
         assert_eq!(dao.pull_after_id(peer).unwrap(), Some(13));
@@ -1974,5 +2044,156 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
         pasteboard.stop();
         desktop_manager.stop();
         phone_manager.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn history_pull_writes_only_newest_paste_when_enabled_and_pulls_non_file_icons() {
+        use std::time::Duration;
+
+        use axum::http::header;
+        use axum::routing::get;
+        use crosspaste_core::paste::{PasteItem, PasteType, create, paste_state};
+        use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+        use crosspaste_storage::paste::SourceIcon;
+
+        use crate::paste::macos_pasteboard_service::recording_pasteboard_service;
+
+        let make_text = |id: i64, value: &str| {
+            let item = PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                value.into(),
+                None,
+            ));
+            PasteData {
+                id,
+                app_instance_id: "phone".into(),
+                paste_type: PasteType::TEXT.code,
+                size: item.size(),
+                hash: item.hash().into(),
+                paste_appear_item: Some(item),
+                paste_state: paste_state::LOADED,
+                remote: true,
+                ..PasteData::default()
+            }
+        };
+
+        for write_clipboard in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+            let desktop = Device::new("desktop");
+            let phone = Device::new("phone");
+            desktop.pair(&phone);
+
+            let mut older = make_text(10, "older");
+            older.source = Some("Notes".into());
+            let mut newer = make_text(11, "newest");
+            newer.source = Some("Safari".into());
+            let batch = vec![older, newer];
+
+            let peer_manager = phone.sync_manager();
+            let peer = phone
+                .serve_routes(
+                    peer_manager.clone(),
+                    Router::new()
+                        .route(
+                            "/pull/pasteBatchById",
+                            get(move || {
+                                let batch = batch.clone();
+                                async move { axum::Json(batch) }
+                            }),
+                        )
+                        .route(
+                            "/pull/icon/Notes",
+                            get(|| async {
+                                (
+                                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                                    "notes-icon",
+                                )
+                            }),
+                        )
+                        .route(
+                            "/pull/icon/Safari",
+                            get(|| async {
+                                (
+                                    [(header::CONTENT_TYPE, "application/octet-stream")],
+                                    "safari-icon",
+                                )
+                            }),
+                        ),
+                )
+                .await;
+
+            desktop.know(
+                &phone,
+                peer.port,
+                Vec::new(),
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            let manager = desktop.sync_manager();
+            manager.start();
+            wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+
+            let dao = Arc::new(SqlPasteDao::new(
+                desktop.app_info.clone(),
+                desktop.database.clone(),
+                storage.clone(),
+            ));
+            let (pasteboard, writes) = recording_pasteboard_service(storage.clone());
+            pasteboard.start();
+
+            let client = Arc::new(PasteClient::new(
+                desktop.id().into(),
+                desktop.secure_store.clone(),
+            ));
+            let config = AppConfig {
+                enable_auto_pull_write_clipboard: write_clipboard,
+                ..AppConfig::default()
+            };
+            let pull = PastePullService::new(
+                dao.clone(),
+                PullClientApi::new(client, false),
+                manager.clone(),
+                &config,
+            )
+            .with_pasteboard(pasteboard.clone());
+
+            // Establish cursor at 9 so 10 and 11 are pulled.
+            let baseline = make_text(9, "baseline");
+            dao.receive_live_paste(&baseline, true).unwrap();
+
+            pull.pull_device("phone").await;
+
+            let notes_icon = SourceIcon::new(&storage, "phone", "Notes").unwrap();
+            let safari_icon = SourceIcon::new(&storage, "phone", "Safari").unwrap();
+            wait_until(|| {
+                notes_icon.is_cached().unwrap_or(false) && safari_icon.is_cached().unwrap_or(false)
+            })
+            .await;
+            assert_eq!(notes_icon.read().unwrap(), b"notes-icon");
+            assert_eq!(safari_icon.read().unwrap(), b"safari-icon");
+
+            if write_clipboard {
+                wait_until(|| !writes.lock().unwrap().is_empty()).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(
+                    *writes.lock().unwrap(),
+                    vec![(
+                        PasteboardContents {
+                            representations: vec![Representation::Text("newest".into())],
+                        },
+                        true,
+                    )]
+                );
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(writes.lock().unwrap().is_empty());
+            }
+
+            pull.stop_downloads().await;
+            pasteboard.stop();
+            manager.stop();
+            peer_manager.stop();
+        }
     }
 }

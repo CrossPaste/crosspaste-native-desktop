@@ -18,6 +18,7 @@ type IconPulls = HashMap<(String, String), JoinHandle<()>>;
 
 pub(super) enum IconEndpoint {
     Resolved(HostAndPort),
+    Live(Arc<SyncHandler>),
     AfterPush(Arc<SyncHandler>),
 }
 
@@ -25,7 +26,7 @@ impl IconEndpoint {
     async fn address(self) -> Option<HostAndPort> {
         match self {
             Self::Resolved(address) => Some(address),
-            Self::AfterPush(handler) => {
+            Self::Live(handler) | Self::AfterPush(handler) => {
                 if !handler.current_sync_runtime_info().allow_receive {
                     return None;
                 }
@@ -165,11 +166,19 @@ mod tests {
             IconEndpoint::AfterPush(handler.clone()).address().await,
             Some(HostAndPort::new(LOOPBACK, 30404))
         );
+        assert_eq!(
+            IconEndpoint::Live(handler.clone()).address().await,
+            Some(HostAndPort::new(LOOPBACK, 30404))
+        );
 
         let mut info = info;
         info.allow_receive = false;
         handler.update_sync_runtime_info(info);
-        assert_eq!(IconEndpoint::AfterPush(handler).address().await, None);
+        assert_eq!(
+            IconEndpoint::AfterPush(handler.clone()).address().await,
+            None
+        );
+        assert_eq!(IconEndpoint::Live(handler).address().await, None);
     }
 
     #[tokio::test]

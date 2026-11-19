@@ -52,7 +52,7 @@ use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::paste_receive::non_file_limit_bytes;
-use crate::sync::paste_sync_service::{PasteSyncService, Relay};
+use crate::sync::paste_sync_service::{PasteSyncService, SyncJob};
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
@@ -78,8 +78,8 @@ pub struct AppModule {
     push_sessions: Arc<PushSessionManager>,
     ws_sessions: Arc<WsSessionManager>,
     paste_sync: Arc<PasteSyncService>,
-    relay_queue: Option<tokio::sync::mpsc::Receiver<Relay>>,
-    relay_worker: Option<tokio::task::JoinHandle<()>>,
+    sync_queue: Option<tokio::sync::mpsc::UnboundedReceiver<SyncJob>>,
+    sync_worker: Option<tokio::task::JoinHandle<()>>,
     push_sweep: Option<(
         tokio::sync::oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
@@ -128,7 +128,7 @@ impl AppModule {
         let transferable_consumer = Arc::new(TransferableConsumer::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
-            paste_release_service,
+            paste_release_service.clone(),
             plugins.clone(),
         ));
         let transferable_producer = Arc::new(TransferableProducer::new(plugins));
@@ -201,7 +201,7 @@ impl AppModule {
             sync_info_factory.clone(),
         ));
         let ws_sessions = Arc::new(WsSessionManager::default());
-        let (mut paste_sync, relay_queue) = PasteSyncService::new(
+        let (mut paste_sync, sync_queue) = PasteSyncService::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
             sync_runtime_info_dao.clone(),
@@ -213,6 +213,7 @@ impl AppModule {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
         let paste_sync = Arc::new(paste_sync);
+        paste_release_service.attach_paste_sync(&paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
                 .with_paste_sync(paste_sync.clone());
@@ -240,6 +241,9 @@ impl AppModule {
             sync_runtime_info_dao.clone(),
         ));
         paste_sync.attach_sync_manager(&sync_manager);
+        if let Some(pasteboard) = &pasteboard_service {
+            pasteboard.attach_sync_manager(&sync_manager);
+        }
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
         let mut paste_pull_service = PastePullService::new(
@@ -253,6 +257,7 @@ impl AppModule {
             paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
         }
         let paste_pull_service = Arc::new(paste_pull_service);
+        paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
@@ -342,8 +347,8 @@ impl AppModule {
             push_sessions,
             ws_sessions,
             paste_sync,
-            relay_queue: Some(relay_queue),
-            relay_worker: None,
+            sync_queue: Some(sync_queue),
+            sync_worker: None,
             push_sweep: None,
             paste_server,
             pasteboard_service,
@@ -351,8 +356,9 @@ impl AppModule {
         })
     }
 
-    /// Send a loaded local non-file paste through this running application's peer sessions.
-    #[allow(dead_code)] // Used by the application UI once clipboard dispatch is wired.
+    /// Explicitly send a loaded local non-file paste to one peer through this running
+    /// application's peer sessions.
+    #[allow(dead_code)] // Used for explicit per-peer sends once the UI exposes them.
     pub async fn send_paste(&self, paste_id: i64, peer: &str) -> ClientApiResult<()> {
         self.paste_sync.send_local(paste_id, peer).await
     }
@@ -443,10 +449,10 @@ impl AppModule {
         self.sync_manager.start();
         self.paste_pull_trigger.start();
         let port = self.paste_server.start().await?;
-        if let Some(queue) = self.relay_queue.take() {
+        if let Some(queue) = self.sync_queue.take() {
             let paste_sync = self.paste_sync.clone();
-            self.relay_worker = Some(tokio::spawn(async move {
-                paste_sync.run_relays(queue).await;
+            self.sync_worker = Some(tokio::spawn(async move {
+                paste_sync.run_sync_jobs(queue).await;
             }));
         }
         if self.push_sweep.is_some() {
@@ -481,7 +487,7 @@ impl AppModule {
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
         self.sync_manager.notify_exit().await;
-        if let Some(worker) = self.relay_worker.take() {
+        if let Some(worker) = self.sync_worker.take() {
             worker.abort();
             let _ = worker.await;
         }

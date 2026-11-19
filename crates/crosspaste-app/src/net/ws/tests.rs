@@ -559,7 +559,7 @@ fn paste_service(
 ) -> (
     Arc<PasteSyncService>,
     Arc<crosspaste_storage::paste::SqlPasteDao>,
-    mpsc::Receiver<crate::sync::paste_sync_service::Relay>,
+    mpsc::UnboundedReceiver<crate::sync::paste_sync_service::SyncJob>,
 ) {
     use crosspaste_storage::{paste::SqlPasteDao, path::UserDataPathProvider};
 
@@ -1160,7 +1160,7 @@ async fn relays_only_new_live_pastes_to_unseen_compatible_peers() {
     assert_eq!(b.state_of(incompatible.id()), sync_state::CONNECTED);
     let relaying = tokio::spawn({
         let service = service.clone();
-        async move { service.run_relays(relays).await }
+        async move { service.run_sync_jobs(relays).await }
     });
     let b_server = serve(ws_routing(b_ws.clone().with_paste_sync(service))).await;
     let mut socket = dial(

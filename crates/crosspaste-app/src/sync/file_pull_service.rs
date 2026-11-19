@@ -123,7 +123,7 @@ impl FilePullService {
         source: &FileSource,
         paste: PasteData,
         guard: Arc<OwnedMutexGuard<()>>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<PasteData>, String> {
         let Some(download) = self
             .claim(paste, Some(guard))
             .await
@@ -131,9 +131,7 @@ impl FilePullService {
         else {
             return Ok(None);
         };
-        self.download_claimed(source, download)
-            .await
-            .map(|paste| paste.and_then(|p| p.source))
+        self.download_claimed(source, download).await
     }
 
     pub(super) async fn claim_live(
