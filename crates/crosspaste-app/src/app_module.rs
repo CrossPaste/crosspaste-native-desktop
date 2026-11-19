@@ -46,6 +46,7 @@ use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::transferable_producer::TransferableProducer;
 use crate::paste::{system_image_writer, system_pasteboard};
 use crate::paths;
+use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
@@ -88,6 +89,7 @@ pub struct AppModule {
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
     enable_pasteboard_listening: bool,
+    pid_file: DesktopPidFileService,
 }
 
 impl AppModule {
@@ -359,6 +361,7 @@ impl AppModule {
             paste_server,
             pasteboard_service,
             enable_pasteboard_listening,
+            pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
 
@@ -483,6 +486,7 @@ impl AppModule {
             }
         });
         self.push_sweep = Some((stop, task));
+        self.pid_file.start()?;
         Ok(port)
     }
 
@@ -492,6 +496,7 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        self.pid_file.stop();
         self.sync_manager.notify_exit().await;
         if let Some(worker) = self.sync_worker.take() {
             worker.abort();
@@ -522,8 +527,6 @@ impl AppModule {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use crosspaste_core::exception::StandardErrorCode;
     use crosspaste_core::net::fail::FailResponse;
     use crosspaste_crypto::SecureKeyPair;
@@ -538,7 +541,7 @@ mod tests {
     async fn starts_serves_and_shuts_down() {
         let data_dir = tempfile::tempdir().unwrap();
         let mut app = AppModule::new(Bootstrap {
-            user_dir: PathBuf::from("unused"),
+            user_dir: data_dir.path().to_path_buf(),
             data_dir: data_dir.path().to_path_buf(),
             app_instance_id: "module-test".into(),
             secure_key_pair: SecureKeyPair::generate(),
@@ -550,9 +553,15 @@ mod tests {
             },
         })
         .unwrap();
+        let pid_path = data_dir.path().join(crate::pid_file::PID_FILE_NAME);
+        assert!(!pid_path.exists());
         let port = app.start().await.unwrap();
         assert_ne!(port, 0);
         assert!(app.discovery.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&pid_path).unwrap(),
+            std::process::id().to_string()
+        );
 
         // A new client per request: a pooled connection would outlive the shutdown and fail
         // as a closed connection, not a refused one.
@@ -598,6 +607,7 @@ mod tests {
         assert!(matches!(response, Message::Close(Some(frame)) if frame.code == CloseCode::Policy));
 
         app.shutdown().await;
+        assert!(!pid_path.exists());
         let error = cancel().await.unwrap_err();
         assert!(error.is_connect(), "{error}");
     }

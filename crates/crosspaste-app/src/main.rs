@@ -1,4 +1,5 @@
 mod app_info_factory;
+mod app_lock;
 mod app_module;
 mod bootstrap;
 mod config;
@@ -12,10 +13,11 @@ mod net;
 mod pair_command;
 #[allow(dead_code)]
 mod pairing;
-mod paths;
-mod persist;
 // Local clipboard capture.
 mod paste;
+mod paths;
+mod persist;
+mod pid_file;
 // The acceptor's PIN until the UI shows it.
 mod pin_display;
 mod platform_utils;
@@ -65,14 +67,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let bootstrap = match bootstrap::bootstrap() {
-        Ok(bootstrap) => bootstrap,
-        Err(e) => {
-            tracing::error!("CrossPaste failed to bootstrap: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
@@ -81,9 +75,46 @@ fn main() -> ExitCode {
         }
     };
     match (file_send, pair_target) {
-        (Some(command), _) => runtime.block_on(send_command::run(bootstrap, command)),
-        (_, Some(to)) => runtime.block_on(run_pair(bootstrap, to)),
-        _ => runtime.block_on(run_headless(bootstrap)),
+        (Some(command), _) => {
+            let bootstrap = match bootstrap::bootstrap() {
+                Ok(bootstrap) => bootstrap,
+                Err(e) => {
+                    tracing::error!("CrossPaste failed to bootstrap: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(send_command::run(bootstrap, command))
+        }
+        (_, Some(to)) => {
+            let bootstrap = match bootstrap::bootstrap() {
+                Ok(bootstrap) => bootstrap,
+                Err(e) => {
+                    tracing::error!("CrossPaste failed to bootstrap: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(run_pair(bootstrap, to))
+        }
+        _ => {
+            let single = match bootstrap::bootstrap_single_instance() {
+                Ok(single) => single,
+                Err(bootstrap::BootstrapError::AlreadyRunning { running_pid }) => {
+                    let pid = running_pid
+                        .map(|pid| format!(" (pid {pid})"))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "Error: another CrossPaste instance is already running{pid}. \
+                         Only one CrossPaste process (desktop app or headless daemon) can run per user."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(bootstrap::BootstrapError::Io(e)) => {
+                    tracing::error!("CrossPaste failed to bootstrap: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(run_headless(single))
+        }
     }
 }
 
@@ -164,7 +195,8 @@ fn init_logging() {
     }
 }
 
-async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
+async fn run_headless(single: bootstrap::SingleInstanceBootstrap) -> ExitCode {
+    let (bootstrap, mut app_lock) = single.into_parts();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         app_instance_id = %bootstrap.app_instance_id,
@@ -175,11 +207,14 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
         "CrossPaste starting in headless mode"
     );
     let Some(mut app) = app_module(bootstrap) else {
+        app_lock.release_lock();
         return ExitCode::FAILURE;
     };
     if let Err(e) = app.start().await {
         tracing::error!("CrossPaste failed to start: {e}");
         app.shutdown().await;
+        drop(app);
+        app_lock.release_lock();
         return ExitCode::FAILURE;
     }
     let pins = tokio::spawn(pin_display::run(
@@ -191,6 +226,8 @@ async fn run_headless(bootstrap: bootstrap::Bootstrap) -> ExitCode {
     shutdown_signal().await;
     pins.abort();
     app.shutdown().await;
+    drop(app);
+    app_lock.release_lock();
     tracing::info!("CrossPaste stopped");
     ExitCode::SUCCESS
 }
