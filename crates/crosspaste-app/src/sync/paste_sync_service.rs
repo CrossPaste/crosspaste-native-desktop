@@ -272,9 +272,9 @@ impl PasteSyncService {
                         tracing::warn!(%error, "Sync worker task panicked");
                     }
                 }
-                job = incoming.recv(), if active.len() < MAX_CONCURRENT_SYNCS => {
+                Some(job) = incoming.recv(), if active.len() < MAX_CONCURRENT_SYNCS => {
                     match job {
-                        Some(SyncJob::Relay(relay)) => {
+                        SyncJob::Relay(relay) => {
                             let service = self.clone();
                             active.spawn(async move {
                                 if let Err(error) = service.relay(relay).await {
@@ -282,7 +282,7 @@ impl PasteSyncService {
                                 }
                             });
                         }
-                        Some(SyncJob::Local(local)) => {
+                        SyncJob::Local(local) => {
                             let service = self.clone();
                             active.spawn(async move {
                                 if let Err(error) = service.sync_local(local).await {
@@ -290,7 +290,6 @@ impl PasteSyncService {
                                 }
                             });
                         }
-                        None => break,
                     }
                 }
             }
@@ -401,30 +400,17 @@ impl PasteSyncService {
         let is_file = paste.is_file_type();
         manager
             .get_sync_handlers()
-            .into_iter()
-            .filter_map(|(id, handler)| {
-                if id == self.local_id {
-                    return None;
-                }
-                if allowed.is_some_and(|targets| !targets.contains(&id)) {
-                    return None;
-                }
+            .into_values()
+            .filter_map(|handler| {
                 let info = handler.current_sync_runtime_info();
-                if !info.allow_send
-                    || info.connect_state != sync_state::CONNECTED
-                    || handler.current_version_relation() != VersionRelation::EqualTo
-                {
-                    return None;
-                }
-                // Desktop-to-extension file sends are post-first-release work.
-                if info.platform.is_extension() && is_file {
-                    tracing::debug!(
-                        peer = %id,
-                        "Skipping file-type paste sync to browser extension"
-                    );
-                    return None;
-                }
-                Some(info)
+                is_eligible_local_target(
+                    &self.local_id,
+                    &info,
+                    handler.current_version_relation(),
+                    is_file,
+                    allowed,
+                )
+                .then_some(info)
             })
             .collect()
     }
@@ -612,6 +598,36 @@ fn can_relay_to(source: &SyncRuntimeInfo, target: &SyncRuntimeInfo) -> bool {
                 }
                 .filter(target_host)
             })
+}
+
+fn is_eligible_local_target(
+    local_id: &str,
+    info: &SyncRuntimeInfo,
+    version_relation: VersionRelation,
+    is_file: bool,
+    allowed: Option<&HashSet<String>>,
+) -> bool {
+    if info.app_instance_id == local_id {
+        return false;
+    }
+    if allowed.is_some_and(|targets| !targets.contains(&info.app_instance_id)) {
+        return false;
+    }
+    if !info.allow_send
+        || info.connect_state != sync_state::CONNECTED
+        || version_relation != VersionRelation::EqualTo
+    {
+        return false;
+    }
+    // Desktop-to-extension file sends are post-first-release work.
+    if info.platform.is_extension() && is_file {
+        tracing::debug!(
+            peer = %info.app_instance_id,
+            "Skipping file-type paste sync to browser extension"
+        );
+        return false;
+    }
+    true
 }
 
 /// Kotlin `SyncPasteTaskExecutor.isNonRetriable`: permanent policy, auth, or peer-identity
@@ -1075,11 +1091,12 @@ mod tests {
             Some(LOOPBACK),
         );
 
-        // Register a browser extension peer in the DB (no HTTP server; desktop-to-extension file
-        // sends are skipped).
+        // Pure target-eligibility checks with an explicitly CONNECTED extension peer so the
+        // `platform.is_extension() && is_file` rule is exercised directly rather than masked by
+        // connection state.
         let mut ext_platform = crate::platform_utils::platform().clone();
         ext_platform.name = Platform::CHROME_EXTENSION.into();
-        let ext_info = SyncInfo {
+        let mut ext_runtime = SyncRuntimeInfo::from_sync_info(&SyncInfo {
             app_info: crate::app_info_factory::create_app_info("ext".into()),
             endpoint_info: EndpointInfo {
                 device_id: "ext-device".into(),
@@ -1088,21 +1105,27 @@ mod tests {
                 host_info_list: Vec::new(),
                 port: 0,
             },
-        };
-        desktop
-            .dao
-            .insert_or_update_sync_info(&ext_info, None)
-            .unwrap();
-        let mut ext_runtime = desktop.dao.get_sync_runtime_info("ext").unwrap().unwrap();
+        });
         ext_runtime.connect_state = sync_state::CONNECTED;
-        desktop.dao.update_connect_info(&ext_runtime).unwrap();
+        ext_runtime.allow_send = true;
+        assert!(is_eligible_local_target(
+            desktop.id(),
+            &ext_runtime,
+            VersionRelation::EqualTo,
+            false,
+            None,
+        ));
+        assert!(!is_eligible_local_target(
+            desktop.id(),
+            &ext_runtime,
+            VersionRelation::EqualTo,
+            true,
+            None,
+        ));
 
         let manager = desktop.sync_manager();
         manager.start();
-        wait_until(|| {
-            manager.get_sync_handler("peer").is_some() && manager.get_sync_handler("ext").is_some()
-        })
-        .await;
+        wait_until(|| manager.get_sync_handler("peer").is_some()).await;
 
         let dao = Arc::new(SqlPasteDao::new(
             desktop.app_info.clone(),
@@ -1154,7 +1177,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(received.lock().unwrap().is_empty());
 
-        // 2. File paste release delivers file metadata to regular peer and skips extension.
+        // 2. File paste release delivers file metadata to the regular connected peer.
         let file_dir = dir.path().join("files");
         std::fs::create_dir_all(&file_dir).unwrap();
         std::fs::write(file_dir.join("note.txt"), b"hello").unwrap();
@@ -1172,20 +1195,6 @@ mod tests {
             )]),
             None,
         ));
-        let file_paste_preview = PasteData {
-            paste_type: PasteType::FILE.code,
-            ..PasteData::default()
-        };
-        // Verify target filtering skips the extension for file pastes.
-        let targets = service.eligible_local_targets(&manager, &file_paste_preview, None);
-        assert_eq!(
-            targets
-                .iter()
-                .map(|t| t.app_instance_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["peer"]
-        );
-
         release
             .release_local_paste_data(file_id, vec![file_item], None)
             .unwrap();
