@@ -41,6 +41,8 @@ impl AppLock {
     /// Tries to acquire an exclusive lock on `app.lock` without blocking.
     ///
     /// `first_launch` is `true` only when this call created `app.lock` and acquired the lock.
+    /// When `acquired_lock` is `false`, `first_launch` is always `false` (unlike Kotlin, which
+    /// reports `!appLock.exists()` from before the open attempt).
     pub fn acquire_lock(&mut self) -> AppLockState {
         if self.file.is_some() {
             tracing::error!("Another instance of the application is already running.");
@@ -164,6 +166,10 @@ impl AppLock {
     }
 
     /// Marks `app.lock` for deletion when [`Self::release_lock`] runs (Kotlin `resetFirstLaunchFlag`).
+    ///
+    /// Note: deleting after `unlock` + `drop` (required on Windows, matching Kotlin) leaves a
+    /// brief window where another process could lock the old inode before unlink. Currently unused
+    /// until UI onboarding needs it.
     #[allow(dead_code)]
     pub fn reset_first_launch_flag(&mut self) {
         self.reset_lock = true;

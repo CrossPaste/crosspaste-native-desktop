@@ -9,6 +9,13 @@ use crate::persist::OneFilePersist;
 /// Same filename and location (`user_dir`) as Kotlin `DesktopPidFileService.PID_FILE_NAME`.
 pub const PID_FILE_NAME: &str = "crosspaste.pid";
 
+/// Reads `<user_dir>/crosspaste.pid` if present and non-empty (Kotlin `CrossPaste.readRunningPid`).
+pub fn read_running_pid(user_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(user_dir.join(PID_FILE_NAME)).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 pub struct DesktopPidFileService {
     path: PathBuf,
     written: bool,
@@ -105,5 +112,18 @@ mod tests {
             assert!(path.exists());
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn read_running_pid_handles_missing_blank_and_valid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_running_pid(dir.path()), None);
+
+        let path = dir.path().join(PID_FILE_NAME);
+        fs::write(&path, "   \n").unwrap();
+        assert_eq!(read_running_pid(dir.path()), None);
+
+        fs::write(&path, " 4242 \n").unwrap();
+        assert_eq!(read_running_pid(dir.path()), Some("4242".into()));
     }
 }

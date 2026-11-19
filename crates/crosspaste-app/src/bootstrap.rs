@@ -4,6 +4,7 @@
 //! (`--headless`, later the GUI), [`bootstrap_single_instance`] acquires `app.lock`
 //! before touching `.metadata`, `appConfig.json`, `secure.data`, or the platform key store.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::device;
 use crate::metadata::{self, METADATA_FILE_NAME};
 use crate::paths;
 use crate::persist::OneFilePersist;
+use crate::pid_file;
 use crate::secure_store::{self, Protector, SECURE_DATA_FILE_NAME};
 use crosspaste_crypto::SecureKeyPair;
 
@@ -27,12 +29,67 @@ pub struct Bootstrap {
     pub config: AppConfig,
 }
 
+/// Startup failure for [`bootstrap_single_instance`], distinguishing an already-running
+/// instance from I/O or key-store errors (GUI exits 0 on conflict; headless exits 1).
+#[derive(Debug)]
+pub enum BootstrapError {
+    AlreadyRunning { running_pid: Option<String> },
+    Io(io::Error),
+}
+
+impl fmt::Display for BootstrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning {
+                running_pid: Some(pid),
+            } => write!(
+                f,
+                "another CrossPaste instance is already running (pid {pid})"
+            ),
+            Self::AlreadyRunning { running_pid: None } => {
+                write!(f, "another CrossPaste instance is already running")
+            }
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for BootstrapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AlreadyRunning { .. } => None,
+            Self::Io(error) => Some(error),
+        }
+    }
+}
+
+impl From<io::Error> for BootstrapError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
 /// Startup result for a long-lived instance that owns the single-instance lock.
+///
+/// The returned [`AppLock`] must outlive `AppModule` and the database; unpack via
+/// [`Self::into_parts`] so the lock is never accidentally dropped early.
 pub struct SingleInstanceBootstrap {
-    pub bootstrap: Bootstrap,
-    pub app_lock: AppLock,
+    bootstrap: Bootstrap,
+    app_lock: AppLock,
+    first_launch: bool,
+}
+
+impl SingleInstanceBootstrap {
+    /// Consumes this guard into `(bootstrap, app_lock)`. Keep `app_lock` alive until after
+    /// `AppModule::shutdown` and dropping the database.
+    pub fn into_parts(self) -> (Bootstrap, AppLock) {
+        (self.bootstrap, self.app_lock)
+    }
+
     #[allow(dead_code)] // Used by first-launch onboarding once the UI exists.
-    pub first_launch: bool,
+    pub fn first_launch(&self) -> bool {
+        self.first_launch
+    }
 }
 
 /// Bootstraps without acquiring `app.lock`, for short-lived CLI commands (`pair`, `send-file`)
@@ -47,7 +104,7 @@ pub fn bootstrap() -> io::Result<Bootstrap> {
 
 /// Acquires `app.lock` before resolving the identity or loading the key pair, so a second
 /// instance exits without touching the platform key store or the running instance's files.
-pub fn bootstrap_single_instance() -> io::Result<SingleInstanceBootstrap> {
+pub fn bootstrap_single_instance() -> Result<SingleInstanceBootstrap, BootstrapError> {
     bootstrap_single_instance_in(
         paths::user_dir()?,
         device::create_app_instance_id,
@@ -59,15 +116,14 @@ fn bootstrap_single_instance_in(
     user_dir: PathBuf,
     create_id: impl FnOnce() -> io::Result<String>,
     protector: impl FnOnce(&str) -> io::Result<Box<dyn Protector>>,
-) -> io::Result<SingleInstanceBootstrap> {
+) -> Result<SingleInstanceBootstrap, BootstrapError> {
     create_dir(&user_dir)?;
     let mut app_lock = AppLock::new(&user_dir);
     let lock_state = app_lock.acquire_lock();
     if !lock_state.acquired_lock {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "another instance of CrossPaste is already running",
-        ));
+        return Err(BootstrapError::AlreadyRunning {
+            running_pid: pid_file::read_running_pid(&user_dir),
+        });
     }
     let bootstrap = bootstrap_in(user_dir, create_id, protector)?;
     Ok(SingleInstanceBootstrap {
@@ -263,15 +319,30 @@ mod tests {
         let user_dir = root.path().join("CrossPaste");
 
         let first = bootstrap_single_instance_in(user_dir.clone(), generated, plain).unwrap();
-        assert!(first.first_launch);
+        assert!(first.first_launch());
 
         let must_not_protect = |_: &str| -> io::Result<Box<dyn Protector>> {
             panic!("key store must not be touched when another instance holds app.lock");
         };
+        let error =
+            bootstrap_single_instance_in(user_dir.clone(), must_not_generate, must_not_protect)
+                .err()
+                .unwrap();
+        assert!(matches!(
+            error,
+            BootstrapError::AlreadyRunning { running_pid: None }
+        ));
+
+        fs::write(user_dir.join(pid_file::PID_FILE_NAME), "54321\n").unwrap();
         let error = bootstrap_single_instance_in(user_dir, must_not_generate, must_not_protect)
             .err()
             .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(matches!(
+            error,
+            BootstrapError::AlreadyRunning {
+                running_pid: Some(ref pid)
+            } if pid == "54321"
+        ));
     }
 
     #[test]
@@ -288,10 +359,14 @@ mod tests {
         let error = bootstrap_single_instance_in(user_dir.clone(), generated, failing_protector)
             .err()
             .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            error,
+            BootstrapError::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
 
         let second = bootstrap_single_instance_in(user_dir, must_not_generate, plain).unwrap();
-        assert!(!second.first_launch);
-        assert_eq!(second.bootstrap.app_instance_id, "generated-id");
+        assert!(!second.first_launch());
+        let (bootstrap, _lock) = second.into_parts();
+        assert_eq!(bootstrap.app_instance_id, "generated-id");
     }
 }

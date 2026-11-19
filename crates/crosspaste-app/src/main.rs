@@ -98,7 +98,17 @@ fn main() -> ExitCode {
         _ => {
             let single = match bootstrap::bootstrap_single_instance() {
                 Ok(single) => single,
-                Err(e) => {
+                Err(bootstrap::BootstrapError::AlreadyRunning { running_pid }) => {
+                    let pid = running_pid
+                        .map(|pid| format!(" (pid {pid})"))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "Error: another CrossPaste instance is already running{pid}. \
+                         Only one CrossPaste process (desktop app or headless daemon) can run per user."
+                    );
+                    return ExitCode::FAILURE;
+                }
+                Err(bootstrap::BootstrapError::Io(e)) => {
                     tracing::error!("CrossPaste failed to bootstrap: {e}");
                     return ExitCode::FAILURE;
                 }
@@ -186,11 +196,7 @@ fn init_logging() {
 }
 
 async fn run_headless(single: bootstrap::SingleInstanceBootstrap) -> ExitCode {
-    let bootstrap::SingleInstanceBootstrap {
-        bootstrap,
-        mut app_lock,
-        ..
-    } = single;
+    let (bootstrap, mut app_lock) = single.into_parts();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         app_instance_id = %bootstrap.app_instance_id,
