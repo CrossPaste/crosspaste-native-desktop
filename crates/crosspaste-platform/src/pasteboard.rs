@@ -90,4 +90,9 @@ pub trait Pasteboard: Send + Sync {
 
     /// The localized name of the application in front, the source of a capture.
     fn active_app_name(&self) -> Option<String>;
+
+    /// Replaces the clipboard with `contents`, returning the new change count on success, or
+    /// `None` when `contents` has nothing writable or the OS write failed. When `local_only` is
+    /// true, marks the content as written by CrossPaste so the capture loop skips it.
+    fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64>;
 }

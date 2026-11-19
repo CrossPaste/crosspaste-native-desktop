@@ -37,6 +37,7 @@ pub struct PushSessionManager {
     paths: Arc<UserDataPathProvider>,
     identity: Arc<SecureKeyPair>,
     destination: FileReceiveDestination,
+    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
     accepting: RwLock<bool>,
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
@@ -82,11 +83,20 @@ impl PushSessionManager {
             paths,
             identity,
             destination: FileReceiveDestination::new(config),
+            pasteboard: None,
             accepting: RwLock::new(true),
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
             interrupted: Mutex::default(),
         }
+    }
+
+    pub fn with_pasteboard(
+        mut self,
+        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
+    ) -> Self {
+        self.pasteboard = Some(pasteboard);
+        self
     }
 
     #[cfg(test)]
@@ -359,6 +369,9 @@ impl PushSessionManager {
         }
         lock(&session.progress).state = SessionState::Complete;
         lock(&self.sessions).remove(&id);
+        if let Some(pasteboard) = &self.pasteboard {
+            pasteboard.enqueue_remote_paste(session.paste.clone());
+        }
         Ok(())
     }
 
@@ -821,5 +834,70 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                     .is_empty()
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn complete_enqueues_received_file_matching_database_path() {
+        use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let storage = tempfile::tempdir().unwrap();
+        let paths = Arc::new(UserDataPathProvider::new(storage.path().into()));
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            paths.clone(),
+        ));
+        let (pasteboard, writes) =
+            crate::paste::macos_pasteboard_service::recording_pasteboard_service(paths.clone());
+        pasteboard.start();
+
+        let manager = PushSessionManager::new(
+            dao.clone(),
+            paths.clone(),
+            desktop.secure_store.secure_key_pair().clone(),
+            &AppConfig::default(),
+        )
+        .with_pasteboard(pasteboard.clone());
+        let prepared = manager.prepare(remote_file(42, "hello.txt")).unwrap();
+        manager
+            .upload_chunk(
+                prepared.paste_id,
+                "phone",
+                &prepared.session_token,
+                0,
+                b"ok",
+            )
+            .unwrap();
+        assert_eq!(
+            manager.complete(prepared.paste_id, "phone", &prepared.session_token),
+            Ok((Vec::new(), None))
+        );
+
+        for _ in 0..30 {
+            if !writes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        pasteboard.stop();
+
+        let row = dao
+            .get_loaded_paste_data(prepared.paste_id)
+            .unwrap()
+            .unwrap();
+        let db_paths = get_file_paths(row.paste_appear_item.as_ref().unwrap(), &paths);
+        assert_eq!(db_paths.len(), 1);
+        assert_eq!(fs::read(&db_paths[0]).unwrap(), b"ok");
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(
+                PasteboardContents {
+                    representations: vec![Representation::Files(db_paths)],
+                },
+                true,
+            )]
+        );
     }
 }

@@ -44,6 +44,7 @@ pub struct PasteSyncService {
     receive_locks: Arc<StripedMutex>,
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
+    pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
 }
 
 /// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
@@ -115,9 +116,18 @@ impl PasteSyncService {
                 receive_locks: Arc::default(),
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
+                pasteboard: None,
             },
             incoming,
         )
+    }
+
+    pub fn with_pasteboard(
+        mut self,
+        pasteboard: Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>,
+    ) -> Self {
+        self.pasteboard = Some(pasteboard);
+        self
     }
 
     pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
@@ -143,6 +153,7 @@ impl PasteSyncService {
         let relay = self.relay.clone();
         let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
+        let pasteboard = self.pasteboard.clone();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
@@ -163,9 +174,17 @@ impl PasteSyncService {
                     None => Err(Code::NOT_FOUND_APP_INSTANCE_ID),
                 };
             }
+            let clipboard_paste = pasteboard.as_ref().map(|_| paste.clone());
             let local_id = store_live(dao, paste, max_non_file_bytes).await?;
             if let Some(receipt) = receipt {
                 lock(&recent).insert(receipt);
+            }
+            if let Some(local_paste_id) = local_id
+                && let Some(pasteboard) = pasteboard
+                && let Some(mut stored) = clipboard_paste
+            {
+                stored.id = local_paste_id;
+                pasteboard.enqueue_remote_paste(stored);
             }
             if enable_relay
                 && let Some(local_paste_id) = local_id
@@ -387,4 +406,112 @@ fn fail(code: Code) -> ClientApiError {
 
 fn storage_error(error: impl std::fmt::Display) -> ClientApiError {
     ClientApiError::with_code(Code::SYNC_PASTE_ERROR, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crosspaste_core::paste::{PasteItem, PasteType, create, paste_state};
+    use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+    use crosspaste_storage::path::UserDataPathProvider;
+    use crosspaste_storage::sync::sync_state;
+
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::paste::macos_pasteboard_service::recording_pasteboard_service;
+    use crate::sync::test_support::Device;
+
+    fn text_paste(peer: &str, id: i64, text: &str) -> PasteData {
+        let item = PasteItem::Text(create::text(
+            vec!["Unicode String".into()],
+            text.into(),
+            None,
+        ));
+        PasteData {
+            id,
+            app_instance_id: peer.into(),
+            paste_type: PasteType::TEXT.code,
+            size: item.size(),
+            hash: item.hash().into(),
+            paste_appear_item: Some(item),
+            paste_state: paste_state::LOADED,
+            remote: true,
+            ..PasteData::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn receive_live_enqueues_valid_text_to_pasteboard_and_skips_duplicates_and_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 13129, Vec::new(), sync_state::CONNECTED, None);
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            storage.clone(),
+        ));
+
+        let (pasteboard, writes) = recording_pasteboard_service(storage);
+        pasteboard.start();
+
+        let client = Arc::new(PasteClient::new(
+            desktop.id().into(),
+            desktop.secure_store.clone(),
+        ));
+        let (service, _relay) = PasteSyncService::new(
+            desktop.id().into(),
+            dao,
+            desktop.dao.clone(),
+            client,
+            Arc::new(WsSessionManager::default()),
+            &AppConfig::default(),
+        );
+        let service = service.with_pasteboard(pasteboard.clone());
+
+        // Valid live paste writes to the clipboard with local_only = true.
+        let valid = text_paste("phone", 10, "synced text");
+        service
+            .receive_live(valid.clone(), std::iter::empty())
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            if !writes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(
+                PasteboardContents {
+                    representations: vec![Representation::Text("synced text".into())],
+                },
+                true,
+            )]
+        );
+
+        // Exact duplicate receipt does not trigger another clipboard write.
+        service
+            .receive_live(valid, std::iter::empty())
+            .await
+            .unwrap();
+        // Invalid (empty) content is discarded and does not write to the clipboard.
+        let invalid = PasteData {
+            id: 11,
+            app_instance_id: "phone".into(),
+            paste_type: PasteType::TEXT.code,
+            paste_appear_item: None,
+            remote: true,
+            ..PasteData::default()
+        };
+        service
+            .receive_live(invalid, std::iter::empty())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        pasteboard.stop();
+        assert_eq!(writes.lock().unwrap().len(), 1);
+    }
 }

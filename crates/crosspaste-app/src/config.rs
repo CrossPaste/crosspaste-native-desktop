@@ -53,6 +53,10 @@ pub struct AppConfig {
     /// Whether the content already on the clipboard at launch is ignored.
     #[serde(default = "default_true")]
     pub enable_skip_pre_launch_pasteboard_content: bool,
+    /// When true, clipboard writes include only items in the primary item's category (files vs
+    /// non-file content); when false, every item is offered.
+    #[serde(default = "default_true")]
+    pub paste_primary_type_only: bool,
     /// The macOS change count when capture last stopped (Kotlin writes it; -1 before that).
     #[serde(default = "default_last_pasteboard_change_count")]
     pub last_pasteboard_change_count: i64,
@@ -144,6 +148,7 @@ impl Default for AppConfig {
             enable_remote_show_pairing_code: true,
             enable_pasteboard_listening: true,
             enable_skip_pre_launch_pasteboard_content: true,
+            paste_primary_type_only: true,
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),

@@ -17,6 +17,7 @@ use crate::net::client_api::pull::PullClientApi;
 use crate::net::sync_api::VersionRelation;
 use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
+use crate::paste::macos_pasteboard_service::MacosPasteboardService;
 use crate::striped_mutex::StripedMutex;
 use crate::sync::file_pull_service::{FilePullService, FileSource, whole_files};
 use crate::sync::file_receive_destination::FileReceiveDestination;
@@ -34,6 +35,7 @@ pub struct PastePullService {
     file_pull: Arc<FilePullService>,
     icon_pull: Arc<SourceIconPull>,
     sync_manager: Arc<SyncManager>,
+    pasteboard: Option<Arc<MacosPasteboardService>>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
@@ -62,6 +64,7 @@ impl PastePullService {
             paste_dao,
             pull_client,
             sync_manager,
+            pasteboard: None,
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
@@ -73,6 +76,11 @@ impl PastePullService {
 
     pub fn with_ws_sessions(mut self, sessions: Arc<WsSessionManager>) -> Self {
         self.ws_sessions = Some(sessions);
+        self
+    }
+
+    pub fn with_pasteboard(mut self, pasteboard: Arc<MacosPasteboardService>) -> Self {
+        self.pasteboard = Some(pasteboard);
         self
     }
 
@@ -153,13 +161,19 @@ impl PastePullService {
         }
         let service = self.file_pull.clone();
         let icons = self.icon_pull.clone();
+        let pasteboard = self.pasteboard.clone();
         tasks.spawn(async move {
             let _slot = slot;
             match service.download_claimed(&source, claimed).await {
-                // An extension serves no icons.
-                Ok(Some(icon)) => {
-                    if let FileSource::Http { address, .. } = source {
+                Ok(Some(paste)) => {
+                    // An extension serves no icons.
+                    if let Some(icon) = paste.source.clone()
+                        && let FileSource::Http { address, .. } = source
+                    {
                         icons.schedule(&peer, icon, IconEndpoint::Resolved(address));
+                    }
+                    if let Some(pasteboard) = pasteboard {
+                        pasteboard.enqueue_remote_paste(paste);
                     }
                 }
                 Ok(None) => {}
@@ -1835,5 +1849,130 @@ WHEN NEW.remotePasteId = 4 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_file_pull_enqueues_completed_file_and_skips_failed_or_invalid() {
+        use std::time::Duration;
+
+        use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let local_storage = tempfile::tempdir().unwrap();
+        let remote_storage = tempfile::tempdir().unwrap();
+        let local = paste_dao_at(&desktop, desktop.database.clone(), local_storage.path());
+        let remote = paste_dao_at(&phone, phone.database.clone(), remote_storage.path());
+
+        let mut remote_paste = source_paste(
+            phone.id(),
+            1,
+            remote_storage.path(),
+            &[("live.txt", b"live pulled bytes")],
+            false,
+        );
+        let remote_id = remote
+            .create_paste_data(&remote_paste, Some(paste_state::LOADED))
+            .unwrap();
+        remote_paste.id = remote_id;
+
+        phone.know_as(desktop.id(), 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let phone_manager = phone.sync_manager();
+        phone_manager.start();
+        wait_until(|| phone_manager.get_sync_handler(desktop.id()).is_some()).await;
+        let _server = phone
+            .serve_routes(
+                phone_manager.clone(),
+                pull_routing(Arc::new(PullRouting::new(
+                    phone.id().into(),
+                    remote.clone(),
+                    phone_manager.clone(),
+                    PasteSyncConfig::default(),
+                ))),
+            )
+            .await;
+
+        desktop.know_as(
+            phone.id(),
+            _server.port,
+            Vec::new(),
+            sync_state::CONNECTED,
+            Some(LOOPBACK),
+        );
+        let desktop_manager = desktop.sync_manager();
+        desktop_manager.start();
+        wait_until(|| desktop_manager.get_sync_handler(phone.id()).is_some()).await;
+
+        let (pasteboard, writes) =
+            crate::paste::macos_pasteboard_service::recording_pasteboard_service(Arc::new(
+                UserDataPathProvider::new(local_storage.path().into()),
+            ));
+        pasteboard.start();
+
+        let client = Arc::new(PasteClient::new(
+            desktop.id().into(),
+            desktop.secure_store.clone(),
+        ));
+        let pull = Arc::new(
+            PastePullService::new(
+                local.clone(),
+                PullClientApi::new(client, false),
+                desktop_manager.clone(),
+                &AppConfig::default(),
+            )
+            .with_pasteboard(pasteboard.clone()),
+        );
+
+        // 1. Live file pull downloads and enqueues the landed file path to the clipboard.
+        let mut live_paste = remote_paste.clone();
+        live_paste.remote = true;
+        pull.receive_live_file(live_paste).await.unwrap();
+        for _ in 0..50 {
+            if !writes.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rows = local.get_paste_data_list(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let landed_paths = get_file_paths(
+            rows[0].paste_appear_item.as_ref().unwrap(),
+            local.user_data_path_provider(),
+        );
+        assert_eq!(fs::read(&landed_paths[0]).unwrap(), b"live pulled bytes");
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![(
+                PasteboardContents {
+                    representations: vec![Representation::Files(landed_paths)],
+                },
+                true,
+            )]
+        );
+
+        // 2. A live file pull whose download fails (missing remote ID) does not enqueue.
+        let mut missing = remote_paste.clone();
+        missing.id = remote_id + 999;
+        missing.remote = true;
+        pull.receive_live_file(missing).await.unwrap();
+        pull.stop_downloads().await;
+
+        // 3. Invalid live file metadata (empty content) is discarded and does not enqueue.
+        let invalid = PasteData {
+            id: remote_id + 1000,
+            app_instance_id: phone.id().into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: None,
+            remote: true,
+            ..PasteData::default()
+        };
+        pull.receive_live_file(invalid).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(writes.lock().unwrap().len(), 1);
+
+        pasteboard.stop();
+        desktop_manager.stop();
+        phone_manager.stop();
     }
 }
