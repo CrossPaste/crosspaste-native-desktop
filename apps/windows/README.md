@@ -10,6 +10,8 @@ Minimal native C# + WinUI 3 prototype for CrossPaste Desktop on Windows, wired t
 | `uniffi-bindgen-cs` | `v0.12.0+v0.32.0` (`NordSecurity/uniffi-bindgen-cs`) |
 | `Microsoft.WindowsAppSDK` | `1.8.260921001` |
 | `Microsoft.Windows.SDK.BuildTools` | `10.0.28000.2957` |
+| `Microsoft.Windows.CsWinRT` | `2.2.0` (with `CsWinRTAotOptimizerEnabled=true`) |
+| `WindowsSdkPackageVersion` | `10.0.22621.38` |
 | .NET SDK | `.NET 8` (`net8.0-windows10.0.22621.0`) |
 
 ## Prerequisites (Windows 10 1809+ / Windows 11)

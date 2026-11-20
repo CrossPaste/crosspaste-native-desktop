@@ -15,6 +15,7 @@ internal static unsafe partial class Win32Interop
     public const nint WsExToolWindow = 0x00000080;
 
     public const uint ModAlt = 0x0001;
+    public const uint ModControl = 0x0002;
     public const uint ModShift = 0x0004;
     public const uint ModNoRepeat = 0x4000;
     public const uint VkV = 0x56;
@@ -50,6 +51,9 @@ internal static unsafe partial class Win32Interop
 
     private static readonly ConcurrentDictionary<nint, Func<uint, nuint, nint, bool>> SubclassHandlers = new();
     private const nuint SubclassId = 0x4350_0001;
+
+    [LibraryImport("user32.dll")]
+    public static partial uint GetDpiForWindow(nint hWnd);
 
     [LibraryImport("user32.dll")]
     public static partial nint GetForegroundWindow();

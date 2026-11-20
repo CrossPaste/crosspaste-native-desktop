@@ -42,70 +42,92 @@ public sealed class FfiSmokeTests
         var dllPath = Path.Combine(AppContext.BaseDirectory, "crosspaste_ffi.dll");
         Assert.True(File.Exists(dllPath), $"Expected native library at {dllPath}");
 
-        using (var host = FfiCrossPasteHost.Start())
+        // Isolate USERPROFILE so Release smoke tests never collide with a live CrossPaste instance's
+        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory.
+        var tempHome = Path.Combine(Path.GetTempPath(), $"crosspaste-ffi-smoke-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempHome);
+        var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
+
+        try
         {
-            Assert.True(host.IsRunning());
-            Assert.False(string.IsNullOrWhiteSpace(host.AppInstanceId()));
+            using (var host = FfiCrossPasteHost.Start())
+            {
+                Assert.True(host.IsRunning());
+                Assert.False(string.IsNullOrWhiteSpace(host.AppInstanceId()));
 
-            var syncStatus = host.SyncStatus();
-            Assert.True(syncStatus is SyncStatus.Running or SyncStatus.Unavailable);
+                var syncStatus = host.SyncStatus();
+                Assert.True(syncStatus is SyncStatus.Running or SyncStatus.Unavailable);
 
-            var page = host.QueryHistoryPage(new HistoryQuery(
-                Generation: 1,
-                SearchText: string.Empty,
-                KindFilter: Array.Empty<PasteKind>(),
-                LocalOnly: null,
-                Limit: 20,
-                After: null));
-            Assert.Equal(1UL, page.QueryGeneration);
-
-            var listener = new RecordingListener();
-            var subscription = host.SubscribeHistory(
-                new HistoryQuery(
+                var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,
                     KindFilter: Array.Empty<PasteKind>(),
                     LocalOnly: null,
                     Limit: 20,
-                    After: null),
-                listener);
+                    After: null));
+                Assert.Equal(1UL, page.QueryGeneration);
 
+                var listener = new RecordingListener();
+                var subscription = host.SubscribeHistory(
+                    new HistoryQuery(
+                        Generation: 1,
+                        SearchText: string.Empty,
+                        KindFilter: Array.Empty<PasteKind>(),
+                        LocalOnly: null,
+                        Limit: 20,
+                        After: null),
+                    listener);
+
+                try
+                {
+                    var first = await listener.FirstSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(1UL, first.QueryGeneration);
+
+                    subscription.SetQuery(new HistoryQuery(
+                        Generation: 2,
+                        SearchText: "crosspaste",
+                        KindFilter: Array.Empty<PasteKind>(),
+                        LocalOnly: null,
+                        Limit: 20,
+                        After: null));
+
+                    var second = await listener.SecondGenerationSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(2UL, second.QueryGeneration);
+
+                    subscription.Cancel();
+                    Assert.True(subscription.IsCancelled());
+                }
+                finally
+                {
+                    if (subscription is IDisposable disposable)
+                    {
+                        disposable.Dispose();
+                    }
+                }
+
+                host.Shutdown();
+                Assert.False(host.IsRunning());
+            }
+
+            // Verify app.lock was released by starting and shutting down a second host cleanly.
+            using (var relaunched = FfiCrossPasteHost.Start())
+            {
+                Assert.True(relaunched.IsRunning());
+                relaunched.Shutdown();
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
             try
             {
-                var first = await listener.FirstSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Equal(1UL, first.QueryGeneration);
-
-                subscription.SetQuery(new HistoryQuery(
-                    Generation: 2,
-                    SearchText: "crosspaste",
-                    KindFilter: Array.Empty<PasteKind>(),
-                    LocalOnly: null,
-                    Limit: 20,
-                    After: null));
-
-                var second = await listener.SecondGenerationSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Equal(2UL, second.QueryGeneration);
-
-                subscription.Cancel();
-                Assert.True(subscription.IsCancelled());
+                Directory.Delete(tempHome, recursive: true);
             }
-            finally
+            catch
             {
-                if (subscription is IDisposable disposable)
-                {
-                    disposable.Dispose();
-                }
+                // Best-effort cleanup of isolated temp home.
             }
-
-            host.Shutdown();
-            Assert.False(host.IsRunning());
-        }
-
-        // Verify app.lock was released by starting and shutting down a second host cleanly.
-        using (var relaunched = FfiCrossPasteHost.Start())
-        {
-            Assert.True(relaunched.IsRunning());
-            relaunched.Shutdown();
         }
     }
 }

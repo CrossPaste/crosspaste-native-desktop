@@ -34,6 +34,7 @@ public sealed partial class MainWindow : Window
     private bool _isQuitting;
     private bool _suppressSelectionChanged;
     private string _syncStatusMenuLabel = "Sync: starting...";
+    private string _registeredHotKeyLabel = "Alt+Shift+V";
 
     public MainWindow(LaunchOptions launchOptions)
     {
@@ -112,7 +113,11 @@ public sealed partial class MainWindow : Window
     {
         var windowId = Win32InteropWindowId(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
-        appWindow.Resize(new SizeInt32(460, 620));
+        var dpi = Win32Interop.GetDpiForWindow(_hwnd);
+        var scale = dpi > 0 ? dpi / 96.0 : 1.0;
+        appWindow.Resize(new SizeInt32(
+            (int)Math.Round(460 * scale),
+            (int)Math.Round(620 * scale)));
 
         if (appWindow.Presenter is OverlappedPresenter presenter)
         {
@@ -148,9 +153,23 @@ public sealed partial class MainWindow : Window
             Win32Interop.ModAlt | Win32Interop.ModShift | Win32Interop.ModNoRepeat,
             Win32Interop.VkV);
 
-        if (!hotKeyRegistered)
+        if (hotKeyRegistered)
         {
-            ShowNotice("Global hotkey Alt+Shift+V is already registered by another app.", InfoBarSeverity.Warning);
+            _registeredHotKeyLabel = "Alt+Shift+V";
+        }
+        else if (Win32Interop.RegisterHotKey(
+            _hwnd,
+            HotKeyId,
+            Win32Interop.ModControl | Win32Interop.ModAlt | Win32Interop.ModShift | Win32Interop.ModNoRepeat,
+            Win32Interop.VkV))
+        {
+            _registeredHotKeyLabel = "Ctrl+Alt+Shift+V";
+            SearchBox.PlaceholderText = $"Search clipboard history ({_registeredHotKeyLabel})...";
+        }
+        else
+        {
+            _registeredHotKeyLabel = "Unavailable";
+            ShowNotice("Global hotkey Alt+Shift+V (and fallback Ctrl+Alt+Shift+V) is already registered.", InfoBarSeverity.Warning);
         }
 
         Win32Interop.AddTrayIcon(_hwnd, TrayIconId, "CrossPaste (starting...)");
