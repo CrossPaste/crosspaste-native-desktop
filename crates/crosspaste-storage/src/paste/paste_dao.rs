@@ -2874,10 +2874,51 @@ mod tests {
         let l4 = insert_text_at(&f, "needle local four", 2_000, true);
         let r2 = insert_text_at(&f, "needle remote two", 2_000, false);
         let l5 = insert_text_at(&f, "other local five", 3_000, true);
-        for id in [l1, l2, l4, r1] {
+        // Non-TEXT row that is also local, tagged, and matches "needle" so type filtering is
+        // genuinely exercised on both simple and FTS pagination.
+        let u1 = {
+            let mut url_paste = text_paste("needle local url");
+            url_paste.paste_type = PasteType::URL.code;
+            url_paste.create_time = 2_000;
+            f.insert(url_paste)
+        };
+        for id in [l1, l2, l4, r1, u1] {
             f.tags.switch_pin_paste_tag(id, tag).unwrap();
         }
-        let _ = (l3, r2, l5);
+        let _ = (l3, l5);
+
+        let local_tagged_all_types = PasteSearch {
+            local: Some(true),
+            tag: Some(tag),
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        };
+        let local_tagged_text_simple = PasteSearch {
+            local: Some(true),
+            paste_type_list: vec![PasteType::TEXT.code],
+            tag: Some(tag),
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        };
+        let local_tagged_text_fts_desc = PasteSearch {
+            local: Some(true),
+            paste_type_list: vec![PasteType::TEXT.code],
+            tag: Some(tag),
+            limit: i64::MAX,
+            ..terms(&["needle"])
+        };
+        let local_tagged_text_fts_asc = PasteSearch {
+            sort: false,
+            ..local_tagged_text_fts_desc.clone()
+        };
+        let remote_only_desc = PasteSearch {
+            local: Some(false),
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        };
+        let remote_only_fts_asc = PasteSearch {
+            local: Some(false),
+            sort: false,
+            limit: i64::MAX,
+            ..terms(&["needle"])
+        };
 
         let cases = [
             PasteSearch::new(Vec::new(), i64::MAX),
@@ -2885,11 +2926,8 @@ mod tests {
                 sort: false,
                 ..PasteSearch::new(Vec::new(), i64::MAX)
             },
-            PasteSearch {
-                local: Some(true),
-                tag: Some(tag),
-                ..PasteSearch::new(Vec::new(), i64::MAX)
-            },
+            local_tagged_all_types.clone(),
+            local_tagged_text_simple.clone(),
             PasteSearch {
                 limit: i64::MAX,
                 ..terms(&["needle"])
@@ -2899,21 +2937,10 @@ mod tests {
                 limit: i64::MAX,
                 ..terms(&["needle"])
             },
-            PasteSearch {
-                local: Some(true),
-                paste_type_list: vec![PasteType::TEXT.code],
-                tag: Some(tag),
-                limit: i64::MAX,
-                ..terms(&["needle"])
-            },
-            PasteSearch {
-                local: Some(true),
-                paste_type_list: vec![PasteType::TEXT.code],
-                tag: Some(tag),
-                sort: false,
-                limit: i64::MAX,
-                ..terms(&["needle"])
-            },
+            local_tagged_text_fts_desc.clone(),
+            local_tagged_text_fts_asc.clone(),
+            remote_only_desc.clone(),
+            remote_only_fts_asc.clone(),
         ];
 
         for (case_idx, base) in cases.iter().enumerate() {
@@ -2937,9 +2964,33 @@ mod tests {
             }
         }
 
-        // Verify local+tag+FTS DESC explicitly breaks the (1000, l2) vs (1000, l1) tie.
-        assert_eq!(collect_search_pages(&f.dao, &cases[5], 1), vec![l4, l2, l1]);
-        assert_eq!(collect_search_pages(&f.dao, &cases[6], 1), vec![l1, l2, l4]);
+        // Without type filter, the tagged URL row `u1` is included; with `TEXT` filter it is
+        // excluded on both simple and FTS pagination.
+        assert_eq!(
+            collect_search_pages(&f.dao, &local_tagged_all_types, 1),
+            vec![u1, l4, l2, l1]
+        );
+        assert_eq!(
+            collect_search_pages(&f.dao, &local_tagged_text_simple, 1),
+            vec![l4, l2, l1]
+        );
+        assert_eq!(
+            collect_search_pages(&f.dao, &local_tagged_text_fts_desc, 1),
+            vec![l4, l2, l1]
+        );
+        assert_eq!(
+            collect_search_pages(&f.dao, &local_tagged_text_fts_asc, 1),
+            vec![l1, l2, l4]
+        );
+        // Remote-only (`local: Some(false)`) excludes all local rows in both simple and FTS paths.
+        assert_eq!(
+            collect_search_pages(&f.dao, &remote_only_desc, 1),
+            vec![r2, r1]
+        );
+        assert_eq!(
+            collect_search_pages(&f.dao, &remote_only_fts_asc, 1),
+            vec![r1, r2]
+        );
 
         let empty = f
             .dao
