@@ -34,7 +34,7 @@ Keep clipboard history, device and pairing state, settings, and transfer progres
 ### History and Search
 
 - Each panel or search window owns its query text, filters, selection, and scroll anchor. It submits a query to Rust and tracks its generation so a slow response to an older query cannot replace the current results.
-- Rust applies filtering and stable ordering, pages with a cursor based on `(created_at_ms, id)`, and publishes self-contained, revisioned snapshots of the current bounded result window. Rows carry stable IDs, short previews, and lightweight metadata such as thumbnail paths. Full text, HTML, and image bytes are fetched on demand.
+- Rust applies filtering and stable ordering, pages with a cursor based on `(created_at_ms, id)` (extending the current `LIMIT`-only DAO queries and adding an `id` tie-breaker to FTS paths), and publishes self-contained, revisioned snapshots of the current bounded result window. Rows carry stable IDs, short previews, and lightweight metadata such as thumbnail paths. Full text, HTML, and image bytes are fetched on demand.
 - Coalesce rapid updates to the latest snapshot. A receiver can skip intermediate revisions because each snapshot is complete for its result window. The shell reconciles by stable ID and retains its selection and scroll anchor when those rows are present. Verify this under captures, deletes, filtering, and sync backfill before considering a delta protocol.
 
 ### Delivery and UI Actions
@@ -51,7 +51,7 @@ Check the Linux shell's declared dependencies with Cargo metadata in CI. Its onl
 
 ## Localization
 
-Use one desktop Fluent catalog set under `crates/crosspaste-ui-core/i18n/<locale>/`. Migrate the ten Kotlin desktop catalogs, mapping `zh_hant` to `zh-Hant` and converting positional format arguments to named arguments. Check keys, argument usage, and English fallback. Locale and layout direction are observable so visible strings and native menus refresh together and Persian uses right-to-left layout.
+Use one Fluent catalog tree under `crates/crosspaste-ui-core/i18n/<locale>/`, split into `common.ftl` (shared concepts such as pairing, sync status, errors, and generic actions, kept reusable for mobile) and `desktop.ftl` (desktop-only shortcuts, tray, and window controls). Migrate the ten Kotlin desktop catalogs, mapping `zh_hant` to `zh-Hant` and converting positional format arguments to named arguments. Check keys, argument usage, and English fallback. Locale and layout direction are observable so visible strings and native menus refresh together and Persian uses right-to-left layout.
 
 Rust owns the relative-time thresholds and formatting, using Kotlin's `DateUtils` as the behavior reference. The shell requests relative labels for visible rows as needed. A label refresh does not republish history data.
 
@@ -68,7 +68,7 @@ Rust owns the relative-time thresholds and formatting, using Kotlin's `DateUtils
 - **macOS.** Create the panel in AppKit with the public non-activating style at initialization. Verify keyboard focus, IME composition, and focus restoration before automatic paste. With Accessibility permission unavailable, offer copy to clipboard and let the user paste manually. The app bundle declares `NSLocalNetworkUsageDescription` and its Bonjour services.
 - **Windows.** Prototype a Release WinUI 3 build with a pinned Windows App SDK and matching Rust/C# binding tools. Verify loading the Rust DLL, async commands, callback delivery and cancellation, panel focus, and on-demand WebView2 on a clean target machine. Publish and test a NativeAOT build before committing to that deployment mode. If AOT blocks the chosen bindings, regular .NET can ship the same WinUI shell. Use a thin C ABI if the C# generator cannot support the required interop contract.
 - **Linux.** Start by validating X11, GNOME on Wayland, and KDE Plasma on Wayland separately. Probe shortcut support, background clipboard capture, tray availability, window placement, and paste back to the previous application. Layer shell is available only on supporting compositors and is unavailable on GNOME Wayland and X11. Where the session lacks an integration, use a normal GTK window, an app launcher entry when needed, and copy with manual paste where automatic paste is unavailable. Surface any unavailable capture capability.
-- **HTML editing.** Create the WebView when the editor opens. Load a trusted editor page and import sanitized clipboard HTML as content. Block external navigation and automatic remote resource loads. Limit native messages to the trusted editor page and the operations needed to load and save an edit. Check HTML round trips against representative Kotlin content and record deliberate behavior differences.
+- **HTML editing.** Create the WebView when the editor opens. Load a trusted editor page and import sanitized clipboard HTML as content. Block external navigation and automatic remote resource loads. Limit native messages to the trusted editor page and the operations needed to load and save an edit. Verify cross-platform malicious HTML samples (scripts do not execute and remote resources are not fetched automatically), check HTML round trips against representative Kotlin content, and record deliberate behavior differences.
 
 ## Phase 7 Rollout and Acceptance
 
