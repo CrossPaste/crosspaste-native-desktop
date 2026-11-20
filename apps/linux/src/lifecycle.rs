@@ -2,9 +2,11 @@
 //!
 //! Starts `AppHost` on a dedicated worker thread so the GTK main loop never blocks during
 //! bootstrap, handles `AlreadyRunning` and fatal startup errors cleanly, and guarantees
-//! synchronous shutdown on quit so `app.lock` is released before process exit.
+//! synchronous shutdown on quit — including waiting for any in-flight startup to finish and
+//! clean up — so `app.lock` and services always shut down cleanly before process exit.
 
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use crosspaste_ui_core::{AppHost, SyncStatus, UiError};
 
@@ -47,6 +49,7 @@ impl LifecycleHost for AppHost {
 
 struct ControllerState<H> {
     host: Option<Arc<H>>,
+    start_thread: Option<JoinHandle<()>>,
     is_starting: bool,
     did_shutdown: bool,
 }
@@ -67,6 +70,7 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
         Self {
             state: Arc::new(Mutex::new(ControllerState {
                 host: None,
+                start_thread: None,
                 is_starting: false,
                 did_shutdown: false,
             })),
@@ -84,7 +88,8 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
     /// Starts the host on a background thread and reports state transitions via `on_state`.
     ///
     /// If [`Self::shutdown_synchronously`] is called while startup is still in flight, the newly
-    /// started host is immediately shut down and discarded instead of leaking `app.lock`.
+    /// started host is immediately shut down and discarded, and `shutdown_synchronously` waits for
+    /// this worker to complete before returning.
     pub fn start_with<F, C>(&self, host_factory: F, on_state: C)
     where
         F: FnOnce() -> Result<Arc<H>, UiError> + Send + 'static,
@@ -104,7 +109,7 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
         on_state(HostLifecycleState::Starting);
 
         let state = self.state.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("crosspaste-host-start".into())
             .spawn(move || match host_factory() {
                 Ok(started) => {
@@ -149,21 +154,45 @@ impl<H: LifecycleHost> AppLifecycleController<H> {
                 }
             })
             .expect("failed to spawn CrossPaste host startup thread");
+
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.start_thread = Some(handle);
     }
 
-    /// Synchronously shuts down the active host so `app.lock` is released before exit.
+    /// Synchronously shuts down the active host (and waits for any in-flight startup worker to
+    /// finish and clean up) so services and `app.lock` are always released before exit.
     /// Safe to call more than once.
     pub fn shutdown_synchronously(&self) {
-        let host_to_stop = {
+        let (host_to_stop, start_thread) = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.did_shutdown = true;
-            guard.host.take()
+            (guard.host.take(), guard.start_thread.take())
         };
 
         if let Some(host) = host_to_stop {
+            host.shutdown();
+        }
+
+        if let Some(handle) = start_thread
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+
+        // In case the startup worker stored a host right before seeing `did_shutdown`.
+        let leftover = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .host
+            .take();
+        if let Some(host) = leftover {
             host.shutdown();
         }
     }
@@ -292,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn discards_host_if_shutdown_called_during_startup() {
-        let controller = AppLifecycleController::<FakeHost>::new();
+    fn shutdown_waits_for_in_flight_startup_and_cleans_up_host() {
+        let controller = Arc::new(AppLifecycleController::<FakeHost>::new());
         let started_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let release_gate = Arc::new((Mutex::new(false), Condvar::new()));
         let host = Arc::new(FakeHost {
@@ -337,7 +366,20 @@ mod tests {
             }
         }
 
-        controller.shutdown_synchronously();
+        // Start shutdown on another thread and confirm it blocks until startup completes cleanup.
+        let shutdown_done = Arc::new(AtomicBool::new(false));
+        let controller_for_shutdown = controller.clone();
+        let shutdown_done_cb = shutdown_done.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            controller_for_shutdown.shutdown_synchronously();
+            shutdown_done_cb.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !shutdown_done.load(Ordering::SeqCst),
+            "shutdown_synchronously must wait for in-flight startup cleanup"
+        );
 
         {
             let mut rel = release_gate.0.lock().unwrap();
@@ -345,11 +387,14 @@ mod tests {
             release_gate.1.notify_all();
         }
 
+        shutdown_thread.join().unwrap();
+        assert!(shutdown_done.load(Ordering::SeqCst));
+        assert!(host.shutdown_called.load(Ordering::SeqCst));
+        assert!(controller.active_host().is_none());
+
         let recorded = wait_for_states(&states, |s| {
             matches!(s.last(), Some(HostLifecycleState::Stopped))
         });
         assert_eq!(recorded.last(), Some(&HostLifecycleState::Stopped));
-        assert!(host.shutdown_called.load(Ordering::SeqCst));
-        assert!(controller.active_host().is_none());
     }
 }

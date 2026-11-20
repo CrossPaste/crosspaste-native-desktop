@@ -1,7 +1,7 @@
 //! Presentation store for the Linux history window.
 //!
 //! Owns transient view state (search text, kind filter, monotonic query generation, stable-ID
-//! selection, and appended pagination pages) while delegating querying and live updates to
+//! selection, and expanded pagination window) while delegating querying and live updates to
 //! `crosspaste-ui-core` through [`LatestValueMailbox`].
 
 use std::collections::HashSet;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, HistoryCursor, HistoryListener, HistoryQuery, HistorySnapshot,
-    PasteCardViewModel, PasteKind, SubscriptionHandle, UiError,
+    MAX_HISTORY_LIMIT, PasteCardViewModel, PasteKind, SubscriptionHandle, UiError,
 };
 
 use crate::mailbox::LatestValueMailbox;
@@ -89,11 +89,24 @@ where
     }
 }
 
+/// Action returned by [`HistoryStore::request_load_more`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadMoreAction {
+    /// Load more is currently unavailable (no more items, already loading, or query not yet settled).
+    None,
+    /// The live subscription's window limit was expanded via `set_query`; await the next snapshot.
+    SubscriptionExpanded,
+    /// The live window is already at [`MAX_HISTORY_LIMIT`]; fetch the next page with a one-shot
+    /// cursor query on a background thread.
+    FetchCursorPage(HistoryQuery),
+}
+
 /// Presentation-layer state for the history list view.
 pub struct HistoryStore {
     search_text: String,
     kind_filter: Option<PasteKind>,
     page_size: u32,
+    window_limit: u32,
     generation: u64,
     last_applied_generation: u64,
     last_applied_revision: u64,
@@ -116,14 +129,16 @@ impl Default for HistoryStore {
 
 impl HistoryStore {
     pub fn new(page_size: u32) -> Self {
+        let page_size = if page_size == 0 {
+            DEFAULT_HISTORY_LIMIT
+        } else {
+            page_size.min(MAX_HISTORY_LIMIT)
+        };
         Self {
             search_text: String::new(),
             kind_filter: None,
-            page_size: if page_size == 0 {
-                DEFAULT_HISTORY_LIMIT
-            } else {
-                page_size
-            },
+            page_size,
+            window_limit: page_size,
             generation: 0,
             last_applied_generation: 0,
             last_applied_revision: 0,
@@ -151,6 +166,10 @@ impl HistoryStore {
         self.generation
     }
 
+    pub fn window_limit(&self) -> u32 {
+        self.window_limit
+    }
+
     pub fn items(&self) -> &[PasteCardViewModel] {
         &self.items
     }
@@ -159,13 +178,29 @@ impl HistoryStore {
         self.selected_id
     }
 
+    /// Returns `true` only when the currently displayed items were produced for the active search
+    /// text and kind filter (`last_applied_generation == generation`).
+    pub fn is_display_current(&self) -> bool {
+        self.generation > 0 && self.last_applied_generation == self.generation
+    }
+
+    /// Returns the selected paste ID only when the displayed rows match the active query,
+    /// preventing accidental paste of stale rows while a new query is in flight.
+    pub fn selected_paste_id_for_action(&self) -> Option<i64> {
+        if !self.is_display_current() {
+            return None;
+        }
+        self.selected_id
+    }
+
     pub fn selected_item(&self) -> Option<&PasteCardViewModel> {
         let selected_id = self.selected_id?;
         self.items.iter().find(|item| item.id == selected_id)
     }
 
+    /// Returns `true` only when more pages exist AND the displayed list matches the current query.
     pub fn has_more(&self) -> bool {
-        self.has_more
+        self.has_more && self.is_display_current()
     }
 
     pub fn is_loading(&self) -> bool {
@@ -191,6 +226,9 @@ impl HistoryStore {
     {
         self.detach();
         self.generation = self.generation.saturating_add(1);
+        self.window_limit = self.page_size;
+        self.next_cursor = None;
+        self.has_more = false;
         self.is_loading = true;
         self.is_loading_more = false;
         self.error_message = None;
@@ -200,7 +238,7 @@ impl HistoryStore {
             mailbox.clone(),
             schedule_wakeup,
         ));
-        let query = self.build_query(None);
+        let query = self.build_query(None, self.window_limit);
 
         match host.subscribe_history(query, listener) {
             Ok(subscription) => {
@@ -262,11 +300,14 @@ impl HistoryStore {
 
     fn submit_updated_query(&mut self) {
         self.generation = self.generation.saturating_add(1);
+        self.window_limit = self.page_size;
+        self.next_cursor = None;
+        self.has_more = false;
         self.is_loading_more = false;
         self.error_message = None;
         if let Some(subscription) = self.subscription.as_ref() {
             self.is_loading = true;
-            subscription.set_query(self.build_query(None));
+            subscription.set_query(self.build_query(None, self.window_limit));
         }
     }
 
@@ -296,23 +337,44 @@ impl HistoryStore {
         true
     }
 
-    /// Builds a one-shot cursor pagination query for loading the next page, if available.
-    pub fn prepare_load_more(&mut self) -> Option<HistoryQuery> {
-        if self.is_loading_more || !self.has_more {
-            return None;
+    /// Requests the next page of results.
+    ///
+    /// - Refuses to fire until the current query's first page has been applied.
+    /// - While `window_limit < MAX_HISTORY_LIMIT` and a live subscription is active, expands the
+    ///   subscription's own window limit via `set_query` so subsequent live database mutations
+    ///   refresh all loaded pages without dropping them.
+    /// - Beyond `MAX_HISTORY_LIMIT`, returns a one-shot cursor pagination query.
+    pub fn request_load_more(&mut self) -> LoadMoreAction {
+        if self.is_loading_more || !self.has_more || !self.is_display_current() {
+            return LoadMoreAction::None;
         }
-        let cursor = self.next_cursor?;
+
+        if let Some(subscription) = self.subscription.as_ref()
+            && self.window_limit < MAX_HISTORY_LIMIT
+        {
+            self.window_limit = self
+                .window_limit
+                .saturating_add(self.page_size)
+                .min(MAX_HISTORY_LIMIT);
+            self.is_loading_more = true;
+            subscription.set_query(self.build_query(None, self.window_limit));
+            return LoadMoreAction::SubscriptionExpanded;
+        }
+
+        let Some(cursor) = self.next_cursor else {
+            return LoadMoreAction::None;
+        };
         self.is_loading_more = true;
-        Some(self.build_query(Some(cursor)))
+        LoadMoreAction::FetchCursorPage(self.build_query(Some(cursor), self.page_size))
     }
 
-    /// Appends a completed next-page snapshot if its generation still matches the active query.
+    /// Appends a completed one-shot cursor page if its generation still matches the active query.
     pub fn apply_loaded_page(
         &mut self,
         result: Result<HistorySnapshot, UiError>,
         generation: u64,
     ) -> bool {
-        if generation != self.generation {
+        if generation != self.generation || !self.is_display_current() {
             return false;
         }
         self.is_loading_more = false;
@@ -371,13 +433,13 @@ impl HistoryStore {
         }
     }
 
-    fn build_query(&self, after: Option<HistoryCursor>) -> HistoryQuery {
+    fn build_query(&self, after: Option<HistoryCursor>, limit: u32) -> HistoryQuery {
         HistoryQuery {
             generation: self.generation,
             search_text: self.search_text.clone(),
             kind_filter: self.kind_filter.into_iter().collect(),
             local_only: None,
-            limit: self.page_size,
+            limit,
             after,
         }
     }
@@ -452,6 +514,10 @@ mod tests {
             if let Some(listener) = self.listener.lock().unwrap().as_ref() {
                 listener.on_snapshot(snapshot);
             }
+        }
+
+        fn last_query(&self) -> HistoryQuery {
+            self.queries.lock().unwrap().last().cloned().unwrap()
         }
     }
 
@@ -538,6 +604,115 @@ mod tests {
     }
 
     #[test]
+    fn query_change_disables_load_more_and_guards_paste_until_first_page_arrives() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(2);
+        store.attach(&host, || {}).unwrap();
+
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: vec![sample_card(4, "four"), sample_card(3, "three")],
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 3000,
+                id: 3,
+            }),
+            has_more: true,
+        }));
+        assert!(store.has_more());
+        assert_eq!(store.selected_paste_id_for_action(), Some(4));
+
+        // Switching filter advances generation before the new first page arrives.
+        store.set_kind_filter(Some(PasteKind::Image));
+        assert!(!store.is_display_current());
+        assert!(!store.has_more());
+        assert_eq!(store.request_load_more(), LoadMoreAction::None);
+        assert_eq!(store.selected_paste_id_for_action(), None);
+
+        // Once the generation-2 first page arrives, both paste action and Load more unlock.
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 2,
+            query_generation: 2,
+            items: vec![sample_card(10, "img1"), sample_card(9, "img2")],
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 9000,
+                id: 9,
+            }),
+            has_more: true,
+        }));
+        assert!(store.is_display_current());
+        assert!(store.has_more());
+        assert_eq!(store.selected_paste_id_for_action(), Some(10));
+    }
+
+    #[test]
+    fn load_more_expands_live_window_and_preserves_pages_and_selection_across_db_updates() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(2);
+        store.attach(&host, || {}).unwrap();
+
+        // Page 1 arrives (2 items).
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: vec![sample_card(5, "five"), sample_card(4, "four")],
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 4000,
+                id: 4,
+            }),
+            has_more: true,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.window_limit(), 2);
+
+        // Clicking Load more expands the live subscription window to 4.
+        assert_eq!(
+            store.request_load_more(),
+            LoadMoreAction::SubscriptionExpanded
+        );
+        assert_eq!(store.window_limit(), 4);
+        assert_eq!(host.last_query().limit, 4);
+
+        // Expanded snapshot arrives with 4 items; user selects ID 2 (on page 2).
+        host.emit(HistorySnapshot {
+            revision: 2,
+            query_generation: 1,
+            items: vec![
+                sample_card(5, "five"),
+                sample_card(4, "four"),
+                sample_card(3, "three"),
+                sample_card(2, "two"),
+            ],
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 2000,
+                id: 2,
+            }),
+            has_more: true,
+        });
+        assert!(store.drain_mailbox());
+        assert!(store.select_id(2));
+
+        // A live database insert (ID 6) triggers a same-generation refresh for the 4-item window:
+        // page 2 stays loaded and selection remains on ID 2.
+        host.emit(HistorySnapshot {
+            revision: 3,
+            query_generation: 1,
+            items: vec![
+                sample_card(6, "six"),
+                sample_card(5, "five"),
+                sample_card(4, "four"),
+                sample_card(3, "three"),
+                sample_card(2, "two"),
+            ],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.selected_id(), Some(2));
+        assert_eq!(store.items().len(), 5);
+    }
+
+    #[test]
     fn detach_cancels_subscription_and_discards_queued_snapshots() {
         let host = MockHost::new();
         let mut store = HistoryStore::new(50);
@@ -558,8 +733,8 @@ mod tests {
     }
 
     #[test]
-    fn move_selection_clamps_to_list_bounds_and_load_more_deduplicates() {
-        let mut store = HistoryStore::new(2);
+    fn move_selection_clamps_to_list_bounds_and_cursor_load_more_deduplicates_at_max_limit() {
+        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
         let host = MockHost::new();
         store.attach(&host, || {}).unwrap();
 
@@ -580,7 +755,9 @@ mod tests {
         assert!(store.move_selection(-1));
         assert_eq!(store.selected_id(), Some(3));
 
-        let next_query = store.prepare_load_more().expect("expected next page query");
+        let LoadMoreAction::FetchCursorPage(next_query) = store.request_load_more() else {
+            panic!("expected cursor page query when window_limit == MAX_HISTORY_LIMIT");
+        };
         assert_eq!(next_query.after.unwrap().id, 2);
 
         let accepted = store.apply_loaded_page(

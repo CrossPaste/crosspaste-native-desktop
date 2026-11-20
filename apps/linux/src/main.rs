@@ -6,7 +6,8 @@ use crosspaste_linux::launch::LaunchOptions;
 use crosspaste_linux::session::SessionCapabilities;
 
 fn main() -> ExitCode {
-    let options = LaunchOptions::parse(std::env::args());
+    let raw_args: Vec<String> = std::env::args().collect();
+    let options = LaunchOptions::parse(&raw_args);
 
     if options.show_help {
         println!("{}", LaunchOptions::usage());
@@ -21,7 +22,7 @@ fn main() -> ExitCode {
 
     init_tracing();
 
-    let exit_code = crosspaste_linux::ui::run(options, capabilities);
+    let exit_code = crosspaste_linux::ui::run(&raw_args, capabilities);
     if exit_code == gtk4::glib::ExitCode::SUCCESS {
         ExitCode::SUCCESS
     } else {

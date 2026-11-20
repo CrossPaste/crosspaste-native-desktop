@@ -2,32 +2,37 @@
 //!
 //! Uses a normal GTK4 `ApplicationWindow` (safe across X11, GNOME Wayland, and KDE Plasma
 //! Wayland), bridges `crosspaste-ui-core` snapshots onto the GLib main context via
-//! [`LatestValueMailbox`], and keeps all Rust host startup/shutdown/paste work off the GTK thread.
+//! [`LatestValueMailbox`], decodes bounded thumbnails off the GTK thread, and keeps all Rust host
+//! startup/shutdown/paste work off the UI thread.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, HistorySnapshot, PasteCardViewModel, PasteKind, PasteWriteMode,
     SyncStatus, UiError,
 };
 use gtk4::gdk;
+use gtk4::gdk_pixbuf;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use tracing::{info, warn};
 
 use crate::color::ArgbColor;
-use crate::history_store::{HistoryHost, HistoryStore};
+use crate::history_store::{HistoryHost, HistoryStore, LoadMoreAction};
 use crate::launch::LaunchOptions;
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
 use crate::paste_action::{PasteActionController, PasteDispatchResult};
 use crate::session::SessionCapabilities;
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
+const THUMBNAIL_DECODE_PX: i32 = 96;
+const THUMBNAIL_DISPLAY_PX: i32 = 48;
+const MAX_CACHED_THUMBNAILS: usize = 128;
 
 const APP_CSS: &str = r#"
 .cp-banner {
@@ -68,6 +73,14 @@ const APP_CSS: &str = r#"
 }
 "#;
 
+struct DecodedThumbnail {
+    width: i32,
+    height: i32,
+    rowstride: usize,
+    has_alpha: bool,
+    pixels: Vec<u8>,
+}
+
 enum UiEvent {
     Lifecycle(HostLifecycleState),
     LoadedMore {
@@ -75,6 +88,10 @@ enum UiEvent {
         result: Result<HistorySnapshot, UiError>,
     },
     PasteFinished(PasteDispatchResult),
+    ThumbnailDecoded {
+        path: String,
+        decoded: Option<DecodedThumbnail>,
+    },
 }
 
 struct EventBridge {
@@ -105,6 +122,55 @@ impl EventBridge {
     }
 }
 
+struct ThumbnailWorker {
+    tx: mpsc::Sender<String>,
+}
+
+impl ThumbnailWorker {
+    fn spawn(events: Arc<EventBridge>) -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("crosspaste-thumb-decode".into())
+            .spawn(move || {
+                while let Ok(path) = rx.recv() {
+                    let decoded = decode_bounded_thumbnail(&path);
+                    events.post(UiEvent::ThumbnailDecoded { path, decoded });
+                }
+            })
+            .expect("failed to spawn CrossPaste thumbnail decoder thread");
+        Self { tx }
+    }
+
+    fn request(&self, path: String) {
+        let _ = self.tx.send(path);
+    }
+}
+
+fn decode_bounded_thumbnail(path: &str) -> Option<DecodedThumbnail> {
+    if !Path::new(path).is_file() {
+        return None;
+    }
+    let pixbuf = gdk_pixbuf::Pixbuf::from_file_at_scale(
+        path,
+        THUMBNAIL_DECODE_PX,
+        THUMBNAIL_DECODE_PX,
+        true,
+    )
+    .ok()?;
+    let width = pixbuf.width();
+    let height = pixbuf.height();
+    let rowstride = usize::try_from(pixbuf.rowstride()).ok()?;
+    let has_alpha = pixbuf.has_alpha();
+    let pixels = pixbuf.read_pixel_bytes().to_vec();
+    Some(DecodedThumbnail {
+        width,
+        height,
+        rowstride,
+        has_alpha,
+        pixels,
+    })
+}
+
 thread_local! {
     static ACTIVE_SHELL: RefCell<Option<Rc<ShellController>>> = const { RefCell::new(None) };
 }
@@ -126,25 +192,48 @@ fn drain_history_mailbox_on_main_thread() {
 }
 
 /// Runs the GTK4 application event loop.
-pub fn run(options: LaunchOptions, capabilities: SessionCapabilities) -> glib::ExitCode {
+///
+/// Uses `HANDLES_COMMAND_LINE` with a unique application ID so launching the desktop entry while
+/// an instance is running under `--minimize` reopens the existing window instead of exiting with
+/// `AlreadyRunning`, while headless-vs-GUI single-instance contention remains enforced by
+/// `crosspaste-app`'s `app.lock`.
+pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::ExitCode {
     let app = gtk4::Application::builder()
         .application_id(APPLICATION_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
 
     let capabilities = Rc::new(capabilities);
     let lifecycle = Arc::new(AppLifecycleController::<AppHost>::new());
     let hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>> = Rc::new(RefCell::new(None));
 
-    let caps_for_activate = capabilities.clone();
-    let lifecycle_for_activate = lifecycle.clone();
-    let hold_for_activate = hold_guard.clone();
-    app.connect_activate(move |app| {
+    let caps_for_cmd = capabilities.clone();
+    let lifecycle_for_cmd = lifecycle.clone();
+    let hold_for_cmd = hold_guard.clone();
+    app.connect_command_line(move |app, cmd_line| {
+        let arg_strings: Vec<String> = cmd_line
+            .arguments()
+            .into_iter()
+            .map(|os| os.to_string_lossy().into_owned())
+            .collect();
+        let options = LaunchOptions::parse(&arg_strings);
+
+        let existing = ACTIVE_SHELL.with(|slot| slot.borrow().clone());
+        if let Some(shell) = existing {
+            if !options.start_minimized {
+                shell.reopen_window();
+            } else {
+                info!("CrossPaste is already running in the background");
+            }
+            return glib::ExitCode::SUCCESS;
+        }
+
         install_css();
         let shell = ShellController::new(
             app,
-            (*caps_for_activate).clone(),
-            lifecycle_for_activate.clone(),
+            (*caps_for_cmd).clone(),
+            lifecycle_for_cmd.clone(),
+            hold_for_cmd.clone(),
             options.start_minimized,
         );
         ACTIVE_SHELL.with(|slot| {
@@ -152,9 +241,9 @@ pub fn run(options: LaunchOptions, capabilities: SessionCapabilities) -> glib::E
         });
 
         if options.start_minimized {
-            *hold_for_activate.borrow_mut() = Some(app.hold());
+            *hold_for_cmd.borrow_mut() = Some(app.hold());
             info!(
-                session = %caps_for_activate.short_badge(),
+                session = %caps_for_cmd.short_badge(),
                 "Started minimized; service host running without an open history window"
             );
         } else {
@@ -162,6 +251,7 @@ pub fn run(options: LaunchOptions, capabilities: SessionCapabilities) -> glib::E
         }
 
         shell.start_host();
+        glib::ExitCode::SUCCESS
     });
 
     let lifecycle_for_shutdown = lifecycle.clone();
@@ -176,8 +266,7 @@ pub fn run(options: LaunchOptions, capabilities: SessionCapabilities) -> glib::E
         lifecycle_for_shutdown.shutdown_synchronously();
     });
 
-    // Pass an empty argv slice so GApplication does not reject our custom CLI flags.
-    app.run_with_args::<&str>(&[])
+    app.run_with_args(raw_args)
 }
 
 fn install_css() {
@@ -198,14 +287,20 @@ struct ShellController {
     search_entry: gtk4::SearchEntry,
     sync_badge: gtk4::Label,
     banner_label: gtk4::Label,
+    scrolled: gtk4::ScrolledWindow,
     list_box: gtk4::ListBox,
     empty_label: gtk4::Label,
     load_more_button: gtk4::Button,
     status_label: gtk4::Label,
     capabilities: SessionCapabilities,
     lifecycle: Arc<AppLifecycleController<AppHost>>,
+    hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     paste_controller: Arc<PasteActionController>,
     events: Arc<EventBridge>,
+    thumbnail_worker: ThumbnailWorker,
+    thumbnail_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
+    thumbnail_in_flight: RefCell<HashSet<String>>,
+    pending_pictures: RefCell<HashMap<String, Vec<gtk4::Picture>>>,
     store: RefCell<HistoryStore>,
     row_ids: RefCell<Vec<i64>>,
     syncing_selection: Cell<bool>,
@@ -217,6 +312,7 @@ impl ShellController {
         app: &gtk4::Application,
         capabilities: SessionCapabilities,
         lifecycle: Arc<AppLifecycleController<AppHost>>,
+        hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
         start_minimized: bool,
     ) -> Rc<Self> {
         let window = gtk4::ApplicationWindow::builder()
@@ -325,33 +421,57 @@ impl ShellController {
 
         window.set_child(Some(&root));
 
+        let events = EventBridge::new();
+        let thumbnail_worker = ThumbnailWorker::spawn(events.clone());
+
         let controller = Rc::new(Self {
             app: app.clone(),
             window: window.clone(),
             search_entry: search_entry.clone(),
             sync_badge,
             banner_label,
+            scrolled,
             list_box: list_box.clone(),
             empty_label,
             load_more_button: load_more_button.clone(),
             status_label,
             capabilities,
             lifecycle,
+            hold_guard,
             paste_controller: Arc::new(PasteActionController::new()),
-            events: EventBridge::new(),
+            events,
+            thumbnail_worker,
+            thumbnail_cache: RefCell::new(HashMap::new()),
+            thumbnail_in_flight: RefCell::new(HashSet::new()),
+            pending_pictures: RefCell::new(HashMap::new()),
             store: RefCell::new(HistoryStore::new(DEFAULT_HISTORY_LIMIT)),
             row_ids: RefCell::new(Vec::new()),
             syncing_selection: Cell::new(false),
             start_minimized,
         });
 
-        // Wire search changes.
+        // Wire search changes, Enter (`activate`), and Escape (`stop-search`) on SearchEntry.
+        // GTK invokes `activate` and `stop-search` only after IME preedit handling, so CJK
+        // composition is preserved while Enter and Escape still work from initial search focus.
         {
             let shell = controller.clone();
             search_entry.connect_search_changed(move |entry| {
                 let text = entry.text().to_string();
                 shell.store.borrow_mut().set_search_text(text);
+                shell.sync_load_more_button();
                 shell.refresh_empty_state();
+            });
+        }
+        {
+            let shell = controller.clone();
+            search_entry.connect_activate(move |_| {
+                shell.trigger_paste(PasteWriteMode::Default);
+            });
+        }
+        {
+            let shell = controller.clone();
+            search_entry.connect_stop_search(move |_| {
+                shell.close_or_hide_window();
             });
         }
 
@@ -361,6 +481,7 @@ impl ShellController {
             btn.connect_toggled(move |button| {
                 if button.is_active() {
                     shell.store.borrow_mut().set_kind_filter(kind);
+                    shell.sync_load_more_button();
                     shell.refresh_empty_state();
                 }
             });
@@ -416,12 +537,17 @@ impl ShellController {
             window.add_controller(key_controller);
         }
 
-        // Wire window close request to detach subscriptions cleanly.
+        // Wire window close request: detach subscriptions, hide if background-held, else quit.
         {
             let shell = controller.clone();
             window.connect_close_request(move |_| {
                 shell.detach_history();
-                glib::Propagation::Proceed
+                if shell.hold_guard.borrow().is_some() {
+                    shell.window.set_visible(false);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
             });
         }
 
@@ -431,6 +557,28 @@ impl ShellController {
     fn present(&self) {
         self.window.present();
         self.search_entry.grab_focus();
+    }
+
+    fn reopen_window(&self) {
+        self.present();
+        if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
+            self.attach_history();
+        }
+    }
+
+    fn close_or_hide_window(&self) {
+        self.detach_history();
+        if self.hold_guard.borrow().is_some() {
+            self.window.set_visible(false);
+        } else {
+            self.window.close();
+        }
+    }
+
+    fn quit_application(&self) {
+        self.detach_history();
+        self.hold_guard.borrow_mut().take();
+        self.app.quit();
     }
 
     fn start_host(&self) {
@@ -458,6 +606,9 @@ impl ShellController {
                     }
                 }
                 UiEvent::PasteFinished(result) => self.handle_paste_result(result),
+                UiEvent::ThumbnailDecoded { path, decoded } => {
+                    self.handle_thumbnail_decoded(path, decoded);
+                }
             }
         }
     }
@@ -499,7 +650,7 @@ impl ShellController {
                 eprintln!("{message}");
                 self.set_banner(&message, "cp-banner-error");
                 self.sync_badge.set_text("Already running");
-                self.app.quit();
+                self.quit_application();
             }
             HostLifecycleState::Failed(message) => {
                 warn!(error = %message, "CrossPaste host failed to start");
@@ -508,6 +659,10 @@ impl ShellController {
                 self.sync_badge.set_text("Error");
                 self.empty_label
                     .set_text("Failed to start CrossPaste host.");
+                if !self.window.is_visible() {
+                    // Release background hold and exit so a failed `--minimize` launch can be retried.
+                    self.quit_application();
+                }
             }
             HostLifecycleState::Stopped => {
                 self.sync_badge.set_text("Stopped");
@@ -528,6 +683,7 @@ impl ShellController {
                 "cp-banner-error",
             );
         }
+        self.sync_load_more_button();
         self.refresh_empty_state();
     }
 
@@ -535,28 +691,33 @@ impl ShellController {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
-        let Some(query) = self.store.borrow_mut().prepare_load_more() else {
-            return;
-        };
-        let generation = query.generation;
-        self.load_more_button.set_sensitive(false);
-        self.load_more_button.set_label("Loading…");
+        let action = self.store.borrow_mut().request_load_more();
+        match action {
+            LoadMoreAction::None => {}
+            LoadMoreAction::SubscriptionExpanded => {
+                self.sync_load_more_button();
+            }
+            LoadMoreAction::FetchCursorPage(query) => {
+                let generation = query.generation;
+                self.sync_load_more_button();
 
-        let events = self.events.clone();
-        std::thread::Builder::new()
-            .name("crosspaste-load-more".into())
-            .spawn(move || {
-                let result = HistoryHost::query_history_page(host.as_ref(), query);
-                events.post(UiEvent::LoadedMore { generation, result });
-            })
-            .expect("failed to spawn CrossPaste load-more thread");
+                let events = self.events.clone();
+                std::thread::Builder::new()
+                    .name("crosspaste-load-more".into())
+                    .spawn(move || {
+                        let result = HistoryHost::query_history_page(host.as_ref(), query);
+                        events.post(UiEvent::LoadedMore { generation, result });
+                    })
+                    .expect("failed to spawn CrossPaste load-more thread");
+            }
+        }
     }
 
     fn trigger_paste(&self, mode: PasteWriteMode) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
-        let Some(paste_id) = self.store.borrow().selected_id() else {
+        let Some(paste_id) = self.store.borrow().selected_paste_id_for_action() else {
             return;
         };
         let events = self.events.clone();
@@ -586,25 +747,54 @@ impl ShellController {
         }
     }
 
+    fn handle_thumbnail_decoded(&self, path: String, decoded: Option<DecodedThumbnail>) {
+        self.thumbnail_in_flight.borrow_mut().remove(&path);
+        let texture = decoded.map(|img| {
+            let format = if img.has_alpha {
+                gdk::MemoryFormat::R8g8b8a8
+            } else {
+                gdk::MemoryFormat::R8g8b8
+            };
+            let bytes = glib::Bytes::from_owned(img.pixels);
+            gdk::MemoryTexture::new(img.width, img.height, format, &bytes, img.rowstride)
+                .upcast::<gdk::Texture>()
+        });
+
+        {
+            let mut cache = self.thumbnail_cache.borrow_mut();
+            if cache.len() >= MAX_CACHED_THUMBNAILS && !cache.contains_key(&path) {
+                cache.clear();
+            }
+            cache.insert(path.clone(), texture.clone());
+        }
+
+        if let Some(pictures) = self.pending_pictures.borrow_mut().remove(&path)
+            && let Some(tex) = texture.as_ref()
+        {
+            for pic in pictures {
+                pic.set_paintable(Some(tex));
+            }
+        }
+    }
+
     fn handle_key_pressed(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
         if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
             && (key == gdk::Key::q || key == gdk::Key::Q)
         {
-            self.detach_history();
-            self.app.quit();
+            self.quit_application();
             return glib::Propagation::Stop;
         }
 
         match key {
             gdk::Key::Down => {
                 if self.store.borrow_mut().move_selection(1) {
-                    self.sync_listbox_selection();
+                    self.sync_listbox_selection(true);
                 }
                 glib::Propagation::Stop
             }
             gdk::Key::Up => {
                 if self.store.borrow_mut().move_selection(-1) {
-                    self.sync_listbox_selection();
+                    self.sync_listbox_selection(true);
                 }
                 glib::Propagation::Stop
             }
@@ -618,8 +808,7 @@ impl ShellController {
                 glib::Propagation::Stop
             }
             gdk::Key::Escape => {
-                self.detach_history();
-                self.window.close();
+                self.close_or_hide_window();
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -632,6 +821,20 @@ impl ShellController {
         self.banner_label.remove_css_class("cp-banner-error");
         self.banner_label.add_css_class(css_class);
         self.banner_label.set_text(text);
+    }
+
+    fn sync_load_more_button(&self) {
+        let store = self.store.borrow();
+        let visible = store.has_more();
+        let loading_more = store.is_loading_more();
+        self.load_more_button.set_visible(visible);
+        self.load_more_button
+            .set_sensitive(visible && !loading_more);
+        self.load_more_button.set_label(if loading_more {
+            "Loading…"
+        } else {
+            "Load more"
+        });
     }
 
     fn refresh_empty_state(&self) {
@@ -648,18 +851,13 @@ impl ShellController {
     }
 
     fn render_history(&self) {
-        while let Some(child) = self.list_box.first_child() {
-            self.list_box.remove(&child);
+        // Remove only ListBoxRows so the installed empty-state placeholder widget stays attached.
+        while let Some(row) = self.list_box.row_at_index(0) {
+            self.list_box.remove(&row);
         }
+        self.pending_pictures.borrow_mut().clear();
 
-        let (items, has_more, is_loading_more) = {
-            let store = self.store.borrow();
-            (
-                store.items().to_vec(),
-                store.has_more(),
-                store.is_loading_more(),
-            )
-        };
+        let items = self.store.borrow().items().to_vec();
 
         {
             let mut ids = self.row_ids.borrow_mut();
@@ -668,20 +866,13 @@ impl ShellController {
         }
 
         for card in &items {
-            let row = build_paste_row(card);
+            let row = self.build_paste_row(card);
             self.list_box.append(&row);
         }
 
-        self.load_more_button.set_visible(has_more);
-        self.load_more_button.set_sensitive(!is_loading_more);
-        self.load_more_button.set_label(if is_loading_more {
-            "Loading…"
-        } else {
-            "Load more"
-        });
-
+        self.sync_load_more_button();
         self.refresh_empty_state();
-        self.sync_listbox_selection();
+        self.sync_listbox_selection(false);
 
         if !self.capabilities.background_capture.is_available()
             && self.store.borrow().error_message().is_none()
@@ -693,7 +884,7 @@ impl ShellController {
         }
     }
 
-    fn sync_listbox_selection(&self) {
+    fn sync_listbox_selection(&self, scroll_into_view: bool) {
         let selected_id = self.store.borrow().selected_id();
         let row_index = selected_id.and_then(|id| {
             self.row_ids
@@ -706,124 +897,163 @@ impl ShellController {
         if let Some(idx) = row_index {
             if let Some(row) = self.list_box.row_at_index(idx as i32) {
                 self.list_box.select_row(Some(&row));
+                if scroll_into_view {
+                    self.scroll_row_into_view(&row);
+                }
             }
         } else {
             self.list_box.unselect_all();
         }
         self.syncing_selection.set(false);
     }
-}
 
-fn build_paste_row(card: &PasteCardViewModel) -> gtk4::ListBoxRow {
-    let row = gtk4::ListBoxRow::new();
-    let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    container.set_margin_top(8);
-    container.set_margin_bottom(8);
-    container.set_margin_start(10);
-    container.set_margin_end(10);
-
-    // Optional thumbnail for image cards.
-    if let Some(thumb_path) = card.thumbnail_path.as_deref()
-        && Path::new(thumb_path).is_file()
-    {
-        let picture = gtk4::Picture::for_filename(thumb_path);
-        picture.set_can_shrink(true);
-        picture.set_size_request(48, 48);
-        container.append(&picture);
-    }
-
-    // Optional color swatch for color cards.
-    if let Some(argb) = card.color_argb {
-        let color = ArgbColor::from_argb_i32(argb);
-        let swatch = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        swatch.set_size_request(32, 32);
-        swatch.set_valign(gtk4::Align::Center);
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_data(&format!(
-            "box {{ background-color: {}; border-radius: 6px; border: 1px solid alpha(@window_fg_color, 0.25); }}",
-            color.to_css_rgba()
-        ));
-        #[allow(deprecated)]
-        swatch
-            .style_context()
-            .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        container.append(&swatch);
-    }
-
-    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    text_col.set_hexpand(true);
-
-    // Top row: kind badge + optional title.
-    let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    let badge = gtk4::Label::new(Some(kind_label(card.kind)));
-    badge.add_css_class("cp-kind-badge");
-    top_line.append(&badge);
-
-    if let Some(title) = card.title.as_deref() {
-        let title_lbl = gtk4::Label::new(Some(title));
-        title_lbl.add_css_class("cp-card-title");
-        title_lbl.set_xalign(0.0);
-        title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        title_lbl.set_hexpand(true);
-        top_line.append(&title_lbl);
-    }
-    text_col.append(&top_line);
-
-    // Body preview text (or formatted hex for color cards).
-    let body_text = if let Some(argb) = card.color_argb {
-        let hex = ArgbColor::from_argb_i32(argb).to_hex_string();
-        if card.preview.is_empty() {
-            hex
-        } else {
-            format!("{hex} · {}", card.preview)
+    fn scroll_row_into_view(&self, row: &gtk4::ListBoxRow) {
+        if let Some(bounds) = row.compute_bounds(&self.list_box) {
+            let vadj = self.scrolled.vadjustment();
+            let row_top = f64::from(bounds.y());
+            let row_bottom = f64::from(bounds.y() + bounds.height());
+            let view_top = vadj.value();
+            let page_size = vadj.page_size();
+            let view_bottom = view_top + page_size;
+            if row_top < view_top {
+                vadj.set_value(row_top);
+            } else if row_bottom > view_bottom && page_size > 0.0 {
+                vadj.set_value((row_bottom - page_size).max(0.0));
+            }
         }
-    } else if card.preview.is_empty() {
-        format!("({})", kind_label(card.kind))
-    } else {
-        card.preview.clone()
-    };
-
-    let preview_lbl = gtk4::Label::new(Some(&body_text));
-    preview_lbl.set_xalign(0.0);
-    preview_lbl.set_wrap(true);
-    preview_lbl.set_lines(2);
-    preview_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    text_col.append(&preview_lbl);
-
-    // Metadata line.
-    let mut meta_parts = Vec::new();
-    if let Some(source) = card.source_app.as_deref() {
-        meta_parts.push(source.to_owned());
     }
-    if let Some(count) = card.file_count
-        && count > 0
-    {
-        meta_parts.push(if count == 1 {
-            "1 item".into()
+
+    fn build_paste_row(&self, card: &PasteCardViewModel) -> gtk4::ListBoxRow {
+        let row = gtk4::ListBoxRow::new();
+        let container = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        container.set_margin_top(8);
+        container.set_margin_bottom(8);
+        container.set_margin_start(10);
+        container.set_margin_end(10);
+
+        // Bounded, cached thumbnail decoded off the GTK main thread.
+        if let Some(thumb_path) = card.thumbnail_path.as_deref() {
+            let picture = gtk4::Picture::new();
+            picture.set_can_shrink(true);
+            picture.set_size_request(THUMBNAIL_DISPLAY_PX, THUMBNAIL_DISPLAY_PX);
+
+            let cached = self.thumbnail_cache.borrow().get(thumb_path).cloned();
+            match cached {
+                Some(Some(texture)) => {
+                    picture.set_paintable(Some(&texture));
+                }
+                Some(None) => {}
+                None => {
+                    self.pending_pictures
+                        .borrow_mut()
+                        .entry(thumb_path.to_owned())
+                        .or_default()
+                        .push(picture.clone());
+                    if self
+                        .thumbnail_in_flight
+                        .borrow_mut()
+                        .insert(thumb_path.to_owned())
+                    {
+                        self.thumbnail_worker.request(thumb_path.to_owned());
+                    }
+                }
+            }
+            container.append(&picture);
+        }
+
+        // Optional color swatch for color cards.
+        if let Some(argb) = card.color_argb {
+            let color = ArgbColor::from_argb_i32(argb);
+            let swatch = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            swatch.set_size_request(32, 32);
+            swatch.set_valign(gtk4::Align::Center);
+            let provider = gtk4::CssProvider::new();
+            provider.load_from_data(&format!(
+                "box {{ background-color: {}; border-radius: 6px; border: 1px solid alpha(@window_fg_color, 0.25); }}",
+                color.to_css_rgba()
+            ));
+            #[allow(deprecated)]
+            swatch
+                .style_context()
+                .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+            container.append(&swatch);
+        }
+
+        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        text_col.set_hexpand(true);
+
+        // Top row: kind badge + optional title.
+        let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let badge = gtk4::Label::new(Some(kind_label(card.kind)));
+        badge.add_css_class("cp-kind-badge");
+        top_line.append(&badge);
+
+        if let Some(title) = card.title.as_deref() {
+            let title_lbl = gtk4::Label::new(Some(title));
+            title_lbl.add_css_class("cp-card-title");
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            title_lbl.set_hexpand(true);
+            top_line.append(&title_lbl);
+        }
+        text_col.append(&top_line);
+
+        // Body preview text (or formatted hex for color cards).
+        let body_text = if let Some(argb) = card.color_argb {
+            let hex = ArgbColor::from_argb_i32(argb).to_hex_string();
+            if card.preview.is_empty() {
+                hex
+            } else {
+                format!("{hex} · {}", card.preview)
+            }
+        } else if card.preview.is_empty() {
+            format!("({})", kind_label(card.kind))
         } else {
-            format!("{count} items")
-        });
-    }
-    if card.is_remote {
-        meta_parts.push("Remote".into());
-    }
-    if card.favorite {
-        meta_parts.push("★".into());
-    }
-    if card.is_loading {
-        meta_parts.push("Syncing…".into());
-    }
-    if !meta_parts.is_empty() {
-        let meta_lbl = gtk4::Label::new(Some(&meta_parts.join(" · ")));
-        meta_lbl.set_xalign(0.0);
-        meta_lbl.add_css_class("cp-card-meta");
-        meta_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        text_col.append(&meta_lbl);
-    }
+            card.preview.clone()
+        };
 
-    container.append(&text_col);
-    row.set_child(Some(&container));
-    row
+        let preview_lbl = gtk4::Label::new(Some(&body_text));
+        preview_lbl.set_xalign(0.0);
+        preview_lbl.set_wrap(true);
+        preview_lbl.set_lines(2);
+        preview_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        text_col.append(&preview_lbl);
+
+        // Metadata line.
+        let mut meta_parts = Vec::new();
+        if let Some(source) = card.source_app.as_deref() {
+            meta_parts.push(source.to_owned());
+        }
+        if let Some(count) = card.file_count
+            && count > 0
+        {
+            meta_parts.push(if count == 1 {
+                "1 item".into()
+            } else {
+                format!("{count} items")
+            });
+        }
+        if card.is_remote {
+            meta_parts.push("Remote".into());
+        }
+        if card.favorite {
+            meta_parts.push("★".into());
+        }
+        if card.is_loading {
+            meta_parts.push("Syncing…".into());
+        }
+        if !meta_parts.is_empty() {
+            let meta_lbl = gtk4::Label::new(Some(&meta_parts.join(" · ")));
+            meta_lbl.set_xalign(0.0);
+            meta_lbl.add_css_class("cp-card-meta");
+            meta_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            text_col.append(&meta_lbl);
+        }
+
+        container.append(&text_col);
+        row.set_child(Some(&container));
+        row
+    }
 }
 
 fn kind_label(kind: PasteKind) -> &'static str {
