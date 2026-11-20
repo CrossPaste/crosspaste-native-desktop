@@ -398,6 +398,7 @@ pub(crate) mod test_support {
 
     /// The sync routes of `app_instance_id`, over an in-memory database and one fixed
     /// interface on the loopback address (which the tests dial).
+    #[allow(dead_code)]
     pub fn fixture(app_instance_id: &str, secure_store: Arc<SecureStore>) -> Fixture {
         fixture_with(app_instance_id, secure_store, true)
     }

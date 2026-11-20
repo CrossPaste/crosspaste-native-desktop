@@ -1,0 +1,34 @@
+//! CrossPaste desktop application services and in-process service host.
+//!
+//! Shared by the thin CLI/headless binary (`src/main.rs`) and native GUI presentation layers
+//! (`crosspaste-ui-core` / `crosspaste-ffi`).
+
+mod app_info_factory;
+pub mod app_lock;
+pub mod app_module;
+pub mod app_startup;
+pub mod bootstrap;
+pub mod config;
+mod device;
+mod endpoint_info_factory;
+mod metadata;
+pub mod net;
+pub mod pair_command;
+pub mod pairing;
+pub mod paste;
+pub mod paths;
+mod persist;
+pub mod pid_file;
+pub mod pin_display;
+mod platform_utils;
+mod secure;
+mod secure_store;
+pub mod send_command;
+pub mod service_host;
+mod striped_mutex;
+pub mod sync;
+pub mod terminal_text;
+
+pub use app_module::{AppModule, SyncStartupState};
+pub use bootstrap::{Bootstrap, BootstrapError, SingleInstanceBootstrap};
+pub use service_host::{LaunchMode, ServiceHost, ServiceHostError};

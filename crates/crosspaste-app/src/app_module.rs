@@ -49,6 +49,7 @@ use crate::paths;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
 use crate::secure::SecureStore;
+use crate::service_host::LaunchMode;
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
 use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
@@ -64,10 +65,34 @@ use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 use crosspaste_storage::{DB_NAME, Database};
 
+/// Outcome of starting the sync listener and sync background services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncStartupState {
+    /// Sync server bound `port` and sync/discovery services are active.
+    Running { port: u16 },
+    /// Sync server failed to bind in GUI mode; local history and clipboard capture
+    /// remain active while sync and discovery are disabled.
+    Unavailable { reason: String },
+}
+
+/// Opens `AppModule` and logs a contextual error if the database cannot be opened or migrated.
+pub fn open_with_logging(bootstrap: Bootstrap) -> Option<AppModule> {
+    let data_dir = bootstrap.data_dir.clone();
+    AppModule::new(bootstrap)
+        .inspect_err(|e| {
+            tracing::error!(
+                "CrossPaste failed to open the database in {}: {e}",
+                data_dir.display()
+            )
+        })
+        .ok()
+}
+
 /// The services this run created.
 pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     pub sync_client_api: Arc<SyncClientApi>,
+    database: Arc<Database>,
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -171,7 +196,7 @@ impl AppModule {
         // Security module
         let secure_store = Arc::new(SecureStore::new(
             Arc::new(bootstrap.secure_key_pair),
-            Arc::new(SqlSecureDao::new(database)),
+            Arc::new(SqlSecureDao::new(database.clone())),
         ));
 
         // Network module: discovery and self-description
@@ -344,6 +369,7 @@ impl AppModule {
         Ok(Self {
             pairing_protocol_v3_service,
             sync_client_api,
+            database,
             sync_manager,
             paste_dao,
             sync_runtime_info_dao,
@@ -363,6 +389,26 @@ impl AppModule {
             enable_pasteboard_listening,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
+    }
+
+    pub fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
+    pub fn paste_dao(&self) -> &Arc<SqlPasteDao> {
+        &self.paste_dao
+    }
+
+    pub fn sync_manager(&self) -> &Arc<SyncManager> {
+        &self.sync_manager
+    }
+
+    pub fn sync_runtime_info_dao(&self) -> &Arc<SqlSyncRuntimeInfoDao> {
+        &self.sync_runtime_info_dao
+    }
+
+    pub fn pasteboard_service(&self) -> Option<&Arc<MacosPasteboardService>> {
+        self.pasteboard_service.as_ref()
     }
 
     /// Explicitly send a loaded local non-file paste to one peer through this running
@@ -436,11 +482,23 @@ impl AppModule {
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
     /// paste server, CLI server, mDNS, clean scheduler. The sync manager's first heartbeats
     /// that advertise this device's address wait for the server's port.
-    /// In headless mode a server that cannot bind fails startup, as in Kotlin (the GUI keeps
-    /// running without it).
+    /// In headless mode a server that cannot bind fails startup, as in Kotlin.
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&mut self) -> io::Result<u16> {
+        match self.start_with_mode(LaunchMode::Headless).await? {
+            SyncStartupState::Running { port } => Ok(port),
+            SyncStartupState::Unavailable { reason } => Err(io::Error::other(reason)),
+        }
+    }
+
+    /// Starts all services for the requested [`LaunchMode`].
+    ///
+    /// In [`LaunchMode::Gui`], if the sync listener fails to bind, sync and discovery are torn
+    /// down and reported as [`SyncStartupState::Unavailable`], while local history, clipboard
+    /// capture, and the PID file remain active. In [`LaunchMode::Headless`], a bind failure
+    /// aborts startup with an error.
+    pub async fn start_with_mode(&mut self, mode: LaunchMode) -> io::Result<SyncStartupState> {
         // Kotlin starts the pasteboard service first, when listening is enabled.
         if self.enable_pasteboard_listening
             && let Some(pasteboard_service) = &self.pasteboard_service
@@ -457,37 +515,52 @@ impl AppModule {
         }
         self.sync_manager.start();
         self.paste_pull_trigger.start();
-        let port = self.paste_server.start().await?;
-        if let Some(queue) = self.sync_queue.take() {
-            let paste_sync = self.paste_sync.clone();
-            self.sync_worker = Some(tokio::spawn(async move {
-                paste_sync.run_sync_jobs(queue).await;
-            }));
-        }
-        if self.push_sweep.is_some() {
-            return Ok(port);
-        }
-        if let Some(discovery) = &mut self.discovery {
-            discovery.start(self.sync_manager.clone());
-        }
-        let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let push_sessions = self.push_sessions.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    _ = tokio::time::sleep(SWEEP_INTERVAL) => {
-                        let push_sessions = push_sessions.clone();
-                        if let Err(error) = tokio::task::spawn_blocking(move || push_sessions.sweep_expired()).await {
-                            tracing::warn!(%error, "Push sweep worker failed");
-                        }
+        let sync_state = match self.paste_server.start().await {
+            Ok(port) => {
+                if let Some(queue) = self.sync_queue.take() {
+                    let paste_sync = self.paste_sync.clone();
+                    self.sync_worker = Some(tokio::spawn(async move {
+                        paste_sync.run_sync_jobs(queue).await;
+                    }));
+                }
+                if self.push_sweep.is_none() {
+                    if let Some(discovery) = &mut self.discovery {
+                        discovery.start(self.sync_manager.clone());
                     }
+                    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+                    let push_sessions = self.push_sessions.clone();
+                    let task = tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = &mut stopped => break,
+                                _ = tokio::time::sleep(SWEEP_INTERVAL) => {
+                                    let push_sessions = push_sessions.clone();
+                                    if let Err(error) = tokio::task::spawn_blocking(move || push_sessions.sweep_expired()).await {
+                                        tracing::warn!(%error, "Push sweep worker failed");
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    self.push_sweep = Some((stop, task));
+                }
+                SyncStartupState::Running { port }
+            }
+            Err(error) if mode == LaunchMode::Gui => {
+                tracing::warn!(
+                    %error,
+                    "Sync server failed to bind in GUI mode; continuing with local history only"
+                );
+                self.paste_pull_trigger.stop().await;
+                self.sync_manager.stop();
+                SyncStartupState::Unavailable {
+                    reason: error.to_string(),
                 }
             }
-        });
-        self.push_sweep = Some((stop, task));
+            Err(error) => return Err(error),
+        };
         self.pid_file.start()?;
-        Ok(port)
+        Ok(sync_state)
     }
 
     /// Kotlin `shutdownAllServices()`. Its order: task executor, renderer, pasteboard, mDNS,
