@@ -225,7 +225,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
             } else {
                 info!("CrossPaste is already running in the background");
             }
-            return glib::ExitCode::SUCCESS;
+            return glib::ExitCode::SUCCESS.into();
         }
 
         install_css();
@@ -251,7 +251,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
         }
 
         shell.start_host();
-        glib::ExitCode::SUCCESS
+        glib::ExitCode::SUCCESS.into()
     });
 
     let lifecycle_for_shutdown = lifecycle.clone();
