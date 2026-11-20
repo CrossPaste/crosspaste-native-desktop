@@ -1,0 +1,58 @@
+# CrossPaste Linux Shell Prototype (`apps/linux`)
+
+Minimal native GTK4 (`gtk4-rs`) prototype for CrossPaste Desktop on Linux, wired directly to `crosspaste-ui-core`.
+
+## Workspace & Dependency Boundary
+
+- `apps/linux` (`crosspaste-linux`) is a member of the root Cargo workspace, while `default-members` stays `["crates/*"]` so root builds, tests, and cross-target lints do not require GTK system packages.
+- Its **only** direct CrossPaste crate dependency is `crosspaste-ui-core` (enforced in CI via `apps/linux/scripts/check-deps.py`).
+- All history snapshots flow from `crosspaste-ui-core` through a latest-value coalescing mailbox (`LatestValueMailbox`) onto the GLib main context, discarding queued updates when the view closes.
+
+## Prerequisites (Linux)
+
+Install GTK4 development headers and `pkg-config`:
+
+- **Ubuntu / Debian**: `sudo apt-get install -y libgtk-4-dev pkg-config`
+- **Fedora**: `sudo dnf install -y gtk4-devel pkgconf-pkg-config`
+- **Arch Linux**: `sudo pacman -S gtk4 pkgconf`
+
+## Build, Test & Run
+
+```bash
+# Verify dependency boundary
+python3 apps/linux/scripts/check-deps.py
+
+# Lint and unit-test the Linux shell
+cargo clippy -p crosspaste-linux --all-targets -- -D warnings
+cargo test -p crosspaste-linux
+
+# Probe detected session capabilities (runs without a display server)
+cargo run -p crosspaste-linux -- --probe-session
+
+# Launch the GTK4 history window (debug build uses <repo>/.dev-data)
+cargo run -p crosspaste-linux
+
+# Launch minimized (starts service host without opening the window)
+cargo run -p crosspaste-linux -- --minimize
+```
+
+## Controls
+
+- `↑` / `↓`: move selection in the history list
+- `↵` (`Enter`): paste/copy selected item (`⇧↵` for primary representation only)
+- `Esc`: close the window and cancel active history subscriptions
+- `Ctrl+Q`: quit CrossPaste cleanly (cancels subscriptions, shuts down `AppHost`, releases `app.lock`)
+
+## Desktop Launcher Entry
+
+For sessions without a built-in system tray or global shortcut portal (such as GNOME on Wayland without extensions), install `apps/linux/data/com.crosspaste.desktop.desktop` into `~/.local/share/applications/` after placing `crosspaste-linux` on your `PATH`.
+
+## Linux Session Validation Checklist
+
+Per `docs/rewrite/ui-architecture.md`, validate this prototype separately on **X11**, **GNOME on Wayland**, and **KDE Plasma on Wayland**:
+
+1. **Session probe**: run `crosspaste-linux --probe-session` and confirm display server, desktop environment, and fallback modes are detected accurately.
+2. **Lifecycle & single-instance lock**: launch a second instance while the first is running and confirm the `AlreadyRunning` diagnostic exits cleanly; quit with `Ctrl+Q` and confirm relaunch succeeds (`app.lock` released).
+3. **Window placement & launcher fallback**: confirm the normal GTK4 window opens, focuses the search box, and stays usable without layer-shell on X11 and GNOME Wayland.
+4. **Search, coalescing & IME**: type in the search box (including CJK/IME composition) and verify `↑`/`↓`/`↵`/`Esc` work without breaking preedit, and that rapid updates keep selection stable by ID.
+5. **Unavailable capture & manual-paste fallback**: confirm the UI surfaces that background clipboard capture is unavailable in this prototype, and that pressing `Enter` degrades cleanly until the Phase 6 Linux `Pasteboard` adapter is implemented.
