@@ -1,6 +1,7 @@
 //! Local and relayed clipboard delivery over the same HTTP and WebSocket routes used by Kotlin.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -51,6 +52,7 @@ pub struct PasteSyncService {
     sync_manager: OnceLock<Weak<SyncManager>>,
     paste_pull: OnceLock<Weak<PastePullService>>,
     pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
+    auto_sync_enabled: AtomicBool,
 }
 
 /// A numbered delivery and a digest of its wire payload. Peers can reuse an ID for new
@@ -135,6 +137,7 @@ impl PasteSyncService {
                 sync_manager: OnceLock::new(),
                 paste_pull: OnceLock::new(),
                 pasteboard: None,
+                auto_sync_enabled: AtomicBool::new(true),
             },
             incoming,
         )
@@ -162,12 +165,30 @@ impl PasteSyncService {
         let _ = self.paste_pull.set(Arc::downgrade(pull));
     }
 
+    /// Disables local auto-sync enqueueing (used when sync degrades to unavailable in GUI mode).
+    pub fn disable_auto_sync(&self) {
+        self.auto_sync_enabled.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_auto_sync_enabled(&self) -> bool {
+        self.auto_sync_enabled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sync_queue_closed(&self) -> bool {
+        self.sync_jobs.is_closed()
+    }
+
     /// Queues a newly released local paste for automatic delivery to eligible connected peers.
     pub fn enqueue_local_sync(
         &self,
         paste_id: i64,
         target_app_instance_ids: Option<HashSet<String>>,
     ) {
+        if !self.auto_sync_enabled.load(Ordering::Relaxed) {
+            return;
+        }
         if self
             .sync_jobs
             .send(SyncJob::Local(LocalSync {
