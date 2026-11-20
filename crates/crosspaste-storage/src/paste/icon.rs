@@ -40,6 +40,37 @@ impl SourceIcon {
             .is_some_and(|size| check_size(size).is_ok()))
     }
 
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
+
+    /// Resolves a cached source app icon path, checking the per-device layout
+    /// (`icons/<device>/<source>.png`) first and falling back to the legacy shared layout
+    /// (`icons/<source>.png`, matching Kotlin `UserDataPathProvider.findIconPath`) with the same
+    /// path, symlink, and size validation.
+    pub fn find_cached_path(
+        paths: &UserDataPathProvider,
+        device: &str,
+        source: &str,
+    ) -> Option<PathBuf> {
+        if let Some(icon) = Self::new(paths, device, source)
+            && icon.is_cached().unwrap_or(false)
+        {
+            return Some(icon.file);
+        }
+        if !safe_component(source) {
+            return None;
+        }
+        let root = paths.resolve(AppFileType::Icon);
+        let legacy_file = root.join(format!("{source}.png"));
+        let is_valid = require_directory(&root)
+            .and_then(|()| validated_regular_file_size(&legacy_file))
+            .ok()
+            .flatten()
+            .is_some_and(|size| check_size(size).is_ok());
+        is_valid.then_some(legacy_file)
+    }
+
     pub fn read(&self) -> io::Result<Vec<u8>> {
         let size = self
             .file_size()?
@@ -98,22 +129,30 @@ impl SourceIcon {
     }
 
     fn file_size(&self) -> io::Result<Option<u64>> {
-        let metadata = match require_directory(&self.root)
+        match require_directory(&self.root)
             .and_then(|()| require_directory(&self.device_dir))
-            .and_then(|()| fs::symlink_metadata(&self.file))
+            .and_then(|()| validated_regular_file_size(&self.file))
         {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        if !metadata.is_file() || is_link(&metadata) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "icon is not a regular file",
-            ));
+            Ok(size) => Ok(size),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
         }
-        Ok(Some(metadata.len()))
     }
+}
+
+fn validated_regular_file_size(path: &Path) -> io::Result<Option<u64>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() || is_link(&metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "icon is not a regular file",
+        ));
+    }
+    Ok(Some(metadata.len()))
 }
 
 fn safe_component(value: &str) -> bool {
@@ -260,5 +299,45 @@ mod tests {
         assert!(icon.read().is_err());
         assert!(icon.store(b"new").is_err());
         assert_eq!(fs::read(&external).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn find_cached_path_prefers_device_icon_and_falls_back_to_legacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(temp.path().into());
+        let root = paths.resolve(AppFileType::Icon);
+        fs::create_dir_all(&root).unwrap();
+
+        // No icon yet.
+        assert!(SourceIcon::find_cached_path(&paths, "peer", "Notes").is_none());
+
+        // Legacy fallback (`icons/<source>.png`) is resolved when per-device icon is absent.
+        let legacy = root.join("Notes.png");
+        fs::write(&legacy, b"legacy-png").unwrap();
+        assert_eq!(
+            SourceIcon::find_cached_path(&paths, "peer", "Notes").as_deref(),
+            Some(legacy.as_path())
+        );
+
+        // Per-device icon takes precedence over the legacy fallback.
+        let device_icon = SourceIcon::new(&paths, "peer", "Notes").unwrap();
+        device_icon.store(b"device-png").unwrap();
+        assert_eq!(
+            SourceIcon::find_cached_path(&paths, "peer", "Notes").as_deref(),
+            Some(device_icon.path())
+        );
+
+        // Invalid path components are rejected.
+        assert!(SourceIcon::find_cached_path(&paths, "peer", "../escape").is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let external = outside.path().join("SymlinkApp.png");
+            fs::write(&external, b"outside").unwrap();
+            symlink(&external, root.join("SymlinkApp.png")).unwrap();
+            assert!(SourceIcon::find_cached_path(&paths, "peer", "SymlinkApp").is_none());
+        }
     }
 }

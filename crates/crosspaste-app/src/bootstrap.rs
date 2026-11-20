@@ -80,8 +80,7 @@ pub struct SingleInstanceBootstrap {
 }
 
 impl SingleInstanceBootstrap {
-    #[cfg(test)]
-    pub(crate) fn from_parts(bootstrap: Bootstrap, app_lock: AppLock, first_launch: bool) -> Self {
+    pub fn from_parts(bootstrap: Bootstrap, app_lock: AppLock, first_launch: bool) -> Self {
         Self {
             bootstrap,
             app_lock,
