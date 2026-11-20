@@ -97,6 +97,8 @@ public final class HistoryStore: ObservableObject {
     private var listenerBridge: HistoryListenerBridge?
     private var extraPagesItems: [PasteCardViewModel] = []
     private var nextCursor: HistoryCursor?
+    private var isRefreshingTail: Bool = false
+    private var pendingLoadMore: Bool = false
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -126,6 +128,8 @@ public final class HistoryStore: ObservableObject {
         extraPagesItems = []
         nextCursor = nil
         isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
 
         currentGeneration &+= 1
         let generation = currentGeneration
@@ -173,6 +177,8 @@ public final class HistoryStore: ObservableObject {
     public func deactivateSubscription() {
         isSubscribed = false
         isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
         listenerBridge?.invalidate()
         listenerBridge = nil
         subscriptionHandle?.cancel()
@@ -195,6 +201,8 @@ public final class HistoryStore: ObservableObject {
         extraPagesItems = []
         nextCursor = nil
         isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
 
         guard isSubscribed, let handle = subscriptionHandle else { return }
         let query = makeQuery(generation: currentGeneration, after: nil)
@@ -216,11 +224,27 @@ public final class HistoryStore: ObservableObject {
         lastAppliedRevision = snapshot.revision
         displayedGeneration = snapshot.queryGeneration
 
+        if isLoadingMore {
+            // An in-flight load-more was issued against an older revision/cursor. Mark it pending
+            // so it will retry against the reconciled cursor once this refresh settles.
+            pendingLoadMore = true
+            isLoadingMore = false
+        }
+
         if extraPagesItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+            isRefreshingTail = false
             extraPagesItems = []
             items = snapshot.items
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore
+            reconcileSelection()
+            if pendingLoadMore {
+                pendingLoadMore = false
+                if hasMore {
+                    loadMoreIfNeeded()
+                }
+            }
+            return
         } else if let boundary = snapshot.items.last {
             // Preserve all previously loaded rows strictly older than the refreshed first page's
             // tail in `(createdAtMs, id)` keyset order so items pushed off page 1 (e.g. when a new
@@ -233,9 +257,19 @@ public final class HistoryStore: ObservableObject {
             extraPagesItems = contiguousTail
             items = snapshot.items + contiguousTail
             if contiguousTail.isEmpty {
+                isRefreshingTail = false
                 nextCursor = snapshot.nextCursor
                 hasMore = snapshot.hasMore
+                reconcileSelection()
+                if pendingLoadMore {
+                    pendingLoadMore = false
+                    if hasMore {
+                        loadMoreIfNeeded()
+                    }
+                }
+                return
             } else if let firstPageCursor = snapshot.nextCursor, let host {
+                isRefreshingTail = true
                 refreshExtraPagesFromDatabase(
                     host: host,
                     firstPageItems: snapshot.items,
@@ -244,6 +278,8 @@ public final class HistoryStore: ObservableObject {
                     generation: currentGeneration,
                     revision: snapshot.revision
                 )
+            } else {
+                isRefreshingTail = false
             }
         }
 
@@ -252,42 +288,77 @@ public final class HistoryStore: ObservableObject {
 
     /// Requests the next page using `nextCursor` when scrolling to the bottom of the list.
     public func loadMoreIfNeeded() {
-        guard isSubscribed, isSnapshotCurrent, !isLoadingMore, hasMore, let cursor = nextCursor, let host else {
+        guard isSubscribed, isSnapshotCurrent, !isLoadingMore, let host else {
+            return
+        }
+        if isRefreshingTail {
+            // Defer until the in-flight tail refresh reconciles `nextCursor` and `hasMore`.
+            pendingLoadMore = true
+            return
+        }
+        guard hasMore, let cursor = nextCursor else {
             return
         }
 
         isLoadingMore = true
         let generation = currentGeneration
+        let revision = lastAppliedRevision
         let query = makeQuery(generation: generation, after: cursor)
 
         workQueue.async { [weak self] in
             do {
                 let page = try host.queryHistoryPage(query: query)
                 Task { @MainActor [weak self] in
-                    self?.applyNextPage(page, expectedGeneration: generation)
+                    self?.applyNextPage(
+                        page,
+                        expectedGeneration: generation,
+                        expectedRevision: revision,
+                        expectedCursor: cursor
+                    )
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isLoadingMore = false
-                    self.bannerMessage = AppLifecycleController.describe(error)
+                    if self.currentGeneration == generation && self.lastAppliedRevision == revision {
+                        self.isLoadingMore = false
+                        self.bannerMessage = AppLifecycleController.describe(error)
+                    }
                 }
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isLoadingMore = false
-                    self.bannerMessage = error.localizedDescription
+                    if self.currentGeneration == generation && self.lastAppliedRevision == revision {
+                        self.isLoadingMore = false
+                        self.bannerMessage = error.localizedDescription
+                    }
                 }
             }
         }
     }
 
-    public func applyNextPage(_ page: HistorySnapshot, expectedGeneration: UInt64) {
-        isLoadingMore = false
-        guard expectedGeneration == currentGeneration, page.queryGeneration == currentGeneration else {
+    public func applyNextPage(
+        _ page: HistorySnapshot,
+        expectedGeneration: UInt64,
+        expectedRevision: UInt64? = nil,
+        expectedCursor: HistoryCursor? = nil
+    ) {
+        let revisionMatches = expectedRevision.map { $0 == lastAppliedRevision } ?? true
+        let cursorMatches = expectedCursor.map { $0 == nextCursor } ?? true
+
+        guard expectedGeneration == currentGeneration,
+              page.queryGeneration == currentGeneration,
+              revisionMatches,
+              cursorMatches,
+              !isRefreshingTail
+        else {
+            // Discard stale page from an older generation, revision, or superseded cursor.
+            if expectedGeneration == currentGeneration && isRefreshingTail {
+                pendingLoadMore = true
+            }
             return
         }
 
+        isLoadingMore = false
         var seenIds = Set(items.map(\.id))
         let newItems = page.items.filter { seenIds.insert($0.id).inserted }
         if !newItems.isEmpty {
@@ -328,6 +399,7 @@ public final class HistoryStore: ObservableObject {
             var collected: [PasteCardViewModel] = []
             var cursor: HistoryCursor? = initialCursor
             var more = true
+            var succeeded = true
 
             while collected.count < targetExtraCount, let currentCursor = cursor {
                 let remaining = targetExtraCount - collected.count
@@ -341,7 +413,8 @@ public final class HistoryStore: ObservableObject {
                     after: currentCursor
                 )
                 guard let page = try? host.queryHistoryPage(query: query) else {
-                    return
+                    succeeded = false
+                    break
                 }
                 collected.append(contentsOf: page.items)
                 cursor = page.nextCursor
@@ -358,13 +431,22 @@ public final class HistoryStore: ObservableObject {
                 else {
                     return
                 }
-                var seenIds = Set(firstPageItems.map(\.id))
-                let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
-                self.extraPagesItems = dedupedTail
-                self.items = firstPageItems + dedupedTail
-                self.nextCursor = cursor
-                self.hasMore = more
-                self.reconcileSelection()
+                self.isRefreshingTail = false
+                if succeeded {
+                    var seenIds = Set(firstPageItems.map(\.id))
+                    let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
+                    self.extraPagesItems = dedupedTail
+                    self.items = firstPageItems + dedupedTail
+                    self.nextCursor = cursor
+                    self.hasMore = more
+                    self.reconcileSelection()
+                }
+                if self.pendingLoadMore {
+                    self.pendingLoadMore = false
+                    if self.hasMore {
+                        self.loadMoreIfNeeded()
+                    }
+                }
             }
         }
     }

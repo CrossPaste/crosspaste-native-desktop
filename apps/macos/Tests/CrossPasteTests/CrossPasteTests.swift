@@ -4,6 +4,20 @@ import CrossPasteFFI
 import Foundation
 import XCTest
 
+private final class NoOpSubscriptionHandle: SubscriptionHandle, @unchecked Sendable {
+    init() {
+        super.init(noHandle: .init())
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        super.init(unsafeFromHandle: handle)
+    }
+
+    override func setQuery(query: HistoryQuery) {}
+    override func cancel() {}
+    override func isCancelled() -> Bool { false }
+}
+
 private final class FakeSubscriptionHandle: SubscriptionHandleProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _queries: [HistoryQuery] = []
@@ -84,7 +98,10 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
-        fatalError("Use FakeAppHostProtocol wrapper or direct applySnapshot in unit tests")
+        lock.lock()
+        lastListener = listener
+        lock.unlock()
+        return NoOpSubscriptionHandle()
     }
 
     func syncStatus() -> SyncStatus { syncStatusValue }
@@ -549,5 +566,157 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.lastAppliedRevision, 100)
         XCTAssertEqual(store.items.map(\.id), [100])
         XCTAssertEqual(store.items.first?.preview, "burst-100")
+    }
+
+    @MainActor
+    func testOverlappingLoadMoreDuringTailRefreshDefersAndAvoidsGap() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 2)
+        store.activateSubscription(host: host)
+        let gen = store.currentGeneration
+
+        // Initial loaded window: [50, 40, 30, 20] with more items after 20.
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 30), makeCard(id: 20)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_020, id: 20),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40)
+        )
+        XCTAssertEqual(store.items.map(\.id), [50, 40, 30, 20])
+
+        // Database now has backfilled item 35: [50, 40, 35, 30, 20, 10, 5].
+        let refreshEntered = DispatchSemaphore(value: 0)
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        let allRows: [Int64] = [50, 40, 35, 30, 20, 10, 5]
+
+        host.pageHandler = { query in
+            if query.after?.id == 40 {
+                refreshEntered.signal()
+                _ = releaseRefresh.wait(timeout: .now() + .seconds(2))
+            }
+            let afterId = query.after?.id ?? Int64.max
+            let filtered = allRows.filter { $0 < afterId }
+            let slice = Array(filtered.prefix(Int(query.limit)))
+            let hasMore = filtered.count > slice.count
+            let nextCursor = hasMore ? slice.last.map { HistoryCursor(createdAtMs: 1_700_000_000_000 + $0, id: $0) } : nil
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: slice.map { makeCard(id: $0) },
+                nextCursor: nextCursor,
+                hasMore: hasMore
+            )
+        }
+
+        // Live refresh arrives for rev 2 and starts refreshing the cached tail after 40.
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        XCTAssertEqual(refreshEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // User scrolls to bottom while tail refresh is in flight.
+        store.loadMoreIfNeeded()
+        releaseRefresh.signal()
+
+        // Wait until the deferred load-more completes against the reconciled cursor (30).
+        for _ in 0..<100 where store.items.map(\.id) != [50, 40, 35, 30, 20, 10] {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(store.items.map(\.id), [50, 40, 35, 30, 20, 10])
+        XCTAssertTrue(store.hasMore)
+    }
+
+    @MainActor
+    func testInFlightLoadMoreInvalidatedByLiveRefreshRetriesWithoutTruncationOrGap() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 2)
+        store.activateSubscription(host: host)
+        let gen = store.currentGeneration
+
+        // Initial loaded window: [50, 40, 30, 20] at rev 1.
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 30), makeCard(id: 20)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_020, id: 20),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40)
+        )
+
+        let staleLoadEntered = DispatchSemaphore(value: 0)
+        let releaseStaleLoad = DispatchSemaphore(value: 0)
+        let allRows: [Int64] = [50, 40, 35, 30, 20, 10, 5]
+
+        host.pageHandler = { query in
+            if query.after?.id == 20 {
+                staleLoadEntered.signal()
+                _ = releaseStaleLoad.wait(timeout: .now() + .seconds(2))
+            }
+            let afterId = query.after?.id ?? Int64.max
+            let filtered = allRows.filter { $0 < afterId }
+            let slice = Array(filtered.prefix(Int(query.limit)))
+            let hasMore = filtered.count > slice.count
+            let nextCursor = hasMore ? slice.last.map { HistoryCursor(createdAtMs: 1_700_000_000_000 + $0, id: $0) } : nil
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: slice.map { makeCard(id: $0) },
+                nextCursor: nextCursor,
+                hasMore: hasMore
+            )
+        }
+
+        // Start load-more at rev 1 (cursor 20) BEFORE live refresh arrives.
+        store.loadMoreIfNeeded()
+        XCTAssertEqual(staleLoadEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Live refresh (rev 2) arrives while rev 1 load-more is still in flight.
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+
+        // Release the stale rev-1 load-more (which returns [10, 5]) so it races with tail refresh.
+        releaseStaleLoad.signal()
+
+        // Final window must have [50, 40, 35, 30, 20, 10] with no skipped 20 and no truncation.
+        for _ in 0..<100 where store.items.map(\.id) != [50, 40, 35, 30, 20, 10] {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(store.items.map(\.id), [50, 40, 35, 30, 20, 10])
+        XCTAssertTrue(store.hasMore)
     }
 }
