@@ -49,6 +49,11 @@ impl Database {
 
     /// Subscribes to committed mutations on paste history tables (`PasteDataEntity` and
     /// `PasteTagEntity`). Rapid commits coalesce to the latest monotonic revision.
+    ///
+    /// Notifications are conservative invalidation signals: committed paste writes always advance
+    /// the revision and full transaction rollbacks suppress it, while a paste write rolled back to
+    /// an inner `SAVEPOINT` inside an otherwise-committed outer transaction may still emit a
+    /// harmless redundant invalidation because SQLite does not expose a savepoint-rollback hook.
     pub fn subscribe_paste_changes(&self) -> watch::Receiver<u64> {
         self.paste_changes.subscribe()
     }

@@ -16,10 +16,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
+#[cfg(test)]
+use crosspaste_core::paste::PasteType;
 use crosspaste_core::paste::search_content::create_search_content;
-use crosspaste_core::paste::{
-    PasteCollection, PasteData, PasteItem, PasteType, paste_state, reader,
-};
+use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, paste_state, reader};
 use crosspaste_core::time::now_epoch_millis;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
@@ -47,7 +47,7 @@ const SEARCH_FILTERS: &str = "CASE WHEN :appInstanceId IS NOT NULL
         END
         ELSE TRUE
     END AND
-    (:filterByPasteType OR (pasteType IN {types})) AND
+    (:filterByPasteType OR (pasteType IN {types}) OR (:matchUnknownPasteType AND pasteType NOT IN (0, 1, 2, 3, 4, 5, 6))) AND
     CASE WHEN :tagId IS NOT NULL
         THEN EXISTS (
             SELECT 1 FROM PasteTagEntity
@@ -64,8 +64,10 @@ pub struct PasteSearch {
     pub search_terms: Vec<String>,
     /// `Some(true)`: only this device's pastes; `Some(false)`: only other devices'.
     pub local: Option<bool>,
-    /// Paste type codes to OR-match; empty means every type.
+    /// Paste type codes to OR-match; empty (with `include_unknown_paste_type == false`) means every type.
     pub paste_type_list: Vec<i32>,
+    /// When `true`, also match rows whose stored `pasteType` is outside the known `PasteType::ALL` codes.
+    pub include_unknown_paste_type: bool,
     /// `true`: newest first.
     pub sort: bool,
     pub tag: Option<i64>,
@@ -79,6 +81,7 @@ impl PasteSearch {
             search_terms,
             local: None,
             paste_type_list: Vec::new(),
+            include_unknown_paste_type: false,
             sort: true,
             tag: None,
             limit,
@@ -1121,15 +1124,23 @@ WHERE id = :id",
         limit: i64,
         after: Option<PasteCursor>,
     ) -> Result<Vec<PasteData>> {
-        // An empty type list skips the type filter. SQLDelight's IN needs a non-empty list,
-        // so Kotlin passes a dummy type; so does this.
-        let filter_by_paste_type = search.paste_type_list.is_empty();
-        let paste_types = if filter_by_paste_type {
-            vec![PasteType::INVALID.code]
+        // An empty type list with `include_unknown_paste_type == false` skips the type filter.
+        // When filtering only unknown types, bind `NULL` in `pasteType IN (:type0)` so the `IN`
+        // clause never matches known codes while the `:matchUnknownPasteType` branch matches
+        // unrecognized codes.
+        let filter_by_paste_type =
+            search.paste_type_list.is_empty() && !search.include_unknown_paste_type;
+        let type_values: Vec<Value> = if search.paste_type_list.is_empty() {
+            vec![Value::Null]
         } else {
-            search.paste_type_list.clone()
+            search
+                .paste_type_list
+                .iter()
+                .copied()
+                .map(Value::from)
+                .collect()
         };
-        let type_names: Vec<String> = (0..paste_types.len())
+        let type_names: Vec<String> = (0..type_values.len())
             .map(|i| format!(":type{i}"))
             .collect();
         let filters = SEARCH_FILTERS.replace("{types}", &format!("({})", type_names.join(", ")));
@@ -1147,17 +1158,16 @@ WHERE id = :id",
                 Value::from(filter_by_paste_type),
             ),
             (
+                ":matchUnknownPasteType".into(),
+                Value::from(search.include_unknown_paste_type),
+            ),
+            (
                 ":tagId".into(),
                 search.tag.map_or(Value::Null, Value::Integer),
             ),
             (":number".into(), Value::Integer(limit)),
         ];
-        params.extend(
-            type_names
-                .into_iter()
-                .zip(paste_types)
-                .map(|(name, code)| (name, Value::from(code))),
-        );
+        params.extend(type_names.into_iter().zip(type_values));
 
         let direction = if search.sort { "DESC" } else { "ASC" };
         let cursor_clause = if let Some(cursor) = after {

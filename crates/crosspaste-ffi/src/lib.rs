@@ -15,6 +15,19 @@
 //!     generate --library target/debug/libcrosspaste_ffi.a \
 //!     --language swift --out-dir target/uniffi-swift
 //! ```
+//!
+//! ### Linking from Swift on macOS
+//!
+//! Consumers statically linking `libcrosspaste_ffi.a` must link the macOS frameworks required by
+//! `crosspaste-platform` (`CoreGraphics` and `ImageIO`, in addition to the default `Foundation` /
+//! `Security` / `AppKit` frameworks used by a macOS app):
+//!
+//! ```sh
+//! swiftc target/uniffi-swift/crosspaste_ffi.swift main.swift \
+//!     -import-objc-header target/uniffi-swift/crosspaste_ffiFFI.h \
+//!     target/debug/libcrosspaste_ffi.a \
+//!     -framework CoreGraphics -framework ImageIO
+//! ```
 
 use std::fmt;
 use std::sync::Arc;

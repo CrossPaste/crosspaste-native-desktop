@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crosspaste_storage::paste::{PasteCursor, SqlPasteDao};
@@ -69,39 +69,54 @@ impl HistoryDataSource for DaoHistoryDataSource {
     }
 }
 
-#[derive(Default)]
-struct PublishState {
+#[derive(Clone)]
+struct AcceptedQuery {
+    request_id: u64,
+    query: HistoryQuery,
+}
+
+struct SubscriptionCoord {
+    latest_generation: u64,
+    latest_request_id: u64,
     next_revision: u64,
-    last_published_generation: u64,
+    last_published_request_id: u64,
 }
 
 struct SubscriptionState {
     cancelled: AtomicBool,
     cancel_tx: watch::Sender<bool>,
-    query_tx: watch::Sender<HistoryQuery>,
-    latest_generation: AtomicU64,
+    host_cancel_rx: watch::Receiver<bool>,
+    query_tx: watch::Sender<AcceptedQuery>,
     snapshot_tx: watch::Sender<Option<HistorySnapshot>>,
-    publish_state: Mutex<PublishState>,
+    coord: Mutex<SubscriptionCoord>,
 }
 
 impl SubscriptionState {
-    fn new(initial_query: HistoryQuery) -> Self {
+    fn new(initial_query: HistoryQuery, host_cancel_rx: watch::Receiver<bool>) -> Self {
         let initial_gen = initial_query.generation;
         let (cancel_tx, _) = watch::channel(false);
-        let (query_tx, _) = watch::channel(initial_query);
+        let (query_tx, _) = watch::channel(AcceptedQuery {
+            request_id: 1,
+            query: initial_query,
+        });
         let (snapshot_tx, _) = watch::channel(None);
         Self {
             cancelled: AtomicBool::new(false),
             cancel_tx,
+            host_cancel_rx,
             query_tx,
-            latest_generation: AtomicU64::new(initial_gen),
             snapshot_tx,
-            publish_state: Mutex::new(PublishState::default()),
+            coord: Mutex::new(SubscriptionCoord {
+                latest_generation: initial_gen,
+                latest_request_id: 1,
+                next_revision: 0,
+                last_published_request_id: 0,
+            }),
         }
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire) || *self.host_cancel_rx.borrow()
     }
 
     fn cancel(&self) {
@@ -114,46 +129,44 @@ impl SubscriptionState {
         if self.is_cancelled() {
             return;
         }
-        let mut current = self.latest_generation.load(Ordering::Acquire);
-        loop {
-            if query.generation < current {
-                return;
-            }
-            match self.latest_generation.compare_exchange_weak(
-                current,
-                query.generation,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
+        // Serialize generation check, request ID assignment, and watch publication under one lock
+        // so an older caller can never overwrite a newer query in `query_tx`, and equal-generation
+        // replacements receive distinct monotonic request IDs.
+        let mut coord = self
+            .coord
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() || query.generation < coord.latest_generation {
+            return;
         }
-        let _ = self.query_tx.send_replace(query);
+        coord.latest_generation = query.generation;
+        coord.latest_request_id = coord.latest_request_id.saturating_add(1);
+        let accepted = AcceptedQuery {
+            request_id: coord.latest_request_id,
+            query,
+        };
+        let _ = self.query_tx.send_replace(accepted);
     }
 
-    fn try_publish(&self, generation: u64, page: HistoryPageResult) -> bool {
+    fn try_publish(&self, request_id: u64, generation: u64, page: HistoryPageResult) -> bool {
         if self.is_cancelled() {
             return false;
         }
-        if self.latest_generation.load(Ordering::Acquire) != generation {
-            return false;
-        }
-        let mut publish = self
-            .publish_state
+        let mut coord = self
+            .coord
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.is_cancelled()
-            || self.latest_generation.load(Ordering::Acquire) != generation
-            || generation < publish.last_published_generation
+            || request_id != coord.latest_request_id
+            || request_id < coord.last_published_request_id
         {
             return false;
         }
-        publish.next_revision = publish.next_revision.saturating_add(1);
-        publish.last_published_generation = generation;
+        coord.next_revision = coord.next_revision.saturating_add(1);
+        coord.last_published_request_id = request_id;
         let has_more = page.next_cursor.is_some();
         let snapshot = HistorySnapshot {
-            revision: publish.next_revision,
+            revision: coord.next_revision,
             query_generation: generation,
             items: page.items,
             next_cursor: page.next_cursor,
@@ -200,6 +213,7 @@ pub(crate) struct HistoryService {
     runtime: Handle,
     host_cancel_tx: watch::Sender<bool>,
     one_shot_revision: AtomicU64,
+    active_subscriptions: Mutex<Vec<Weak<SubscriptionState>>>,
     active_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -218,6 +232,7 @@ impl HistoryService {
             runtime,
             host_cancel_tx,
             one_shot_revision: AtomicU64::new(0),
+            active_subscriptions: Mutex::new(Vec::new()),
             active_tasks: Mutex::new(Vec::new()),
         }
     }
@@ -253,20 +268,40 @@ impl HistoryService {
             return Err(UiError::HostStopped);
         }
 
-        let state = Arc::new(SubscriptionState::new(initial_query.clone()));
-        let db_changes_rx = self.data_source.subscribe_changes();
         let host_cancel_rx = self.host_cancel_tx.subscribe();
+        let state = Arc::new(SubscriptionState::new(
+            initial_query,
+            host_cancel_rx.clone(),
+        ));
+        let db_changes_rx = self.data_source.subscribe_changes();
+        // Subscribe to `query_tx` and `snapshot_tx` *before* spawning either task so the delivery
+        // task can never miss a first snapshot published before it starts polling, and the
+        // producer always starts from the latest query in `query_tx`.
+        let query_rx = state.query_tx.subscribe();
+        let snapshot_rx = state.snapshot_tx.subscribe();
 
         let producer_handle = self.runtime.spawn(run_producer(
             self.data_source.clone(),
             state.clone(),
-            initial_query,
+            query_rx,
             db_changes_rx,
             host_cancel_rx.clone(),
         ));
-        let delivery_handle =
-            self.runtime
-                .spawn(run_delivery(state.clone(), listener, host_cancel_rx));
+        let delivery_handle = self.runtime.spawn(run_delivery(
+            state.clone(),
+            listener,
+            snapshot_rx,
+            host_cancel_rx,
+        ));
+
+        {
+            let mut subs = self
+                .active_subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            subs.retain(|weak| weak.strong_count() > 0);
+            subs.push(Arc::downgrade(&state));
+        }
 
         let mut tasks = self
             .active_tasks
@@ -284,6 +319,18 @@ impl HistoryService {
     /// `AppHost::shutdown`).
     pub(crate) fn shutdown(&self) {
         let _ = self.host_cancel_tx.send_replace(true);
+        let subs: Vec<Weak<SubscriptionState>> = {
+            let mut guard = self
+                .active_subscriptions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for weak in subs {
+            if let Some(state) = weak.upgrade() {
+                state.cancel();
+            }
+        }
         let handles: Vec<JoinHandle<()>> = {
             let mut tasks = self
                 .active_tasks
@@ -309,35 +356,33 @@ impl HistoryService {
 async fn run_producer(
     data_source: Arc<dyn HistoryDataSource>,
     state: Arc<SubscriptionState>,
-    mut current_query: HistoryQuery,
+    mut query_rx: watch::Receiver<AcceptedQuery>,
     mut db_changes_rx: watch::Receiver<u64>,
     mut host_cancel_rx: watch::Receiver<bool>,
 ) {
     let mut cancel_rx = state.cancel_tx.subscribe();
-    let mut query_rx = state.query_tx.subscribe();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<u64>();
 
-    if state.is_cancelled() || *host_cancel_rx.borrow() {
+    if state.is_cancelled() {
         return;
     }
 
-    // Mark current values seen before launching the initial query so changes arriving *during*
-    // the initial query wake the select loop cleanly.
+    // Mark current values seen and read the latest submitted query before launching the initial
+    // query, so a `set_query` call that arrived before the producer's first poll is honored.
     let _ = *db_changes_rx.borrow_and_update();
-    let _ = query_rx.borrow_and_update();
+    let mut current = query_rx.borrow_and_update().clone();
 
     spawn_query_task(
         data_source.clone(),
         state.clone(),
-        host_cancel_rx.clone(),
-        current_query.clone(),
+        current.clone(),
         done_tx.clone(),
     );
-    let mut in_flight_for_current_gen = true;
+    let mut in_flight_for_current = true;
     let mut db_dirty = false;
 
     loop {
-        if state.is_cancelled() || *host_cancel_rx.borrow() {
+        if state.is_cancelled() {
             break;
         }
 
@@ -357,24 +402,23 @@ async fn run_producer(
                 if changed.is_err() {
                     break;
                 }
-                current_query = query_rx.borrow_and_update().clone();
+                current = query_rx.borrow_and_update().clone();
                 db_dirty = false;
-                // Launch the new generation immediately without waiting for a slow older query.
+                // Launch the new query immediately without waiting for a slow older query.
                 spawn_query_task(
                     data_source.clone(),
                     state.clone(),
-                    host_cancel_rx.clone(),
-                    current_query.clone(),
+                    current.clone(),
                     done_tx.clone(),
                 );
-                in_flight_for_current_gen = true;
+                in_flight_for_current = true;
             }
             changed = db_changes_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
                 let _ = *db_changes_rx.borrow_and_update();
-                if in_flight_for_current_gen {
+                if in_flight_for_current {
                     // Coalesce all database commits that arrive while a query is already running.
                     db_dirty = true;
                 } else {
@@ -382,27 +426,25 @@ async fn run_producer(
                     spawn_query_task(
                         data_source.clone(),
                         state.clone(),
-                        host_cancel_rx.clone(),
-                        current_query.clone(),
+                        current.clone(),
                         done_tx.clone(),
                     );
-                    in_flight_for_current_gen = true;
+                    in_flight_for_current = true;
                 }
             }
-            Some(finished_gen) = done_rx.recv() => {
-                if finished_gen == current_query.generation {
+            Some(finished_request_id) = done_rx.recv() => {
+                if finished_request_id == current.request_id {
                     if db_dirty {
                         db_dirty = false;
                         spawn_query_task(
                             data_source.clone(),
                             state.clone(),
-                            host_cancel_rx.clone(),
-                            current_query.clone(),
+                            current.clone(),
                             done_tx.clone(),
                         );
-                        in_flight_for_current_gen = true;
+                        in_flight_for_current = true;
                     } else {
-                        in_flight_for_current_gen = false;
+                        in_flight_for_current = false;
                     }
                 }
             }
@@ -413,46 +455,99 @@ async fn run_producer(
 fn spawn_query_task(
     data_source: Arc<dyn HistoryDataSource>,
     state: Arc<SubscriptionState>,
-    host_cancel_rx: watch::Receiver<bool>,
-    query: HistoryQuery,
+    accepted: AcceptedQuery,
     done_tx: mpsc::UnboundedSender<u64>,
 ) {
-    let generation = query.generation;
+    let request_id = accepted.request_id;
+    let generation = accepted.query.generation;
     tokio::spawn(async move {
+        let query = accepted.query;
         let query_result =
             tokio::task::spawn_blocking(move || data_source.query_page(&query)).await;
-        if !state.is_cancelled() && !*host_cancel_rx.borrow() {
+        if !state.is_cancelled() {
             match query_result {
                 Ok(Ok(page)) => {
-                    let _ = state.try_publish(generation, page);
+                    let _ = state.try_publish(request_id, generation, page);
                 }
                 Ok(Err(error)) => {
-                    warn!(generation, %error, "History subscription query failed");
+                    warn!(request_id, generation, %error, "History subscription query failed");
                 }
                 Err(join_error) => {
-                    warn!(generation, %join_error, "History subscription query task panicked");
+                    warn!(
+                        request_id,
+                        generation,
+                        %join_error,
+                        "History subscription query task panicked"
+                    );
                 }
             }
         }
-        let _ = done_tx.send(generation);
+        let _ = done_tx.send(request_id);
     });
 }
 
 async fn run_delivery(
     state: Arc<SubscriptionState>,
     listener: Arc<dyn HistoryListener>,
+    mut snapshot_rx: watch::Receiver<Option<HistorySnapshot>>,
     mut host_cancel_rx: watch::Receiver<bool>,
 ) {
     let mut cancel_rx = state.cancel_tx.subscribe();
-    let mut snapshot_rx = state.snapshot_tx.subscribe();
 
     loop {
-        if state.is_cancelled() || *host_cancel_rx.borrow() {
+        if state.is_cancelled() {
             break;
         }
 
+        // Consume any snapshot already present in `snapshot_rx` on startup or after an earlier
+        // callback completed, otherwise wait for the next watch change or cancellation.
+        let next_snapshot = if snapshot_rx.has_changed().unwrap_or(false) {
+            snapshot_rx.borrow_and_update().clone()
+        } else {
+            tokio::select! {
+                biased;
+                changed = cancel_rx.changed() => {
+                    if changed.is_err() || *cancel_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                changed = host_cancel_rx.changed() => {
+                    if changed.is_err() || *host_cancel_rx.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                changed = snapshot_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    snapshot_rx.borrow_and_update().clone()
+                }
+            }
+        };
+
+        if state.is_cancelled() {
+            break;
+        }
+        let Some(snapshot) = next_snapshot else {
+            continue;
+        };
+
+        let state_for_call = state.clone();
+        let listener_for_call = listener.clone();
+        let mut call_handle = tokio::task::spawn_blocking(move || {
+            // Recheck cancellation inside the blocking job so a job queued behind a saturated
+            // blocking pool cannot start calling a closed view's listener after `cancel()`.
+            if state_for_call.is_cancelled() {
+                return;
+            }
+            listener_for_call.on_snapshot(snapshot);
+        });
+
         tokio::select! {
             biased;
+            _ = &mut call_handle => {}
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
                     break;
@@ -462,22 +557,6 @@ async fn run_delivery(
                 if changed.is_err() || *host_cancel_rx.borrow() {
                     break;
                 }
-            }
-            changed = snapshot_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                if state.is_cancelled() || *host_cancel_rx.borrow() {
-                    break;
-                }
-                let Some(snapshot) = snapshot_rx.borrow_and_update().clone() else {
-                    continue;
-                };
-                let listener_for_call = listener.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    listener_for_call.on_snapshot(snapshot);
-                })
-                .await;
             }
         }
     }
@@ -877,6 +956,361 @@ mod tests {
 
         assert_eq!(pages, 3);
         assert_eq!(collected_ids, vec![id4, id3, id2, id1, id5]);
+        service.shutdown();
+    }
+
+    /// Regression for P1: if the first snapshot is published into `snapshot_tx` before
+    /// `run_delivery` is first polled, the pre-subscribed `snapshot_rx` must still deliver it.
+    #[test]
+    fn initial_snapshot_already_in_watch_channel_is_delivered() {
+        let (_host_tx, host_rx) = watch::channel(false);
+        let state = Arc::new(SubscriptionState::new(
+            HistoryQuery::default(),
+            host_rx.clone(),
+        ));
+        let snapshot_rx = state.snapshot_tx.subscribe();
+
+        // Publish BEFORE `run_delivery` is spawned or polled.
+        assert!(state.try_publish(
+            1,
+            0,
+            HistoryPageResult {
+                items: Vec::new(),
+                next_cursor: None,
+            }
+        ));
+
+        let runtime = Runtime::new().unwrap();
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
+        let delivery = runtime.spawn(run_delivery(
+            state.clone(),
+            listener.clone(),
+            snapshot_rx,
+            host_rx,
+        ));
+
+        let snaps = listener.wait_until(Duration::from_secs(3), |s| !s.is_empty());
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].revision, 1);
+
+        state.cancel();
+        runtime.block_on(delivery).unwrap();
+    }
+
+    /// Regression for P1: calling `set_query` before `run_producer` is first polled must execute
+    /// the newer query rather than the stale initial query.
+    #[test]
+    fn set_query_before_producer_first_poll_uses_latest_query() {
+        let (_db, dao, _dir) = test_dao();
+        insert_text(&dao, "alpha item", 100);
+        insert_text(&dao, "beta item", 200);
+
+        let (_host_tx, host_rx) = watch::channel(false);
+        let state = Arc::new(SubscriptionState::new(
+            HistoryQuery {
+                generation: 0,
+                search_text: "alpha".into(),
+                ..Default::default()
+            },
+            host_rx.clone(),
+        ));
+        let query_rx = state.query_tx.subscribe();
+        let snapshot_rx = state.snapshot_tx.subscribe();
+
+        // Replace query BEFORE `run_producer` is spawned.
+        state.set_query(HistoryQuery {
+            generation: 1,
+            search_text: "beta".into(),
+            ..Default::default()
+        });
+
+        let runtime = Runtime::new().unwrap();
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
+        let data_source: Arc<dyn HistoryDataSource> = Arc::new(DaoHistoryDataSource::new(dao));
+        let db_changes_rx = data_source.subscribe_changes();
+
+        let producer = runtime.spawn(run_producer(
+            data_source,
+            state.clone(),
+            query_rx,
+            db_changes_rx,
+            host_rx.clone(),
+        ));
+        let delivery = runtime.spawn(run_delivery(
+            state.clone(),
+            listener.clone(),
+            snapshot_rx,
+            host_rx,
+        ));
+
+        let snaps = listener.wait_until(Duration::from_secs(3), |s| !s.is_empty());
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].query_generation, 1);
+        assert_eq!(snaps[0].items.len(), 1);
+        assert_eq!(snaps[0].items[0].preview, "beta item");
+
+        state.cancel();
+        runtime.block_on(async {
+            let _ = producer.await;
+            let _ = delivery.await;
+        });
+    }
+
+    /// Regression for P2: a slow query replaced by another query with the *same* generation must
+    /// not overwrite the newer result when the slow query finishes later.
+    #[test]
+    fn equal_generation_slow_query_does_not_overwrite_newer_result() {
+        struct GatedAlphaSource {
+            inner: DaoHistoryDataSource,
+            alpha_started: (Mutex<bool>, Condvar),
+            release_alpha: (Mutex<bool>, Condvar),
+            alpha_finished: (Mutex<bool>, Condvar),
+        }
+
+        impl HistoryDataSource for GatedAlphaSource {
+            fn query_page(&self, query: &HistoryQuery) -> Result<HistoryPageResult, UiError> {
+                if query.search_text == "alpha" {
+                    {
+                        let mut started = self.alpha_started.0.lock().unwrap();
+                        *started = true;
+                        self.alpha_started.1.notify_all();
+                    }
+                    let mut release = self.release_alpha.0.lock().unwrap();
+                    while !*release {
+                        release = self.release_alpha.1.wait(release).unwrap();
+                    }
+                    let result = self.inner.query_page(query);
+                    {
+                        let mut finished = self.alpha_finished.0.lock().unwrap();
+                        *finished = true;
+                        self.alpha_finished.1.notify_all();
+                    }
+                    return result;
+                }
+                self.inner.query_page(query)
+            }
+
+            fn subscribe_changes(&self) -> watch::Receiver<u64> {
+                self.inner.subscribe_changes()
+            }
+        }
+
+        let (_db, dao, _dir) = test_dao();
+        insert_text(&dao, "alpha item", 100);
+        insert_text(&dao, "beta item", 200);
+
+        let source = Arc::new(GatedAlphaSource {
+            inner: DaoHistoryDataSource::new(dao),
+            alpha_started: (Mutex::new(false), Condvar::new()),
+            release_alpha: (Mutex::new(false), Condvar::new()),
+            alpha_finished: (Mutex::new(false), Condvar::new()),
+        });
+
+        let runtime = Runtime::new().unwrap();
+        let service = HistoryService::with_data_source(source.clone(), runtime.handle().clone());
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
+
+        // Both queries share generation 5.
+        let handle = service
+            .subscribe(
+                HistoryQuery {
+                    generation: 5,
+                    search_text: "alpha".into(),
+                    ..Default::default()
+                },
+                listener.clone(),
+            )
+            .unwrap();
+
+        {
+            let mut started = source.alpha_started.0.lock().unwrap();
+            while !*started {
+                started = source.alpha_started.1.wait(started).unwrap();
+            }
+        }
+
+        handle.set_query(HistoryQuery {
+            generation: 5,
+            search_text: "beta".into(),
+            ..Default::default()
+        });
+
+        let snaps = listener.wait_until(Duration::from_secs(3), |s| !s.is_empty());
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].items[0].preview, "beta item");
+
+        {
+            let mut release = source.release_alpha.0.lock().unwrap();
+            *release = true;
+            source.release_alpha.1.notify_all();
+        }
+        {
+            let mut finished = source.alpha_finished.0.lock().unwrap();
+            while !*finished {
+                finished = source.alpha_finished.1.wait(finished).unwrap();
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(80));
+        let all_snaps = listener.snapshots.lock().unwrap().clone();
+        assert_eq!(all_snaps.len(), 1);
+        assert_eq!(all_snaps[0].items[0].preview, "beta item");
+
+        handle.cancel();
+        service.shutdown();
+    }
+
+    /// Regression for P2: a callback already queued on a saturated blocking pool must not invoke
+    /// `on_snapshot` if the subscription is cancelled before the blocking worker starts it.
+    #[test]
+    fn queued_callback_on_busy_blocking_pool_does_not_fire_after_cancel() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let blocker_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_blocker = Arc::new((Mutex::new(false), Condvar::new()));
+        let bs = blocker_started.clone();
+        let rb = release_blocker.clone();
+
+        // Occupy the single blocking thread so the delivery callback stays queued.
+        let blocker = runtime.spawn_blocking(move || {
+            {
+                let mut started = bs.0.lock().unwrap();
+                *started = true;
+                bs.1.notify_all();
+            }
+            let mut release = rb.0.lock().unwrap();
+            while !*release {
+                release = rb.1.wait(release).unwrap();
+            }
+        });
+        {
+            let mut started = blocker_started.0.lock().unwrap();
+            while !*started {
+                started = blocker_started.1.wait(started).unwrap();
+            }
+        }
+
+        let (_host_tx, host_rx) = watch::channel(false);
+        let state = Arc::new(SubscriptionState::new(
+            HistoryQuery::default(),
+            host_rx.clone(),
+        ));
+        let snapshot_rx = state.snapshot_tx.subscribe();
+        assert!(state.try_publish(
+            1,
+            0,
+            HistoryPageResult {
+                items: Vec::new(),
+                next_cursor: None,
+            }
+        ));
+
+        let sentinel = Arc::new(());
+        let weak_sentinel = Arc::downgrade(&sentinel);
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, Some(sentinel)));
+        let delivery = runtime.spawn(run_delivery(
+            state.clone(),
+            listener.clone(),
+            snapshot_rx,
+            host_rx,
+        ));
+
+        // Give `run_delivery` time to queue its `spawn_blocking` job behind `blocker`.
+        std::thread::sleep(Duration::from_millis(40));
+        state.cancel();
+        runtime.block_on(delivery).unwrap();
+
+        // Now release the blocking thread so the queued job runs and exits early.
+        {
+            let mut release = release_blocker.0.lock().unwrap();
+            *release = true;
+            release_blocker.1.notify_all();
+        }
+        runtime.block_on(blocker).unwrap();
+
+        // Drop our local strong ref and verify the queued job released its listener clone without
+        // invoking `on_snapshot`.
+        let calls = listener.count();
+        drop(listener);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while weak_sentinel.upgrade().is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            calls, 0,
+            "cancelled queued callback must not invoke listener"
+        );
+    }
+
+    /// Regression for P3: a retained `SubscriptionHandle` must report `is_cancelled() == true`
+    /// once the host shuts down.
+    #[test]
+    fn handle_reports_cancelled_after_host_shutdown() {
+        let (_db, dao, _dir) = test_dao();
+        let runtime = Runtime::new().unwrap();
+        let service = HistoryService::new(dao, runtime.handle().clone());
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
+
+        let handle = service
+            .subscribe(HistoryQuery::default(), listener)
+            .unwrap();
+        assert!(!handle.is_cancelled());
+
+        service.shutdown();
+        assert!(handle.is_cancelled());
+    }
+
+    /// Regression for P2: filtering by `PasteKind::Unknown` must match only rows with unrecognized
+    /// stored type codes rather than falling back to matching all rows.
+    #[test]
+    fn unknown_kind_filter_matches_unrecognized_types_stably() {
+        let (db, dao, _dir) = test_dao();
+        let text_id = insert_text(&dao, "known text", 1_000);
+        // Insert a row with an unrecognized future pasteType code (99).
+        db.connection()
+            .execute(
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, pasteType, \
+                 size, hash, createTime, pasteSearchContent, pasteState, remote) \
+                 VALUES ('local-app', 0, '', 99, 10, 'unk', 2000, 'future row', 1, 0)",
+                [],
+            )
+            .unwrap();
+        let unknown_id = db.connection().last_insert_rowid();
+
+        let runtime = Runtime::new().unwrap();
+        let service = HistoryService::new(dao, runtime.handle().clone());
+
+        let unknown_only = service
+            .query_page(HistoryQuery {
+                generation: 1,
+                kind_filter: vec![crate::model::PasteKind::Unknown],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(unknown_only.items.len(), 1);
+        assert_eq!(unknown_only.items[0].id, unknown_id);
+        assert_eq!(unknown_only.items[0].kind, crate::model::PasteKind::Unknown);
+
+        let text_and_unknown = service
+            .query_page(HistoryQuery {
+                generation: 2,
+                kind_filter: vec![
+                    crate::model::PasteKind::Text,
+                    crate::model::PasteKind::Unknown,
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(text_and_unknown.items.len(), 2);
+        assert_eq!(text_and_unknown.items[0].id, unknown_id);
+        assert_eq!(text_and_unknown.items[1].id, text_id);
+
         service.shutdown();
     }
 }

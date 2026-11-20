@@ -105,11 +105,8 @@ impl PasteCardViewModel {
             .filter(|name| !name.trim().is_empty());
 
         let source_icon_path = paste.source.as_deref().and_then(|source| {
-            let icon = SourceIcon::new(paths, &paste.app_instance_id, source)?;
-            icon.is_cached()
-                .ok()
-                .filter(|&cached| cached)
-                .map(|_| icon.path().to_string_lossy().into_owned())
+            SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
+                .map(|path| path.to_string_lossy().into_owned())
         });
 
         let thumbnail_path = match appear {
@@ -236,10 +233,12 @@ impl HistoryQuery {
             .iter()
             .filter_map(|kind| kind.to_paste_type_code())
             .collect();
+        let include_unknown_paste_type = self.kind_filter.contains(&PasteKind::Unknown);
         PasteSearch {
             search_terms,
             local: self.local_only,
             paste_type_list,
+            include_unknown_paste_type,
             sort: true,
             tag: None,
             limit: self.effective_limit(),
