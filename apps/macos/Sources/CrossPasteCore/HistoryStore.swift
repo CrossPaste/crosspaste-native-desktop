@@ -1,0 +1,644 @@
+import CrossPasteFFI
+import Foundation
+
+/// Thread-safe cancellation token checked between background page reads and before applying results.
+final class CancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+/// Latest-value coalescing bridge between Rust's background `HistoryListener` callbacks and the
+/// Swift `@MainActor`. Drops any queued updates immediately once `invalidate()` is called.
+final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingSnapshot: HistorySnapshot?
+    private var drainScheduled = false
+    private var isActive = true
+    private let onDeliver: @MainActor (HistorySnapshot) -> Void
+
+    init(onDeliver: @escaping @MainActor (HistorySnapshot) -> Void) {
+        self.onDeliver = onDeliver
+    }
+
+    func invalidate() {
+        lock.lock()
+        isActive = false
+        pendingSnapshot = nil
+        lock.unlock()
+    }
+
+    func onSnapshot(snapshot: HistorySnapshot) {
+        let shouldSchedule: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard isActive else { return false }
+            pendingSnapshot = snapshot
+            if drainScheduled {
+                return false
+            }
+            drainScheduled = true
+            return true
+        }()
+
+        guard shouldSchedule else { return }
+
+        Task { @MainActor [weak self] in
+            self?.drainOnMainActor()
+        }
+    }
+
+    @MainActor
+    private func drainOnMainActor() {
+        while true {
+            let next: HistorySnapshot? = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard isActive else {
+                    pendingSnapshot = nil
+                    drainScheduled = false
+                    return nil
+                }
+                if let snapshot = pendingSnapshot {
+                    pendingSnapshot = nil
+                    return snapshot
+                }
+                drainScheduled = false
+                return nil
+            }()
+
+            guard let snapshot = next else { return }
+            onDeliver(snapshot)
+        }
+    }
+}
+
+private struct TailRefreshRequest: Sendable {
+    let firstPageItems: [PasteCardViewModel]
+    let initialCursor: HistoryCursor
+    let targetExtraCount: Int
+    let generation: UInt64
+    let revision: UInt64
+    let searchText: String
+    let subscriptionEpoch: UInt64
+}
+
+/// Coalesces rapid tail-refresh requests on a dedicated background queue so at most one pending
+/// refresh is retained, and cancels superseded work between individual page reads.
+private final class TailRefreshExecutor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.crosspaste.macos.history-tail-refresh", qos: .userInitiated)
+    private let lock = NSLock()
+    private var activeToken: CancellationToken?
+    private var pendingWork: (request: TailRefreshRequest, host: AppHostProtocol, pageLimit: UInt32, token: CancellationToken, completion: @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void)?
+    private var isRunning = false
+
+    func cancelAll() {
+        lock.lock()
+        activeToken?.cancel()
+        activeToken = nil
+        pendingWork?.token.cancel()
+        pendingWork = nil
+        lock.unlock()
+    }
+
+    func enqueue(
+        request: TailRefreshRequest,
+        host: AppHostProtocol,
+        pageLimit: UInt32,
+        completion: @escaping @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void
+    ) {
+        let token = CancellationToken()
+        let shouldStart: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            // Cancel any running or pending obsolete refresh immediately.
+            activeToken?.cancel()
+            pendingWork?.token.cancel()
+            pendingWork = (request, host, pageLimit, token, completion)
+            if isRunning {
+                return false
+            }
+            isRunning = true
+            return true
+        }()
+
+        if shouldStart {
+            queue.async { [weak self] in
+                self?.drainLoop()
+            }
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let next: (request: TailRefreshRequest, host: AppHostProtocol, pageLimit: UInt32, token: CancellationToken, completion: @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void)? = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard let work = pendingWork else {
+                    isRunning = false
+                    activeToken = nil
+                    return nil
+                }
+                pendingWork = nil
+                activeToken = work.token
+                return work
+            }()
+
+            guard let work = next else { return }
+            if work.token.isCancelled { continue }
+
+            var collected: [PasteCardViewModel] = []
+            var cursor: HistoryCursor? = work.request.initialCursor
+            var more = true
+            var succeeded = true
+
+            while collected.count < work.request.targetExtraCount, let currentCursor = cursor {
+                if work.token.isCancelled {
+                    break
+                }
+                let remaining = work.request.targetExtraCount - collected.count
+                let limit = min(work.pageLimit, UInt32(remaining))
+                let query = HistoryQuery(
+                    generation: work.request.generation,
+                    searchText: work.request.searchText,
+                    kindFilter: [],
+                    localOnly: nil,
+                    limit: max(1, limit),
+                    after: currentCursor
+                )
+                guard let page = try? work.host.queryHistoryPage(query: query) else {
+                    succeeded = false
+                    break
+                }
+                if work.token.isCancelled {
+                    break
+                }
+                collected.append(contentsOf: page.items)
+                cursor = page.nextCursor
+                more = page.hasMore && page.nextCursor != nil
+                if page.items.isEmpty || !more {
+                    break
+                }
+            }
+
+            if work.token.isCancelled {
+                continue
+            }
+
+            let finalCollected = collected
+            let finalCursor = cursor
+            let finalMore = more
+            let finalSucceeded = succeeded
+            Task { @MainActor in
+                work.completion(work.request, work.token, finalSucceeded, finalCollected, finalCursor, finalMore)
+            }
+        }
+    }
+}
+
+/// Main-actor view model for the floating clipboard history panel.
+@MainActor
+public final class HistoryStore: ObservableObject {
+    public nonisolated static let defaultPageSize: UInt32 = 50
+
+    @Published public var searchText: String = ""
+    @Published public private(set) var items: [PasteCardViewModel] = []
+    @Published public private(set) var selectedPasteId: Int64?
+    @Published public private(set) var hasMore: Bool = false
+    @Published public private(set) var isLoadingMore: Bool = false
+    @Published public private(set) var isSubscribed: Bool = false
+    @Published public private(set) var syncStatus: SyncStatus?
+    @Published public var bannerMessage: String?
+    @Published public private(set) var displayedGeneration: UInt64 = 0
+
+    public private(set) var currentGeneration: UInt64 = 0
+    public private(set) var lastAppliedRevision: UInt64 = 0
+
+    /// True only once the displayed snapshot matches the latest submitted query generation.
+    /// Paste actions are gated on this so stale rows from a previous query cannot be pasted.
+    public var isSnapshotCurrent: Bool {
+        currentGeneration > 0 && displayedGeneration == currentGeneration
+    }
+
+    private let pageSize: UInt32
+    /// Dedicated fast control queue for `subscribeHistory` and `setQuery` so search/reopen never
+    /// blocks behind multi-page tail refreshes or pagination reads.
+    private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
+    /// Dedicated queue for user-initiated `loadMoreIfNeeded` page reads.
+    private let loadMoreQueue = DispatchQueue(label: "com.crosspaste.macos.history-load-more", qos: .userInitiated)
+    private let tailRefreshExecutor = TailRefreshExecutor()
+
+    private var host: AppHostProtocol?
+    private var subscriptionHandle: SubscriptionHandleProtocol?
+    private var listenerBridge: HistoryListenerBridge?
+    private var subscriptionEpoch: UInt64 = 0
+    private var extraPagesItems: [PasteCardViewModel] = []
+    private var nextCursor: HistoryCursor?
+    private var isRefreshingTail: Bool = false
+    private var pendingLoadMore: Bool = false
+    private var tailRefreshRetryRequest: TailRefreshRequest?
+
+    public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
+        self.pageSize = pageSize
+    }
+
+    public var selectedIndex: Int? {
+        guard let selectedPasteId else { return nil }
+        return items.firstIndex(where: { $0.id == selectedPasteId })
+    }
+
+    public var selectedCard: PasteCardViewModel? {
+        guard isSnapshotCurrent else { return nil }
+        guard let selectedPasteId else { return items.first }
+        return items.first(where: { $0.id == selectedPasteId }) ?? items.first
+    }
+
+    public func updateSyncStatus(_ status: SyncStatus) {
+        syncStatus = status
+    }
+
+    public func activateSubscription(host: AppHostProtocol) {
+        deactivateSubscription()
+
+        self.host = host
+        isSubscribed = true
+        bannerMessage = nil
+        extraPagesItems = []
+        nextCursor = nil
+        isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
+        tailRefreshRetryRequest = nil
+
+        currentGeneration &+= 1
+        let generation = currentGeneration
+        let epoch = subscriptionEpoch
+        lastAppliedRevision = 0
+        let initialQuery = makeQuery(generation: generation, after: nil)
+
+        let bridge = HistoryListenerBridge { [weak self] snapshot in
+            self?.applySnapshot(snapshot)
+        }
+        listenerBridge = bridge
+
+        controlQueue.async { [weak self] in
+            do {
+                let handle = try host.subscribeHistory(initialQuery: initialQuery, listener: bridge)
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        handle.cancel()
+                        return
+                    }
+                    // If the panel was closed before subscribeHistory returned, cancel immediately.
+                    guard self.isSubscribed, self.subscriptionEpoch == epoch, self.listenerBridge === bridge else {
+                        handle.cancel()
+                        return
+                    }
+                    self.subscriptionHandle = handle
+                    // If the user already typed a newer query while subscribe was starting, push it.
+                    if self.currentGeneration != generation {
+                        let latestQuery = self.makeQuery(generation: self.currentGeneration, after: nil)
+                        self.controlQueue.async {
+                            handle.setQuery(query: latestQuery)
+                        }
+                    }
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func deactivateSubscription() {
+        subscriptionEpoch &+= 1
+        isSubscribed = false
+        isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
+        tailRefreshRetryRequest = nil
+        tailRefreshExecutor.cancelAll()
+        listenerBridge?.invalidate()
+        listenerBridge = nil
+        subscriptionHandle?.cancel()
+        subscriptionHandle = nil
+    }
+
+    public func updateSearchText(_ newText: String) {
+        guard newText != searchText else { return }
+        searchText = newText
+        submitCurrentQuery()
+    }
+
+    public func clearSearch() {
+        updateSearchText("")
+    }
+
+    public func submitCurrentQuery() {
+        currentGeneration &+= 1
+        lastAppliedRevision = 0
+        extraPagesItems = []
+        nextCursor = nil
+        isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
+        tailRefreshRetryRequest = nil
+        tailRefreshExecutor.cancelAll()
+
+        guard isSubscribed, let handle = subscriptionHandle else { return }
+        let query = makeQuery(generation: currentGeneration, after: nil)
+        controlQueue.async {
+            handle.setQuery(query: query)
+        }
+    }
+
+    /// Applies a live snapshot from the Rust subscription, discarding stale generations and older
+    /// revisions, preserving selection by stable `id`, and keeping any loaded extra pages
+    /// contiguous with the refreshed first page.
+    public func applySnapshot(_ snapshot: HistorySnapshot) {
+        guard snapshot.queryGeneration == currentGeneration else {
+            return
+        }
+        if snapshot.revision < lastAppliedRevision {
+            return
+        }
+        lastAppliedRevision = snapshot.revision
+        displayedGeneration = snapshot.queryGeneration
+        tailRefreshRetryRequest = nil
+
+        if isLoadingMore {
+            // An in-flight load-more was issued against an older revision/cursor. Mark it pending
+            // so it will retry against the reconciled cursor once this refresh settles.
+            pendingLoadMore = true
+            isLoadingMore = false
+        }
+
+        if extraPagesItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+            tailRefreshExecutor.cancelAll()
+            isRefreshingTail = false
+            extraPagesItems = []
+            items = snapshot.items
+            nextCursor = snapshot.nextCursor
+            hasMore = snapshot.hasMore
+            reconcileSelection()
+            if pendingLoadMore {
+                pendingLoadMore = false
+                if hasMore {
+                    loadMoreIfNeeded()
+                }
+            }
+            return
+        } else if let boundary = snapshot.items.last {
+            // Preserve all previously loaded rows strictly older than the refreshed first page's
+            // tail in `(createdAtMs, id)` keyset order so items pushed off page 1 (e.g. when a new
+            // capture arrives) never leave a gap or break selection.
+            var seenIds = Set(snapshot.items.map(\.id))
+            let contiguousTail = items.filter { candidate in
+                Self.isStrictlyOlder(candidate, than: boundary)
+                    && seenIds.insert(candidate.id).inserted
+            }
+            extraPagesItems = contiguousTail
+            items = snapshot.items + contiguousTail
+            if contiguousTail.isEmpty {
+                tailRefreshExecutor.cancelAll()
+                isRefreshingTail = false
+                nextCursor = snapshot.nextCursor
+                hasMore = snapshot.hasMore
+                reconcileSelection()
+                if pendingLoadMore {
+                    pendingLoadMore = false
+                    if hasMore {
+                        loadMoreIfNeeded()
+                    }
+                }
+                return
+            } else if let firstPageCursor = snapshot.nextCursor, let host {
+                let request = TailRefreshRequest(
+                    firstPageItems: snapshot.items,
+                    initialCursor: firstPageCursor,
+                    targetExtraCount: contiguousTail.count,
+                    generation: currentGeneration,
+                    revision: snapshot.revision,
+                    searchText: searchText,
+                    subscriptionEpoch: subscriptionEpoch
+                )
+                startTailRefresh(request: request, host: host)
+            } else {
+                tailRefreshExecutor.cancelAll()
+                isRefreshingTail = false
+            }
+        }
+
+        reconcileSelection()
+    }
+
+    /// Requests the next page using `nextCursor` when scrolling to the bottom of the list.
+    public func loadMoreIfNeeded() {
+        guard isSubscribed, isSnapshotCurrent, !isLoadingMore, let host else {
+            return
+        }
+        if isRefreshingTail {
+            // Defer until the in-flight tail refresh reconciles `nextCursor` and `hasMore`.
+            pendingLoadMore = true
+            return
+        }
+        if let retryRequest = tailRefreshRetryRequest {
+            // A previous tail refresh failed, so `nextCursor` is still from before the refresh.
+            // Reconcile the tail first, then automatically append the next page once reconciled.
+            tailRefreshRetryRequest = nil
+            pendingLoadMore = true
+            startTailRefresh(request: retryRequest, host: host)
+            return
+        }
+        guard hasMore, let cursor = nextCursor else {
+            return
+        }
+
+        isLoadingMore = true
+        let generation = currentGeneration
+        let revision = lastAppliedRevision
+        let epoch = subscriptionEpoch
+        let query = makeQuery(generation: generation, after: cursor)
+
+        loadMoreQueue.async { [weak self] in
+            do {
+                let page = try host.queryHistoryPage(query: query)
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.applyNextPage(
+                        page,
+                        expectedGeneration: generation,
+                        expectedRevision: revision,
+                        expectedCursor: cursor
+                    )
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.currentGeneration == generation,
+                          self.lastAppliedRevision == revision
+                    else {
+                        return
+                    }
+                    self.isLoadingMore = false
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.currentGeneration == generation,
+                          self.lastAppliedRevision == revision
+                    else {
+                        return
+                    }
+                    self.isLoadingMore = false
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func applyNextPage(
+        _ page: HistorySnapshot,
+        expectedGeneration: UInt64,
+        expectedRevision: UInt64? = nil,
+        expectedCursor: HistoryCursor? = nil
+    ) {
+        let revisionMatches = expectedRevision.map { $0 == lastAppliedRevision } ?? true
+        let cursorMatches = expectedCursor.map { $0 == nextCursor } ?? true
+
+        guard expectedGeneration == currentGeneration,
+              page.queryGeneration == currentGeneration,
+              revisionMatches,
+              cursorMatches,
+              !isRefreshingTail,
+              tailRefreshRetryRequest == nil
+        else {
+            // Discard stale page from an older generation, revision, or unreconciled cursor.
+            if expectedGeneration == currentGeneration && isRefreshingTail {
+                pendingLoadMore = true
+            }
+            return
+        }
+
+        isLoadingMore = false
+        var seenIds = Set(items.map(\.id))
+        let newItems = page.items.filter { seenIds.insert($0.id).inserted }
+        if !newItems.isEmpty {
+            extraPagesItems.append(contentsOf: newItems)
+            items.append(contentsOf: newItems)
+        }
+        nextCursor = page.nextCursor
+        hasMore = page.hasMore && page.nextCursor != nil
+        reconcileSelection()
+    }
+
+    public func select(pasteId: Int64) {
+        guard items.contains(where: { $0.id == pasteId }) else { return }
+        selectedPasteId = pasteId
+    }
+
+    public func moveSelection(delta: Int) {
+        guard !items.isEmpty else {
+            selectedPasteId = nil
+            return
+        }
+        let current = selectedIndex ?? 0
+        let next = min(max(current + delta, 0), items.count - 1)
+        selectedPasteId = items[next].id
+    }
+
+    private func startTailRefresh(request: TailRefreshRequest, host: AppHostProtocol) {
+        isRefreshingTail = true
+        tailRefreshExecutor.enqueue(
+            request: request,
+            host: host,
+            pageLimit: pageSize
+        ) { [weak self] req, token, succeeded, collected, cursor, more in
+            guard let self,
+                  !token.isCancelled,
+                  self.isSubscribed,
+                  self.subscriptionEpoch == req.subscriptionEpoch,
+                  self.currentGeneration == req.generation,
+                  self.lastAppliedRevision == req.revision
+            else {
+                return
+            }
+
+            self.isRefreshingTail = false
+            if succeeded {
+                self.tailRefreshRetryRequest = nil
+                var seenIds = Set(req.firstPageItems.map(\.id))
+                let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
+                self.extraPagesItems = dedupedTail
+                self.items = req.firstPageItems + dedupedTail
+                self.nextCursor = cursor
+                self.hasMore = more
+                self.reconcileSelection()
+
+                if self.pendingLoadMore {
+                    self.pendingLoadMore = false
+                    if self.hasMore {
+                        self.loadMoreIfNeeded()
+                    }
+                }
+            } else {
+                // Keep the unreconciled refresh request so the next load-more reconciles the tail
+                // first instead of appending from the stale pre-refresh cursor.
+                self.tailRefreshRetryRequest = req
+                self.pendingLoadMore = false
+            }
+        }
+    }
+
+    private static func isStrictlyOlder(_ lhs: PasteCardViewModel, than rhs: PasteCardViewModel) -> Bool {
+        if lhs.createdAtMs != rhs.createdAtMs {
+            return lhs.createdAtMs < rhs.createdAtMs
+        }
+        return lhs.id < rhs.id
+    }
+
+    private func reconcileSelection() {
+        guard !items.isEmpty else {
+            selectedPasteId = nil
+            return
+        }
+        if let current = selectedPasteId, items.contains(where: { $0.id == current }) {
+            return
+        }
+        selectedPasteId = items[0].id
+    }
+
+    private func makeQuery(generation: UInt64, after: HistoryCursor?) -> HistoryQuery {
+        HistoryQuery(
+            generation: generation,
+            searchText: searchText,
+            kindFilter: [],
+            localOnly: nil,
+            limit: pageSize,
+            after: after
+        )
+    }
+}
