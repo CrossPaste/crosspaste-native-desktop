@@ -40,6 +40,10 @@ impl SourceIcon {
             .is_some_and(|size| check_size(size).is_ok()))
     }
 
+    pub fn path(&self) -> &Path {
+        &self.file
+    }
+
     pub fn read(&self) -> io::Result<Vec<u8>> {
         let size = self
             .file_size()?

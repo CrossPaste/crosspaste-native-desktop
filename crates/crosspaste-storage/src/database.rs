@@ -6,9 +6,11 @@
 //! Every query is short, so the pool only matters once a long read competes with writes.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, Result, Transaction, TransactionBehavior};
+use tokio::sync::watch;
 
 use crate::schema;
 
@@ -17,6 +19,7 @@ pub const DB_NAME: &str = "crosspaste.db";
 
 pub struct Database {
     conn: Mutex<Connection>,
+    paste_changes: watch::Sender<u64>,
 }
 
 impl Database {
@@ -32,14 +35,52 @@ impl Database {
     fn init(mut conn: Connection) -> Result<Self> {
         apply_pragmas(&conn)?;
         migrate_if_needed(&mut conn)?;
+        let (paste_changes, _) = watch::channel(0u64);
+        install_paste_change_hooks(&mut conn, paste_changes.clone())?;
         Ok(Self {
             conn: Mutex::new(conn),
+            paste_changes,
         })
     }
 
     pub fn connection(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// Subscribes to committed mutations on paste history tables (`PasteDataEntity` and
+    /// `PasteTagEntity`). Rapid commits coalesce to the latest monotonic revision.
+    pub fn subscribe_paste_changes(&self) -> watch::Receiver<u64> {
+        self.paste_changes.subscribe()
+    }
+
+    /// Current committed paste history revision counter.
+    pub fn paste_change_revision(&self) -> u64 {
+        *self.paste_changes.borrow()
+    }
+}
+
+fn install_paste_change_hooks(
+    conn: &mut Connection,
+    paste_changes: watch::Sender<u64>,
+) -> Result<()> {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let dirty_update = dirty.clone();
+    conn.update_hook(Some(move |_action, _db: &str, table: &str, _rowid: i64| {
+        if table == "PasteDataEntity" || table == "PasteTagEntity" {
+            dirty_update.store(true, Ordering::Release);
+        }
+    }))?;
+    let dirty_commit = dirty.clone();
+    conn.commit_hook(Some(move || {
+        if dirty_commit.swap(false, Ordering::AcqRel) {
+            paste_changes.send_modify(|rev| *rev = rev.wrapping_add(1));
+        }
+        false
+    }))?;
+    conn.rollback_hook(Some(move || {
+        dirty.store(false, Ordering::Release);
+    }))?;
+    Ok(())
 }
 
 /// The pragmas Kotlin sets through sqlite-jdbc's connection properties.
@@ -243,5 +284,49 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM TagEntity", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn paste_change_hooks_notify_only_committed_paste_mutations() {
+        let db = Database::open_in_memory().unwrap();
+        let mut rx = db.subscribe_paste_changes();
+        assert_eq!(*rx.borrow(), 0);
+
+        // Unrelated table write does not bump the paste change revision.
+        db.connection()
+            .execute(
+                "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('work', 0, 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.paste_change_revision(), 0);
+        assert!(!rx.has_changed().unwrap());
+
+        // Rolled-back paste write does not bump the paste change revision.
+        {
+            let mut conn = db.connection();
+            let tx = immediate(&mut conn).unwrap();
+            tx.execute(
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
+                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h1', 1, 'x', 0)",
+                [],
+            )
+            .unwrap();
+            tx.rollback().unwrap();
+        }
+        assert_eq!(db.paste_change_revision(), 0);
+        assert!(!rx.has_changed().unwrap());
+
+        // Committed paste write bumps the revision.
+        db.connection()
+            .execute(
+                "INSERT INTO PasteDataEntity(appInstanceId, favorite, pasteCollection, size, hash, \
+                 createTime, pasteSearchContent, remote) VALUES ('a', 0, '', 0, 'h2', 2, 'y', 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.paste_change_revision(), 1);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), 1);
     }
 }

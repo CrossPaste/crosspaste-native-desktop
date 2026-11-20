@@ -170,6 +170,11 @@ impl SqlPasteDao {
         &self.user_data_path_provider
     }
 
+    /// Subscribes to committed paste history mutations on the underlying database.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.database.subscribe_paste_changes()
+    }
+
     /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
     /// search text is made from the source app and the appear item.
     pub fn create_paste_data(
