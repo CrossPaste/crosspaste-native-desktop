@@ -307,8 +307,9 @@ public sealed partial class MainWindow : Window
 
             case HostLifecycleState.Failed failed:
                 _syncStatusMenuLabel = "Startup failed";
-                ShowNotice(failed.Message, InfoBarSeverity.Error);
-                EmptyStateText.Text = failed.Message;
+                Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+                Win32Interop.ShowErrorMessageBox(0, "CrossPaste", failed.Message);
+                QuitApplication();
                 break;
 
             case HostLifecycleState.Stopped:

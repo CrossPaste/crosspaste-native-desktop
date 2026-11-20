@@ -47,6 +47,7 @@ internal static unsafe partial class Win32Interop
     private const uint TpmReturnCmd = 0x0100;
     private const uint TpmRightButton = 0x0002;
     private const uint MbOk = 0x00000000;
+    private const uint MbIconError = 0x00000010;
     private const uint MbIconInformation = 0x00000040;
     private const uint MbSetForeground = 0x00010000;
 
@@ -67,6 +68,11 @@ internal static unsafe partial class Win32Interop
     public static void ShowInfoMessageBox(nint ownerHwnd, string title, string message)
     {
         _ = MessageBox(ownerHwnd, message, title, MbOk | MbIconInformation | MbSetForeground);
+    }
+
+    public static void ShowErrorMessageBox(nint ownerHwnd, string title, string message)
+    {
+        _ = MessageBox(ownerHwnd, message, title, MbOk | MbIconError | MbSetForeground);
     }
 
     [LibraryImport("user32.dll")]
