@@ -79,9 +79,16 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var isSubscribed: Bool = false
     @Published public private(set) var syncStatus: SyncStatus?
     @Published public var bannerMessage: String?
+    @Published public private(set) var displayedGeneration: UInt64 = 0
 
     public private(set) var currentGeneration: UInt64 = 0
     public private(set) var lastAppliedRevision: UInt64 = 0
+
+    /// True only once the displayed snapshot matches the latest submitted query generation.
+    /// Paste actions are gated on this so stale rows from a previous query cannot be pasted.
+    public var isSnapshotCurrent: Bool {
+        currentGeneration > 0 && displayedGeneration == currentGeneration
+    }
 
     private let pageSize: UInt32
     private let workQueue = DispatchQueue(label: "com.crosspaste.macos.history-query", qos: .userInitiated)
@@ -101,6 +108,7 @@ public final class HistoryStore: ObservableObject {
     }
 
     public var selectedCard: PasteCardViewModel? {
+        guard isSnapshotCurrent else { return nil }
         guard let selectedPasteId else { return items.first }
         return items.first(where: { $0.id == selectedPasteId }) ?? items.first
     }
@@ -196,7 +204,8 @@ public final class HistoryStore: ObservableObject {
     }
 
     /// Applies a live snapshot from the Rust subscription, discarding stale generations and older
-    /// revisions, preserving selection by stable `id`, and merging any already-loaded extra pages.
+    /// revisions, preserving selection by stable `id`, and keeping any loaded extra pages
+    /// contiguous with the refreshed first page.
     public func applySnapshot(_ snapshot: HistorySnapshot) {
         guard snapshot.queryGeneration == currentGeneration else {
             return
@@ -205,26 +214,45 @@ public final class HistoryStore: ObservableObject {
             return
         }
         lastAppliedRevision = snapshot.revision
+        displayedGeneration = snapshot.queryGeneration
 
-        let mergedItems: [PasteCardViewModel]
-        if extraPagesItems.isEmpty {
-            mergedItems = snapshot.items
+        if extraPagesItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+            extraPagesItems = []
+            items = snapshot.items
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore
-        } else {
+        } else if let boundary = snapshot.items.last {
+            // Preserve all previously loaded rows strictly older than the refreshed first page's
+            // tail in `(createdAtMs, id)` keyset order so items pushed off page 1 (e.g. when a new
+            // capture arrives) never leave a gap or break selection.
             var seenIds = Set(snapshot.items.map(\.id))
-            let tail = extraPagesItems.filter { seenIds.insert($0.id).inserted }
-            mergedItems = snapshot.items + tail
-            // Keep existing nextCursor/hasMore from the furthest loaded page.
+            let contiguousTail = items.filter { candidate in
+                Self.isStrictlyOlder(candidate, than: boundary)
+                    && seenIds.insert(candidate.id).inserted
+            }
+            extraPagesItems = contiguousTail
+            items = snapshot.items + contiguousTail
+            if contiguousTail.isEmpty {
+                nextCursor = snapshot.nextCursor
+                hasMore = snapshot.hasMore
+            } else if let firstPageCursor = snapshot.nextCursor, let host {
+                refreshExtraPagesFromDatabase(
+                    host: host,
+                    firstPageItems: snapshot.items,
+                    after: firstPageCursor,
+                    targetExtraCount: contiguousTail.count,
+                    generation: currentGeneration,
+                    revision: snapshot.revision
+                )
+            }
         }
 
-        items = mergedItems
         reconcileSelection()
     }
 
     /// Requests the next page using `nextCursor` when scrolling to the bottom of the list.
     public func loadMoreIfNeeded() {
-        guard isSubscribed, !isLoadingMore, hasMore, let cursor = nextCursor, let host else {
+        guard isSubscribed, isSnapshotCurrent, !isLoadingMore, hasMore, let cursor = nextCursor, let host else {
             return
         }
 
@@ -284,6 +312,68 @@ public final class HistoryStore: ObservableObject {
         let current = selectedIndex ?? 0
         let next = min(max(current + delta, 0), items.count - 1)
         selectedPasteId = items[next].id
+    }
+
+    private func refreshExtraPagesFromDatabase(
+        host: AppHostProtocol,
+        firstPageItems: [PasteCardViewModel],
+        after initialCursor: HistoryCursor,
+        targetExtraCount: Int,
+        generation: UInt64,
+        revision: UInt64
+    ) {
+        let searchSnapshot = searchText
+        let pageLimit = pageSize
+        workQueue.async { [weak self] in
+            var collected: [PasteCardViewModel] = []
+            var cursor: HistoryCursor? = initialCursor
+            var more = true
+
+            while collected.count < targetExtraCount, let currentCursor = cursor {
+                let remaining = targetExtraCount - collected.count
+                let limit = min(pageLimit, UInt32(remaining))
+                let query = HistoryQuery(
+                    generation: generation,
+                    searchText: searchSnapshot,
+                    kindFilter: [],
+                    localOnly: nil,
+                    limit: max(1, limit),
+                    after: currentCursor
+                )
+                guard let page = try? host.queryHistoryPage(query: query) else {
+                    return
+                }
+                collected.append(contentsOf: page.items)
+                cursor = page.nextCursor
+                more = page.hasMore && page.nextCursor != nil
+                if page.items.isEmpty || !more {
+                    break
+                }
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.currentGeneration == generation,
+                      self.lastAppliedRevision == revision
+                else {
+                    return
+                }
+                var seenIds = Set(firstPageItems.map(\.id))
+                let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
+                self.extraPagesItems = dedupedTail
+                self.items = firstPageItems + dedupedTail
+                self.nextCursor = cursor
+                self.hasMore = more
+                self.reconcileSelection()
+            }
+        }
+    }
+
+    private static func isStrictlyOlder(_ lhs: PasteCardViewModel, than rhs: PasteCardViewModel) -> Bool {
+        if lhs.createdAtMs != rhs.createdAtMs {
+            return lhs.createdAtMs < rhs.createdAtMs
+        }
+        return lhs.id < rhs.id
     }
 
     private func reconcileSelection() {

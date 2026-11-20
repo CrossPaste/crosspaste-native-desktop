@@ -164,7 +164,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func handlePasteSelection(pasteId: Int64, mode: PasteWriteMode) {
-        guard let host = lifecycle.activeHost else { return }
+        guard store.isSnapshotCurrent, let host = lifecycle.activeHost else { return }
         let targetApp = previousApp
 
         pasteController.performPaste(
@@ -175,9 +175,15 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self?.hidePanel(restoreFocus: false)
             },
             restoreFocus: {
-                if let targetApp, !targetApp.isTerminated {
-                    targetApp.activate(options: [])
+                guard let targetApp, !targetApp.isTerminated else { return false }
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier {
+                    return true
                 }
+                return targetApp.activate(options: [])
+            },
+            isTargetFrontmost: {
+                guard let targetApp, !targetApp.isTerminated else { return false }
+                return NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier
             },
             onComplete: { [weak self] result in
                 guard let self else { return }
@@ -185,9 +191,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 case .pastedAutomatically:
                     break
                 case .copiedManualPasteRequired:
-                    self.fallbackHUD.show(
-                        message: "Copied to clipboard — press ⌘V to paste (Accessibility permission not granted)"
-                    )
+                    let message = self.permissionChecker.isAccessibilityTrusted()
+                        ? "Copied to clipboard — press ⌘V to paste (previous app could not be focused)"
+                        : "Copied to clipboard — press ⌘V to paste (Accessibility permission not granted)"
+                    self.fallbackHUD.show(message: message)
                 case let .failed(message):
                     self.store.bannerMessage = message
                     self.fallbackHUD.show(message: message)

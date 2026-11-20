@@ -45,6 +45,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var lastSubscriptionHandle: FakeSubscriptionHandle?
     var lastListener: HistoryListener?
     var lastPasteMode: PasteWriteMode?
+    var writtenPasteIds: [Int64] = []
 
     func appInstanceId() -> String { "test-instance" }
 
@@ -57,6 +58,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
         lock.lock()
         lastPasteMode = mode
+        writtenPasteIds.append(pasteId)
         let result = pasteOutcome
         lock.unlock()
         return try result.get()
@@ -231,7 +233,7 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
-    func testHistoryStorePaginationDeduplicatesAndMergesWithLiveRefresh() {
+    func testHistoryStorePaginationDeduplicatesAndStaysContiguousOnLiveRefresh() {
         let store = HistoryStore(pageSize: 2)
         store.submitCurrentQuery()
         let gen = store.currentGeneration
@@ -258,7 +260,12 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.id), [30, 20, 10])
         XCTAssertFalse(store.hasMore)
 
-        // Live refresh adds id=40 at top while retaining previously loaded extra page id=10.
+        // Select id=20 (the last item of page 1).
+        store.select(pasteId: 20)
+        XCTAssertEqual(store.selectedPasteId, 20)
+
+        // Live refresh adds id=40 at top, pushing id=20 off page 1.
+        // The loaded window must remain contiguous [40, 30, 20, 10] and keep id=20 selected.
         store.applySnapshot(HistorySnapshot(
             revision: 3,
             queryGeneration: gen,
@@ -266,38 +273,82 @@ final class CrossPasteTests: XCTestCase {
             nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_030, id: 30),
             hasMore: true
         ))
-        XCTAssertEqual(store.items.map(\.id), [40, 30, 10])
+        XCTAssertEqual(store.items.map(\.id), [40, 30, 20, 10])
+        XCTAssertEqual(store.selectedPasteId, 20)
     }
 
     @MainActor
-    func testPasteActionControllerAutoPastesWhenTrusted() {
+    func testHistoryStoreGatesSelectedCardWhileQuerySnapshotIsStale() {
+        let store = HistoryStore(pageSize: 20)
+        store.submitCurrentQuery()
+        let gen1 = store.currentGeneration
+        XCTAssertFalse(store.isSnapshotCurrent)
+        XCTAssertNil(store.selectedCard)
+
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen1,
+            items: [makeCard(id: 10, preview: "alpha")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertTrue(store.isSnapshotCurrent)
+        XCTAssertEqual(store.selectedCard?.id, 10)
+
+        // Changing the search text invalidates the displayed snapshot until the new generation arrives.
+        store.updateSearchText("beta")
+        XCTAssertFalse(store.isSnapshotCurrent)
+        XCTAssertNil(store.selectedCard)
+
+        let gen2 = store.currentGeneration
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen2,
+            items: [makeCard(id: 20, preview: "beta")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertTrue(store.isSnapshotCurrent)
+        XCTAssertEqual(store.selectedCard?.id, 20)
+    }
+
+    @MainActor
+    func testPasteActionControllerAutoPastesWhenTrustedAndTargetFrontmost() {
         let host = FakeAppHost()
         let dispatcher = RecordingKeystrokeDispatcher()
         let controller = PasteActionController(
             permissionChecker: FakePermissionChecker(trusted: true),
             keystrokeDispatcher: dispatcher,
-            focusRestoreDelay: .milliseconds(5)
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50)
         )
 
         var order: [String] = []
         let exp = expectation(description: "auto paste completes")
 
-        controller.performPaste(
+        let accepted = controller.performPaste(
             pasteId: 42,
             mode: .default,
             host: host,
             onBeforeFocusRestore: { order.append("hide") },
-            restoreFocus: { order.append("focus") },
+            restoreFocus: {
+                order.append("focus")
+                return true
+            },
+            isTargetFrontmost: { true },
             onComplete: { result in
                 XCTAssertEqual(result, .pastedAutomatically(pasteId: 42))
                 order.append("done")
                 exp.fulfill()
             }
         )
+        XCTAssertTrue(accepted)
 
         wait(for: [exp], timeout: 2.0)
         XCTAssertEqual(order, ["hide", "focus", "done"])
         XCTAssertEqual(dispatcher.sendCount, 1)
+        XCTAssertFalse(controller.isPasteInFlight)
     }
 
     @MainActor
@@ -317,7 +368,8 @@ final class CrossPasteTests: XCTestCase {
             mode: .primaryOnly,
             host: host,
             onBeforeFocusRestore: {},
-            restoreFocus: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
             onComplete: { result in
                 XCTAssertEqual(result, .copiedManualPasteRequired(pasteId: 77))
                 exp.fulfill()
@@ -327,6 +379,104 @@ final class CrossPasteTests: XCTestCase {
         wait(for: [exp], timeout: 2.0)
         XCTAssertEqual(dispatcher.sendCount, 0)
         XCTAssertEqual(host.lastPasteMode, .primaryOnly)
+    }
+
+    @MainActor
+    func testPasteActionControllerFallsBackWhenTargetFocusCannotBeConfirmed() {
+        let host = FakeAppHost()
+        let dispatcher = RecordingKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: FakePermissionChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(25)
+        )
+
+        // Case 1: activation request itself fails (missing/terminated target).
+        let exp1 = expectation(description: "activation failed fallback")
+        controller.performPaste(
+            pasteId: 88,
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { false },
+            isTargetFrontmost: { false },
+            onComplete: { result in
+                XCTAssertEqual(result, .copiedManualPasteRequired(pasteId: 88))
+                exp1.fulfill()
+            }
+        )
+        wait(for: [exp1], timeout: 2.0)
+        XCTAssertEqual(dispatcher.sendCount, 0)
+
+        // Case 2: activation requested, but user switches away before Cmd+V dispatch.
+        let exp2 = expectation(description: "frontmost lost fallback")
+        var checkCount = 0
+        controller.performPaste(
+            pasteId: 89,
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: {
+                checkCount += 1
+                // Frontmost during initial check, then lost before final dispatch.
+                return checkCount == 1
+            },
+            onComplete: { result in
+                XCTAssertEqual(result, .copiedManualPasteRequired(pasteId: 89))
+                exp2.fulfill()
+            }
+        )
+        wait(for: [exp2], timeout: 2.0)
+        XCTAssertEqual(dispatcher.sendCount, 0)
+    }
+
+    @MainActor
+    func testPasteActionControllerRejectsOverlappingPasteWhileInFlight() {
+        let host = FakeAppHost()
+        let dispatcher = RecordingKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: FakePermissionChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(30),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50)
+        )
+
+        let exp = expectation(description: "first paste completes")
+        let firstAccepted = controller.performPaste(
+            pasteId: 21,
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                XCTAssertEqual(result, .pastedAutomatically(pasteId: 21))
+                exp.fulfill()
+            }
+        )
+        let secondAccepted = controller.performPaste(
+            pasteId: 22,
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { _ in
+                XCTFail("Overlapping second paste must be rejected while first is in flight")
+            }
+        )
+
+        XCTAssertTrue(firstAccepted)
+        XCTAssertFalse(secondAccepted)
+
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(host.writtenPasteIds, [21])
+        XCTAssertEqual(dispatcher.sendCount, 1)
+        XCTAssertFalse(controller.isPasteInFlight)
     }
 
     func testLifecycleControllerHandlesAlreadyRunningAndIdempotentShutdown() {

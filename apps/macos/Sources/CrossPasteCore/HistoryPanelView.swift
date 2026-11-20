@@ -141,6 +141,7 @@ public struct HistoryPanelView: View {
                                         store.select(pasteId: card.id)
                                     },
                                     onPaste: {
+                                        guard store.isSnapshotCurrent else { return }
                                         onSelectPaste(card.id, .default)
                                     }
                                 )
@@ -208,7 +209,7 @@ public struct HistoryPanelView: View {
         case .moveDown:
             store.moveSelection(delta: 1)
         case let .submit(primaryOnly):
-            if let card = store.selectedCard {
+            if store.isSnapshotCurrent, let card = store.selectedCard {
                 onSelectPaste(card.id, primaryOnly ? .primaryOnly : .default)
             }
         case .cancel:
