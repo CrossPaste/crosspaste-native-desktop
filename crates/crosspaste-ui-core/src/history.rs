@@ -1252,16 +1252,15 @@ mod tests {
         state.cancel();
         runtime.block_on(delivery).unwrap();
 
-        // Drop our local strong ref and verify the listener is released *immediately* while the
-        // single blocking worker is STILL occupied (the queued closure holds only a `Weak`).
+        // Drop our local strong ref and record whether the listener was released *immediately*
+        // while the single blocking worker is STILL occupied (the queued closure holds only a
+        // `Weak`). Always release and join `blocker` before asserting so a failing assertion never
+        // leaves the runtime hanging on the blocked worker thread.
         let calls = listener.count();
         drop(listener);
-        assert!(
-            weak_sentinel.upgrade().is_none(),
-            "queued blocking closure must not retain a strong listener reference after cancel"
-        );
+        let released_while_blocked = weak_sentinel.upgrade().is_none();
 
-        // Now release the blocking thread so the queued job runs and exits early.
+        // Release the blocking thread so the queued job runs and exits early.
         {
             let mut release = release_blocker.0.lock().unwrap();
             *release = true;
@@ -1269,6 +1268,10 @@ mod tests {
         }
         runtime.block_on(blocker).unwrap();
 
+        assert!(
+            released_while_blocked,
+            "queued blocking closure must not retain a strong listener reference after cancel"
+        );
         assert_eq!(
             calls, 0,
             "cancelled queued callback must not invoke listener"
