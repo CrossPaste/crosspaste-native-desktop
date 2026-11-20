@@ -1,19 +1,8 @@
 name: Windows Prototype
 
 on:
-  pull_request:
-    paths:
-      - "apps/windows/**"
-      - "crates/crosspaste-ffi/**"
-      - "crates/crosspaste-ui-core/**"
-      - ".github/workflows/windows-prototype.yml"
-  push:
-    branches: [main]
-    paths:
-      - "apps/windows/**"
-      - "crates/crosspaste-ffi/**"
-      - "crates/crosspaste-ui-core/**"
-      - ".github/workflows/windows-prototype.yml"
+  # GitHub Windows runners are expensive; verify Windows builds on the local LAN Windows machine
+  # and trigger this workflow manually only when needed.
   workflow_dispatch:
 
 jobs:
