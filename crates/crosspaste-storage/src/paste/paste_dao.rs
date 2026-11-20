@@ -86,6 +86,51 @@ impl PasteSearch {
     }
 }
 
+/// Keyset cursor for stable `(created_at_ms, id)` pagination over [`PasteData`] rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasteCursor {
+    pub created_at_ms: i64,
+    pub id: i64,
+}
+
+impl PasteCursor {
+    pub const fn new(created_at_ms: i64, id: i64) -> Self {
+        Self { created_at_ms, id }
+    }
+
+    pub fn from_paste(paste: &PasteData) -> Self {
+        Self {
+            created_at_ms: paste.create_time,
+            id: paste.id,
+        }
+    }
+}
+
+/// One bounded page of [`PasteData`] results produced by keyset pagination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastePage {
+    pub items: Vec<PasteData>,
+    /// Cursor of the last item in [`Self::items`] when more matching rows exist after this page.
+    pub next_cursor: Option<PasteCursor>,
+}
+
+fn into_page(mut rows: Vec<PasteData>, limit: i64) -> PastePage {
+    let limit_usize = usize::try_from(limit).unwrap_or(0);
+    let has_more = rows.len() > limit_usize;
+    if has_more {
+        rows.truncate(limit_usize);
+    }
+    let next_cursor = if has_more {
+        rows.last().map(PasteCursor::from_paste)
+    } else {
+        None
+    };
+    PastePage {
+        items: rows,
+        next_cursor,
+    }
+}
+
 pub struct SqlPasteDao {
     app_info: AppInfo,
     database: Arc<Database>,
@@ -637,6 +682,34 @@ ORDER BY id DESC LIMIT ?3",
         )
     }
 
+    /// Stable `(created_at_ms, id)` cursor-paginated list of rows not marked deleted, newest first.
+    pub fn get_paste_data_page(&self, limit: i64, after: Option<PasteCursor>) -> Result<PastePage> {
+        if limit <= 0 {
+            return Ok(PastePage {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let fetch_limit = limit.saturating_add(1);
+        let rows = match after {
+            None => self.query_paste_data(
+                "SELECT * FROM PasteDataEntity \
+                 WHERE pasteState != -1 \
+                 ORDER BY createTime DESC, id DESC \
+                 LIMIT ?1",
+                [fetch_limit],
+            )?,
+            Some(cursor) => self.query_paste_data(
+                "SELECT * FROM PasteDataEntity \
+                 WHERE pasteState != -1 AND (createTime, id) < (?1, ?2) \
+                 ORDER BY createTime DESC, id DESC \
+                 LIMIT ?3",
+                params![cursor.created_at_ms, cursor.id, fetch_limit],
+            )?,
+        };
+        Ok(into_page(rows, limit))
+    }
+
     /// Loaded, untagged rows from the last day with the same content, while `exclude_id` is
     /// itself still loaded: when two copies are released at once, the one retired first must
     /// not retire the other.
@@ -1013,8 +1086,36 @@ WHERE id = :id",
 
     /// Kotlin `searchPasteData`. Without search terms the list walks the `createTime` index
     /// (`simpleSearch` / `simpleSearchAsc`); with terms the FTS index drives the query
-    /// (`complexSearch`).
+    /// (`complexSearch`), ordered stably by `(createTime, id)`.
     pub fn search_paste_data(&self, search: &PasteSearch) -> Result<Vec<PasteData>> {
+        self.query_search_rows(search, search.limit, None)
+    }
+
+    /// Stable `(created_at_ms, id)` cursor-paginated variant of [`Self::search_paste_data`].
+    ///
+    /// Both the non-FTS and FTS paths order by `(createTime DESC, id DESC)` when `search.sort` is
+    /// `true`, and `(createTime ASC, id ASC)` when `search.sort` is `false`.
+    pub fn search_paste_data_page(
+        &self,
+        search: &PasteSearch,
+        after: Option<PasteCursor>,
+    ) -> Result<PastePage> {
+        if search.limit <= 0 {
+            return Ok(PastePage {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let rows = self.query_search_rows(search, search.limit.saturating_add(1), after)?;
+        Ok(into_page(rows, search.limit))
+    }
+
+    fn query_search_rows(
+        &self,
+        search: &PasteSearch,
+        limit: i64,
+        after: Option<PasteCursor>,
+    ) -> Result<Vec<PasteData>> {
         // An empty type list skips the type filter. SQLDelight's IN needs a non-empty list,
         // so Kotlin passes a dummy type; so does this.
         let filter_by_paste_type = search.paste_type_list.is_empty();
@@ -1044,7 +1145,7 @@ WHERE id = :id",
                 ":tagId".into(),
                 search.tag.map_or(Value::Null, Value::Integer),
             ),
-            (":number".into(), Value::Integer(search.limit)),
+            (":number".into(), Value::Integer(limit)),
         ];
         params.extend(
             type_names
@@ -1053,23 +1154,36 @@ WHERE id = :id",
                 .map(|(name, code)| (name, Value::from(code))),
         );
 
+        let direction = if search.sort { "DESC" } else { "ASC" };
+        let cursor_clause = if let Some(cursor) = after {
+            let op = if search.sort { "<" } else { ">" };
+            params.push((
+                ":cursorCreateTime".into(),
+                Value::Integer(cursor.created_at_ms),
+            ));
+            params.push((":cursorId".into(), Value::Integer(cursor.id)));
+            format!(
+                "(PasteDataEntity.createTime, PasteDataEntity.id) {op} (:cursorCreateTime, :cursorId) AND\n    "
+            )
+        } else {
+            String::new()
+        };
+
         let sql = if search.search_terms.is_empty() {
             tracing::info!("Creating paste simpleSearch");
-            // Two fixed-direction queries, so the list can use its createTime index.
-            let direction = if search.sort { "DESC" } else { "ASC" };
+            // Two fixed-direction queries, so the list can use its (createTime, id) index.
             format!(
                 "SELECT * FROM PasteDataEntity
 WHERE
     pasteState != -1 AND
-    {filters}
-ORDER BY createTime {direction}, id {direction}
+    {cursor_clause}{filters}
+ORDER BY PasteDataEntity.createTime {direction}, PasteDataEntity.id {direction}
 LIMIT :number"
             )
         } else {
             let search_query = paste_search_fts_query(&search.search_terms);
             tracing::info!("Creating paste query: {search_query}");
             params.push((":searchQuery".into(), Value::Text(search_query)));
-            params.push((":sort".into(), Value::from(search.sort)));
             format!(
                 "SELECT PasteDataEntity.*
 FROM PasteDataEntity
@@ -1077,8 +1191,8 @@ JOIN PasteDataEntityFts ON PasteDataEntity.id = PasteDataEntityFts.rowid
 WHERE
     pasteState != -1 AND
     PasteDataEntityFts MATCH (:searchQuery) AND
-    {filters}
-ORDER BY CASE WHEN :sort THEN createTime ELSE -createTime END DESC
+    {cursor_clause}{filters}
+ORDER BY PasteDataEntity.createTime {direction}, PasteDataEntity.id {direction}
 LIMIT :number"
             )
         };
@@ -2598,5 +2712,270 @@ mod tests {
 
         assert!(!file.exists());
         assert!(!file.parent().unwrap().exists());
+    }
+
+    // --- Stable (created_at_ms, id) cursor pagination & FTS tie-breaker ---
+
+    fn insert_text_at(f: &Fixture, text: &str, create_time: i64, local: bool) -> i64 {
+        let mut paste = text_paste(text);
+        paste.create_time = create_time;
+        if !local {
+            paste.app_instance_id = "peer-device".into();
+            paste.remote = true;
+        }
+        f.insert(paste)
+    }
+
+    fn collect_list_pages(dao: &SqlPasteDao, page_size: i64) -> Vec<i64> {
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = dao.get_paste_data_page(page_size, cursor).unwrap();
+            assert!(page.items.len() <= page_size as usize);
+            for item in &page.items {
+                collected.push(item.id);
+            }
+            match page.next_cursor {
+                Some(next) => {
+                    assert_eq!(
+                        next,
+                        PasteCursor::from_paste(page.items.last().unwrap()),
+                        "next_cursor must match the last item of the page"
+                    );
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        collected
+    }
+
+    fn collect_search_pages(dao: &SqlPasteDao, base: &PasteSearch, page_size: i64) -> Vec<i64> {
+        let mut collected = Vec::new();
+        let mut cursor = None;
+        let query = PasteSearch {
+            limit: page_size,
+            ..base.clone()
+        };
+        loop {
+            let page = dao.search_paste_data_page(&query, cursor).unwrap();
+            assert!(page.items.len() <= page_size as usize);
+            for item in &page.items {
+                collected.push(item.id);
+            }
+            match page.next_cursor {
+                Some(next) => {
+                    assert_eq!(
+                        next,
+                        PasteCursor::from_paste(page.items.last().unwrap()),
+                        "next_cursor must match the last item of the page"
+                    );
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        collected
+    }
+
+    #[test]
+    fn list_page_breaks_same_timestamp_ties_and_paginates_without_gaps_or_duplicates() {
+        let f = fixture();
+        let a1 = insert_text_at(&f, "t1000 a", 1_000, true);
+        let a2 = insert_text_at(&f, "t1000 b", 1_000, true);
+        let a3 = insert_text_at(&f, "t1000 c", 1_000, true);
+        let a4 = insert_text_at(&f, "t1000 d", 1_000, true);
+        let b1 = insert_text_at(&f, "t2000 a", 2_000, true);
+        let b2 = insert_text_at(&f, "t2000 b", 2_000, true);
+        let b3 = insert_text_at(&f, "t2000 c", 2_000, true);
+        let c1 = insert_text_at(&f, "t3000 a", 3_000, true);
+        let c2 = insert_text_at(&f, "t3000 b", 3_000, true);
+        let deleted = insert_text_at(&f, "deleted", 2_000, true);
+        f.dao.mark_delete_paste_data(deleted).unwrap();
+
+        let expected = vec![c2, c1, b3, b2, b1, a4, a3, a2, a1];
+        let full_ids: Vec<i64> = f
+            .dao
+            .get_paste_data_list(i64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(full_ids, expected);
+
+        for page_size in [1, 2, 3, 4, 9, 20] {
+            let paged = collect_list_pages(&f.dao, page_size);
+            assert_eq!(paged, expected, "page_size={page_size}");
+            let unique: HashSet<i64> = paged.iter().copied().collect();
+            assert_eq!(unique.len(), expected.len(), "no duplicates");
+        }
+
+        // Exact multiple (9 rows, page_size=3): 3rd page must have next_cursor == None.
+        let p1 = f.dao.get_paste_data_page(3, None).unwrap();
+        let p2 = f.dao.get_paste_data_page(3, p1.next_cursor).unwrap();
+        let p3 = f.dao.get_paste_data_page(3, p2.next_cursor).unwrap();
+        assert_eq!(p3.items.len(), 3);
+        assert_eq!(p3.next_cursor, None);
+
+        // Non-positive limit returns an empty page without error.
+        for limit in [0, -1] {
+            let empty = f.dao.get_paste_data_page(limit, None).unwrap();
+            assert!(empty.items.is_empty());
+            assert_eq!(empty.next_cursor, None);
+        }
+    }
+
+    #[test]
+    fn fts_search_breaks_same_timestamp_ties_by_id_in_both_directions() {
+        let f = fixture();
+        let id1 = insert_text_at(&f, "cursor alpha one", 5_000, true);
+        let id2 = insert_text_at(&f, "cursor alpha two", 5_000, true);
+        let id3 = insert_text_at(&f, "cursor alpha three", 5_000, true);
+        let id4 = insert_text_at(&f, "cursor alpha four", 5_000, true);
+        let deleted = insert_text_at(&f, "cursor alpha deleted", 5_000, true);
+        f.dao.mark_delete_paste_data(deleted).unwrap();
+        insert_text_at(&f, "unrelated beta", 5_000, true);
+
+        let desc: Vec<i64> = f
+            .dao
+            .search_paste_data(&PasteSearch {
+                limit: 10,
+                ..terms(&["cursor", "alpha"])
+            })
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(desc, vec![id4, id3, id2, id1]);
+
+        let asc: Vec<i64> = f
+            .dao
+            .search_paste_data(&PasteSearch {
+                sort: false,
+                limit: 10,
+                ..terms(&["cursor", "alpha"])
+            })
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(asc, vec![id1, id2, id3, id4]);
+    }
+
+    #[test]
+    fn search_page_paginates_simple_and_fts_in_both_directions_with_filters() {
+        let f = fixture();
+        let tag = f.tags.create_paste_tag("pinned", 0x00AAFF).unwrap();
+
+        let l1 = insert_text_at(&f, "needle local one", 1_000, true);
+        let l2 = insert_text_at(&f, "needle local two", 1_000, true);
+        let r1 = insert_text_at(&f, "needle remote one", 1_000, false);
+        let l3 = insert_text_at(&f, "needle local three", 2_000, true);
+        let l4 = insert_text_at(&f, "needle local four", 2_000, true);
+        let r2 = insert_text_at(&f, "needle remote two", 2_000, false);
+        let l5 = insert_text_at(&f, "other local five", 3_000, true);
+        for id in [l1, l2, l4, r1] {
+            f.tags.switch_pin_paste_tag(id, tag).unwrap();
+        }
+        let _ = (l3, r2, l5);
+
+        let cases = [
+            PasteSearch::new(Vec::new(), i64::MAX),
+            PasteSearch {
+                sort: false,
+                ..PasteSearch::new(Vec::new(), i64::MAX)
+            },
+            PasteSearch {
+                local: Some(true),
+                tag: Some(tag),
+                ..PasteSearch::new(Vec::new(), i64::MAX)
+            },
+            PasteSearch {
+                limit: i64::MAX,
+                ..terms(&["needle"])
+            },
+            PasteSearch {
+                sort: false,
+                limit: i64::MAX,
+                ..terms(&["needle"])
+            },
+            PasteSearch {
+                local: Some(true),
+                paste_type_list: vec![PasteType::TEXT.code],
+                tag: Some(tag),
+                limit: i64::MAX,
+                ..terms(&["needle"])
+            },
+            PasteSearch {
+                local: Some(true),
+                paste_type_list: vec![PasteType::TEXT.code],
+                tag: Some(tag),
+                sort: false,
+                limit: i64::MAX,
+                ..terms(&["needle"])
+            },
+        ];
+
+        for (case_idx, base) in cases.iter().enumerate() {
+            let expected: Vec<i64> = f
+                .dao
+                .search_paste_data(base)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            assert!(!expected.is_empty(), "case {case_idx} should match rows");
+            for page_size in [1, 2, 3, 10] {
+                let paged = collect_search_pages(&f.dao, base, page_size);
+                assert_eq!(
+                    paged, expected,
+                    "case={case_idx} page_size={page_size} sort={}",
+                    base.sort
+                );
+                let unique: HashSet<i64> = paged.iter().copied().collect();
+                assert_eq!(unique.len(), expected.len());
+            }
+        }
+
+        // Verify local+tag+FTS DESC explicitly breaks the (1000, l2) vs (1000, l1) tie.
+        assert_eq!(collect_search_pages(&f.dao, &cases[5], 1), vec![l4, l2, l1]);
+        assert_eq!(collect_search_pages(&f.dao, &cases[6], 1), vec![l1, l2, l4]);
+
+        let empty = f
+            .dao
+            .search_paste_data_page(
+                &PasteSearch {
+                    limit: 0,
+                    ..terms(&["needle"])
+                },
+                None,
+            )
+            .unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.next_cursor, None);
+    }
+
+    #[test]
+    fn cursor_list_query_uses_active_create_time_index() {
+        let f = fixture();
+        let conn = f.database.connection();
+        let plan: String = conn
+            .query_row(
+                "EXPLAIN QUERY PLAN \
+                 SELECT * FROM PasteDataEntity \
+                 WHERE pasteState != -1 AND (createTime, id) < (?1, ?2) \
+                 ORDER BY createTime DESC, id DESC LIMIT ?3",
+                params![10_000_i64, 50_i64, 21_i64],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("IdxPasteDataActiveCreateTime"),
+            "expected IdxPasteDataActiveCreateTime in plan: {plan}"
+        );
+        assert!(
+            !plan.contains("TEMP B-TREE"),
+            "cursor list query should not require a temp B-tree sort: {plan}"
+        );
     }
 }

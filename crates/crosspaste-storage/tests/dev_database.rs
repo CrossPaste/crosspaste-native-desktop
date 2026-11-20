@@ -7,13 +7,14 @@
 //! 3. With the same `CROSSPASTE_DEV_DB` and `CROSSPASTE_DEV_DB_CHECK_OUT`, run
 //!    `cargo test -p crosspaste-storage --test dev_database -- --ignored --nocapture`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::search_content::{create_search_content, create_search_terms};
-use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
+use crosspaste_core::paste::{PasteCollection, PasteItem, PasteType, reader};
 use crosspaste_storage::Database;
-use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::paste::{PasteCursor, PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde_json::{Value, json};
@@ -287,4 +288,176 @@ fn sync_runtime_infos_read_back_on_the_dev_database() {
         );
     }
     println!("sync runtime infos: {} devices read back", devices.len());
+}
+
+/// Verifies that `(created_at_ms, id)` cursor pagination on both list and search (simple + FTS,
+/// DESC + ASC) matches full queries with zero gaps, zero duplicates, and strict monotonic order
+/// on a local copy of a real database. Needs only `CROSSPASTE_DEV_DB`.
+#[test]
+#[ignore = "needs a local copy of a real database"]
+fn cursor_pagination_matches_full_queries_on_the_dev_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crosspaste.db");
+    copy_database(&env("CROSSPASTE_DEV_DB"), &path);
+    let database = Arc::new(Database::open(&path).unwrap());
+
+    // Pick a real appInstanceId present in the dev database so `local: Some(true/false)` exercises
+    // both branches cleanly.
+    let app_instance_id: String = database
+        .connection()
+        .query_row(
+            "SELECT appInstanceId FROM PasteDataEntity WHERE pasteState != -1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let app_info = AppInfo {
+        app_instance_id,
+        app_version: "1.0.0".into(),
+        app_revision: "Unknown".into(),
+        user_name: "user".into(),
+        pairing_version: None,
+    };
+    let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
+    let dao = SqlPasteDao::new(app_info, database.clone(), storage);
+
+    // 1. Full list pagination across multiple page sizes.
+    let full_list: Vec<(i64, i64)> = dao
+        .get_paste_data_list(i64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.create_time, p.id))
+        .collect();
+    assert!(!full_list.is_empty(), "the dev database has no active rows");
+    for window in full_list.windows(2) {
+        assert!(
+            window[0] > window[1],
+            "list must be strictly descending by (create_time, id): {:?} vs {:?}",
+            window[0],
+            window[1]
+        );
+    }
+
+    for page_size in [1, 7, 50, 200] {
+        let mut paged = Vec::new();
+        let mut cursor: Option<PasteCursor> = None;
+        loop {
+            let page = dao.get_paste_data_page(page_size, cursor).unwrap();
+            assert!(page.items.len() <= page_size as usize);
+            paged.extend(page.items.iter().map(|p| (p.create_time, p.id)));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(paged, full_list, "list page_size={page_size}");
+        let unique_ids: HashSet<i64> = paged.iter().map(|&(_, id)| id).collect();
+        assert_eq!(unique_ids.len(), full_list.len());
+    }
+
+    // 2. Sample real FTS search terms from the dev database.
+    let sample_terms: Vec<String> = {
+        let conn = database.connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pasteSearchContent FROM PasteDataEntity \
+                 WHERE pasteState != -1 AND pasteSearchContent != '' \
+                 ORDER BY createTime DESC, id DESC LIMIT 200",
+            )
+            .unwrap();
+        let contents: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut picked = Vec::new();
+        for content in contents {
+            for token in content.split_whitespace() {
+                if token.len() >= 3
+                    && token.is_ascii()
+                    && token.chars().all(|c| c.is_ascii_alphanumeric())
+                    && !picked.contains(&token.to_string())
+                {
+                    picked.push(token.to_string());
+                    break;
+                }
+            }
+            if picked.len() >= 5 {
+                break;
+            }
+        }
+        picked
+    };
+    assert!(
+        !sample_terms.is_empty(),
+        "expected at least one ASCII search term in the dev database"
+    );
+
+    let mut search_cases = vec![
+        PasteSearch::new(Vec::new(), i64::MAX),
+        PasteSearch {
+            sort: false,
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        },
+        PasteSearch {
+            local: Some(true),
+            paste_type_list: vec![PasteType::TEXT.code],
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        },
+    ];
+    for term in &sample_terms {
+        search_cases.push(PasteSearch::new(vec![term.clone()], i64::MAX));
+        search_cases.push(PasteSearch {
+            sort: false,
+            ..PasteSearch::new(vec![term.clone()], i64::MAX)
+        });
+    }
+
+    for (idx, base) in search_cases.iter().enumerate() {
+        let expected: Vec<(i64, i64)> = dao
+            .search_paste_data(base)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.create_time, p.id))
+            .collect();
+        for window in expected.windows(2) {
+            if base.sort {
+                assert!(window[0] > window[1], "case {idx} DESC order violated");
+            } else {
+                assert!(window[0] < window[1], "case {idx} ASC order violated");
+            }
+        }
+
+        for page_size in [1, 7, 50] {
+            let query = PasteSearch {
+                limit: page_size,
+                ..base.clone()
+            };
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = dao.search_paste_data_page(&query, cursor).unwrap();
+                assert!(page.items.len() <= page_size as usize);
+                paged.extend(page.items.iter().map(|p| (p.create_time, p.id)));
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                paged, expected,
+                "search case {idx} (terms={:?}, sort={}) page_size={page_size}",
+                base.search_terms, base.sort
+            );
+            let unique_ids: HashSet<i64> = paged.iter().map(|&(_, id)| id).collect();
+            assert_eq!(unique_ids.len(), expected.len());
+        }
+    }
+
+    println!(
+        "cursor pagination verified on dev database: {} total active rows, {} FTS terms ({:?})",
+        full_list.len(),
+        sample_terms.len(),
+        sample_terms
+    );
 }
