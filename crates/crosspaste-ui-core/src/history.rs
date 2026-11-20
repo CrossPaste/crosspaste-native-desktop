@@ -75,6 +75,12 @@ struct AcceptedQuery {
     query: HistoryQuery,
 }
 
+#[derive(Clone)]
+struct PublishedSnapshot {
+    request_id: u64,
+    snapshot: HistorySnapshot,
+}
+
 struct SubscriptionCoord {
     latest_generation: u64,
     latest_request_id: u64,
@@ -84,10 +90,11 @@ struct SubscriptionCoord {
 
 struct SubscriptionState {
     cancelled: AtomicBool,
+    latest_request_id: AtomicU64,
     cancel_tx: watch::Sender<bool>,
     host_cancel_rx: watch::Receiver<bool>,
     query_tx: watch::Sender<AcceptedQuery>,
-    snapshot_tx: watch::Sender<Option<HistorySnapshot>>,
+    snapshot_tx: watch::Sender<Option<PublishedSnapshot>>,
     coord: Mutex<SubscriptionCoord>,
 }
 
@@ -102,6 +109,7 @@ impl SubscriptionState {
         let (snapshot_tx, _) = watch::channel(None);
         Self {
             cancelled: AtomicBool::new(false),
+            latest_request_id: AtomicU64::new(1),
             cancel_tx,
             host_cancel_rx,
             query_tx,
@@ -117,6 +125,10 @@ impl SubscriptionState {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || *self.host_cancel_rx.borrow()
+    }
+
+    fn is_current_request(&self, request_id: u64) -> bool {
+        self.latest_request_id.load(Ordering::Acquire) == request_id
     }
 
     fn cancel(&self) {
@@ -141,6 +153,8 @@ impl SubscriptionState {
         }
         coord.latest_generation = query.generation;
         coord.latest_request_id = coord.latest_request_id.saturating_add(1);
+        self.latest_request_id
+            .store(coord.latest_request_id, Ordering::Release);
         let accepted = AcceptedQuery {
             request_id: coord.latest_request_id,
             query,
@@ -172,7 +186,10 @@ impl SubscriptionState {
             next_cursor: page.next_cursor,
             has_more,
         };
-        let _ = self.snapshot_tx.send_replace(Some(snapshot));
+        let _ = self.snapshot_tx.send_replace(Some(PublishedSnapshot {
+            request_id,
+            snapshot,
+        }));
         true
     }
 }
@@ -489,7 +506,7 @@ fn spawn_query_task(
 async fn run_delivery(
     state: Arc<SubscriptionState>,
     listener: Arc<dyn HistoryListener>,
-    mut snapshot_rx: watch::Receiver<Option<HistorySnapshot>>,
+    mut snapshot_rx: watch::Receiver<Option<PublishedSnapshot>>,
     mut host_cancel_rx: watch::Receiver<bool>,
 ) {
     let mut cancel_rx = state.cancel_tx.subscribe();
@@ -501,7 +518,7 @@ async fn run_delivery(
 
         // Consume any snapshot already present in `snapshot_rx` on startup or after an earlier
         // callback completed, otherwise wait for the next watch change or cancellation.
-        let next_snapshot = if snapshot_rx.has_changed().unwrap_or(false) {
+        let next_published = if snapshot_rx.has_changed().unwrap_or(false) {
             snapshot_rx.borrow_and_update().clone()
         } else {
             tokio::select! {
@@ -530,19 +547,29 @@ async fn run_delivery(
         if state.is_cancelled() {
             break;
         }
-        let Some(snapshot) = next_snapshot else {
+        let Some(published) = next_published else {
             continue;
         };
+        if !state.is_current_request(published.request_id) {
+            continue;
+        }
 
+        // Keep the strong `listener` reference only in `run_delivery` and pass a `Weak` to the
+        // blocking job. If cancellation arrives while the job is queued behind a busy blocking
+        // pool, `run_delivery` exits and drops `listener` immediately without waiting for a
+        // blocking worker to become free.
         let state_for_call = state.clone();
-        let listener_for_call = listener.clone();
+        let weak_listener = Arc::downgrade(&listener);
         let mut call_handle = tokio::task::spawn_blocking(move || {
-            // Recheck cancellation inside the blocking job so a job queued behind a saturated
-            // blocking pool cannot start calling a closed view's listener after `cancel()`.
-            if state_for_call.is_cancelled() {
+            if state_for_call.is_cancelled()
+                || !state_for_call.is_current_request(published.request_id)
+            {
                 return;
             }
-            listener_for_call.on_snapshot(snapshot);
+            let Some(listener_for_call) = weak_listener.upgrade() else {
+                return;
+            };
+            listener_for_call.on_snapshot(published.snapshot);
         });
 
         tokio::select! {
@@ -1225,6 +1252,15 @@ mod tests {
         state.cancel();
         runtime.block_on(delivery).unwrap();
 
+        // Drop our local strong ref and verify the listener is released *immediately* while the
+        // single blocking worker is STILL occupied (the queued closure holds only a `Weak`).
+        let calls = listener.count();
+        drop(listener);
+        assert!(
+            weak_sentinel.upgrade().is_none(),
+            "queued blocking closure must not retain a strong listener reference after cancel"
+        );
+
         // Now release the blocking thread so the queued job runs and exits early.
         {
             let mut release = release_blocker.0.lock().unwrap();
@@ -1233,19 +1269,110 @@ mod tests {
         }
         runtime.block_on(blocker).unwrap();
 
-        // Drop our local strong ref and verify the queued job released its listener clone without
-        // invoking `on_snapshot`.
-        let calls = listener.count();
-        drop(listener);
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while weak_sentinel.upgrade().is_some() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert_eq!(
             calls, 0,
             "cancelled queued callback must not invoke listener"
         );
+    }
+
+    /// Regression for P2: if snapshot A is published before delivery starts (or while queued) and
+    /// the query is replaced by query B with the same generation, delivery must skip superseded A
+    /// and deliver only B.
+    #[test]
+    fn superseded_snapshot_in_watch_is_skipped_after_same_generation_replacement() {
+        let (_host_tx, host_rx) = watch::channel(false);
+        let state = Arc::new(SubscriptionState::new(
+            HistoryQuery {
+                generation: 5,
+                search_text: "alpha".into(),
+                ..Default::default()
+            },
+            host_rx.clone(),
+        ));
+        let snapshot_rx = state.snapshot_tx.subscribe();
+
+        // Publish snapshot A (request_id = 1, generation = 5) before delivery starts.
+        assert!(state.try_publish(
+            1,
+            5,
+            HistoryPageResult {
+                items: vec![PasteCardViewModel {
+                    id: 1,
+                    created_at_ms: 100,
+                    kind: crate::model::PasteKind::Text,
+                    preview: "alpha".into(),
+                    title: None,
+                    source_app: None,
+                    source_icon_path: None,
+                    thumbnail_path: None,
+                    color_argb: None,
+                    file_count: None,
+                    size_bytes: 5,
+                    favorite: false,
+                    is_remote: false,
+                    is_loading: false,
+                }],
+                next_cursor: None,
+            }
+        ));
+
+        // Replace with query B using the SAME generation (5) -> advances request_id to 2.
+        state.set_query(HistoryQuery {
+            generation: 5,
+            search_text: "beta".into(),
+            ..Default::default()
+        });
+
+        // Start delivery BEFORE B publishes: A must be skipped, not delivered.
+        let runtime = Runtime::new().unwrap();
+        let listener = Arc::new(RecordingListener::new(Duration::ZERO, None));
+        let delivery = runtime.spawn(run_delivery(
+            state.clone(),
+            listener.clone(),
+            snapshot_rx,
+            host_rx,
+        ));
+
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(
+            listener.count(),
+            0,
+            "superseded snapshot A must not be delivered after query B was accepted"
+        );
+
+        // Now publish snapshot B (request_id = 2, generation = 5) and verify only B arrives.
+        assert!(state.try_publish(
+            2,
+            5,
+            HistoryPageResult {
+                items: vec![PasteCardViewModel {
+                    id: 2,
+                    created_at_ms: 200,
+                    kind: crate::model::PasteKind::Text,
+                    preview: "beta".into(),
+                    title: None,
+                    source_app: None,
+                    source_icon_path: None,
+                    thumbnail_path: None,
+                    color_argb: None,
+                    file_count: None,
+                    size_bytes: 4,
+                    favorite: false,
+                    is_remote: false,
+                    is_loading: false,
+                }],
+                next_cursor: None,
+            }
+        ));
+
+        let snaps = listener.wait_until(Duration::from_secs(3), |s| !s.is_empty());
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].query_generation, 5);
+        assert_eq!(snaps[0].items.len(), 1);
+        assert_eq!(snaps[0].items[0].preview, "beta");
+
+        state.cancel();
+        runtime.block_on(delivery).unwrap();
     }
 
     /// Regression for P3: a retained `SubscriptionHandle` must report `is_cancelled() == true`
