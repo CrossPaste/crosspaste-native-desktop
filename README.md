@@ -34,8 +34,8 @@ See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress, and `docs/rewr
 
 ## Direction
 
-- Rust core (sync protocol, encryption, pairing, storage, discovery, clipboard services, shared presentation state & Fluent `.ftl` i18n)
-- Native per-platform UI shells (SwiftUI + AppKit on macOS and C# + WinUI 3 .NET NativeAOT on Windows via UniFFI; GTK4 via `gtk4-rs` directly on Linux) calling only the shared `crosspaste-ui-core` presentation layer
+- Shared Rust services and a presentation API for queries, commands, and desktop localization
+- Native UI shells over `crosspaste-ui-core`. SwiftUI + AppKit on macOS and C# + WinUI 3 on Windows use a thin FFI bridge. GTK4 on Linux uses the Rust API directly.
 - Thin per-platform layers calling system APIs directly (objc2 / windows-rs / x11rb + Wayland)
 - Wire-compatible with the existing desktop, mobile, and browser extension clients — the network protocol does not change
 

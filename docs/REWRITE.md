@@ -35,23 +35,23 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 
 | Layer | Crate / choice |
 |---|---|
-| Application core, headless/CLI binary (`crosspaste`), service wiring | `crosspaste-app` |
-| Shared presentation layer (scoped reactive stores, view models, commands, Fluent `.ftl` i18n) | `crosspaste-ui-core` |
-| Thin FFI bridge for Swift and C# native UI shells | `crosspaste-ffi` (UniFFI) |
+| Application lifecycle and service wiring, with a headless/CLI binary (`crosspaste`) | `crosspaste-app` |
+| Shared queries, commands, observable snapshots, and desktop Fluent localization | `crosspaste-ui-core` |
+| Thin FFI bridge for macOS and Windows | `crosspaste-ffi` (UniFFI for Swift, C# binding subject to prototype) |
 | Protocol objects, paste model, codecs | `crosspaste-core` |
 | Crypto (identity keys, message cipher, peer authentication) | `crosspaste-crypto` |
 | Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage: the legacy schema, migrations, DAOs | `crosspaste-storage` (rusqlite, bundled SQLite with FTS5) |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
-| UI | Native per-platform shells over `crosspaste-ui-core`: **SwiftUI + AppKit** (macOS, via `crosspaste-ffi`), **C# + WinUI 3 (.NET NativeAOT)** (Windows, via `crosspaste-ffi`), **GTK4 (`gtk4-rs`)** (Linux, direct crate dep in a separate workspace); HTML editing in an on-demand native WebView (`WKWebView` / `WebView2` / `WebKitGTK`) |
-| OS integration (keychain, DPAPI, later clipboard, tray, hotkeys) | `crosspaste-platform` |
+| UI | **SwiftUI + AppKit** (macOS), **C# + WinUI 3** (Windows, NativeAOT pending validation), **GTK4 (`gtk4-rs`)** (Linux, direct Rust API). HTML editing uses an on-demand platform WebView. |
+| OS service adapters (keychain, DPAPI, clipboard) | `crosspaste-platform` |
 | Platform | security-framework (Keychain), objc2 (other macOS APIs), windows-rs (Windows), x11rb + Wayland (Linux) |
 
 ## Documents
 
 | Document | Contents |
 |---|---|
-| [Native UI architecture](rewrite/ui-architecture.md) | Shared presentation layer (`crosspaste-ui-core`), FFI bridge (`crosspaste-ffi`), scoped reactive stores, Fluent `.ftl` i18n, and Linux `gtk4-rs` guardrails. |
+| [Native UI architecture](rewrite/ui-architecture.md) | Process lifecycle, shared presentation API, platform integration, and Phase 7 verification. |
 | [Kotlin → Rust map](rewrite/port-map/README.md) | Every ported Kotlin file or area, its Rust counterpart, and its status. Update it when porting a type. |
 | [Golden fixtures](rewrite/golden-fixtures.md) | The Kotlin-generated fixtures that gate every wire and storage format, and how to regenerate them. |
 | [Known, intentional divergences](rewrite/divergences/README.md) | Every deliberate behavior difference from Kotlin, split by area. |
