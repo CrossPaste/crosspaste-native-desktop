@@ -4,11 +4,11 @@ CrossPaste uses SwiftUI and AppKit on macOS, C# and WinUI 3 on Windows, and GTK4
 
 ## Layers
 
-| Shell | Access to `crosspaste-ui-core` | On-demand HTML editor |
+| Shell | Access to `crosspaste-ui-core` | Rich-text editor |
 |---|---|---|
-| `apps/macos` (SwiftUI + AppKit) | `crosspaste-ffi` with UniFFI Swift bindings | WKWebView |
-| `apps/windows` (C# + WinUI 3) | `crosspaste-ffi` with a pinned C# binding generator, subject to the Windows prototype | WebView2 |
-| `apps/linux` (GTK4 via `gtk4-rs`) | Direct Rust dependency | WebKitGTK |
+| `apps/macos` (SwiftUI + AppKit) | `crosspaste-ffi` with UniFFI Swift bindings | `NSTextView` |
+| `apps/windows` (C# + WinUI 3) | `crosspaste-ffi` with a pinned C# binding generator, subject to the Windows prototype | `RichEditBox` |
+| `apps/linux` (GTK4 via `gtk4-rs`) | Direct Rust dependency | `GtkTextView` |
 
 ```text
 Swift / C# shells -> crosspaste-ffi --+
@@ -45,7 +45,7 @@ Keep clipboard history, device and pairing state, settings, and transfer progres
 
 ## Linux Build and Dependency Boundary
 
-Add `apps/linux` to the root Cargo workspace and keep `crates/*` as the default members. Root core builds, tests, and cross-target lints can run without GTK or WebKitGTK system packages. The Linux UI job installs the required system packages and builds, lints, and tests the shell explicitly. Commands that select the entire workspace also select the GTK shell.
+Add `apps/linux` to the root Cargo workspace and keep `crates/*` as the default members. Root core builds, tests, and cross-target lints can run without GTK system packages. The Linux UI job installs the required system packages and builds, lints, and tests the shell explicitly. Commands that select the entire workspace also select the GTK shell.
 
 Check the Linux shell's declared dependencies with Cargo metadata in CI. Its only direct CrossPaste crate dependency is `crosspaste-ui-core`, whose public API exposes presentation types. GTK uses the same query, command, and subscription contract as the other shells.
 
@@ -63,16 +63,17 @@ Rust owns the relative-time thresholds and formatting, using Kotlin's `DateUtils
 | Instance lock, PID file, and service lifecycle | `crosspaste-app` |
 | Persisted settings, including shortcut preferences | Rust services through `crosspaste-ui-core` |
 | Shortcut registration for the panel, tray, windows, focus, input, drag and drop, and permission UI | Native shell |
-| HTML editor host and platform WebView integration | Native shell, using a common editing and content-safety contract |
+| HTML sanitization and `RichTextDocument` conversion | `crosspaste-ui-core` |
+| Native rich-text editor (`NSTextView`, `RichEditBox`, `GtkTextView`) | Native shell, mapped to `RichTextDocument` |
 
 - **macOS.** Create the panel in AppKit with the public non-activating style at initialization. Verify keyboard focus, IME composition, and focus restoration before automatic paste. With Accessibility permission unavailable, offer copy to clipboard and let the user paste manually. The app bundle declares `NSLocalNetworkUsageDescription` and its Bonjour services.
-- **Windows.** Prototype a Release WinUI 3 build with a pinned Windows App SDK and matching Rust/C# binding tools. Verify loading the Rust DLL, async commands, callback delivery and cancellation, panel focus, and on-demand WebView2 on a clean target machine. Publish and test a NativeAOT build before committing to that deployment mode. If AOT blocks the chosen bindings, regular .NET can ship the same WinUI shell. Use a thin C ABI if the C# generator cannot support the required interop contract.
+- **Windows.** Prototype a Release WinUI 3 build with a pinned Windows App SDK and matching Rust/C# binding tools. Verify loading the Rust DLL, async commands, callback delivery and cancellation, and panel focus on a clean target machine. Publish and test a NativeAOT build before committing to that deployment mode. If AOT blocks the chosen bindings, regular .NET can ship the same WinUI shell. Use a thin C ABI if the C# generator cannot support the required interop contract.
 - **Linux.** Start by validating X11, GNOME on Wayland, and KDE Plasma on Wayland separately. Probe shortcut support, background clipboard capture, tray availability, window placement, and paste back to the previous application. Layer shell is available only on supporting compositors and is unavailable on GNOME Wayland and X11. Where the session lacks an integration, use a normal GTK window, an app launcher entry when needed, and copy with manual paste where automatic paste is unavailable. Surface any unavailable capture capability.
-- **HTML editing.** Create the WebView when the editor opens. Load a trusted editor page and import sanitized clipboard HTML as content. Block external navigation and automatic remote resource loads. Limit native messages to the trusted editor page and the operations needed to load and save an edit. Verify cross-platform malicious HTML samples (scripts do not execute and remote resources are not fetched automatically), check HTML round trips against representative Kotlin content, and record deliberate behavior differences.
+- **Rich-text HTML editing.** No WebView is required. `crosspaste-ui-core` owns HTML sanitization (aligned with Kotlin's `HtmlUtils.sanitizeForRichText`), parses sanitized HTML into a lightweight `RichTextDocument` (text plus style spans such as bold, italic, underline, strikethrough, and foreground/background colors), and serializes edits back to HTML. Each shell maps `RichTextDocument` directly to its native rich-text control (`NSTextView` via `NSMutableAttributedString` without calling WebKit-backed `NSAttributedString(html:)`, WinUI `RichEditBox`, or `GtkTextView` with `GtkTextBuffer`/`GtkTextTag`), eliminating WebView child processes, script execution, external navigation, and automatic remote resource loads. Verify sanitization with malicious HTML samples, check HTML round trips against representative Kotlin content, and record deliberate behavior differences.
 
 ## Phase 7 Rollout and Acceptance
 
 1. **Start with a macOS vertical slice.** Reuse the Rust lifecycle and expose only the queries and commands needed to open a history panel, search, select, and paste. On a real Mac, verify IME, focus restoration, permission fallback, and quit/relaunch. Exercise a late query result and a burst of captures while the window is open.
 2. **Run the Windows and Linux prototypes during the first slice.** Use the Windows binding and packaging check and the Linux session checks above to settle build choices and supported behaviors before expanding the shared API.
-3. **Complete the first-release desktop flows.** Port history/detail, pairing and sync visibility, settings and desktop localization, tray and login behavior, and the on-demand editor. Add the Kotlin mapping as each area is ported. On each supported platform verify the built app against a copy of Kotlin data, including search, paste, pairing, and native keyboard operation. Verify macOS locally per repository policy.
-4. **Record comparable measurements.** Use Release builds and the same workload for the baseline and the native shell. Record installed size, cold startup, idle and panel-open memory, editor open/close memory including child processes, and list/search latency on a representative history database. Use the results to set per-platform targets and to decide whether list updates require further optimization.
+3. **Complete the first-release desktop flows.** Port history/detail, pairing and sync visibility, settings and desktop localization, tray and login behavior, and the native rich-text editor. Add the Kotlin mapping as each area is ported. On each supported platform verify the built app against a copy of Kotlin data, including search, paste, pairing, and native keyboard operation. Verify macOS locally per repository policy.
+4. **Record comparable measurements.** Use Release builds and the same workload for the baseline and the native shell. Record installed size, cold startup, idle and panel-open memory, editor open/close memory, and list/search latency on a representative history database. Use the results to set per-platform targets and to decide whether list updates require further optimization.
