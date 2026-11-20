@@ -40,7 +40,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<SendFile
 }
 
 pub async fn run(bootstrap: Bootstrap, command: SendFile) -> ExitCode {
-    let Some(app) = crate::app_module(bootstrap) else {
+    let Some(app) = crate::app_module::open_with_logging(bootstrap) else {
         return ExitCode::FAILURE;
     };
     match app.send_file_paste(command.paste_id, &command.peer).await {

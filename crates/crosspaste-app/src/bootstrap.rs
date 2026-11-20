@@ -80,13 +80,21 @@ pub struct SingleInstanceBootstrap {
 }
 
 impl SingleInstanceBootstrap {
+    #[cfg(test)]
+    pub(crate) fn from_parts(bootstrap: Bootstrap, app_lock: AppLock, first_launch: bool) -> Self {
+        Self {
+            bootstrap,
+            app_lock,
+            first_launch,
+        }
+    }
+
     /// Consumes this guard into `(bootstrap, app_lock)`. Keep `app_lock` alive until after
     /// `AppModule::shutdown` and dropping the database.
     pub fn into_parts(self) -> (Bootstrap, AppLock) {
         (self.bootstrap, self.app_lock)
     }
 
-    #[allow(dead_code)] // Used by first-launch onboarding once the UI exists.
     pub fn first_launch(&self) -> bool {
         self.first_launch
     }
@@ -112,7 +120,7 @@ pub fn bootstrap_single_instance() -> Result<SingleInstanceBootstrap, BootstrapE
     )
 }
 
-fn bootstrap_single_instance_in(
+pub(crate) fn bootstrap_single_instance_in(
     user_dir: PathBuf,
     create_id: impl FnOnce() -> io::Result<String>,
     protector: impl FnOnce(&str) -> io::Result<Box<dyn Protector>>,
