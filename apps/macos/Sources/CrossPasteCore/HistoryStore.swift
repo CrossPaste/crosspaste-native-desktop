@@ -1,6 +1,24 @@
 import CrossPasteFFI
 import Foundation
 
+/// Thread-safe cancellation token checked between background page reads and before applying results.
+final class CancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
 /// Latest-value coalescing bridge between Rust's background `HistoryListener` callbacks and the
 /// Swift `@MainActor`. Drops any queued updates immediately once `invalidate()` is called.
 final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
@@ -66,6 +84,129 @@ final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
     }
 }
 
+private struct TailRefreshRequest: Sendable {
+    let firstPageItems: [PasteCardViewModel]
+    let initialCursor: HistoryCursor
+    let targetExtraCount: Int
+    let generation: UInt64
+    let revision: UInt64
+    let searchText: String
+    let subscriptionEpoch: UInt64
+}
+
+/// Coalesces rapid tail-refresh requests on a dedicated background queue so at most one pending
+/// refresh is retained, and cancels superseded work between individual page reads.
+private final class TailRefreshExecutor: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.crosspaste.macos.history-tail-refresh", qos: .userInitiated)
+    private let lock = NSLock()
+    private var activeToken: CancellationToken?
+    private var pendingWork: (request: TailRefreshRequest, host: AppHostProtocol, pageLimit: UInt32, token: CancellationToken, completion: @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void)?
+    private var isRunning = false
+
+    func cancelAll() {
+        lock.lock()
+        activeToken?.cancel()
+        activeToken = nil
+        pendingWork?.token.cancel()
+        pendingWork = nil
+        lock.unlock()
+    }
+
+    func enqueue(
+        request: TailRefreshRequest,
+        host: AppHostProtocol,
+        pageLimit: UInt32,
+        completion: @escaping @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void
+    ) {
+        let token = CancellationToken()
+        let shouldStart: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            // Cancel any running or pending obsolete refresh immediately.
+            activeToken?.cancel()
+            pendingWork?.token.cancel()
+            pendingWork = (request, host, pageLimit, token, completion)
+            if isRunning {
+                return false
+            }
+            isRunning = true
+            return true
+        }()
+
+        if shouldStart {
+            queue.async { [weak self] in
+                self?.drainLoop()
+            }
+        }
+    }
+
+    private func drainLoop() {
+        while true {
+            let next: (request: TailRefreshRequest, host: AppHostProtocol, pageLimit: UInt32, token: CancellationToken, completion: @MainActor (TailRefreshRequest, CancellationToken, Bool, [PasteCardViewModel], HistoryCursor?, Bool) -> Void)? = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard let work = pendingWork else {
+                    isRunning = false
+                    activeToken = nil
+                    return nil
+                }
+                pendingWork = nil
+                activeToken = work.token
+                return work
+            }()
+
+            guard let work = next else { return }
+            if work.token.isCancelled { continue }
+
+            var collected: [PasteCardViewModel] = []
+            var cursor: HistoryCursor? = work.request.initialCursor
+            var more = true
+            var succeeded = true
+
+            while collected.count < work.request.targetExtraCount, let currentCursor = cursor {
+                if work.token.isCancelled {
+                    break
+                }
+                let remaining = work.request.targetExtraCount - collected.count
+                let limit = min(work.pageLimit, UInt32(remaining))
+                let query = HistoryQuery(
+                    generation: work.request.generation,
+                    searchText: work.request.searchText,
+                    kindFilter: [],
+                    localOnly: nil,
+                    limit: max(1, limit),
+                    after: currentCursor
+                )
+                guard let page = try? work.host.queryHistoryPage(query: query) else {
+                    succeeded = false
+                    break
+                }
+                if work.token.isCancelled {
+                    break
+                }
+                collected.append(contentsOf: page.items)
+                cursor = page.nextCursor
+                more = page.hasMore && page.nextCursor != nil
+                if page.items.isEmpty || !more {
+                    break
+                }
+            }
+
+            if work.token.isCancelled {
+                continue
+            }
+
+            let finalCollected = collected
+            let finalCursor = cursor
+            let finalMore = more
+            let finalSucceeded = succeeded
+            Task { @MainActor in
+                work.completion(work.request, work.token, finalSucceeded, finalCollected, finalCursor, finalMore)
+            }
+        }
+    }
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -91,14 +232,22 @@ public final class HistoryStore: ObservableObject {
     }
 
     private let pageSize: UInt32
-    private let workQueue = DispatchQueue(label: "com.crosspaste.macos.history-query", qos: .userInitiated)
+    /// Dedicated fast control queue for `subscribeHistory` and `setQuery` so search/reopen never
+    /// blocks behind multi-page tail refreshes or pagination reads.
+    private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
+    /// Dedicated queue for user-initiated `loadMoreIfNeeded` page reads.
+    private let loadMoreQueue = DispatchQueue(label: "com.crosspaste.macos.history-load-more", qos: .userInitiated)
+    private let tailRefreshExecutor = TailRefreshExecutor()
+
     private var host: AppHostProtocol?
     private var subscriptionHandle: SubscriptionHandleProtocol?
     private var listenerBridge: HistoryListenerBridge?
+    private var subscriptionEpoch: UInt64 = 0
     private var extraPagesItems: [PasteCardViewModel] = []
     private var nextCursor: HistoryCursor?
     private var isRefreshingTail: Bool = false
     private var pendingLoadMore: Bool = false
+    private var tailRefreshRetryRequest: TailRefreshRequest?
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -130,9 +279,11 @@ public final class HistoryStore: ObservableObject {
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
+        tailRefreshRetryRequest = nil
 
         currentGeneration &+= 1
         let generation = currentGeneration
+        let epoch = subscriptionEpoch
         lastAppliedRevision = 0
         let initialQuery = makeQuery(generation: generation, after: nil)
 
@@ -141,7 +292,7 @@ public final class HistoryStore: ObservableObject {
         }
         listenerBridge = bridge
 
-        workQueue.async { [weak self] in
+        controlQueue.async { [weak self] in
             do {
                 let handle = try host.subscribeHistory(initialQuery: initialQuery, listener: bridge)
                 Task { @MainActor [weak self] in
@@ -150,24 +301,27 @@ public final class HistoryStore: ObservableObject {
                         return
                     }
                     // If the panel was closed before subscribeHistory returned, cancel immediately.
-                    guard self.isSubscribed, self.listenerBridge === bridge else {
+                    guard self.isSubscribed, self.subscriptionEpoch == epoch, self.listenerBridge === bridge else {
                         handle.cancel()
                         return
                     }
                     self.subscriptionHandle = handle
                     // If the user already typed a newer query while subscribe was starting, push it.
                     if self.currentGeneration != generation {
-                        handle.setQuery(query: self.makeQuery(generation: self.currentGeneration, after: nil))
+                        let latestQuery = self.makeQuery(generation: self.currentGeneration, after: nil)
+                        self.controlQueue.async {
+                            handle.setQuery(query: latestQuery)
+                        }
                     }
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    guard let self, self.isSubscribed else { return }
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
                     self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    guard let self, self.isSubscribed else { return }
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
                     self.bannerMessage = error.localizedDescription
                 }
             }
@@ -175,10 +329,13 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func deactivateSubscription() {
+        subscriptionEpoch &+= 1
         isSubscribed = false
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
+        tailRefreshRetryRequest = nil
+        tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
         listenerBridge = nil
         subscriptionHandle?.cancel()
@@ -203,10 +360,12 @@ public final class HistoryStore: ObservableObject {
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
+        tailRefreshRetryRequest = nil
+        tailRefreshExecutor.cancelAll()
 
         guard isSubscribed, let handle = subscriptionHandle else { return }
         let query = makeQuery(generation: currentGeneration, after: nil)
-        workQueue.async {
+        controlQueue.async {
             handle.setQuery(query: query)
         }
     }
@@ -223,6 +382,7 @@ public final class HistoryStore: ObservableObject {
         }
         lastAppliedRevision = snapshot.revision
         displayedGeneration = snapshot.queryGeneration
+        tailRefreshRetryRequest = nil
 
         if isLoadingMore {
             // An in-flight load-more was issued against an older revision/cursor. Mark it pending
@@ -232,6 +392,7 @@ public final class HistoryStore: ObservableObject {
         }
 
         if extraPagesItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+            tailRefreshExecutor.cancelAll()
             isRefreshingTail = false
             extraPagesItems = []
             items = snapshot.items
@@ -257,6 +418,7 @@ public final class HistoryStore: ObservableObject {
             extraPagesItems = contiguousTail
             items = snapshot.items + contiguousTail
             if contiguousTail.isEmpty {
+                tailRefreshExecutor.cancelAll()
                 isRefreshingTail = false
                 nextCursor = snapshot.nextCursor
                 hasMore = snapshot.hasMore
@@ -269,16 +431,18 @@ public final class HistoryStore: ObservableObject {
                 }
                 return
             } else if let firstPageCursor = snapshot.nextCursor, let host {
-                isRefreshingTail = true
-                refreshExtraPagesFromDatabase(
-                    host: host,
+                let request = TailRefreshRequest(
                     firstPageItems: snapshot.items,
-                    after: firstPageCursor,
+                    initialCursor: firstPageCursor,
                     targetExtraCount: contiguousTail.count,
                     generation: currentGeneration,
-                    revision: snapshot.revision
+                    revision: snapshot.revision,
+                    searchText: searchText,
+                    subscriptionEpoch: subscriptionEpoch
                 )
+                startTailRefresh(request: request, host: host)
             } else {
+                tailRefreshExecutor.cancelAll()
                 isRefreshingTail = false
             }
         }
@@ -296,6 +460,14 @@ public final class HistoryStore: ObservableObject {
             pendingLoadMore = true
             return
         }
+        if let retryRequest = tailRefreshRetryRequest {
+            // A previous tail refresh failed, so `nextCursor` is still from before the refresh.
+            // Reconcile the tail first, then automatically append the next page once reconciled.
+            tailRefreshRetryRequest = nil
+            pendingLoadMore = true
+            startTailRefresh(request: retryRequest, host: host)
+            return
+        }
         guard hasMore, let cursor = nextCursor else {
             return
         }
@@ -303,13 +475,15 @@ public final class HistoryStore: ObservableObject {
         isLoadingMore = true
         let generation = currentGeneration
         let revision = lastAppliedRevision
+        let epoch = subscriptionEpoch
         let query = makeQuery(generation: generation, after: cursor)
 
-        workQueue.async { [weak self] in
+        loadMoreQueue.async { [weak self] in
             do {
                 let page = try host.queryHistoryPage(query: query)
                 Task { @MainActor [weak self] in
-                    self?.applyNextPage(
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.applyNextPage(
                         page,
                         expectedGeneration: generation,
                         expectedRevision: revision,
@@ -318,19 +492,29 @@ public final class HistoryStore: ObservableObject {
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.currentGeneration == generation && self.lastAppliedRevision == revision {
-                        self.isLoadingMore = false
-                        self.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.currentGeneration == generation,
+                          self.lastAppliedRevision == revision
+                    else {
+                        return
                     }
+                    self.isLoadingMore = false
+                    self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.currentGeneration == generation && self.lastAppliedRevision == revision {
-                        self.isLoadingMore = false
-                        self.bannerMessage = error.localizedDescription
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.currentGeneration == generation,
+                          self.lastAppliedRevision == revision
+                    else {
+                        return
                     }
+                    self.isLoadingMore = false
+                    self.bannerMessage = error.localizedDescription
                 }
             }
         }
@@ -349,9 +533,10 @@ public final class HistoryStore: ObservableObject {
               page.queryGeneration == currentGeneration,
               revisionMatches,
               cursorMatches,
-              !isRefreshingTail
+              !isRefreshingTail,
+              tailRefreshRetryRequest == nil
         else {
-            // Discard stale page from an older generation, revision, or superseded cursor.
+            // Discard stale page from an older generation, revision, or unreconciled cursor.
             if expectedGeneration == currentGeneration && isRefreshingTail {
                 pendingLoadMore = true
             }
@@ -385,68 +570,45 @@ public final class HistoryStore: ObservableObject {
         selectedPasteId = items[next].id
     }
 
-    private func refreshExtraPagesFromDatabase(
-        host: AppHostProtocol,
-        firstPageItems: [PasteCardViewModel],
-        after initialCursor: HistoryCursor,
-        targetExtraCount: Int,
-        generation: UInt64,
-        revision: UInt64
-    ) {
-        let searchSnapshot = searchText
-        let pageLimit = pageSize
-        workQueue.async { [weak self] in
-            var collected: [PasteCardViewModel] = []
-            var cursor: HistoryCursor? = initialCursor
-            var more = true
-            var succeeded = true
-
-            while collected.count < targetExtraCount, let currentCursor = cursor {
-                let remaining = targetExtraCount - collected.count
-                let limit = min(pageLimit, UInt32(remaining))
-                let query = HistoryQuery(
-                    generation: generation,
-                    searchText: searchSnapshot,
-                    kindFilter: [],
-                    localOnly: nil,
-                    limit: max(1, limit),
-                    after: currentCursor
-                )
-                guard let page = try? host.queryHistoryPage(query: query) else {
-                    succeeded = false
-                    break
-                }
-                collected.append(contentsOf: page.items)
-                cursor = page.nextCursor
-                more = page.hasMore && page.nextCursor != nil
-                if page.items.isEmpty || !more {
-                    break
-                }
+    private func startTailRefresh(request: TailRefreshRequest, host: AppHostProtocol) {
+        isRefreshingTail = true
+        tailRefreshExecutor.enqueue(
+            request: request,
+            host: host,
+            pageLimit: pageSize
+        ) { [weak self] req, token, succeeded, collected, cursor, more in
+            guard let self,
+                  !token.isCancelled,
+                  self.isSubscribed,
+                  self.subscriptionEpoch == req.subscriptionEpoch,
+                  self.currentGeneration == req.generation,
+                  self.lastAppliedRevision == req.revision
+            else {
+                return
             }
 
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.currentGeneration == generation,
-                      self.lastAppliedRevision == revision
-                else {
-                    return
-                }
-                self.isRefreshingTail = false
-                if succeeded {
-                    var seenIds = Set(firstPageItems.map(\.id))
-                    let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
-                    self.extraPagesItems = dedupedTail
-                    self.items = firstPageItems + dedupedTail
-                    self.nextCursor = cursor
-                    self.hasMore = more
-                    self.reconcileSelection()
-                }
+            self.isRefreshingTail = false
+            if succeeded {
+                self.tailRefreshRetryRequest = nil
+                var seenIds = Set(req.firstPageItems.map(\.id))
+                let dedupedTail = collected.filter { seenIds.insert($0.id).inserted }
+                self.extraPagesItems = dedupedTail
+                self.items = req.firstPageItems + dedupedTail
+                self.nextCursor = cursor
+                self.hasMore = more
+                self.reconcileSelection()
+
                 if self.pendingLoadMore {
                     self.pendingLoadMore = false
                     if self.hasMore {
                         self.loadMoreIfNeeded()
                     }
                 }
+            } else {
+                // Keep the unreconciled refresh request so the next load-more reconciles the tail
+                // first instead of appending from the stale pre-refresh cursor.
+                self.tailRefreshRetryRequest = req
+                self.pendingLoadMore = false
             }
         }
     }

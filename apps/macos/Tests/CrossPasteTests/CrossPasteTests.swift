@@ -4,7 +4,32 @@ import CrossPasteFFI
 import Foundation
 import XCTest
 
+private final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(_ value: T) {
+        self.value = value
+    }
+
+    func withLock<R>(_ body: (inout T) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
+}
+
 private final class NoOpSubscriptionHandle: SubscriptionHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _queries: [HistoryQuery] = []
+    var onSetQuery: (@Sendable (HistoryQuery) -> Void)?
+
+    var queries: [HistoryQuery] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _queries
+    }
+
     init() {
         super.init(noHandle: .init())
     }
@@ -13,7 +38,13 @@ private final class NoOpSubscriptionHandle: SubscriptionHandle, @unchecked Senda
         super.init(unsafeFromHandle: handle)
     }
 
-    override func setQuery(query: HistoryQuery) {}
+    override func setQuery(query: HistoryQuery) {
+        lock.lock()
+        _queries.append(query)
+        let callback = onSetQuery
+        lock.unlock()
+        callback?(query)
+    }
     override func cancel() {}
     override func isCancelled() -> Bool { false }
 }
@@ -57,6 +88,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var pageHandler: (@Sendable (HistoryQuery) throws -> HistorySnapshot)?
     var shutdownCount = 0
     var lastSubscriptionHandle: FakeSubscriptionHandle?
+    var activeSubscriptionHandle: NoOpSubscriptionHandle?
     var lastListener: HistoryListener?
     var lastPasteMode: PasteWriteMode?
     var writtenPasteIds: [Int64] = []
@@ -98,10 +130,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
+        let handle = NoOpSubscriptionHandle()
         lock.lock()
         lastListener = listener
+        activeSubscriptionHandle = handle
         lock.unlock()
-        return NoOpSubscriptionHandle()
+        return handle
     }
 
     func syncStatus() -> SyncStatus { syncStatusValue }
@@ -718,5 +752,275 @@ final class CrossPasteTests: XCTestCase {
 
         XCTAssertEqual(store.items.map(\.id), [50, 40, 35, 30, 20, 10])
         XCTAssertTrue(store.hasMore)
+    }
+
+    @MainActor
+    func testFailedTailRefreshDoesNotAppendFromStaleCursorAndRecoversOnRetry() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 2)
+        store.activateSubscription(host: host)
+        let gen = store.currentGeneration
+
+        // Initial loaded window: [50, 40, 30, 20] at rev 1.
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 30), makeCard(id: 20)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_020, id: 20),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40)
+        )
+
+        let state = LockedBox<(failFirstRefresh: Bool, queriedAfterIds: [Int64])>((true, []))
+        let refreshAttempted = DispatchSemaphore(value: 0)
+        let releaseFirstAttempt = DispatchSemaphore(value: 0)
+        let allRows: [Int64] = [50, 40, 35, 30, 20, 10, 5]
+
+        host.pageHandler = { query in
+            let afterId = query.after?.id ?? Int64.max
+            let shouldFail: Bool = state.withLock { box in
+                box.queriedAfterIds.append(afterId)
+                if box.failFirstRefresh && afterId == 40 {
+                    box.failFirstRefresh = false
+                    return true
+                }
+                return false
+            }
+
+            if shouldFail {
+                refreshAttempted.signal()
+                _ = releaseFirstAttempt.wait(timeout: .now() + .seconds(2))
+                throw CrossPasteError.Database(message: "transient read error")
+            }
+
+            let filtered = allRows.filter { $0 < afterId }
+            let slice = Array(filtered.prefix(Int(query.limit)))
+            let hasMore = filtered.count > slice.count
+            let nextCursor = hasMore ? slice.last.map { HistoryCursor(createdAtMs: 1_700_000_000_000 + $0, id: $0) } : nil
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: slice.map { makeCard(id: $0) },
+                nextCursor: nextCursor,
+                hasMore: hasMore
+            )
+        }
+
+        // Trigger live refresh (rev 2) that fails on the first tail read after 40.
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        XCTAssertEqual(refreshAttempted.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Defer a load-more while the failing refresh is in flight.
+        store.loadMoreIfNeeded()
+        releaseFirstAttempt.signal()
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Must NOT have queried from stale cursor 20 or appended [10, 5].
+        let idsAfterFailure = state.withLock { $0.queriedAfterIds }
+        XCTAssertFalse(idsAfterFailure.contains(20), "Stale cursor 20 must not be queried after failed tail refresh")
+        XCTAssertEqual(store.items.map(\.id), [50, 40, 30, 20])
+
+        // Next load-more reconciles the failed tail refresh first, then loads [20, 10] after 30.
+        store.loadMoreIfNeeded()
+        for _ in 0..<100 where store.items.map(\.id) != [50, 40, 35, 30, 20, 10] {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(store.items.map(\.id), [50, 40, 35, 30, 20, 10])
+        XCTAssertTrue(store.hasMore)
+    }
+
+    @MainActor
+    func testNewSearchIsNotBlockedBehindObsoleteTailReadsAndCancelsRemainingPages() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 2)
+        store.activateSubscription(host: host)
+        let gen = store.currentGeneration
+
+        // Wait until subscribeHistory attaches the handle.
+        for _ in 0..<100 where host.activeSubscriptionHandle == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let handle = try XCTUnwrap(host.activeSubscriptionHandle)
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Load 4 pages: [80, 70], [60, 50], [40, 30], [20, 10] -> tail refresh needs 3 page reads.
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen,
+            items: [makeCard(id: 80), makeCard(id: 70)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_070, id: 70),
+            hasMore: true
+        ))
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 60), makeCard(id: 50)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_050, id: 50),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_070, id: 70)
+        )
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 40), makeCard(id: 30)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_030, id: 30),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_050, id: 50)
+        )
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 20), makeCard(id: 10)],
+                nextCursor: nil,
+                hasMore: false
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_030, id: 30)
+        )
+
+        let firstPageEntered = DispatchSemaphore(value: 0)
+        let releaseFirstPage = DispatchSemaphore(value: 0)
+        let readCounter = LockedBox<Int>(0)
+
+        host.pageHandler = { query in
+            let currentCount = readCounter.withLock { count -> Int in
+                count += 1
+                return count
+            }
+
+            if currentCount == 1 {
+                firstPageEntered.signal()
+                _ = releaseFirstPage.wait(timeout: .now() + .seconds(2))
+            }
+            let afterId = query.after?.id ?? 70
+            let next1 = afterId - 10
+            let next2 = afterId - 20
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: [makeCard(id: next1), makeCard(id: next2)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_000 + next2, id: next2),
+                hasMore: true
+            )
+        }
+
+        // Start live tail refresh (blocked on 1st of 3 page reads).
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen,
+            items: [makeCard(id: 80), makeCard(id: 70)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_070, id: 70),
+            hasMore: true
+        ))
+        XCTAssertEqual(firstPageEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Enter a new search term while the 1st tail read is still blocked.
+        let searchDelivered = DispatchSemaphore(value: 0)
+        handle.onSetQuery = { query in
+            if query.searchText == "urgent" {
+                searchDelivered.signal()
+            }
+        }
+        store.updateSearchText("urgent")
+
+        // setQuery must reach Rust immediately without waiting for releaseFirstPage!
+        XCTAssertEqual(searchDelivered.wait(timeout: .now() + .seconds(1)), .success)
+
+        // Now release the blocked 1st tail read; the remaining 2 obsolete page reads must NOT run.
+        releaseFirstPage.signal()
+        try await Task.sleep(for: .milliseconds(40))
+
+        let finalReadCount = readCounter.withLock { $0 }
+        XCTAssertEqual(finalReadCount, 1, "Obsolete tail refresh must stop immediately after cancellation")
+    }
+
+    @MainActor
+    func testDeactivateSubscriptionInvalidatesInFlightTailRefresh() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 2)
+        store.activateSubscription(host: host)
+        let gen = store.currentGeneration
+
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        store.applyNextPage(
+            HistorySnapshot(
+                revision: 1,
+                queryGeneration: gen,
+                items: [makeCard(id: 30), makeCard(id: 20)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_020, id: 20),
+                hasMore: true
+            ),
+            expectedGeneration: gen,
+            expectedRevision: 1,
+            expectedCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40)
+        )
+
+        let refreshEntered = DispatchSemaphore(value: 0)
+        let releaseRefresh = DispatchSemaphore(value: 0)
+
+        host.pageHandler = { query in
+            refreshEntered.signal()
+            _ = releaseRefresh.wait(timeout: .now() + .seconds(2))
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: [makeCard(id: 35), makeCard(id: 30)],
+                nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_030, id: 30),
+                hasMore: true
+            )
+        }
+
+        store.applySnapshot(HistorySnapshot(
+            revision: 2,
+            queryGeneration: gen,
+            items: [makeCard(id: 50), makeCard(id: 40)],
+            nextCursor: HistoryCursor(createdAtMs: 1_700_000_000_040, id: 40),
+            hasMore: true
+        ))
+        XCTAssertEqual(refreshEntered.wait(timeout: .now() + .seconds(2)), .success)
+        let itemsBeforeClose = store.items.map(\.id)
+
+        // Close panel / deactivate subscription while tail refresh is in flight.
+        store.deactivateSubscription()
+        releaseRefresh.signal()
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Closed store must not be mutated by the invalidated tail refresh.
+        XCTAssertFalse(store.isSubscribed)
+        XCTAssertEqual(store.items.map(\.id), itemsBeforeClose)
     }
 }
