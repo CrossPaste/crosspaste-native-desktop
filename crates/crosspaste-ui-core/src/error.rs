@@ -1,0 +1,65 @@
+use std::fmt;
+
+use crosspaste_app::ServiceHostError;
+
+/// Errors returned by the shared desktop presentation API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiError {
+    /// Another CrossPaste instance (GUI or headless) already holds `app.lock`.
+    AlreadyRunning { running_pid: Option<String> },
+    /// Application host failed to start.
+    StartupFailed(String),
+    /// Operation attempted after the host has been shut down.
+    HostStopped,
+    /// SQLite / storage error while querying or updating history.
+    Database(String),
+    /// Requested paste row does not exist or has been deleted.
+    PasteNotFound { paste_id: i64 },
+    /// No system clipboard adapter is available on this platform/session.
+    PasteboardUnavailable,
+    /// Writing the selected paste to the system clipboard failed.
+    ClipboardWriteFailed(String),
+}
+
+impl fmt::Display for UiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning {
+                running_pid: Some(pid),
+            } => write!(
+                f,
+                "another CrossPaste instance is already running (pid {pid})"
+            ),
+            Self::AlreadyRunning { running_pid: None } => {
+                write!(f, "another CrossPaste instance is already running")
+            }
+            Self::StartupFailed(msg) => write!(f, "CrossPaste failed to start: {msg}"),
+            Self::HostStopped => write!(f, "CrossPaste host is stopped"),
+            Self::Database(msg) => write!(f, "database error: {msg}"),
+            Self::PasteNotFound { paste_id } => write!(f, "paste {paste_id} was not found"),
+            Self::PasteboardUnavailable => write!(f, "system clipboard is unavailable"),
+            Self::ClipboardWriteFailed(msg) => {
+                write!(f, "failed to write paste to clipboard: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UiError {}
+
+impl From<ServiceHostError> for UiError {
+    fn from(error: ServiceHostError) -> Self {
+        match error {
+            ServiceHostError::AlreadyRunning { running_pid } => {
+                Self::AlreadyRunning { running_pid }
+            }
+            other => Self::StartupFailed(other.to_string()),
+        }
+    }
+}
+
+impl From<crosspaste_storage::Error> for UiError {
+    fn from(error: crosspaste_storage::Error) -> Self {
+        Self::Database(error.to_string())
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "crosspaste-ui-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Shared presentation layer for CrossPaste native desktop shells"
+
+[dependencies]
+crosspaste-app = { path = "../crosspaste-app" }
+crosspaste-core = { path = "../crosspaste-core" }
+crosspaste-storage = { path = "../crosspaste-storage" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-platform = { path = "../crosspaste-platform" }
+tempfile = { workspace = true }

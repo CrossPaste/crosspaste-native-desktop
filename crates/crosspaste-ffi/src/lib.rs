@@ -1,0 +1,484 @@
+//! Thin UniFFI bridge over `crosspaste-ui-core` for native foreign shells (Swift on macOS).
+//!
+//! Intentionally scoped to the minimal vertical slice:
+//! - Application host start/stop handle (`AppHost`)
+//! - Bounded history/search queries, `(created_at_ms, id)` pagination, and watch-coalesced
+//!   subscriptions (`PasteCardViewModel`, `HistoryQuery`, `HistorySnapshot`, `HistoryListener`,
+//!   `SubscriptionHandle`)
+//! - Clipboard write / paste commands (`copy_paste`, `paste_selected`)
+//!
+//! ## Generating Swift bindings and building the macOS static library
+//!
+//! ```sh
+//! cargo build -p crosspaste-ffi
+//! cargo run -p crosspaste-ffi --features bindgen-cli --bin uniffi-bindgen -- \
+//!     generate --library target/debug/libcrosspaste_ffi.a \
+//!     --language swift --out-dir target/uniffi-swift
+//! ```
+//!
+//! ### Linking from Swift on macOS
+//!
+//! Consumers statically linking `libcrosspaste_ffi.a` must link the macOS frameworks required by
+//! `crosspaste-platform` (`CoreGraphics` and `ImageIO`, in addition to the default `Foundation` /
+//! `Security` / `AppKit` frameworks used by a macOS app):
+//!
+//! ```sh
+//! swiftc target/uniffi-swift/crosspaste_ffi.swift main.swift \
+//!     -import-objc-header target/uniffi-swift/crosspaste_ffiFFI.h \
+//!     target/debug/libcrosspaste_ffi.a \
+//!     -framework CoreGraphics -framework ImageIO
+//! ```
+
+use std::fmt;
+use std::sync::Arc;
+
+use crosspaste_ui_core as ui;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Error)]
+pub enum CrossPasteError {
+    AlreadyRunning { running_pid: Option<String> },
+    StartupFailed { message: String },
+    HostStopped,
+    Database { message: String },
+    PasteNotFound { paste_id: i64 },
+    PasteboardUnavailable,
+    ClipboardWriteFailed { message: String },
+}
+
+impl fmt::Display for CrossPasteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning {
+                running_pid: Some(pid),
+            } => write!(
+                f,
+                "another CrossPaste instance is already running (pid {pid})"
+            ),
+            Self::AlreadyRunning { running_pid: None } => {
+                write!(f, "another CrossPaste instance is already running")
+            }
+            Self::StartupFailed { message } => write!(f, "CrossPaste failed to start: {message}"),
+            Self::HostStopped => write!(f, "CrossPaste host is stopped"),
+            Self::Database { message } => write!(f, "database error: {message}"),
+            Self::PasteNotFound { paste_id } => write!(f, "paste {paste_id} was not found"),
+            Self::PasteboardUnavailable => write!(f, "system clipboard is unavailable"),
+            Self::ClipboardWriteFailed { message } => {
+                write!(f, "failed to write paste to clipboard: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CrossPasteError {}
+
+impl From<ui::UiError> for CrossPasteError {
+    fn from(error: ui::UiError) -> Self {
+        match error {
+            ui::UiError::AlreadyRunning { running_pid } => Self::AlreadyRunning { running_pid },
+            ui::UiError::StartupFailed(message) => Self::StartupFailed { message },
+            ui::UiError::HostStopped => Self::HostStopped,
+            ui::UiError::Database(message) => Self::Database { message },
+            ui::UiError::PasteNotFound { paste_id } => Self::PasteNotFound { paste_id },
+            ui::UiError::PasteboardUnavailable => Self::PasteboardUnavailable,
+            ui::UiError::ClipboardWriteFailed(message) => Self::ClipboardWriteFailed { message },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum SyncStatus {
+    Running { port: u16 },
+    Unavailable { reason: String },
+}
+
+impl From<ui::SyncStatus> for SyncStatus {
+    fn from(status: ui::SyncStatus) -> Self {
+        match status {
+            ui::SyncStatus::Running { port } => Self::Running { port },
+            ui::SyncStatus::Unavailable { reason } => Self::Unavailable { reason },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PasteKind {
+    Text,
+    Html,
+    Url,
+    Rtf,
+    Image,
+    File,
+    Color,
+    Unknown,
+}
+
+impl From<ui::PasteKind> for PasteKind {
+    fn from(kind: ui::PasteKind) -> Self {
+        match kind {
+            ui::PasteKind::Text => Self::Text,
+            ui::PasteKind::Html => Self::Html,
+            ui::PasteKind::Url => Self::Url,
+            ui::PasteKind::Rtf => Self::Rtf,
+            ui::PasteKind::Image => Self::Image,
+            ui::PasteKind::File => Self::File,
+            ui::PasteKind::Color => Self::Color,
+            ui::PasteKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+impl From<PasteKind> for ui::PasteKind {
+    fn from(kind: PasteKind) -> Self {
+        match kind {
+            PasteKind::Text => Self::Text,
+            PasteKind::Html => Self::Html,
+            PasteKind::Url => Self::Url,
+            PasteKind::Rtf => Self::Rtf,
+            PasteKind::Image => Self::Image,
+            PasteKind::File => Self::File,
+            PasteKind::Color => Self::Color,
+            PasteKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasteCardViewModel {
+    pub id: i64,
+    pub created_at_ms: i64,
+    pub kind: PasteKind,
+    pub preview: String,
+    pub title: Option<String>,
+    pub source_app: Option<String>,
+    pub source_icon_path: Option<String>,
+    pub thumbnail_path: Option<String>,
+    pub color_argb: Option<i32>,
+    pub file_count: Option<u32>,
+    pub size_bytes: i64,
+    pub favorite: bool,
+    pub is_remote: bool,
+    pub is_loading: bool,
+}
+
+impl From<ui::PasteCardViewModel> for PasteCardViewModel {
+    fn from(card: ui::PasteCardViewModel) -> Self {
+        Self {
+            id: card.id,
+            created_at_ms: card.created_at_ms,
+            kind: card.kind.into(),
+            preview: card.preview,
+            title: card.title,
+            source_app: card.source_app,
+            source_icon_path: card.source_icon_path,
+            thumbnail_path: card.thumbnail_path,
+            color_argb: card.color_argb,
+            file_count: card.file_count,
+            size_bytes: card.size_bytes,
+            favorite: card.favorite,
+            is_remote: card.is_remote,
+            is_loading: card.is_loading,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct HistoryCursor {
+    pub created_at_ms: i64,
+    pub id: i64,
+}
+
+impl From<ui::HistoryCursor> for HistoryCursor {
+    fn from(cursor: ui::HistoryCursor) -> Self {
+        Self {
+            created_at_ms: cursor.created_at_ms,
+            id: cursor.id,
+        }
+    }
+}
+
+impl From<HistoryCursor> for ui::HistoryCursor {
+    fn from(cursor: HistoryCursor) -> Self {
+        Self {
+            created_at_ms: cursor.created_at_ms,
+            id: cursor.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HistoryQuery {
+    pub generation: u64,
+    pub search_text: String,
+    pub kind_filter: Vec<PasteKind>,
+    pub local_only: Option<bool>,
+    pub limit: u32,
+    pub after: Option<HistoryCursor>,
+}
+
+impl From<HistoryQuery> for ui::HistoryQuery {
+    fn from(query: HistoryQuery) -> Self {
+        Self {
+            generation: query.generation,
+            search_text: query.search_text,
+            kind_filter: query.kind_filter.into_iter().map(Into::into).collect(),
+            local_only: query.local_only,
+            limit: query.limit,
+            after: query.after.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct HistorySnapshot {
+    pub revision: u64,
+    pub query_generation: u64,
+    pub items: Vec<PasteCardViewModel>,
+    pub next_cursor: Option<HistoryCursor>,
+    pub has_more: bool,
+}
+
+impl From<ui::HistorySnapshot> for HistorySnapshot {
+    fn from(snapshot: ui::HistorySnapshot) -> Self {
+        Self {
+            revision: snapshot.revision,
+            query_generation: snapshot.query_generation,
+            items: snapshot.items.into_iter().map(Into::into).collect(),
+            next_cursor: snapshot.next_cursor.map(Into::into),
+            has_more: snapshot.has_more,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PasteWriteMode {
+    Default,
+    PrimaryOnly,
+}
+
+impl From<PasteWriteMode> for ui::PasteWriteMode {
+    fn from(mode: PasteWriteMode) -> Self {
+        match mode {
+            PasteWriteMode::Default => Self::Default,
+            PasteWriteMode::PrimaryOnly => Self::PrimaryOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasteWriteOutcome {
+    pub paste_id: i64,
+    pub written_to_clipboard: bool,
+    pub ready_to_paste: bool,
+}
+
+impl From<ui::PasteWriteOutcome> for PasteWriteOutcome {
+    fn from(outcome: ui::PasteWriteOutcome) -> Self {
+        Self {
+            paste_id: outcome.paste_id,
+            written_to_clipboard: outcome.written_to_clipboard,
+            ready_to_paste: outcome.ready_to_paste,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait HistoryListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: HistorySnapshot);
+}
+
+struct ListenerBridge {
+    foreign: Arc<dyn HistoryListener>,
+}
+
+impl ui::HistoryListener for ListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::HistorySnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct SubscriptionHandle {
+    inner: ui::SubscriptionHandle,
+}
+
+#[uniffi::export]
+impl SubscriptionHandle {
+    pub fn set_query(&self, query: HistoryQuery) {
+        self.inner.set_query(query.into());
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct AppHost {
+    inner: ui::AppHost,
+}
+
+#[uniffi::export]
+impl AppHost {
+    #[uniffi::constructor]
+    pub fn start() -> Result<Arc<Self>, CrossPasteError> {
+        let inner = ui::AppHost::start()?;
+        Ok(Arc::new(Self { inner }))
+    }
+
+    pub fn sync_status(&self) -> SyncStatus {
+        self.inner.sync_status().into()
+    }
+
+    pub fn app_instance_id(&self) -> String {
+        self.inner.app_instance_id().to_owned()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.is_running()
+    }
+
+    pub fn query_history_page(
+        &self,
+        query: HistoryQuery,
+    ) -> Result<HistorySnapshot, CrossPasteError> {
+        Ok(self.inner.query_history_page(query.into())?.into())
+    }
+
+    pub fn subscribe_history(
+        &self,
+        initial_query: HistoryQuery,
+        listener: Arc<dyn HistoryListener>,
+    ) -> Result<Arc<SubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(ListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_history(initial_query.into(), bridge)?;
+        Ok(Arc::new(SubscriptionHandle { inner: handle }))
+    }
+
+    pub fn copy_paste(
+        &self,
+        paste_id: i64,
+        mode: PasteWriteMode,
+        update_create_time: bool,
+    ) -> Result<PasteWriteOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .copy_paste(paste_id, mode.into(), update_create_time)?
+            .into())
+    }
+
+    pub fn paste_selected(
+        &self,
+        paste_id: i64,
+        mode: PasteWriteMode,
+    ) -> Result<PasteWriteOutcome, CrossPasteError> {
+        Ok(self.inner.paste_selected(paste_id, mode.into())?.into())
+    }
+
+    pub fn shutdown(&self) {
+        self.inner.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_query_and_snapshot_conversions_preserve_fields() {
+        let ffi_query = HistoryQuery {
+            generation: 7,
+            search_text: "hello world".into(),
+            kind_filter: vec![PasteKind::Text, PasteKind::Image],
+            local_only: Some(true),
+            limit: 40,
+            after: Some(HistoryCursor {
+                created_at_ms: 1_700_000_000_000,
+                id: 42,
+            }),
+        };
+        let core_query: ui::HistoryQuery = ffi_query.into();
+        assert_eq!(core_query.generation, 7);
+        assert_eq!(core_query.search_text, "hello world");
+        assert_eq!(
+            core_query.kind_filter,
+            vec![ui::PasteKind::Text, ui::PasteKind::Image]
+        );
+        assert_eq!(core_query.local_only, Some(true));
+        assert_eq!(core_query.limit, 40);
+        assert_eq!(
+            core_query.after,
+            Some(ui::HistoryCursor {
+                created_at_ms: 1_700_000_000_000,
+                id: 42,
+            })
+        );
+
+        let core_snapshot = ui::HistorySnapshot {
+            revision: 3,
+            query_generation: 7,
+            items: vec![ui::PasteCardViewModel {
+                id: 42,
+                created_at_ms: 1_700_000_000_000,
+                kind: ui::PasteKind::Color,
+                preview: "#FF8000FF".into(),
+                title: Some("Accent".into()),
+                source_app: Some("Xcode".into()),
+                source_icon_path: Some("/tmp/xcode.png".into()),
+                thumbnail_path: None,
+                color_argb: Some(0xFFFF_8000_u32 as i32),
+                file_count: None,
+                size_bytes: 8,
+                favorite: true,
+                is_remote: false,
+                is_loading: false,
+            }],
+            next_cursor: Some(ui::HistoryCursor {
+                created_at_ms: 1_700_000_000_000,
+                id: 42,
+            }),
+            has_more: true,
+        };
+        let ffi_snapshot: HistorySnapshot = core_snapshot.into();
+        assert_eq!(ffi_snapshot.revision, 3);
+        assert_eq!(ffi_snapshot.query_generation, 7);
+        assert!(ffi_snapshot.has_more);
+        assert_eq!(ffi_snapshot.items.len(), 1);
+        assert_eq!(ffi_snapshot.items[0].kind, PasteKind::Color);
+        assert_eq!(ffi_snapshot.items[0].title.as_deref(), Some("Accent"));
+        assert_eq!(
+            ffi_snapshot.items[0].color_argb,
+            Some(0xFFFF_8000_u32 as i32)
+        );
+    }
+
+    #[test]
+    fn error_and_sync_status_conversions_match() {
+        let err: CrossPasteError = ui::UiError::AlreadyRunning {
+            running_pid: Some("1234".into()),
+        }
+        .into();
+        assert_eq!(
+            err,
+            CrossPasteError::AlreadyRunning {
+                running_pid: Some("1234".into())
+            }
+        );
+
+        let status: SyncStatus = ui::SyncStatus::Unavailable {
+            reason: "port in use".into(),
+        }
+        .into();
+        assert_eq!(
+            status,
+            SyncStatus::Unavailable {
+                reason: "port in use".into()
+            }
+        );
+    }
+}

@@ -123,6 +123,7 @@ fn queries_match_kotlin_on_the_dev_database() {
             search_terms: kotlin_terms.clone(),
             local: case["local"].as_bool(),
             paste_type_list: serde_json::from_value(case["types"].clone()).unwrap(),
+            include_unknown_paste_type: false,
             sort: case["sort"].as_bool().unwrap(),
             tag: case["tag"].as_i64(),
             limit: case["limit"].as_i64().unwrap(),
