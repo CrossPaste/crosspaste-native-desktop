@@ -411,6 +411,21 @@ impl AppModule {
         self.pasteboard_service.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn paste_sync(&self) -> &Arc<PasteSyncService> {
+        &self.paste_sync
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ws_sessions(&self) -> &Arc<WsSessionManager> {
+        &self.ws_sessions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_sync_queue(&self) -> bool {
+        self.sync_queue.is_some()
+    }
+
     /// Explicitly send a loaded local non-file paste to one peer through this running
     /// application's peer sessions.
     #[allow(dead_code)] // Used for explicit per-peer sends once the UI exposes them.
@@ -482,7 +497,10 @@ impl AppModule {
     /// Kotlin `startApplication()`. Its order: pasteboard service, sync manager, pull trigger,
     /// paste server, CLI server, mDNS, clean scheduler. The sync manager's first heartbeats
     /// that advertise this device's address wait for the server's port.
-    /// In headless mode a server that cannot bind fails startup, as in Kotlin.
+    ///
+    /// Headless semantics: a sync listener bind failure aborts startup with an error.
+    /// GUI callers should use [`Self::start_with_mode`] with [`LaunchMode::Gui`] (or
+    /// [`crate::ServiceHost::start`]) so bind failures degrade gracefully.
     /// Returns the port the paste server bound, which differs from the configured one after a
     /// fallback.
     pub async fn start(&mut self) -> io::Result<u16> {
@@ -553,6 +571,10 @@ impl AppModule {
                 );
                 self.paste_pull_trigger.stop().await;
                 self.sync_manager.stop();
+                self.ws_sessions.stop().await;
+                self.paste_pull_service.stop_downloads().await;
+                self.paste_sync.disable_auto_sync();
+                self.sync_queue.take();
                 SyncStartupState::Unavailable {
                     reason: error.to_string(),
                 }

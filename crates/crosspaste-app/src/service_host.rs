@@ -5,11 +5,13 @@
 //!
 //! - Startup acquires `app.lock` before identity/key-store initialization, opens SQLite, and
 //!   starts services according to [`LaunchMode`]. Fatal startup failures tear down any services
-//!   already started, close the database, shut down the runtime, and release `app.lock`.
-//! - In [`LaunchMode::Gui`], a sync listener bind failure degrades gracefully to
-//!   [`SyncStartupState::Unavailable`] so local clipboard history remains usable.
-//! - Shutdown always stops services first, drops [`AppModule`] (closing the SQLite database),
-//!   shuts down the Tokio runtime, and releases `app.lock` last.
+//!   already started, drop [`AppModule`], shut down the runtime (closing SQLite), and release
+//!   `app.lock`.
+//! - In [`LaunchMode::Gui`], a sync listener bind failure tears down sync/discovery cleanly and
+//!   degrades to [`SyncStartupState::Unavailable`] so local clipboard history remains usable.
+//! - Shutdown always stops services first, drops [`AppModule`], shuts down the Tokio runtime
+//!   (draining any remaining aborted task references and closing the SQLite database), and
+//!   releases `app.lock` last.
 
 use std::fmt;
 use std::future::Future;
@@ -106,6 +108,26 @@ impl From<BootstrapError> for ServiceHostError {
     }
 }
 
+/// Options controlling host-level OS side effects during startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceHostOptions {
+    /// Whether startup should synchronize the OS launch-at-login registration (for example,
+    /// macOS `~/Library/LaunchAgents`) with `appConfig.json`.
+    ///
+    /// Defaults to `true` for [`LaunchMode::Gui`] and `false` for [`LaunchMode::Headless`].
+    /// Tests can disable this explicitly so `--release` test runs never touch the host user's
+    /// login items.
+    pub apply_launch_at_login: bool,
+}
+
+impl ServiceHostOptions {
+    pub fn for_mode(mode: LaunchMode) -> Self {
+        Self {
+            apply_launch_at_login: mode == LaunchMode::Gui,
+        }
+    }
+}
+
 /// Long-lived in-process CrossPaste service host.
 ///
 /// Must be created and shut down/dropped outside an existing Tokio runtime context because it
@@ -117,10 +139,10 @@ pub struct ServiceHost {
     app_instance_id: String,
     first_launch: bool,
     sync_state: SyncStartupState,
-    // Ordered teardown in `shutdown_inner` / `Drop`:
+    // Ordered teardown in `shutdown_with_hook` / `Drop`:
     // 1. `app.shutdown().await` on `runtime`
-    // 2. `drop(app)` (closes SQLite database)
-    // 3. `runtime.shutdown_timeout(...)` (joins/stops runtime threads)
+    // 2. `drop(app)` (releases module-owned handles)
+    // 3. `runtime.shutdown_timeout(...)` (drains remaining aborted tasks and closes SQLite)
     // 4. `app_lock.release_lock()` (releases `app.lock` last)
     app: Option<AppModule>,
     runtime: Option<Runtime>,
@@ -135,13 +157,24 @@ impl ServiceHost {
         Self::start_with_single_instance(mode, single)
     }
 
-    /// Starts a host from an already-bootstrapped [`SingleInstanceBootstrap`].
+    /// Starts a host from an already-bootstrapped [`SingleInstanceBootstrap`] using the default
+    /// [`ServiceHostOptions`] for `mode`.
     ///
-    /// On any fatal error, any services already started are shut down, the database is closed,
-    /// the runtime is stopped, and `app.lock` is released before returning.
+    /// On any fatal error, any services already started are shut down, [`AppModule`] is dropped,
+    /// the runtime is stopped (closing SQLite), and `app.lock` is released before returning.
     pub fn start_with_single_instance(
         mode: LaunchMode,
         single: SingleInstanceBootstrap,
+    ) -> Result<Self, ServiceHostError> {
+        Self::start_with_options(mode, single, ServiceHostOptions::for_mode(mode))
+    }
+
+    /// Starts a host from an already-bootstrapped [`SingleInstanceBootstrap`] with explicit
+    /// [`ServiceHostOptions`].
+    pub fn start_with_options(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+        options: ServiceHostOptions,
     ) -> Result<Self, ServiceHostError> {
         let first_launch = single.first_launch();
         let (bootstrap, mut app_lock) = single.into_parts();
@@ -190,7 +223,7 @@ impl ServiceHost {
             }
         };
 
-        if mode == LaunchMode::Gui {
+        if options.apply_launch_at_login {
             match DesktopAppStartUpService::for_current_app() {
                 Ok(startup) => startup.follow_config(enable_auto_start_up),
                 Err(error) => {
@@ -253,8 +286,13 @@ impl ServiceHost {
         self.runtime.as_ref().map(|rt| rt.block_on(future))
     }
 
-    /// Stops all services, closes the database, shuts down the Tokio runtime, and releases
-    /// `app.lock` last. Safe to call more than once.
+    /// Stops all services, drops [`AppModule`], shuts down the Tokio runtime (draining any
+    /// remaining task references and closing SQLite), and releases `app.lock` last. Safe to
+    /// call more than once.
+    ///
+    /// This method is **blocking** (sending peer exit notices may take up to 5 s and runtime
+    /// shutdown up to 5 s) and must **not** be called from inside a Tokio runtime thread.
+    /// Native GUI shells should invoke it on a background thread.
     pub fn shutdown(&mut self) {
         self.shutdown_with_hook(|_| {});
     }
@@ -266,7 +304,7 @@ impl ServiceHost {
             }
             on_phase(ShutdownPhase::ServicesStopped);
             drop(app);
-            on_phase(ShutdownPhase::DatabaseClosed);
+            on_phase(ShutdownPhase::ModuleDropped);
         }
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
@@ -288,7 +326,7 @@ impl Drop for ServiceHost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShutdownPhase {
     ServicesStopped,
-    DatabaseClosed,
+    ModuleDropped,
     RuntimeStopped,
     LockReleased,
 }
@@ -333,8 +371,22 @@ mod tests {
             port,
             enable_discovery: false,
             enable_pasteboard_listening: false,
+            enable_auto_start_up: false,
             ..AppConfig::default()
         }
+    }
+
+    fn start_test_host(
+        mode: LaunchMode,
+        single: SingleInstanceBootstrap,
+    ) -> Result<ServiceHost, ServiceHostError> {
+        ServiceHost::start_with_options(
+            mode,
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+            },
+        )
     }
 
     #[test]
@@ -343,8 +395,8 @@ mod tests {
         let pid_path = dir.path().join(PID_FILE_NAME);
         let single = single_instance_for(dir.path(), test_config(0));
 
-        let mut host = ServiceHost::start_with_single_instance(LaunchMode::Headless, single)
-            .expect("headless host should start");
+        let mut host =
+            start_test_host(LaunchMode::Headless, single).expect("headless host should start");
         assert_eq!(host.mode(), LaunchMode::Headless);
         assert!(host.first_launch());
         assert!(host.is_running());
@@ -419,7 +471,7 @@ mod tests {
         // Port 70_000 is outside u16 and deterministically fails PasteServer::start().
         let single = single_instance_for(dir.path(), test_config(70_000));
 
-        let mut host = ServiceHost::start_with_single_instance(LaunchMode::Gui, single)
+        let mut host = start_test_host(LaunchMode::Gui, single)
             .expect("GUI host should degrade instead of failing when sync port cannot bind");
         assert_eq!(host.mode(), LaunchMode::Gui);
         assert!(matches!(
@@ -431,8 +483,16 @@ mod tests {
             std::process::id().to_string()
         );
 
+        let app = host.app().unwrap();
+        // Sync services, auto-sync queue, and WebSocket sessions are cleanly disabled.
+        assert!(!app.has_sync_queue());
+        assert!(!app.paste_sync().is_auto_sync_enabled());
+        assert!(app.paste_sync().is_sync_queue_closed());
+        assert!(app.sync_manager().get_sync_handlers().is_empty());
+        assert!(!app.ws_sessions().is_connected("any-peer"));
+
         // Local history remains fully usable in degraded GUI mode.
-        let paste_dao = host.app().unwrap().paste_dao();
+        let paste_dao = app.paste_dao();
         let paste = PasteData {
             app_instance_id: host.app_instance_id().into(),
             paste_type: PasteType::TEXT.code,
@@ -446,11 +506,14 @@ mod tests {
         let id = paste_dao
             .create_paste_data(&paste, Some(paste_state::LOADED))
             .unwrap();
+        // Releasing a local paste in degraded mode silently skips enqueueing instead of
+        // growing an unbounded queue or warning on every capture.
+        app.paste_sync().enqueue_local_sync(id, None);
         let rows = paste_dao.get_paste_data_list(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, id);
 
-        let weak_db = Arc::downgrade(host.app().unwrap().database());
+        let weak_db = Arc::downgrade(app.database());
         host.shutdown();
 
         assert!(!pid_path.exists());
@@ -465,7 +528,7 @@ mod tests {
         let pid_path = dir.path().join(PID_FILE_NAME);
         let single = single_instance_for(dir.path(), test_config(70_000));
 
-        let error = ServiceHost::start_with_single_instance(LaunchMode::Headless, single)
+        let error = start_test_host(LaunchMode::Headless, single)
             .err()
             .expect("headless host must fail when sync port cannot bind");
         assert!(matches!(error, ServiceHostError::Startup(_)));
@@ -485,7 +548,7 @@ mod tests {
         fs::create_dir(dir.path().join(DB_NAME)).unwrap();
         let single = single_instance_for(dir.path(), test_config(0));
 
-        let error = ServiceHost::start_with_single_instance(LaunchMode::Gui, single)
+        let error = start_test_host(LaunchMode::Gui, single)
             .err()
             .expect("database open failure must abort startup");
         assert!(matches!(error, ServiceHostError::Database { .. }));
@@ -504,7 +567,7 @@ mod tests {
         let weak_db;
         {
             let single = single_instance_for(dir.path(), test_config(0));
-            let host = ServiceHost::start_with_single_instance(LaunchMode::Gui, single).unwrap();
+            let host = start_test_host(LaunchMode::Gui, single).unwrap();
             weak_db = Arc::downgrade(host.app().unwrap().database());
             assert!(pid_path.exists());
             assert!(weak_db.upgrade().is_some());
@@ -527,7 +590,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join(PID_FILE_NAME);
         let single = single_instance_for(dir.path(), test_config(0));
-        let mut host = ServiceHost::start_with_single_instance(LaunchMode::Gui, single).unwrap();
+        let mut host = start_test_host(LaunchMode::Gui, single).unwrap();
         let weak_db = Arc::downgrade(host.app().unwrap().database());
 
         let mut phases = Vec::new();
@@ -550,17 +613,17 @@ mod tests {
                         "app.lock must still be held after services stop"
                     );
                 }
-                ShutdownPhase::DatabaseClosed => {
-                    assert!(
-                        weak_db.upgrade().is_none(),
-                        "database must be closed before releasing app.lock"
-                    );
+                ShutdownPhase::ModuleDropped => {
                     assert!(
                         !lock_acquired,
                         "app.lock must still be held until runtime stops"
                     );
                 }
                 ShutdownPhase::RuntimeStopped => {
+                    assert!(
+                        weak_db.upgrade().is_none(),
+                        "database must be closed once runtime stops and before releasing app.lock"
+                    );
                     assert!(
                         !lock_acquired,
                         "app.lock must still be held until lock release phase"
@@ -576,7 +639,7 @@ mod tests {
             phases,
             vec![
                 ShutdownPhase::ServicesStopped,
-                ShutdownPhase::DatabaseClosed,
+                ShutdownPhase::ModuleDropped,
                 ShutdownPhase::RuntimeStopped,
                 ShutdownPhase::LockReleased,
             ]

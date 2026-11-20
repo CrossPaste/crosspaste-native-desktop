@@ -31,4 +31,4 @@ pub mod terminal_text;
 
 pub use app_module::{AppModule, SyncStartupState};
 pub use bootstrap::{Bootstrap, BootstrapError, SingleInstanceBootstrap};
-pub use service_host::{LaunchMode, ServiceHost, ServiceHostError};
+pub use service_host::{LaunchMode, ServiceHost, ServiceHostError, ServiceHostOptions};
