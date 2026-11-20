@@ -7,13 +7,14 @@
 //! 3. With the same `CROSSPASTE_DEV_DB` and `CROSSPASTE_DEV_DB_CHECK_OUT`, run
 //!    `cargo test -p crosspaste-storage --test dev_database -- --ignored --nocapture`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::search_content::{create_search_content, create_search_terms};
-use crosspaste_core::paste::{PasteCollection, PasteItem, reader};
+use crosspaste_core::paste::{PasteCollection, PasteItem, PasteType, reader};
 use crosspaste_storage::Database;
-use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::paste::{PasteCursor, PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde_json::{Value, json};
@@ -92,6 +93,7 @@ fn queries_match_kotlin_on_the_dev_database() {
     // The item reader on every row: text and search text of the appear item and each
     // collection item.
     let rows = dao.get_paste_data_list(i64::MAX).unwrap();
+    let create_time_by_id: HashMap<i64, i64> = rows.iter().map(|p| (p.id, p.create_time)).collect();
     let kotlin_rows = kotlin["reader"].as_array().unwrap();
     assert_eq!(rows.len(), kotlin_rows.len());
     let mut items_checked = 0;
@@ -126,21 +128,47 @@ fn queries_match_kotlin_on_the_dev_database() {
             limit: case["limit"].as_i64().unwrap(),
         };
 
-        // The DAO itself: Kotlin's terms must give Kotlin's rows, in Kotlin's order.
+        // The DAO itself: non-FTS queries match Kotlin's order exactly; FTS queries add an `id`
+        // tie-breaker for equal-timestamp rows (see docs/rewrite/divergences/data-and-storage.md).
         let results = dao.search_paste_data(&search).unwrap();
         let ids: Vec<i64> = results.iter().map(|p| p.id).collect();
         let kotlin_ids: Vec<i64> = serde_json::from_value(case["ids"].clone()).unwrap();
-        assert_eq!(ids, kotlin_ids, "{name}");
-        let tags_of_first: Vec<Vec<i64>> = results
-            .iter()
-            .take(20)
-            .map(|p| tag_dao.get_paste_tags(p.id).unwrap())
-            .collect();
-        assert_eq!(
-            Value::from(tags_of_first),
-            case["tagsOfFirst"],
-            "{name} tags"
-        );
+        if kotlin_terms.is_empty() {
+            assert_eq!(ids, kotlin_ids, "{name}");
+            let tags_of_first: Vec<Vec<i64>> = results
+                .iter()
+                .take(20)
+                .map(|p| tag_dao.get_paste_tags(p.id).unwrap())
+                .collect();
+            assert_eq!(
+                Value::from(tags_of_first),
+                case["tagsOfFirst"],
+                "{name} tags"
+            );
+        } else {
+            check_fts_results_match_kotlin(
+                &ids,
+                &kotlin_ids,
+                &create_time_by_id,
+                search.sort,
+                search.limit,
+            )
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+            let kotlin_tags: Vec<Vec<i64>> =
+                serde_json::from_value(case["tagsOfFirst"].clone()).unwrap();
+            assert_eq!(
+                kotlin_tags.len(),
+                kotlin_ids.len().min(20),
+                "{name} tags len"
+            );
+            for (id, expected_tags) in kotlin_ids.iter().take(20).zip(&kotlin_tags) {
+                assert_eq!(
+                    &tag_dao.get_paste_tags(*id).unwrap(),
+                    expected_tags,
+                    "{name} tags for row {id}"
+                );
+            }
+        }
 
         // The terms a Rust search would use instead.
         if let Some(query) = case["query"].as_str() {
@@ -287,4 +315,286 @@ fn sync_runtime_infos_read_back_on_the_dev_database() {
         );
     }
     println!("sync runtime infos: {} devices read back", devices.len());
+}
+
+/// Verifies that `(created_at_ms, id)` cursor pagination on both list and search (simple + FTS,
+/// DESC + ASC) matches full queries with zero gaps, zero duplicates, and strict monotonic order
+/// on a local copy of a real database. Needs only `CROSSPASTE_DEV_DB`.
+#[test]
+#[ignore = "needs a local copy of a real database"]
+fn cursor_pagination_matches_full_queries_on_the_dev_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crosspaste.db");
+    copy_database(&env("CROSSPASTE_DEV_DB"), &path);
+    let database = Arc::new(Database::open(&path).unwrap());
+
+    // Pick a real appInstanceId present in the dev database so `local: Some(true/false)` exercises
+    // both branches cleanly.
+    let app_instance_id: String = database
+        .connection()
+        .query_row(
+            "SELECT appInstanceId FROM PasteDataEntity WHERE pasteState != -1 LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let app_info = AppInfo {
+        app_instance_id,
+        app_version: "1.0.0".into(),
+        app_revision: "Unknown".into(),
+        user_name: "user".into(),
+        pairing_version: None,
+    };
+    let storage = Arc::new(UserDataPathProvider::new(dir.path().join("storage")));
+    let dao = SqlPasteDao::new(app_info, database.clone(), storage);
+
+    // 1. Full list pagination across multiple page sizes.
+    let full_list: Vec<(i64, i64)> = dao
+        .get_paste_data_list(i64::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.create_time, p.id))
+        .collect();
+    assert!(!full_list.is_empty(), "the dev database has no active rows");
+    for window in full_list.windows(2) {
+        assert!(
+            window[0] > window[1],
+            "list must be strictly descending by (create_time, id): {:?} vs {:?}",
+            window[0],
+            window[1]
+        );
+    }
+
+    for page_size in [1, 7, 50, 200] {
+        let mut paged = Vec::new();
+        let mut cursor: Option<PasteCursor> = None;
+        loop {
+            let page = dao.get_paste_data_page(page_size, cursor).unwrap();
+            assert!(page.items.len() <= page_size as usize);
+            paged.extend(page.items.iter().map(|p| (p.create_time, p.id)));
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(paged, full_list, "list page_size={page_size}");
+        let unique_ids: HashSet<i64> = paged.iter().map(|&(_, id)| id).collect();
+        assert_eq!(unique_ids.len(), full_list.len());
+    }
+
+    // 2. Sample real FTS search terms from the dev database.
+    let sample_terms: Vec<String> = {
+        let conn = database.connection();
+        let mut stmt = conn
+            .prepare(
+                "SELECT pasteSearchContent FROM PasteDataEntity \
+                 WHERE pasteState != -1 AND pasteSearchContent != '' \
+                 ORDER BY createTime DESC, id DESC LIMIT 200",
+            )
+            .unwrap();
+        let contents: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut picked = Vec::new();
+        for content in contents {
+            for token in content.split_whitespace() {
+                if token.len() >= 3
+                    && token.is_ascii()
+                    && token.chars().all(|c| c.is_ascii_alphanumeric())
+                    && !picked.contains(&token.to_string())
+                {
+                    picked.push(token.to_string());
+                    break;
+                }
+            }
+            if picked.len() >= 5 {
+                break;
+            }
+        }
+        picked
+    };
+    assert!(
+        !sample_terms.is_empty(),
+        "expected at least one ASCII search term in the dev database"
+    );
+
+    let mut search_cases = vec![
+        PasteSearch::new(Vec::new(), i64::MAX),
+        PasteSearch {
+            sort: false,
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        },
+        PasteSearch {
+            local: Some(true),
+            paste_type_list: vec![PasteType::TEXT.code],
+            ..PasteSearch::new(Vec::new(), i64::MAX)
+        },
+    ];
+    for term in &sample_terms {
+        search_cases.push(PasteSearch::new(vec![term.clone()], i64::MAX));
+        search_cases.push(PasteSearch {
+            sort: false,
+            ..PasteSearch::new(vec![term.clone()], i64::MAX)
+        });
+    }
+
+    for (idx, base) in search_cases.iter().enumerate() {
+        let expected: Vec<(i64, i64)> = dao
+            .search_paste_data(base)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.create_time, p.id))
+            .collect();
+        for window in expected.windows(2) {
+            if base.sort {
+                assert!(window[0] > window[1], "case {idx} DESC order violated");
+            } else {
+                assert!(window[0] < window[1], "case {idx} ASC order violated");
+            }
+        }
+
+        for page_size in [1, 7, 50] {
+            let query = PasteSearch {
+                limit: page_size,
+                ..base.clone()
+            };
+            let mut paged = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = dao.search_paste_data_page(&query, cursor).unwrap();
+                assert!(page.items.len() <= page_size as usize);
+                paged.extend(page.items.iter().map(|p| (p.create_time, p.id)));
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            assert_eq!(
+                paged, expected,
+                "search case {idx} (terms={:?}, sort={}) page_size={page_size}",
+                base.search_terms, base.sort
+            );
+            let unique_ids: HashSet<i64> = paged.iter().map(|&(_, id)| id).collect();
+            assert_eq!(unique_ids.len(), expected.len());
+        }
+    }
+
+    println!(
+        "cursor pagination verified on dev database: {} total active rows, {} FTS terms ({:?})",
+        full_list.len(),
+        sample_terms.len(),
+        sample_terms
+    );
+}
+
+/// Compares Rust and Kotlin FTS search results while allowing equal-`createTime` ordering
+/// differences introduced by Rust's deterministic `(createTime, id)` tie-breaker.
+///
+/// - Both result lists must have the same length and identical `createTime` sequence.
+/// - Rust results must be strictly monotonic by `(createTime, id)` in `sort_desc` order.
+/// - Every `createTime` group must contain the exact same set of IDs on both sides, except the
+///   final group when `limit` was reached (where `LIMIT` may split a tied timestamp group
+///   differently across implementations).
+fn check_fts_results_match_kotlin(
+    rust_ids: &[i64],
+    kotlin_ids: &[i64],
+    create_time_by_id: &HashMap<i64, i64>,
+    sort_desc: bool,
+    limit: i64,
+) -> Result<(), String> {
+    if rust_ids.len() != kotlin_ids.len() {
+        return Err(format!(
+            "result length mismatch: rust={} kotlin={}",
+            rust_ids.len(),
+            kotlin_ids.len()
+        ));
+    }
+
+    let mut rust_pairs = Vec::with_capacity(rust_ids.len());
+    for &id in rust_ids {
+        let ts = *create_time_by_id
+            .get(&id)
+            .ok_or_else(|| format!("rust id {id} missing from create_time_by_id"))?;
+        rust_pairs.push((ts, id));
+    }
+    for window in rust_pairs.windows(2) {
+        let ordered = if sort_desc {
+            window[0] > window[1]
+        } else {
+            window[0] < window[1]
+        };
+        if !ordered {
+            return Err(format!(
+                "rust results not strictly ordered (sort_desc={sort_desc}): {:?} before {:?}",
+                window[0], window[1]
+            ));
+        }
+    }
+
+    let mut kotlin_pairs = Vec::with_capacity(kotlin_ids.len());
+    for &id in kotlin_ids {
+        let ts = *create_time_by_id
+            .get(&id)
+            .ok_or_else(|| format!("kotlin id {id} missing from create_time_by_id"))?;
+        kotlin_pairs.push((ts, id));
+    }
+
+    let rust_times: Vec<i64> = rust_pairs.iter().map(|&(ts, _)| ts).collect();
+    let kotlin_times: Vec<i64> = kotlin_pairs.iter().map(|&(ts, _)| ts).collect();
+    if rust_times != kotlin_times {
+        return Err(format!(
+            "timestamp sequence mismatch: rust={rust_times:?} kotlin={kotlin_times:?}"
+        ));
+    }
+
+    let hit_limit = i64::try_from(rust_ids.len()).is_ok_and(|len| len == limit);
+    let boundary_ts = hit_limit.then(|| rust_times.last().copied()).flatten();
+
+    let mut idx = 0;
+    while idx < rust_pairs.len() {
+        let ts = rust_pairs[idx].0;
+        let start = idx;
+        while idx < rust_pairs.len() && rust_pairs[idx].0 == ts {
+            idx += 1;
+        }
+        if boundary_ts == Some(ts) && idx == rust_pairs.len() {
+            // `LIMIT` cut inside (or at the end of) this tied timestamp group; counts and
+            // timestamps already match, and Rust's `(createTime, id)` order was verified above.
+            continue;
+        }
+        let rust_group: HashSet<i64> = rust_pairs[start..idx].iter().map(|&(_, id)| id).collect();
+        let kotlin_group: HashSet<i64> =
+            kotlin_pairs[start..idx].iter().map(|&(_, id)| id).collect();
+        if rust_group != kotlin_group {
+            return Err(format!(
+                "id set mismatch at createTime={ts}: rust={rust_group:?} kotlin={kotlin_group:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn fts_kotlin_comparator_accepts_same_timestamp_reordering_and_limit_ties() {
+    let times = HashMap::from([(1, 1000), (2, 1000), (3, 1000), (10, 2000)]);
+
+    // Equal-timestamp group reordered (`[1, 2]` in Kotlin vs `[2, 1]` in Rust).
+    assert!(check_fts_results_match_kotlin(&[10, 2, 1], &[10, 1, 2], &times, true, 10).is_ok());
+    assert!(check_fts_results_match_kotlin(&[1, 2, 10], &[2, 1, 10], &times, false, 10).is_ok());
+
+    // `LIMIT` cuts inside the equal-timestamp group at 1000: Kotlin picked `{1, 2}`, Rust picked `{3, 2}`.
+    assert!(check_fts_results_match_kotlin(&[10, 3, 2], &[10, 1, 2], &times, true, 3).is_ok());
+
+    // Without hitting `LIMIT`, different IDs in the same timestamp group must fail.
+    assert!(check_fts_results_match_kotlin(&[10, 3, 2], &[10, 1, 2], &times, true, 10).is_err());
+
+    // A non-boundary timestamp group mismatch must fail even when `LIMIT` is hit.
+    let times_two_groups = HashMap::from([(1, 1000), (2, 2000), (3, 2000)]);
+    assert!(check_fts_results_match_kotlin(&[3, 1], &[2, 1], &times_two_groups, true, 2).is_err());
+
+    // Rust results violating `(createTime, id)` tie-breaker must fail.
+    assert!(check_fts_results_match_kotlin(&[10, 1, 2], &[10, 1, 2], &times, true, 10).is_err());
 }
