@@ -3,6 +3,9 @@ param(
     [ValidateSet("debug", "release")]
     [string]$Profile = "debug",
 
+    [ValidateSet("x64", "ARM64")]
+    [string]$Platform = "x64",
+
     [switch]$InstallBindgen
 )
 
@@ -51,18 +54,25 @@ Reinstall the pinned version:
 
 $BindgenExe = Ensure-Bindgen
 
-$CargoArgs = @("build", "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"), "-p", "crosspaste-ffi")
+$RustTarget = if ($Platform -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+
+$CargoArgs = @(
+    "build",
+    "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"),
+    "-p", "crosspaste-ffi",
+    "--target", $RustTarget
+)
 if ($Profile -eq "release") {
     $CargoArgs += "--release"
 }
 
-Write-Host "==> Building crosspaste-ffi ($Profile)..."
+Write-Host "==> Building crosspaste-ffi ($Profile | $RustTarget)..."
 & cargo @CargoArgs
 if ($LASTEXITCODE -ne 0) {
-    throw "cargo build -p crosspaste-ffi failed."
+    throw "cargo build -p crosspaste-ffi --target $RustTarget failed."
 }
 
-$DllPath = Join-Path $RepoRoot "target\$Profile\crosspaste_ffi.dll"
+$DllPath = Join-Path $RepoRoot "target\$RustTarget\$Profile\crosspaste_ffi.dll"
 if (-not (Test-Path $DllPath)) {
     throw "Expected dynamic library at $DllPath"
 }

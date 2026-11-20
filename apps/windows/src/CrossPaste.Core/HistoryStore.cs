@@ -114,6 +114,7 @@ public sealed class HistoryStore : IDisposable
 
     private ulong _subscriptionEpoch;
     private ulong _currentGeneration;
+    private ulong _displayedGeneration;
     private ulong _latestRevision;
     private string _searchText = string.Empty;
     private List<PasteCardViewModel> _items = new();
@@ -134,16 +135,18 @@ public sealed class HistoryStore : IDisposable
     public IReadOnlyList<PasteCardViewModel> Items => _items;
     public string SearchText => _searchText;
     public ulong CurrentGeneration => _currentGeneration;
+    public ulong DisplayedGeneration => _displayedGeneration;
+    public bool HasCurrentGenerationResults => _currentGeneration > 0 && _displayedGeneration == _currentGeneration;
     public ulong LatestRevision => _latestRevision;
     public HistoryCursor? NextCursor => _nextCursor;
-    public bool HasMore => _hasMore;
+    public bool HasMore => HasCurrentGenerationResults && _hasMore;
     public bool IsLoadingMore => _isLoadingMore;
-    public long? SelectedPasteId => _selectedPasteId;
+    public long? SelectedPasteId => HasCurrentGenerationResults ? _selectedPasteId : null;
     public string? LastError => _lastError;
     public bool IsAttached => _subscription is not null;
 
     public PasteCardViewModel? SelectedItem =>
-        _selectedPasteId is long id ? _items.FirstOrDefault(item => item.Id == id) : null;
+        SelectedPasteId is long id ? _items.FirstOrDefault(item => item.Id == id) : null;
 
     public void Attach(ICrossPasteHost host)
     {
@@ -184,6 +187,11 @@ public sealed class HistoryStore : IDisposable
 
     public void Detach()
     {
+        DetachInternal(notify: true);
+    }
+
+    private void DetachInternal(bool notify)
+    {
         _subscriptionEpoch++;
         CancelLoadMore();
 
@@ -210,7 +218,10 @@ public sealed class HistoryStore : IDisposable
 
         _host = null;
         _isLoadingMore = false;
-        NotifyChanged();
+        if (notify)
+        {
+            NotifyChanged();
+        }
     }
 
     public void UpdateSearchText(string newSearchText)
@@ -224,6 +235,8 @@ public sealed class HistoryStore : IDisposable
         _searchText = normalized;
         _currentGeneration++;
         _latestRevision = 0;
+        _nextCursor = null;
+        _hasMore = false;
         _lastError = null;
         CancelLoadMore();
 
@@ -282,7 +295,7 @@ public sealed class HistoryStore : IDisposable
 
     public Task LoadMoreAsync()
     {
-        if (_isLoadingMore || !_hasMore || _nextCursor is null || _host is null)
+        if (!HasCurrentGenerationResults || _isLoadingMore || !_hasMore || _nextCursor is null || _host is null)
         {
             return Task.CompletedTask;
         }
@@ -349,6 +362,7 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        _displayedGeneration = snapshot.QueryGeneration;
         _latestRevision = snapshot.Revision;
         _lastError = null;
         CancelLoadMore();
@@ -446,6 +460,6 @@ public sealed class HistoryStore : IDisposable
 
     public void Dispose()
     {
-        Detach();
+        DetachInternal(notify: false);
     }
 }

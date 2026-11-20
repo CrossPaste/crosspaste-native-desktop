@@ -4,7 +4,11 @@ namespace CrossPaste.Core;
 
 public interface IPasteKeystrokeDispatcher
 {
-    void SendCtrlV();
+    /// <summary>
+    /// Attempts to inject the full Ctrl+V keystroke sequence into the active foreground window.
+    /// Returns <c>true</c> only if the OS accepted all keystroke events.
+    /// </summary>
+    bool SendCtrlV();
 }
 
 public abstract record PasteDispatchResult
@@ -115,7 +119,12 @@ public sealed class PasteActionController
                     return;
                 }
 
-                _keystrokeDispatcher.SendCtrlV();
+                if (!_keystrokeDispatcher.SendCtrlV())
+                {
+                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
+                    return;
+                }
+
                 Complete(onComplete, new PasteDispatchResult.PastedAutomatically(pasteId));
             }
             catch (CrossPasteException error)

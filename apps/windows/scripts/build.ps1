@@ -22,7 +22,10 @@ $RustProfile = if ($Configuration -eq "Release") { "release" } else { "debug" }
 $Rid = if ($Platform -eq "ARM64") { "win-arm64" } else { "win-x64" }
 
 $GenScript = Join-Path $ScriptDir "gen-bindings.ps1"
-$GenParams = @{ Profile = $RustProfile }
+$GenParams = @{
+    Profile = $RustProfile
+    Platform = $Platform
+}
 if ($InstallBindgen) {
     $GenParams.InstallBindgen = $true
 }
@@ -30,8 +33,17 @@ if ($InstallBindgen) {
 
 $TestProj = Join-Path $WindowsDir "tests\CrossPaste.Core.Tests\CrossPaste.Core.Tests.csproj"
 if (-not $SkipTests) {
-    Write-Host "==> Running CrossPaste.Core.Tests ($Configuration)..."
-    & dotnet test $TestProj -c $Configuration
+    $HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    $TargetTestArch = if ($Platform -eq "ARM64") { "arm64" } else { "x64" }
+    $HostMatchesTarget = ($Platform -eq "ARM64" -and $HostArch -eq "Arm64") -or ($Platform -eq "x64" -and $HostArch -eq "X64")
+
+    if ($HostMatchesTarget) {
+        Write-Host "==> Running CrossPaste.Core.Tests ($Configuration | $TargetTestArch, including live FFI smoke test)..."
+        & dotnet test $TestProj -c $Configuration -a $TargetTestArch
+    } else {
+        Write-Host "==> Cross-building $Platform on $HostArch host; running managed unit tests only (skipping FfiSmoke)..."
+        & dotnet test $TestProj -c $Configuration --filter "Category!=FfiSmoke"
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "dotnet test failed."
     }

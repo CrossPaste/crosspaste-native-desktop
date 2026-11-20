@@ -99,8 +99,13 @@ internal sealed class FakeHost : ICrossPasteHost
 
 internal sealed class FakeKeystrokeDispatcher : IPasteKeystrokeDispatcher
 {
+    public bool ShouldSucceed { get; set; } = true;
     public int CtrlVCount { get; private set; }
-    public void SendCtrlV() => CtrlVCount++;
+    public bool SendCtrlV()
+    {
+        CtrlVCount++;
+        return ShouldSucceed;
+    }
 }
 
 public sealed class CoreLogicTests
@@ -259,22 +264,26 @@ public sealed class CoreLogicTests
         store.MoveSelection(+1);
         Assert.Equal(20L, store.SelectedPasteId);
 
-        // Update search -> generation advances to 2.
+        // Update search -> generation advances to 2; stale items must not be actionable until gen 2 arrives.
         store.UpdateSearchText("hello");
         Assert.Equal(2UL, store.CurrentGeneration);
+        Assert.False(store.HasCurrentGenerationResults);
+        Assert.Null(store.SelectedPasteId);
+        Assert.False(store.HasMore);
 
         // Late response from generation 1 must be ignored.
         host.LastListener!.OnSnapshot(new HistorySnapshot(
             Revision: 99,
             QueryGeneration: 1,
             Items: [MakeCard(999, 999, "stale")],
-            NextCursor: null,
-            HasMore: false));
+            NextCursor: new HistoryCursor(CreatedAtMs: 999, Id: 999),
+            HasMore: true));
 
         Assert.Equal(2, store.Items.Count);
-        Assert.Equal(20L, store.SelectedPasteId);
+        Assert.False(store.HasCurrentGenerationResults);
+        Assert.Null(store.SelectedPasteId);
 
-        // Fresh response for generation 2 containing item 20 preserves selection on 20.
+        // Fresh response for generation 2 containing item 20 restores actionability and preserves selection on 20.
         host.LastListener!.OnSnapshot(new HistorySnapshot(
             Revision: 1,
             QueryGeneration: 2,
@@ -282,7 +291,43 @@ public sealed class CoreLogicTests
             NextCursor: null,
             HasMore: false));
 
+        Assert.True(store.HasCurrentGenerationResults);
         Assert.Equal(20L, store.SelectedPasteId);
+    }
+
+    [Fact]
+    public async Task HistoryStore_BlocksLoadMoreUntilNewGenerationFirstPageArrives()
+    {
+        var queryPageCalls = 0;
+        var host = new FakeHost
+        {
+            OnQueryPage = query =>
+            {
+                queryPageCalls++;
+                return new HistorySnapshot(1, query.Generation, Array.Empty<PasteCardViewModel>(), null, false);
+            }
+        };
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, pageLimit: 2);
+        store.Attach(host);
+
+        host.LastListener!.OnSnapshot(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: 1,
+            Items: [MakeCard(1, 200, "first"), MakeCard(2, 100, "second")],
+            NextCursor: new HistoryCursor(CreatedAtMs: 100, Id: 2),
+            HasMore: true));
+
+        Assert.True(store.HasCurrentGenerationResults);
+        Assert.True(store.HasMore);
+
+        // Changing query invalidates cursor/actionability so LoadMoreAsync cannot mix new query with old cursor.
+        store.UpdateSearchText("filtered");
+        Assert.False(store.HasCurrentGenerationResults);
+        Assert.False(store.HasMore);
+
+        await store.LoadMoreAsync();
+        Assert.Equal(0, queryPageCalls);
     }
 
     [Fact]
@@ -360,6 +405,23 @@ public sealed class CoreLogicTests
         var res2 = await tcs2.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(new PasteDispatchResult.CopiedManualPasteRequired(8), res2);
         Assert.Equal(1, keys.CtrlVCount);
+
+        // When OS rejects SendInput (e.g. UIPI / elevated target), degrade to manual paste.
+        keys.ShouldSucceed = false;
+        var tcs2b = new TaskCompletionSource<PasteDispatchResult>();
+        Assert.True(controller.PerformPaste(
+            pasteId: 88,
+            mode: PasteWriteMode.Default,
+            host: host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => tcs2b.TrySetResult(r)));
+
+        var res2b = await tcs2b.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(new PasteDispatchResult.CopiedManualPasteRequired(88), res2b);
+        Assert.Equal(2, keys.CtrlVCount);
+        keys.ShouldSucceed = true;
 
         // When Rust clipboard backend is unavailable, report a clean failure.
         host.OnPasteSelected = (_, _) => throw new CrossPasteException.PasteboardUnavailable();

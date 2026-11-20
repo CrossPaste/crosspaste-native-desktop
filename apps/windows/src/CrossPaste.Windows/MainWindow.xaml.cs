@@ -29,11 +29,17 @@ public sealed partial class MainWindow : Window
     private readonly ObservableCollection<PasteCardListItem> _listItems = new();
 
     private readonly nint _hwnd;
+    private readonly uint _taskbarCreatedMsg;
     private nint _previousForegroundHwnd;
+    private long _panelSessionId;
     private bool _isPanelVisible;
+    private bool _platformHooksInstalled;
+    private bool _hotKeyRegistered;
+    private bool _trayIconAdded;
     private bool _isQuitting;
     private bool _suppressSelectionChanged;
     private string _syncStatusMenuLabel = "Sync: starting...";
+    private string _trayTooltip = "CrossPaste";
     private string _registeredHotKeyLabel = "Alt+Shift+V";
 
     public MainWindow(LaunchOptions launchOptions)
@@ -50,8 +56,9 @@ public sealed partial class MainWindow : Window
         HistoryListView.ItemsSource = _listItems;
 
         _hwnd = WindowNative.GetWindowHandle(this);
+        _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
         ConfigureFloatingWindow();
-        InstallPlatformHooks();
+        Win32Interop.InstallWindowMessageHook(_hwnd, HandleWindowMessage);
     }
 
     public void InitializeHost()
@@ -61,6 +68,8 @@ public sealed partial class MainWindow : Window
 
     public void ShowPanel()
     {
+        Interlocked.Increment(ref _panelSessionId);
+
         var currentForeground = Win32Interop.GetForegroundWindow();
         if (currentForeground != 0 && currentForeground != _hwnd)
         {
@@ -81,13 +90,22 @@ public sealed partial class MainWindow : Window
 
     public void HidePanel(bool restorePreviousFocus)
     {
+        HidePanelCore(restorePreviousFocus, endSession: true);
+    }
+
+    private void HidePanelCore(bool restorePreviousFocus, bool endSession)
+    {
+        if (endSession)
+        {
+            Interlocked.Increment(ref _panelSessionId);
+        }
         _isPanelVisible = false;
         _historyStore.Detach();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
 
         if (restorePreviousFocus)
         {
-            RestorePreviousForegroundWindow();
+            RestoreForegroundWindow(_previousForegroundHwnd);
         }
     }
 
@@ -105,6 +123,7 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
+        _historyStore.StateChanged -= OnHistoryStateChanged;
         _historyStore.Dispose();
         _lifecycle.ShutdownSynchronously();
     }
@@ -145,7 +164,11 @@ public sealed partial class MainWindow : Window
 
     private void InstallPlatformHooks()
     {
-        Win32Interop.InstallWindowMessageHook(_hwnd, HandleWindowMessage);
+        if (_platformHooksInstalled)
+        {
+            return;
+        }
+        _platformHooksInstalled = true;
 
         var hotKeyRegistered = Win32Interop.RegisterHotKey(
             _hwnd,
@@ -155,6 +178,7 @@ public sealed partial class MainWindow : Window
 
         if (hotKeyRegistered)
         {
+            _hotKeyRegistered = true;
             _registeredHotKeyLabel = "Alt+Shift+V";
         }
         else if (Win32Interop.RegisterHotKey(
@@ -163,27 +187,47 @@ public sealed partial class MainWindow : Window
             Win32Interop.ModControl | Win32Interop.ModAlt | Win32Interop.ModShift | Win32Interop.ModNoRepeat,
             Win32Interop.VkV))
         {
+            _hotKeyRegistered = true;
             _registeredHotKeyLabel = "Ctrl+Alt+Shift+V";
             SearchBox.PlaceholderText = $"Search clipboard history ({_registeredHotKeyLabel})...";
         }
         else
         {
+            _hotKeyRegistered = false;
             _registeredHotKeyLabel = "Unavailable";
             ShowNotice("Global hotkey Alt+Shift+V (and fallback Ctrl+Alt+Shift+V) is already registered.", InfoBarSeverity.Warning);
         }
 
-        Win32Interop.AddTrayIcon(_hwnd, TrayIconId, "CrossPaste (starting...)");
+        _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
     }
 
     private void CleanupPlatformHooks()
     {
-        Win32Interop.UnregisterHotKey(_hwnd, HotKeyId);
-        Win32Interop.RemoveTrayIcon(_hwnd, TrayIconId);
+        if (_hotKeyRegistered)
+        {
+            Win32Interop.UnregisterHotKey(_hwnd, HotKeyId);
+            _hotKeyRegistered = false;
+        }
+        if (_trayIconAdded)
+        {
+            Win32Interop.RemoveTrayIcon(_hwnd, TrayIconId);
+            _trayIconAdded = false;
+        }
+        _platformHooksInstalled = false;
         Win32Interop.RemoveWindowMessageHook(_hwnd);
     }
 
     private bool HandleWindowMessage(uint msg, nuint wParam, nint lParam)
     {
+        if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
+        {
+            if (_platformHooksInstalled)
+            {
+                _dispatcher.TryEnqueue(RestoreTrayIconAfterTaskbarCreated);
+            }
+            return false;
+        }
+
         if (msg == Win32Interop.WmHotkey && (int)wParam == HotKeyId)
         {
             _dispatcher.TryEnqueue(TogglePanel);
@@ -208,6 +252,15 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
+    private void RestoreTrayIconAfterTaskbarCreated()
+    {
+        if (!_platformHooksInstalled || _isQuitting)
+        {
+            return;
+        }
+        _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
+    }
+
     private void OpenTrayContextMenu()
     {
         var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, _syncStatusMenuLabel, MenuCmdOpen, MenuCmdQuit);
@@ -230,6 +283,7 @@ public sealed partial class MainWindow : Window
                 break;
 
             case HostLifecycleState.Running running:
+                InstallPlatformHooks();
                 ApplySyncStatus(running.SyncStatus);
                 FooterStatusText.Text = $"Instance {running.AppInstanceId[..Math.Min(8, running.AppInstanceId.Length)]} · Enter: paste · Esc: close";
                 if (_isPanelVisible && _lifecycle.ActiveHost is ICrossPasteHost host)
@@ -243,12 +297,12 @@ public sealed partial class MainWindow : Window
                     ? "Another CrossPaste instance is already running."
                     : $"Another CrossPaste instance is already running (PID {already.RunningPid}).";
                 _syncStatusMenuLabel = "Already running";
-                ShowNotice(pidText, InfoBarSeverity.Warning);
-                EmptyStateText.Text = pidText;
-                if (_launchOptions.StartMinimized)
+                if (!_launchOptions.StartMinimized)
                 {
-                    QuitApplication();
+                    Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+                    Win32Interop.ShowInfoMessageBox(0, "CrossPaste", pidText);
                 }
+                QuitApplication();
                 break;
 
             case HostLifecycleState.Failed failed:
@@ -270,20 +324,34 @@ public sealed partial class MainWindow : Window
             case SyncStatus.Running running:
                 SyncStatusBanner.IsOpen = false;
                 _syncStatusMenuLabel = $"Sync: listening on port {running.Port}";
-                Win32Interop.UpdateTrayIconTooltip(_hwnd, TrayIconId, $"CrossPaste (sync port {running.Port})");
+                _trayTooltip = $"CrossPaste (sync port {running.Port})";
                 break;
 
             case SyncStatus.Unavailable unavailable:
                 SyncStatusBanner.Message = unavailable.Reason;
                 SyncStatusBanner.IsOpen = true;
                 _syncStatusMenuLabel = $"Sync unavailable: {unavailable.Reason}";
-                Win32Interop.UpdateTrayIconTooltip(_hwnd, TrayIconId, "CrossPaste (sync unavailable)");
+                _trayTooltip = "CrossPaste (sync unavailable)";
                 break;
+        }
+
+        if (_trayIconAdded)
+        {
+            Win32Interop.UpdateTrayIconTooltip(_hwnd, TrayIconId, _trayTooltip);
+        }
+        else if (_platformHooksInstalled)
+        {
+            _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
         }
     }
 
     private void OnHistoryStateChanged()
     {
+        if (_isQuitting)
+        {
+            return;
+        }
+
         _suppressSelectionChanged = true;
         try
         {
@@ -350,6 +418,11 @@ public sealed partial class MainWindow : Window
 
     private void HistoryListView_ItemClick(object sender, ItemClickEventArgs e)
     {
+        if (!_historyStore.HasCurrentGenerationResults)
+        {
+            return;
+        }
+
         if (e.ClickedItem is PasteCardListItem item)
         {
             _historyStore.SelectById(item.Id);
@@ -377,7 +450,7 @@ public sealed partial class MainWindow : Window
                 break;
 
             case VirtualKey.Enter:
-                if (_historyStore.SelectedPasteId is long pasteId)
+                if (_historyStore.HasCurrentGenerationResults && _historyStore.SelectedPasteId is long pasteId)
                 {
                     var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
                     var isShiftDown = (shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
@@ -398,13 +471,32 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var targetHwnd = _previousForegroundHwnd;
+        var sessionId = Volatile.Read(ref _panelSessionId);
+
         _pasteController.PerformPaste(
             pasteId,
             mode,
             host,
-            onBeforeFocusRestore: () => HidePanel(restorePreviousFocus: false),
-            restoreFocus: RestorePreviousForegroundWindow,
-            isTargetForeground: IsPreviousWindowForeground,
+            onBeforeFocusRestore: () =>
+            {
+                if (Volatile.Read(ref _panelSessionId) == sessionId && _isPanelVisible)
+                {
+                    HidePanelCore(restorePreviousFocus: false, endSession: false);
+                }
+            },
+            restoreFocus: () =>
+            {
+                if (Volatile.Read(ref _panelSessionId) != sessionId)
+                {
+                    return false;
+                }
+                return RestoreForegroundWindow(targetHwnd);
+            },
+            isTargetForeground: () =>
+                Volatile.Read(ref _panelSessionId) == sessionId
+                && targetHwnd != 0
+                && Win32Interop.GetForegroundWindow() == targetHwnd,
             onComplete: OnPasteCompleted);
     }
 
@@ -426,22 +518,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private bool RestorePreviousForegroundWindow()
+    private static bool RestoreForegroundWindow(nint targetHwnd)
     {
-        if (_previousForegroundHwnd == 0 || !Win32Interop.IsWindow(_previousForegroundHwnd))
+        if (targetHwnd == 0 || !Win32Interop.IsWindow(targetHwnd))
         {
             return false;
         }
-        return Win32Interop.SetForegroundWindow(_previousForegroundHwnd);
-    }
-
-    private bool IsPreviousWindowForeground()
-    {
-        if (_previousForegroundHwnd == 0)
-        {
-            return false;
-        }
-        return Win32Interop.GetForegroundWindow() == _previousForegroundHwnd;
+        return Win32Interop.SetForegroundWindow(targetHwnd);
     }
 
     private void ShowNotice(string message, InfoBarSeverity severity)
@@ -477,6 +560,5 @@ public sealed partial class MainWindow : Window
         CleanupPlatformHooks();
         ShutdownHostSynchronously();
         Close();
-        Application.Current.Exit();
     }
 }

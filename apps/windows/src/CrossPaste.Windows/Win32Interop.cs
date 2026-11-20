@@ -46,6 +46,9 @@ internal static unsafe partial class Win32Interop
     private const uint MfSeparator = 0x00000800;
     private const uint TpmReturnCmd = 0x0100;
     private const uint TpmRightButton = 0x0002;
+    private const uint MbOk = 0x00000000;
+    private const uint MbIconInformation = 0x00000040;
+    private const uint MbSetForeground = 0x00010000;
 
     private const nint IdiApplication = 32512;
 
@@ -54,6 +57,17 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport("user32.dll")]
     public static partial uint GetDpiForWindow(nint hWnd);
+
+    [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint RegisterWindowMessage(string lpString);
+
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBox(nint hWnd, string lpText, string lpCaption, uint uType);
+
+    public static void ShowInfoMessageBox(nint ownerHwnd, string title, string message)
+    {
+        _ = MessageBox(ownerHwnd, message, title, MbOk | MbIconInformation | MbSetForeground);
+    }
 
     [LibraryImport("user32.dll")]
     public static partial nint GetForegroundWindow();
@@ -220,7 +234,7 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    public static void SendCtrlV()
+    public static bool SendCtrlV()
     {
         var inputs = stackalloc Input[4];
 
@@ -229,7 +243,7 @@ internal static unsafe partial class Win32Interop
         inputs[2] = CreateKeyInput((ushort)VkV, keyUp: true);
         inputs[3] = CreateKeyInput(VkControl, keyUp: true);
 
-        SendInput(4, inputs, sizeof(Input));
+        return SendInput(4, inputs, sizeof(Input)) == 4;
     }
 
     private static Input CreateKeyInput(ushort vk, bool keyUp)
@@ -342,5 +356,5 @@ internal static unsafe partial class Win32Interop
 
 internal sealed class WindowsPasteKeystrokeDispatcher : IPasteKeystrokeDispatcher
 {
-    public void SendCtrlV() => Win32Interop.SendCtrlV();
+    public bool SendCtrlV() => Win32Interop.SendCtrlV();
 }
