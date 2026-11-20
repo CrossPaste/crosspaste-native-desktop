@@ -1,0 +1,133 @@
+using CrossPaste.FFI;
+using Xunit;
+
+namespace CrossPaste.Core.Tests;
+
+/// <summary>
+/// End-to-end FFI smoke test against the real compiled <c>crosspaste_ffi.dll</c>.
+/// Verifies DLL loading, AppHost startup/shutdown, history queries, foreign HistoryListener
+/// callback delivery and cancellation, and single-instance lock release on restart.
+/// </summary>
+public sealed class FfiSmokeTests
+{
+    private sealed class RecordingListener : HistoryListener
+    {
+        private readonly TaskCompletionSource<HistorySnapshot> _firstSnapshot =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<HistorySnapshot> _secondGenerationSnapshot =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<HistorySnapshot> FirstSnapshot => _firstSnapshot.Task;
+        public Task<HistorySnapshot> SecondGenerationSnapshot => _secondGenerationSnapshot.Task;
+
+        public void OnSnapshot(HistorySnapshot snapshot)
+        {
+            _firstSnapshot.TrySetResult(snapshot);
+            if (snapshot.QueryGeneration >= 2)
+            {
+                _secondGenerationSnapshot.TrySetResult(snapshot);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "FfiSmoke")]
+    public async Task RealRustDll_StartsQueriesSubscribesCancelsAndRestarts()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var dllPath = Path.Combine(AppContext.BaseDirectory, "crosspaste_ffi.dll");
+        Assert.True(File.Exists(dllPath), $"Expected native library at {dllPath}");
+
+        // Isolate USERPROFILE so Release smoke tests never collide with a live CrossPaste instance's
+        // app.lock or touch the developer's production %USERPROFILE%\.crosspaste directory.
+        var tempHome = Path.Combine(Path.GetTempPath(), $"crosspaste-ffi-smoke-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempHome);
+        var originalUserProfile = Environment.GetEnvironmentVariable("USERPROFILE");
+        Environment.SetEnvironmentVariable("USERPROFILE", tempHome);
+
+        try
+        {
+            using (var host = FfiCrossPasteHost.Start())
+            {
+                Assert.True(host.IsRunning());
+                Assert.False(string.IsNullOrWhiteSpace(host.AppInstanceId()));
+
+                var syncStatus = host.SyncStatus();
+                Assert.True(syncStatus is SyncStatus.Running or SyncStatus.Unavailable);
+
+                var page = host.QueryHistoryPage(new HistoryQuery(
+                    Generation: 1,
+                    SearchText: string.Empty,
+                    KindFilter: Array.Empty<PasteKind>(),
+                    LocalOnly: null,
+                    Limit: 20,
+                    After: null));
+                Assert.Equal(1UL, page.QueryGeneration);
+
+                var listener = new RecordingListener();
+                var subscription = host.SubscribeHistory(
+                    new HistoryQuery(
+                        Generation: 1,
+                        SearchText: string.Empty,
+                        KindFilter: Array.Empty<PasteKind>(),
+                        LocalOnly: null,
+                        Limit: 20,
+                        After: null),
+                    listener);
+
+                try
+                {
+                    var first = await listener.FirstSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(1UL, first.QueryGeneration);
+
+                    subscription.SetQuery(new HistoryQuery(
+                        Generation: 2,
+                        SearchText: "crosspaste",
+                        KindFilter: Array.Empty<PasteKind>(),
+                        LocalOnly: null,
+                        Limit: 20,
+                        After: null));
+
+                    var second = await listener.SecondGenerationSnapshot.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(2UL, second.QueryGeneration);
+
+                    subscription.Cancel();
+                    Assert.True(subscription.IsCancelled());
+                }
+                finally
+                {
+                    if (subscription is IDisposable disposable)
+                    {
+                        disposable.Dispose();
+                    }
+                }
+
+                host.Shutdown();
+                Assert.False(host.IsRunning());
+            }
+
+            // Verify app.lock was released by starting and shutting down a second host cleanly.
+            using (var relaunched = FfiCrossPasteHost.Start())
+            {
+                Assert.True(relaunched.IsRunning());
+                relaunched.Shutdown();
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("USERPROFILE", originalUserProfile);
+            try
+            {
+                Directory.Delete(tempHome, recursive: true);
+            }
+            catch
+            {
+                // Best-effort cleanup of isolated temp home.
+            }
+        }
+    }
+}

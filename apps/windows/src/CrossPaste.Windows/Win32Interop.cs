@@ -1,0 +1,366 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using CrossPaste.Core;
+
+namespace CrossPaste.Windows;
+
+/// <summary>
+/// Source-generated, NativeAOT-compatible Win32 interop for global hotkey registration,
+/// floating panel focus tracking/restoration, Ctrl+V paste injection, and the system tray icon.
+/// </summary>
+internal static unsafe partial class Win32Interop
+{
+    public const int GwlExStyle = -20;
+    public const nint WsExToolWindow = 0x00000080;
+
+    public const uint ModAlt = 0x0001;
+    public const uint ModControl = 0x0002;
+    public const uint ModShift = 0x0004;
+    public const uint ModNoRepeat = 0x4000;
+    public const uint VkV = 0x56;
+    public const ushort VkControl = 0x11;
+
+    public const uint WmHotkey = 0x0312;
+    public const uint WmUser = 0x0400;
+    public const uint WmTrayIcon = WmUser + 0x101;
+    public const uint WmLButtonUp = 0x0202;
+    public const uint WmRButtonUp = 0x0205;
+    public const uint WmContextMenu = 0x007B;
+
+    public const int SwHide = 0;
+    public const int SwShow = 5;
+
+    private const uint InputKeyboard = 1;
+    private const uint KeyeventfKeyup = 0x0002;
+
+    private const uint NimAdd = 0x00000000;
+    private const uint NimModify = 0x00000001;
+    private const uint NimDelete = 0x00000002;
+    private const uint NifMessage = 0x00000001;
+    private const uint NifIcon = 0x00000002;
+    private const uint NifTip = 0x00000004;
+
+    private const uint MfString = 0x00000000;
+    private const uint MfGrayed = 0x00000001;
+    private const uint MfSeparator = 0x00000800;
+    private const uint TpmReturnCmd = 0x0100;
+    private const uint TpmRightButton = 0x0002;
+    private const uint MbOk = 0x00000000;
+    private const uint MbIconError = 0x00000010;
+    private const uint MbIconInformation = 0x00000040;
+    private const uint MbSetForeground = 0x00010000;
+
+    private const nint IdiApplication = 32512;
+
+    private static readonly ConcurrentDictionary<nint, Func<uint, nuint, nint, bool>> SubclassHandlers = new();
+    private const nuint SubclassId = 0x4350_0001;
+
+    [LibraryImport("user32.dll")]
+    public static partial uint GetDpiForWindow(nint hWnd);
+
+    [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint RegisterWindowMessage(string lpString);
+
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBox(nint hWnd, string lpText, string lpCaption, uint uType);
+
+    public static void ShowInfoMessageBox(nint ownerHwnd, string title, string message)
+    {
+        _ = MessageBox(ownerHwnd, message, title, MbOk | MbIconInformation | MbSetForeground);
+    }
+
+    public static void ShowErrorMessageBox(nint ownerHwnd, string title, string message)
+    {
+        _ = MessageBox(ownerHwnd, message, title, MbOk | MbIconError | MbSetForeground);
+    }
+
+    [LibraryImport("user32.dll")]
+    public static partial nint GetForegroundWindow();
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool SetForegroundWindow(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool IsWindow(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    public static partial nint GetWindowLongPtr(nint hWnd, int nIndex);
+
+    [LibraryImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    public static partial nint SetWindowLongPtr(nint hWnd, int nIndex, nint dwNewLong);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool RegisterHotKey(nint hWnd, int id, uint fsModifiers, uint vk);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool UnregisterHotKey(nint hWnd, int id);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint SendInput(uint cInputs, Input* pInputs, int cbSize);
+
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowSubclass(
+        nint hWnd,
+        delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> pfnSubclass,
+        nuint uIdSubclass,
+        nuint dwRefData);
+
+    [LibraryImport("comctl32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool RemoveWindowSubclass(
+        nint hWnd,
+        delegate* unmanaged[Stdcall]<nint, uint, nuint, nint, nuint, nuint, nint> pfnSubclass,
+        nuint uIdSubclass);
+
+    [LibraryImport("comctl32.dll")]
+    private static partial nint DefSubclassProc(nint hWnd, uint uMsg, nuint wParam, nint lParam);
+
+    [LibraryImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShellNotifyIcon(uint dwMessage, NotifyIconDataW* lpData);
+
+    [LibraryImport("user32.dll", EntryPoint = "LoadIconW")]
+    private static partial nint LoadIcon(nint hInstance, nint lpIconName);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint CreatePopupMenu();
+
+    [LibraryImport("user32.dll", EntryPoint = "AppendMenuW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AppendMenu(nint hMenu, uint uFlags, nuint uIDNewItem, string? lpNewItem);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint TrackPopupMenu(
+        nint hMenu,
+        uint uFlags,
+        int x,
+        int y,
+        int nReserved,
+        nint hWnd,
+        nint prcRect);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyMenu(nint hMenu);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetCursorPos(out Point lpPoint);
+
+    public static void ApplyToolWindowStyle(nint hWnd)
+    {
+        var exStyle = GetWindowLongPtr(hWnd, GwlExStyle);
+        SetWindowLongPtr(hWnd, GwlExStyle, exStyle | WsExToolWindow);
+    }
+
+    public static bool InstallWindowMessageHook(nint hWnd, Func<uint, nuint, nint, bool> handler)
+    {
+        SubclassHandlers[hWnd] = handler;
+        return SetWindowSubclass(hWnd, &WindowSubclassProc, SubclassId, 0);
+    }
+
+    public static void RemoveWindowMessageHook(nint hWnd)
+    {
+        SubclassHandlers.TryRemove(hWnd, out _);
+        RemoveWindowSubclass(hWnd, &WindowSubclassProc, SubclassId);
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static nint WindowSubclassProc(
+        nint hWnd,
+        uint uMsg,
+        nuint wParam,
+        nint lParam,
+        nuint uIdSubclass,
+        nuint dwRefData)
+    {
+        if (SubclassHandlers.TryGetValue(hWnd, out var handler) && handler(uMsg, wParam, lParam))
+        {
+            return 0;
+        }
+        return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+    }
+
+    public static bool AddTrayIcon(nint hWnd, uint id, string tooltip)
+    {
+        var data = CreateNotifyIconData(hWnd, id, tooltip);
+        return ShellNotifyIcon(NimAdd, &data);
+    }
+
+    public static bool UpdateTrayIconTooltip(nint hWnd, uint id, string tooltip)
+    {
+        var data = CreateNotifyIconData(hWnd, id, tooltip);
+        data.uFlags = NifTip;
+        return ShellNotifyIcon(NimModify, &data);
+    }
+
+    public static void RemoveTrayIcon(nint hWnd, uint id)
+    {
+        var data = new NotifyIconDataW
+        {
+            cbSize = (uint)sizeof(NotifyIconDataW),
+            hWnd = hWnd,
+            uID = id
+        };
+        ShellNotifyIcon(NimDelete, &data);
+    }
+
+    public static uint ShowTrayContextMenu(nint hWnd, string syncStatusLabel, uint openCmdId, uint quitCmdId)
+    {
+        var menu = CreatePopupMenu();
+        if (menu == 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            AppendMenu(menu, MfString, openCmdId, "Open CrossPaste (Alt+Shift+V)");
+            AppendMenu(menu, MfString | MfGrayed, 0, syncStatusLabel);
+            AppendMenu(menu, MfSeparator, 0, null);
+            AppendMenu(menu, MfString, quitCmdId, "Quit CrossPaste");
+
+            GetCursorPos(out var pt);
+            SetForegroundWindow(hWnd);
+            return TrackPopupMenu(menu, TpmReturnCmd | TpmRightButton, pt.X, pt.Y, 0, hWnd, 0);
+        }
+        finally
+        {
+            DestroyMenu(menu);
+        }
+    }
+
+    public static bool SendCtrlV()
+    {
+        var inputs = stackalloc Input[4];
+
+        inputs[0] = CreateKeyInput(VkControl, keyUp: false);
+        inputs[1] = CreateKeyInput((ushort)VkV, keyUp: false);
+        inputs[2] = CreateKeyInput((ushort)VkV, keyUp: true);
+        inputs[3] = CreateKeyInput(VkControl, keyUp: true);
+
+        return SendInput(4, inputs, sizeof(Input)) == 4;
+    }
+
+    private static Input CreateKeyInput(ushort vk, bool keyUp)
+    {
+        var input = new Input { type = InputKeyboard };
+        input.u.ki = new KeybdInput
+        {
+            wVk = vk,
+            wScan = 0,
+            dwFlags = keyUp ? KeyeventfKeyup : 0,
+            time = 0,
+            dwExtraInfo = 0
+        };
+        return input;
+    }
+
+    private static NotifyIconDataW CreateNotifyIconData(nint hWnd, uint id, string tooltip)
+    {
+        var data = new NotifyIconDataW
+        {
+            cbSize = (uint)sizeof(NotifyIconDataW),
+            hWnd = hWnd,
+            uID = id,
+            uFlags = NifMessage | NifIcon | NifTip,
+            uCallbackMessage = WmTrayIcon,
+            hIcon = LoadIcon(0, IdiApplication)
+        };
+
+        var span = tooltip.AsSpan();
+        var maxLen = Math.Min(span.Length, 127);
+        for (var i = 0; i < maxLen; i++)
+        {
+            data.szTip[i] = span[i];
+        }
+        data.szTip[maxLen] = '\0';
+        return data;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input
+    {
+        public uint type;
+        public InputUnion u;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public MouseInput mi;
+        [FieldOffset(0)] public KeybdInput ki;
+        [FieldOffset(0)] public HardwareInput hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public nuint dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeybdInput
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public nuint dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HardwareInput
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconDataW
+    {
+        public uint cbSize;
+        public nint hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public nint hIcon;
+        public fixed char szTip[128];
+        public uint dwState;
+        public uint dwStateMask;
+        public fixed char szInfo[256];
+        public uint uTimeoutOrVersion;
+        public fixed char szInfoTitle[64];
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public nint hBalloonIcon;
+    }
+}
+
+internal sealed class WindowsPasteKeystrokeDispatcher : IPasteKeystrokeDispatcher
+{
+    public bool SendCtrlV() => Win32Interop.SendCtrlV();
+}
