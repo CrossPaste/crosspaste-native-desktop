@@ -35,13 +35,13 @@ Older clients that only implement pairing v1/v2 must update to a v3 build before
 
 | Layer | Crate / choice |
 |---|---|
-| Application binary (`crosspaste`), service wiring, queries/commands for the UI | `crosspaste-app` |
+| Application core, headless/CLI binary (`crosspaste`), service wiring, queries/commands and FFI bridge for native UIs | `crosspaste-app` (and a thin FFI bindings crate, e.g. UniFFI) |
 | Protocol objects, paste model, codecs | `crosspaste-core` |
 | Crypto (identity keys, message cipher, peer authentication) | `crosspaste-crypto` |
 | Crypto primitives, pairing v3 | RustCrypto (P-256, SPAKE2, HKDF, AES-256-CBC with PKCS#7 padding), matching the Kotlin key schedule |
 | Storage: the legacy schema, migrations, DAOs | `crosspaste-storage` (rusqlite, bundled SQLite with FTS5) |
 | Networking | tokio, axum (server), reqwest (client), tokio-tungstenite (WebSocket), mdns-sd |
-| UI | Slint; HTML editing in an on-demand system WebView (wry) |
+| UI | Native per-platform UI over the shared Rust core: **SwiftUI + AppKit** (macOS), **WinUI 3** (Windows), **GTK4** (Linux); HTML editing in an on-demand native WebView (`WKWebView` / `WebView2` / `WebKitGTK`) |
 | OS integration (keychain, DPAPI, later clipboard, tray, hotkeys) | `crosspaste-platform` |
 | Platform | security-framework (Keychain), objc2 (other macOS APIs), windows-rs (Windows), x11rb + Wayland (Linux) |
 

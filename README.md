@@ -34,8 +34,8 @@ See [docs/REWRITE.md](docs/REWRITE.md) for the plan and progress, and `docs/rewr
 
 ## Direction
 
-- Rust core (sync protocol, encryption, pairing, storage, discovery)
-- Slint for the cross-platform UI
+- Rust core (sync protocol, encryption, pairing, storage, discovery, clipboard services)
+- Native per-platform UI shells (SwiftUI + AppKit on macOS, WinUI 3 on Windows, GTK4 on Linux) calling the shared Rust core through a thin FFI bridge
 - Thin per-platform layers calling system APIs directly (objc2 / windows-rs / x11rb + Wayland)
 - Wire-compatible with the existing desktop, mobile, and browser extension clients — the network protocol does not change
 
