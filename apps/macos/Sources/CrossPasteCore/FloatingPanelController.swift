@@ -19,7 +19,7 @@ public final class CrossPastePanel: NSPanel {
         standardWindowButton(.closeButton)?.isHidden = true
         standardWindowButton(.miniaturizeButton)?.isHidden = true
         standardWindowButton(.zoomButton)?.isHidden = true
-        isMovableByWindowBackground = true
+        isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         backgroundColor = .clear
@@ -45,6 +45,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var hostingView: NSHostingView<HistoryPanelView>?
     private var previousApp: NSRunningApplication?
     private var outsideClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var localFlagsMonitor: Any?
     private var focusToken: Int = 0
 
     public var isVisible: Bool {
@@ -63,7 +65,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         self.pasteController = pasteController ?? PasteActionController()
         self.permissionChecker = permissionChecker
         self.fallbackHUD = fallbackHUD ?? FallbackHUD()
-        self.panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 540))
+        self.panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
         super.init()
         self.panel.delegate = self
         rebuildContentView()
@@ -85,20 +89,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         if !panel.isVisible {
             capturePreviousApplication()
-            positionPanelNearCursorScreen()
         }
+
+        store.activateSubscription(host: host)
+        positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
 
         focusToken &+= 1
         rebuildContentView()
-        store.activateSubscription(host: host)
 
         panel.orderFrontRegardless()
         panel.makeKey()
         installOutsideClickMonitor()
+        installLocalKeyMonitors()
     }
 
     public func hidePanel(restoreFocus: Bool) {
         removeOutsideClickMonitor()
+        removeLocalKeyMonitors()
         store.deactivateSubscription()
         panel.orderOut(nil)
 
@@ -110,6 +117,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        // Don't dismiss the panel when its own sheet (detail preview) becomes key.
+        if panel.attachedSheet != nil {
+            return
+        }
         if panel.isVisible {
             hidePanel(restoreFocus: false)
         }
@@ -124,24 +135,25 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func positionPanelNearCursorScreen() {
+    private func positionPanelAtBottomOfActiveScreen(height: CGFloat) {
         let mouseLocation = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
-        guard let visibleFrame = screen?.visibleFrame else { return }
+        guard let screenFrame = screen?.frame else { return }
 
-        let size = panel.frame.size
-        let x = visibleFrame.midX - size.width / 2
-        let y = visibleFrame.maxY - size.height - 96
-        let clampedY = max(visibleFrame.minY + 24, y)
-        panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
+        let targetFrame = SearchWindowMetrics.bottomDockedFrame(
+            screenFrame: screenFrame,
+            searchWindowHeight: height
+        )
+        panel.setFrame(targetFrame, display: true)
     }
 
     private func rebuildContentView() {
         let rootView = HistoryPanelView(
             store: store,
             focusToken: focusToken,
+            previousAppName: previousApp?.localizedName,
             isAccessibilityTrusted: permissionChecker.isAccessibilityTrusted(),
             onSelectPaste: { [weak self] pasteId, mode in
                 self?.handlePasteSelection(pasteId: pasteId, mode: mode)
@@ -203,11 +215,86 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         )
     }
 
+    private func installLocalKeyMonitors() {
+        removeLocalKeyMonitors()
+
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                let ctrlPressed = event.modifierFlags.contains(.control)
+                if self.store.showTop9Badges != ctrlPressed {
+                    self.store.showTop9Badges = ctrlPressed
+                }
+            }
+            return event
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel.isVisible else { return event }
+            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+            // Ctrl+1..9: quick paste top-9 card directly (matching SidePasteboardContentView.kt)
+            if mods == .control,
+               let chars = event.charactersIgnoringModifiers,
+               let digit = Int(chars),
+               (1...9).contains(digit)
+            {
+                let index = digit - 1
+                if index < self.store.items.count {
+                    let pasteId = self.store.items[index].id
+                    self.handlePasteSelection(pasteId: pasteId, mode: .default)
+                    return nil
+                }
+            }
+
+            // Ctrl+N / Ctrl+P: next / previous card (matching SearchWindowKeys.kt)
+            if mods == .control, let chars = event.charactersIgnoringModifiers?.lowercased() {
+                if chars == "n" {
+                    self.store.moveSelection(delta: 1)
+                    return nil
+                }
+                if chars == "p" {
+                    self.store.moveSelection(delta: -1)
+                    return nil
+                }
+            }
+
+            // Cmd+Y: open on-demand detail preview for selected card
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "y" {
+                if let selected = self.store.selectedCard {
+                    self.store.openDetail(pasteId: selected.id)
+                    return nil
+                }
+            }
+
+            // Cmd+Backspace: delete selected card
+            if mods == .command, event.keyCode == 51 {
+                if let selected = self.store.selectedCard {
+                    self.store.deletePaste(pasteId: selected.id)
+                    return nil
+                }
+            }
+
+            return event
+        }
+    }
+
+    private func removeLocalKeyMonitors() {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+        if let monitor = localFlagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            localFlagsMonitor = nil
+        }
+    }
+
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible else { return }
+                guard let self, self.panel.isVisible, self.panel.attachedSheet == nil else { return }
                 let clickLocation = NSEvent.mouseLocation
                 if !self.panel.frame.contains(clickLocation) {
                     self.hidePanel(restoreFocus: false)

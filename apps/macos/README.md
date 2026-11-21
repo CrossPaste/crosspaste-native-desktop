@@ -30,10 +30,14 @@ apps/macos/.build/debug/CrossPaste.app/Contents/MacOS/CrossPaste --minimize
 
 ## Controls
 
-- **Global hotkey**: `⌥⇧V` (Option + Shift + V) — toggle the non-activating floating panel
+- **Global hotkey**: `⌥⇧V` (Option + Shift + V) — toggle the bottom-docked full-width search window (default `332 pt` height, `252×252 pt` square cards matching Kotlin Desktop 1:1)
 - **Menu bar icon**: Open History / Sync status / Accessibility Settings / Quit CrossPaste
+- **Top bar**: `"Paste to <App>"` indicator, centered search field with type filter dropdown (`All`, `Text`, `HTML`, `RTF`, `URL`, `Image`, `Files`, `Color`), and horizontal tag filter / creation bar
 - **Keyboard inside panel**:
-  - `↑` / `↓`: move selection
-  - `↵` (Return): paste selected item (`⇧↵` for primary representation only)
-  - `Esc`: close panel and restore previous app focus
+  - `←` / `→` (or `↑` / `↓`, `Ctrl+P` / `Ctrl+N`): move horizontal card selection
+  - `↵` (Return) or double-click card: paste selected item (`⇧↵` for primary representation only)
+  - `Ctrl` (hold): show `#1`–`#9` badges; `Ctrl+1`…`Ctrl+9` quick-pastes directly
+  - `⌘Y` (or right-click → Quick Preview): open on-demand detail sheet (full text, image + pixel dimensions, file list, tags)
+  - `⌘⌫` (or right-click → Delete): delete selected item
+  - `Esc`: close detail sheet (if open) or close panel and restore previous app focus
   - CJK / Japanese IME composition is preserved (`hasMarkedText()` prevents accidental navigation/close)

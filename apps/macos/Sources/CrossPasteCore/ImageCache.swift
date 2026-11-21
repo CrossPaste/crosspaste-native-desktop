@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import SwiftUI
 
 /// Lightweight in-memory image cache that decodes thumbnails and source app icons off the main thread.
 public final class ImageCache: @unchecked Sendable {
@@ -64,5 +65,46 @@ public final class ImageCache: @unchecked Sendable {
             return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
         return NSImage(contentsOfFile: path)
+    }
+}
+
+/// SwiftUI view that renders a cached image or decodes it off the main thread via `ImageCache`.
+public struct AsyncCachedImage<Placeholder: View>: View {
+    public let path: String
+    public let maxPixelSize: Int
+    @ViewBuilder public let placeholder: () -> Placeholder
+
+    @State private var loadedImage: NSImage?
+
+    public init(
+        path: String,
+        maxPixelSize: Int,
+        @ViewBuilder placeholder: @escaping () -> Placeholder
+    ) {
+        self.path = path
+        self.maxPixelSize = maxPixelSize
+        self.placeholder = placeholder
+    }
+
+    public var body: some View {
+        Group {
+            if let image = loadedImage ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: "\(path)#\(maxPixelSize)") {
+            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
+                loadedImage = cached
+                return
+            }
+            ImageCache.shared.loadImage(path: path, maxPixelSize: maxPixelSize) { image in
+                loadedImage = image
+            }
+        }
     }
 }

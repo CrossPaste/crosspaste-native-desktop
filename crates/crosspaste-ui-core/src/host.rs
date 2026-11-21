@@ -5,7 +5,11 @@ use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstance
 
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
-use crate::model::{HistoryQuery, HistorySnapshot, PasteWriteMode, PasteWriteOutcome, SyncStatus};
+use crate::model::{
+    HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT,
+    PasteDetailViewModel, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+use crate::relative_time::{RelativeTime, format_relative_times_now};
 
 /// Long-lived in-process GUI application host.
 ///
@@ -18,6 +22,7 @@ use crate::model::{HistoryQuery, HistorySnapshot, PasteWriteMode, PasteWriteOutc
 pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
+    search_window_height: u32,
     history: Mutex<Option<Arc<HistoryService>>>,
     service_host: Mutex<Option<ServiceHost>>,
 }
@@ -44,11 +49,15 @@ impl AppHost {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
+        let search_window_height = u32::try_from(app.search_window_height())
+            .unwrap_or(crate::model::DEFAULT_SEARCH_WINDOW_HEIGHT)
+            .clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
         let history = Arc::new(HistoryService::new(app.paste_dao().clone(), runtime));
         Ok(Self {
             sync_status,
             app_instance_id,
+            search_window_height,
             history: Mutex::new(Some(history)),
             service_host: Mutex::new(Some(service_host)),
         })
@@ -60,6 +69,11 @@ impl AppHost {
 
     pub fn app_instance_id(&self) -> &str {
         &self.app_instance_id
+    }
+
+    /// Configured bottom search window height in logical units (dp/pt), clamped to `250..=420`.
+    pub fn search_window_height(&self) -> u32 {
+        self.search_window_height
     }
 
     pub fn is_running(&self) -> bool {
@@ -149,6 +163,115 @@ impl AppHost {
         mode: PasteWriteMode,
     ) -> Result<PasteWriteOutcome, UiError> {
         self.copy_paste(paste_id, mode, false)
+    }
+
+    /// Loads full on-demand details for a single clipboard item, including full text, HTML/RTF
+    /// source, resolved file paths, image pixel dimensions, and linked tag IDs.
+    pub fn get_paste_detail(&self, paste_id: i64) -> Result<PasteDetailViewModel, UiError> {
+        let (paste_dao, tag_dao) = self.daos()?;
+        let paste = paste_dao
+            .get_no_delete_paste_data(paste_id)?
+            .ok_or(UiError::PasteNotFound { paste_id })?;
+        let tag_ids = tag_dao.get_paste_tags(paste_id)?;
+        Ok(PasteDetailViewModel::from_paste_data(
+            &paste,
+            tag_ids,
+            paste_dao.user_data_path_provider(),
+        ))
+    }
+
+    /// Marks the paste deleted (matching Kotlin `DesktopPasteMenuService.deletePasteData`),
+    /// removing it from history and triggering live subscription updates.
+    pub fn delete_paste(&self, paste_id: i64) -> Result<(), UiError> {
+        let (paste_dao, _) = self.daos()?;
+        paste_dao.mark_delete_paste_data(paste_id)?;
+        Ok(())
+    }
+
+    /// Returns all tags ordered by `sortOrder ASC`.
+    pub fn list_tags(&self) -> Result<Vec<PasteTagViewModel>, UiError> {
+        let (_, tag_dao) = self.daos()?;
+        Ok(tag_dao
+            .get_all_tags()?
+            .into_iter()
+            .map(PasteTagViewModel::from)
+            .collect())
+    }
+
+    /// Creates a new tag placed at the end of the sort order.
+    pub fn create_tag(&self, name: String, color: i64) -> Result<PasteTagViewModel, UiError> {
+        let (_, tag_dao) = self.daos()?;
+        let trimmed = name.trim();
+        let id = tag_dao.create_paste_tag(trimmed, color)?;
+        let tag = tag_dao
+            .get_all_tags()?
+            .into_iter()
+            .find(|tag| tag.id == id)
+            .map(PasteTagViewModel::from)
+            .unwrap_or(PasteTagViewModel {
+                id,
+                name: trimmed.to_owned(),
+                color,
+                sort_order: 0,
+            });
+        Ok(tag)
+    }
+
+    /// Renames an existing tag.
+    pub fn rename_tag(&self, tag_id: i64, name: String) -> Result<(), UiError> {
+        let (_, tag_dao) = self.daos()?;
+        tag_dao.update_paste_tag_name(tag_id, name.trim())?;
+        Ok(())
+    }
+
+    /// Deletes a tag and unlinks it from all pastes.
+    pub fn delete_tag(&self, tag_id: i64) -> Result<(), UiError> {
+        let (_, tag_dao) = self.daos()?;
+        tag_dao.delete_paste_tag(tag_id)?;
+        Ok(())
+    }
+
+    /// Updates tag sort order (`1..=N` in the given order).
+    pub fn reorder_tags(&self, ordered_ids: Vec<i64>) -> Result<(), UiError> {
+        let (_, tag_dao) = self.daos()?;
+        tag_dao.update_paste_tags_sort_order(&ordered_ids)?;
+        Ok(())
+    }
+
+    /// Returns the tag IDs linked to a single paste.
+    pub fn get_paste_tags(&self, paste_id: i64) -> Result<Vec<i64>, UiError> {
+        let (_, tag_dao) = self.daos()?;
+        Ok(tag_dao.get_paste_tags(paste_id)?)
+    }
+
+    /// Toggles the link between `paste_id` and `tag_id` and returns the updated tag ID list.
+    pub fn toggle_paste_tag(&self, paste_id: i64, tag_id: i64) -> Result<Vec<i64>, UiError> {
+        let (_, tag_dao) = self.daos()?;
+        tag_dao.switch_pin_paste_tag(paste_id, tag_id)?;
+        Ok(tag_dao.get_paste_tags(paste_id)?)
+    }
+
+    /// Computes relative time labels for visible rows without republishing history snapshots.
+    pub fn format_relative_times(&self, timestamps_ms: &[i64]) -> Vec<RelativeTime> {
+        format_relative_times_now(timestamps_ms)
+    }
+
+    fn daos(
+        &self,
+    ) -> Result<
+        (
+            Arc<crosspaste_storage::paste::SqlPasteDao>,
+            Arc<crosspaste_storage::paste::SqlPasteTagDao>,
+        ),
+        UiError,
+    > {
+        let guard = self
+            .service_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        Ok((app.paste_dao().clone(), app.paste_tag_dao().clone()))
     }
 
     /// Cancels all remaining history subscriptions, stops application services, closes SQLite,
@@ -320,6 +443,91 @@ mod tests {
             .paste_selected(999_999, PasteWriteMode::Default)
             .unwrap_err();
         assert_eq!(err, UiError::PasteNotFound { paste_id: 999_999 });
+        host.shutdown();
+    }
+
+    #[test]
+    fn detail_tags_filtering_and_delete_work_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+        assert_eq!(host.search_window_height(), 332);
+
+        let (p1, p2) = {
+            let guard = host.service_host.lock().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let paste1 = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 1000,
+                source: Some("Notes".into()),
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "first full text payload".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            let paste2 = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 2000,
+                source: Some("Terminal".into()),
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "second item".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            (
+                dao.create_paste_data(&paste1, Some(paste_state::LOADED))
+                    .unwrap(),
+                dao.create_paste_data(&paste2, Some(paste_state::LOADED))
+                    .unwrap(),
+            )
+        };
+
+        let tag = host.create_tag("Work".into(), 0xFF3366FF).unwrap();
+        assert_eq!(tag.name, "Work");
+        assert_eq!(host.list_tags().unwrap().len(), 1);
+
+        let linked = host.toggle_paste_tag(p1, tag.id).unwrap();
+        assert_eq!(linked, vec![tag.id]);
+
+        let filtered = host
+            .query_history_page(HistoryQuery {
+                generation: 1,
+                tag_id: Some(tag.id),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].id, p1);
+        assert_eq!(filtered.items[0].char_count, Some(23));
+
+        let detail = host.get_paste_detail(p1).unwrap();
+        assert_eq!(detail.full_text.as_deref(), Some("first full text payload"));
+        assert_eq!(detail.tag_ids, vec![tag.id]);
+
+        host.rename_tag(tag.id, "Pinned".into()).unwrap();
+        assert_eq!(host.list_tags().unwrap()[0].name, "Pinned");
+
+        host.delete_paste(p2).unwrap();
+        let remaining = host
+            .query_history_page(HistoryQuery {
+                generation: 2,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(remaining.items.len(), 1);
+        assert_eq!(remaining.items[0].id, p1);
+
+        host.delete_tag(tag.id).unwrap();
+        assert!(host.list_tags().unwrap().is_empty());
+        assert!(host.get_paste_tags(p1).unwrap().is_empty());
+
         host.shutdown();
     }
 }

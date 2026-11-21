@@ -2,238 +2,342 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
-struct AsyncPathImage: View {
-    let path: String
-    let maxPixelSize: Int
-    @State private var image: NSImage?
-
-    var body: some View {
-        Group {
-            if let image {
-                Image(nsImage: image)
-                    .resizable()
-                    .interpolation(.high)
-            } else {
-                Color.primary.opacity(0.06)
-            }
-        }
-        .task(id: path) {
-            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
-                image = cached
-                return
-            }
-            ImageCache.shared.loadImage(path: path, maxPixelSize: maxPixelSize) { loaded in
-                image = loaded
-            }
-        }
-    }
-}
-
+/// 1:1 native SwiftUI port of Kotlin `SidePasteItemView` + `SidePasteLayoutView` +
+/// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView`.
 public struct PasteCardRowView: View {
     public let card: PasteCardViewModel
+    public let index: Int
+    public let metrics: SearchWindowMetrics
     public let isSelected: Bool
+    public let showTop9: Bool
+    public let relativeTime: String
+    public let tags: [PasteTagViewModel]
     public let onSelect: () -> Void
-    public let onPaste: () -> Void
+    public let onDoubleTap: () -> Void
+    public let onCopy: () -> Void
+    public let onPaste: (PasteWriteMode) -> Void
+    public let onOpenDetail: () -> Void
+    public let onToggleTag: (Int64) -> Void
+    public let onDelete: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered: Bool = false
 
     public init(
         card: PasteCardViewModel,
+        index: Int,
+        metrics: SearchWindowMetrics,
         isSelected: Bool,
+        showTop9: Bool,
+        relativeTime: String,
+        tags: [PasteTagViewModel],
         onSelect: @escaping () -> Void,
-        onPaste: @escaping () -> Void
+        onDoubleTap: @escaping () -> Void,
+        onCopy: @escaping () -> Void,
+        onPaste: @escaping (PasteWriteMode) -> Void,
+        onOpenDetail: @escaping () -> Void,
+        onToggleTag: @escaping (Int64) -> Void,
+        onDelete: @escaping () -> Void
     ) {
         self.card = card
+        self.index = index
+        self.metrics = metrics
         self.isSelected = isSelected
+        self.showTop9 = showTop9
+        self.relativeTime = relativeTime
+        self.tags = tags
         self.onSelect = onSelect
+        self.onDoubleTap = onDoubleTap
+        self.onCopy = onCopy
         self.onPaste = onPaste
+        self.onOpenDetail = onOpenDetail
+        self.onToggleTag = onToggleTag
+        self.onDelete = onDelete
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            headerRow
-            contentBody
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(
-                    isSelected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.06),
-                    lineWidth: isSelected ? 1.25 : 0.5
+        let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
+
+        ZStack(alignment: .bottomLeading) {
+            VStack(spacing: 0) {
+                titleHeader
+                contentArea
+            }
+            .frame(width: metrics.cardSize, height: metrics.cardSize)
+            .background(Color(nsColor: .controlBackgroundColor))
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
+                    lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
                 )
-        )
-        .contentShape(Rectangle())
+            )
+            .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
+
+            if showTop9 && index < 9 {
+                top9Badge
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardSize)
+        .contentShape(shape)
+        .onHover { hovering in
+            isHovered = hovering
+        }
         .onTapGesture(count: 2) {
             onSelect()
-            onPaste()
+            onDoubleTap()
         }
         .onTapGesture(count: 1) {
             onSelect()
         }
+        .contextMenu {
+            Button("Paste") {
+                onPaste(.default)
+            }
+            Button("Paste Plain Text") {
+                onPaste(.primaryOnly)
+            }
+            Button("Copy") {
+                onCopy()
+            }
+            Button("Quick Preview…") {
+                onOpenDetail()
+            }
+
+            Divider()
+
+            Menu("Tags") {
+                if tags.isEmpty {
+                    Text("No tags")
+                } else {
+                    ForEach(tags, id: \.id) { tag in
+                        Button {
+                            onToggleTag(tag.id)
+                        } label: {
+                            Label(tag.name, systemImage: "tag.fill")
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button("Delete", role: .destructive) {
+                onDelete()
+            }
+        }
     }
 
-    private var headerRow: some View {
-        HStack(spacing: 6) {
-            if let iconPath = card.sourceIconPath, !iconPath.isEmpty {
-                AsyncPathImage(path: iconPath, maxPixelSize: 32)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 15, height: 15)
-                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-            } else {
-                Image(systemName: kindSymbol)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 15, height: 15)
+    private var titleHeader: some View {
+        let isDark = colorScheme == .dark
+        let bgArgb = SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
+        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.title ?? SearchWindowMetrics.defaultTypeTitle(for: card.kind))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(fg)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if !relativeTime.isEmpty {
+                    Text(relativeTime)
+                        .font(.system(size: 11))
+                        .foregroundStyle(fg.opacity(0.85))
+                        .lineLimit(1)
+                }
             }
 
-            Text(card.sourceApp ?? kindLabel)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            Spacer(minLength: 0)
 
-            Text(kindLabel)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(Color.primary.opacity(0.07), in: Capsule())
+            sourceOrTypeIcon(foreground: fg)
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 12)
+        .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
+        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
+    }
 
-            if let fileCount = card.fileCount, fileCount > 0 {
-                Text("\(fileCount) \(fileCount == 1 ? "file" : "files")")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(Color.primary.opacity(0.07), in: Capsule())
+    @ViewBuilder
+    private func sourceOrTypeIcon(foreground: Color) -> some View {
+        if let iconPath = card.sourceIconPath {
+            AsyncCachedImage(path: iconPath, maxPixelSize: 64) {
+                Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(foreground.opacity(0.9))
             }
-
-            if card.isRemote {
-                Image(systemName: "network")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                    .help("Synced from remote device")
-            }
-
-            if card.favorite {
-                Image(systemName: "star.fill")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.yellow)
-            }
-
-            if card.isLoading {
-                ProgressView()
-                    .controlSize(.mini)
-            }
-
-            Spacer(minLength: 4)
-
-            let sizeText = ColorFormatting.formatByteCount(card.sizeBytes)
-            if !sizeText.isEmpty && (card.kind == .image || card.kind == .file) {
-                Text(sizeText)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-
-            Text(ColorFormatting.formatTimestamp(ms: card.createdAtMs))
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
+            .frame(width: 30, height: 30)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        } else {
+            Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(foreground.opacity(0.9))
+                .frame(width: 30, height: 30)
         }
     }
 
     @ViewBuilder
-    private var contentBody: some View {
-        switch card.kind {
-        case .color:
-            HStack(spacing: 10) {
-                if let argb = card.colorArgb {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(ColorFormatting.swiftUIColor(fromArgb: argb))
-                        .frame(width: 34, height: 24)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.5)
-                        )
-                    Text(card.preview.isEmpty ? ColorFormatting.hexString(fromArgb: argb) : card.preview)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .lineLimit(1)
-                } else {
-                    previewText
-                }
+    private var contentArea: some View {
+        if card.isLoading {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Loading…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
-
-        case .image:
-            HStack(alignment: .center, spacing: 10) {
-                if let thumbPath = card.thumbnailPath, !thumbPath.isEmpty {
-                    AsyncPathImage(path: thumbPath, maxPixelSize: 160)
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 72, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5)
-                        )
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    if let title = card.title {
-                        Text(title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    Text(card.preview.isEmpty ? "Image" : card.preview)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+            .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+        } else {
+            switch card.kind {
+            case .color:
+                colorContent
+            case .image:
+                imageContent
+            case .url:
+                urlContent
+            case .file:
+                fileContent
+            case .text, .html, .rtf, .unknown:
+                textContent
             }
+        }
+    }
 
-        default:
+    private var textContent: some View {
+        ZStack(alignment: .bottom) {
+            Text(card.preview.isEmpty ? "Empty" : card.preview)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineLimit(9)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(12)
+
+            if let charCount = card.charCount {
+                bottomGradientBar(text: "\(charCount) characters")
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+    }
+
+    private var colorContent: some View {
+        let argb = card.colorArgb ?? Int32(bitPattern: 0xFF80_8080)
+        let color = ColorFormatting.swiftUIColor(fromArgb: argb)
+        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: argb)
+        return ZStack {
+            color
+            Text(ColorFormatting.hexString(fromArgb: argb))
+                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                .foregroundStyle(fg)
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+    }
+
+    private var imageContent: some View {
+        ZStack {
+            if let path = card.thumbnailPath {
+                AsyncCachedImage(path: path, maxPixelSize: 512) {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                .padding(6)
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 36))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+    }
+
+    private var urlContent: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Image(systemName: "globe")
+                    .font(.system(size: 40))
+                    .foregroundStyle(.secondary.opacity(0.65))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             VStack(alignment: .leading, spacing: 2) {
-                if let title = card.title {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
+                if let urlTitle = card.urlTitle, !urlTitle.isEmpty {
+                    Text(urlTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                 }
-                previewText
+                Text(card.urlRaw ?? card.preview)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(card.urlTitle == nil ? 2 : 1)
             }
+            .padding(.horizontal, 10)
+            .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
+            .background(Color.primary.opacity(0.05))
         }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
-    private var previewText: some View {
-        Text(card.preview.isEmpty ? "(Empty)" : card.preview)
-            .font(.system(size: 13))
-            .foregroundStyle(card.preview.isEmpty ? .tertiary : .primary)
-            .lineLimit(3)
-            .multilineTextAlignment(.leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private var fileContent: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: (card.fileCount ?? 1) > 1 ? "doc.on.doc" : "doc.fill")
+                    .font(.system(size: 42))
+                    .foregroundStyle(.secondary.opacity(0.75))
+
+                if let count = card.fileCount, count > 1 {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor)
+                        .clipShape(Capsule())
+                        .offset(x: 10, y: -6)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(card.primaryFileName ?? card.preview)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
+            .background(Color.primary.opacity(0.05))
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
-    private var kindLabel: String {
-        switch card.kind {
-        case .text: return "Text"
-        case .html: return "HTML"
-        case .url: return "URL"
-        case .rtf: return "RTF"
-        case .image: return "Image"
-        case .file: return "File"
-        case .color: return "Color"
-        case .unknown: return "Item"
-        }
+    private func bottomGradientBar(text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color(nsColor: .controlBackgroundColor).opacity(0),
+                        Color(nsColor: .controlBackgroundColor).opacity(0.92),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
     }
 
-    private var kindSymbol: String {
-        switch card.kind {
-        case .text: return "doc.text"
-        case .html: return "chevron.left.forwardslash.chevron.right"
-        case .url: return "link"
-        case .rtf: return "doc.richtext"
-        case .image: return "photo"
-        case .file: return "doc"
-        case .color: return "paintpalette"
-        case .unknown: return "doc.questionmark"
-        }
+    private var top9Badge: some View {
+        Text("#\(index + 1)")
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .foregroundStyle(.white)
+            .frame(width: 24, height: 16)
+            .background(Color.accentColor)
+            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .padding(.leading, 16)
+            .padding(.bottom, 8)
     }
 }

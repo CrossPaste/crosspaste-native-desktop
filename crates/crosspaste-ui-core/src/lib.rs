@@ -11,14 +11,20 @@
 mod error;
 mod history;
 mod host;
+mod image_size;
 mod model;
+mod relative_time;
 
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use error::UiError;
 pub use history::{HistoryListener, SubscriptionHandle};
 pub use host::AppHost;
 pub use model::{
-    DEFAULT_HISTORY_LIMIT, HistoryCursor, HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT,
-    MAX_PREVIEW_CHARS, PasteCardViewModel, PasteKind, PasteWriteMode, PasteWriteOutcome,
-    SyncStatus,
+    DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor, HistoryQuery,
+    HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_SEARCH_WINDOW_HEIGHT,
+    MIN_SEARCH_WINDOW_HEIGHT, PasteCardViewModel, PasteDetailViewModel, PasteKind,
+    PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+pub use relative_time::{
+    RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,
 };

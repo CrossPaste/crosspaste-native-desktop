@@ -138,6 +138,87 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         return handle
     }
 
+    var tagsValue: [PasteTagViewModel] = []
+    var deletedPasteIds: [Int64] = []
+    var detailHandler: (@Sendable (Int64) throws -> PasteDetailViewModel)?
+    var searchWindowHeightValue: UInt32 = 332
+
+    func searchWindowHeight() -> UInt32 { searchWindowHeightValue }
+
+    func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        if let handler = detailHandler {
+            return try handler(pasteId)
+        }
+        return PasteDetailViewModel(
+            id: pasteId,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            title: nil,
+            sourceApp: "Notes",
+            sourceIconPath: nil,
+            fullText: "full detail \(pasteId)",
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: [],
+            sizeBytes: 12,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+    }
+
+    func deletePaste(pasteId: Int64) throws {
+        lock.lock()
+        deletedPasteIds.append(pasteId)
+        lock.unlock()
+    }
+
+    func listTags() throws -> [PasteTagViewModel] {
+        lock.lock()
+        defer { lock.unlock() }
+        return tagsValue
+    }
+
+    func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        lock.lock()
+        defer { lock.unlock() }
+        let nextId = Int64(tagsValue.count + 1)
+        let tag = PasteTagViewModel(id: nextId, name: name, color: color, sortOrder: nextId)
+        tagsValue.append(tag)
+        return tag
+    }
+
+    func renameTag(tagId: Int64, name: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let idx = tagsValue.firstIndex(where: { $0.id == tagId }) {
+            let old = tagsValue[idx]
+            tagsValue[idx] = PasteTagViewModel(id: old.id, name: name, color: old.color, sortOrder: old.sortOrder)
+        }
+    }
+
+    func deleteTag(tagId: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        tagsValue.removeAll { $0.id == tagId }
+    }
+
+    func reorderTags(orderedIds: [Int64]) throws {}
+
+    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [tagId] }
+
+    func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] {
+        timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
+    }
+
     func syncStatus() -> SyncStatus { syncStatusValue }
 }
 
@@ -175,6 +256,10 @@ private func makeCard(id: Int64, preview: String = "item") -> PasteCardViewModel
         thumbnailPath: nil,
         colorArgb: nil,
         fileCount: nil,
+        charCount: UInt32(preview.count),
+        urlTitle: nil,
+        urlRaw: nil,
+        primaryFileName: nil,
         sizeBytes: 12,
         favorite: false,
         isRemote: false,
@@ -1022,5 +1107,53 @@ final class CrossPasteTests: XCTestCase {
         // Closed store must not be mutated by the invalidated tail refresh.
         XCTAssertFalse(store.isSubscribed)
         XCTAssertEqual(store.items.map(\.id), itemsBeforeClose)
+    }
+
+    func testSearchWindowMetricsMatchKotlinDesktopAppSizeOneToOne() {
+        let defaults = SearchWindowMetrics()
+        XCTAssertEqual(defaults.windowHeight, 332)
+        XCTAssertEqual(defaults.cardSize, 252)
+        XCTAssertEqual(defaults.cardTitleHeight, 60, accuracy: 0.01)
+        XCTAssertEqual(defaults.cardContentHeight, 192, accuracy: 0.01)
+
+        // Clamping matches Kotlin MIN_SEARCH_WINDOW_HEIGHT (250) and MAX_SEARCH_WINDOW_HEIGHT (420).
+        XCTAssertEqual(SearchWindowMetrics(searchWindowHeight: 100).windowHeight, 250)
+        XCTAssertEqual(SearchWindowMetrics(searchWindowHeight: 999).windowHeight, 420)
+
+        // Bottom-docked full-width frame on a 1920x1080 secondary display offset at (1440, 0).
+        let frame = SearchWindowMetrics.bottomDockedFrame(
+            screenFrame: NSRect(x: 1440, y: 0, width: 1920, height: 1080),
+            searchWindowHeight: 332
+        )
+        XCTAssertEqual(frame, NSRect(x: 1440, y: 0, width: 1920, height: 332))
+    }
+
+    @MainActor
+    func testHistoryStoreFiltersByKindAndTagOpensDetailAndDeletesPaste() async throws {
+        let host = FakeAppHost()
+        host.tagsValue = [PasteTagViewModel(id: 7, name: "Work", color: 0xFF3B_82F6, sortOrder: 1)]
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.tags.map(\.name), ["Work"])
+
+        store.selectKind(.image)
+        store.toggleTagFilter(7)
+        try await Task.sleep(for: .milliseconds(40))
+
+        let lastQuery = host.activeSubscriptionHandle?.queries.last
+        XCTAssertEqual(lastQuery?.kindFilter, [.image])
+        XCTAssertEqual(lastQuery?.tagId, 7)
+
+        store.openDetail(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.activeDetail?.id, 42)
+        XCTAssertEqual(store.activeDetail?.fullText, "full detail 42")
+
+        store.deletePaste(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(host.deletedPasteIds, [42])
+        XCTAssertNil(store.activeDetail)
     }
 }

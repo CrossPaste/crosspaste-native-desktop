@@ -1,0 +1,180 @@
+//! Lightweight header-only image dimension reader (PNG, JPEG, GIF, BMP, WebP).
+//!
+//! Avoids decoding full image bitmaps when populating on-demand paste detail metadata.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+const MAX_HEADER_READ_BYTES: usize = 64 * 1024;
+
+/// Reads pixel `(width, height)` from an image file header without decoding the full bitmap.
+pub fn read_image_size(path: &Path) -> Option<(u32, u32)> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    file.by_ref()
+        .take(MAX_HEADER_READ_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    parse_image_size(&buf)
+}
+
+pub(crate) fn parse_image_size(data: &[u8]) -> Option<(u32, u32)> {
+    parse_png(data)
+        .or_else(|| parse_gif(data))
+        .or_else(|| parse_webp(data))
+        .or_else(|| parse_bmp(data))
+        .or_else(|| parse_jpeg(data))
+}
+
+fn parse_png(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 24 || &data[0..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_gif(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || (&data[0..6] != b"GIF87a" && &data[0..6] != b"GIF89a") {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes(data[6..8].try_into().ok()?));
+    let height = u32::from(u16::from_le_bytes(data[8..10].try_into().ok()?));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_bmp(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 26 || &data[0..2] != b"BM" {
+        return None;
+    }
+    let width = i32::from_le_bytes(data[18..22].try_into().ok()?).unsigned_abs();
+    let height = i32::from_le_bytes(data[22..26].try_into().ok()?).unsigned_abs();
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_webp(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 30 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    match &data[12..16] {
+        b"VP8X" => {
+            let w_minus_1 = u32::from_le_bytes([data[24], data[25], data[26], 0]);
+            let h_minus_1 = u32::from_le_bytes([data[27], data[28], data[29], 0]);
+            Some((w_minus_1 + 1, h_minus_1 + 1))
+        }
+        b"VP8 " => {
+            if data[23..26] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let width = u32::from(u16::from_le_bytes(data[26..28].try_into().ok()?) & 0x3FFF);
+            let height = u32::from(u16::from_le_bytes(data[28..30].try_into().ok()?) & 0x3FFF);
+            (width > 0 && height > 0).then_some((width, height))
+        }
+        b"VP8L" => {
+            if data[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes(data[21..25].try_into().ok()?);
+            let width = (bits & 0x3FFF) + 1;
+            let height = ((bits >> 14) & 0x3FFF) + 1;
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+fn parse_jpeg(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2;
+    while i + 1 < data.len() {
+        while i < data.len() && data[i] != 0xFF {
+            i += 1;
+        }
+        while i < data.len() && data[i] == 0xFF {
+            i += 1;
+        }
+        if i >= data.len() {
+            break;
+        }
+        let marker = data[i];
+        i += 1;
+        // Standalone markers without a length field.
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        );
+        if is_sof && seg_len >= 7 {
+            let height = u32::from(u16::from_be_bytes([data[i + 3], data[i + 4]]));
+            let width = u32::from(u16::from_be_bytes([data[i + 5], data[i + 6]]));
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_png_header_dimensions() {
+        let mut header = vec![0u8; 24];
+        header[0..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        header[12..16].copy_from_slice(b"IHDR");
+        header[16..20].copy_from_slice(&1920u32.to_be_bytes());
+        header[20..24].copy_from_slice(&1080u32.to_be_bytes());
+        assert_eq!(parse_image_size(&header), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn parses_gif_header_dimensions() {
+        let mut header = vec![0u8; 10];
+        header[0..6].copy_from_slice(b"GIF89a");
+        header[6..8].copy_from_slice(&640u16.to_le_bytes());
+        header[8..10].copy_from_slice(&480u16.to_le_bytes());
+        assert_eq!(parse_image_size(&header), Some((640, 480)));
+    }
+
+    #[test]
+    fn parses_jpeg_sof0_dimensions() {
+        let data = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0
+            0x02, 0x00, // height = 512
+            0x03, 0x20, // width = 800
+            0x01, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(parse_image_size(&data), Some((800, 512)));
+    }
+
+    #[test]
+    fn parses_webp_vp8x_dimensions() {
+        let mut data = vec![0u8; 30];
+        data[0..4].copy_from_slice(b"RIFF");
+        data[8..12].copy_from_slice(b"WEBP");
+        data[12..16].copy_from_slice(b"VP8X");
+        // width - 1 = 1023, height - 1 = 767
+        data[24..27].copy_from_slice(&1023u32.to_le_bytes()[0..3]);
+        data[27..30].copy_from_slice(&767u32.to_le_bytes()[0..3]);
+        assert_eq!(parse_image_size(&data), Some((1024, 768)));
+    }
+}

@@ -59,7 +59,7 @@ use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
@@ -95,6 +95,8 @@ pub struct AppModule {
     database: Arc<Database>,
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
+    paste_tag_dao: Arc<SqlPasteTagDao>,
+    search_window_height: i32,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
@@ -135,6 +137,8 @@ impl AppModule {
             database.clone(),
             user_data_path_provider.clone(),
         ));
+        let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let search_window_height = bootstrap.config.search_window_height;
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
@@ -372,6 +376,8 @@ impl AppModule {
             database,
             sync_manager,
             paste_dao,
+            paste_tag_dao,
+            search_window_height,
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
             file_push_service,
@@ -397,6 +403,14 @@ impl AppModule {
 
     pub fn paste_dao(&self) -> &Arc<SqlPasteDao> {
         &self.paste_dao
+    }
+
+    pub fn paste_tag_dao(&self) -> &Arc<SqlPasteTagDao> {
+        &self.paste_tag_dao
+    }
+
+    pub fn search_window_height(&self) -> i32 {
+        self.search_window_height
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {
