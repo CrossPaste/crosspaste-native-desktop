@@ -647,7 +647,6 @@ impl HistoryStore {
 
         let latest_head_cursor = self.head_next_cursor;
         let boundary_moved = fetched_boundary != latest_head_cursor;
-        let mut applied = false;
 
         match result {
             Ok(fetched) => {
@@ -663,14 +662,12 @@ impl HistoryStore {
                 self.tail_next_cursor = fetched.next_cursor;
                 self.tail_has_more = fetched.has_more;
                 self.rebuild_combined_items();
-                applied = true;
             }
             Err(err) => {
                 if was_load_more && !boundary_moved {
                     self.tail_target_pages = self.tail_target_pages.saturating_sub(1);
                 }
                 self.error_message = Some(err.to_string());
-                applied = true;
             }
         }
 
@@ -682,8 +679,6 @@ impl HistoryStore {
             // otherwise run a background catch-up refresh so Load more stays immediately usable.
             let follow_up = self.issue_tail_fetch(cursor, queued_load_more);
             self.pending_tail_fetch = Some(follow_up);
-            self.reconcile_selection();
-            return applied;
         }
 
         self.reconcile_selection();
