@@ -2,6 +2,20 @@
 
 CrossPaste uses SwiftUI and AppKit on macOS, C# and WinUI 3 on Windows, and GTK4 on Linux. Each shell owns rendering, window and focus behavior, keyboard input, accessibility, tray integration, and drag and drop. Shared Rust code owns application behavior, queries, commands, and localization. The headless and CLI entry points stay independent of GUI libraries.
 
+## UI Parity with Kotlin Desktop
+
+Every native shell (`apps/macos`, `apps/windows`, `apps/linux`) must follow a strict **1:1 parity rule** against the Kotlin desktop app (`~/crosspaste-desktop`):
+
+- **Strictly 1:1 with Kotlin (`~/crosspaste-desktop`)**:
+  - **Window placement and positioning** (screen edge/docking, active-screen calculation, margins/insets, multi-window geometry, and show/hide behavior).
+  - **Window sizing and layout proportions** (default/min/max dimensions, horizontal vs. vertical orientation, card sizes, split/drawer/modal layout, and section hierarchy).
+  - **Displayed content and interaction structure** (every visible region, header/toolbar/filter bar, card metadata, preview/detail content, context actions, keyboard navigation model, and empty/error states).
+- **Platform-native allowed at the leaf-widget level**:
+  - Small native controls (buttons, text fields, checkboxes/switches, dropdowns/menus, scrollbars, popovers, focus rings, and system backdrop materials) may retain each operating system's native style (SwiftUI/AppKit, WinUI 3, GTK4).
+- **Mandatory workflow before building any UI**:
+  - Always inspect the corresponding Compose Desktop source in `~/crosspaste-desktop` (`app/src/desktopMain/...` and `shared-ui/src/commonMain/...`) to extract exact window placement, dimensions, layout structure, and content before writing native UI code. Do not invent substitute layouts (such as replacing Kotlin's layout with a generic vertical list).
+  - The initial vertical-slice prototypes in `apps/macos`, `apps/windows`, and `apps/linux` exist only to validate lifecycle, FFI, focus/IME, and packaging; they must be brought into 1:1 parity with Kotlin's window placement, size, and content during Phase 7.3.
+
 ## Layers
 
 | Shell | Access to `crosspaste-ui-core` | Rich-text editor |
