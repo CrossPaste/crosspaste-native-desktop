@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 
 use crosspaste_ui_core::{
-    AppHost, DEFAULT_HISTORY_LIMIT, HistorySnapshot, PasteCardViewModel, PasteKind, PasteWriteMode,
-    SyncStatus, UiError,
+    AppHost, DEFAULT_HISTORY_LIMIT, PasteCardViewModel, PasteKind, PasteWriteMode, SyncStatus,
+    UiError,
 };
 use gtk4::gdk;
 use gtk4::gdk_pixbuf;
@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::color::ArgbColor;
 use crate::history_store::{
-    HistoryHost, HistoryStore, LoadMoreAction, TailRefreshResult, execute_tail_refresh,
+    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
 };
 use crate::launch::LaunchOptions;
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
@@ -88,15 +88,10 @@ struct DecodedThumbnail {
 
 enum UiEvent {
     Lifecycle(HostLifecycleState),
-    LoadedMore {
+    TailFetched {
         request_id: u64,
         generation: u64,
-        result: Result<HistorySnapshot, UiError>,
-    },
-    TailRefreshed {
-        request_id: u64,
-        generation: u64,
-        result: Result<TailRefreshResult, UiError>,
+        result: Result<TailFetchResult, UiError>,
     },
     PasteFinished(PasteDispatchResult),
     ThumbnailDecoded {
@@ -619,7 +614,7 @@ impl ShellController {
         for event in self.events.drain() {
             match event {
                 UiEvent::Lifecycle(state) => self.handle_lifecycle_state(state),
-                UiEvent::LoadedMore {
+                UiEvent::TailFetched {
                     request_id,
                     generation,
                     result,
@@ -627,20 +622,7 @@ impl ShellController {
                     let changed = self
                         .store
                         .borrow_mut()
-                        .apply_loaded_page(request_id, result, generation);
-                    if changed {
-                        self.render_history();
-                    }
-                }
-                UiEvent::TailRefreshed {
-                    request_id,
-                    generation,
-                    result,
-                } => {
-                    let changed = self
-                        .store
-                        .borrow_mut()
-                        .apply_tail_refresh(request_id, result, generation);
+                        .apply_tail_fetch(request_id, result, generation);
                     if changed {
                         self.render_history();
                     }
@@ -654,31 +636,35 @@ impl ShellController {
     }
 
     fn drain_history_mailbox(&self) {
-        let (changed, tail_refresh) = {
+        let (changed, tail_fetch) = {
             let mut store = self.store.borrow_mut();
             let changed = store.drain_mailbox();
-            let tail_refresh = store.take_tail_refresh_request();
-            (changed, tail_refresh)
+            let tail_fetch = store.take_tail_fetch_request();
+            (changed, tail_fetch)
         };
-        if let Some(req) = tail_refresh
+        if let Some(req) = tail_fetch
             && let Some(host) = self.lifecycle.active_host()
         {
-            let events = self.events.clone();
-            std::thread::Builder::new()
-                .name("crosspaste-tail-refresh".into())
-                .spawn(move || {
-                    let result = execute_tail_refresh(host.as_ref(), &req);
-                    events.post(UiEvent::TailRefreshed {
-                        request_id: req.request_id,
-                        generation: req.generation,
-                        result,
-                    });
-                })
-                .expect("failed to spawn CrossPaste tail-refresh thread");
+            self.spawn_tail_fetch(host, req);
         }
         if changed {
             self.render_history();
         }
+    }
+
+    fn spawn_tail_fetch(&self, host: Arc<AppHost>, req: TailFetchRequest) {
+        let events = self.events.clone();
+        std::thread::Builder::new()
+            .name("crosspaste-tail-fetch".into())
+            .spawn(move || {
+                let result = execute_tail_fetch(host.as_ref(), &req);
+                events.post(UiEvent::TailFetched {
+                    request_id: req.request_id,
+                    generation: req.generation,
+                    result,
+                });
+            })
+            .expect("failed to spawn CrossPaste tail-fetch thread");
     }
 
     fn handle_lifecycle_state(&self, state: HostLifecycleState) {
@@ -758,22 +744,9 @@ impl ShellController {
             LoadMoreAction::SubscriptionExpanded => {
                 self.sync_load_more_button();
             }
-            LoadMoreAction::FetchCursorPage { request_id, query } => {
-                let generation = query.generation;
+            LoadMoreAction::FetchTail(req) => {
                 self.sync_load_more_button();
-
-                let events = self.events.clone();
-                std::thread::Builder::new()
-                    .name("crosspaste-load-more".into())
-                    .spawn(move || {
-                        let result = HistoryHost::query_history_page(host.as_ref(), query);
-                        events.post(UiEvent::LoadedMore {
-                            request_id,
-                            generation,
-                            result,
-                        });
-                    })
-                    .expect("failed to spawn CrossPaste load-more thread");
+                self.spawn_tail_fetch(host, req);
             }
         }
     }

@@ -1,7 +1,7 @@
 //! Presentation store for the Linux history window.
 //!
 //! Owns transient view state (search text, kind filter, monotonic query generation, stable-ID
-//! selection, expanded live subscription window, and cursor-loaded tail pages beyond
+//! selection, expanded live subscription window, and unified cursor-loaded tail pages beyond
 //! `MAX_HISTORY_LIMIT`) while delegating querying and live updates to `crosspaste-ui-core`
 //! through [`LatestValueMailbox`].
 
@@ -90,46 +90,31 @@ where
     }
 }
 
-/// Action returned by [`HistoryStore::request_load_more`].
+/// Unified request to fetch `pages` sequential cursor pages starting from the current live-head
+/// boundary (`base_query.after`). Used for both Load more beyond `MAX_HISTORY_LIMIT` and live
+/// boundary-shift rebasing so only the latest `request_id` can ever apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoadMoreAction {
-    /// Load more is currently unavailable (no more items, already loading, or query not yet settled).
-    None,
-    /// The live subscription's window limit was expanded via `set_query` with a fresh generation;
-    /// await the snapshot matching that new generation.
-    SubscriptionExpanded,
-    /// The live window is already at [`MAX_HISTORY_LIMIT`]; fetch the next page with a one-shot
-    /// cursor query on a background thread, tagged with a monotonic `request_id`.
-    FetchCursorPage {
-        request_id: u64,
-        query: HistoryQuery,
-    },
-}
-
-/// Request to re-fetch all cursor-loaded tail pages from the updated live-head boundary after a
-/// live database mutation so boundary shifts (inserts/deletes) never leave gaps or stale rows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TailRefreshRequest {
+pub struct TailFetchRequest {
     pub request_id: u64,
     pub generation: u64,
     pub base_query: HistoryQuery,
     pub pages: usize,
 }
 
-/// Result of a completed [`TailRefreshRequest`].
+/// Result of a completed [`TailFetchRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TailRefreshResult {
+pub struct TailFetchResult {
     pub items: Vec<PasteCardViewModel>,
     pub next_cursor: Option<HistoryCursor>,
     pub has_more: bool,
 }
 
-/// Executes a [`TailRefreshRequest`] sequentially against `host` to rebuild the loaded tail pages
-/// from the current live-head boundary.
-pub fn execute_tail_refresh(
+/// Executes a [`TailFetchRequest`] sequentially against `host` to load/rebuild `req.pages`
+/// cursor pages starting from the live-head boundary.
+pub fn execute_tail_fetch(
     host: &dyn HistoryHost,
-    req: &TailRefreshRequest,
-) -> Result<TailRefreshResult, UiError> {
+    req: &TailFetchRequest,
+) -> Result<TailFetchResult, UiError> {
     let mut items = Vec::new();
     let mut next_cursor = req.base_query.after;
     let mut has_more = false;
@@ -149,11 +134,24 @@ pub fn execute_tail_refresh(
         }
     }
 
-    Ok(TailRefreshResult {
+    Ok(TailFetchResult {
         items,
         next_cursor,
         has_more,
     })
+}
+
+/// Action returned by [`HistoryStore::request_load_more`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadMoreAction {
+    /// Load more is currently unavailable (no more items, already loading, or query not yet settled).
+    None,
+    /// The live subscription's window limit was expanded via `set_query` with a fresh generation;
+    /// await the snapshot matching that new generation.
+    SubscriptionExpanded,
+    /// The live window is already at [`MAX_HISTORY_LIMIT`]; run this unified tail fetch on a
+    /// background thread.
+    FetchTail(TailFetchRequest),
 }
 
 /// Presentation-layer state for the history list view.
@@ -181,17 +179,20 @@ pub struct HistoryStore {
     tail_items: Vec<PasteCardViewModel>,
     tail_next_cursor: Option<HistoryCursor>,
     tail_has_more: bool,
-    tail_page_count: usize,
+    /// Target number of cursor pages beyond `MAX_HISTORY_LIMIT` (incremented immediately when
+    /// Load more starts so any live boundary shift rebases the in-flight request cleanly).
+    tail_target_pages: usize,
     /// Combined deduplicated view of `head_items` followed by `tail_items`.
     items: Vec<PasteCardViewModel>,
     selected_id: Option<i64>,
     is_loading: bool,
     is_expanding_window: bool,
-    next_cursor_request_id: u64,
-    active_cursor_request_id: Option<u64>,
-    next_tail_refresh_id: u64,
-    active_tail_refresh_id: Option<u64>,
-    pending_tail_refresh: Option<TailRefreshRequest>,
+    next_tail_request_id: u64,
+    /// Single active tail fetch ID shared by Load more and live boundary-shift refreshes.
+    active_tail_request_id: Option<u64>,
+    /// True when the active tail fetch was initiated by Load more (shows "Loading…").
+    active_tail_is_load_more: bool,
+    pending_tail_fetch: Option<TailFetchRequest>,
     error_message: Option<String>,
     subscription: Option<Box<dyn HistorySubscription>>,
     mailbox: Option<Arc<LatestValueMailbox<HistorySnapshot>>>,
@@ -226,16 +227,15 @@ impl HistoryStore {
             tail_items: Vec::new(),
             tail_next_cursor: None,
             tail_has_more: false,
-            tail_page_count: 0,
+            tail_target_pages: 0,
             items: Vec::new(),
             selected_id: None,
             is_loading: false,
             is_expanding_window: false,
-            next_cursor_request_id: 0,
-            active_cursor_request_id: None,
-            next_tail_refresh_id: 0,
-            active_tail_refresh_id: None,
-            pending_tail_refresh: None,
+            next_tail_request_id: 0,
+            active_tail_request_id: None,
+            active_tail_is_load_more: false,
+            pending_tail_fetch: None,
             error_message: None,
             subscription: None,
             mailbox: None,
@@ -301,18 +301,18 @@ impl HistoryStore {
     }
 
     /// Returns `true` when more pages exist and the current search/filter is settled (keeps the
-    /// button visible in a disabled "Loading…" state while an expansion or cursor load is active).
+    /// button visible in a disabled "Loading…" state while an expansion or tail fetch is active).
     pub fn has_more(&self) -> bool {
         if !self.is_display_current() {
             return false;
         }
-        if self.is_expanding_window || self.active_cursor_request_id.is_some() {
+        if self.is_loading_more() {
             return true;
         }
         if !self.is_window_settled() {
             return false;
         }
-        if self.tail_page_count == 0 {
+        if self.tail_target_pages == 0 {
             self.head_has_more
         } else {
             self.tail_has_more
@@ -324,7 +324,7 @@ impl HistoryStore {
     }
 
     pub fn is_loading_more(&self) -> bool {
-        self.is_expanding_window || self.active_cursor_request_id.is_some()
+        self.is_expanding_window || self.active_tail_request_id.is_some()
     }
 
     pub fn error_message(&self) -> Option<&str> {
@@ -341,10 +341,10 @@ impl HistoryStore {
         self.pending_search_text = text;
     }
 
-    /// Takes a pending tail-refresh request scheduled after a live head refresh shifted the
-    /// `MAX_HISTORY_LIMIT` boundary.
-    pub fn take_tail_refresh_request(&mut self) -> Option<TailRefreshRequest> {
-        self.pending_tail_refresh.take()
+    /// Takes a pending tail-fetch request scheduled after a live head refresh shifted the
+    /// `MAX_HISTORY_LIMIT` boundary while tail pages were loaded or in flight.
+    pub fn take_tail_fetch_request(&mut self) -> Option<TailFetchRequest> {
+        self.pending_tail_fetch.take()
     }
 
     /// Attaches a live history subscription backed by a fresh [`LatestValueMailbox`].
@@ -391,9 +391,9 @@ impl HistoryStore {
         }
         self.is_loading = false;
         self.is_expanding_window = false;
-        self.active_cursor_request_id = None;
-        self.active_tail_refresh_id = None;
-        self.pending_tail_refresh = None;
+        self.active_tail_request_id = None;
+        self.active_tail_is_load_more = false;
+        self.pending_tail_fetch = None;
     }
 
     /// Drains the latest coalesced snapshot from the active mailbox and applies it if fresh.
@@ -436,11 +436,11 @@ impl HistoryStore {
         self.tail_items.clear();
         self.tail_next_cursor = None;
         self.tail_has_more = false;
-        self.tail_page_count = 0;
+        self.tail_target_pages = 0;
         self.is_expanding_window = false;
-        self.active_cursor_request_id = None;
-        self.active_tail_refresh_id = None;
-        self.pending_tail_refresh = None;
+        self.active_tail_request_id = None;
+        self.active_tail_is_load_more = false;
+        self.pending_tail_fetch = None;
     }
 
     fn submit_updated_query(&mut self) {
@@ -457,9 +457,9 @@ impl HistoryStore {
     /// Applies a revisioned live snapshot if it matches the current generation and is not older
     /// than the last applied revision.
     ///
-    /// When cursor-loaded tail pages exist beyond `MAX_HISTORY_LIMIT`, schedules a
-    /// [`TailRefreshRequest`] from the updated live-head boundary so inserts/deletes never leave
-    /// gaps or stale deleted rows.
+    /// When `tail_target_pages > 0` (either already loaded or an in-flight first Load more),
+    /// schedules a rebased [`TailFetchRequest`] from the updated `head_next_cursor` that
+    /// supersedes any older in-flight tail fetch, preserving `selected_id` until it completes.
     pub fn apply_snapshot(&mut self, snapshot: HistorySnapshot) -> bool {
         if snapshot.query_generation != self.generation {
             return false;
@@ -481,29 +481,23 @@ impl HistoryStore {
             self.tail_items.clear();
             self.tail_next_cursor = None;
             self.tail_has_more = false;
-            self.tail_page_count = 0;
-            self.active_cursor_request_id = None;
-            self.active_tail_refresh_id = None;
-            self.pending_tail_refresh = None;
-        } else if self.tail_page_count > 0 {
+            self.tail_target_pages = 0;
+            self.active_tail_request_id = None;
+            self.active_tail_is_load_more = false;
+            self.pending_tail_fetch = None;
+        } else if self.tail_target_pages > 0 {
             if let Some(cursor) = self.head_next_cursor {
-                self.next_tail_refresh_id = self.next_tail_refresh_id.saturating_add(1);
-                let request_id = self.next_tail_refresh_id;
-                self.active_tail_refresh_id = Some(request_id);
-                self.pending_tail_refresh = Some(TailRefreshRequest {
-                    request_id,
-                    generation: self.generation,
-                    base_query: self.build_query(Some(cursor), self.page_size),
-                    pages: self.tail_page_count,
-                });
+                let req = self.issue_tail_fetch(cursor, self.active_tail_is_load_more);
+                self.pending_tail_fetch = Some(req);
             } else {
                 // Entire result set now fits inside the live head window.
                 self.tail_items.clear();
                 self.tail_next_cursor = None;
                 self.tail_has_more = false;
-                self.tail_page_count = 0;
-                self.active_tail_refresh_id = None;
-                self.pending_tail_refresh = None;
+                self.tail_target_pages = 0;
+                self.active_tail_request_id = None;
+                self.active_tail_is_load_more = false;
+                self.pending_tail_fetch = None;
             }
         }
 
@@ -511,7 +505,7 @@ impl HistoryStore {
         self.is_expanding_window = false;
         self.error_message = None;
         self.rebuild_combined_items();
-        if self.pending_tail_refresh.is_none() {
+        if self.pending_tail_fetch.is_none() {
             self.reconcile_selection();
         }
         true
@@ -519,19 +513,18 @@ impl HistoryStore {
 
     /// Requests the next page of results.
     ///
-    /// - Refuses to fire until the current generation is settled and the visible search text
-    ///   matches the committed query.
+    /// - Refuses to fire while any window expansion or tail fetch is already in flight, or before
+    ///   the current generation and visible search text are settled.
     /// - While `window_limit < MAX_HISTORY_LIMIT` and a live subscription is active, advances
-    ///   `generation` and expands `window_limit` via `set_query` so any queued snapshot from the
-    ///   smaller window is rejected and `is_expanding_window` stays true until the expanded
-    ///   snapshot arrives.
-    /// - Beyond `MAX_HISTORY_LIMIT`, returns a one-shot cursor pagination query tracked by an
-    ///   independent `request_id`.
+    ///   `generation` and expands `window_limit` via `set_query`.
+    /// - Beyond `MAX_HISTORY_LIMIT`, increments `tail_target_pages` immediately and issues a
+    ///   unified [`TailFetchRequest`] from `head_next_cursor` so any concurrent live refresh
+    ///   rebases it cleanly without races or dropped pages.
     pub fn request_load_more(&mut self) -> LoadMoreAction {
         if self.is_loading_more() || !self.is_window_settled() {
             return LoadMoreAction::None;
         }
-        let has_more = if self.tail_page_count == 0 {
+        let has_more = if self.tail_target_pages == 0 {
             self.head_has_more
         } else {
             self.tail_has_more
@@ -553,89 +546,46 @@ impl HistoryStore {
             return LoadMoreAction::SubscriptionExpanded;
         }
 
-        let cursor = if self.tail_page_count == 0 {
-            self.head_next_cursor
-        } else {
-            self.tail_next_cursor
-        };
-        let Some(cursor) = cursor else {
+        let Some(cursor) = self.head_next_cursor else {
             return LoadMoreAction::None;
         };
-
-        self.next_cursor_request_id = self.next_cursor_request_id.saturating_add(1);
-        let request_id = self.next_cursor_request_id;
-        self.active_cursor_request_id = Some(request_id);
-        LoadMoreAction::FetchCursorPage {
-            request_id,
-            query: self.build_query(Some(cursor), self.page_size),
-        }
+        self.tail_target_pages = self.tail_target_pages.saturating_add(1);
+        let req = self.issue_tail_fetch(cursor, true);
+        LoadMoreAction::FetchTail(req)
     }
 
-    /// Completes a pending one-shot cursor page request.
+    /// Applies the completed unified [`TailFetchRequest`] if its `request_id` and `generation`
+    /// match the latest active tail request.
     ///
-    /// Always retires the matching `active_cursor_request_id` even if the user is mid-edit during
-    /// search debounce, so deleting the typed character before debounce commits never leaves
-    /// Load more stuck on "Loading…".
-    pub fn apply_loaded_page(
+    /// Retires the request even while search text is being edited during debounce so Load more
+    /// never gets stuck on "Loading…".
+    pub fn apply_tail_fetch(
         &mut self,
         request_id: u64,
-        result: Result<HistorySnapshot, UiError>,
+        result: Result<TailFetchResult, UiError>,
         generation: u64,
     ) -> bool {
-        if generation != self.generation || self.active_cursor_request_id != Some(request_id) {
+        if generation != self.generation || self.active_tail_request_id != Some(request_id) {
             return false;
         }
-        self.active_cursor_request_id = None;
+        let was_load_more = self.active_tail_is_load_more;
+        self.active_tail_request_id = None;
+        self.active_tail_is_load_more = false;
         match result {
-            Ok(page) => {
-                let mut seen: HashSet<i64> = self
-                    .head_items
-                    .iter()
-                    .chain(self.tail_items.iter())
-                    .map(|item| item.id)
-                    .collect();
-                for item in page.items {
-                    if seen.insert(item.id) {
-                        self.tail_items.push(item);
-                    }
+            Ok(fetched) => {
+                self.tail_items = fetched.items;
+                self.tail_next_cursor = fetched.next_cursor;
+                self.tail_has_more = fetched.has_more;
+                self.rebuild_combined_items();
+                self.reconcile_selection();
+                true
+            }
+            Err(err) => {
+                if was_load_more {
+                    self.tail_target_pages = self.tail_target_pages.saturating_sub(1);
                 }
-                self.tail_next_cursor = page.next_cursor;
-                self.tail_has_more = page.has_more;
-                self.tail_page_count = self.tail_page_count.saturating_add(1);
-                self.rebuild_combined_items();
-                self.reconcile_selection();
-                true
-            }
-            Err(err) => {
                 self.error_message = Some(err.to_string());
-                true
-            }
-        }
-    }
-
-    /// Applies the fresh tail pages fetched after a live head refresh shifted the 200-row
-    /// boundary, reconciling the full combined list and active selection by stable ID.
-    pub fn apply_tail_refresh(
-        &mut self,
-        request_id: u64,
-        result: Result<TailRefreshResult, UiError>,
-        generation: u64,
-    ) -> bool {
-        if generation != self.generation || self.active_tail_refresh_id != Some(request_id) {
-            return false;
-        }
-        self.active_tail_refresh_id = None;
-        match result {
-            Ok(refreshed) => {
-                self.tail_items = refreshed.items;
-                self.tail_next_cursor = refreshed.next_cursor;
-                self.tail_has_more = refreshed.has_more;
-                self.rebuild_combined_items();
                 self.reconcile_selection();
-                true
-            }
-            Err(err) => {
-                self.error_message = Some(err.to_string());
                 true
             }
         }
@@ -673,6 +623,19 @@ impl HistoryStore {
             true
         } else {
             false
+        }
+    }
+
+    fn issue_tail_fetch(&mut self, cursor: HistoryCursor, is_load_more: bool) -> TailFetchRequest {
+        self.next_tail_request_id = self.next_tail_request_id.saturating_add(1);
+        let request_id = self.next_tail_request_id;
+        self.active_tail_request_id = Some(request_id);
+        self.active_tail_is_load_more = is_load_more;
+        TailFetchRequest {
+            request_id,
+            generation: self.generation,
+            base_query: self.build_query(Some(cursor), self.page_size),
+            pages: self.tail_target_pages,
         }
     }
 
@@ -935,19 +898,21 @@ mod tests {
     }
 
     #[test]
-    fn cursor_request_completes_even_if_search_text_is_temporarily_edited_during_debounce() {
+    fn tail_fetch_completes_even_if_search_text_is_temporarily_edited_during_debounce() {
         let host = MockHost::new();
-        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
-        store.attach(&host, || {}).unwrap();
-
-        let head_200: Vec<PasteCardViewModel> = (41..=240)
+        let all_240: Vec<PasteCardViewModel> = (1..=240)
             .rev()
             .map(|id| sample_card(id, &format!("item-{id}")))
             .collect();
+        host.set_rows(all_240.clone());
+
+        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
+        store.attach(&host, || {}).unwrap();
+
         assert!(store.apply_snapshot(HistorySnapshot {
             revision: 1,
             query_generation: 1,
-            items: head_200,
+            items: all_240[..200].to_vec(),
             next_cursor: Some(HistoryCursor {
                 created_at_ms: 41_000,
                 id: 41,
@@ -955,38 +920,19 @@ mod tests {
             has_more: true,
         }));
 
-        let LoadMoreAction::FetchCursorPage { request_id, query } = store.request_load_more()
-        else {
-            panic!("expected FetchCursorPage");
+        let LoadMoreAction::FetchTail(req) = store.request_load_more() else {
+            panic!("expected FetchTail");
         };
         assert!(store.is_loading_more());
 
-        // User types a character while Load more is pending (before debounce commits).
         store.set_pending_search_text("x".into());
-
-        // Cursor response arrives during debounce: request must still retire cleanly.
-        assert!(store.apply_loaded_page(
-            request_id,
-            Ok(HistorySnapshot {
-                revision: 2,
-                query_generation: 1,
-                items: vec![sample_card(40, "item-40")],
-                next_cursor: Some(HistoryCursor {
-                    created_at_ms: 40_000,
-                    id: 40,
-                }),
-                has_more: true,
-            }),
-            query.generation,
-        ));
+        let fetched = execute_tail_fetch(&host, &req).unwrap();
+        assert!(store.apply_tail_fetch(req.request_id, Ok(fetched), req.generation));
         assert!(!store.is_loading_more());
-        // Actions stay gated while "x" is still typed.
         assert_eq!(store.selected_paste_id_for_action(), None);
 
-        // User deletes "x" before debounce commits: Load more is NOT stuck on "Loading…".
         store.set_pending_search_text(String::new());
         assert!(store.is_display_current());
-        assert!(store.has_more());
         assert!(!store.is_loading_more());
         assert!(store.items().iter().any(|item| item.id == 40));
     }
@@ -997,7 +943,6 @@ mod tests {
         let mut store = HistoryStore::new(50);
         store.attach(&host, || {}).unwrap();
 
-        // Simulate having expanded to 150 rows at generation 3.
         assert!(store.apply_snapshot(HistorySnapshot {
             revision: 1,
             query_generation: 1,
@@ -1015,9 +960,6 @@ mod tests {
         assert_eq!(store.generation(), 2);
         assert_eq!(store.window_limit(), 100);
 
-        // A queued 50-row refresh from generation 1 arrives while generation 2 (100 rows) is
-        // pending: it must be rejected so `is_loading_more()` stays true and no overlapping
-        // request is issued.
         assert!(
             !store.apply_snapshot(HistorySnapshot {
                 revision: 2,
@@ -1036,7 +978,6 @@ mod tests {
         assert!(store.is_loading_more());
         assert_eq!(store.request_load_more(), LoadMoreAction::None);
 
-        // Once generation 2 arrives, expansion completes cleanly.
         assert!(store.apply_snapshot(HistorySnapshot {
             revision: 3,
             query_generation: 2,
@@ -1052,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_refresh_reconciles_boundary_shift_on_insert_and_removes_deleted_tail_rows() {
+    fn rebases_in_flight_first_cursor_request_when_live_boundary_moves() {
         let host = MockHost::new();
         let all_240: Vec<PasteCardViewModel> = (1..=240)
             .rev()
@@ -1060,10 +1001,10 @@ mod tests {
             .collect();
         host.set_rows(all_240.clone());
 
-        let mut store = HistoryStore::new(MAX_HISTORY_LIMIT);
+        let mut store = HistoryStore::new(50);
         store.attach(&host, || {}).unwrap();
-
-        // Live head 240..=41 + cursor page 40..=1.
+        // Advance live window to MAX_HISTORY_LIMIT (200) via 3 expansions.
+        store.window_limit = MAX_HISTORY_LIMIT;
         assert!(store.apply_snapshot(HistorySnapshot {
             revision: 1,
             query_generation: 1,
@@ -1074,30 +1015,25 @@ mod tests {
             }),
             has_more: true,
         }));
-        let LoadMoreAction::FetchCursorPage { request_id, query } = store.request_load_more()
-        else {
-            panic!("expected FetchCursorPage");
-        };
-        let page2 = host.query_history_page(query.clone()).unwrap();
-        assert!(store.apply_loaded_page(request_id, Ok(page2), query.generation));
-        assert_eq!(store.items().len(), 240);
-
-        // Select boundary item ID 41.
         assert!(store.select_id(41));
 
-        // Insert ID 241 and delete ID 20 in the backing database.
-        let mut updated_db: Vec<PasteCardViewModel> = (1..=241)
+        // First cursor Load more starts from cursor 41.
+        let LoadMoreAction::FetchTail(first_req) = store.request_load_more() else {
+            panic!("expected FetchTail");
+        };
+        assert_eq!(first_req.base_query.after.unwrap().id, 41);
+        let stale_first_result = execute_tail_fetch(&host, &first_req).unwrap();
+
+        // Before first_req finishes, ID 241 is inserted; live head moves to 241..=42.
+        let all_241: Vec<PasteCardViewModel> = (1..=241)
             .rev()
-            .filter(|&id| id != 20)
             .map(|id| sample_card(id, &format!("item-{id}")))
             .collect();
-        host.set_rows(updated_db.clone());
-
-        // Live head snapshot now holds 241..=42 (200 rows).
+        host.set_rows(all_241.clone());
         assert!(store.apply_snapshot(HistorySnapshot {
             revision: 2,
             query_generation: 1,
-            items: updated_db.drain(..200).collect(),
+            items: all_241[..200].to_vec(),
             next_cursor: Some(HistoryCursor {
                 created_at_ms: 42_000,
                 id: 42,
@@ -1105,22 +1041,98 @@ mod tests {
             has_more: true,
         }));
 
-        // Store schedules a tail refresh from cursor 42; executing and applying it restores ID 41
-        // without any gap, preserves selection on ID 41, and removes deleted ID 20.
+        // Store schedules a rebased tail fetch from cursor 42; stale first_req is rejected.
+        let rebased_req = store
+            .take_tail_fetch_request()
+            .expect("expected rebased TailFetchRequest");
+        assert_eq!(rebased_req.base_query.after.unwrap().id, 42);
+        assert!(!store.apply_tail_fetch(
+            first_req.request_id,
+            Ok(stale_first_result),
+            first_req.generation,
+        ));
+
+        // Applying rebased_req restores ID 41 with zero gap and preserves selection on ID 41.
+        let rebased_result = execute_tail_fetch(&host, &rebased_req).unwrap();
+        assert!(store.apply_tail_fetch(
+            rebased_req.request_id,
+            Ok(rebased_result),
+            rebased_req.generation,
+        ));
+        assert_eq!(store.selected_id(), Some(41));
+        assert!(store.items().iter().any(|item| item.id == 41));
+        assert_eq!(store.items().len(), 241);
+    }
+
+    #[test]
+    fn tail_refresh_blocks_overlapping_load_more_and_removes_deleted_tail_rows() {
+        let host = MockHost::new();
+        let all_350: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item-{id}")))
+            .collect();
+        host.set_rows(all_350.clone());
+
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+        store.window_limit = MAX_HISTORY_LIMIT;
+
+        // Live head 350..=151 (200 rows) + first tail page 150..=101 (250 rows total).
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: all_350[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 151_000,
+                id: 151,
+            }),
+            has_more: true,
+        }));
+        let LoadMoreAction::FetchTail(req1) = store.request_load_more() else {
+            panic!("expected FetchTail");
+        };
+        let res1 = execute_tail_fetch(&host, &req1).unwrap();
+        assert!(store.apply_tail_fetch(req1.request_id, Ok(res1), req1.generation));
+        assert_eq!(store.items().len(), 250);
+
+        // Live refresh deletes ID 120 and schedules a tail refresh; while that refresh is active,
+        // Load more cannot overlap and race with it.
+        let without_120: Vec<PasteCardViewModel> =
+            all_350.into_iter().filter(|item| item.id != 120).collect();
+        host.set_rows(without_120.clone());
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 2,
+            query_generation: 1,
+            items: without_120[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 151_000,
+                id: 151,
+            }),
+            has_more: true,
+        }));
         let refresh_req = store
-            .take_tail_refresh_request()
-            .expect("expected TailRefreshRequest after live head shift");
-        let refreshed = execute_tail_refresh(&host, &refresh_req).unwrap();
-        assert!(store.apply_tail_refresh(
+            .take_tail_fetch_request()
+            .expect("expected TailFetchRequest");
+        assert!(store.is_loading_more());
+        assert_eq!(store.request_load_more(), LoadMoreAction::None);
+
+        let refreshed = execute_tail_fetch(&host, &refresh_req).unwrap();
+        assert!(store.apply_tail_fetch(
             refresh_req.request_id,
             Ok(refreshed),
             refresh_req.generation,
         ));
+        assert!(!store.is_loading_more());
+        assert!(!store.items().iter().any(|item| item.id == 120));
 
-        assert_eq!(store.selected_id(), Some(41));
-        assert!(store.items().iter().any(|item| item.id == 41));
-        assert!(!store.items().iter().any(|item| item.id == 20));
-        assert_eq!(store.items().len(), 240);
+        // Now Load more loads the next 50 rows cleanly (300 rows total).
+        let LoadMoreAction::FetchTail(req2) = store.request_load_more() else {
+            panic!("expected second FetchTail");
+        };
+        assert_eq!(req2.pages, 2);
+        let res2 = execute_tail_fetch(&host, &req2).unwrap();
+        assert!(store.apply_tail_fetch(req2.request_id, Ok(res2), req2.generation));
+        assert_eq!(store.items().len(), 300);
     }
 
     #[test]
