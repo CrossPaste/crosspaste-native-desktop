@@ -49,8 +49,11 @@ Vertically scrollable `Column` with `Arrangement.SpaceBetween` (bottom group pin
 ## Key Content Screens (`440` Width)
 
 - **Settings (`SettingsContentView.kt`)**:
-  - `General` section (`MainSettingsContentView.kt`): language selector (10 locales + RTL for Persian), launch at login, appearance (theme, font, search window height slider `250..420` with non-activating live preview of the Search Window, floating paste panel button toggle & size `normal`/`small`), network settings (port, discovery, interface selection, encryption, relay), storage path & migration dialog.
-  - `Pasteboard` section (`ClipboardSettingsEntryView.kt`): capture toggle, skip pre-launch clipboard, primary-category-only paste, max non-file size, max backup file size, large-file destination, source app exclusion list & patterns, sync type toggles.
+  - `General` section (`MainSettingsContentView.kt`): language selector (10 locales + RTL for Persian), `Appearance` sub-page entry (theme, font, search window height slider `250..420` with non-activating live preview of the Search Window, floating paste panel button toggle & size `normal`/`small`), launch at startup switch (`enableAutoStartUp`), Windows portable-zip-only auto-download-update switch (`autoDownloadUpdate`), and `About` sub-page entry (showing `v<displayVersion>`).
+  - `Pasteboard` section (`ClipboardSettingsEntryView.kt`): three sub-page entries in order:
+    1. `Pasteboard` (`PasteboardSettings`): capture toggle, skip pre-launch clipboard, primary-category-only paste, max non-file size, max backup file size, large-file destination, source app exclusion list & patterns, sync type toggles.
+    2. `Network` (`NetworkSettings`): port, discovery, interface selection, encryption, relay.
+    3. `Storage` (`StorageSettings`): storage path & migration dialog.
   - `Settings` row height: `40`.
 - **Devices & Pairing (`ui/devices/*`)**:
   - Paired devices list (`deviceHeight = 60`), online/offline/syncing status, nearby discovered devices, pairing v3 6-digit PIN display/input (`tokenViewWidth = 320`), device removal.

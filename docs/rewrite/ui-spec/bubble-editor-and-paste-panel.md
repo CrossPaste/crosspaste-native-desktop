@@ -33,6 +33,7 @@ Secondary floating windows and system tray integration in Kotlin Desktop.
   - Size: `48 × 48` (`normal`) or `36 × 36` (`small`), configurable in Appearance settings.
   - Initial position: right edge of active usable screen (`x = usable.right - size - 16`), vertically centered (`y = usable.top + (usable.height - size) / 2`).
   - Non-activating, always-on-top, draggable across displays (remembers position for session; resets if display unplugged).
+  - Secondary click (right-click) closes the Quick Paste Panel if open (`hidePastePanelWindow()`) and opens a context menu (`PastePanelButtonWindow.kt`: native `PopupMenu` on macOS, `WindowsPopupMenu` on Windows, `PastePanelMenuWindow` on Linux) with: `Show Main`, `Settings`, `Shortcut Keys`, divider, `Hide Paste Panel Button` (`showPastePanelButton = false`), divider, `Quit`.
   - Automatically suppressed (hidden) while a fullscreen app covers its display (`FullscreenPolling.kt`, 500 ms interval).
 - **Quick Paste Panel (`CrossPaste Paste Panel`)**:
   - Size: `300 × 420`, row height `44`.
@@ -50,7 +51,10 @@ Secondary floating windows and system tray integration in Kotlin Desktop.
 - **Context menu items** (in order):
   1. *(Windows portable-zip with new version only)* `Update to vX.Y.Z` + divider
   2. *(Linux only)* `Open Search Window` + divider
-  3. `MenuHelper.menuItems`: `Devices`, `Settings`, `Shortcut Keys`, `Import`, `Export`, `Check for Updates`, `About`, etc. (each opens Main Window on that route)
+  3. `MenuHelper.menuItems`:
+     - `Devices`, `Settings`, `Extension`, `Shortcut Keys`, `About` (each clears the navigation stack to that route and opens the Main Window)
+     - `Check for Updates` (calls `tryTriggerUpdate()` directly rather than navigating to a Main Window route)
+     - `FAQ` (opens the CrossPaste FAQ page in the default browser)
   4. Divider → `Quit` (clean shutdown releasing `app.lock`)
 
 ## Notifications (`NotificationHost.kt`)

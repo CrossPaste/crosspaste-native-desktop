@@ -18,7 +18,7 @@ The primary clipboard history overlay invoked by global shortcut or tray click.
 
 ## Window Geometry & Background
 
-- **Position**: Docked to the **bottom edge of the active display** (display containing the mouse cursor at open time), spanning full display width:
+- **Position**: Docked to the **bottom edge of the active display** (display containing the last recorded global mouse press via `nativeMousePressed` in `DesktopAppSize.kt`, falling back to `defaultScreenDevice` when none is recorded), spanning full display width:
   - `width = display.bounds.width`
   - `height = config.searchWindowHeight.coerceIn(250, 420)` (default `332`)
   - `x = display.bounds.x`
@@ -89,15 +89,15 @@ Focus zones in `Tab` order (`Shift+Tab` reverses; entering Tag Bar from right la
 | `TYPE_FILTER` (open) | `↑` / `↓` · `Enter`/`Space` | Move highlight · Confirm type |
 | `TAG_BAR` | `←` / `→` · `Enter`/`Space` · `↓` | Highlight prev/next tag · Activate tag/add · Focus `PASTE_LIST` |
 | `SETTINGS` | `←` · `Enter`/`Space` · `↓` | Focus `TAG_BAR` (end) · Open Settings · Focus `PASTE_LIST` |
-| `PASTE_LIST` / bubble | `←` / `→` or `Ctrl+P` / `Ctrl+N` | Select previous / next card |
-| `PASTE_LIST` / bubble | `↑` | Focus `SEARCH_INPUT` |
-| `PASTE_LIST` / bubble | `Enter` / `Shift+Enter` | Paste selected (`Default` / `PrimaryCategory`) |
+| `PASTE_LIST` / `SEARCH_INPUT` (`KeyPhase.BUBBLE`, unconsumed keys) | `←` / `→` or `Ctrl+P` / `Ctrl+N` | Select previous / next card |
+| `PASTE_LIST` / `SEARCH_INPUT` (`KeyPhase.BUBBLE`, unconsumed keys) | `↑` | Focus `SEARCH_INPUT` |
+| `PASTE_LIST` / `SEARCH_INPUT` (`KeyPhase.BUBBLE`, unconsumed keys) | `Enter` | Paste selected item (`toPaste()`, default write scope; does not distinguish `Shift`) |
 | `PASTE_LIST` | Hold `Ctrl` · `Ctrl+1..9` | Show `#1..#9` badges · Quick-paste top-9 card |
 | Global | `Esc` | Close popup/bubble/detail if open, else dismiss Search Window and restore focus to previous app |
 
 ## Parity Checklist
 
-- [x] **macOS**: Bottom-docked full-width frame (`250..420`, default `332`), `64` top bar, `252×252` horizontal card strip, type filter menu, tag filter/create/rename/delete, vertical wheel → horizontal scroll, `Ctrl+1..9` quick paste, IME protection
+- [ ] **macOS**: Bottom-docked full-width frame (`250..420`, default `332`), `64` top bar, `252×252` horizontal card strip, type filter menu, tag filter/create/rename/delete, vertical wheel → horizontal scroll, `Ctrl+1..9` quick paste, IME protection
 - [ ] **macOS**: `QuickPasteView` clickable keycaps, Settings button in top bar, `ToStartView` (>3 screens), `Tab` 5-zone focus navigation + `KeyboardHighlightRing`, tag long-press drag reorder, `Cancel Cut` pill, Fluent i18n strings
 - [ ] **Windows**: Migrate WinUI 3 prototype from vertical list to 1:1 bottom-docked horizontal search window
 - [ ] **Linux**: Migrate GTK4 prototype from vertical list to 1:1 bottom-docked horizontal search window (with normal-window fallback on compositors without bottom-edge positioning)

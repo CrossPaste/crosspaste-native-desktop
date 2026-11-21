@@ -73,12 +73,13 @@ Order of items by paste state/type:
    - `IMAGE`: `Copy`, `Cut` (only if owned/non-reference files; 60s undo window), `Edit`
    - `FILE`: `Copy`, `Cut` (only if owned files), `Open`
    - `LOADING`: `Copy`, divider, `Delete`
-2. **Tags submenu**: lists all tags with color dot + `Check` icon for tags currently linked to this paste; clicking toggles the link (`switchPinPasteTag`). Shows `"no_tags"` when empty.
-3. **Sync to submenu**: lists currently `CONNECTED` paired devices; clicking submits a targeted sync task. Shows `"no_connected_devices"` when empty.
-4. Divider → **`Delete`** (`markDeletePasteData`).
+2. **Contributed actions** (`createContributedMenuItems`, registered in `DesktopPasteComponentModule.kt`): image OCR (`ExtractTextMenuContributor`) and plugin actions (`PluginMenuContributor`).
+3. **Tags submenu**: lists all tags with color dot + `Check` icon for tags currently linked to this paste; clicking toggles the link (`switchPinPasteTag`). Shows `"no_tags"` when empty.
+4. **Sync to submenu**: lists currently `CONNECTED` paired devices; clicking submits a targeted sync task. Shows `"no_connected_devices"` when empty.
+5. Divider → **`Delete`** (`markDeletePasteData`).
 
 ## Parity Checklist
 
-- [x] **macOS**: `252×252` square card, `10` radius, `3` selection border, `60` colored header (`lightSideBarColors`/`darkSideBarColors`), relative time, async thumbnail/icon cache, Top-9 `#1..#9` badge, basic previews for all 7 types, on-demand detail sheet (`⌘Y`), context menu (Paste / Copy / Quick Preview / Tags / Delete)
-- [ ] **macOS**: Right-click `Tags` submenu checkmark indicator, dynamic source-icon header color extraction (`DesktopIconColorExtractor`), inline title rename (`TitleEditCommitter`), rich HTML/RTF preview rendering, URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, `Cut` with 60s undo, `Sync to` submenu, card Drag & Drop to external apps
+- [ ] **macOS**: Bottom-docked `252×252` square card (`10` radius, `3` selection border), `60` colored header (`lightSideBarColors`/`darkSideBarColors`), relative time, async thumbnail/icon cache, Top-9 `#1..#9` badge, basic previews for all 7 types, on-demand detail sheet (`⌘Y`), context menu (Paste / Copy / Quick Preview / Tags with checkmark / Delete)
+- [ ] **macOS**: Dynamic source-icon header color extraction (`DesktopIconColorExtractor`), inline title rename (`TitleEditCommitter`), rich HTML/RTF preview rendering, URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, `Cut` with 60s undo, OCR / plugin contributed menu items, `Sync to` submenu, card Drag & Drop to external apps
 - [ ] **Windows / Linux**: Port full square card spec in WinUI 3 / GTK4

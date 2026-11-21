@@ -50,7 +50,9 @@ All measurements below are in density-independent logical units: Compose `1 dp` 
 | `huge` | `60` | URL/File card bottom solid bar height, device row height |
 | `enormous` | `64` | **Search top bar height**, window decoration height |
 
-### Paste Type Header Colors (`app/src/commonMain/kotlin/com/crosspaste/ui/base/PasteTypeColors.kt`)
+### Paste Type Header Colors
+
+Source: `app/src/commonMain/kotlin/com/crosspaste/ui/base/PasteTypeColors.kt`
 
 | `PasteKind` | Light Header (`lightSideBarColors`) | Dark Header (`darkSideBarColors`) | Type Icon (`sideIconColors`) |
 |---|---|---|---|
