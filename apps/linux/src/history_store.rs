@@ -650,10 +650,10 @@ impl HistoryStore {
 
         match result {
             Ok(fetched) => {
-                // Always publish the coherent (head, tail) snapshot from this fetch so Load more
-                // completes promptly even while sync continuously prepends newer rows; if newer
-                // writes arrived during the fetch, a coalesced background refresh catches up next.
-                if boundary_moved {
+                // Always publish the fetched head and tail together whenever either the boundary
+                // shifted or the worker's own head cursor differs from the currently displayed
+                // head, so the displayed head and tail are always mutually consistent.
+                if boundary_moved || fetched.head_next_cursor != self.head_next_cursor {
                     self.head_items = fetched.head_items;
                     self.head_next_cursor = fetched.head_next_cursor;
                     self.head_has_more = fetched.head_has_more;
@@ -675,10 +675,12 @@ impl HistoryStore {
             && self.tail_target_pages > 0
             && let Some(cursor) = latest_head_cursor.or(self.head_next_cursor)
         {
-            // Only keep the user-facing "Loading…" state if another Load more click was queued;
-            // otherwise run a background catch-up refresh so Load more stays immediately usable.
+            // Keep `selected_id` intact while a catch-up fetch is pending (so a newly selected
+            // row temporarily absent from an older worker head is restored once catch-up lands;
+            // `selected_paste_id_for_action()` already blocks Enter while the row is absent).
             let follow_up = self.issue_tail_fetch(cursor, queued_load_more);
             self.pending_tail_fetch = Some(follow_up);
+            return true;
         }
 
         self.reconcile_selection();
@@ -1269,6 +1271,87 @@ mod tests {
         assert_eq!(store.items().len(), 300);
         assert!(!store.is_loading_more());
         assert!(store.has_more());
+    }
+
+    #[test]
+    fn publishes_worker_head_when_returned_cursor_differs_and_preserves_new_selection_through_catchup()
+     {
+        let host = MockHost::new();
+        let all_350: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item-{id}")))
+            .collect();
+        host.set_rows(all_350.clone());
+
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+        store.window_limit = MAX_HISTORY_LIMIT;
+
+        // Initial 200-row head (350..=151).
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: all_350[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 151_000,
+                id: 151,
+            }),
+            has_more: true,
+        }));
+
+        // Case A: delete ID 350 before worker runs, deliver worker result before live snapshot.
+        // Displayed head must switch to worker's 349..=150 so ID 150 is not omitted.
+        let without_350: Vec<PasteCardViewModel> = (1..=349)
+            .rev()
+            .map(|id| sample_card(id, &format!("item-{id}")))
+            .collect();
+        host.set_rows(without_350.clone());
+        let LoadMoreAction::FetchTail(req_a) = store.request_load_more() else {
+            panic!("expected FetchTail");
+        };
+        let res_a = execute_tail_fetch(&host, &req_a).unwrap();
+        assert!(store.apply_tail_fetch(req_a.request_id, Ok(res_a), req_a.generation));
+        assert!(!store.items().iter().any(|item| item.id == 350));
+        assert!(store.items().iter().any(|item| item.id == 150));
+
+        // Case B: start Load more on 349..=1, then live snapshot adds ID 351 and user selects 351
+        // before the older worker completes. Selection must remain on 351 through catch-up while
+        // paste is disabled until 351 is rendered again.
+        let LoadMoreAction::FetchTail(req_b) = store.request_load_more() else {
+            panic!("expected second FetchTail");
+        };
+        let older_res = execute_tail_fetch(&host, &req_b).unwrap();
+
+        let mut with_351 = vec![sample_card(351, "item-351")];
+        with_351.extend(without_350);
+        host.set_rows(with_351.clone());
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 2,
+            query_generation: 1,
+            items: with_351[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: with_351[199].created_at_ms,
+                id: with_351[199].id,
+            }),
+            has_more: true,
+        }));
+        assert!(store.select_id(351));
+
+        assert!(store.apply_tail_fetch(req_b.request_id, Ok(older_res), req_b.generation));
+        assert_eq!(store.selected_id(), Some(351));
+        assert_eq!(store.selected_paste_id_for_action(), None);
+
+        let catchup_req = store
+            .take_tail_fetch_request()
+            .expect("expected catch-up TailFetchRequest");
+        let catchup_res = execute_tail_fetch(&host, &catchup_req).unwrap();
+        assert!(store.apply_tail_fetch(
+            catchup_req.request_id,
+            Ok(catchup_res),
+            catchup_req.generation,
+        ));
+        assert_eq!(store.selected_id(), Some(351));
+        assert_eq!(store.selected_paste_id_for_action(), Some(351));
     }
 
     #[test]
