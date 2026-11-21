@@ -748,7 +748,7 @@ impl ShellController {
         let action = self.store.borrow_mut().request_load_more();
         match action {
             LoadMoreAction::None => {}
-            LoadMoreAction::SubscriptionExpanded => {
+            LoadMoreAction::SubscriptionExpanded | LoadMoreAction::QueuedForNextTailFetch => {
                 self.sync_load_more_button();
             }
             LoadMoreAction::FetchTail(req) => {
@@ -925,7 +925,56 @@ impl ShellController {
         }
     }
 
+    fn capture_scroll_anchor(&self) -> Option<(i64, f64)> {
+        let view_top = self.scrolled.vadjustment().value();
+        if view_top <= 0.0 {
+            return None;
+        }
+        let ids = self.row_ids.borrow();
+        for (idx, &paste_id) in ids.iter().enumerate() {
+            let Some(row) = self.list_box.row_at_index(idx as i32) else {
+                break;
+            };
+            if let Some(bounds) = row.compute_bounds(&self.list_box) {
+                let row_bottom = f64::from(bounds.y() + bounds.height());
+                if row_bottom > view_top {
+                    let offset_in_row = view_top - f64::from(bounds.y());
+                    return Some((paste_id, offset_in_row));
+                }
+            }
+        }
+        None
+    }
+
+    fn restore_scroll_anchor(&self, anchor: Option<(i64, f64)>) {
+        let Some((anchor_id, offset_in_row)) = anchor else {
+            return;
+        };
+        let Some(new_idx) = self
+            .row_ids
+            .borrow()
+            .iter()
+            .position(|&candidate| candidate == anchor_id)
+        else {
+            return;
+        };
+        let list_box = self.list_box.clone();
+        let scrolled = self.scrolled.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(row) = list_box.row_at_index(new_idx as i32)
+                && let Some(bounds) = row.compute_bounds(&list_box)
+            {
+                let vadj = scrolled.vadjustment();
+                let max_scroll = (vadj.upper() - vadj.page_size()).max(0.0);
+                let target = (f64::from(bounds.y()) + offset_in_row).clamp(0.0, max_scroll);
+                vadj.set_value(target);
+            }
+        });
+    }
+
     fn render_history(&self) {
+        let scroll_anchor = self.capture_scroll_anchor();
+
         // Remove only ListBoxRows so the installed empty-state placeholder widget stays attached.
         while let Some(row) = self.list_box.row_at_index(0) {
             self.list_box.remove(&row);
@@ -959,6 +1008,7 @@ impl ShellController {
         self.sync_load_more_button();
         self.refresh_empty_state();
         self.sync_listbox_selection(false);
+        self.restore_scroll_anchor(scroll_anchor);
 
         if !self.capabilities.background_capture.is_available()
             && self.store.borrow().error_message().is_none()
