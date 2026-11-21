@@ -1654,19 +1654,50 @@ final class CrossPasteTests: XCTestCase {
         store.activateSubscription(host: host)
         try await Task.sleep(for: .milliseconds(30))
 
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loading)
+        XCTAssertNil(store.linkedTagIds(for: 42))
+
         store.loadPasteTagsIfNeeded(pasteId: 42)
         try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([1]))
         XCTAssertEqual(store.linkedTagIds(for: 42), [1])
 
         store.togglePasteTag(pasteId: 42, tagId: 2)
         try await Task.sleep(for: .milliseconds(40))
-        XCTAssertEqual(store.linkedTagIds(for: 42), [1, 2])
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([1, 2]))
 
         store.deleteTag(tagId: 1)
         try await Task.sleep(for: .milliseconds(40))
-        XCTAssertEqual(store.linkedTagIds(for: 42), [2])
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([2]))
 
         store.deactivateSubscription()
-        XCTAssertEqual(store.linkedTagIds(for: 42), [])
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loading)
+        XCTAssertNil(store.linkedTagIds(for: 42))
+    }
+
+    @MainActor
+    func testPasteTagLoadFailureTransitionsToFailedAndRecoversOnRetry() async throws {
+        let host = FakeAppHost()
+        let shouldFail = LockedBox<Bool>(true)
+        host.getPasteTagsHandler = { _ in
+            if shouldFail.withLock({ $0 }) {
+                throw NSError(domain: "CrossPasteTests", code: 1)
+            }
+            return [1]
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.loadPasteTagsIfNeeded(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.pasteTagsState(for: 42), .failed)
+        XCTAssertNil(store.linkedTagIds(for: 42))
+
+        shouldFail.withLock { $0 = false }
+        store.loadPasteTagsIfNeeded(pasteId: 42, forceRetry: true)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([1]))
     }
 }

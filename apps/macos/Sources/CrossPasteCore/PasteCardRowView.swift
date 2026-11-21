@@ -12,13 +12,14 @@ public struct PasteCardRowView: View {
     public let showTop9: Bool
     public let relativeTime: String
     public let tags: [PasteTagViewModel]
-    public let linkedTagIds: Set<Int64>
+    public let pasteTagsState: PasteTagsLoadState
     public let onSelect: () -> Void
     public let onDoubleTap: () -> Void
     public let onCopy: () -> Void
     public let onPaste: (PasteWriteMode) -> Void
     public let onOpenDetail: () -> Void
     public let onToggleTag: (Int64) -> Void
+    public let onRetryLoadTags: () -> Void
     public let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -32,13 +33,14 @@ public struct PasteCardRowView: View {
         showTop9: Bool,
         relativeTime: String,
         tags: [PasteTagViewModel],
-        linkedTagIds: Set<Int64> = [],
+        pasteTagsState: PasteTagsLoadState = .loaded([]),
         onSelect: @escaping () -> Void,
         onDoubleTap: @escaping () -> Void,
         onCopy: @escaping () -> Void,
         onPaste: @escaping (PasteWriteMode) -> Void,
         onOpenDetail: @escaping () -> Void,
         onToggleTag: @escaping (Int64) -> Void,
+        onRetryLoadTags: @escaping () -> Void = {},
         onDelete: @escaping () -> Void
     ) {
         self.card = card
@@ -48,13 +50,14 @@ public struct PasteCardRowView: View {
         self.showTop9 = showTop9
         self.relativeTime = relativeTime
         self.tags = tags
-        self.linkedTagIds = linkedTagIds
+        self.pasteTagsState = pasteTagsState
         self.onSelect = onSelect
         self.onDoubleTap = onDoubleTap
         self.onCopy = onCopy
         self.onPaste = onPaste
         self.onOpenDetail = onOpenDetail
         self.onToggleTag = onToggleTag
+        self.onRetryLoadTags = onRetryLoadTags
         self.onDelete = onDelete
     }
 
@@ -113,14 +116,36 @@ public struct PasteCardRowView: View {
                 if tags.isEmpty {
                     Text("No tags")
                 } else {
-                    ForEach(tags, id: \.id) { tag in
-                        Toggle(
-                            isOn: Binding(
-                                get: { linkedTagIds.contains(tag.id) },
-                                set: { _ in onToggleTag(tag.id) }
-                            )
-                        ) {
-                            Label(tag.name, systemImage: "tag.fill")
+                    switch pasteTagsState {
+                    case .loading:
+                        Text("Loading tags…")
+                        ForEach(tags, id: \.id) { tag in
+                            Button {} label: {
+                                Label(tag.name, systemImage: "tag.fill")
+                            }
+                            .disabled(true)
+                        }
+                    case .failed:
+                        Button("Retry Loading Tags") {
+                            onRetryLoadTags()
+                        }
+                        Divider()
+                        ForEach(tags, id: \.id) { tag in
+                            Button {} label: {
+                                Label(tag.name, systemImage: "tag.fill")
+                            }
+                            .disabled(true)
+                        }
+                    case .loaded(let linkedTagIds):
+                        ForEach(tags, id: \.id) { tag in
+                            Toggle(
+                                isOn: Binding(
+                                    get: { linkedTagIds.contains(tag.id) },
+                                    set: { _ in onToggleTag(tag.id) }
+                                )
+                            ) {
+                                Label(tag.name, systemImage: "tag.fill")
+                            }
                         }
                     }
                 }

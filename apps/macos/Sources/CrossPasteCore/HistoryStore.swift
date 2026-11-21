@@ -210,6 +210,13 @@ private final class TailRefreshExecutor: @unchecked Sendable {
     }
 }
 
+/// Load state of the tag memberships for a single paste card's context menu.
+public enum PasteTagsLoadState: Equatable, Sendable {
+    case loading
+    case loaded(Set<Int64>)
+    case failed
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -220,6 +227,7 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var selectedTagId: Int64?
     @Published public private(set) var tags: [PasteTagViewModel] = []
     @Published public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
+    @Published public private(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public var activeDetail: PasteDetailViewModel?
     @Published public private(set) var isLoadingDetail: Bool = false
@@ -373,6 +381,7 @@ public final class HistoryStore: ObservableObject {
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
         pasteTagIdsByPasteId = [:]
+        failedPasteTagLoads = []
         inFlightPasteTagLoads = []
         stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
@@ -557,14 +566,28 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    public func linkedTagIds(for pasteId: Int64) -> Set<Int64> {
-        pasteTagIdsByPasteId[pasteId] ?? []
+    public func linkedTagIds(for pasteId: Int64) -> Set<Int64>? {
+        pasteTagIdsByPasteId[pasteId]
     }
 
-    public func loadPasteTagsIfNeeded(pasteId: Int64) {
-        guard isSubscribed,
-              let host,
-              pasteTagIdsByPasteId[pasteId] == nil,
+    public func pasteTagsState(for pasteId: Int64) -> PasteTagsLoadState {
+        if let ids = pasteTagIdsByPasteId[pasteId] {
+            return .loaded(ids)
+        }
+        if failedPasteTagLoads.contains(pasteId) {
+            return .failed
+        }
+        return .loading
+    }
+
+    public func loadPasteTagsIfNeeded(pasteId: Int64, forceRetry: Bool = false) {
+        guard isSubscribed, let host else { return }
+        if forceRetry {
+            failedPasteTagLoads.remove(pasteId)
+        } else if failedPasteTagLoads.contains(pasteId) {
+            return
+        }
+        guard pasteTagIdsByPasteId[pasteId] == nil,
               inFlightPasteTagLoads.insert(pasteId).inserted
         else {
             return
@@ -572,7 +595,7 @@ public final class HistoryStore: ObservableObject {
         let epoch = subscriptionEpoch
         let startTagVersion = committedTagToggleVersion
         tagQueue.async { [weak self] in
-            let fetched = try? host.getPasteTags(pasteId: pasteId)
+            let result: Result<[Int64], Error> = Result { try host.getPasteTags(pasteId: pasteId) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.subscriptionEpoch == epoch {
@@ -582,9 +605,16 @@ public final class HistoryStore: ObservableObject {
                 if let committed = self.latestCommittedPasteTags[pasteId],
                    committed.version > startTagVersion
                 {
+                    self.failedPasteTagLoads.remove(pasteId)
                     self.pasteTagIdsByPasteId[pasteId] = Set(committed.tagIds)
-                } else if let fetched {
-                    self.pasteTagIdsByPasteId[pasteId] = Set(fetched)
+                } else {
+                    switch result {
+                    case .success(let fetched):
+                        self.failedPasteTagLoads.remove(pasteId)
+                        self.pasteTagIdsByPasteId[pasteId] = Set(fetched)
+                    case .failure:
+                        self.failedPasteTagLoads.insert(pasteId)
+                    }
                 }
             }
         }
@@ -603,6 +633,7 @@ public final class HistoryStore: ObservableObject {
                     self.committedTagToggleVersion &+= 1
                     self.latestCommittedPasteTags[pasteId] = (self.committedTagToggleVersion, updatedTagIds)
                     if self.isSubscribed {
+                        self.failedPasteTagLoads.remove(pasteId)
                         self.pasteTagIdsByPasteId[pasteId] = Set(updatedTagIds)
                         if var detail = self.activeDetail, detail.id == pasteId {
                             detail.tagIds = updatedTagIds
@@ -628,6 +659,7 @@ public final class HistoryStore: ObservableObject {
         guard let host else { return }
         latestCommittedPasteTags.removeValue(forKey: pasteId)
         pasteTagIdsByPasteId.removeValue(forKey: pasteId)
+        failedPasteTagLoads.remove(pasteId)
         inFlightPasteTagLoads.remove(pasteId)
         if activeDetail?.id == pasteId || pendingDetailPasteId == pasteId {
             closeDetail()
@@ -699,6 +731,7 @@ public final class HistoryStore: ObservableObject {
                     }
                     self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
+                    self.failedPasteTagLoads.remove(pasteId)
                     self.pasteTagIdsByPasteId[pasteId] = Set(detail.tagIds)
                     self.activeDetail = detail
                 }

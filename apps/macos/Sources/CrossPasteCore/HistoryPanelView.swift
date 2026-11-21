@@ -361,7 +361,7 @@ public struct HistoryPanelView: View {
                                     showTop9: store.showTop9Badges,
                                     relativeTime: store.relativeTimeLabel(for: card.id),
                                     tags: store.tags,
-                                    linkedTagIds: store.linkedTagIds(for: card.id),
+                                    pasteTagsState: store.pasteTagsState(for: card.id),
                                     onSelect: {
                                         store.select(pasteId: card.id)
                                     },
@@ -379,6 +379,9 @@ public struct HistoryPanelView: View {
                                     },
                                     onToggleTag: { tagId in
                                         store.togglePasteTag(pasteId: card.id, tagId: tagId)
+                                    },
+                                    onRetryLoadTags: {
+                                        store.loadPasteTagsIfNeeded(pasteId: card.id, forceRetry: true)
                                     },
                                     onDelete: {
                                         store.deletePaste(pasteId: card.id)
