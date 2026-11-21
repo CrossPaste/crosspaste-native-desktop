@@ -1,0 +1,172 @@
+//! Serialized paste/copy command dispatcher for the Linux GTK4 shell.
+//!
+//! Calls `AppHost::paste_selected` off the GTK main thread, prevents overlapping dispatches, and
+//! degrades cleanly to manual Ctrl+V paste (or surfaces `PasteboardUnavailable` while the Phase 6
+//! Linux clipboard adapter is pending).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crosspaste_ui_core::{AppHost, PasteWriteMode, PasteWriteOutcome, UiError};
+
+/// Outcome of a paste command initiated from the history list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteDispatchResult {
+    /// Item was written to the system clipboard; user presses Ctrl+V in the target app.
+    CopiedManualPasteRequired { paste_id: i64 },
+    /// Linux clipboard adapter is not yet available in `crosspaste-platform`.
+    PasteboardUnavailable { message: String },
+    /// Another error occurred while writing the selected item.
+    Failed { message: String },
+}
+
+/// Abstract paste host implemented by [`AppHost`].
+pub trait PasteHost: Send + Sync + 'static {
+    fn paste_selected(
+        &self,
+        paste_id: i64,
+        mode: PasteWriteMode,
+    ) -> Result<PasteWriteOutcome, UiError>;
+}
+
+impl PasteHost for AppHost {
+    fn paste_selected(
+        &self,
+        paste_id: i64,
+        mode: PasteWriteMode,
+    ) -> Result<PasteWriteOutcome, UiError> {
+        AppHost::paste_selected(self, paste_id, mode)
+    }
+}
+
+/// Coordinates off-UI-thread paste execution with a single in-flight guard.
+#[derive(Default)]
+pub struct PasteActionController {
+    in_flight: Arc<AtomicBool>,
+}
+
+impl PasteActionController {
+    pub fn new() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Dispatches a paste command on a background thread. Returns `false` if another paste is
+    /// already in flight.
+    pub fn perform_paste<H, C>(
+        &self,
+        host: Arc<H>,
+        paste_id: i64,
+        mode: PasteWriteMode,
+        on_complete: C,
+    ) -> bool
+    where
+        H: PasteHost,
+        C: FnOnce(PasteDispatchResult) + Send + 'static,
+    {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let in_flight = self.in_flight.clone();
+        std::thread::Builder::new()
+            .name("crosspaste-paste-action".into())
+            .spawn(move || {
+                let result = match host.paste_selected(paste_id, mode) {
+                    Ok(outcome) if outcome.written_to_clipboard => {
+                        PasteDispatchResult::CopiedManualPasteRequired {
+                            paste_id: outcome.paste_id,
+                        }
+                    }
+                    Ok(_) => PasteDispatchResult::Failed {
+                        message: "Failed to write item to the system clipboard.".into(),
+                    },
+                    Err(UiError::PasteboardUnavailable) => {
+                        PasteDispatchResult::PasteboardUnavailable {
+                            message: "System clipboard adapter is unavailable on Linux in this prototype (Phase 6 adapter pending).".into(),
+                        }
+                    }
+                    Err(err) => PasteDispatchResult::Failed {
+                        message: err.to_string(),
+                    },
+                };
+                in_flight.store(false, Ordering::Release);
+                on_complete(result);
+            })
+            .expect("failed to spawn CrossPaste paste action thread");
+
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    struct FakePasteHost {
+        result: Result<PasteWriteOutcome, UiError>,
+    }
+
+    impl PasteHost for FakePasteHost {
+        fn paste_selected(
+            &self,
+            _paste_id: i64,
+            _mode: PasteWriteMode,
+        ) -> Result<PasteWriteOutcome, UiError> {
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn maps_successful_write_to_manual_paste_fallback() {
+        let controller = PasteActionController::new();
+        let host = Arc::new(FakePasteHost {
+            result: Ok(PasteWriteOutcome {
+                paste_id: 7,
+                written_to_clipboard: true,
+                ready_to_paste: true,
+            }),
+        });
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            controller.perform_paste(host, 7, PasteWriteMode::Default, move |res| {
+                let _ = tx.send(res);
+            })
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PasteDispatchResult::CopiedManualPasteRequired { paste_id: 7 }
+        );
+        assert!(!controller.is_in_flight());
+    }
+
+    #[test]
+    fn maps_pasteboard_unavailable_cleanly() {
+        let controller = PasteActionController::new();
+        let host = Arc::new(FakePasteHost {
+            result: Err(UiError::PasteboardUnavailable),
+        });
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            controller.perform_paste(host, 9, PasteWriteMode::PrimaryOnly, move |res| {
+                let _ = tx.send(res);
+            })
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PasteDispatchResult::PasteboardUnavailable { .. }
+        ));
+    }
+}

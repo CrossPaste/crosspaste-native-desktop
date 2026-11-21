@@ -1,0 +1,408 @@
+//! Linux desktop session detection and capability probing.
+//!
+//! Per `docs/rewrite/ui-architecture.md`, Linux integration varies significantly across X11,
+//! GNOME on Wayland, and KDE Plasma on Wayland. This module probes the active session so the
+//! shell can choose safe fallbacks (normal GTK window, launcher entry, copy + manual paste)
+//! and surface unavailable capabilities explicitly to the user.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayServer {
+    Wayland,
+    X11,
+    Unknown,
+}
+
+impl fmt::Display for DisplayServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Wayland => write!(f, "Wayland"),
+            Self::X11 => write!(f, "X11"),
+            Self::Unknown => write!(f, "Unknown"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopEnvironment {
+    Gnome,
+    KdePlasma,
+    WlrootsLike(String),
+    Other(String),
+    Unknown,
+}
+
+impl fmt::Display for DesktopEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gnome => write!(f, "GNOME"),
+            Self::KdePlasma => write!(f, "KDE Plasma"),
+            Self::WlrootsLike(name) => write!(f, "{name}"),
+            Self::Other(name) => write!(f, "{name}"),
+            Self::Unknown => write!(f, "Unknown"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPlacementMode {
+    /// Standard top-level GTK4 window (used on X11, GNOME Wayland, and prototype fallback).
+    NormalWindow,
+    /// Compositor supports wlr-layer-shell in principle; prototype still opens a normal window
+    /// until layer-shell integration is validated.
+    LayerShellCandidateFallbackNormal,
+}
+
+impl WindowPlacementMode {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NormalWindow => {
+                "Normal GTK4 window (layer-shell unavailable on this display server/compositor)"
+            }
+            Self::LayerShellCandidateFallbackNormal => {
+                "Normal GTK4 window (compositor may support layer-shell in a later milestone)"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutSupport {
+    /// X11 session can support global key grabs in a later milestone; launcher/WM shortcut now.
+    X11GrabCandidate,
+    /// Wayland session can integrate with xdg-desktop-portal GlobalShortcuts when available.
+    PortalGlobalShortcutsCandidate,
+    /// Unknown session; rely on desktop-environment custom shortcut or app launcher entry.
+    LauncherOrManualOnly,
+}
+
+impl ShortcutSupport {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::X11GrabCandidate => {
+                "Manual / WM shortcut in prototype (X11 global grab candidate)"
+            }
+            Self::PortalGlobalShortcutsCandidate => {
+                "Manual / WM shortcut in prototype (xdg-desktop-portal GlobalShortcuts candidate)"
+            }
+            Self::LauncherOrManualOnly => "App launcher or desktop-environment shortcut required",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraySupport {
+    /// Session typically provides a StatusNotifierItem host (e.g., KDE Plasma or X11 panel).
+    StatusNotifierCandidate,
+    /// GNOME Wayland has no built-in tray without AppIndicator; rely on normal window / launcher.
+    RequiresExtensionOrLauncher,
+    /// Unknown tray availability; fall back to normal window and app launcher entry.
+    LauncherFallback,
+}
+
+impl TraySupport {
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::StatusNotifierCandidate => {
+                "Normal window in prototype (StatusNotifierItem tray candidate)"
+            }
+            Self::RequiresExtensionOrLauncher => {
+                "No built-in tray on GNOME (use normal window or desktop launcher entry)"
+            }
+            Self::LauncherFallback => "Normal window / desktop launcher entry",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundCaptureSupport {
+    /// Background clipboard capture is not yet wired in the Linux platform adapter (Phase 6)
+    /// and faces Wayland compositor restrictions on GNOME/KDE.
+    Unavailable { reason: &'static str },
+}
+
+impl BackgroundCaptureSupport {
+    pub fn is_available(self) -> bool {
+        match self {
+            Self::Unavailable { .. } => false,
+        }
+    }
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unavailable { reason } => reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteBackSupport {
+    /// Copy to clipboard (when available) and let the user press Ctrl+V manually.
+    CopyAndManualPaste { reason: &'static str },
+}
+
+impl PasteBackSupport {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::CopyAndManualPaste { reason } => reason,
+        }
+    }
+}
+
+/// Snapshot of probed Linux session capabilities for the current process environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCapabilities {
+    pub display_server: DisplayServer,
+    pub desktop_environment: DesktopEnvironment,
+    pub window_placement: WindowPlacementMode,
+    pub shortcuts: ShortcutSupport,
+    pub tray: TraySupport,
+    pub background_capture: BackgroundCaptureSupport,
+    pub paste_back: PasteBackSupport,
+}
+
+impl SessionCapabilities {
+    /// Probes capabilities from the current process environment.
+    pub fn probe_current() -> Self {
+        let mut env = BTreeMap::new();
+        for key in [
+            "XDG_SESSION_TYPE",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "XDG_CURRENT_DESKTOP",
+            "DESKTOP_SESSION",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.insert(key.to_owned(), value);
+            }
+        }
+        Self::probe_from_env(|key| env.get(key).map(String::as_str))
+    }
+
+    /// Deterministic probe over an injected environment lookup function (used by unit tests).
+    pub fn probe_from_env<'a, F>(get_env: F) -> Self
+    where
+        F: Fn(&str) -> Option<&'a str>,
+    {
+        let display_server = detect_display_server(&get_env);
+        let desktop_environment = detect_desktop_environment(&get_env);
+
+        let window_placement = match (display_server, &desktop_environment) {
+            (DisplayServer::Wayland, DesktopEnvironment::KdePlasma)
+            | (DisplayServer::Wayland, DesktopEnvironment::WlrootsLike(_)) => {
+                WindowPlacementMode::LayerShellCandidateFallbackNormal
+            }
+            _ => WindowPlacementMode::NormalWindow,
+        };
+
+        let shortcuts = match display_server {
+            DisplayServer::X11 => ShortcutSupport::X11GrabCandidate,
+            DisplayServer::Wayland => ShortcutSupport::PortalGlobalShortcutsCandidate,
+            DisplayServer::Unknown => ShortcutSupport::LauncherOrManualOnly,
+        };
+
+        let tray = match &desktop_environment {
+            DesktopEnvironment::Gnome => TraySupport::RequiresExtensionOrLauncher,
+            DesktopEnvironment::KdePlasma => TraySupport::StatusNotifierCandidate,
+            _ if display_server == DisplayServer::X11 => TraySupport::StatusNotifierCandidate,
+            _ => TraySupport::LauncherFallback,
+        };
+
+        let background_capture = match (display_server, &desktop_environment) {
+            (DisplayServer::Wayland, DesktopEnvironment::Gnome) => {
+                BackgroundCaptureSupport::Unavailable {
+                    reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; GNOME Wayland restricts background clipboard access)",
+                }
+            }
+            (DisplayServer::Wayland, DesktopEnvironment::KdePlasma) => {
+                BackgroundCaptureSupport::Unavailable {
+                    reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; KDE Wayland requires data-control protocol)",
+                }
+            }
+            (DisplayServer::Wayland, _) => BackgroundCaptureSupport::Unavailable {
+                reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; Wayland requires wlr-data-control / ext-data-control)",
+            },
+            (DisplayServer::X11, _) => BackgroundCaptureSupport::Unavailable {
+                reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 X11 clipboard adapter pending)",
+            },
+            (DisplayServer::Unknown, _) => BackgroundCaptureSupport::Unavailable {
+                reason: "Background clipboard capture is unavailable (no X11/Wayland session detected)",
+            },
+        };
+
+        let paste_back = match display_server {
+            DisplayServer::Wayland => PasteBackSupport::CopyAndManualPaste {
+                reason: "Manual Ctrl+V paste required on Wayland (synthetic input to other apps is restricted)",
+            },
+            DisplayServer::X11 => PasteBackSupport::CopyAndManualPaste {
+                reason: "Manual Ctrl+V paste in prototype (X11 focus-restore + synthetic paste pending)",
+            },
+            DisplayServer::Unknown => PasteBackSupport::CopyAndManualPaste {
+                reason: "Manual Ctrl+V paste required (display server unknown)",
+            },
+        };
+
+        Self {
+            display_server,
+            desktop_environment,
+            window_placement,
+            shortcuts,
+            tray,
+            background_capture,
+            paste_back,
+        }
+    }
+
+    /// Short one-line badge for the window header.
+    pub fn short_badge(&self) -> String {
+        format!("{} · {}", self.display_server, self.desktop_environment)
+    }
+
+    /// Multi-line human-readable report for `--probe-session`.
+    pub fn format_report(&self) -> String {
+        format!(
+            "CrossPaste Linux Session Probe\n\
+             - Display server:      {}\n\
+             - Desktop environment: {}\n\
+             - Window placement:    {}\n\
+             - Global shortcuts:    {}\n\
+             - System tray:         {}\n\
+             - Background capture:  {}\n\
+             - Paste back:          {}",
+            self.display_server,
+            self.desktop_environment,
+            self.window_placement.description(),
+            self.shortcuts.description(),
+            self.tray.description(),
+            self.background_capture.reason(),
+            self.paste_back.reason(),
+        )
+    }
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn detect_display_server<'a, F>(get_env: &F) -> DisplayServer
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    if let Some(session_type) = non_empty(get_env("XDG_SESSION_TYPE")) {
+        match session_type.to_ascii_lowercase().as_str() {
+            "wayland" => return DisplayServer::Wayland,
+            "x11" => return DisplayServer::X11,
+            _ => {}
+        }
+    }
+    if non_empty(get_env("WAYLAND_DISPLAY")).is_some() {
+        return DisplayServer::Wayland;
+    }
+    if non_empty(get_env("DISPLAY")).is_some() {
+        return DisplayServer::X11;
+    }
+    DisplayServer::Unknown
+}
+
+fn detect_desktop_environment<'a, F>(get_env: &F) -> DesktopEnvironment
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let raw =
+        non_empty(get_env("XDG_CURRENT_DESKTOP")).or_else(|| non_empty(get_env("DESKTOP_SESSION")));
+    let Some(raw) = raw else {
+        return DesktopEnvironment::Unknown;
+    };
+
+    for token in raw.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = token.to_ascii_lowercase();
+        if lower.contains("gnome") || lower.contains("ubuntu") {
+            return DesktopEnvironment::Gnome;
+        }
+        if lower.contains("kde") || lower.contains("plasma") {
+            return DesktopEnvironment::KdePlasma;
+        }
+        if matches!(
+            lower.as_str(),
+            "sway" | "hyprland" | "river" | "wayfire" | "niri" | "labwc"
+        ) {
+            return DesktopEnvironment::WlrootsLike(token.to_owned());
+        }
+    }
+
+    DesktopEnvironment::Other(raw.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(pairs: &[(&str, &str)]) -> SessionCapabilities {
+        SessionCapabilities::probe_from_env(|key| {
+            pairs.iter().find_map(|(k, v)| (*k == key).then_some(*v))
+        })
+    }
+
+    #[test]
+    fn detects_gnome_on_wayland() {
+        let caps = probe(&[
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ]);
+        assert_eq!(caps.display_server, DisplayServer::Wayland);
+        assert_eq!(caps.desktop_environment, DesktopEnvironment::Gnome);
+        assert_eq!(caps.window_placement, WindowPlacementMode::NormalWindow);
+        assert_eq!(caps.tray, TraySupport::RequiresExtensionOrLauncher);
+        assert_eq!(
+            caps.shortcuts,
+            ShortcutSupport::PortalGlobalShortcutsCandidate
+        );
+        assert!(!caps.background_capture.is_available());
+    }
+
+    #[test]
+    fn detects_kde_plasma_on_wayland() {
+        let caps = probe(&[
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "KDE"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ]);
+        assert_eq!(caps.display_server, DisplayServer::Wayland);
+        assert_eq!(caps.desktop_environment, DesktopEnvironment::KdePlasma);
+        assert_eq!(
+            caps.window_placement,
+            WindowPlacementMode::LayerShellCandidateFallbackNormal
+        );
+        assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+    }
+
+    #[test]
+    fn detects_x11_session_and_fallback_when_session_type_missing() {
+        let caps = probe(&[("DISPLAY", ":0"), ("XDG_CURRENT_DESKTOP", "XFCE")]);
+        assert_eq!(caps.display_server, DisplayServer::X11);
+        assert_eq!(
+            caps.desktop_environment,
+            DesktopEnvironment::Other("XFCE".into())
+        );
+        assert_eq!(caps.window_placement, WindowPlacementMode::NormalWindow);
+        assert_eq!(caps.shortcuts, ShortcutSupport::X11GrabCandidate);
+        assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+    }
+
+    #[test]
+    fn report_includes_all_five_probed_areas() {
+        let caps = probe(&[
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "GNOME"),
+        ]);
+        let report = caps.format_report();
+        assert!(report.contains("Window placement:"));
+        assert!(report.contains("Global shortcuts:"));
+        assert!(report.contains("System tray:"));
+        assert!(report.contains("Background capture:"));
+        assert!(report.contains("Paste back:"));
+    }
+}
