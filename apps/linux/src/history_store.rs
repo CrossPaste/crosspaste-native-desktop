@@ -102,22 +102,35 @@ pub struct TailFetchRequest {
 }
 
 /// Result of a completed [`TailFetchRequest`].
+///
+/// Includes the coherent live-head page (`head_items`, `head_next_cursor`, `head_has_more`)
+/// alongside the `pages` cursor tail pages fetched from that same head boundary, so Load more can
+/// complete cleanly without boundary gaps even while sync continuously prepends newer rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailFetchResult {
+    pub head_items: Vec<PasteCardViewModel>,
+    pub head_next_cursor: Option<HistoryCursor>,
+    pub head_has_more: bool,
     pub items: Vec<PasteCardViewModel>,
     pub next_cursor: Option<HistoryCursor>,
     pub has_more: bool,
 }
 
-/// Executes a [`TailFetchRequest`] sequentially against `host` to load/rebuild `req.pages`
-/// cursor pages starting from the live-head boundary.
+/// Executes a [`TailFetchRequest`] sequentially against `host`: first reads a fresh
+/// `MAX_HISTORY_LIMIT` head page, then loads `req.pages` cursor pages starting from that head's
+/// `next_cursor`, producing a gap-free combined window.
 pub fn execute_tail_fetch(
     host: &dyn HistoryHost,
     req: &TailFetchRequest,
 ) -> Result<TailFetchResult, UiError> {
+    let mut head_query = req.base_query.clone();
+    head_query.after = None;
+    head_query.limit = MAX_HISTORY_LIMIT;
+    let head = host.query_history_page(head_query)?;
+
     let mut items = Vec::new();
-    let mut next_cursor = req.base_query.after;
-    let mut has_more = false;
+    let mut next_cursor = head.next_cursor;
+    let mut has_more = head.has_more;
 
     for _ in 0..req.pages {
         let Some(cursor) = next_cursor else {
@@ -135,6 +148,9 @@ pub fn execute_tail_fetch(
     }
 
     Ok(TailFetchResult {
+        head_items: head.items,
+        head_next_cursor: head.next_cursor,
+        head_has_more: head.has_more,
         items,
         next_cursor,
         has_more,
@@ -629,21 +645,25 @@ impl HistoryStore {
         self.pending_load_more_queued = false;
         self.tail_dirty = false;
 
-        let boundary_moved = fetched_boundary != self.head_next_cursor;
+        let latest_head_cursor = self.head_next_cursor;
+        let boundary_moved = fetched_boundary != latest_head_cursor;
         let mut applied = false;
 
         match result {
             Ok(fetched) => {
-                if !boundary_moved {
-                    // Boundary still matches: apply immediately so the user sees the loaded rows
-                    // right away, even if a coalesced follow-up refresh is scheduled for tail-only
-                    // mutations or a queued Load more click.
-                    self.tail_items = fetched.items;
-                    self.tail_next_cursor = fetched.next_cursor;
-                    self.tail_has_more = fetched.has_more;
-                    self.rebuild_combined_items();
-                    applied = true;
+                // Always publish the coherent (head, tail) snapshot from this fetch so Load more
+                // completes promptly even while sync continuously prepends newer rows; if newer
+                // writes arrived during the fetch, a coalesced background refresh catches up next.
+                if boundary_moved {
+                    self.head_items = fetched.head_items;
+                    self.head_next_cursor = fetched.head_next_cursor;
+                    self.head_has_more = fetched.head_has_more;
                 }
+                self.tail_items = fetched.items;
+                self.tail_next_cursor = fetched.next_cursor;
+                self.tail_has_more = fetched.has_more;
+                self.rebuild_combined_items();
+                applied = true;
             }
             Err(err) => {
                 if was_load_more && !boundary_moved {
@@ -656,11 +676,13 @@ impl HistoryStore {
 
         if (was_dirty || boundary_moved || queued_load_more)
             && self.tail_target_pages > 0
-            && let Some(cursor) = self.head_next_cursor
+            && let Some(cursor) = latest_head_cursor.or(self.head_next_cursor)
         {
-            let follow_up_is_load_more = queued_load_more || (was_load_more && boundary_moved);
-            let follow_up = self.issue_tail_fetch(cursor, follow_up_is_load_more);
+            // Only keep the user-facing "Loading…" state if another Load more click was queued;
+            // otherwise run a background catch-up refresh so Load more stays immediately usable.
+            let follow_up = self.issue_tail_fetch(cursor, queued_load_more);
             self.pending_tail_fetch = Some(follow_up);
+            self.reconcile_selection();
             return applied;
         }
 
@@ -1127,19 +1149,24 @@ mod tests {
         assert_eq!(store.selected_id(), Some(41));
         assert_eq!(store.selected_paste_id_for_action(), None);
 
-        // When stale first_req completes, its stale-boundary result is discarded and ONE
-        // coalesced rebased fetch from cursor 42 is scheduled.
-        assert!(!store.apply_tail_fetch(
+        // When first_req completes, its coherent (240..=41 + 40..=1) snapshot applies immediately
+        // so ID 41 is restored with zero gap and Load more finishes, while ONE coalesced
+        // background follow-up catches up with newer item 241.
+        assert!(store.apply_tail_fetch(
             first_req.request_id,
             Ok(stale_first_result),
             first_req.generation,
         ));
+        assert!(!store.is_loading_more());
+        assert_eq!(store.selected_id(), Some(41));
+        assert_eq!(store.selected_paste_id_for_action(), Some(41));
+
         let rebased_req = store
             .take_tail_fetch_request()
             .expect("expected rebased TailFetchRequest after in-flight fetch finished");
         assert_eq!(rebased_req.base_query.after.unwrap().id, 42);
 
-        // Applying rebased_req restores ID 41 with zero gap and makes it actionable again.
+        // Applying rebased_req catches up with ID 241 while keeping ID 41 selected and intact.
         let rebased_result = execute_tail_fetch(&host, &rebased_req).unwrap();
         assert!(store.apply_tail_fetch(
             rebased_req.request_id,
@@ -1150,6 +1177,103 @@ mod tests {
         assert_eq!(store.selected_paste_id_for_action(), Some(41));
         assert!(store.items().iter().any(|item| item.id == 41));
         assert_eq!(store.items().len(), 241);
+    }
+
+    #[test]
+    fn load_more_completes_while_sync_continuously_prepends_items() {
+        let host = MockHost::new();
+        let mut db_rows: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item-{id}")))
+            .collect();
+        host.set_rows(db_rows.clone());
+
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+        store.window_limit = MAX_HISTORY_LIMIT;
+
+        // Start with 250 of 350 rows visible.
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: db_rows[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: db_rows[199].created_at_ms,
+                id: db_rows[199].id,
+            }),
+            has_more: true,
+        }));
+        let LoadMoreAction::FetchTail(req1) = store.request_load_more() else {
+            panic!("expected first FetchTail");
+        };
+        let res1 = execute_tail_fetch(&host, &req1).unwrap();
+        assert!(store.apply_tail_fetch(req1.request_id, Ok(res1), req1.generation));
+        assert_eq!(store.items().len(), 250);
+
+        // Trigger a background refresh, click Load more during it, then prepend a brand-new item
+        // before each fetch completes: Load more must finish and show 300 rows instead of staying
+        // stuck at 250 on "Loading…".
+        db_rows.insert(0, sample_card(351, "item-351"));
+        host.set_rows(db_rows.clone());
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 2,
+            query_generation: 1,
+            items: db_rows[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: db_rows[199].created_at_ms,
+                id: db_rows[199].id,
+            }),
+            has_more: true,
+        }));
+        let bg_req = store
+            .take_tail_fetch_request()
+            .expect("expected background TailFetchRequest");
+        assert_eq!(
+            store.request_load_more(),
+            LoadMoreAction::QueuedForNextTailFetch
+        );
+        assert!(store.is_loading_more());
+
+        let bg_res = execute_tail_fetch(&host, &bg_req).unwrap();
+        // Prepend another item before bg_req completes.
+        db_rows.insert(0, sample_card(352, "item-352"));
+        host.set_rows(db_rows.clone());
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 3,
+            query_generation: 1,
+            items: db_rows[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: db_rows[199].created_at_ms,
+                id: db_rows[199].id,
+            }),
+            has_more: true,
+        }));
+        assert!(store.apply_tail_fetch(bg_req.request_id, Ok(bg_res), bg_req.generation));
+
+        // Queued Load more (depth 2) runs; prepend yet another item before it finishes.
+        let lm_req = store
+            .take_tail_fetch_request()
+            .expect("expected queued Load more TailFetchRequest");
+        assert_eq!(lm_req.pages, 2);
+        let lm_res = execute_tail_fetch(&host, &lm_req).unwrap();
+        db_rows.insert(0, sample_card(353, "item-353"));
+        host.set_rows(db_rows.clone());
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 4,
+            query_generation: 1,
+            items: db_rows[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: db_rows[199].created_at_ms,
+                id: db_rows[199].id,
+            }),
+            has_more: true,
+        }));
+
+        assert!(store.apply_tail_fetch(lm_req.request_id, Ok(lm_res), lm_req.generation));
+        // View immediately advances to 300 rows and Load more exits "Loading…".
+        assert_eq!(store.items().len(), 300);
+        assert!(!store.is_loading_more());
+        assert!(store.has_more());
     }
 
     #[test]

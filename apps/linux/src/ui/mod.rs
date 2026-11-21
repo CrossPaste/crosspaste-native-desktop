@@ -312,6 +312,8 @@ struct ShellController {
     store: RefCell<HistoryStore>,
     row_ids: RefCell<Vec<i64>>,
     syncing_selection: Cell<bool>,
+    pending_scroll_anchor: RefCell<Option<(i64, f64)>>,
+    scroll_restore_scheduled: Cell<bool>,
     start_minimized: bool,
 }
 
@@ -457,6 +459,8 @@ impl ShellController {
             store: RefCell::new(HistoryStore::new(DEFAULT_HISTORY_LIMIT)),
             row_ids: RefCell::new(Vec::new()),
             syncing_selection: Cell::new(false),
+            pending_scroll_anchor: RefCell::new(None),
+            scroll_restore_scheduled: Cell::new(false),
             start_minimized,
         });
 
@@ -475,6 +479,7 @@ impl ShellController {
             let shell = controller.clone();
             search_entry.connect_search_changed(move |entry| {
                 let text = entry.text().to_string();
+                shell.pending_scroll_anchor.borrow_mut().take();
                 shell.store.borrow_mut().set_search_text(text);
                 shell.sync_load_more_button();
                 shell.refresh_empty_state();
@@ -498,6 +503,7 @@ impl ShellController {
             let shell = controller.clone();
             btn.connect_toggled(move |button| {
                 if button.is_active() {
+                    shell.pending_scroll_anchor.borrow_mut().take();
                     shell.store.borrow_mut().set_kind_filter(kind);
                     shell.sync_load_more_button();
                     shell.refresh_empty_state();
@@ -946,8 +952,24 @@ impl ShellController {
         None
     }
 
-    fn restore_scroll_anchor(&self, anchor: Option<(i64, f64)>) {
-        let Some((anchor_id, offset_in_row)) = anchor else {
+    fn schedule_scroll_anchor_restore(&self) {
+        if self.pending_scroll_anchor.borrow().is_none() || self.scroll_restore_scheduled.get() {
+            return;
+        }
+        self.scroll_restore_scheduled.set(true);
+        glib::idle_add_local_once(move || {
+            ACTIVE_SHELL.with(|slot| {
+                if let Some(shell) = slot.borrow().as_ref().cloned() {
+                    shell.apply_pending_scroll_anchor();
+                }
+            });
+        });
+    }
+
+    fn apply_pending_scroll_anchor(&self) {
+        self.scroll_restore_scheduled.set(false);
+        let Some((anchor_id, offset_in_row)) = self.pending_scroll_anchor.borrow_mut().take()
+        else {
             return;
         };
         let Some(new_idx) = self
@@ -958,22 +980,23 @@ impl ShellController {
         else {
             return;
         };
-        let list_box = self.list_box.clone();
-        let scrolled = self.scrolled.clone();
-        glib::idle_add_local_once(move || {
-            if let Some(row) = list_box.row_at_index(new_idx as i32)
-                && let Some(bounds) = row.compute_bounds(&list_box)
-            {
-                let vadj = scrolled.vadjustment();
-                let max_scroll = (vadj.upper() - vadj.page_size()).max(0.0);
-                let target = (f64::from(bounds.y()) + offset_in_row).clamp(0.0, max_scroll);
-                vadj.set_value(target);
-            }
-        });
+        if let Some(row) = self.list_box.row_at_index(new_idx as i32)
+            && let Some(bounds) = row.compute_bounds(&self.list_box)
+        {
+            let vadj = self.scrolled.vadjustment();
+            let max_scroll = (vadj.upper() - vadj.page_size()).max(0.0);
+            let target = (f64::from(bounds.y()) + offset_in_row).clamp(0.0, max_scroll);
+            vadj.set_value(target);
+        }
     }
 
     fn render_history(&self) {
-        let scroll_anchor = self.capture_scroll_anchor();
+        // Retain an already-captured scroll anchor across consecutive rebuilds before GTK lays out
+        // and runs the single idle restore callback, so back-to-back snapshots resolve the anchor
+        // by stable ID against the final row list.
+        if self.pending_scroll_anchor.borrow().is_none() {
+            *self.pending_scroll_anchor.borrow_mut() = self.capture_scroll_anchor();
+        }
 
         // Remove only ListBoxRows so the installed empty-state placeholder widget stays attached.
         while let Some(row) = self.list_box.row_at_index(0) {
@@ -1008,7 +1031,7 @@ impl ShellController {
         self.sync_load_more_button();
         self.refresh_empty_state();
         self.sync_listbox_selection(false);
-        self.restore_scroll_anchor(scroll_anchor);
+        self.schedule_scroll_anchor_restore();
 
         if !self.capabilities.background_capture.is_available()
             && self.store.borrow().error_message().is_none()
@@ -1044,6 +1067,7 @@ impl ShellController {
     }
 
     fn scroll_row_into_view(&self, row: &gtk4::ListBoxRow) {
+        self.pending_scroll_anchor.borrow_mut().take();
         if let Some(bounds) = row.compute_bounds(&self.list_box) {
             let vadj = self.scrolled.vadjustment();
             let row_top = f64::from(bounds.y());
