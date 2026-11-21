@@ -52,7 +52,9 @@ For sessions without a built-in system tray or global shortcut portal (such as G
 Per `docs/rewrite/ui-architecture.md`, validate this prototype separately on **X11**, **GNOME on Wayland**, and **KDE Plasma on Wayland**:
 
 1. **Session probe**: run `crosspaste-linux --probe-session` and confirm display server, desktop environment, and fallback modes are detected accurately.
-2. **Lifecycle & single-instance lock**: launch a second instance while the first is running and confirm the `AlreadyRunning` diagnostic exits cleanly; quit with `Ctrl+Q` and confirm relaunch succeeds (`app.lock` released).
+2. **Lifecycle, minimized relaunch & single-instance lock**:
+   - Start with `crosspaste-linux --minimize`, then launch via the desktop entry (or run `crosspaste-linux` again) and confirm the existing GTK process opens its window and attaches live history. Close (`Esc`) and reopen it via the launcher, then quit with `Ctrl+Q` and confirm `app.lock` is released.
+   - Start the headless host (`cargo run -p crosspaste-app -- --headless`) first, then launch `crosspaste-linux` and confirm the `AlreadyRunning` diagnostic prints and exits cleanly.
 3. **Window placement & launcher fallback**: confirm the normal GTK4 window opens, focuses the search box, and stays usable without layer-shell on X11 and GNOME Wayland.
 4. **Search, coalescing & IME**: type in the search box (including CJK/IME composition) and verify `↑`/`↓`/`↵`/`Esc` work without breaking preedit, and that rapid updates keep selection stable by ID.
 5. **Unavailable capture & manual-paste fallback**: confirm the UI surfaces that background clipboard capture is unavailable in this prototype, and that pressing `Enter` degrades cleanly until the Phase 6 Linux `Pasteboard` adapter is implemented.

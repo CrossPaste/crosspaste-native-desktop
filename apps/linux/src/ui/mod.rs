@@ -32,7 +32,9 @@ use crate::session::SessionCapabilities;
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const THUMBNAIL_DECODE_PX: i32 = 96;
 const THUMBNAIL_DISPLAY_PX: i32 = 48;
-const MAX_CACHED_THUMBNAILS: usize = 128;
+/// Maximum number of inactive (not currently rendered) thumbnails retained in memory.
+/// Currently rendered rows always stay cached across snapshot refreshes.
+const MAX_INACTIVE_CACHED_THUMBNAILS: usize = 128;
 
 const APP_CSS: &str = r#"
 .cp-banner {
@@ -84,6 +86,7 @@ struct DecodedThumbnail {
 enum UiEvent {
     Lifecycle(HostLifecycleState),
     LoadedMore {
+        request_id: u64,
         generation: u64,
         result: Result<HistorySnapshot, UiError>,
     },
@@ -299,6 +302,8 @@ struct ShellController {
     events: Arc<EventBridge>,
     thumbnail_worker: ThumbnailWorker,
     thumbnail_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
+    thumbnail_order: RefCell<VecDeque<String>>,
+    active_thumbnail_paths: RefCell<HashSet<String>>,
     thumbnail_in_flight: RefCell<HashSet<String>>,
     pending_pictures: RefCell<HashMap<String, Vec<gtk4::Picture>>>,
     store: RefCell<HistoryStore>,
@@ -442,6 +447,8 @@ impl ShellController {
             events,
             thumbnail_worker,
             thumbnail_cache: RefCell::new(HashMap::new()),
+            thumbnail_order: RefCell::new(VecDeque::new()),
+            active_thumbnail_paths: RefCell::new(HashSet::new()),
             thumbnail_in_flight: RefCell::new(HashSet::new()),
             pending_pictures: RefCell::new(HashMap::new()),
             store: RefCell::new(HistoryStore::new(DEFAULT_HISTORY_LIMIT)),
@@ -450,9 +457,17 @@ impl ShellController {
             start_minimized,
         });
 
-        // Wire search changes, Enter (`activate`), and Escape (`stop-search`) on SearchEntry.
-        // GTK invokes `activate` and `stop-search` only after IME preedit handling, so CJK
-        // composition is preserved while Enter and Escape still work from initial search focus.
+        // Wire immediate `changed` (fires before GtkSearchEntry's 150 ms `search-changed` debounce)
+        // so paste and Load more are blocked as soon as the visible text diverges from displayed
+        // results, then wire debounced `search-changed`, Enter (`activate`), and Escape (`stop-search`).
+        {
+            let shell = controller.clone();
+            search_entry.connect_changed(move |entry| {
+                let text = entry.text().to_string();
+                shell.store.borrow_mut().set_pending_search_text(text);
+                shell.sync_load_more_button();
+            });
+        }
         {
             let shell = controller.clone();
             search_entry.connect_search_changed(move |entry| {
@@ -596,11 +611,15 @@ impl ShellController {
         for event in self.events.drain() {
             match event {
                 UiEvent::Lifecycle(state) => self.handle_lifecycle_state(state),
-                UiEvent::LoadedMore { generation, result } => {
+                UiEvent::LoadedMore {
+                    request_id,
+                    generation,
+                    result,
+                } => {
                     let changed = self
                         .store
                         .borrow_mut()
-                        .apply_loaded_page(result, generation);
+                        .apply_loaded_page(request_id, result, generation);
                     if changed {
                         self.render_history();
                     }
@@ -697,7 +716,7 @@ impl ShellController {
             LoadMoreAction::SubscriptionExpanded => {
                 self.sync_load_more_button();
             }
-            LoadMoreAction::FetchCursorPage(query) => {
+            LoadMoreAction::FetchCursorPage { request_id, query } => {
                 let generation = query.generation;
                 self.sync_load_more_button();
 
@@ -706,7 +725,11 @@ impl ShellController {
                     .name("crosspaste-load-more".into())
                     .spawn(move || {
                         let result = HistoryHost::query_history_page(host.as_ref(), query);
-                        events.post(UiEvent::LoadedMore { generation, result });
+                        events.post(UiEvent::LoadedMore {
+                            request_id,
+                            generation,
+                            result,
+                        });
                     })
                     .expect("failed to spawn CrossPaste load-more thread");
             }
@@ -762,11 +785,13 @@ impl ShellController {
 
         {
             let mut cache = self.thumbnail_cache.borrow_mut();
-            if cache.len() >= MAX_CACHED_THUMBNAILS && !cache.contains_key(&path) {
-                cache.clear();
-            }
+            let is_new = !cache.contains_key(&path);
             cache.insert(path.clone(), texture.clone());
+            if is_new {
+                self.thumbnail_order.borrow_mut().push_back(path.clone());
+            }
         }
+        self.evict_inactive_thumbnails();
 
         if let Some(pictures) = self.pending_pictures.borrow_mut().remove(&path)
             && let Some(tex) = texture.as_ref()
@@ -775,6 +800,34 @@ impl ShellController {
                 pic.set_paintable(Some(tex));
             }
         }
+    }
+
+    /// Bounds cached thumbnails for inactive (off-screen/removed) rows while keeping every
+    /// thumbnail referenced by the currently rendered list cached across snapshot refreshes.
+    fn evict_inactive_thumbnails(&self) {
+        let active = self.active_thumbnail_paths.borrow();
+        let mut cache = self.thumbnail_cache.borrow_mut();
+        let mut order = self.thumbnail_order.borrow_mut();
+
+        let mut inactive_count = cache
+            .keys()
+            .filter(|key| !active.contains(key.as_str()))
+            .count();
+        if inactive_count <= MAX_INACTIVE_CACHED_THUMBNAILS {
+            return;
+        }
+
+        let mut retained_order = VecDeque::with_capacity(order.len());
+        while let Some(key) = order.pop_front() {
+            if inactive_count > MAX_INACTIVE_CACHED_THUMBNAILS && !active.contains(key.as_str()) {
+                if cache.remove(&key).is_some() {
+                    inactive_count -= 1;
+                }
+            } else if cache.contains_key(&key) {
+                retained_order.push_back(key);
+            }
+        }
+        *order = retained_order;
     }
 
     fn handle_key_pressed(&self, key: gdk::Key, modifiers: gdk::ModifierType) -> glib::Propagation {
@@ -860,6 +913,16 @@ impl ShellController {
         let items = self.store.borrow().items().to_vec();
 
         {
+            let mut active = self.active_thumbnail_paths.borrow_mut();
+            active.clear();
+            for item in &items {
+                if let Some(path) = item.thumbnail_path.as_deref() {
+                    active.insert(path.to_owned());
+                }
+            }
+        }
+
+        {
             let mut ids = self.row_ids.borrow_mut();
             ids.clear();
             ids.extend(items.iter().map(|item| item.id));
@@ -869,6 +932,7 @@ impl ShellController {
             let row = self.build_paste_row(card);
             self.list_box.append(&row);
         }
+        self.evict_inactive_thumbnails();
 
         self.sync_load_more_button();
         self.refresh_empty_state();
