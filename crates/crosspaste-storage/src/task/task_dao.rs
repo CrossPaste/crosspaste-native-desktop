@@ -116,6 +116,53 @@ impl SqlTaskDao {
         )?;
         Ok(())
     }
+
+    /// Returns all `PREPARING` `DELAYED_DELETE_PASTE_TASK` rows so pending cuts can be resumed
+    /// after an app restart.
+    pub fn get_preparing_delayed_delete_tasks(&self) -> Result<Vec<PasteTask>> {
+        let conn = self.database.connection();
+        let mut stmt = conn.prepare(
+            "SELECT taskId, pasteDataId, taskType, status, createTime, modifyTime, extraInfo
+FROM PasteTaskEntity
+WHERE taskType = ?1 AND status = ?2
+ORDER BY taskId ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING
+            ],
+            |row| {
+                Ok(PasteTask {
+                    task_id: row.get(0)?,
+                    paste_data_id: row.get(1)?,
+                    task_type: row.get(2)?,
+                    status: row.get(3)?,
+                    create_time: row.get(4)?,
+                    modify_time: row.get(5)?,
+                    extra_info: row.get(6)?,
+                })
+            },
+        )?;
+        rows.collect()
+    }
+
+    /// Marks any `PREPARING` delayed-delete tasks for `paste_id` as `SUCCESS` (cancelled/no-op)
+    /// when the user cancels a pending cut so they never fire after restart.
+    pub fn cancel_preparing_delayed_delete_tasks_for_paste(&self, paste_id: i64) -> Result<usize> {
+        self.database.connection().execute(
+            "UPDATE PasteTaskEntity
+SET status = ?1, modifyTime = ?2
+WHERE pasteDataId = ?3 AND taskType = ?4 AND status = ?5",
+            params![
+                task_status::SUCCESS,
+                now_epoch_millis(),
+                paste_id,
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING,
+            ],
+        )
+    }
 }
 
 /// Inserts a `PREPARING` task on `conn`, which may be inside a caller's transaction (Kotlin's

@@ -8,6 +8,16 @@ private struct TagChipFramePreferenceKey: PreferenceKey {
     }
 }
 
+private struct SearchFieldFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SideSearchWindowContent` + `SideSearchInputView` +
 /// `QuickPasteView` + `SearchTrailingIcon` + `SearchTagsView` + `SidePasteboardContentView` +
 /// `ToStartView`.
@@ -33,6 +43,7 @@ public struct HistoryPanelView: View {
     @State private var visibleCardIndices: Set<Int> = []
     @State private var stripWidth: CGFloat = 1200
     @State private var isToStartHovered: Bool = false
+    @State private var searchFieldFrame: CGRect = .zero
 
     public init(
         store: HistoryStore,
@@ -57,7 +68,7 @@ public struct HistoryPanelView: View {
     public var body: some View {
         let metrics = SearchWindowMetrics(searchWindowHeight: store.searchWindowHeight)
 
-        ZStack(alignment: .top) {
+        ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
                 topBar
                 horizontalCardStrip(metrics: metrics)
@@ -74,7 +85,19 @@ public struct HistoryPanelView: View {
                     .onTapGesture {
                         store.closeTypeMenu()
                     }
+                    .zIndex(15)
+
+                typeFilterPopup
+                    .offset(
+                        x: max(16, searchFieldFrame.maxX - 168),
+                        y: searchFieldFrame.minY + 48
+                    )
+                    .zIndex(20)
             }
+        }
+        .coordinateSpace(name: "SearchWindowSpace")
+        .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
+            searchFieldFrame = frame
         }
         .overlay(alignment: .topTrailing) {
             if let banner = store.bannerMessage, !banner.isEmpty {
@@ -273,12 +296,14 @@ public struct HistoryPanelView: View {
         .frame(height: 40)
         .background(Color.primary.opacity(0.07))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(alignment: .topTrailing) {
-            if store.isTypeMenuOpen {
-                typeFilterPopup
-                    .offset(y: 48)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: SearchFieldFramePreferenceKey.self,
+                    value: geo.frame(in: .named("SearchWindowSpace"))
+                )
             }
-        }
+        )
     }
 
     private var typeFilterTrigger: some View {
@@ -369,40 +394,59 @@ public struct HistoryPanelView: View {
         let isTagBarFocused = store.focusedZone == .tagBar
         let highlightIndex = min(store.highlightedTagIndex, store.tags.count)
         let highlightedTagId = highlightIndex < store.tags.count ? store.tags[highlightIndex].id : nil
+        let highlightedScrollTarget = highlightedTagId.map { "tag-\($0)" } ?? "tag-add"
 
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(tagDragState.displayList, id: \.id) { tag in
-                    tagChip(
-                        tag,
-                        isHighlighted: isTagBarFocused && tag.id == highlightedTagId
-                    )
-                }
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(tagDragState.displayList, id: \.id) { tag in
+                        tagChip(
+                            tag,
+                            isHighlighted: isTagBarFocused && tag.id == highlightedTagId
+                        )
+                        .id("tag-\(tag.id)")
+                    }
 
-                Button {
-                    newTagName = ""
-                    isAddingTag = true
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 32, height: 32)
-                        .background(Color.primary.opacity(0.06))
-                        .clipShape(Circle())
+                    Button {
+                        newTagName = ""
+                        isAddingTag = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 32, height: 32)
+                            .background(Color.primary.opacity(0.06))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardHighlightRing(visible: isTagBarFocused && highlightIndex == store.tags.count)
+                    .help("New tag")
+                    .id("tag-add")
+                    .popover(isPresented: $isAddingTag) {
+                        newTagPopover
+                    }
                 }
-                .buttonStyle(.plain)
-                .keyboardHighlightRing(visible: isTagBarFocused && highlightIndex == store.tags.count)
-                .help("New tag")
-                .popover(isPresented: $isAddingTag) {
-                    newTagPopover
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+            }
+            .coordinateSpace(name: "TagBarSpace")
+            .onPreferenceChange(TagChipFramePreferenceKey.self) { frames in
+                tagFramesById = frames
+            }
+            .onChange(of: store.focusedZone) { _, newZone in
+                if newZone == .tagBar {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(highlightedScrollTarget)
+                    }
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 4)
-        }
-        .coordinateSpace(name: "TagBarSpace")
-        .onPreferenceChange(TagChipFramePreferenceKey.self) { frames in
-            tagFramesById = frames
+            .onChange(of: store.highlightedTagIndex) { _, _ in
+                if store.focusedZone == .tagBar {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo(highlightedScrollTarget)
+                    }
+                }
+            }
         }
     }
 
@@ -674,6 +718,9 @@ public struct HistoryPanelView: View {
                                             },
                                             onSyncToDevice: { device in
                                                 store.syncPasteToDevice(pasteId: card.id, device: device)
+                                            },
+                                            onLoadDetailForDrag: {
+                                                store.loadDetailForDrag(pasteId: card.id)
                                             },
                                             onDelete: {
                                                 store.deletePaste(pasteId: card.id)

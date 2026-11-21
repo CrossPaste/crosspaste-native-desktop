@@ -2031,4 +2031,133 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(host.syncedTargets.first?.0, 10)
         XCTAssertEqual(host.syncedTargets.first?.1, "peer-1")
     }
+
+    func testTagDragReorderStateUnequalWidthsDoesNotSkipUnreachedTag() {
+        // Reproduces 20pt / 100pt / 20pt chips with 8pt spacing:
+        // Chip 1: [0, 20], Chip 2: [28, 128] (midX = 78), Chip 3: [136, 156] (midX = 146).
+        let t1 = PasteTagViewModel(id: 1, name: "A", color: 0xFF00_00FF, sortOrder: 1)
+        let t2 = PasteTagViewModel(id: 2, name: "LongTagName", color: 0xFF00_FF00, sortOrder: 2)
+        let t3 = PasteTagViewModel(id: 3, name: "C", color: 0xFFFF_0000, sortOrder: 3)
+        var drag = TagDragReorderState(initial: [t1, t2, t3])
+
+        let initialFrames: [Int64: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 20, height: 28),
+            2: CGRect(x: 28, y: 0, width: 100, height: 28),
+            3: CGRect(x: 136, y: 0, width: 20, height: 28),
+        ]
+
+        drag.startDrag(tagId: 1)
+        // Move right by 69pt -> center = 10 + 69 = 79 > 78 -> swaps to [2, 1, 3].
+        drag.handleDragMove(deltaX: 69, framesById: initialFrames)
+        XCTAssertEqual(drag.displayList.map(\.id), [2, 1, 3])
+
+        // Post-swap layout: Chip 2: [0, 100], Chip 1: [108, 128] (midX = 118), Chip 3: [136, 156] (midX = 146).
+        let postSwapFrames: [Int64: CGRect] = [
+            2: CGRect(x: 0, y: 0, width: 100, height: 28),
+            1: CGRect(x: 108, y: 0, width: 20, height: 28),
+            3: CGRect(x: 136, y: 0, width: 20, height: 28),
+        ]
+        // Pointer center should still be at 79 (118 + (-39) = 79). Moving +1pt gives 80 << 146, must stay [2, 1, 3].
+        drag.handleDragMove(deltaX: 1, framesById: postSwapFrames)
+        XCTAssertEqual(drag.displayList.map(\.id), [2, 1, 3])
+    }
+
+    @MainActor
+    func testResetSearchClearsTextKindAndTagFilters() async throws {
+        let host = FakeAppHost()
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        store.updateSearchText("query")
+        store.selectKind(.image)
+        store.toggleTagFilter(77)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.searchText, "query")
+        XCTAssertEqual(store.selectedKind, .image)
+        XCTAssertEqual(store.selectedTagId, 77)
+
+        store.resetSearch()
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.searchText, "")
+        XCTAssertNil(store.selectedKind)
+        XCTAssertNil(store.selectedTagId)
+        let lastQuery = host.activeSubscriptionHandle?.queries.last
+        XCTAssertEqual(lastQuery?.searchText, "")
+        XCTAssertEqual(lastQuery?.kindFilter, [])
+        XCTAssertNil(lastQuery?.tagId)
+    }
+
+    func testCardDragProviderUsesFullDetailAndAllMultiFileURLs() throws {
+        let fullText = String(repeating: "A", count: 400)
+        let truncatedCard = makeCard(id: 99, preview: String(repeating: "A", count: 240) + "…")
+        let detail = PasteDetailViewModel(
+            id: 99,
+            createdAtMs: 1_700_000_000_099,
+            kind: .text,
+            title: nil,
+            sourceApp: "Notes",
+            sourceIconPath: nil,
+            fullText: fullText,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: [],
+            sizeBytes: 400,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+
+        let provider = CardDragProvider.makeItemProvider(for: truncatedCard) { detail }
+        let exp = expectation(description: "load full text")
+        var loaded: String?
+        _ = provider.loadObject(ofClass: NSString.self) { obj, _ in
+            loaded = obj as? String
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+        XCTAssertEqual(loaded, fullText)
+
+        // Verify multi-file URL resolution returns all existing files.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let f1 = tmpDir.appendingPathComponent("a.txt")
+        let f2 = tmpDir.appendingPathComponent("b.txt")
+        try "1".write(to: f1, atomically: true, encoding: .utf8)
+        try "2".write(to: f2, atomically: true, encoding: .utf8)
+
+        let fileDetail = PasteDetailViewModel(
+            id: 100,
+            createdAtMs: 1_700_000_000_100,
+            kind: .file,
+            title: nil,
+            sourceApp: "Finder",
+            sourceIconPath: nil,
+            fullText: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: [f1.path, f2.path],
+            sizeBytes: 2,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+        let urls = CardDragProvider.fileURLs(for: makeCard(id: 100), detail: fileDetail)
+        XCTAssertEqual(urls.map(\.path), [f1.path, f2.path])
+    }
 }

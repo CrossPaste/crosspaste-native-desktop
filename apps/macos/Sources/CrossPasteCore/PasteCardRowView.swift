@@ -118,6 +118,7 @@ public struct PasteCardRowView: View {
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
     public let onSyncToDevice: (ConnectedDeviceViewModel) -> Void
+    public let onLoadDetailForDrag: () -> PasteDetailViewModel?
     public let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -156,6 +157,7 @@ public struct PasteCardRowView: View {
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
         onSyncToDevice: @escaping (ConnectedDeviceViewModel) -> Void = { _ in },
+        onLoadDetailForDrag: @escaping () -> PasteDetailViewModel? = { nil },
         onDelete: @escaping () -> Void
     ) {
         self.card = card
@@ -182,6 +184,7 @@ public struct PasteCardRowView: View {
         self.onToggleTag = onToggleTag
         self.onRetryLoadTags = onRetryLoadTags
         self.onSyncToDevice = onSyncToDevice
+        self.onLoadDetailForDrag = onLoadDetailForDrag
         self.onDelete = onDelete
     }
 
@@ -226,7 +229,14 @@ public struct PasteCardRowView: View {
             onSelect()
         }
         .onDrag {
-            CardDragProvider.makeItemProvider(for: card)
+            CardDragProvider.makeItemProvider(for: card, loadDetail: onLoadDetailForDrag)
+        }
+        .overlay {
+            if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
+                MultiFileDragOverlay {
+                    CardDragProvider.fileURLs(for: card, detail: onLoadDetailForDrag())
+                }
+            }
         }
         .task(id: card.sourceIconPath) {
             guard let iconPath = card.sourceIconPath else {
@@ -333,7 +343,9 @@ public struct PasteCardRowView: View {
             Divider()
 
             tagsSubmenu
-            syncToSubmenu
+            if !card.isRemote {
+                syncToSubmenu
+            }
 
             Divider()
 

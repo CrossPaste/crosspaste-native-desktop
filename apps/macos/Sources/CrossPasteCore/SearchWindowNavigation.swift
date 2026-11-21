@@ -326,7 +326,13 @@ public struct TagDragReorderState<Item: TagReorderable>: Equatable {
             return
         }
 
-        dragOffsetX += (draggedFrame.minX - target.value.minX)
+        // Compensate using the dragged chip's post-swap layout origin (accounting for unequal widths):
+        // - Moving right: dragged chip lands at `target.maxX - draggedFrame.width`.
+        // - Moving left: dragged chip lands at `target.minX`.
+        let newDraggedMinX: CGFloat = target.value.minX > draggedFrame.minX
+            ? (target.value.maxX - draggedFrame.width)
+            : target.value.minX
+        dragOffsetX += (draggedFrame.minX - newDraggedMinX)
         let moved = displayList.remove(at: from)
         displayList.insert(moved, at: to)
     }

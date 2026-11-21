@@ -293,6 +293,7 @@ public final class HistoryStore: ObservableObject {
     private var pendingLoadMore: Bool = false
     private var tailRefreshRetryRequest: TailRefreshRequest?
     private var relativeTimeTimer: Timer?
+    private var connectedDevicesTimer: Timer?
     private var pendingCutTimer: Timer?
     private var detailRequestToken: UInt64 = 0
     private var pendingDetailPasteId: Int64?
@@ -337,6 +338,7 @@ public final class HistoryStore: ObservableObject {
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
         startRelativeTimeTimer()
+        startConnectedDevicesTimer()
         refreshTags()
         refreshConnectedDevices()
 
@@ -403,6 +405,7 @@ public final class HistoryStore: ObservableObject {
         failedPasteTagLoads = []
         inFlightPasteTagLoads = []
         stopRelativeTimeTimer()
+        stopConnectedDevicesTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
         listenerBridge = nil
@@ -441,11 +444,13 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    /// Resets search text, focus zone, scroll position, and selection on window open,
-    /// matching Kotlin `SideSearchInputView` (`resetSearch()`).
+    /// Resets search text, type filter, tag filter, focus zone, scroll position, and selection
+    /// on window open, matching Kotlin `SideSearchInputView` (`resetSearch()`).
     public func resetSearch() {
-        let hadText = !searchText.isEmpty
+        let hadFilters = !searchText.isEmpty || selectedKind != nil || selectedTagId != nil
         searchText = ""
+        selectedKind = nil
+        selectedTagId = nil
         isSearchCaretAtEnd = true
         focusedZone = .searchInput
         isTypeMenuOpen = false
@@ -454,7 +459,7 @@ public final class HistoryStore: ObservableObject {
             selectedPasteId = first.id
         }
         scrollToTopToken &+= 1
-        if hadText && isSubscribed {
+        if hadFilters && isSubscribed {
             submitCurrentQuery()
         }
     }
@@ -948,9 +953,33 @@ public final class HistoryStore: ObservableObject {
             guard let devices = try? host.listConnectedDevices() else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
-                self.connectedDevices = devices
+                if self.connectedDevices != devices {
+                    self.connectedDevices = devices
+                }
             }
         }
+    }
+
+    /// Synchronous detail fetch used by drag-and-drop providers so full text, rich HTML/RTF,
+    /// and multi-file paths are transferred without truncation.
+    public func loadDetailForDrag(pasteId: Int64) -> PasteDetailViewModel? {
+        guard let host else { return nil }
+        return try? host.getPasteDetail(pasteId: pasteId)
+    }
+
+    private func startConnectedDevicesTimer() {
+        stopConnectedDevicesTimer()
+        let timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshConnectedDevices()
+            }
+        }
+        connectedDevicesTimer = timer
+    }
+
+    private func stopConnectedDevicesTimer() {
+        connectedDevicesTimer?.invalidate()
+        connectedDevicesTimer = nil
     }
 
     public func syncPasteToDevice(pasteId: Int64, device: ConnectedDeviceViewModel) {
