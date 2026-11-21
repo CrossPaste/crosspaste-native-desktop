@@ -2,6 +2,71 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
+/// Actions routed from panel-level keyboard shortcuts.
+public enum PanelKeyShortcutAction: Equatable, Sendable {
+    case quickPaste(index: Int)
+    case selectNext
+    case selectPrev
+    case openDetail
+    case deleteSelected
+}
+
+/// Pure shortcut router for the bottom search panel so modifier masking (including Caps Lock),
+/// text-editing focus protection (`⌘⌫`), IME composition, and sheet/popover priority can be
+/// verified directly in unit tests.
+public enum PanelKeyShortcutRouter {
+    /// Only the four shortcut modifiers matter; `.capsLock`, `.numericPad`, `.function`, etc. are ignored.
+    public static let relevantModifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
+
+    public static func shouldShowTop9Badges(modifierFlags: NSEvent.ModifierFlags) -> Bool {
+        modifierFlags.intersection(relevantModifiers) == .control
+    }
+
+    public static func route(
+        modifierFlags: NSEvent.ModifierFlags,
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        isEditingText: Bool,
+        hasMarkedText: Bool,
+        hasAttachedSheet: Bool,
+        isPanelKeyWindow: Bool
+    ) -> PanelKeyShortcutAction? {
+        guard isPanelKeyWindow, !hasAttachedSheet, !hasMarkedText else {
+            return nil
+        }
+
+        let mods = modifierFlags.intersection(relevantModifiers)
+
+        if mods == .control,
+           let chars = charactersIgnoringModifiers,
+           let digit = Int(chars),
+           (1...9).contains(digit)
+        {
+            return .quickPaste(index: digit - 1)
+        }
+
+        if mods == .control, let chars = charactersIgnoringModifiers?.lowercased() {
+            if chars == "n" {
+                return .selectNext
+            }
+            if chars == "p" {
+                return .selectPrev
+            }
+        }
+
+        if mods == .command, charactersIgnoringModifiers?.lowercased() == "y" {
+            return .openDetail
+        }
+
+        // Never intercept Cmd+Backspace while a text field (search box or tag popover) is active.
+        if mods == .command, keyCode == 51, !isEditingText {
+            return .deleteSelected
+        }
+
+        return nil
+    }
+}
+
 /// Non-activating floating NSPanel configured at initialization with the public `.nonactivatingPanel`
 /// style mask so it can accept keyboard input and IME composition without activating the host app.
 public final class CrossPastePanel: NSPanel {
@@ -47,6 +112,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var outsideClickMonitor: Any?
     private var localKeyMonitor: Any?
     private var localFlagsMonitor: Any?
+    private var localScrollMonitor: Any?
     private var focusToken: Int = 0
 
     public var isVisible: Bool {
@@ -221,62 +287,105 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self, self.panel.isVisible else { return }
-                let ctrlPressed = event.modifierFlags.contains(.control)
-                if self.store.showTop9Badges != ctrlPressed {
-                    self.store.showTop9Badges = ctrlPressed
+                let showBadges = PanelKeyShortcutRouter.shouldShowTop9Badges(modifierFlags: event.modifierFlags)
+                    && self.panel.attachedSheet == nil
+                    && self.panel.isKeyWindow
+                if self.store.showTop9Badges != showBadges {
+                    self.store.showTop9Badges = showBadges
                 }
             }
             return event
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.panel.isVisible else { return event }
-            let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard let self, self.panel.isVisible, event.window === self.panel else { return event }
+            let activeTextView = self.panel.firstResponder as? NSTextView
+            let isEditingText = activeTextView != nil
+            let hasMarkedText = activeTextView?.hasMarkedText() ?? false
 
-            // Ctrl+1..9: quick paste top-9 card directly (matching SidePasteboardContentView.kt)
-            if mods == .control,
-               let chars = event.charactersIgnoringModifiers,
-               let digit = Int(chars),
-               (1...9).contains(digit)
-            {
-                let index = digit - 1
-                if index < self.store.items.count {
-                    let pasteId = self.store.items[index].id
-                    self.handlePasteSelection(pasteId: pasteId, mode: .default)
-                    return nil
-                }
+            guard let action = PanelKeyShortcutRouter.route(
+                modifierFlags: event.modifierFlags,
+                keyCode: event.keyCode,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                isEditingText: isEditingText,
+                hasMarkedText: hasMarkedText,
+                hasAttachedSheet: self.panel.attachedSheet != nil,
+                isPanelKeyWindow: self.panel.isKeyWindow
+            ) else {
+                return event
             }
 
-            // Ctrl+N / Ctrl+P: next / previous card (matching SearchWindowKeys.kt)
-            if mods == .control, let chars = event.charactersIgnoringModifiers?.lowercased() {
-                if chars == "n" {
-                    self.store.moveSelection(delta: 1)
-                    return nil
-                }
-                if chars == "p" {
-                    self.store.moveSelection(delta: -1)
-                    return nil
-                }
+            switch action {
+            case let .quickPaste(index):
+                guard index < self.store.items.count else { return event }
+                let pasteId = self.store.items[index].id
+                self.handlePasteSelection(pasteId: pasteId, mode: .default)
+                return nil
+            case .selectNext:
+                self.store.moveSelection(delta: 1)
+                return nil
+            case .selectPrev:
+                self.store.moveSelection(delta: -1)
+                return nil
+            case .openDetail:
+                guard let selected = self.store.selectedCard else { return event }
+                self.store.openDetail(pasteId: selected.id)
+                return nil
+            case .deleteSelected:
+                guard let selected = self.store.selectedCard else { return event }
+                self.store.deletePaste(pasteId: selected.id)
+                return nil
             }
-
-            // Cmd+Y: open on-demand detail preview for selected card
-            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "y" {
-                if let selected = self.store.selectedCard {
-                    self.store.openDetail(pasteId: selected.id)
-                    return nil
-                }
-            }
-
-            // Cmd+Backspace: delete selected card
-            if mods == .command, event.keyCode == 51 {
-                if let selected = self.store.selectedCard {
-                    self.store.deletePaste(pasteId: selected.id)
-                    return nil
-                }
-            }
-
-            return event
         }
+
+        // Translate pure vertical mouse-wheel events over horizontal-only scroll views (the card
+        // strip and tag bar) into horizontal scrolling, matching Kotlin SidePasteboardContentView
+        // while preserving native trackpad horizontal gestures.
+        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self,
+                  self.panel.isVisible,
+                  self.panel.attachedSheet == nil,
+                  event.window === self.panel,
+                  event.scrollingDeltaX == 0,
+                  event.scrollingDeltaY != 0,
+                  let contentView = self.panel.contentView,
+                  let hitView = contentView.hitTest(event.locationInWindow),
+                  let scrollView = Self.enclosingHorizontalScrollView(for: hitView),
+                  let documentView = scrollView.documentView
+            else {
+                return event
+            }
+
+            let clipView = scrollView.contentView
+            let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+            guard maxX > 0 else { return event }
+
+            let deltaX = event.hasPreciseScrollingDeltas
+                ? -event.scrollingDeltaY
+                : -event.scrollingDeltaY * 40.0
+            let nextX = min(max(0, clipView.bounds.origin.x + deltaX), maxX)
+            clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+            return nil
+        }
+    }
+
+    private static func enclosingHorizontalScrollView(for view: NSView) -> NSScrollView? {
+        var cursor: NSView? = view
+        while let current = cursor {
+            if let scrollView = current as? NSScrollView,
+               let doc = scrollView.documentView
+            {
+                let clip = scrollView.contentView.bounds
+                let hasHorizontalOverflow = doc.bounds.width > clip.width + 1
+                let hasVerticalOverflow = doc.bounds.height > clip.height + 1
+                if hasHorizontalOverflow && !hasVerticalOverflow {
+                    return scrollView
+                }
+            }
+            cursor = current.superview
+        }
+        return nil
     }
 
     private func removeLocalKeyMonitors() {
@@ -287,6 +396,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let monitor = localFlagsMonitor {
             NSEvent.removeMonitor(monitor)
             localFlagsMonitor = nil
+        }
+        if let monitor = localScrollMonitor {
+            NSEvent.removeMonitor(monitor)
+            localScrollMonitor = nil
         }
     }
 

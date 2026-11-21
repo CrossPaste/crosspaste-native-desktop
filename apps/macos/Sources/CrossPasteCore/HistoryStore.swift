@@ -244,10 +244,17 @@ public final class HistoryStore: ObservableObject {
 
     private let pageSize: UInt32
     /// Dedicated fast control queue for `subscribeHistory` and `setQuery` so search/reopen never
-    /// blocks behind multi-page tail refreshes or pagination reads.
+    /// blocks behind multi-page tail refreshes, detail reads, or tag/paste mutations.
     private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
     /// Dedicated queue for user-initiated `loadMoreIfNeeded` page reads.
     private let loadMoreQueue = DispatchQueue(label: "com.crosspaste.macos.history-load-more", qos: .userInitiated)
+    /// Concurrent queue for on-demand detail reads and tag/paste commands so slow reads never
+    /// stall search or re-subscription.
+    private let actionQueue = DispatchQueue(
+        label: "com.crosspaste.macos.history-actions",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private let tailRefreshExecutor = TailRefreshExecutor()
 
     private var host: AppHostProtocol?
@@ -349,8 +356,7 @@ public final class HistoryStore: ObservableObject {
         subscriptionEpoch &+= 1
         isSubscribed = false
         showTop9Badges = false
-        activeDetail = nil
-        isLoadingDetail = false
+        closeDetail()
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
@@ -396,10 +402,11 @@ public final class HistoryStore: ObservableObject {
 
     public func refreshTags() {
         guard let host else { return }
-        controlQueue.async { [weak self] in
+        let epoch = subscriptionEpoch
+        actionQueue.async { [weak self] in
             guard let fetched = try? host.listTags() else { return }
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
                 self.tags = fetched
                 if let activeTag = self.selectedTagId, !fetched.contains(where: { $0.id == activeTag }) {
                     self.selectedTagId = nil
@@ -412,7 +419,7 @@ public final class HistoryStore: ObservableObject {
     public func createTag(name: String, color: Int64) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let host else { return }
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 _ = try host.createTag(name: trimmed, color: color)
                 let fetched = try host.listTags()
@@ -433,12 +440,8 @@ public final class HistoryStore: ObservableObject {
 
     public func renameTag(tagId: Int64, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let host else { return }
-        if trimmed.isEmpty {
-            deleteTag(tagId: tagId)
-            return
-        }
-        controlQueue.async { [weak self] in
+        guard !trimmed.isEmpty, let host else { return }
+        actionQueue.async { [weak self] in
             do {
                 try host.renameTag(tagId: tagId, name: trimmed)
                 let fetched = try host.listTags()
@@ -459,7 +462,7 @@ public final class HistoryStore: ObservableObject {
 
     public func deleteTag(tagId: Int64) {
         guard let host else { return }
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 try host.deleteTag(tagId: tagId)
                 let fetched = try host.listTags()
@@ -488,7 +491,7 @@ public final class HistoryStore: ObservableObject {
 
     public func togglePasteTag(pasteId: Int64, tagId: Int64) {
         guard let host else { return }
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 let updatedTagIds = try host.togglePasteTag(pasteId: pasteId, tagId: tagId)
                 Task { @MainActor [weak self] in
@@ -512,7 +515,7 @@ public final class HistoryStore: ObservableObject {
 
     public func deletePaste(pasteId: Int64) {
         guard let host else { return }
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 try host.deletePaste(pasteId: pasteId)
                 Task { @MainActor [weak self] in
@@ -535,7 +538,7 @@ public final class HistoryStore: ObservableObject {
 
     public func copyPaste(pasteId: Int64, mode: PasteWriteMode = .default) {
         guard let host else { return }
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 _ = try host.copyPaste(pasteId: pasteId, mode: mode, updateCreateTime: false)
                 Task { @MainActor [weak self] in
@@ -554,27 +557,46 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func openDetail(pasteId: Int64) {
-        guard let host else { return }
+        guard isSubscribed, let host else { return }
         detailRequestToken &+= 1
         let token = detailRequestToken
+        let epoch = subscriptionEpoch
         isLoadingDetail = true
-        controlQueue.async { [weak self] in
+        actionQueue.async { [weak self] in
             do {
                 let detail = try host.getPasteDetail(pasteId: pasteId)
                 Task { @MainActor [weak self] in
-                    guard let self, self.detailRequestToken == token else { return }
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
                     self.isLoadingDetail = false
                     self.activeDetail = detail
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    guard let self, self.detailRequestToken == token else { return }
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
                     self.isLoadingDetail = false
                     self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    guard let self, self.detailRequestToken == token else { return }
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
                     self.isLoadingDetail = false
                     self.bannerMessage = error.localizedDescription
                 }

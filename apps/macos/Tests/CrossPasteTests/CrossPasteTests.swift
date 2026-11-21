@@ -1156,4 +1156,176 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(host.deletedPasteIds, [42])
         XCTAssertNil(store.activeDetail)
     }
+
+    func testPanelKeyShortcutRouterProtectsTextEditingAndIgnoresCapsLock() {
+        // Cmd+Backspace must not delete history while editing text in search field or popover.
+        XCTAssertNil(PanelKeyShortcutRouter.route(
+            modifierFlags: [.command],
+            keyCode: 51,
+            charactersIgnoringModifiers: "\u{7f}",
+            isEditingText: true,
+            hasMarkedText: false,
+            hasAttachedSheet: false,
+            isPanelKeyWindow: true
+        ))
+        XCTAssertEqual(
+            PanelKeyShortcutRouter.route(
+                modifierFlags: [.command],
+                keyCode: 51,
+                charactersIgnoringModifiers: "\u{7f}",
+                isEditingText: false,
+                hasMarkedText: false,
+                hasAttachedSheet: false,
+                isPanelKeyWindow: true
+            ),
+            .deleteSelected
+        )
+
+        // Caps Lock must not break Ctrl+1..9 or Top-9 badge visibility.
+        XCTAssertTrue(PanelKeyShortcutRouter.shouldShowTop9Badges(modifierFlags: [.control, .capsLock]))
+        XCTAssertEqual(
+            PanelKeyShortcutRouter.route(
+                modifierFlags: [.control, .capsLock],
+                keyCode: 18,
+                charactersIgnoringModifiers: "1",
+                isEditingText: true,
+                hasMarkedText: false,
+                hasAttachedSheet: false,
+                isPanelKeyWindow: true
+            ),
+            .quickPaste(index: 0)
+        )
+
+        // Sheet or active IME composition suppresses panel shortcuts.
+        XCTAssertNil(PanelKeyShortcutRouter.route(
+            modifierFlags: [.control],
+            keyCode: 18,
+            charactersIgnoringModifiers: "1",
+            isEditingText: true,
+            hasMarkedText: true,
+            hasAttachedSheet: false,
+            isPanelKeyWindow: true
+        ))
+        XCTAssertNil(PanelKeyShortcutRouter.route(
+            modifierFlags: [.command],
+            keyCode: 16,
+            charactersIgnoringModifiers: "y",
+            isEditingText: false,
+            hasMarkedText: false,
+            hasAttachedSheet: true,
+            isPanelKeyWindow: true
+        ))
+    }
+
+    @MainActor
+    func testInFlightDetailDoesNotWriteBackAfterDeactivateSubscription() async throws {
+        let host = FakeAppHost()
+        let detailEntered = DispatchSemaphore(value: 0)
+        let releaseDetail = DispatchSemaphore(value: 0)
+        host.detailHandler = { pasteId in
+            detailEntered.signal()
+            _ = releaseDetail.wait(timeout: .now() + .seconds(2))
+            return PasteDetailViewModel(
+                id: pasteId,
+                createdAtMs: 1_700_000_000_000,
+                kind: .text,
+                title: nil,
+                sourceApp: "Notes",
+                sourceIconPath: nil,
+                fullText: "late detail",
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: nil,
+                imageWidth: nil,
+                imageHeight: nil,
+                filePaths: [],
+                sizeBytes: 11,
+                favorite: false,
+                isRemote: false,
+                tagIds: []
+            )
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.openDetail(pasteId: 42)
+        XCTAssertEqual(detailEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        store.deactivateSubscription()
+        releaseDetail.signal()
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertNil(store.activeDetail)
+        XCTAssertFalse(store.isLoadingDetail)
+    }
+
+    @MainActor
+    func testSlowDetailReadDoesNotBlockSearchSubmission() async throws {
+        let host = FakeAppHost()
+        let detailEntered = DispatchSemaphore(value: 0)
+        let releaseDetail = DispatchSemaphore(value: 0)
+        let queryArrived = DispatchSemaphore(value: 0)
+        host.detailHandler = { pasteId in
+            detailEntered.signal()
+            _ = releaseDetail.wait(timeout: .now() + .seconds(2))
+            return PasteDetailViewModel(
+                id: pasteId,
+                createdAtMs: 1_700_000_000_000,
+                kind: .text,
+                title: nil,
+                sourceApp: nil,
+                sourceIconPath: nil,
+                fullText: "slow",
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: nil,
+                imageWidth: nil,
+                imageHeight: nil,
+                filePaths: [],
+                sizeBytes: 4,
+                favorite: false,
+                isRemote: false,
+                tagIds: []
+            )
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+        host.activeSubscriptionHandle?.onSetQuery = { query in
+            if query.searchText == "fast" {
+                queryArrived.signal()
+            }
+        }
+
+        store.openDetail(pasteId: 42)
+        XCTAssertEqual(detailEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        store.updateSearchText("fast")
+        XCTAssertEqual(queryArrived.wait(timeout: .now() + .seconds(1)), .success)
+        releaseDetail.signal()
+    }
+
+    @MainActor
+    func testBlankRenameTagIsRejectedWithoutDeletingTag() async throws {
+        let host = FakeAppHost()
+        host.tagsValue = [PasteTagViewModel(id: 7, name: "Work", color: 0xFF3B_82F6, sortOrder: 1)]
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.renameTag(tagId: 7, name: "   ")
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(host.tagsValue.map(\.name), ["Work"])
+        XCTAssertEqual(store.tags.map(\.name), ["Work"])
+    }
 }

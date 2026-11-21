@@ -94,7 +94,7 @@ public struct PasteCardRowView: View {
             Button("Paste") {
                 onPaste(.default)
             }
-            Button("Paste Plain Text") {
+            Button("Paste Primary Format") {
                 onPaste(.primaryOnly)
             }
             Button("Copy") {
@@ -162,11 +162,20 @@ public struct PasteCardRowView: View {
     @ViewBuilder
     private func sourceOrTypeIcon(foreground: Color) -> some View {
         if let iconPath = card.sourceIconPath {
-            AsyncCachedImage(path: iconPath, maxPixelSize: 64) {
-                Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
-                    .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(foreground.opacity(0.9))
-            }
+            AsyncCachedImage(
+                path: iconPath,
+                maxPixelSize: 64,
+                placeholder: {
+                    Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(foreground.opacity(0.9))
+                },
+                failure: {
+                    Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundStyle(foreground.opacity(0.9))
+                }
+            )
             .frame(width: 30, height: 30)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         } else {
@@ -237,10 +246,19 @@ public struct PasteCardRowView: View {
     private var imageContent: some View {
         ZStack {
             if let path = card.thumbnailPath {
-                AsyncCachedImage(path: path, maxPixelSize: 512) {
-                    ProgressView()
-                        .controlSize(.small)
-                }
+                AsyncCachedImage(
+                    path: path,
+                    maxPixelSize: 512,
+                    placeholder: {
+                        ProgressView()
+                            .controlSize(.small)
+                    },
+                    failure: {
+                        Image(systemName: "photo")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                    }
+                )
                 .padding(6)
             } else {
                 Image(systemName: "photo")

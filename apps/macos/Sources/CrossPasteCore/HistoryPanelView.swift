@@ -319,6 +319,7 @@ public struct HistoryPanelView: View {
                     submitRenameTag()
                 }
                 .keyboardShortcut(.defaultAction)
+                .disabled(renameTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(12)
@@ -334,8 +335,9 @@ public struct HistoryPanelView: View {
     }
 
     private func submitRenameTag() {
-        guard let tag = renamingTag else { return }
-        store.renameTag(tagId: tag.id, name: renameTagText)
+        let trimmed = renameTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let tag = renamingTag, !trimmed.isEmpty else { return }
+        store.renameTag(tagId: tag.id, name: trimmed)
         renamingTag = nil
         renameTagText = ""
     }

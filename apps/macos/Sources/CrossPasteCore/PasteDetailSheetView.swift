@@ -87,11 +87,20 @@ public struct PasteDetailSheetView: View {
             Spacer(minLength: 0)
 
             if let iconPath = detail.sourceIconPath {
-                AsyncCachedImage(path: iconPath, maxPixelSize: 64) {
-                    Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
-                        .font(.system(size: 18))
-                        .foregroundStyle(fg)
-                }
+                AsyncCachedImage(
+                    path: iconPath,
+                    maxPixelSize: 64,
+                    placeholder: {
+                        Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
+                            .font(.system(size: 18))
+                            .foregroundStyle(fg)
+                    },
+                    failure: {
+                        Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
+                            .font(.system(size: 18))
+                            .foregroundStyle(fg)
+                    }
+                )
                 .frame(width: 28, height: 28)
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
@@ -129,9 +138,24 @@ public struct PasteDetailSheetView: View {
                     if let path = detail.imagePath {
                         HStack {
                             Spacer(minLength: 0)
-                            AsyncCachedImage(path: path, maxPixelSize: 1024) {
-                                ProgressView()
-                            }
+                            AsyncCachedImage(
+                                path: path,
+                                maxPixelSize: 1024,
+                                placeholder: {
+                                    ProgressView()
+                                },
+                                failure: {
+                                    VStack(spacing: 6) {
+                                        Image(systemName: "photo")
+                                            .font(.system(size: 36))
+                                            .foregroundStyle(.secondary)
+                                        Text("Preview unavailable")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(height: 120)
+                                }
+                            )
                             .frame(maxHeight: 240)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                             Spacer(minLength: 0)
@@ -244,7 +268,7 @@ public struct PasteDetailSheetView: View {
             Button("Copy") {
                 onCopy()
             }
-            Button("Paste Plain") {
+            Button("Paste Primary") {
                 onPaste(.primaryOnly)
             }
             Button("Paste") {

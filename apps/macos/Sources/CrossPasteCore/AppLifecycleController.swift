@@ -112,6 +112,10 @@ public final class AppLifecycleController: @unchecked Sendable {
             return "Database error: \(message)"
         case let .PasteNotFound(pasteId):
             return "Paste item \(pasteId) was not found."
+        case let .TagNotFound(tagId):
+            return "Tag \(tagId) was not found."
+        case let .InvalidInput(message):
+            return message
         case .PasteboardUnavailable:
             return "System clipboard is unavailable."
         case let .ClipboardWriteFailed(message):

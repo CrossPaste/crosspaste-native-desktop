@@ -68,42 +68,70 @@ public final class ImageCache: @unchecked Sendable {
     }
 }
 
-/// SwiftUI view that renders a cached image or decodes it off the main thread via `ImageCache`.
-public struct AsyncCachedImage<Placeholder: View>: View {
+/// SwiftUI view that renders a cached image or decodes it off the main thread via `ImageCache`,
+/// distinguishing loading, loaded, and failed states so corrupt/missing images never spin forever.
+public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
+    private enum LoadState {
+        case loading
+        case loaded(NSImage)
+        case failed
+    }
+
     public let path: String
     public let maxPixelSize: Int
     @ViewBuilder public let placeholder: () -> Placeholder
+    @ViewBuilder public let failure: () -> Failure
 
-    @State private var loadedImage: NSImage?
+    @State private var state: LoadState = .loading
 
     public init(
         path: String,
         maxPixelSize: Int,
-        @ViewBuilder placeholder: @escaping () -> Placeholder
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+        @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.path = path
         self.maxPixelSize = maxPixelSize
         self.placeholder = placeholder
+        self.failure = failure
     }
 
     public var body: some View {
         Group {
-            if let image = loadedImage ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
-                Image(nsImage: image)
+            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
+                Image(nsImage: cached)
                     .resizable()
                     .interpolation(.high)
                     .scaledToFit()
             } else {
-                placeholder()
+                switch state {
+                case .loading:
+                    placeholder()
+                case let .loaded(image):
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                case .failed:
+                    failure()
+                }
             }
         }
         .task(id: "\(path)#\(maxPixelSize)") {
             if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
-                loadedImage = cached
+                state = .loaded(cached)
                 return
             }
-            ImageCache.shared.loadImage(path: path, maxPixelSize: maxPixelSize) { image in
-                loadedImage = image
+            state = .loading
+            let expectedPath = path
+            let expectedSize = maxPixelSize
+            ImageCache.shared.loadImage(path: expectedPath, maxPixelSize: expectedSize) { image in
+                guard path == expectedPath && maxPixelSize == expectedSize else { return }
+                if let image {
+                    state = .loaded(image)
+                } else {
+                    state = .failed
+                }
             }
         }
     }

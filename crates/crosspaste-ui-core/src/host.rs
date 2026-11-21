@@ -202,6 +202,9 @@ impl AppHost {
     pub fn create_tag(&self, name: String, color: i64) -> Result<PasteTagViewModel, UiError> {
         let (_, tag_dao) = self.daos()?;
         let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::InvalidInput("tag name cannot be empty".into()));
+        }
         let id = tag_dao.create_paste_tag(trimmed, color)?;
         let tag = tag_dao
             .get_all_tags()?
@@ -217,10 +220,14 @@ impl AppHost {
         Ok(tag)
     }
 
-    /// Renames an existing tag.
+    /// Renames an existing tag. Rejects blank names rather than silently deleting the tag.
     pub fn rename_tag(&self, tag_id: i64, name: String) -> Result<(), UiError> {
         let (_, tag_dao) = self.daos()?;
-        tag_dao.update_paste_tag_name(tag_id, name.trim())?;
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::InvalidInput("tag name cannot be empty".into()));
+        }
+        tag_dao.update_paste_tag_name(tag_id, trimmed)?;
         Ok(())
     }
 
@@ -244,11 +251,19 @@ impl AppHost {
         Ok(tag_dao.get_paste_tags(paste_id)?)
     }
 
-    /// Toggles the link between `paste_id` and `tag_id` and returns the updated tag ID list.
+    /// Toggles the link between `paste_id` and `tag_id` inside a single write transaction,
+    /// rejecting deleted/non-existent pastes or tags so orphaned links cannot be inserted.
     pub fn toggle_paste_tag(&self, paste_id: i64, tag_id: i64) -> Result<Vec<i64>, UiError> {
         let (_, tag_dao) = self.daos()?;
-        tag_dao.switch_pin_paste_tag(paste_id, tag_id)?;
-        Ok(tag_dao.get_paste_tags(paste_id)?)
+        match tag_dao.switch_pin_paste_tag_checked(paste_id, tag_id)? {
+            crosspaste_storage::paste::SwitchPinOutcome::Updated(tag_ids) => Ok(tag_ids),
+            crosspaste_storage::paste::SwitchPinOutcome::PasteNotFound => {
+                Err(UiError::PasteNotFound { paste_id })
+            }
+            crosspaste_storage::paste::SwitchPinOutcome::TagNotFound => {
+                Err(UiError::TagNotFound { tag_id })
+            }
+        }
     }
 
     /// Computes relative time labels for visible rows without republishing history snapshots.
@@ -513,7 +528,25 @@ mod tests {
         host.rename_tag(tag.id, "Pinned".into()).unwrap();
         assert_eq!(host.list_tags().unwrap()[0].name, "Pinned");
 
+        // Blank tag names are rejected without deleting the tag.
+        assert!(matches!(
+            host.rename_tag(tag.id, "   ".into()),
+            Err(UiError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            host.create_tag("  ".into(), 0),
+            Err(UiError::InvalidInput(_))
+        ));
+        assert_eq!(host.list_tags().unwrap()[0].name, "Pinned");
+
         host.delete_paste(p2).unwrap();
+        // Toggling a tag on a deleted paste returns PasteNotFound and inserts no link.
+        assert_eq!(
+            host.toggle_paste_tag(p2, tag.id),
+            Err(UiError::PasteNotFound { paste_id: p2 })
+        );
+        assert!(host.get_paste_tags(p2).unwrap().is_empty());
+
         let remaining = host
             .query_history_page(HistoryQuery {
                 generation: 2,
@@ -526,6 +559,13 @@ mod tests {
 
         host.delete_tag(tag.id).unwrap();
         assert!(host.list_tags().unwrap().is_empty());
+        assert!(host.get_paste_tags(p1).unwrap().is_empty());
+
+        // Toggling a deleted tag returns TagNotFound and does not insert an orphaned link.
+        assert_eq!(
+            host.toggle_paste_tag(p1, tag.id),
+            Err(UiError::TagNotFound { tag_id: tag.id })
+        );
         assert!(host.get_paste_tags(p1).unwrap().is_empty());
 
         host.shutdown();
