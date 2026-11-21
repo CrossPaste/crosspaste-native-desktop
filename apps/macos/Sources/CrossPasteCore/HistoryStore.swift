@@ -273,6 +273,8 @@ public final class HistoryStore: ObservableObject {
     private var pendingDetailPasteId: Int64?
     private var tagListVersion: UInt64 = 0
     private var lastAppliedTagVersion: UInt64 = 0
+    private var committedTagToggleVersion: UInt64 = 0
+    private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -308,6 +310,8 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
+        committedTagToggleVersion = 0
+        latestCommittedPasteTags = [:]
         startRelativeTimeTimer()
         refreshTags()
 
@@ -368,6 +372,8 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
+        committedTagToggleVersion = 0
+        latestCommittedPasteTags = [:]
         stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
@@ -546,22 +552,22 @@ public final class HistoryStore: ObservableObject {
     public func togglePasteTag(pasteId: Int64, tagId: Int64) {
         guard isSubscribed, let host else { return }
         let epoch = subscriptionEpoch
-        let detailToken = detailRequestToken
         tagQueue.async { [weak self] in
             do {
                 let updatedTagIds = try host.togglePasteTag(pasteId: pasteId, tagId: tagId)
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.isSubscribed,
-                          self.subscriptionEpoch == epoch,
-                          self.detailRequestToken == detailToken,
-                          var detail = self.activeDetail,
-                          detail.id == pasteId
+                          self.subscriptionEpoch == epoch
                     else {
                         return
                     }
-                    detail.tagIds = updatedTagIds
-                    self.activeDetail = detail
+                    self.committedTagToggleVersion &+= 1
+                    self.latestCommittedPasteTags[pasteId] = (self.committedTagToggleVersion, updatedTagIds)
+                    if var detail = self.activeDetail, detail.id == pasteId {
+                        detail.tagIds = updatedTagIds
+                        self.activeDetail = detail
+                    }
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
@@ -628,11 +634,12 @@ public final class HistoryStore: ObservableObject {
         detailRequestToken &+= 1
         let token = detailRequestToken
         let epoch = subscriptionEpoch
+        let startTagVersion = committedTagToggleVersion
         pendingDetailPasteId = pasteId
         isLoadingDetail = true
         actionQueue.async { [weak self] in
             do {
-                let detail = try host.getPasteDetail(pasteId: pasteId)
+                var detail = try host.getPasteDetail(pasteId: pasteId)
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.isSubscribed,
@@ -640,6 +647,11 @@ public final class HistoryStore: ObservableObject {
                           self.detailRequestToken == token
                     else {
                         return
+                    }
+                    if let committed = self.latestCommittedPasteTags[pasteId],
+                       committed.version > startTagVersion
+                    {
+                        detail.tagIds = committed.tagIds
                     }
                     self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
