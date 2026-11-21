@@ -110,9 +110,19 @@ impl PasteCardViewModel {
         let kind = PasteKind::from_paste_type(paste.paste_type());
         let appear = paste.paste_appear_item.as_ref();
 
-        let preview = appear
-            .map(|item| bounded_preview(&reader::get_summary(item)))
-            .unwrap_or_default();
+        let (preview, char_count) = match appear {
+            Some(PasteItem::Text(text)) => (
+                bounded_preview(&text.text),
+                u32::try_from(text.text.chars().count()).ok(),
+            ),
+            Some(item @ (PasteItem::Html(_) | PasteItem::Rtf(_))) => {
+                let extracted = reader::get_text(item);
+                let count = u32::try_from(extracted.chars().count()).ok();
+                (bounded_preview(&extracted), count)
+            }
+            Some(item) => (bounded_preview(&reader::get_summary(item)), None),
+            None => (String::new(), None),
+        };
 
         let title = appear
             .and_then(PasteItem::user_edit_name)
@@ -139,14 +149,6 @@ impl PasteCardViewModel {
         let file_count = match appear {
             Some(PasteItem::Files(files) | PasteItem::Images(files)) => {
                 u32::try_from(files.count).ok()
-            }
-            _ => None,
-        };
-
-        let char_count = match appear {
-            Some(PasteItem::Text(text)) => u32::try_from(text.text.chars().count()).ok(),
-            Some(item @ (PasteItem::Html(_) | PasteItem::Rtf(_))) => {
-                u32::try_from(reader::get_text(item).chars().count()).ok()
             }
             _ => None,
         };

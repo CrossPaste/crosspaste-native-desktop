@@ -310,8 +310,6 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
-        committedTagToggleVersion = 0
-        latestCommittedPasteTags = [:]
         startRelativeTimeTimer()
         refreshTags()
 
@@ -372,8 +370,6 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
-        committedTagToggleVersion = 0
-        latestCommittedPasteTags = [:]
         stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
@@ -523,6 +519,9 @@ public final class HistoryStore: ObservableObject {
                     }
                     self.lastAppliedTagVersion = version
                     self.applyTags(fetched)
+                    self.latestCommittedPasteTags = self.latestCommittedPasteTags.mapValues { entry in
+                        (entry.version, entry.tagIds.filter { $0 != tagId })
+                    }
                     if let detail = self.activeDetail, detail.tagIds.contains(tagId) {
                         self.openDetail(pasteId: detail.id)
                     }
@@ -556,15 +555,12 @@ public final class HistoryStore: ObservableObject {
             do {
                 let updatedTagIds = try host.togglePasteTag(pasteId: pasteId, tagId: tagId)
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          self.isSubscribed,
-                          self.subscriptionEpoch == epoch
-                    else {
-                        return
-                    }
+                    guard let self else { return }
+                    // Always record the committed tag set even if the panel closed and reopened
+                    // while the write was in flight so reopened previews never stay stale.
                     self.committedTagToggleVersion &+= 1
                     self.latestCommittedPasteTags[pasteId] = (self.committedTagToggleVersion, updatedTagIds)
-                    if var detail = self.activeDetail, detail.id == pasteId {
+                    if self.isSubscribed, var detail = self.activeDetail, detail.id == pasteId {
                         detail.tagIds = updatedTagIds
                         self.activeDetail = detail
                     }
@@ -585,6 +581,7 @@ public final class HistoryStore: ObservableObject {
 
     public func deletePaste(pasteId: Int64) {
         guard let host else { return }
+        latestCommittedPasteTags.removeValue(forKey: pasteId)
         if activeDetail?.id == pasteId || pendingDetailPasteId == pasteId {
             closeDetail()
         }

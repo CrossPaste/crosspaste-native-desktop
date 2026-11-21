@@ -1569,4 +1569,64 @@ final class CrossPasteTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(store.activeDetail?.tagIds, [7])
     }
+
+    @MainActor
+    func testReopeningPanelWhileTagToggleInFlightReflectsCommittedTag() async throws {
+        let host = FakeAppHost()
+        let toggleEntered = DispatchSemaphore(value: 0)
+        let releaseToggle = DispatchSemaphore(value: 0)
+        let storedTags = LockedBox<[Int64]>([])
+
+        host.togglePasteTagHandler = { _, tagId in
+            toggleEntered.signal()
+            _ = releaseToggle.wait(timeout: .now() + .seconds(2))
+            return storedTags.withLock { ids in
+                ids.append(tagId)
+                return ids
+            }
+        }
+        host.detailHandler = { pasteId in
+            let snapshotTags = storedTags.withLock { $0 }
+            return PasteDetailViewModel(
+                id: pasteId,
+                createdAtMs: 1_700_000_000_000,
+                kind: .text,
+                title: nil,
+                sourceApp: "Notes",
+                sourceIconPath: nil,
+                fullText: "panel reopened detail",
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: nil,
+                imageWidth: nil,
+                imageHeight: nil,
+                filePaths: [],
+                sizeBytes: 21,
+                favorite: false,
+                isRemote: false,
+                tagIds: snapshotTags
+            )
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.togglePasteTag(pasteId: 42, tagId: 7)
+        XCTAssertEqual(toggleEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Close the entire history panel, reopen it, and preview the same item before commit.
+        store.deactivateSubscription()
+        store.activateSubscription(host: host)
+        store.openDetail(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.activeDetail?.tagIds, [])
+
+        releaseToggle.signal()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(store.activeDetail?.tagIds, [7])
+    }
 }
