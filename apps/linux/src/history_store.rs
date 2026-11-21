@@ -190,8 +190,13 @@ pub struct HistoryStore {
     next_tail_request_id: u64,
     /// Single active tail fetch ID shared by Load more and live boundary-shift refreshes.
     active_tail_request_id: Option<u64>,
+    /// Live-head boundary cursor used by the currently in-flight tail fetch.
+    active_tail_boundary: Option<HistoryCursor>,
     /// True when the active tail fetch was initiated by Load more (shows "Loading…").
     active_tail_is_load_more: bool,
+    /// Coalesces live database invalidations that arrive while a tail fetch is already in flight
+    /// so at most one tail worker runs at a time.
+    tail_dirty: bool,
     pending_tail_fetch: Option<TailFetchRequest>,
     error_message: Option<String>,
     subscription: Option<Box<dyn HistorySubscription>>,
@@ -234,7 +239,9 @@ impl HistoryStore {
             is_expanding_window: false,
             next_tail_request_id: 0,
             active_tail_request_id: None,
+            active_tail_boundary: None,
             active_tail_is_load_more: false,
+            tail_dirty: false,
             pending_tail_fetch: None,
             error_message: None,
             subscription: None,
@@ -287,12 +294,17 @@ impl HistoryStore {
     }
 
     /// Returns the selected paste ID only when the displayed rows match the visible search text
-    /// and active query, preventing accidental paste of stale rows during debounce or query load.
+    /// and active query AND the selected row is currently present in `items`, preventing
+    /// accidental paste of stale rows or rows temporarily omitted during a boundary rebase.
     pub fn selected_paste_id_for_action(&self) -> Option<i64> {
         if !self.is_display_current() {
             return None;
         }
-        self.selected_id
+        let selected_id = self.selected_id?;
+        self.items
+            .iter()
+            .any(|item| item.id == selected_id)
+            .then_some(selected_id)
     }
 
     pub fn selected_item(&self) -> Option<&PasteCardViewModel> {
@@ -392,7 +404,9 @@ impl HistoryStore {
         self.is_loading = false;
         self.is_expanding_window = false;
         self.active_tail_request_id = None;
+        self.active_tail_boundary = None;
         self.active_tail_is_load_more = false;
+        self.tail_dirty = false;
         self.pending_tail_fetch = None;
     }
 
@@ -439,7 +453,9 @@ impl HistoryStore {
         self.tail_target_pages = 0;
         self.is_expanding_window = false;
         self.active_tail_request_id = None;
+        self.active_tail_boundary = None;
         self.active_tail_is_load_more = false;
+        self.tail_dirty = false;
         self.pending_tail_fetch = None;
     }
 
@@ -483,12 +499,20 @@ impl HistoryStore {
             self.tail_has_more = false;
             self.tail_target_pages = 0;
             self.active_tail_request_id = None;
+            self.active_tail_boundary = None;
             self.active_tail_is_load_more = false;
+            self.tail_dirty = false;
             self.pending_tail_fetch = None;
         } else if self.tail_target_pages > 0 {
             if let Some(cursor) = self.head_next_cursor {
-                let req = self.issue_tail_fetch(cursor, self.active_tail_is_load_more);
-                self.pending_tail_fetch = Some(req);
+                if self.active_tail_request_id.is_some() {
+                    // Coalesce invalidations while one tail worker is already in flight so
+                    // bursts of live snapshots never spawn redundant concurrent SQLite queries.
+                    self.tail_dirty = true;
+                } else {
+                    let req = self.issue_tail_fetch(cursor, false);
+                    self.pending_tail_fetch = Some(req);
+                }
             } else {
                 // Entire result set now fits inside the live head window.
                 self.tail_items.clear();
@@ -496,7 +520,9 @@ impl HistoryStore {
                 self.tail_has_more = false;
                 self.tail_target_pages = 0;
                 self.active_tail_request_id = None;
+                self.active_tail_boundary = None;
                 self.active_tail_is_load_more = false;
+                self.tail_dirty = false;
                 self.pending_tail_fetch = None;
             }
         }
@@ -505,7 +531,7 @@ impl HistoryStore {
         self.is_expanding_window = false;
         self.error_message = None;
         self.rebuild_combined_items();
-        if self.pending_tail_fetch.is_none() {
+        if self.active_tail_request_id.is_none() {
             self.reconcile_selection();
         }
         true
@@ -569,26 +595,48 @@ impl HistoryStore {
             return false;
         }
         let was_load_more = self.active_tail_is_load_more;
+        let fetched_boundary = self.active_tail_boundary.take();
+        let was_dirty = self.tail_dirty;
         self.active_tail_request_id = None;
         self.active_tail_is_load_more = false;
+        self.tail_dirty = false;
+
+        let boundary_moved = fetched_boundary != self.head_next_cursor;
+        let mut applied = false;
+
         match result {
             Ok(fetched) => {
-                self.tail_items = fetched.items;
-                self.tail_next_cursor = fetched.next_cursor;
-                self.tail_has_more = fetched.has_more;
-                self.rebuild_combined_items();
-                self.reconcile_selection();
-                true
+                if !boundary_moved {
+                    // Boundary still matches: apply immediately so the user sees the loaded rows
+                    // right away, even if a coalesced follow-up refresh is scheduled for tail-only
+                    // mutations.
+                    self.tail_items = fetched.items;
+                    self.tail_next_cursor = fetched.next_cursor;
+                    self.tail_has_more = fetched.has_more;
+                    self.rebuild_combined_items();
+                    applied = true;
+                }
             }
             Err(err) => {
-                if was_load_more {
+                if was_load_more && !boundary_moved {
                     self.tail_target_pages = self.tail_target_pages.saturating_sub(1);
                 }
                 self.error_message = Some(err.to_string());
-                self.reconcile_selection();
-                true
+                applied = true;
             }
         }
+
+        if (was_dirty || boundary_moved)
+            && self.tail_target_pages > 0
+            && let Some(cursor) = self.head_next_cursor
+        {
+            let follow_up = self.issue_tail_fetch(cursor, was_load_more && boundary_moved);
+            self.pending_tail_fetch = Some(follow_up);
+            return applied;
+        }
+
+        self.reconcile_selection();
+        true
     }
 
     /// Selects a specific paste by stable ID if present in the current window.
@@ -630,7 +678,9 @@ impl HistoryStore {
         self.next_tail_request_id = self.next_tail_request_id.saturating_add(1);
         let request_id = self.next_tail_request_id;
         self.active_tail_request_id = Some(request_id);
+        self.active_tail_boundary = Some(cursor);
         self.active_tail_is_load_more = is_load_more;
+        self.tail_dirty = false;
         TailFetchRequest {
             request_id,
             generation: self.generation,
@@ -1041,18 +1091,26 @@ mod tests {
             has_more: true,
         }));
 
-        // Store schedules a rebased tail fetch from cursor 42; stale first_req is rejected.
-        let rebased_req = store
-            .take_tail_fetch_request()
-            .expect("expected rebased TailFetchRequest");
-        assert_eq!(rebased_req.base_query.after.unwrap().id, 42);
+        // While first_req is still in flight, apply_snapshot coalesces the boundary shift
+        // instead of spawning a second concurrent worker, and hides ID 41 from paste actions
+        // while it is temporarily absent from the rendered list.
+        assert!(store.take_tail_fetch_request().is_none());
+        assert_eq!(store.selected_id(), Some(41));
+        assert_eq!(store.selected_paste_id_for_action(), None);
+
+        // When stale first_req completes, its stale-boundary result is discarded and ONE
+        // coalesced rebased fetch from cursor 42 is scheduled.
         assert!(!store.apply_tail_fetch(
             first_req.request_id,
             Ok(stale_first_result),
             first_req.generation,
         ));
+        let rebased_req = store
+            .take_tail_fetch_request()
+            .expect("expected rebased TailFetchRequest after in-flight fetch finished");
+        assert_eq!(rebased_req.base_query.after.unwrap().id, 42);
 
-        // Applying rebased_req restores ID 41 with zero gap and preserves selection on ID 41.
+        // Applying rebased_req restores ID 41 with zero gap and makes it actionable again.
         let rebased_result = execute_tail_fetch(&host, &rebased_req).unwrap();
         assert!(store.apply_tail_fetch(
             rebased_req.request_id,
@@ -1060,8 +1118,84 @@ mod tests {
             rebased_req.generation,
         ));
         assert_eq!(store.selected_id(), Some(41));
+        assert_eq!(store.selected_paste_id_for_action(), Some(41));
         assert!(store.items().iter().any(|item| item.id == 41));
         assert_eq!(store.items().len(), 241);
+    }
+
+    #[test]
+    fn coalesces_burst_of_unchanged_head_refreshes_while_tail_fetch_is_in_flight() {
+        let host = MockHost::new();
+        let all_350: Vec<PasteCardViewModel> = (1..=350)
+            .rev()
+            .map(|id| sample_card(id, &format!("item-{id}")))
+            .collect();
+        host.set_rows(all_350.clone());
+
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+        store.window_limit = MAX_HISTORY_LIMIT;
+
+        // 200 live head rows + 50 tail rows = 250 rows.
+        assert!(store.apply_snapshot(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: all_350[..200].to_vec(),
+            next_cursor: Some(HistoryCursor {
+                created_at_ms: 151_000,
+                id: 151,
+            }),
+            has_more: true,
+        }));
+        let LoadMoreAction::FetchTail(req1) = store.request_load_more() else {
+            panic!("expected first FetchTail");
+        };
+        let res1 = execute_tail_fetch(&host, &req1).unwrap();
+        assert!(store.apply_tail_fetch(req1.request_id, Ok(res1), req1.generation));
+        assert_eq!(store.items().len(), 250);
+
+        // Click Load more at 250 rows (requesting 300 rows).
+        let LoadMoreAction::FetchTail(req2) = store.request_load_more() else {
+            panic!("expected second FetchTail");
+        };
+        let res2 = execute_tail_fetch(&host, &req2).unwrap();
+
+        // Deliver 20 unchanged-head revisions while req2 is in flight: zero extra workers spawned.
+        for rev in 2..=21 {
+            assert!(store.apply_snapshot(HistorySnapshot {
+                revision: rev,
+                query_generation: 1,
+                items: all_350[..200].to_vec(),
+                next_cursor: Some(HistoryCursor {
+                    created_at_ms: 151_000,
+                    id: 151,
+                }),
+                has_more: true,
+            }));
+            assert!(
+                store.take_tail_fetch_request().is_none(),
+                "must not spawn concurrent tail workers during burst"
+            );
+        }
+
+        // When req2 completes, the 300 rows apply immediately AND exactly one coalesced follow-up
+        // refresh is scheduled to capture any tail-only DB mutations.
+        assert!(store.apply_tail_fetch(req2.request_id, Ok(res2), req2.generation));
+        assert_eq!(store.items().len(), 300);
+
+        let follow_up = store
+            .take_tail_fetch_request()
+            .expect("expected single coalesced follow-up refresh");
+        assert_eq!(follow_up.pages, 2);
+        let follow_up_res = execute_tail_fetch(&host, &follow_up).unwrap();
+        assert!(store.apply_tail_fetch(
+            follow_up.request_id,
+            Ok(follow_up_res),
+            follow_up.generation,
+        ));
+        assert!(store.take_tail_fetch_request().is_none());
+        assert!(!store.is_loading_more());
+        assert_eq!(store.items().len(), 300);
     }
 
     #[test]

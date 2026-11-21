@@ -619,10 +619,17 @@ impl ShellController {
                     generation,
                     result,
                 } => {
-                    let changed = self
-                        .store
-                        .borrow_mut()
-                        .apply_tail_fetch(request_id, result, generation);
+                    let (changed, follow_up) = {
+                        let mut store = self.store.borrow_mut();
+                        let changed = store.apply_tail_fetch(request_id, result, generation);
+                        let follow_up = store.take_tail_fetch_request();
+                        (changed, follow_up)
+                    };
+                    if let Some(req) = follow_up
+                        && let Some(host) = self.lifecycle.active_host()
+                    {
+                        self.spawn_tail_fetch(host, req);
+                    }
                     if changed {
                         self.render_history();
                     }
