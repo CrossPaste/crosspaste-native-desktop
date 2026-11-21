@@ -94,7 +94,7 @@ public struct PasteCardRowView: View {
             Button("Paste") {
                 onPaste(.default)
             }
-            Button("Paste Primary Format") {
+            Button("Paste Primary Category") {
                 onPaste(.primaryOnly)
             }
             Button("Copy") {

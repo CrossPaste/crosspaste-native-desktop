@@ -49,9 +49,10 @@ impl AppHost {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
-        let search_window_height = u32::try_from(app.search_window_height())
-            .unwrap_or(crate::model::DEFAULT_SEARCH_WINDOW_HEIGHT)
-            .clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
+        let search_window_height = app.search_window_height().clamp(
+            MIN_SEARCH_WINDOW_HEIGHT as i32,
+            MAX_SEARCH_WINDOW_HEIGHT as i32,
+        ) as u32;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
         let history = Arc::new(HistoryService::new(app.paste_dao().clone(), runtime));
         Ok(Self {
@@ -568,6 +569,38 @@ mod tests {
         );
         assert!(host.get_paste_tags(p1).unwrap().is_empty());
 
+        host.shutdown();
+    }
+
+    #[test]
+    fn negative_search_window_height_clamps_to_minimum() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app_lock = AppLock::new(dir.path());
+        let state = app_lock.acquire_lock();
+        assert!(state.acquired_lock);
+        let bootstrap = Bootstrap {
+            user_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+            app_instance_id: "ui-core-height-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                enable_pasteboard_listening: false,
+                enable_auto_start_up: false,
+                search_window_height: -1,
+                ..AppConfig::default()
+            },
+        };
+        let single = SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch);
+        let host = AppHost::start_with_single_instance(
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(host.search_window_height(), MIN_SEARCH_WINDOW_HEIGHT);
         host.shutdown();
     }
 }

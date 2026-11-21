@@ -73,17 +73,12 @@ public final class CrossPastePanel: NSPanel {
     public init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
         )
         isFloatingPanel = true
         level = .floating
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
-        standardWindowButton(.closeButton)?.isHidden = true
-        standardWindowButton(.miniaturizeButton)?.isHidden = true
-        standardWindowButton(.zoomButton)?.isHidden = true
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -95,6 +90,12 @@ public final class CrossPastePanel: NSPanel {
 
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
+
+    /// Preserve the exact bottom-docked, full-width frame requested by the controller without
+    /// AppKit shifting it off the bottom/left screen edge.
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
@@ -117,6 +118,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     public var isVisible: Bool {
         panel.isVisible
+    }
+
+    public var panelFrame: NSRect {
+        panel.frame
     }
 
     public init(
@@ -158,10 +163,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
 
         store.activateSubscription(host: host)
-        positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
 
         focusToken &+= 1
         rebuildContentView()
+        positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
 
         panel.orderFrontRegardless()
         panel.makeKey()
@@ -201,6 +206,17 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    public func applyBottomDockedFrame(screenFrame: NSRect, height: CGFloat) {
+        let targetFrame = SearchWindowMetrics.bottomDockedFrame(
+            screenFrame: screenFrame,
+            searchWindowHeight: height
+        )
+        panel.setFrame(targetFrame, display: true)
+        if let hostingView {
+            hostingView.frame = NSRect(origin: .zero, size: targetFrame.size)
+        }
+    }
+
     private func positionPanelAtBottomOfActiveScreen(height: CGFloat) {
         let mouseLocation = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
@@ -208,11 +224,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             ?? NSScreen.screens.first
         guard let screenFrame = screen?.frame else { return }
 
-        let targetFrame = SearchWindowMetrics.bottomDockedFrame(
-            screenFrame: screenFrame,
-            searchWindowHeight: height
-        )
-        panel.setFrame(targetFrame, display: true)
+        applyBottomDockedFrame(screenFrame: screenFrame, height: height)
     }
 
     private func rebuildContentView() {
@@ -236,6 +248,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             hostingView.rootView = rootView
         } else {
             let hosting = NSHostingView(rootView: rootView)
+            // Keep the controller in sole command of the window frame so SwiftUI intrinsic sizing
+            // never shifts or resizes the bottom-docked panel.
+            hosting.sizingOptions = []
+            hosting.autoresizingMask = [.width, .height]
+            hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
             panel.contentView = hosting
             hostingView = hosting
         }

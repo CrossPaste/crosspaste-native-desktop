@@ -248,13 +248,15 @@ public final class HistoryStore: ObservableObject {
     private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
     /// Dedicated queue for user-initiated `loadMoreIfNeeded` page reads.
     private let loadMoreQueue = DispatchQueue(label: "com.crosspaste.macos.history-load-more", qos: .userInitiated)
-    /// Concurrent queue for on-demand detail reads and tag/paste commands so slow reads never
+    /// Concurrent queue for on-demand detail reads and paste actions so slow reads never
     /// stall search or re-subscription.
     private let actionQueue = DispatchQueue(
         label: "com.crosspaste.macos.history-actions",
         qos: .userInitiated,
         attributes: .concurrent
     )
+    /// Serial queue for tag list reads and mutations so tag snapshots always publish in order.
+    private let tagQueue = DispatchQueue(label: "com.crosspaste.macos.history-tags", qos: .userInitiated)
     private let tailRefreshExecutor = TailRefreshExecutor()
 
     private var host: AppHostProtocol?
@@ -268,6 +270,8 @@ public final class HistoryStore: ObservableObject {
     private var tailRefreshRetryRequest: TailRefreshRequest?
     private var relativeTimeTimer: Timer?
     private var detailRequestToken: UInt64 = 0
+    private var pendingDetailPasteId: Int64?
+    private var tagListVersion: UInt64 = 0
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -401,38 +405,54 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func refreshTags() {
-        guard let host else { return }
+        guard isSubscribed, let host else { return }
         let epoch = subscriptionEpoch
-        actionQueue.async { [weak self] in
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
             guard let fetched = try? host.listTags() else { return }
             Task { @MainActor [weak self] in
-                guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
-                self.tags = fetched
-                if let activeTag = self.selectedTagId, !fetched.contains(where: { $0.id == activeTag }) {
-                    self.selectedTagId = nil
-                    self.submitCurrentQuery()
+                guard let self,
+                      self.isSubscribed,
+                      self.subscriptionEpoch == epoch,
+                      self.tagListVersion == version
+                else {
+                    return
                 }
+                self.applyTags(fetched)
             }
         }
     }
 
     public func createTag(name: String, color: Int64) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let host else { return }
-        actionQueue.async { [weak self] in
+        guard isSubscribed, !trimmed.isEmpty, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
             do {
                 _ = try host.createTag(name: trimmed, color: color)
                 let fetched = try host.listTags()
                 Task { @MainActor [weak self] in
-                    self?.tags = fetched
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.tagListVersion == version
+                    else {
+                        return
+                    }
+                    self.applyTags(fetched)
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
                 }
             }
         }
@@ -440,52 +460,79 @@ public final class HistoryStore: ObservableObject {
 
     public func renameTag(tagId: Int64, name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let host else { return }
-        actionQueue.async { [weak self] in
+        guard isSubscribed, !trimmed.isEmpty, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
             do {
                 try host.renameTag(tagId: tagId, name: trimmed)
                 let fetched = try host.listTags()
                 Task { @MainActor [weak self] in
-                    self?.tags = fetched
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.tagListVersion == version
+                    else {
+                        return
+                    }
+                    self.applyTags(fetched)
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
                 }
             }
         }
     }
 
     public func deleteTag(tagId: Int64) {
-        guard let host else { return }
-        actionQueue.async { [weak self] in
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
             do {
                 try host.deleteTag(tagId: tagId)
                 let fetched = try host.listTags()
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.tags = fetched
-                    if self.selectedTagId == tagId {
-                        self.selectedTagId = nil
-                        self.submitCurrentQuery()
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.tagListVersion == version
+                    else {
+                        return
                     }
+                    self.applyTags(fetched)
                     if let detail = self.activeDetail, detail.tagIds.contains(tagId) {
                         self.openDetail(pasteId: detail.id)
                     }
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    private func applyTags(_ fetched: [PasteTagViewModel]) {
+        tags = fetched
+        if let activeTag = selectedTagId, !fetched.contains(where: { $0.id == activeTag }) {
+            selectedTagId = nil
+            submitCurrentQuery()
         }
     }
 
@@ -515,13 +562,16 @@ public final class HistoryStore: ObservableObject {
 
     public func deletePaste(pasteId: Int64) {
         guard let host else { return }
+        if activeDetail?.id == pasteId || pendingDetailPasteId == pasteId {
+            closeDetail()
+        }
         actionQueue.async { [weak self] in
             do {
                 try host.deletePaste(pasteId: pasteId)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if self.activeDetail?.id == pasteId {
-                        self.activeDetail = nil
+                    if self.activeDetail?.id == pasteId || self.pendingDetailPasteId == pasteId {
+                        self.closeDetail()
                     }
                 }
             } catch let error as CrossPasteError {
@@ -561,6 +611,7 @@ public final class HistoryStore: ObservableObject {
         detailRequestToken &+= 1
         let token = detailRequestToken
         let epoch = subscriptionEpoch
+        pendingDetailPasteId = pasteId
         isLoadingDetail = true
         actionQueue.async { [weak self] in
             do {
@@ -573,6 +624,7 @@ public final class HistoryStore: ObservableObject {
                     else {
                         return
                     }
+                    self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
                     self.activeDetail = detail
                 }
@@ -585,6 +637,7 @@ public final class HistoryStore: ObservableObject {
                     else {
                         return
                     }
+                    self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
                     self.bannerMessage = AppLifecycleController.describe(error)
                 }
@@ -597,6 +650,7 @@ public final class HistoryStore: ObservableObject {
                     else {
                         return
                     }
+                    self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
                     self.bannerMessage = error.localizedDescription
                 }
@@ -606,6 +660,7 @@ public final class HistoryStore: ObservableObject {
 
     public func closeDetail() {
         detailRequestToken &+= 1
+        pendingDetailPasteId = nil
         isLoadingDetail = false
         activeDetail = nil
     }

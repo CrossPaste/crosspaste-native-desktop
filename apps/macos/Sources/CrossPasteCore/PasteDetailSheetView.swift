@@ -268,7 +268,7 @@ public struct PasteDetailSheetView: View {
             Button("Copy") {
                 onCopy()
             }
-            Button("Paste Primary") {
+            Button("Paste Primary Category") {
                 onPaste(.primaryOnly)
             }
             Button("Paste") {

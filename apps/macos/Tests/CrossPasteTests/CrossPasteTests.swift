@@ -139,6 +139,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
 
     var tagsValue: [PasteTagViewModel] = []
+    var listTagsHandler: (@Sendable () throws -> [PasteTagViewModel])?
     var deletedPasteIds: [Int64] = []
     var detailHandler: (@Sendable (Int64) throws -> PasteDetailViewModel)?
     var searchWindowHeightValue: UInt32 = 332
@@ -180,6 +181,9 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func listTags() throws -> [PasteTagViewModel] {
+        if let handler = listTagsHandler {
+            return try handler()
+        }
         lock.lock()
         defer { lock.unlock() }
         return tagsValue
@@ -1327,5 +1331,109 @@ final class CrossPasteTests: XCTestCase {
 
         XCTAssertEqual(host.tagsValue.map(\.name), ["Work"])
         XCTAssertEqual(store.tags.map(\.name), ["Work"])
+    }
+
+    @MainActor
+    func testFloatingPanelControllerAppliesExactBottomDockedFrameAcrossHeights() {
+        let host = FakeAppHost()
+        let lifecycle = AppLifecycleController(hostFactory: { host })
+        let store = HistoryStore(pageSize: 10)
+        let controller = FloatingPanelController(
+            store: store,
+            lifecycle: lifecycle,
+            permissionChecker: FakePermissionChecker(trusted: true)
+        )
+        let screen = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+
+        for height in [CGFloat(250), CGFloat(332), CGFloat(420)] {
+            controller.applyBottomDockedFrame(screenFrame: screen, height: height)
+            XCTAssertEqual(
+                controller.panelFrame,
+                NSRect(x: 0, y: 0, width: 1920, height: height)
+            )
+        }
+    }
+
+    @MainActor
+    func testStaleTagRefreshDoesNotOverwriteDeletedTag() async throws {
+        let host = FakeAppHost()
+        let initialTag = PasteTagViewModel(id: 7, name: "Work", color: 0xFF3B_82F6, sortOrder: 1)
+        host.tagsValue = [initialTag]
+
+        let firstReadEntered = DispatchSemaphore(value: 0)
+        let releaseFirstRead = DispatchSemaphore(value: 0)
+        let callCount = LockedBox(0)
+
+        host.listTagsHandler = {
+            let call = callCount.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            if call == 1 {
+                firstReadEntered.signal()
+                _ = releaseFirstRead.wait(timeout: .now() + .seconds(2))
+                return [initialTag]
+            }
+            return host.tagsValue
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        XCTAssertEqual(firstReadEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Delete the tag while the initial refresh is still in flight.
+        store.deleteTag(tagId: 7)
+        releaseFirstRead.signal()
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertTrue(store.tags.isEmpty)
+    }
+
+    @MainActor
+    func testDeletingPasteCancelsInFlightDetailPreview() async throws {
+        let host = FakeAppHost()
+        let detailEntered = DispatchSemaphore(value: 0)
+        let releaseDetail = DispatchSemaphore(value: 0)
+        host.detailHandler = { pasteId in
+            detailEntered.signal()
+            _ = releaseDetail.wait(timeout: .now() + .seconds(2))
+            return PasteDetailViewModel(
+                id: pasteId,
+                createdAtMs: 1_700_000_000_000,
+                kind: .text,
+                title: nil,
+                sourceApp: "Notes",
+                sourceIconPath: nil,
+                fullText: "deleted detail",
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: nil,
+                imageWidth: nil,
+                imageHeight: nil,
+                filePaths: [],
+                sizeBytes: 14,
+                favorite: false,
+                isRemote: false,
+                tagIds: []
+            )
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.openDetail(pasteId: 42)
+        XCTAssertEqual(detailEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        store.deletePaste(pasteId: 42)
+        releaseDetail.signal()
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(host.deletedPasteIds, [42])
+        XCTAssertNil(store.activeDetail)
+        XCTAssertFalse(store.isLoadingDetail)
     }
 }

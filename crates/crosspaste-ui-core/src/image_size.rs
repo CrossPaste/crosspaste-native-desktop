@@ -24,6 +24,7 @@ pub(crate) fn parse_image_size(data: &[u8]) -> Option<(u32, u32)> {
         .or_else(|| parse_gif(data))
         .or_else(|| parse_webp(data))
         .or_else(|| parse_bmp(data))
+        .or_else(|| parse_tiff(data))
         .or_else(|| parse_jpeg(data))
 }
 
@@ -83,6 +84,70 @@ fn parse_webp(data: &[u8]) -> Option<(u32, u32)> {
         }
         _ => None,
     }
+}
+
+fn parse_tiff(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let little_endian = match &data[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd_offset = usize::try_from(read_u32(4)?).ok()?;
+    let entry_count = usize::from(read_u16(ifd_offset)?);
+    let mut width = None;
+    let mut height = None;
+
+    for idx in 0..entry_count {
+        let entry_offset = ifd_offset
+            .checked_add(2)?
+            .checked_add(idx.checked_mul(12)?)?;
+        if entry_offset + 12 > data.len() {
+            break;
+        }
+        let tag = read_u16(entry_offset)?;
+        let field_type = read_u16(entry_offset + 2)?;
+        let count = read_u32(entry_offset + 4)?;
+        if count != 1 {
+            continue;
+        }
+        let value = match field_type {
+            3 => u32::from(read_u16(entry_offset + 8)?), // SHORT
+            4 => read_u32(entry_offset + 8)?,            // LONG
+            _ => continue,
+        };
+        match tag {
+            256 => width = Some(value),  // ImageWidth
+            257 => height = Some(value), // ImageLength
+            _ => {}
+        }
+        if let (Some(w), Some(h)) = (width, height) {
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+    }
+    None
 }
 
 fn parse_jpeg(data: &[u8]) -> Option<(u32, u32)> {
@@ -176,5 +241,45 @@ mod tests {
         data[24..27].copy_from_slice(&1023u32.to_le_bytes()[0..3]);
         data[27..30].copy_from_slice(&767u32.to_le_bytes()[0..3]);
         assert_eq!(parse_image_size(&data), Some((1024, 768)));
+    }
+
+    #[test]
+    fn parses_little_and_big_endian_tiff_dimensions() {
+        // Minimal little-endian TIFF (II, magic 42, IFD at offset 8, 2 entries: 13x7).
+        let mut le = Vec::new();
+        le.extend_from_slice(b"II");
+        le.extend_from_slice(&42u16.to_le_bytes());
+        le.extend_from_slice(&8u32.to_le_bytes());
+        le.extend_from_slice(&2u16.to_le_bytes());
+        // Tag 256 (ImageWidth), SHORT (3), count 1, value 13
+        le.extend_from_slice(&256u16.to_le_bytes());
+        le.extend_from_slice(&3u16.to_le_bytes());
+        le.extend_from_slice(&1u32.to_le_bytes());
+        le.extend_from_slice(&13u16.to_le_bytes());
+        le.extend_from_slice(&0u16.to_le_bytes());
+        // Tag 257 (ImageLength), LONG (4), count 1, value 7
+        le.extend_from_slice(&257u16.to_le_bytes());
+        le.extend_from_slice(&4u16.to_le_bytes());
+        le.extend_from_slice(&1u32.to_le_bytes());
+        le.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(parse_image_size(&le), Some((13, 7)));
+
+        // Minimal big-endian TIFF (MM, magic 42, IFD at offset 8, 2 entries: 640x480).
+        let mut be = Vec::new();
+        be.extend_from_slice(b"MM");
+        be.extend_from_slice(&42u16.to_be_bytes());
+        be.extend_from_slice(&8u32.to_be_bytes());
+        be.extend_from_slice(&2u16.to_be_bytes());
+        be.extend_from_slice(&256u16.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&640u16.to_be_bytes());
+        be.extend_from_slice(&0u16.to_be_bytes());
+        be.extend_from_slice(&257u16.to_be_bytes());
+        be.extend_from_slice(&3u16.to_be_bytes());
+        be.extend_from_slice(&1u32.to_be_bytes());
+        be.extend_from_slice(&480u16.to_be_bytes());
+        be.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(parse_image_size(&be), Some((640, 480)));
     }
 }

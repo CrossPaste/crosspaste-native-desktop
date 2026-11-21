@@ -35,7 +35,7 @@ apps/macos/.build/debug/CrossPaste.app/Contents/MacOS/CrossPaste --minimize
 - **Top bar**: `"Paste to <App>"` indicator, centered search field with type filter dropdown (`All`, `Text`, `HTML`, `RTF`, `URL`, `Image`, `Files`, `Color`), and horizontal tag filter / creation bar
 - **Keyboard inside panel**:
   - `←` / `→` (or `↑` / `↓`, `Ctrl+P` / `Ctrl+N`): move horizontal card selection
-  - `↵` (Return) or double-click card: paste selected item (`⇧↵` for primary representation only)
+  - `↵` (Return) or double-click card: paste selected item (`⇧↵` for primary category only — files vs. non-file flavors)
   - `Ctrl` (hold): show `#1`–`#9` badges; `Ctrl+1`…`Ctrl+9` quick-pastes directly
   - `⌘Y` (or right-click → Quick Preview): open on-demand detail sheet (full text, image + pixel dimensions, file list, tags)
   - `⌘⌫` (or right-click → Delete): delete selected item
