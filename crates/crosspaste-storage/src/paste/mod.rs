@@ -10,7 +10,7 @@ pub use icon::SourceIcon;
 pub use paste_dao::{
     FileReceivePrepare, LivePasteReceipt, PasteCursor, PastePage, PasteSearch, SqlPasteDao,
 };
-pub use tag_dao::SqlPasteTagDao;
+pub use tag_dao::{SqlPasteTagDao, SwitchPinOutcome};
 
 /// Kotlin `pasteSearchFtsQuery`: the FTS5 MATCH expression for a paste search. Every term must
 /// prefix-match the search content. Each term is quoted as an FTS5 string literal so

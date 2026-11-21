@@ -73,6 +73,9 @@ pub struct AppConfig {
     /// string.
     #[serde(default = "default_empty_json_list")]
     pub source_exclusion_patterns: String,
+    /// Height in logical units (dp/pt) of the bottom horizontal search window (Kotlin default 332).
+    #[serde(default = "default_search_window_height")]
+    pub search_window_height: i32,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -160,6 +163,7 @@ impl Default for AppConfig {
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),
+            search_window_height: default_search_window_height(),
             paste_sync: PasteSyncConfig::default(),
         }
     }
@@ -190,6 +194,13 @@ fn default_max_non_file_paste_size() -> i64 {
 
 fn default_max_backup_file_size() -> i64 {
     32
+}
+
+/// Kotlin `DesktopAppConfig.searchWindowHeight` default.
+pub const DEFAULT_SEARCH_WINDOW_HEIGHT: i32 = 332;
+
+fn default_search_window_height() -> i32 {
+    DEFAULT_SEARCH_WINDOW_HEIGHT
 }
 
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {

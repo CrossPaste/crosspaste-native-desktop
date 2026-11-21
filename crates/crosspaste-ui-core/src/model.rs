@@ -1,8 +1,12 @@
 use crosspaste_app::SyncStartupState;
-use crosspaste_core::paste::{PasteData, PasteItem, PasteType, paste_state, reader};
+use crosspaste_core::paste::{
+    PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
+};
 use crosspaste_storage::paste::files::get_file_paths;
 use crosspaste_storage::paste::{PasteCursor, PasteSearch, SourceIcon};
 use crosspaste_storage::path::UserDataPathProvider;
+
+use crate::image_size::read_image_size;
 
 /// Default page/window size when a caller passes `limit == 0`.
 pub const DEFAULT_HISTORY_LIMIT: u32 = 50;
@@ -10,6 +14,12 @@ pub const DEFAULT_HISTORY_LIMIT: u32 = 50;
 pub const MAX_HISTORY_LIMIT: u32 = 200;
 /// Maximum number of Unicode scalar values included in [`PasteCardViewModel::preview`].
 pub const MAX_PREVIEW_CHARS: usize = 240;
+/// Kotlin `DesktopAppSize.MIN_SEARCH_WINDOW_HEIGHT`.
+pub const MIN_SEARCH_WINDOW_HEIGHT: u32 = 250;
+/// Kotlin `DesktopAppSize.MAX_SEARCH_WINDOW_HEIGHT`.
+pub const MAX_SEARCH_WINDOW_HEIGHT: u32 = 420;
+/// Kotlin `DesktopAppConfig.searchWindowHeight` default.
+pub const DEFAULT_SEARCH_WINDOW_HEIGHT: u32 = 332;
 
 /// Sync listener status reported by [`crate::AppHost`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +95,10 @@ pub struct PasteCardViewModel {
     pub thumbnail_path: Option<String>,
     pub color_argb: Option<i32>,
     pub file_count: Option<u32>,
+    pub char_count: Option<u32>,
+    pub url_title: Option<String>,
+    pub url_raw: Option<String>,
+    pub primary_file_name: Option<String>,
     pub size_bytes: i64,
     pub favorite: bool,
     pub is_remote: bool,
@@ -96,9 +110,19 @@ impl PasteCardViewModel {
         let kind = PasteKind::from_paste_type(paste.paste_type());
         let appear = paste.paste_appear_item.as_ref();
 
-        let preview = appear
-            .map(|item| bounded_preview(&reader::get_summary(item)))
-            .unwrap_or_default();
+        let (preview, char_count) = match appear {
+            Some(PasteItem::Text(text)) => (
+                bounded_preview(&text.text),
+                u32::try_from(text.text.chars().count()).ok(),
+            ),
+            Some(item @ (PasteItem::Html(_) | PasteItem::Rtf(_))) => {
+                let extracted = reader::get_text(item);
+                let count = u32::try_from(extracted.chars().count()).ok();
+                (bounded_preview(&extracted), count)
+            }
+            Some(item) => (bounded_preview(&reader::get_summary(item)), None),
+            None => (String::new(), None),
+        };
 
         let title = appear
             .and_then(PasteItem::user_edit_name)
@@ -129,6 +153,34 @@ impl PasteCardViewModel {
             _ => None,
         };
 
+        let (url_title, url_raw) = match appear {
+            Some(PasteItem::Url(url)) => {
+                let title = url
+                    .extra_info
+                    .as_ref()
+                    .and_then(|extra| extra.get(properties::TITLE))
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned);
+                (title, Some(url.url.clone()))
+            }
+            _ => (None, None),
+        };
+
+        let primary_file_name = match appear {
+            Some(PasteItem::Files(files) | PasteItem::Images(files)) => {
+                files.file_info_tree_map.keys().next().cloned().or_else(|| {
+                    files.relative_path_list.first().and_then(|rel| {
+                        std::path::Path::new(rel)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                    })
+                })
+            }
+            _ => None,
+        };
+
         Self {
             id: paste.id,
             created_at_ms: paste.create_time,
@@ -140,10 +192,196 @@ impl PasteCardViewModel {
             thumbnail_path,
             color_argb,
             file_count,
+            char_count,
+            url_title,
+            url_raw,
+            primary_file_name,
             size_bytes: paste.size,
             favorite: paste.favorite,
             is_remote: paste.remote,
             is_loading: paste.paste_state == paste_state::LOADING,
+        }
+    }
+}
+
+/// Tag presentation record mirroring SQLite `TagEntity` / Kotlin `PasteTag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteTagViewModel {
+    pub id: i64,
+    pub name: String,
+    pub color: i64,
+    pub sort_order: i64,
+}
+
+impl From<PasteTag> for PasteTagViewModel {
+    fn from(tag: PasteTag) -> Self {
+        Self {
+            id: tag.id,
+            name: tag.name,
+            color: tag.color,
+            sort_order: tag.sort_order,
+        }
+    }
+}
+
+/// On-demand full detail view model for a single clipboard item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteDetailViewModel {
+    pub id: i64,
+    pub created_at_ms: i64,
+    pub kind: PasteKind,
+    pub title: Option<String>,
+    pub source_app: Option<String>,
+    pub source_icon_path: Option<String>,
+    pub full_text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub url: Option<String>,
+    pub url_title: Option<String>,
+    pub color_argb: Option<i32>,
+    pub image_path: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub file_paths: Vec<String>,
+    pub size_bytes: i64,
+    pub favorite: bool,
+    pub is_remote: bool,
+    pub tag_ids: Vec<i64>,
+}
+
+impl PasteDetailViewModel {
+    pub fn from_paste_data(
+        paste: &PasteData,
+        tag_ids: Vec<i64>,
+        paths: &UserDataPathProvider,
+    ) -> Self {
+        let kind = PasteKind::from_paste_type(paste.paste_type());
+        let appear = paste.paste_appear_item.as_ref();
+
+        let title = appear
+            .and_then(PasteItem::user_edit_name)
+            .filter(|name| !name.trim().is_empty());
+
+        let source_icon_path = paste.source.as_deref().and_then(|source| {
+            SourceIcon::find_cached_path(paths, &paste.app_instance_id, source)
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+
+        let mut full_text = None;
+        let mut html = None;
+        let mut rtf = None;
+        let mut url = None;
+        let mut url_title = None;
+        let mut color_argb = None;
+        let mut image_path = None;
+        let mut image_width = None;
+        let mut image_height = None;
+        let mut file_paths = Vec::new();
+
+        let mut inspect_item = |item: &PasteItem| match item {
+            PasteItem::Text(t) => {
+                if full_text.is_none() {
+                    full_text = Some(t.text.clone());
+                }
+            }
+            PasteItem::Html(h) => {
+                if html.is_none() {
+                    html = Some(h.html.clone());
+                }
+                if full_text.is_none() {
+                    let extracted = reader::get_text(item);
+                    if !extracted.is_empty() {
+                        full_text = Some(extracted);
+                    }
+                }
+            }
+            PasteItem::Rtf(r) => {
+                if rtf.is_none() {
+                    rtf = Some(r.rtf.clone());
+                }
+                if full_text.is_none() {
+                    let extracted = reader::get_text(item);
+                    if !extracted.is_empty() {
+                        full_text = Some(extracted);
+                    }
+                }
+            }
+            PasteItem::Url(u) => {
+                if url.is_none() {
+                    url = Some(u.url.clone());
+                }
+                if url_title.is_none() {
+                    url_title = u
+                        .extra_info
+                        .as_ref()
+                        .and_then(|extra| extra.get(properties::TITLE))
+                        .and_then(|value| value.as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+            }
+            PasteItem::Color(c) => {
+                if color_argb.is_none() {
+                    color_argb = Some(c.color);
+                }
+            }
+            PasteItem::Images(_) => {
+                if image_path.is_none() {
+                    let resolved = get_file_paths(item, paths);
+                    if let Some(first) = resolved.iter().find(|p| p.is_file()) {
+                        if let Some((w, h)) = read_image_size(first) {
+                            image_width = Some(w);
+                            image_height = Some(h);
+                        }
+                        image_path = Some(first.to_string_lossy().into_owned());
+                    }
+                    if file_paths.is_empty() {
+                        file_paths = resolved
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                    }
+                }
+            }
+            PasteItem::Files(_) => {
+                if file_paths.is_empty() {
+                    file_paths = get_file_paths(item, paths)
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                }
+            }
+        };
+
+        if let Some(item) = appear {
+            inspect_item(item);
+        }
+        for item in &paste.paste_collection.paste_items {
+            inspect_item(item);
+        }
+
+        Self {
+            id: paste.id,
+            created_at_ms: paste.create_time,
+            kind,
+            title,
+            source_app: paste.source.clone(),
+            source_icon_path,
+            full_text,
+            html,
+            rtf,
+            url,
+            url_title,
+            color_argb,
+            image_path,
+            image_width,
+            image_height,
+            file_paths,
+            size_bytes: paste.size,
+            favorite: paste.favorite,
+            is_remote: paste.remote,
+            tag_ids,
         }
     }
 }
@@ -185,6 +423,8 @@ pub struct HistoryQuery {
     pub kind_filter: Vec<PasteKind>,
     /// `Some(true)` for local pastes only, `Some(false)` for remote only, `None` for all.
     pub local_only: Option<bool>,
+    /// Optional tag ID filter (`TagEntity.id`).
+    pub tag_id: Option<i64>,
     /// Bounded window size (0 defaults to [`DEFAULT_HISTORY_LIMIT`]; capped at [`MAX_HISTORY_LIMIT`]).
     pub limit: u32,
     /// Optional `(created_at_ms, id)` cursor for fetching the next page.
@@ -198,6 +438,7 @@ impl Default for HistoryQuery {
             search_text: String::new(),
             kind_filter: Vec::new(),
             local_only: None,
+            tag_id: None,
             limit: DEFAULT_HISTORY_LIMIT,
             after: None,
         }
@@ -219,6 +460,7 @@ impl HistoryQuery {
         self.search_text.trim().is_empty()
             && self.kind_filter.is_empty()
             && self.local_only.is_none()
+            && self.tag_id.is_none()
     }
 
     pub fn to_paste_search(&self) -> PasteSearch {
@@ -240,7 +482,7 @@ impl HistoryQuery {
             paste_type_list,
             include_unknown_paste_type,
             sort: true,
-            tag: None,
+            tag: self.tag_id,
             limit: self.effective_limit(),
         }
     }

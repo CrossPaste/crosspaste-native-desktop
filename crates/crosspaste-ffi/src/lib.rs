@@ -43,6 +43,8 @@ pub enum CrossPasteError {
     HostStopped,
     Database { message: String },
     PasteNotFound { paste_id: i64 },
+    TagNotFound { tag_id: i64 },
+    InvalidInput { message: String },
     PasteboardUnavailable,
     ClipboardWriteFailed { message: String },
 }
@@ -63,6 +65,8 @@ impl fmt::Display for CrossPasteError {
             Self::HostStopped => write!(f, "CrossPaste host is stopped"),
             Self::Database { message } => write!(f, "database error: {message}"),
             Self::PasteNotFound { paste_id } => write!(f, "paste {paste_id} was not found"),
+            Self::TagNotFound { tag_id } => write!(f, "tag {tag_id} was not found"),
+            Self::InvalidInput { message } => write!(f, "invalid input: {message}"),
             Self::PasteboardUnavailable => write!(f, "system clipboard is unavailable"),
             Self::ClipboardWriteFailed { message } => {
                 write!(f, "failed to write paste to clipboard: {message}")
@@ -81,6 +85,8 @@ impl From<ui::UiError> for CrossPasteError {
             ui::UiError::HostStopped => Self::HostStopped,
             ui::UiError::Database(message) => Self::Database { message },
             ui::UiError::PasteNotFound { paste_id } => Self::PasteNotFound { paste_id },
+            ui::UiError::TagNotFound { tag_id } => Self::TagNotFound { tag_id },
+            ui::UiError::InvalidInput(message) => Self::InvalidInput { message },
             ui::UiError::PasteboardUnavailable => Self::PasteboardUnavailable,
             ui::UiError::ClipboardWriteFailed(message) => Self::ClipboardWriteFailed { message },
         }
@@ -156,6 +162,10 @@ pub struct PasteCardViewModel {
     pub thumbnail_path: Option<String>,
     pub color_argb: Option<i32>,
     pub file_count: Option<u32>,
+    pub char_count: Option<u32>,
+    pub url_title: Option<String>,
+    pub url_raw: Option<String>,
+    pub primary_file_name: Option<String>,
     pub size_bytes: i64,
     pub favorite: bool,
     pub is_remote: bool,
@@ -175,10 +185,128 @@ impl From<ui::PasteCardViewModel> for PasteCardViewModel {
             thumbnail_path: card.thumbnail_path,
             color_argb: card.color_argb,
             file_count: card.file_count,
+            char_count: card.char_count,
+            url_title: card.url_title,
+            url_raw: card.url_raw,
+            primary_file_name: card.primary_file_name,
             size_bytes: card.size_bytes,
             favorite: card.favorite,
             is_remote: card.is_remote,
             is_loading: card.is_loading,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasteTagViewModel {
+    pub id: i64,
+    pub name: String,
+    pub color: i64,
+    pub sort_order: i64,
+}
+
+impl From<ui::PasteTagViewModel> for PasteTagViewModel {
+    fn from(tag: ui::PasteTagViewModel) -> Self {
+        Self {
+            id: tag.id,
+            name: tag.name,
+            color: tag.color,
+            sort_order: tag.sort_order,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasteDetailViewModel {
+    pub id: i64,
+    pub created_at_ms: i64,
+    pub kind: PasteKind,
+    pub title: Option<String>,
+    pub source_app: Option<String>,
+    pub source_icon_path: Option<String>,
+    pub full_text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub url: Option<String>,
+    pub url_title: Option<String>,
+    pub color_argb: Option<i32>,
+    pub image_path: Option<String>,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub file_paths: Vec<String>,
+    pub size_bytes: i64,
+    pub favorite: bool,
+    pub is_remote: bool,
+    pub tag_ids: Vec<i64>,
+}
+
+impl From<ui::PasteDetailViewModel> for PasteDetailViewModel {
+    fn from(detail: ui::PasteDetailViewModel) -> Self {
+        Self {
+            id: detail.id,
+            created_at_ms: detail.created_at_ms,
+            kind: detail.kind.into(),
+            title: detail.title,
+            source_app: detail.source_app,
+            source_icon_path: detail.source_icon_path,
+            full_text: detail.full_text,
+            html: detail.html,
+            rtf: detail.rtf,
+            url: detail.url,
+            url_title: detail.url_title,
+            color_argb: detail.color_argb,
+            image_path: detail.image_path,
+            image_width: detail.image_width,
+            image_height: detail.image_height,
+            file_paths: detail.file_paths,
+            size_bytes: detail.size_bytes,
+            favorite: detail.favorite,
+            is_remote: detail.is_remote,
+            tag_ids: detail.tag_ids,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum RelativeTimeUnit {
+    Now,
+    SecondsAgo,
+    MinutesAgo,
+    HoursAgo,
+    DaysAgo,
+    WeeksAgo,
+    MonthsAgo,
+    YearsAgo,
+}
+
+impl From<ui::RelativeTimeUnit> for RelativeTimeUnit {
+    fn from(unit: ui::RelativeTimeUnit) -> Self {
+        match unit {
+            ui::RelativeTimeUnit::Now => Self::Now,
+            ui::RelativeTimeUnit::SecondsAgo => Self::SecondsAgo,
+            ui::RelativeTimeUnit::MinutesAgo => Self::MinutesAgo,
+            ui::RelativeTimeUnit::HoursAgo => Self::HoursAgo,
+            ui::RelativeTimeUnit::DaysAgo => Self::DaysAgo,
+            ui::RelativeTimeUnit::WeeksAgo => Self::WeeksAgo,
+            ui::RelativeTimeUnit::MonthsAgo => Self::MonthsAgo,
+            ui::RelativeTimeUnit::YearsAgo => Self::YearsAgo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RelativeTime {
+    pub value: Option<u32>,
+    pub unit: RelativeTimeUnit,
+    pub label: String,
+}
+
+impl From<ui::RelativeTime> for RelativeTime {
+    fn from(rt: ui::RelativeTime) -> Self {
+        Self {
+            value: rt.value,
+            unit: rt.unit.into(),
+            label: rt.label,
         }
     }
 }
@@ -213,6 +341,7 @@ pub struct HistoryQuery {
     pub search_text: String,
     pub kind_filter: Vec<PasteKind>,
     pub local_only: Option<bool>,
+    pub tag_id: Option<i64>,
     pub limit: u32,
     pub after: Option<HistoryCursor>,
 }
@@ -224,6 +353,7 @@ impl From<HistoryQuery> for ui::HistoryQuery {
             search_text: query.search_text,
             kind_filter: query.kind_filter.into_iter().map(Into::into).collect(),
             local_only: query.local_only,
+            tag_id: query.tag_id,
             limit: query.limit,
             after: query.after.map(Into::into),
         }
@@ -343,6 +473,10 @@ impl AppHost {
         self.inner.is_running()
     }
 
+    pub fn search_window_height(&self) -> u32 {
+        self.inner.search_window_height()
+    }
+
     pub fn query_history_page(
         &self,
         query: HistoryQuery,
@@ -380,6 +514,63 @@ impl AppHost {
         Ok(self.inner.paste_selected(paste_id, mode.into())?.into())
     }
 
+    pub fn get_paste_detail(&self, paste_id: i64) -> Result<PasteDetailViewModel, CrossPasteError> {
+        Ok(self.inner.get_paste_detail(paste_id)?.into())
+    }
+
+    pub fn delete_paste(&self, paste_id: i64) -> Result<(), CrossPasteError> {
+        Ok(self.inner.delete_paste(paste_id)?)
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<PasteTagViewModel>, CrossPasteError> {
+        Ok(self
+            .inner
+            .list_tags()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn create_tag(
+        &self,
+        name: String,
+        color: i64,
+    ) -> Result<PasteTagViewModel, CrossPasteError> {
+        Ok(self.inner.create_tag(name, color)?.into())
+    }
+
+    pub fn rename_tag(&self, tag_id: i64, name: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.rename_tag(tag_id, name)?)
+    }
+
+    pub fn delete_tag(&self, tag_id: i64) -> Result<(), CrossPasteError> {
+        Ok(self.inner.delete_tag(tag_id)?)
+    }
+
+    pub fn reorder_tags(&self, ordered_ids: Vec<i64>) -> Result<(), CrossPasteError> {
+        Ok(self.inner.reorder_tags(ordered_ids)?)
+    }
+
+    pub fn get_paste_tags(&self, paste_id: i64) -> Result<Vec<i64>, CrossPasteError> {
+        Ok(self.inner.get_paste_tags(paste_id)?)
+    }
+
+    pub fn toggle_paste_tag(
+        &self,
+        paste_id: i64,
+        tag_id: i64,
+    ) -> Result<Vec<i64>, CrossPasteError> {
+        Ok(self.inner.toggle_paste_tag(paste_id, tag_id)?)
+    }
+
+    pub fn format_relative_times(&self, timestamps_ms: Vec<i64>) -> Vec<RelativeTime> {
+        self.inner
+            .format_relative_times(&timestamps_ms)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
@@ -396,6 +587,7 @@ mod tests {
             search_text: "hello world".into(),
             kind_filter: vec![PasteKind::Text, PasteKind::Image],
             local_only: Some(true),
+            tag_id: Some(9),
             limit: 40,
             after: Some(HistoryCursor {
                 created_at_ms: 1_700_000_000_000,
@@ -410,6 +602,7 @@ mod tests {
             vec![ui::PasteKind::Text, ui::PasteKind::Image]
         );
         assert_eq!(core_query.local_only, Some(true));
+        assert_eq!(core_query.tag_id, Some(9));
         assert_eq!(core_query.limit, 40);
         assert_eq!(
             core_query.after,
@@ -433,6 +626,10 @@ mod tests {
                 thumbnail_path: None,
                 color_argb: Some(0xFFFF_8000_u32 as i32),
                 file_count: None,
+                char_count: None,
+                url_title: None,
+                url_raw: None,
+                primary_file_name: None,
                 size_bytes: 8,
                 favorite: true,
                 is_remote: false,

@@ -8,12 +8,20 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crosspaste_core::paste::PasteTag;
+use crosspaste_core::paste::{PasteTag, paste_state};
 use rusqlite::{Connection, Result, params, params_from_iter};
 
 use super::in_list;
 use crate::Database;
 use crate::database::immediate;
+
+/// Outcome of a validated tag-pin toggle inside a single SQLite write transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchPinOutcome {
+    Updated(Vec<i64>),
+    PasteNotFound,
+    TagNotFound,
+}
 
 pub struct SqlPasteTagDao {
     database: Arc<Database>,
@@ -106,6 +114,52 @@ impl SqlPasteTagDao {
         };
         tx.execute(sql, [paste_data_id, paste_tag_id])?;
         tx.commit()
+    }
+
+    /// Validated variant of [`Self::switch_pin_paste_tag`] that verifies both a live (non-deleted)
+    /// paste and an existing tag inside the same `BEGIN IMMEDIATE` write transaction so stale UI
+    /// IDs can never insert orphaned rows into `PasteTagEntity` while foreign keys are off.
+    pub fn switch_pin_paste_tag_checked(
+        &self,
+        paste_data_id: i64,
+        paste_tag_id: i64,
+    ) -> Result<SwitchPinOutcome> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let paste_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ? AND pasteState != ?)",
+            params![paste_data_id, paste_state::DELETED],
+            |row| row.get(0),
+        )?;
+        if !paste_exists {
+            return Ok(SwitchPinOutcome::PasteNotFound);
+        }
+        let tag_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM TagEntity WHERE id = ?)",
+            [paste_tag_id],
+            |row| row.get(0),
+        )?;
+        if !tag_exists {
+            return Ok(SwitchPinOutcome::TagNotFound);
+        }
+        let pinned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM PasteTagEntity WHERE pasteId = ? AND tagId = ?)",
+            [paste_data_id, paste_tag_id],
+            |row| row.get(0),
+        )?;
+        let sql = if pinned {
+            "DELETE FROM PasteTagEntity WHERE pasteId = ? AND tagId = ?"
+        } else {
+            "INSERT INTO PasteTagEntity(pasteId, tagId) VALUES (?, ?)"
+        };
+        tx.execute(sql, [paste_data_id, paste_tag_id])?;
+        let tag_ids: Vec<i64> = {
+            let mut stmt = tx.prepare("SELECT tagId FROM PasteTagEntity WHERE pasteId = ?")?;
+            stmt.query_map([paste_data_id], |row| row.get(0))?
+                .collect::<Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(SwitchPinOutcome::Updated(tag_ids))
     }
 
     /// Kotlin `getPasteTagsBlock`: the ids of the tags linked to the paste.

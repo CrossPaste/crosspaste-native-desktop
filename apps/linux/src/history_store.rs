@@ -743,6 +743,7 @@ impl HistoryStore {
             search_text: self.search_text.clone(),
             kind_filter: self.kind_filter.into_iter().collect(),
             local_only: None,
+            tag_id: None,
             limit,
             after,
         }
@@ -793,6 +794,10 @@ mod tests {
             thumbnail_path: None,
             color_argb: None,
             file_count: None,
+            char_count: Some(preview.chars().count() as u32),
+            url_title: None,
+            url_raw: None,
+            primary_file_name: None,
             size_bytes: preview.len() as i64,
             favorite: false,
             is_remote: false,
