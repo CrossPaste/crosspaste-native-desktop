@@ -4,6 +4,8 @@ import SwiftUI
 public enum IMEKeyCommand: Equatable, Sendable {
     case moveUp
     case moveDown
+    case moveLeft
+    case moveRight
     case submit(primaryOnly: Bool)
     case cancel
 }
@@ -13,7 +15,8 @@ public enum IMECommandRouter {
     public static func route(
         selector: Selector,
         hasMarkedText: Bool,
-        shiftPressed: Bool
+        shiftPressed: Bool,
+        isTextEmpty: Bool = true
     ) -> IMEKeyCommand? {
         // Never intercept arrow keys, Return, or Escape while CJK/Japanese IME has active marked text.
         guard !hasMarkedText else { return nil }
@@ -23,6 +26,12 @@ public enum IMECommandRouter {
         }
         if selector == #selector(NSResponder.moveDown(_:)) {
             return .moveDown
+        }
+        if isTextEmpty && selector == #selector(NSResponder.moveLeft(_:)) {
+            return .moveLeft
+        }
+        if isTextEmpty && selector == #selector(NSResponder.moveRight(_:)) {
+            return .moveRight
         }
         if selector == #selector(NSResponder.insertNewline(_:))
             || selector == #selector(NSResponder.insertLineBreak(_:))
@@ -118,10 +127,12 @@ public struct IMESearchField: NSViewRepresentable {
             doCommandBy commandSelector: Selector
         ) -> Bool {
             let shiftPressed = NSApp.currentEvent?.modifierFlags.contains(.shift) ?? false
+            let isTextEmpty = textView.string.isEmpty
             guard let command = IMECommandRouter.route(
                 selector: commandSelector,
                 hasMarkedText: textView.hasMarkedText(),
-                shiftPressed: shiftPressed
+                shiftPressed: shiftPressed,
+                isTextEmpty: isTextEmpty
             ) else {
                 return false
             }

@@ -2,24 +2,84 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
+/// Actions routed from panel-level keyboard shortcuts.
+public enum PanelKeyShortcutAction: Equatable, Sendable {
+    case quickPaste(index: Int)
+    case selectNext
+    case selectPrev
+    case openDetail
+    case deleteSelected
+}
+
+/// Pure shortcut router for the bottom search panel so modifier masking (including Caps Lock),
+/// text-editing focus protection (`⌘⌫`), IME composition, and sheet/popover priority can be
+/// verified directly in unit tests.
+public enum PanelKeyShortcutRouter {
+    /// Only the four shortcut modifiers matter; `.capsLock`, `.numericPad`, `.function`, etc. are ignored.
+    public static let relevantModifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
+
+    public static func shouldShowTop9Badges(modifierFlags: NSEvent.ModifierFlags) -> Bool {
+        modifierFlags.intersection(relevantModifiers) == .control
+    }
+
+    public static func route(
+        modifierFlags: NSEvent.ModifierFlags,
+        keyCode: UInt16,
+        charactersIgnoringModifiers: String?,
+        isEditingText: Bool,
+        hasMarkedText: Bool,
+        hasAttachedSheet: Bool,
+        isPanelKeyWindow: Bool
+    ) -> PanelKeyShortcutAction? {
+        guard isPanelKeyWindow, !hasAttachedSheet, !hasMarkedText else {
+            return nil
+        }
+
+        let mods = modifierFlags.intersection(relevantModifiers)
+
+        if mods == .control,
+           let chars = charactersIgnoringModifiers,
+           let digit = Int(chars),
+           (1...9).contains(digit)
+        {
+            return .quickPaste(index: digit - 1)
+        }
+
+        if mods == .control, let chars = charactersIgnoringModifiers?.lowercased() {
+            if chars == "n" {
+                return .selectNext
+            }
+            if chars == "p" {
+                return .selectPrev
+            }
+        }
+
+        if mods == .command, charactersIgnoringModifiers?.lowercased() == "y" {
+            return .openDetail
+        }
+
+        // Never intercept Cmd+Backspace while a text field (search box or tag popover) is active.
+        if mods == .command, keyCode == 51, !isEditingText {
+            return .deleteSelected
+        }
+
+        return nil
+    }
+}
+
 /// Non-activating floating NSPanel configured at initialization with the public `.nonactivatingPanel`
 /// style mask so it can accept keyboard input and IME composition without activating the host app.
 public final class CrossPastePanel: NSPanel {
     public init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
+            styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
         )
         isFloatingPanel = true
         level = .floating
-        titleVisibility = .hidden
-        titlebarAppearsTransparent = true
-        standardWindowButton(.closeButton)?.isHidden = true
-        standardWindowButton(.miniaturizeButton)?.isHidden = true
-        standardWindowButton(.zoomButton)?.isHidden = true
-        isMovableByWindowBackground = true
+        isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         backgroundColor = .clear
@@ -30,6 +90,12 @@ public final class CrossPastePanel: NSPanel {
 
     public override var canBecomeKey: Bool { true }
     public override var canBecomeMain: Bool { false }
+
+    /// Preserve the exact bottom-docked, full-width frame requested by the controller without
+    /// AppKit shifting it off the bottom/left screen edge.
+    public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 @MainActor
@@ -45,10 +111,17 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var hostingView: NSHostingView<HistoryPanelView>?
     private var previousApp: NSRunningApplication?
     private var outsideClickMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var localFlagsMonitor: Any?
+    private var localScrollMonitor: Any?
     private var focusToken: Int = 0
 
     public var isVisible: Bool {
         panel.isVisible
+    }
+
+    public var panelFrame: NSRect {
+        panel.frame
     }
 
     public init(
@@ -63,7 +136,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         self.pasteController = pasteController ?? PasteActionController()
         self.permissionChecker = permissionChecker
         self.fallbackHUD = fallbackHUD ?? FallbackHUD()
-        self.panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 540))
+        self.panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
         super.init()
         self.panel.delegate = self
         rebuildContentView()
@@ -85,20 +160,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         if !panel.isVisible {
             capturePreviousApplication()
-            positionPanelNearCursorScreen()
         }
+
+        store.activateSubscription(host: host)
 
         focusToken &+= 1
         rebuildContentView()
-        store.activateSubscription(host: host)
+        positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
 
         panel.orderFrontRegardless()
         panel.makeKey()
         installOutsideClickMonitor()
+        installLocalKeyMonitors()
     }
 
     public func hidePanel(restoreFocus: Bool) {
         removeOutsideClickMonitor()
+        removeLocalKeyMonitors()
         store.deactivateSubscription()
         panel.orderOut(nil)
 
@@ -110,6 +188,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
+        // Don't dismiss the panel when its own sheet (detail preview) becomes key.
+        if panel.attachedSheet != nil {
+            return
+        }
         if panel.isVisible {
             hidePanel(restoreFocus: false)
         }
@@ -124,24 +206,32 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func positionPanelNearCursorScreen() {
+    public func applyBottomDockedFrame(screenFrame: NSRect, height: CGFloat) {
+        let targetFrame = SearchWindowMetrics.bottomDockedFrame(
+            screenFrame: screenFrame,
+            searchWindowHeight: height
+        )
+        panel.setFrame(targetFrame, display: true)
+        if let hostingView {
+            hostingView.frame = NSRect(origin: .zero, size: targetFrame.size)
+        }
+    }
+
+    private func positionPanelAtBottomOfActiveScreen(height: CGFloat) {
         let mouseLocation = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
-        guard let visibleFrame = screen?.visibleFrame else { return }
+        guard let screenFrame = screen?.frame else { return }
 
-        let size = panel.frame.size
-        let x = visibleFrame.midX - size.width / 2
-        let y = visibleFrame.maxY - size.height - 96
-        let clampedY = max(visibleFrame.minY + 24, y)
-        panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
+        applyBottomDockedFrame(screenFrame: screenFrame, height: height)
     }
 
     private func rebuildContentView() {
         let rootView = HistoryPanelView(
             store: store,
             focusToken: focusToken,
+            previousAppName: previousApp?.localizedName,
             isAccessibilityTrusted: permissionChecker.isAccessibilityTrusted(),
             onSelectPaste: { [weak self] pasteId, mode in
                 self?.handlePasteSelection(pasteId: pasteId, mode: mode)
@@ -158,6 +248,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             hostingView.rootView = rootView
         } else {
             let hosting = NSHostingView(rootView: rootView)
+            // Keep the controller in sole command of the window frame so SwiftUI intrinsic sizing
+            // never shifts or resizes the bottom-docked panel.
+            hosting.sizingOptions = []
+            hosting.autoresizingMask = [.width, .height]
+            hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
             panel.contentView = hosting
             hostingView = hosting
         }
@@ -203,11 +298,133 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         )
     }
 
+    private func installLocalKeyMonitors() {
+        removeLocalKeyMonitors()
+
+        localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible else { return }
+                let showBadges = PanelKeyShortcutRouter.shouldShowTop9Badges(modifierFlags: event.modifierFlags)
+                    && self.panel.attachedSheet == nil
+                    && self.panel.isKeyWindow
+                if self.store.showTop9Badges != showBadges {
+                    self.store.showTop9Badges = showBadges
+                }
+            }
+            return event
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.panel.isVisible, event.window === self.panel else { return event }
+            let activeTextView = self.panel.firstResponder as? NSTextView
+            let isEditingText = activeTextView != nil
+            let hasMarkedText = activeTextView?.hasMarkedText() ?? false
+
+            guard let action = PanelKeyShortcutRouter.route(
+                modifierFlags: event.modifierFlags,
+                keyCode: event.keyCode,
+                charactersIgnoringModifiers: event.charactersIgnoringModifiers,
+                isEditingText: isEditingText,
+                hasMarkedText: hasMarkedText,
+                hasAttachedSheet: self.panel.attachedSheet != nil,
+                isPanelKeyWindow: self.panel.isKeyWindow
+            ) else {
+                return event
+            }
+
+            switch action {
+            case let .quickPaste(index):
+                guard index < self.store.items.count else { return event }
+                let pasteId = self.store.items[index].id
+                self.handlePasteSelection(pasteId: pasteId, mode: .default)
+                return nil
+            case .selectNext:
+                self.store.moveSelection(delta: 1)
+                return nil
+            case .selectPrev:
+                self.store.moveSelection(delta: -1)
+                return nil
+            case .openDetail:
+                guard let selected = self.store.selectedCard else { return event }
+                self.store.openDetail(pasteId: selected.id)
+                return nil
+            case .deleteSelected:
+                guard let selected = self.store.selectedCard else { return event }
+                self.store.deletePaste(pasteId: selected.id)
+                return nil
+            }
+        }
+
+        // Translate pure vertical mouse-wheel events over horizontal-only scroll views (the card
+        // strip and tag bar) into horizontal scrolling, matching Kotlin SidePasteboardContentView
+        // while preserving native trackpad horizontal gestures.
+        localScrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self,
+                  self.panel.isVisible,
+                  self.panel.attachedSheet == nil,
+                  event.window === self.panel,
+                  event.scrollingDeltaX == 0,
+                  event.scrollingDeltaY != 0,
+                  let contentView = self.panel.contentView,
+                  let hitView = contentView.hitTest(event.locationInWindow),
+                  let scrollView = Self.enclosingHorizontalScrollView(for: hitView),
+                  let documentView = scrollView.documentView
+            else {
+                return event
+            }
+
+            let clipView = scrollView.contentView
+            let maxX = max(0, documentView.bounds.width - clipView.bounds.width)
+            guard maxX > 0 else { return event }
+
+            let deltaX = event.hasPreciseScrollingDeltas
+                ? -event.scrollingDeltaY
+                : -event.scrollingDeltaY * 40.0
+            let nextX = min(max(0, clipView.bounds.origin.x + deltaX), maxX)
+            clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
+            scrollView.reflectScrolledClipView(clipView)
+            return nil
+        }
+    }
+
+    private static func enclosingHorizontalScrollView(for view: NSView) -> NSScrollView? {
+        var cursor: NSView? = view
+        while let current = cursor {
+            if let scrollView = current as? NSScrollView,
+               let doc = scrollView.documentView
+            {
+                let clip = scrollView.contentView.bounds
+                let hasHorizontalOverflow = doc.bounds.width > clip.width + 1
+                let hasVerticalOverflow = doc.bounds.height > clip.height + 1
+                if hasHorizontalOverflow && !hasVerticalOverflow {
+                    return scrollView
+                }
+            }
+            cursor = current.superview
+        }
+        return nil
+    }
+
+    private func removeLocalKeyMonitors() {
+        if let monitor = localKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            localKeyMonitor = nil
+        }
+        if let monitor = localFlagsMonitor {
+            NSEvent.removeMonitor(monitor)
+            localFlagsMonitor = nil
+        }
+        if let monitor = localScrollMonitor {
+            NSEvent.removeMonitor(monitor)
+            localScrollMonitor = nil
+        }
+    }
+
     private func installOutsideClickMonitor() {
         removeOutsideClickMonitor()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.panel.isVisible else { return }
+                guard let self, self.panel.isVisible, self.panel.attachedSheet == nil else { return }
                 let clickLocation = NSEvent.mouseLocation
                 if !self.panel.frame.contains(clickLocation) {
                     self.hidePanel(restoreFocus: false)

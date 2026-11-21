@@ -453,6 +453,7 @@ public sealed class HistoryStore : IDisposable
             SearchText: searchText,
             KindFilter: Array.Empty<PasteKind>(),
             LocalOnly: null,
+            TagId: null,
             Limit: _pageLimit,
             After: after);
 

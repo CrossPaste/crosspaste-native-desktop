@@ -64,6 +64,7 @@ public sealed class FfiSmokeTests
                     SearchText: string.Empty,
                     KindFilter: Array.Empty<PasteKind>(),
                     LocalOnly: null,
+                    TagId: null,
                     Limit: 20,
                     After: null));
                 Assert.Equal(1UL, page.QueryGeneration);
@@ -75,6 +76,7 @@ public sealed class FfiSmokeTests
                         SearchText: string.Empty,
                         KindFilter: Array.Empty<PasteKind>(),
                         LocalOnly: null,
+                        TagId: null,
                         Limit: 20,
                         After: null),
                     listener);
@@ -89,6 +91,7 @@ public sealed class FfiSmokeTests
                         SearchText: "crosspaste",
                         KindFilter: Array.Empty<PasteKind>(),
                         LocalOnly: null,
+                        TagId: null,
                         Limit: 20,
                         After: null));
 

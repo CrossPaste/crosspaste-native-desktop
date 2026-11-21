@@ -91,6 +91,8 @@ private struct TailRefreshRequest: Sendable {
     let generation: UInt64
     let revision: UInt64
     let searchText: String
+    let kindFilter: [PasteKind]
+    let tagId: Int64?
     let subscriptionEpoch: UInt64
 }
 
@@ -172,8 +174,9 @@ private final class TailRefreshExecutor: @unchecked Sendable {
                 let query = HistoryQuery(
                     generation: work.request.generation,
                     searchText: work.request.searchText,
-                    kindFilter: [],
+                    kindFilter: work.request.kindFilter,
                     localOnly: nil,
+                    tagId: work.request.tagId,
                     limit: max(1, limit),
                     after: currentCursor
                 )
@@ -207,12 +210,29 @@ private final class TailRefreshExecutor: @unchecked Sendable {
     }
 }
 
+/// Load state of the tag memberships for a single paste card's context menu.
+public enum PasteTagsLoadState: Equatable, Sendable {
+    case loading
+    case loaded(Set<Int64>)
+    case failed
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
     public nonisolated static let defaultPageSize: UInt32 = 50
 
     @Published public var searchText: String = ""
+    @Published public private(set) var selectedKind: PasteKind?
+    @Published public private(set) var selectedTagId: Int64?
+    @Published public private(set) var tags: [PasteTagViewModel] = []
+    @Published public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
+    @Published public private(set) var failedPasteTagLoads: Set<Int64> = []
+    @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
+    @Published public var activeDetail: PasteDetailViewModel?
+    @Published public private(set) var isLoadingDetail: Bool = false
+    @Published public var showTop9Badges: Bool = false
+    @Published public private(set) var searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight
     @Published public private(set) var items: [PasteCardViewModel] = []
     @Published public private(set) var selectedPasteId: Int64?
     @Published public private(set) var hasMore: Bool = false
@@ -233,10 +253,19 @@ public final class HistoryStore: ObservableObject {
 
     private let pageSize: UInt32
     /// Dedicated fast control queue for `subscribeHistory` and `setQuery` so search/reopen never
-    /// blocks behind multi-page tail refreshes or pagination reads.
+    /// blocks behind multi-page tail refreshes, detail reads, or tag/paste mutations.
     private let controlQueue = DispatchQueue(label: "com.crosspaste.macos.history-control", qos: .userInitiated)
     /// Dedicated queue for user-initiated `loadMoreIfNeeded` page reads.
     private let loadMoreQueue = DispatchQueue(label: "com.crosspaste.macos.history-load-more", qos: .userInitiated)
+    /// Concurrent queue for on-demand detail reads and paste actions so slow reads never
+    /// stall search or re-subscription.
+    private let actionQueue = DispatchQueue(
+        label: "com.crosspaste.macos.history-actions",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    /// Serial queue for tag list reads and mutations so tag snapshots always publish in order.
+    private let tagQueue = DispatchQueue(label: "com.crosspaste.macos.history-tags", qos: .userInitiated)
     private let tailRefreshExecutor = TailRefreshExecutor()
 
     private var host: AppHostProtocol?
@@ -248,6 +277,14 @@ public final class HistoryStore: ObservableObject {
     private var isRefreshingTail: Bool = false
     private var pendingLoadMore: Bool = false
     private var tailRefreshRetryRequest: TailRefreshRequest?
+    private var relativeTimeTimer: Timer?
+    private var detailRequestToken: UInt64 = 0
+    private var pendingDetailPasteId: Int64?
+    private var tagListVersion: UInt64 = 0
+    private var lastAppliedTagVersion: UInt64 = 0
+    private var committedTagToggleVersion: UInt64 = 0
+    private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
+    private var inFlightPasteTagLoads: Set<Int64> = []
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -272,7 +309,9 @@ public final class HistoryStore: ObservableObject {
         deactivateSubscription()
 
         self.host = host
+        self.searchWindowHeight = CGFloat(host.searchWindowHeight())
         isSubscribed = true
+        showTop9Badges = false
         bannerMessage = nil
         extraPagesItems = []
         nextCursor = nil
@@ -280,6 +319,9 @@ public final class HistoryStore: ObservableObject {
         isRefreshingTail = false
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
+        lastAppliedTagVersion = 0
+        startRelativeTimeTimer()
+        refreshTags()
 
         currentGeneration &+= 1
         let generation = currentGeneration
@@ -331,10 +373,17 @@ public final class HistoryStore: ObservableObject {
     public func deactivateSubscription() {
         subscriptionEpoch &+= 1
         isSubscribed = false
+        showTop9Badges = false
+        closeDetail()
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
+        lastAppliedTagVersion = 0
+        pasteTagIdsByPasteId = [:]
+        failedPasteTagLoads = []
+        inFlightPasteTagLoads = []
+        stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
         listenerBridge = nil
@@ -350,6 +399,424 @@ public final class HistoryStore: ObservableObject {
 
     public func clearSearch() {
         updateSearchText("")
+    }
+
+    public func selectKind(_ kind: PasteKind?) {
+        guard kind != selectedKind else { return }
+        selectedKind = kind
+        submitCurrentQuery()
+    }
+
+    public func toggleTagFilter(_ tagId: Int64) {
+        selectedTagId = (selectedTagId == tagId) ? nil : tagId
+        submitCurrentQuery()
+    }
+
+    public func clearFilters() {
+        let changed = !searchText.isEmpty || selectedKind != nil || selectedTagId != nil
+        searchText = ""
+        selectedKind = nil
+        selectedTagId = nil
+        if changed {
+            submitCurrentQuery()
+        }
+    }
+
+    public func refreshTags() {
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            guard let fetched = try? host.listTags() else { return }
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.isSubscribed,
+                      self.subscriptionEpoch == epoch,
+                      version >= self.lastAppliedTagVersion
+                else {
+                    return
+                }
+                self.lastAppliedTagVersion = version
+                self.applyTags(fetched)
+            }
+        }
+    }
+
+    public func createTag(name: String, color: Int64) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSubscribed, !trimmed.isEmpty, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            do {
+                _ = try host.createTag(name: trimmed, color: color)
+                let fetched = try host.listTags()
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          version >= self.lastAppliedTagVersion
+                    else {
+                        return
+                    }
+                    self.lastAppliedTagVersion = version
+                    self.applyTags(fetched)
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func renameTag(tagId: Int64, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSubscribed, !trimmed.isEmpty, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            do {
+                try host.renameTag(tagId: tagId, name: trimmed)
+                let fetched = try host.listTags()
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          version >= self.lastAppliedTagVersion
+                    else {
+                        return
+                    }
+                    self.lastAppliedTagVersion = version
+                    self.applyTags(fetched)
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func deleteTag(tagId: Int64) {
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            do {
+                try host.deleteTag(tagId: tagId)
+                let fetched = try host.listTags()
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          version >= self.lastAppliedTagVersion
+                    else {
+                        return
+                    }
+                    self.lastAppliedTagVersion = version
+                    self.applyTags(fetched)
+                    self.latestCommittedPasteTags = self.latestCommittedPasteTags.mapValues { entry in
+                        (entry.version, entry.tagIds.filter { $0 != tagId })
+                    }
+                    self.pasteTagIdsByPasteId = self.pasteTagIdsByPasteId.mapValues { ids in
+                        var updated = ids
+                        updated.remove(tagId)
+                        return updated
+                    }
+                    if let detail = self.activeDetail, detail.tagIds.contains(tagId) {
+                        self.openDetail(pasteId: detail.id)
+                    }
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func applyTags(_ fetched: [PasteTagViewModel]) {
+        tags = fetched
+        if let activeTag = selectedTagId, !fetched.contains(where: { $0.id == activeTag }) {
+            selectedTagId = nil
+            submitCurrentQuery()
+        }
+    }
+
+    public func linkedTagIds(for pasteId: Int64) -> Set<Int64>? {
+        pasteTagIdsByPasteId[pasteId]
+    }
+
+    public func pasteTagsState(for pasteId: Int64) -> PasteTagsLoadState {
+        if let ids = pasteTagIdsByPasteId[pasteId] {
+            return .loaded(ids)
+        }
+        if failedPasteTagLoads.contains(pasteId) {
+            return .failed
+        }
+        return .loading
+    }
+
+    public func loadPasteTagsIfNeeded(pasteId: Int64, forceRetry: Bool = false) {
+        guard isSubscribed, let host else { return }
+        if forceRetry {
+            failedPasteTagLoads.remove(pasteId)
+        } else if failedPasteTagLoads.contains(pasteId) {
+            return
+        }
+        guard pasteTagIdsByPasteId[pasteId] == nil,
+              inFlightPasteTagLoads.insert(pasteId).inserted
+        else {
+            return
+        }
+        let epoch = subscriptionEpoch
+        let startTagVersion = committedTagToggleVersion
+        tagQueue.async { [weak self] in
+            let result: Result<[Int64], Error> = Result { try host.getPasteTags(pasteId: pasteId) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.subscriptionEpoch == epoch {
+                    self.inFlightPasteTagLoads.remove(pasteId)
+                }
+                guard self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                if let committed = self.latestCommittedPasteTags[pasteId],
+                   committed.version > startTagVersion
+                {
+                    self.failedPasteTagLoads.remove(pasteId)
+                    self.pasteTagIdsByPasteId[pasteId] = Set(committed.tagIds)
+                } else {
+                    switch result {
+                    case .success(let fetched):
+                        self.failedPasteTagLoads.remove(pasteId)
+                        self.pasteTagIdsByPasteId[pasteId] = Set(fetched)
+                    case .failure:
+                        self.failedPasteTagLoads.insert(pasteId)
+                    }
+                }
+            }
+        }
+    }
+
+    public func togglePasteTag(pasteId: Int64, tagId: Int64) {
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        tagQueue.async { [weak self] in
+            do {
+                let updatedTagIds = try host.togglePasteTag(pasteId: pasteId, tagId: tagId)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    // Always record the committed tag set even if the panel closed and reopened
+                    // while the write was in flight so reopened previews never stay stale.
+                    self.committedTagToggleVersion &+= 1
+                    self.latestCommittedPasteTags[pasteId] = (self.committedTagToggleVersion, updatedTagIds)
+                    if self.isSubscribed {
+                        self.failedPasteTagLoads.remove(pasteId)
+                        self.pasteTagIdsByPasteId[pasteId] = Set(updatedTagIds)
+                        if var detail = self.activeDetail, detail.id == pasteId {
+                            detail.tagIds = updatedTagIds
+                            self.activeDetail = detail
+                        }
+                    }
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func deletePaste(pasteId: Int64) {
+        guard let host else { return }
+        latestCommittedPasteTags.removeValue(forKey: pasteId)
+        pasteTagIdsByPasteId.removeValue(forKey: pasteId)
+        failedPasteTagLoads.remove(pasteId)
+        inFlightPasteTagLoads.remove(pasteId)
+        if activeDetail?.id == pasteId || pendingDetailPasteId == pasteId {
+            closeDetail()
+        }
+        actionQueue.async { [weak self] in
+            do {
+                try host.deletePaste(pasteId: pasteId)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.activeDetail?.id == pasteId || self.pendingDetailPasteId == pasteId {
+                        self.closeDetail()
+                    }
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func copyPaste(pasteId: Int64, mode: PasteWriteMode = .default) {
+        guard let host else { return }
+        actionQueue.async { [weak self] in
+            do {
+                _ = try host.copyPaste(pasteId: pasteId, mode: mode, updateCreateTime: false)
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = "Copied to clipboard"
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func openDetail(pasteId: Int64) {
+        guard isSubscribed, let host else { return }
+        detailRequestToken &+= 1
+        let token = detailRequestToken
+        let epoch = subscriptionEpoch
+        let startTagVersion = committedTagToggleVersion
+        pendingDetailPasteId = pasteId
+        isLoadingDetail = true
+        actionQueue.async { [weak self] in
+            do {
+                var detail = try host.getPasteDetail(pasteId: pasteId)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
+                    if let committed = self.latestCommittedPasteTags[pasteId],
+                       committed.version > startTagVersion
+                    {
+                        detail.tagIds = committed.tagIds
+                    }
+                    self.pendingDetailPasteId = nil
+                    self.isLoadingDetail = false
+                    self.failedPasteTagLoads.remove(pasteId)
+                    self.pasteTagIdsByPasteId[pasteId] = Set(detail.tagIds)
+                    self.activeDetail = detail
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
+                    self.pendingDetailPasteId = nil
+                    self.isLoadingDetail = false
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == token
+                    else {
+                        return
+                    }
+                    self.pendingDetailPasteId = nil
+                    self.isLoadingDetail = false
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func closeDetail() {
+        detailRequestToken &+= 1
+        pendingDetailPasteId = nil
+        isLoadingDetail = false
+        activeDetail = nil
+    }
+
+    /// Refreshes relative time labels for all currently loaded items without republishing history.
+    public func refreshRelativeTimes() {
+        guard !items.isEmpty else {
+            relativeTimeLabels = [:]
+            return
+        }
+        let timestamps = items.map(\.createdAtMs)
+        let labels: [RelativeTime]
+        if let host {
+            labels = host.formatRelativeTimes(timestampsMs: timestamps)
+        } else {
+            let now = Date()
+            labels = timestamps.map { ts in
+                RelativeTime(
+                    value: nil,
+                    unit: .now,
+                    label: ColorFormatting.formatTimestamp(ms: ts, now: now)
+                )
+            }
+        }
+        var map: [Int64: String] = [:]
+        map.reserveCapacity(items.count)
+        for (item, rt) in zip(items, labels) {
+            map[item.id] = rt.label
+        }
+        relativeTimeLabels = map
+    }
+
+    public func relativeTimeLabel(for pasteId: Int64) -> String {
+        relativeTimeLabels[pasteId] ?? ""
+    }
+
+    private func startRelativeTimeTimer() {
+        stopRelativeTimeTimer()
+        let timer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshRelativeTimes()
+            }
+        }
+        relativeTimeTimer = timer
+    }
+
+    private func stopRelativeTimeTimer() {
+        relativeTimeTimer?.invalidate()
+        relativeTimeTimer = nil
     }
 
     public func submitCurrentQuery() {
@@ -438,6 +905,8 @@ public final class HistoryStore: ObservableObject {
                     generation: currentGeneration,
                     revision: snapshot.revision,
                     searchText: searchText,
+                    kindFilter: selectedKind.map { [$0] } ?? [],
+                    tagId: selectedTagId,
                     subscriptionEpoch: subscriptionEpoch
                 )
                 startTailRefresh(request: request, host: host)
@@ -621,6 +1090,7 @@ public final class HistoryStore: ObservableObject {
     }
 
     private func reconcileSelection() {
+        refreshRelativeTimes()
         guard !items.isEmpty else {
             selectedPasteId = nil
             return
@@ -635,8 +1105,9 @@ public final class HistoryStore: ObservableObject {
         HistoryQuery(
             generation: generation,
             searchText: searchText,
-            kindFilter: [],
+            kindFilter: selectedKind.map { [$0] } ?? [],
             localOnly: nil,
+            tagId: selectedTagId,
             limit: pageSize,
             after: after
         )

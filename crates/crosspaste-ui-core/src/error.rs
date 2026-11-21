@@ -15,6 +15,10 @@ pub enum UiError {
     Database(String),
     /// Requested paste row does not exist or has been deleted.
     PasteNotFound { paste_id: i64 },
+    /// Requested tag row does not exist.
+    TagNotFound { tag_id: i64 },
+    /// Caller supplied an invalid argument (for example, a blank tag name).
+    InvalidInput(String),
     /// No system clipboard adapter is available on this platform/session.
     PasteboardUnavailable,
     /// Writing the selected paste to the system clipboard failed.
@@ -37,6 +41,8 @@ impl fmt::Display for UiError {
             Self::HostStopped => write!(f, "CrossPaste host is stopped"),
             Self::Database(msg) => write!(f, "database error: {msg}"),
             Self::PasteNotFound { paste_id } => write!(f, "paste {paste_id} was not found"),
+            Self::TagNotFound { tag_id } => write!(f, "tag {tag_id} was not found"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
             Self::PasteboardUnavailable => write!(f, "system clipboard is unavailable"),
             Self::ClipboardWriteFailed(msg) => {
                 write!(f, "failed to write paste to clipboard: {msg}")
