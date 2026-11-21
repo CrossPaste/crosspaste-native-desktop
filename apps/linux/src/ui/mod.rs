@@ -5,6 +5,7 @@
 //! [`LatestValueMailbox`], decodes bounded thumbnails off the GTK thread, and keeps all Rust host
 //! startup/shutdown/paste work off the UI thread.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -23,7 +24,9 @@ use gtk4::prelude::*;
 use tracing::{info, warn};
 
 use crate::color::ArgbColor;
-use crate::history_store::{HistoryHost, HistoryStore, LoadMoreAction};
+use crate::history_store::{
+    HistoryHost, HistoryStore, LoadMoreAction, TailRefreshResult, execute_tail_refresh,
+};
 use crate::launch::LaunchOptions;
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
 use crate::paste_action::{PasteActionController, PasteDispatchResult};
@@ -89,6 +92,11 @@ enum UiEvent {
         request_id: u64,
         generation: u64,
         result: Result<HistorySnapshot, UiError>,
+    },
+    TailRefreshed {
+        request_id: u64,
+        generation: u64,
+        result: Result<TailRefreshResult, UiError>,
     },
     PasteFinished(PasteDispatchResult),
     ThumbnailDecoded {
@@ -624,6 +632,19 @@ impl ShellController {
                         self.render_history();
                     }
                 }
+                UiEvent::TailRefreshed {
+                    request_id,
+                    generation,
+                    result,
+                } => {
+                    let changed = self
+                        .store
+                        .borrow_mut()
+                        .apply_tail_refresh(request_id, result, generation);
+                    if changed {
+                        self.render_history();
+                    }
+                }
                 UiEvent::PasteFinished(result) => self.handle_paste_result(result),
                 UiEvent::ThumbnailDecoded { path, decoded } => {
                     self.handle_thumbnail_decoded(path, decoded);
@@ -633,7 +654,28 @@ impl ShellController {
     }
 
     fn drain_history_mailbox(&self) {
-        let changed = self.store.borrow_mut().drain_mailbox();
+        let (changed, tail_refresh) = {
+            let mut store = self.store.borrow_mut();
+            let changed = store.drain_mailbox();
+            let tail_refresh = store.take_tail_refresh_request();
+            (changed, tail_refresh)
+        };
+        if let Some(req) = tail_refresh
+            && let Some(host) = self.lifecycle.active_host()
+        {
+            let events = self.events.clone();
+            std::thread::Builder::new()
+                .name("crosspaste-tail-refresh".into())
+                .spawn(move || {
+                    let result = execute_tail_refresh(host.as_ref(), &req);
+                    events.post(UiEvent::TailRefreshed {
+                        request_id: req.request_id,
+                        generation: req.generation,
+                        result,
+                    });
+                })
+                .expect("failed to spawn CrossPaste tail-refresh thread");
+        }
         if changed {
             self.render_history();
         }
@@ -1053,7 +1095,8 @@ impl ShellController {
         top_line.append(&badge);
 
         if let Some(title) = card.title.as_deref() {
-            let title_lbl = gtk4::Label::new(Some(title));
+            let safe_title = sanitize_for_gtk_label(title);
+            let title_lbl = gtk4::Label::new(Some(safe_title.as_ref()));
             title_lbl.add_css_class("cp-card-title");
             title_lbl.set_xalign(0.0);
             title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -1076,7 +1119,8 @@ impl ShellController {
             card.preview.clone()
         };
 
-        let preview_lbl = gtk4::Label::new(Some(&body_text));
+        let safe_body = sanitize_for_gtk_label(&body_text);
+        let preview_lbl = gtk4::Label::new(Some(safe_body.as_ref()));
         preview_lbl.set_xalign(0.0);
         preview_lbl.set_wrap(true);
         preview_lbl.set_lines(2);
@@ -1086,7 +1130,7 @@ impl ShellController {
         // Metadata line.
         let mut meta_parts = Vec::new();
         if let Some(source) = card.source_app.as_deref() {
-            meta_parts.push(source.to_owned());
+            meta_parts.push(sanitize_for_gtk_label(source).into_owned());
         }
         if let Some(count) = card.file_count
             && count > 0
@@ -1120,6 +1164,16 @@ impl ShellController {
     }
 }
 
+/// Replaces embedded NUL bytes with U+FFFD before passing strings to GLib/GTK C APIs,
+/// preventing debug panics and C-string truncation while leaving stored clipboard payloads intact.
+pub fn sanitize_for_gtk_label(text: &str) -> Cow<'_, str> {
+    if text.contains('\0') {
+        Cow::Owned(text.replace('\0', "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn kind_label(kind: PasteKind) -> &'static str {
     match kind {
         PasteKind::Text => "Text",
@@ -1130,5 +1184,20 @@ fn kind_label(kind: PasteKind) -> &'static str {
         PasteKind::File => "File",
         PasteKind::Color => "Color",
         PasteKind::Unknown => "Item",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_for_gtk_label_replaces_embedded_nuls_and_borrows_clean_text() {
+        let clean = sanitize_for_gtk_label("hello world");
+        assert!(matches!(clean, Cow::Borrowed("hello world")));
+
+        let with_nul = sanitize_for_gtk_label("abc\0def\0");
+        assert_eq!(with_nul.as_ref(), "abc\u{FFFD}def\u{FFFD}");
+        assert!(!with_nul.contains('\0'));
     }
 }
