@@ -3,10 +3,11 @@
 //! Avoids decoding full image bitmaps when populating on-demand paste detail metadata.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_HEADER_READ_BYTES: usize = 64 * 1024;
+const MAX_TIFF_IFD_ENTRIES: usize = 1024;
 
 /// Reads pixel `(width, height)` from an image file header without decoding the full bitmap.
 pub fn read_image_size(path: &Path) -> Option<(u32, u32)> {
@@ -16,7 +17,7 @@ pub fn read_image_size(path: &Path) -> Option<(u32, u32)> {
         .take(MAX_HEADER_READ_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
-    parse_image_size(&buf)
+    parse_image_size(&buf).or_else(|| read_tiff_size_from_file(&mut file, &buf))
 }
 
 pub(crate) fn parse_image_size(data: &[u8]) -> Option<(u32, u32)> {
@@ -87,6 +88,37 @@ fn parse_webp(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn parse_tiff(data: &[u8]) -> Option<(u32, u32)> {
+    let (little_endian, ifd_offset) = parse_tiff_header(data)?;
+    let ifd_offset = usize::try_from(ifd_offset).ok()?;
+    let ifd_slice = data.get(ifd_offset..)?;
+    parse_tiff_ifd(ifd_slice, little_endian)
+}
+
+/// Seeks directly to IFD0 when a TIFF stores pixel data before its directory (for example,
+/// Apple ImageIO uncompressed TIFFs whose IFD sits past the initial 64 KiB header read).
+fn read_tiff_size_from_file(file: &mut File, header: &[u8]) -> Option<(u32, u32)> {
+    let (little_endian, ifd_offset) = parse_tiff_header(header)?;
+    let file_len = file.metadata().ok()?.len();
+    if u64::from(ifd_offset) + 2 > file_len {
+        return None;
+    }
+    file.seek(SeekFrom::Start(u64::from(ifd_offset))).ok()?;
+    let mut count_bytes = [0u8; 2];
+    file.read_exact(&mut count_bytes).ok()?;
+    let raw_count = if little_endian {
+        u16::from_le_bytes(count_bytes)
+    } else {
+        u16::from_be_bytes(count_bytes)
+    };
+    let entry_count = usize::from(raw_count).min(MAX_TIFF_IFD_ENTRIES);
+    let entries_len = entry_count.checked_mul(12)?;
+    let mut ifd_buf = vec![0u8; 2 + entries_len];
+    ifd_buf[0..2].copy_from_slice(&count_bytes);
+    file.read_exact(&mut ifd_buf[2..]).ok()?;
+    parse_tiff_ifd(&ifd_buf, little_endian)
+}
+
+fn parse_tiff_header(data: &[u8]) -> Option<(bool, u32)> {
     if data.len() < 8 {
         return None;
     }
@@ -95,8 +127,25 @@ fn parse_tiff(data: &[u8]) -> Option<(u32, u32)> {
         b"MM" => false,
         _ => return None,
     };
+    let magic = if little_endian {
+        u16::from_le_bytes([data[2], data[3]])
+    } else {
+        u16::from_be_bytes([data[2], data[3]])
+    };
+    if magic != 42 {
+        return None;
+    }
+    let ifd_offset = if little_endian {
+        u32::from_le_bytes([data[4], data[5], data[6], data[7]])
+    } else {
+        u32::from_be_bytes([data[4], data[5], data[6], data[7]])
+    };
+    Some((little_endian, ifd_offset))
+}
+
+fn parse_tiff_ifd(ifd: &[u8], little_endian: bool) -> Option<(u32, u32)> {
     let read_u16 = |offset: usize| -> Option<u16> {
-        let bytes: [u8; 2] = data.get(offset..offset + 2)?.try_into().ok()?;
+        let bytes: [u8; 2] = ifd.get(offset..offset + 2)?.try_into().ok()?;
         Some(if little_endian {
             u16::from_le_bytes(bytes)
         } else {
@@ -104,7 +153,7 @@ fn parse_tiff(data: &[u8]) -> Option<(u32, u32)> {
         })
     };
     let read_u32 = |offset: usize| -> Option<u32> {
-        let bytes: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
+        let bytes: [u8; 4] = ifd.get(offset..offset + 4)?.try_into().ok()?;
         Some(if little_endian {
             u32::from_le_bytes(bytes)
         } else {
@@ -112,19 +161,13 @@ fn parse_tiff(data: &[u8]) -> Option<(u32, u32)> {
         })
     };
 
-    if read_u16(2)? != 42 {
-        return None;
-    }
-    let ifd_offset = usize::try_from(read_u32(4)?).ok()?;
-    let entry_count = usize::from(read_u16(ifd_offset)?);
+    let entry_count = usize::from(read_u16(0)?).min(MAX_TIFF_IFD_ENTRIES);
     let mut width = None;
     let mut height = None;
 
     for idx in 0..entry_count {
-        let entry_offset = ifd_offset
-            .checked_add(2)?
-            .checked_add(idx.checked_mul(12)?)?;
-        if entry_offset + 12 > data.len() {
+        let entry_offset = 2usize.checked_add(idx.checked_mul(12)?)?;
+        if entry_offset + 12 > ifd.len() {
             break;
         }
         let tag = read_u16(entry_offset)?;
@@ -281,5 +324,31 @@ mod tests {
         be.extend_from_slice(&480u16.to_be_bytes());
         be.extend_from_slice(&0u16.to_be_bytes());
         assert_eq!(parse_image_size(&be), Some((640, 480)));
+    }
+
+    #[test]
+    fn reads_tiff_with_ifd_past_64kib_header_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tail_ifd.tiff");
+        let ifd_offset: u32 = 131_072; // 128 KiB, well past MAX_HEADER_READ_BYTES
+        let mut bytes = Vec::with_capacity(ifd_offset as usize + 64);
+        bytes.extend_from_slice(b"II");
+        bytes.extend_from_slice(&42u16.to_le_bytes());
+        bytes.extend_from_slice(&ifd_offset.to_le_bytes());
+        bytes.resize(ifd_offset as usize, 0);
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        // Tag 256 (ImageWidth) = 640
+        bytes.extend_from_slice(&256u16.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&640u32.to_le_bytes());
+        // Tag 257 (ImageLength) = 640
+        bytes.extend_from_slice(&257u16.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&640u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        assert_eq!(read_image_size(&path), Some((640, 640)));
     }
 }

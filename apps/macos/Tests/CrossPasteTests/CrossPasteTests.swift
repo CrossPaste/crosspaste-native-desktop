@@ -140,6 +140,8 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     var tagsValue: [PasteTagViewModel] = []
     var listTagsHandler: (@Sendable () throws -> [PasteTagViewModel])?
+    var createTagHandler: (@Sendable (String, Int64) throws -> PasteTagViewModel)?
+    var togglePasteTagHandler: (@Sendable (Int64, Int64) throws -> [Int64])?
     var deletedPasteIds: [Int64] = []
     var detailHandler: (@Sendable (Int64) throws -> PasteDetailViewModel)?
     var searchWindowHeightValue: UInt32 = 332
@@ -190,6 +192,9 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        if let handler = createTagHandler {
+            return try handler(name, color)
+        }
         lock.lock()
         defer { lock.unlock() }
         let nextId = Int64(tagsValue.count + 1)
@@ -217,7 +222,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
 
-    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [tagId] }
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] {
+        if let handler = togglePasteTagHandler {
+            return try handler(pasteId, tagId)
+        }
+        return [tagId]
+    }
 
     func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] {
         timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
@@ -1435,5 +1445,64 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(host.deletedPasteIds, [42])
         XCTAssertNil(store.activeDetail)
         XCTAssertFalse(store.isLoadingDetail)
+    }
+
+    @MainActor
+    func testFailedTagCreateDoesNotDropEarlierSuccessfulTagRefresh() async throws {
+        let host = FakeAppHost()
+        let existing = PasteTagViewModel(id: 7, name: "Work", color: 0xFF3B_82F6, sortOrder: 1)
+        host.tagsValue = [existing]
+
+        let refreshEntered = DispatchSemaphore(value: 0)
+        let releaseRefresh = DispatchSemaphore(value: 0)
+        host.listTagsHandler = {
+            refreshEntered.signal()
+            _ = releaseRefresh.wait(timeout: .now() + .seconds(2))
+            return [existing]
+        }
+        host.createTagHandler = { _, _ in
+            throw CrossPasteError.Database(message: "simulated failure")
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        XCTAssertEqual(refreshEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Enqueue a failing createTag while initial refreshTags is still in flight.
+        store.createTag(name: "Broken", color: 0)
+        releaseRefresh.signal()
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(store.tags.map(\.id), [7])
+    }
+
+    @MainActor
+    func testRapidPasteTagTogglesExecuteInOrderOnDetail() async throws {
+        let host = FakeAppHost()
+        let linked = LockedBox<[Int64]>([])
+        host.togglePasteTagHandler = { _, tagId in
+            linked.withLock { ids in
+                if let idx = ids.firstIndex(of: tagId) {
+                    ids.remove(at: idx)
+                } else {
+                    ids.append(tagId)
+                }
+                return ids
+            }
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.openDetail(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.activeDetail?.id, 42)
+
+        store.togglePasteTag(pasteId: 42, tagId: 1)
+        store.togglePasteTag(pasteId: 42, tagId: 2)
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertEqual(store.activeDetail?.tagIds, [1, 2])
     }
 }

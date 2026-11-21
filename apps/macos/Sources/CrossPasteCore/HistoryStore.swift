@@ -272,6 +272,7 @@ public final class HistoryStore: ObservableObject {
     private var detailRequestToken: UInt64 = 0
     private var pendingDetailPasteId: Int64?
     private var tagListVersion: UInt64 = 0
+    private var lastAppliedTagVersion: UInt64 = 0
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -306,6 +307,7 @@ public final class HistoryStore: ObservableObject {
         isRefreshingTail = false
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
+        lastAppliedTagVersion = 0
         startRelativeTimeTimer()
         refreshTags()
 
@@ -365,6 +367,7 @@ public final class HistoryStore: ObservableObject {
         isRefreshingTail = false
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
+        lastAppliedTagVersion = 0
         stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
@@ -415,10 +418,11 @@ public final class HistoryStore: ObservableObject {
                 guard let self,
                       self.isSubscribed,
                       self.subscriptionEpoch == epoch,
-                      self.tagListVersion == version
+                      version >= self.lastAppliedTagVersion
                 else {
                     return
                 }
+                self.lastAppliedTagVersion = version
                 self.applyTags(fetched)
             }
         }
@@ -438,10 +442,11 @@ public final class HistoryStore: ObservableObject {
                     guard let self,
                           self.isSubscribed,
                           self.subscriptionEpoch == epoch,
-                          self.tagListVersion == version
+                          version >= self.lastAppliedTagVersion
                     else {
                         return
                     }
+                    self.lastAppliedTagVersion = version
                     self.applyTags(fetched)
                 }
             } catch let error as CrossPasteError {
@@ -472,10 +477,11 @@ public final class HistoryStore: ObservableObject {
                     guard let self,
                           self.isSubscribed,
                           self.subscriptionEpoch == epoch,
-                          self.tagListVersion == version
+                          version >= self.lastAppliedTagVersion
                     else {
                         return
                     }
+                    self.lastAppliedTagVersion = version
                     self.applyTags(fetched)
                 }
             } catch let error as CrossPasteError {
@@ -505,10 +511,11 @@ public final class HistoryStore: ObservableObject {
                     guard let self,
                           self.isSubscribed,
                           self.subscriptionEpoch == epoch,
-                          self.tagListVersion == version
+                          version >= self.lastAppliedTagVersion
                     else {
                         return
                     }
+                    self.lastAppliedTagVersion = version
                     self.applyTags(fetched)
                     if let detail = self.activeDetail, detail.tagIds.contains(tagId) {
                         self.openDetail(pasteId: detail.id)
@@ -537,24 +544,34 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func togglePasteTag(pasteId: Int64, tagId: Int64) {
-        guard let host else { return }
-        actionQueue.async { [weak self] in
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        let detailToken = detailRequestToken
+        tagQueue.async { [weak self] in
             do {
                 let updatedTagIds = try host.togglePasteTag(pasteId: pasteId, tagId: tagId)
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if var detail = self.activeDetail, detail.id == pasteId {
-                        detail.tagIds = updatedTagIds
-                        self.activeDetail = detail
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.detailRequestToken == detailToken,
+                          var detail = self.activeDetail,
+                          detail.id == pasteId
+                    else {
+                        return
                     }
+                    detail.tagIds = updatedTagIds
+                    self.activeDetail = detail
                 }
             } catch let error as CrossPasteError {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
                 }
             } catch {
                 Task { @MainActor [weak self] in
-                    self?.bannerMessage = error.localizedDescription
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
                 }
             }
         }
