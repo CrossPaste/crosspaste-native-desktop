@@ -361,6 +361,7 @@ public struct HistoryPanelView: View {
                                     showTop9: store.showTop9Badges,
                                     relativeTime: store.relativeTimeLabel(for: card.id),
                                     tags: store.tags,
+                                    linkedTagIds: store.linkedTagIds(for: card.id),
                                     onSelect: {
                                         store.select(pasteId: card.id)
                                     },
@@ -385,8 +386,14 @@ public struct HistoryPanelView: View {
                                 )
                                 .id(card.id)
                                 .onAppear {
+                                    store.loadPasteTagsIfNeeded(pasteId: card.id)
                                     if index >= max(0, store.items.count - 5) {
                                         store.loadMoreIfNeeded()
+                                    }
+                                }
+                                .onChange(of: store.isSubscribed) { _, isSubscribed in
+                                    if isSubscribed {
+                                        store.loadPasteTagsIfNeeded(pasteId: card.id)
                                     }
                                 }
                             }

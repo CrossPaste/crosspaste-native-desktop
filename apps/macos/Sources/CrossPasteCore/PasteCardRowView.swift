@@ -12,6 +12,7 @@ public struct PasteCardRowView: View {
     public let showTop9: Bool
     public let relativeTime: String
     public let tags: [PasteTagViewModel]
+    public let linkedTagIds: Set<Int64>
     public let onSelect: () -> Void
     public let onDoubleTap: () -> Void
     public let onCopy: () -> Void
@@ -31,6 +32,7 @@ public struct PasteCardRowView: View {
         showTop9: Bool,
         relativeTime: String,
         tags: [PasteTagViewModel],
+        linkedTagIds: Set<Int64> = [],
         onSelect: @escaping () -> Void,
         onDoubleTap: @escaping () -> Void,
         onCopy: @escaping () -> Void,
@@ -46,6 +48,7 @@ public struct PasteCardRowView: View {
         self.showTop9 = showTop9
         self.relativeTime = relativeTime
         self.tags = tags
+        self.linkedTagIds = linkedTagIds
         self.onSelect = onSelect
         self.onDoubleTap = onDoubleTap
         self.onCopy = onCopy
@@ -111,9 +114,12 @@ public struct PasteCardRowView: View {
                     Text("No tags")
                 } else {
                     ForEach(tags, id: \.id) { tag in
-                        Button {
-                            onToggleTag(tag.id)
-                        } label: {
+                        Toggle(
+                            isOn: Binding(
+                                get: { linkedTagIds.contains(tag.id) },
+                                set: { _ in onToggleTag(tag.id) }
+                            )
+                        ) {
                             Label(tag.name, systemImage: "tag.fill")
                         }
                     }

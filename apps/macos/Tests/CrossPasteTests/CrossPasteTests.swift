@@ -141,6 +141,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var tagsValue: [PasteTagViewModel] = []
     var listTagsHandler: (@Sendable () throws -> [PasteTagViewModel])?
     var createTagHandler: (@Sendable (String, Int64) throws -> PasteTagViewModel)?
+    var getPasteTagsHandler: (@Sendable (Int64) throws -> [Int64])?
     var togglePasteTagHandler: (@Sendable (Int64, Int64) throws -> [Int64])?
     var deletedPasteIds: [Int64] = []
     var detailHandler: (@Sendable (Int64) throws -> PasteDetailViewModel)?
@@ -220,7 +221,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func reorderTags(orderedIds: [Int64]) throws {}
 
-    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+    func getPasteTags(pasteId: Int64) throws -> [Int64] {
+        if let handler = getPasteTagsHandler {
+            return try handler(pasteId)
+        }
+        return []
+    }
 
     func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] {
         if let handler = togglePasteTagHandler {
@@ -1628,5 +1634,39 @@ final class CrossPasteTests: XCTestCase {
         releaseToggle.signal()
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertEqual(store.activeDetail?.tagIds, [7])
+    }
+
+    @MainActor
+    func testPasteTagCheckmarkStateLoadsTogglesAndDeletes() async throws {
+        let host = FakeAppHost()
+        host.tagsValue = [
+            PasteTagViewModel(id: 1, name: "Work", color: 0xFF2196F3, sortOrder: 0),
+            PasteTagViewModel(id: 2, name: "Pin", color: 0xFF4CAF50, sortOrder: 1),
+        ]
+        host.getPasteTagsHandler = { pasteId in
+            pasteId == 42 ? [1] : []
+        }
+        host.togglePasteTagHandler = { _, tagId in
+            tagId == 2 ? [1, 2] : [2]
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(30))
+
+        store.loadPasteTagsIfNeeded(pasteId: 42)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.linkedTagIds(for: 42), [1])
+
+        store.togglePasteTag(pasteId: 42, tagId: 2)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.linkedTagIds(for: 42), [1, 2])
+
+        store.deleteTag(tagId: 1)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(store.linkedTagIds(for: 42), [2])
+
+        store.deactivateSubscription()
+        XCTAssertEqual(store.linkedTagIds(for: 42), [])
     }
 }

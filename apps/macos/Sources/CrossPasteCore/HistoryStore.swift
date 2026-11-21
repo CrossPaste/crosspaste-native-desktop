@@ -219,6 +219,7 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var selectedKind: PasteKind?
     @Published public private(set) var selectedTagId: Int64?
     @Published public private(set) var tags: [PasteTagViewModel] = []
+    @Published public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
     @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public var activeDetail: PasteDetailViewModel?
     @Published public private(set) var isLoadingDetail: Bool = false
@@ -275,6 +276,7 @@ public final class HistoryStore: ObservableObject {
     private var lastAppliedTagVersion: UInt64 = 0
     private var committedTagToggleVersion: UInt64 = 0
     private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
+    private var inFlightPasteTagLoads: Set<Int64> = []
 
     public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
         self.pageSize = pageSize
@@ -370,6 +372,8 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
+        pasteTagIdsByPasteId = [:]
+        inFlightPasteTagLoads = []
         stopRelativeTimeTimer()
         tailRefreshExecutor.cancelAll()
         listenerBridge?.invalidate()
@@ -522,6 +526,11 @@ public final class HistoryStore: ObservableObject {
                     self.latestCommittedPasteTags = self.latestCommittedPasteTags.mapValues { entry in
                         (entry.version, entry.tagIds.filter { $0 != tagId })
                     }
+                    self.pasteTagIdsByPasteId = self.pasteTagIdsByPasteId.mapValues { ids in
+                        var updated = ids
+                        updated.remove(tagId)
+                        return updated
+                    }
                     if let detail = self.activeDetail, detail.tagIds.contains(tagId) {
                         self.openDetail(pasteId: detail.id)
                     }
@@ -548,6 +557,39 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
+    public func linkedTagIds(for pasteId: Int64) -> Set<Int64> {
+        pasteTagIdsByPasteId[pasteId] ?? []
+    }
+
+    public func loadPasteTagsIfNeeded(pasteId: Int64) {
+        guard isSubscribed,
+              let host,
+              pasteTagIdsByPasteId[pasteId] == nil,
+              inFlightPasteTagLoads.insert(pasteId).inserted
+        else {
+            return
+        }
+        let epoch = subscriptionEpoch
+        let startTagVersion = committedTagToggleVersion
+        tagQueue.async { [weak self] in
+            let fetched = try? host.getPasteTags(pasteId: pasteId)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.subscriptionEpoch == epoch {
+                    self.inFlightPasteTagLoads.remove(pasteId)
+                }
+                guard self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                if let committed = self.latestCommittedPasteTags[pasteId],
+                   committed.version > startTagVersion
+                {
+                    self.pasteTagIdsByPasteId[pasteId] = Set(committed.tagIds)
+                } else if let fetched {
+                    self.pasteTagIdsByPasteId[pasteId] = Set(fetched)
+                }
+            }
+        }
+    }
+
     public func togglePasteTag(pasteId: Int64, tagId: Int64) {
         guard isSubscribed, let host else { return }
         let epoch = subscriptionEpoch
@@ -560,9 +602,12 @@ public final class HistoryStore: ObservableObject {
                     // while the write was in flight so reopened previews never stay stale.
                     self.committedTagToggleVersion &+= 1
                     self.latestCommittedPasteTags[pasteId] = (self.committedTagToggleVersion, updatedTagIds)
-                    if self.isSubscribed, var detail = self.activeDetail, detail.id == pasteId {
-                        detail.tagIds = updatedTagIds
-                        self.activeDetail = detail
+                    if self.isSubscribed {
+                        self.pasteTagIdsByPasteId[pasteId] = Set(updatedTagIds)
+                        if var detail = self.activeDetail, detail.id == pasteId {
+                            detail.tagIds = updatedTagIds
+                            self.activeDetail = detail
+                        }
                     }
                 }
             } catch let error as CrossPasteError {
@@ -582,6 +627,8 @@ public final class HistoryStore: ObservableObject {
     public func deletePaste(pasteId: Int64) {
         guard let host else { return }
         latestCommittedPasteTags.removeValue(forKey: pasteId)
+        pasteTagIdsByPasteId.removeValue(forKey: pasteId)
+        inFlightPasteTagLoads.remove(pasteId)
         if activeDetail?.id == pasteId || pendingDetailPasteId == pasteId {
             closeDetail()
         }
@@ -652,6 +699,7 @@ public final class HistoryStore: ObservableObject {
                     }
                     self.pendingDetailPasteId = nil
                     self.isLoadingDetail = false
+                    self.pasteTagIdsByPasteId[pasteId] = Set(detail.tagIds)
                     self.activeDetail = detail
                 }
             } catch let error as CrossPasteError {
