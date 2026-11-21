@@ -1,3 +1,4 @@
+import AppKit
 import CrossPasteFFI
 import Foundation
 
@@ -242,6 +243,20 @@ public final class HistoryStore: ObservableObject {
     @Published public var bannerMessage: String?
     @Published public private(set) var displayedGeneration: UInt64 = 0
 
+    // 5-zone focus navigation, pending cut undo, connected devices, and scroll-to-start trigger.
+    @Published public var focusedZone: SearchFocusZone = .searchInput
+    @Published public var isTypeMenuOpen: Bool = false
+    @Published public var highlightedTypeIndex: Int = 0
+    @Published public var highlightedTagIndex: Int = 0
+    @Published public var isSearchCaretAtEnd: Bool = true
+    @Published public private(set) var pendingCutPasteId: Int64?
+    @Published public private(set) var connectedDevices: [ConnectedDeviceViewModel] = []
+    @Published public private(set) var scrollToTopToken: Int = 0
+    @Published public var editingCardTitlePasteId: Int64?
+    @Published public var requestCreateTagToken: Int = 0
+
+    public nonisolated static let cutUndoDelayMs: Int64 = 60_000
+
     public private(set) var currentGeneration: UInt64 = 0
     public private(set) var lastAppliedRevision: UInt64 = 0
 
@@ -278,6 +293,7 @@ public final class HistoryStore: ObservableObject {
     private var pendingLoadMore: Bool = false
     private var tailRefreshRetryRequest: TailRefreshRequest?
     private var relativeTimeTimer: Timer?
+    private var pendingCutTimer: Timer?
     private var detailRequestToken: UInt64 = 0
     private var pendingDetailPasteId: Int64?
     private var tagListVersion: UInt64 = 0
@@ -322,6 +338,7 @@ public final class HistoryStore: ObservableObject {
         lastAppliedTagVersion = 0
         startRelativeTimeTimer()
         refreshTags()
+        refreshConnectedDevices()
 
         currentGeneration &+= 1
         let generation = currentGeneration
@@ -374,6 +391,8 @@ public final class HistoryStore: ObservableObject {
         subscriptionEpoch &+= 1
         isSubscribed = false
         showTop9Badges = false
+        isTypeMenuOpen = false
+        editingCardTitlePasteId = nil
         closeDetail()
         isLoadingMore = false
         isRefreshingTail = false
@@ -419,6 +438,130 @@ public final class HistoryStore: ObservableObject {
         selectedTagId = nil
         if changed {
             submitCurrentQuery()
+        }
+    }
+
+    /// Resets search text, focus zone, scroll position, and selection on window open,
+    /// matching Kotlin `SideSearchInputView` (`resetSearch()`).
+    public func resetSearch() {
+        let hadText = !searchText.isEmpty
+        searchText = ""
+        isSearchCaretAtEnd = true
+        focusedZone = .searchInput
+        isTypeMenuOpen = false
+        editingCardTitlePasteId = nil
+        if let first = items.first {
+            selectedPasteId = first.id
+        }
+        scrollToTopToken &+= 1
+        if hadText && isSubscribed {
+            submitCurrentQuery()
+        }
+    }
+
+    public func scrollToStart() {
+        if let first = items.first {
+            selectedPasteId = first.id
+        }
+        scrollToTopToken &+= 1
+    }
+
+    // MARK: - 5-Zone Focus Helpers
+
+    public func focusZone(_ zone: SearchFocusZone, tagBarAtEnd: Bool = false) {
+        if zone != .typeFilter {
+            isTypeMenuOpen = false
+        }
+        focusedZone = zone
+        if zone == .tagBar {
+            highlightedTagIndex = tagBarAtEnd ? tags.count : 0
+        } else if zone == .typeFilter {
+            highlightedTypeIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind) ?? 0
+        }
+    }
+
+    public func openTypeMenu() {
+        highlightedTypeIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind) ?? 0
+        isTypeMenuOpen = true
+        focusedZone = .typeFilter
+    }
+
+    public func closeTypeMenu() {
+        isTypeMenuOpen = false
+    }
+
+    public func moveHighlightedType(delta: Int) {
+        let count = SearchWindowMetrics.filterTypeChoices.count
+        guard count > 0 else { return }
+        highlightedTypeIndex = (highlightedTypeIndex + delta + count) % count
+    }
+
+    public func confirmHighlightedType() {
+        let choices = SearchWindowMetrics.filterTypeChoices
+        guard choices.indices.contains(highlightedTypeIndex) else { return }
+        selectKind(choices[highlightedTypeIndex])
+        isTypeMenuOpen = false
+    }
+
+    public func moveHighlightedTag(delta: Int) {
+        let maxIndex = tags.count // tags.count is the trailing "+" AddTagChip
+        let next = highlightedTagIndex + delta
+        if next < 0 {
+            focusZone(.typeFilter)
+        } else if next > maxIndex {
+            focusZone(.settings)
+        } else {
+            highlightedTagIndex = next
+        }
+    }
+
+    public func activateHighlightedTag() {
+        if highlightedTagIndex < tags.count {
+            toggleTagFilter(tags[highlightedTagIndex].id)
+        } else {
+            requestCreateTagToken &+= 1
+        }
+    }
+
+    public func reorderTags(orderedIds: [Int64]) {
+        guard isSubscribed, !orderedIds.isEmpty, let host else { return }
+        // Optimistically update local order immediately.
+        let byId = Dictionary(uniqueKeysWithValues: tags.map { ($0.id, $0) })
+        let reordered = orderedIds.compactMap { byId[$0] }
+        if reordered.count == tags.count {
+            tags = reordered
+        }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            do {
+                try host.reorderTags(orderedIds: orderedIds)
+                let fetched = try host.listTags()
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          version >= self.lastAppliedTagVersion
+                    else {
+                        return
+                    }
+                    self.lastAppliedTagVersion = version
+                    self.applyTags(fetched)
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                    self.refreshTags()
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                    self.refreshTags()
+                }
+            }
         }
     }
 
@@ -702,6 +845,168 @@ public final class HistoryStore: ObservableObject {
                     self?.bannerMessage = error.localizedDescription
                 }
             }
+        }
+    }
+
+    public func updatePasteTitle(
+        pasteId: Int64,
+        title: String,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let host else {
+            completion(false)
+            return
+        }
+        actionQueue.async { [weak self] in
+            do {
+                try host.updatePasteTitle(pasteId: pasteId, title: title)
+                Task { @MainActor [weak self] in
+                    if let idx = self?.items.firstIndex(where: { $0.id == pasteId }) {
+                        self?.items[idx].title = title
+                    }
+                    completion(true)
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                    completion(false)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                    completion(false)
+                }
+            }
+        }
+    }
+
+    public func cutPaste(pasteId: Int64) {
+        guard let host else { return }
+        let delayMs = Self.cutUndoDelayMs
+        actionQueue.async { [weak self] in
+            do {
+                _ = try host.cutPaste(pasteId: pasteId, undoDelayMs: delayMs)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pendingCutTimer?.invalidate()
+                    self.pendingCutPasteId = pasteId
+                    self.bannerMessage = "Cut to clipboard"
+                    self.pendingCutTimer = Timer.scheduledTimer(
+                        withTimeInterval: Double(delayMs) / 1000.0,
+                        repeats: false
+                    ) { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            if self?.pendingCutPasteId == pasteId {
+                                self?.pendingCutPasteId = nil
+                                self?.pendingCutTimer = nil
+                            }
+                        }
+                    }
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func cancelCut() {
+        pendingCutTimer?.invalidate()
+        pendingCutTimer = nil
+        guard let pasteId = pendingCutPasteId, let host else {
+            pendingCutPasteId = nil
+            return
+        }
+        pendingCutPasteId = nil
+        actionQueue.async { [weak self] in
+            do {
+                try host.cancelCut(pasteId: pasteId)
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = "Cut cancelled"
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func refreshConnectedDevices() {
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        actionQueue.async { [weak self] in
+            guard let devices = try? host.listConnectedDevices() else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                self.connectedDevices = devices
+            }
+        }
+    }
+
+    public func syncPasteToDevice(pasteId: Int64, device: ConnectedDeviceViewModel) {
+        guard let host else { return }
+        actionQueue.async { [weak self] in
+            do {
+                try host.syncPasteToDevice(pasteId: pasteId, targetAppInstanceId: device.appInstanceId)
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = "Sent to \(device.displayName)"
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func extractTextFromImage(path: String) {
+        ImageOCRService.recognizeText(atPath: path) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(text):
+                if text.isEmpty {
+                    self.bannerMessage = "No text detected in image"
+                } else {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                    self.bannerMessage = "Extracted text copied to clipboard"
+                }
+            case let .failure(error):
+                self.bannerMessage = "OCR failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func openPasteItem(_ card: PasteCardViewModel) {
+        switch card.kind {
+        case .url:
+            if let raw = card.urlRaw, let url = URL(string: raw) {
+                NSWorkspace.shared.open(url)
+            } else {
+                openDetail(pasteId: card.id)
+            }
+        case .file:
+            if let path = card.primaryFilePath, FileManager.default.fileExists(atPath: path) {
+                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+            } else {
+                openDetail(pasteId: card.id)
+            }
+        case .color, .rtf, .text, .html, .image, .unknown:
+            openDetail(pasteId: card.id)
         }
     }
 

@@ -203,6 +203,21 @@ impl PasteItem {
             .and_then(primitive_content)
     }
 
+    /// Sets the user-edited display name (`extraInfo.name`).
+    pub fn set_user_edit_name(&mut self, name: String) {
+        let extra = match self {
+            PasteItem::Color(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Files(i) | PasteItem::Images(i) => {
+                i.extra_info.get_or_insert_with(ExtraInfo::new)
+            }
+            PasteItem::Html(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Rtf(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Text(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+            PasteItem::Url(i) => i.extra_info.get_or_insert_with(ExtraInfo::new),
+        };
+        extra.insert(properties::NAME.to_owned(), Value::String(name));
+    }
+
     pub fn marketing_path(&self) -> Option<String> {
         self.extra_info()?
             .get(properties::MARKETING_PATH)

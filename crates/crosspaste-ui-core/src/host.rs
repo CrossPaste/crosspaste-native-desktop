@@ -2,12 +2,15 @@ use std::sync::{Arc, Mutex};
 
 use crosspaste_app::paste::plugin::type_plugin::PasteWriteScope;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
+use crosspaste_core::paste::{paste_state, reader};
+use crosspaste_storage::sync::sync_state;
 
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::model::{
-    HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT,
-    PasteDetailViewModel, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+    ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT,
+    MIN_SEARCH_WINDOW_HEIGHT, PasteDetailViewModel, PasteTagViewModel, PasteWriteMode,
+    PasteWriteOutcome, SyncStatus,
 };
 use crate::relative_time::{RelativeTime, format_relative_times_now};
 
@@ -187,6 +190,108 @@ impl AppHost {
         let (paste_dao, _) = self.daos()?;
         paste_dao.mark_delete_paste_data(paste_id)?;
         Ok(())
+    }
+
+    /// Updates a paste's user-edited display title (`extraInfo.name`) using CAS against the
+    /// stored appear item (matching Kotlin `UpdatePasteItemHelper.updateName`), retrying up to
+    /// 3 times if concurrent metadata writes (such as OpenGraph titles) raced with the edit.
+    pub fn update_paste_title(&self, paste_id: i64, title: String) -> Result<(), UiError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::InvalidInput("paste title cannot be empty".into()));
+        }
+        let (paste_dao, _) = self.daos()?;
+        for _ in 0..3 {
+            let paste = paste_dao
+                .get_loaded_paste_data(paste_id)?
+                .ok_or(UiError::PasteNotFound { paste_id })?;
+            let Some(mut updated_item) = paste.paste_appear_item.clone() else {
+                return Err(UiError::PasteNotFound { paste_id });
+            };
+            updated_item.set_user_edit_name(trimmed.to_owned());
+            let search_content = reader::get_search_content(&updated_item).unwrap_or_default();
+            if paste_dao.update_paste_appear_item_if_unchanged(
+                &paste,
+                &updated_item,
+                &search_content,
+                0,
+            )? {
+                return Ok(());
+            }
+        }
+        Err(UiError::Database(format!(
+            "concurrent update prevented saving title for paste {paste_id}"
+        )))
+    }
+
+    /// Copies the paste to the system clipboard (`local_only = true`) and marks it for delayed
+    /// deletion (`cut_paste_data`), matching Kotlin `DesktopPasteMenuService.cutPasteData`.
+    pub fn cut_paste(
+        &self,
+        paste_id: i64,
+        undo_delay_ms: i64,
+    ) -> Result<PasteWriteOutcome, UiError> {
+        let outcome = self.copy_paste(paste_id, PasteWriteMode::Default, false)?;
+        let (paste_dao, _) = self.daos()?;
+        let delay = undo_delay_ms.max(1_000);
+        paste_dao.cut_paste_data(paste_id, delay)?;
+        Ok(outcome)
+    }
+
+    /// Cancels a pending cut by restoring the paste back to `LOADED` state (matching Kotlin
+    /// `DesktopPasteMenuService.cancelCut`).
+    pub fn cancel_cut(&self, paste_id: i64) -> Result<(), UiError> {
+        let (paste_dao, _) = self.daos()?;
+        paste_dao.update_paste_state(paste_id, paste_state::LOADED)?;
+        Ok(())
+    }
+
+    /// Returns currently `CONNECTED` paired devices for the card context menu's "Sync to" submenu.
+    pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, UiError> {
+        let sync_manager = {
+            let guard = self
+                .service_host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            app.sync_manager().clone()
+        };
+        let infos = sync_manager.subscribe_real_time_sync_runtime_infos();
+        let connected = infos
+            .borrow()
+            .iter()
+            .filter(|info| info.connect_state == sync_state::CONNECTED)
+            .map(|info| ConnectedDeviceViewModel {
+                app_instance_id: info.app_instance_id.clone(),
+                display_name: info.display_name().to_owned(),
+            })
+            .collect();
+        Ok(connected)
+    }
+
+    /// Sends a single paste directly to a specific paired peer device ("Sync to").
+    pub fn sync_paste_to_device(
+        &self,
+        paste_id: i64,
+        target_app_instance_id: String,
+    ) -> Result<(), UiError> {
+        let target = target_app_instance_id.trim();
+        if target.is_empty() {
+            return Err(UiError::InvalidInput(
+                "target device id cannot be empty".into(),
+            ));
+        }
+        let guard = self
+            .service_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+        runtime
+            .block_on(app.send_paste(paste_id, target))
+            .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
     }
 
     /// Returns all tags ordered by `sortOrder ASC`.
@@ -601,6 +706,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host.search_window_height(), MIN_SEARCH_WINDOW_HEIGHT);
+        host.shutdown();
+    }
+
+    #[test]
+    fn update_paste_title_cancel_cut_and_connected_devices_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let paste_id = {
+            let guard = host.service_host.lock().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 5000,
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "body text".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            dao.create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap()
+        };
+
+        assert!(matches!(
+            host.update_paste_title(paste_id, "   ".into()),
+            Err(UiError::InvalidInput(_))
+        ));
+
+        host.update_paste_title(paste_id, "Custom Title".into())
+            .unwrap();
+        let page = host
+            .query_history_page(HistoryQuery {
+                generation: 1,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.items[0].title.as_deref(), Some("Custom Title"));
+
+        // Mark cut via DAO and restore via cancel_cut.
+        {
+            let guard = host.service_host.lock().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            dao.cut_paste_data(paste_id, 60_000).unwrap();
+        }
+        let after_cut = host
+            .query_history_page(HistoryQuery {
+                generation: 2,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_cut.items.is_empty());
+
+        host.cancel_cut(paste_id).unwrap();
+        let after_cancel = host
+            .query_history_page(HistoryQuery {
+                generation: 3,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_cancel.items.len(), 1);
+        assert_eq!(after_cancel.items[0].id, paste_id);
+
+        assert!(host.list_connected_devices().unwrap().is_empty());
+        assert!(matches!(
+            host.sync_paste_to_device(paste_id, "  ".into()),
+            Err(UiError::InvalidInput(_))
+        ));
+
         host.shutdown();
     }
 }

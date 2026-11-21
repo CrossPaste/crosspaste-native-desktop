@@ -144,6 +144,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var getPasteTagsHandler: (@Sendable (Int64) throws -> [Int64])?
     var togglePasteTagHandler: (@Sendable (Int64, Int64) throws -> [Int64])?
     var deletedPasteIds: [Int64] = []
+    var updatedTitles: [(Int64, String)] = []
+    var cutPasteIds: [Int64] = []
+    var cancelledCutIds: [Int64] = []
+    var reorderedTagIds: [[Int64]] = []
+    var connectedDevicesValue: [ConnectedDeviceViewModel] = []
+    var syncedTargets: [(Int64, String)] = []
     var detailHandler: (@Sendable (Int64) throws -> PasteDetailViewModel)?
     var searchWindowHeightValue: UInt32 = 332
 
@@ -219,7 +225,47 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         tagsValue.removeAll { $0.id == tagId }
     }
 
-    func reorderTags(orderedIds: [Int64]) throws {}
+    func reorderTags(orderedIds: [Int64]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        reorderedTagIds.append(orderedIds)
+        let byId = Dictionary(uniqueKeysWithValues: tagsValue.map { ($0.id, $0) })
+        let reordered = orderedIds.compactMap { byId[$0] }
+        if reordered.count == tagsValue.count {
+            tagsValue = reordered
+        }
+    }
+
+    func updatePasteTitle(pasteId: Int64, title: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        updatedTitles.append((pasteId, title))
+    }
+
+    func cutPaste(pasteId: Int64, undoDelayMs: Int64) throws -> PasteWriteOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        cutPasteIds.append(pasteId)
+        return PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+
+    func cancelCut(pasteId: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelledCutIds.append(pasteId)
+    }
+
+    func listConnectedDevices() throws -> [ConnectedDeviceViewModel] {
+        lock.lock()
+        defer { lock.unlock() }
+        return connectedDevicesValue
+    }
+
+    func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        syncedTargets.append((pasteId, targetAppInstanceId))
+    }
 
     func getPasteTags(pasteId: Int64) throws -> [Int64] {
         if let handler = getPasteTagsHandler {
@@ -280,6 +326,14 @@ private func makeCard(id: Int64, preview: String = "item") -> PasteCardViewModel
         urlTitle: nil,
         urlRaw: nil,
         primaryFileName: nil,
+        primaryFilePath: nil,
+        externalFolderName: nil,
+        isRefFiles: false,
+        imageWidth: nil,
+        imageHeight: nil,
+        richBackgroundArgb: nil,
+        richPreviewHtml: nil,
+        richPreviewRtf: nil,
         sizeBytes: 12,
         favorite: false,
         isRemote: false,
@@ -1699,5 +1753,282 @@ final class CrossPasteTests: XCTestCase {
         store.loadPasteTagsIfNeeded(pasteId: 42, forceRetry: true)
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertEqual(store.pasteTagsState(for: 42), .loaded([1]))
+    }
+
+    func testSearchWindowKeyRouter5ZoneTabAndArrows() {
+        // Forward Tab cycle: searchInput -> typeFilter -> tagBar -> settings -> pasteList -> searchInput
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .searchInput),
+                stroke: SearchKeyStroke(key: .tab)
+            ),
+            .focusTypeFilter
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter),
+                stroke: SearchKeyStroke(key: .tab)
+            ),
+            .focusTagBar
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar),
+                stroke: SearchKeyStroke(key: .tab)
+            ),
+            .focusSettings
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .settings),
+                stroke: SearchKeyStroke(key: .tab)
+            ),
+            .focusPasteList
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .pasteList),
+                stroke: SearchKeyStroke(key: .tab)
+            ),
+            .focusSearchInput
+        )
+
+        // Reverse Shift+Tab from settings enters tagBar at its right end ("+" chip).
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .settings),
+                stroke: SearchKeyStroke(key: .tab, isShiftPressed: true)
+            ),
+            .focusTagBarEnd
+        )
+
+        // Right arrow in searchInput only leaves to typeFilter when caret is at end with no modifiers.
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .searchInput, isSearchCaretAtEnd: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusTypeFilter
+        )
+        XCTAssertNil(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .searchInput, isSearchCaretAtEnd: false),
+                stroke: SearchKeyStroke(key: .right)
+            )
+        )
+
+        // Type menu open routes up/down/enter and consumes unrelated keys.
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter, isTypeMenuOpen: true),
+                stroke: SearchKeyStroke(key: .down)
+            ),
+            .highlightNextType
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter, isTypeMenuOpen: true),
+                stroke: SearchKeyStroke(key: .enter)
+            ),
+            .confirmType
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter, isTypeMenuOpen: true),
+                stroke: SearchKeyStroke(key: .other)
+            ),
+            .consume
+        )
+    }
+
+    func testTagDragReorderStateSwapsOnCenterCrossAndFinalizes() {
+        let t1 = PasteTagViewModel(id: 1, name: "A", color: 0xFF00_00FF, sortOrder: 1)
+        let t2 = PasteTagViewModel(id: 2, name: "B", color: 0xFF00_FF00, sortOrder: 2)
+        let t3 = PasteTagViewModel(id: 3, name: "C", color: 0xFFFF_0000, sortOrder: 3)
+        let persisted = [t1, t2, t3]
+        var drag = TagDragReorderState(initial: persisted)
+
+        let frames: [Int64: CGRect] = [
+            1: CGRect(x: 0, y: 0, width: 60, height: 28),
+            2: CGRect(x: 68, y: 0, width: 60, height: 28),
+            3: CGRect(x: 136, y: 0, width: 60, height: 28),
+        ]
+
+        drag.startDrag(tagId: 1)
+        // Small move does not cross neighbor center (midX = 98): 30 + 50 = 80 < 98.
+        drag.handleDragMove(deltaX: 50, framesById: frames)
+        XCTAssertEqual(drag.displayList.map(\.id), [1, 2, 3])
+
+        // Crossing center (30 + 75 = 105 > 98) swaps 1 and 2.
+        drag.handleDragMove(deltaX: 25, framesById: frames)
+        XCTAssertEqual(drag.displayList.map(\.id), [2, 1, 3])
+
+        let finalized = drag.finalizeDrag(persisted: persisted)
+        XCTAssertEqual(finalized, [2, 1, 3])
+        XCTAssertNil(drag.draggingTagId)
+
+        // Cancelling a subsequent drag reverts to persisted order.
+        drag.syncFromSource(persisted)
+        drag.startDrag(tagId: 1)
+        drag.handleDragMove(deltaX: 80, framesById: frames)
+        XCTAssertEqual(drag.displayList.map(\.id), [2, 1, 3])
+        drag.cancelDrag(persisted: persisted)
+        XCTAssertEqual(drag.displayList.map(\.id), [1, 2, 3])
+    }
+
+    @MainActor
+    func testTitleEditCommitterSerializesAndHandlesBlankRevertAndFailureRetry() {
+        let committer = TitleEditCommitter()
+        var reverted = false
+        committer.commit(
+            text: "   ",
+            originalTitle: "Text",
+            updateName: { _, _ in XCTFail("blank title must not invoke updateName") },
+            onRevert: { reverted = true },
+            onSaved: { _ in XCTFail("blank title must not save") },
+            onFailure: { XCTFail("blank title must not fail") }
+        )
+        XCTAssertTrue(reverted)
+
+        // Single in-flight commit ignores duplicate requests; failure unlocks for retry.
+        var invocations = 0
+        var pendingCompletion: (@MainActor (Bool) -> Void)?
+        var failedCount = 0
+        var savedValue: String?
+
+        committer.commit(
+            text: "Renamed",
+            originalTitle: "Text",
+            updateName: { _, done in
+                invocations += 1
+                pendingCompletion = done
+            },
+            onRevert: {},
+            onSaved: { savedValue = $0 },
+            onFailure: { failedCount += 1 }
+        )
+        committer.commit(
+            text: "Renamed Again",
+            originalTitle: "Text",
+            updateName: { _, _ in invocations += 1 },
+            onRevert: {},
+            onSaved: { savedValue = $0 },
+            onFailure: { failedCount += 1 }
+        )
+        XCTAssertEqual(invocations, 1)
+
+        pendingCompletion?(false)
+        XCTAssertEqual(failedCount, 1)
+        XCTAssertNil(savedValue)
+
+        // Unlocked after failure -> retry succeeds.
+        committer.commit(
+            text: "Renamed",
+            originalTitle: "Text",
+            updateName: { _, done in
+                invocations += 1
+                done(true)
+            },
+            onRevert: {},
+            onSaved: { savedValue = $0 },
+            onFailure: { failedCount += 1 }
+        )
+        XCTAssertEqual(invocations, 2)
+        XCTAssertEqual(savedValue, "Renamed")
+    }
+
+    func testIconColorExtractorDeterministicAndEnhancesColor() throws {
+        // Render a solid saturated blue 16x16 CGImage and verify deterministic extraction.
+        let width = 16
+        let height = 16
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            pixels[i] = 40      // R
+            pixels[i + 1] = 100 // G
+            pixels[i + 2] = 200 // B
+            pixels[i + 3] = 255 // A
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ), let cgImage = ctx.makeImage() else {
+            XCTFail("failed to construct test CGImage")
+            return
+        }
+
+        let first = IconColorExtractor.extractDominantColorArgb(from: cgImage)
+        let second = IconColorExtractor.extractDominantColorArgb(from: cgImage)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first, second)
+        if let argb = first {
+            let comps = ColorFormatting.components(fromArgb: argb)
+            // Blue channel should remain dominant after HSV enhancement.
+            XCTAssertGreaterThan(comps.blue, comps.red)
+            XCTAssertGreaterThan(comps.blue, comps.green)
+        }
+    }
+
+    @MainActor
+    func testHistoryStoreCutCancelCutUpdateTitleReorderTagsAndSyncToDevice() async throws {
+        let host = FakeAppHost()
+        host.tagsValue = [
+            PasteTagViewModel(id: 1, name: "First", color: 0xFF3B_82F6, sortOrder: 1),
+            PasteTagViewModel(id: 2, name: "Second", color: 0xFFEF_4444, sortOrder: 2),
+        ]
+        host.connectedDevicesValue = [
+            ConnectedDeviceViewModel(appInstanceId: "peer-1", displayName: "MacBook Pro"),
+        ]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(store.connectedDevices.map(\.displayName), ["MacBook Pro"])
+
+        store.reorderTags(orderedIds: [2, 1])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(host.reorderedTagIds, [[2, 1]])
+        XCTAssertEqual(store.tags.map(\.id), [2, 1])
+
+        let savedExpectation = expectation(description: "title updated")
+        store.updatePasteTitle(pasteId: 10, title: "My Snippet") { ok in
+            XCTAssertTrue(ok)
+            savedExpectation.fulfill()
+        }
+        await fulfillment(of: [savedExpectation], timeout: 2.0)
+        XCTAssertEqual(host.updatedTitles.first?.0, 10)
+        XCTAssertEqual(host.updatedTitles.first?.1, "My Snippet")
+
+        store.cutPaste(pasteId: 10)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(host.cutPasteIds, [10])
+        XCTAssertEqual(store.pendingCutPasteId, 10)
+
+        store.cancelCut()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(host.cancelledCutIds, [10])
+        XCTAssertNil(store.pendingCutPasteId)
+
+        store.syncPasteToDevice(pasteId: 10, device: host.connectedDevicesValue[0])
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(host.syncedTargets.first?.0, 10)
+        XCTAssertEqual(host.syncedTargets.first?.1, "peer-1")
     }
 }

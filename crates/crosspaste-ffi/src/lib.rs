@@ -47,6 +47,7 @@ pub enum CrossPasteError {
     InvalidInput { message: String },
     PasteboardUnavailable,
     ClipboardWriteFailed { message: String },
+    SyncFailed { message: String },
 }
 
 impl fmt::Display for CrossPasteError {
@@ -71,6 +72,7 @@ impl fmt::Display for CrossPasteError {
             Self::ClipboardWriteFailed { message } => {
                 write!(f, "failed to write paste to clipboard: {message}")
             }
+            Self::SyncFailed { message } => write!(f, "sync failed: {message}"),
         }
     }
 }
@@ -89,6 +91,7 @@ impl From<ui::UiError> for CrossPasteError {
             ui::UiError::InvalidInput(message) => Self::InvalidInput { message },
             ui::UiError::PasteboardUnavailable => Self::PasteboardUnavailable,
             ui::UiError::ClipboardWriteFailed(message) => Self::ClipboardWriteFailed { message },
+            ui::UiError::SyncFailed(message) => Self::SyncFailed { message },
         }
     }
 }
@@ -151,6 +154,21 @@ impl From<PasteKind> for ui::PasteKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ConnectedDeviceViewModel {
+    pub app_instance_id: String,
+    pub display_name: String,
+}
+
+impl From<ui::ConnectedDeviceViewModel> for ConnectedDeviceViewModel {
+    fn from(device: ui::ConnectedDeviceViewModel) -> Self {
+        Self {
+            app_instance_id: device.app_instance_id,
+            display_name: device.display_name,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PasteCardViewModel {
     pub id: i64,
     pub created_at_ms: i64,
@@ -166,6 +184,14 @@ pub struct PasteCardViewModel {
     pub url_title: Option<String>,
     pub url_raw: Option<String>,
     pub primary_file_name: Option<String>,
+    pub primary_file_path: Option<String>,
+    pub external_folder_name: Option<String>,
+    pub is_ref_files: bool,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub rich_background_argb: Option<i32>,
+    pub rich_preview_html: Option<String>,
+    pub rich_preview_rtf: Option<String>,
     pub size_bytes: i64,
     pub favorite: bool,
     pub is_remote: bool,
@@ -189,6 +215,14 @@ impl From<ui::PasteCardViewModel> for PasteCardViewModel {
             url_title: card.url_title,
             url_raw: card.url_raw,
             primary_file_name: card.primary_file_name,
+            primary_file_path: card.primary_file_path,
+            external_folder_name: card.external_folder_name,
+            is_ref_files: card.is_ref_files,
+            image_width: card.image_width,
+            image_height: card.image_height,
+            rich_background_argb: card.rich_background_argb,
+            rich_preview_html: card.rich_preview_html,
+            rich_preview_rtf: card.rich_preview_rtf,
             size_bytes: card.size_bytes,
             favorite: card.favorite,
             is_remote: card.is_remote,
@@ -522,6 +556,41 @@ impl AppHost {
         Ok(self.inner.delete_paste(paste_id)?)
     }
 
+    pub fn update_paste_title(&self, paste_id: i64, title: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.update_paste_title(paste_id, title)?)
+    }
+
+    pub fn cut_paste(
+        &self,
+        paste_id: i64,
+        undo_delay_ms: i64,
+    ) -> Result<PasteWriteOutcome, CrossPasteError> {
+        Ok(self.inner.cut_paste(paste_id, undo_delay_ms)?.into())
+    }
+
+    pub fn cancel_cut(&self, paste_id: i64) -> Result<(), CrossPasteError> {
+        Ok(self.inner.cancel_cut(paste_id)?)
+    }
+
+    pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, CrossPasteError> {
+        Ok(self
+            .inner
+            .list_connected_devices()?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn sync_paste_to_device(
+        &self,
+        paste_id: i64,
+        target_app_instance_id: String,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self
+            .inner
+            .sync_paste_to_device(paste_id, target_app_instance_id)?)
+    }
+
     pub fn list_tags(&self) -> Result<Vec<PasteTagViewModel>, CrossPasteError> {
         Ok(self
             .inner
@@ -630,6 +699,14 @@ mod tests {
                 url_title: None,
                 url_raw: None,
                 primary_file_name: None,
+                primary_file_path: None,
+                external_folder_name: None,
+                is_ref_files: false,
+                image_width: None,
+                image_height: None,
+                rich_background_argb: None,
+                rich_preview_html: None,
+                rich_preview_rtf: None,
                 size_bytes: 8,
                 favorite: true,
                 is_remote: false,
