@@ -23,7 +23,44 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
-# Ad-hoc sign the bundle so macOS tracks its identity consistently for permissions during local dev.
-codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+# Prefer a real local signing identity (stable Designated Requirement) so macOS Keychain
+# ("Always Allow") and Accessibility permissions persist across rebuilds instead of
+# re-prompting on every ad-hoc CDHash change. Override via CROSSPASTE_CODESIGN_IDENTITY
+# (e.g. "-" to force ad-hoc signing).
+resolve_codesign_identity() {
+    if [[ -n "${CROSSPASTE_CODESIGN_IDENTITY:-}" ]]; then
+        printf '%s\n' "${CROSSPASTE_CODESIGN_IDENTITY}"
+        return
+    fi
+    local identities identity
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    identity="$(printf '%s\n' "${identities}" \
+        | awk -F'"' '/"Apple Development:/ { split($1, a, " "); print a[2]; exit }')"
+    if [[ -z "${identity}" ]]; then
+        identity="$(printf '%s\n' "${identities}" \
+            | awk -F'"' '/"Developer ID Application:/ { split($1, a, " "); print a[2]; exit }')"
+    fi
+    if [[ -n "${identity}" ]]; then
+        printf '%s\n' "${identity}"
+    else
+        printf '%s\n' "-"
+    fi
+}
+
+SIGN_IDENTITY="$(resolve_codesign_identity)"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+    echo "==> Ad-hoc signing app bundle (Keychain/Accessibility may re-prompt after rebuilds; install an Apple Development cert or set CROSSPASTE_CODESIGN_IDENTITY for persistent trust)..."
+    codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+else
+    echo "==> Signing app bundle with identity ${SIGN_IDENTITY}..."
+    if ! codesign --force --timestamp=none --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"; then
+        if [[ -n "${CROSSPASTE_CODESIGN_IDENTITY:-}" ]]; then
+            echo "error: failed to sign with CROSSPASTE_CODESIGN_IDENTITY=${SIGN_IDENTITY}" >&2
+            exit 1
+        fi
+        echo "warning: signing with ${SIGN_IDENTITY} failed; falling back to ad-hoc signing" >&2
+        codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
+    fi
+fi
 
 echo "==> Built app bundle: ${APP_BUNDLE}"
