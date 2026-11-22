@@ -173,14 +173,32 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         nil, .text, .html, .rtf, .url, .image, .file, .color,
     ]
 
-    /// Preset ARGB tag colors for new tags.
+    /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button.
+    public static let tagChipHeight: CGFloat = 28
+
+    /// Minimum width for the pill-shaped `+` add-tag button so it stays wider than tall (`Capsule`).
+    public static let tagAddChipMinWidth: CGFloat = 40
+
+    /// Default name prefilled for an inline new tag chip, matching Kotlin `copywriter.getText("unnamed")`.
+    public static let defaultNewTagName: String = "Unnamed"
+
+    /// Exact Kotlin `PasteTag.colors` ARGB swatch palette.
     public static let defaultTagColors: [Int64] = [
-        0xFF3B_82F6,
-        0xFFEF_4444,
-        0xFF10_B981,
-        0xFFF5_9E0B,
-        0xFF8B_5CF6,
-        0xFFEC_4899,
-        0xFF06_B6D4,
+        0xFFFF_3B30,
+        0xFFFF_9500,
+        0xFFFF_CC00,
+        0xFF4C_D964,
+        0xFF00_7AFF,
+        0xFFAF_52DE,
+        0xFFFF_2D55,
+        0xFF8E_8E93,
     ]
+
+    /// Computes the next default tag color from `maxSortOrder`, matching Kotlin `PasteTag.createDefaultPasteTag`.
+    public static func defaultTagColor(forNextSortOrder maxSortOrder: Int64) -> Int64 {
+        let nextOrder = maxSortOrder + 1
+        let count = Int64(defaultTagColors.count)
+        let index = Int(((nextOrder % count) + count) % count)
+        return defaultTagColors[index]
+    }
 }
