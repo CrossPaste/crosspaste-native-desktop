@@ -4570,10 +4570,28 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(
             SearchWindowKeyRouter.resolve(
                 phase: .preview,
-                state: SearchKeyState(zone: .searchInput, isSearchCaretAtEnd: true, isRightToLeft: true),
+                state: SearchKeyState(
+                    zone: .searchInput,
+                    isSearchCaretAtEnd: true,
+                    isSearchEmpty: true,
+                    isRightToLeft: true
+                ),
                 stroke: SearchKeyStroke(key: .left)
             ),
             .focusTypeFilter
+        )
+        XCTAssertNil(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(
+                    zone: .searchInput,
+                    isSearchCaretAtEnd: true,
+                    isSearchEmpty: false,
+                    isRightToLeft: true
+                ),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            "Non-empty RTL search field must leave physical left arrow to AppKit for bidirectional editing"
         )
         XCTAssertEqual(
             SearchWindowKeyRouter.resolve(

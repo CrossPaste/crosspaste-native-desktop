@@ -60,17 +60,20 @@ public struct SearchKeyStroke: Equatable, Sendable {
 public struct SearchKeyState: Equatable, Sendable {
     public let zone: SearchFocusZone
     public let isSearchCaretAtEnd: Bool
+    public let isSearchEmpty: Bool
     public let isTypeMenuOpen: Bool
     public let isRightToLeft: Bool
 
     public init(
         zone: SearchFocusZone,
         isSearchCaretAtEnd: Bool = true,
+        isSearchEmpty: Bool = true,
         isTypeMenuOpen: Bool = false,
         isRightToLeft: Bool = false
     ) {
         self.zone = zone
         self.isSearchCaretAtEnd = isSearchCaretAtEnd
+        self.isSearchEmpty = isSearchEmpty
         self.isTypeMenuOpen = isTypeMenuOpen
         self.isRightToLeft = isRightToLeft
     }
@@ -162,7 +165,11 @@ public enum SearchWindowKeyRouter {
             if key == .down {
                 return .focusPasteList
             }
-            if key == .right && stroke.hasNoModifier && state.isSearchCaretAtEnd {
+            // In RTL layouts, logical string end is not guaranteed to be the visual left edge
+            // for LTR/bidirectional queries (e.g. "file.pdf"), so only transfer focus on physical
+            // left arrow when the search field is empty; otherwise let AppKit move the caret.
+            let canLeaveSearchInput = state.isRightToLeft ? state.isSearchEmpty : state.isSearchCaretAtEnd
+            if key == .right && stroke.hasNoModifier && canLeaveSearchInput {
                 return .focusTypeFilter
             }
             return nil
