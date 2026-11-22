@@ -5,6 +5,8 @@
 //! [`LatestValueMailbox`], decodes bounded thumbnails off the GTK thread, and keeps all Rust host
 //! startup/shutdown/paste work off the UI thread.
 
+pub mod icons;
+
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
