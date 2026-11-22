@@ -218,6 +218,20 @@ public enum PasteTagsLoadState: Equatable, Sendable {
     case failed
 }
 
+/// Draft state for an inline new tag chip being created in the tag bar,
+/// matching Kotlin `SearchTagsView` (`newTag`) + `PasteTag.createDefaultPasteTag`.
+public struct DraftNewTag: Equatable, Sendable {
+    public let name: String
+    public let color: Int64
+    public let sortOrder: Int64
+
+    public init(name: String, color: Int64, sortOrder: Int64) {
+        self.name = name
+        self.color = color
+        self.sortOrder = sortOrder
+    }
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -253,7 +267,12 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var connectedDevices: [ConnectedDeviceViewModel] = []
     @Published public private(set) var scrollToTopToken: Int = 0
     @Published public var editingCardTitlePasteId: Int64?
-    @Published public var requestCreateTagToken: Int = 0
+    @Published public var draftNewTag: DraftNewTag?
+    @Published public var editingTagId: Int64?
+
+    public var isEditingTag: Bool {
+        draftNewTag != nil || editingTagId != nil
+    }
 
     public nonisolated static let cutUndoDelayMs: Int64 = 60_000
 
@@ -395,6 +414,8 @@ public final class HistoryStore: ObservableObject {
         showTop9Badges = false
         isTypeMenuOpen = false
         editingCardTitlePasteId = nil
+        draftNewTag = nil
+        editingTagId = nil
         closeDetail()
         isLoadingMore = false
         isRefreshingTail = false
@@ -455,6 +476,8 @@ public final class HistoryStore: ObservableObject {
         focusedZone = .pasteList
         isTypeMenuOpen = false
         editingCardTitlePasteId = nil
+        draftNewTag = nil
+        editingTagId = nil
         scrollToTopToken &+= 1
         if hadFilters || !isSubscribed {
             // Clear selection so the first snapshot of the unfiltered query selects index 0
@@ -528,8 +551,73 @@ public final class HistoryStore: ObservableObject {
         if highlightedTagIndex < tags.count {
             toggleTagFilter(tags[highlightedTagIndex].id)
         } else {
-            requestCreateTagToken &+= 1
+            startCreatingTag()
         }
+    }
+
+    /// Starts inline creation of a new tag chip at the end of the tag bar,
+    /// matching Kotlin `SearchTagsView.startNewTag()`.
+    public func startCreatingTag() {
+        isTypeMenuOpen = false
+        if focusedZone == .searchInput {
+            focusedZone = .tagBar
+        }
+        let maxSortOrder = tags.map(\.sortOrder).max() ?? 0
+        let nextSortOrder = maxSortOrder + 1
+        let color = SearchWindowMetrics.defaultTagColor(forNextSortOrder: maxSortOrder)
+        editingTagId = nil
+        draftNewTag = DraftNewTag(
+            name: SearchWindowMetrics.defaultNewTagName,
+            color: color,
+            sortOrder: nextSortOrder
+        )
+    }
+
+    /// Starts inline renaming of an existing tag chip, matching Kotlin `PasteTagScope.startEditing()`.
+    public func startEditingTag(_ tagId: Int64) {
+        guard tags.contains(where: { $0.id == tagId }) else { return }
+        isTypeMenuOpen = false
+        if focusedZone == .searchInput {
+            focusedZone = .tagBar
+        }
+        draftNewTag = nil
+        editingTagId = tagId
+    }
+
+    /// Cancels any in-progress inline tag creation or rename without mutating persisted tags.
+    public func cancelTagEditing(restorePasteListFocus: Bool = true) {
+        draftNewTag = nil
+        editingTagId = nil
+        if restorePasteListFocus {
+            focusZone(.pasteList)
+        }
+    }
+
+    /// Commits an inline new tag chip, matching Kotlin `NewTagChip.onSubmit`:
+    /// non-blank names create the tag; blank names cancel without creating.
+    public func commitNewTag(name: String) {
+        guard let draft = draftNewTag else { return }
+        draftNewTag = nil
+        editingTagId = nil
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            createTag(name: trimmed, color: draft.color)
+        }
+        focusZone(.pasteList)
+    }
+
+    /// Commits an inline rename of an existing tag chip, matching Kotlin `SearchTagItem.onSubmitName`:
+    /// blank names delete the tag; non-blank names rename it.
+    public func commitTagRename(tagId: Int64, name: String) {
+        guard editingTagId == tagId else { return }
+        editingTagId = nil
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            deleteTag(tagId: tagId)
+        } else {
+            renameTag(tagId: tagId, name: trimmed)
+        }
+        focusZone(.pasteList)
     }
 
     public func reorderTags(orderedIds: [Int64]) {
@@ -715,6 +803,9 @@ public final class HistoryStore: ObservableObject {
         if let activeTag = selectedTagId, !fetched.contains(where: { $0.id == activeTag }) {
             selectedTagId = nil
             submitCurrentQuery()
+        }
+        if let editingId = editingTagId, !fetched.contains(where: { $0.id == editingId }) {
+            editingTagId = nil
         }
     }
 
