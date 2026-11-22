@@ -416,16 +416,41 @@ public enum CardDragProvider {
     /// Creates native AppKit `NSDraggingItem` instances for all card kinds (including multi-file
     /// drags) without blocking the main thread on drag start. Full payloads are prefetched in the
     /// background at drag start and delivered via `NSPasteboardItemDataProvider` when dropped.
+    ///
+    /// When `dragImage` is provided (e.g., a rendered snapshot of the clipboard card view matching
+    /// Kotlin `SidePasteItemView`), it is used as the drag ghost image positioned at `dragFrame`
+    /// (defaulting to centered at `location`). For multi-file drags, the snapshot is attached to
+    /// the primary item and secondary items carry no duplicate image so the ghost stays crisp.
     @MainActor
     public static func makeDraggingItems(
         for card: PasteCardViewModel,
         cachedMultiFileURLs: [URL],
         loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void,
         at location: NSPoint,
-        detailTimeout: TimeInterval = 10.0
+        detailTimeout: TimeInterval = 10.0,
+        dragImage customDragImage: NSImage? = nil,
+        dragFrame customDragFrame: NSRect? = nil
     ) -> [NSDraggingItem] {
         // Multi-file or multi-image: emit one NSDraggingItem per file URL.
         if (card.kind == .file || card.kind == .image), cachedMultiFileURLs.count > 1 {
+            if let snapshot = customDragImage {
+                let frame = customDragFrame ?? NSRect(
+                    x: location.x - snapshot.size.width / 2,
+                    y: location.y - snapshot.size.height / 2,
+                    width: snapshot.size.width,
+                    height: snapshot.size.height
+                )
+                return cachedMultiFileURLs.enumerated().map { idx, url in
+                    let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+                    if idx == 0 {
+                        item.setDraggingFrame(frame, contents: snapshot)
+                    } else {
+                        item.draggingFrame = frame
+                        item.imageComponentsProvider = { [] }
+                    }
+                    return item
+                }
+            }
             let icon = NSWorkspace.shared.icon(forFile: cachedMultiFileURLs[0].path)
             icon.size = NSSize(width: 48, height: 48)
             return cachedMultiFileURLs.enumerated().map { idx, url in
@@ -441,8 +466,8 @@ public enum CardDragProvider {
             }
         }
 
-        let dragImage = dragPreviewImage(for: card)
-        let frame = NSRect(
+        let dragImage = customDragImage ?? dragPreviewImage(for: card)
+        let frame = customDragFrame ?? NSRect(
             x: location.x - dragImage.size.width / 2,
             y: location.y - dragImage.size.height / 2,
             width: dragImage.size.width,
