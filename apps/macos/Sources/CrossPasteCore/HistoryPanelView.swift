@@ -46,6 +46,7 @@ public struct HistoryPanelView: View {
     @State private var stripWidth: CGFloat = 1200
     @State private var isToStartHovered: Bool = false
     @State private var searchFieldFrame: CGRect = .zero
+    @StateObject private var cardStripScrollController = HorizontalScrollController()
 
     public init(
         store: HistoryStore,
@@ -106,6 +107,14 @@ public struct HistoryPanelView: View {
         .onChange(of: store.requestCreateTagToken) { _, _ in
             newTagName = ""
             isAddingTag = true
+        }
+        .onChange(of: focusToken) { _, _ in
+            cardStripScrollController.resetVisibility()
+        }
+        .onChange(of: store.items.isEmpty) { _, isEmpty in
+            if isEmpty {
+                cardStripScrollController.resetVisibility()
+            }
         }
         .sheet(
             isPresented: Binding(
@@ -592,15 +601,16 @@ public struct HistoryPanelView: View {
     }
 
     private func horizontalCardStrip(metrics: SearchWindowMetrics) -> some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .bottom) {
             GeometryReader { geo in
                 Group {
                     if store.items.isEmpty {
                         emptyState
+                            .padding(.bottom, SearchWindowMetrics.padding)
                     } else {
                         ScrollViewReader { proxy in
-                            ScrollView(.horizontal, showsIndicators: true) {
-                                LazyHStack(spacing: 0) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                LazyHStack(alignment: .top, spacing: 0) {
                                     ForEach(Array(store.items.enumerated()), id: \.element.id) { index, card in
                                         PasteCardRowView(
                                             card: card,
@@ -712,6 +722,8 @@ public struct HistoryPanelView: View {
                                         .padding(.trailing, SearchWindowMetrics.padding)
                                     }
                                 }
+                                .padding(.bottom, SearchWindowMetrics.padding)
+                                .background(HorizontalScrollObserver(controller: cardStripScrollController))
                             }
                             .onChange(of: store.selectedPasteId) { _, newValue in
                                 if let id = newValue {
@@ -738,14 +750,18 @@ public struct HistoryPanelView: View {
                 }
             }
 
+            if !store.items.isEmpty {
+                HorizontalStripScrollbarView(controller: cardStripScrollController)
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
             if shouldShowToStart(metrics: metrics) {
                 toStartButton
                     .padding(.trailing, 32)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 32 + SearchWindowMetrics.padding)
                     .transition(.opacity)
             }
         }
-        .padding(.bottom, SearchWindowMetrics.padding)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 

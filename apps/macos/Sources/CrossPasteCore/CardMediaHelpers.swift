@@ -101,6 +101,8 @@ public struct AnimatedImageView: NSViewRepresentable {
         view.imageAlignment = .alignCenter
         view.animates = true
         view.canDrawSubviewsIntoLayer = true
+        view.wantsLayer = true
+        view.layer?.masksToBounds = true
         return view
     }
 
