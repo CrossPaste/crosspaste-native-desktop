@@ -60,16 +60,22 @@ public struct SearchKeyStroke: Equatable, Sendable {
 public struct SearchKeyState: Equatable, Sendable {
     public let zone: SearchFocusZone
     public let isSearchCaretAtEnd: Bool
+    public let isSearchEmpty: Bool
     public let isTypeMenuOpen: Bool
+    public let isRightToLeft: Bool
 
     public init(
         zone: SearchFocusZone,
         isSearchCaretAtEnd: Bool = true,
-        isTypeMenuOpen: Bool = false
+        isSearchEmpty: Bool = true,
+        isTypeMenuOpen: Bool = false,
+        isRightToLeft: Bool = false
     ) {
         self.zone = zone
         self.isSearchCaretAtEnd = isSearchCaretAtEnd
+        self.isSearchEmpty = isSearchEmpty
         self.isTypeMenuOpen = isTypeMenuOpen
+        self.isRightToLeft = isRightToLeft
     }
 }
 
@@ -120,7 +126,16 @@ public enum SearchWindowKeyRouter {
             return resolveTabKey(zone: state.zone, stroke: stroke)
                 ?? resolvePreviewKey(state: state, stroke: stroke)
         case .bubble:
-            return resolveBubbleKey(zone: state.zone, stroke: stroke)
+            return resolveBubbleKey(state: state, stroke: stroke)
+        }
+    }
+
+    private static func logicalKey(_ key: SearchKeyCode, isRightToLeft: Bool) -> SearchKeyCode {
+        guard isRightToLeft else { return key }
+        switch key {
+        case .left: return .right
+        case .right: return .left
+        default: return key
         }
     }
 
@@ -144,12 +159,17 @@ public enum SearchWindowKeyRouter {
         state: SearchKeyState,
         stroke: SearchKeyStroke
     ) -> SearchWindowKeyAction? {
+        let key = logicalKey(stroke.key, isRightToLeft: state.isRightToLeft)
         switch state.zone {
         case .searchInput:
-            if stroke.key == .down {
+            if key == .down {
                 return .focusPasteList
             }
-            if stroke.key == .right && stroke.hasNoModifier && state.isSearchCaretAtEnd {
+            // In RTL layouts, logical string end is not guaranteed to be the visual left edge
+            // for LTR/bidirectional queries (e.g. "file.pdf"), so only transfer focus on physical
+            // left arrow when the search field is empty; otherwise let AppKit move the caret.
+            let canLeaveSearchInput = state.isRightToLeft ? state.isSearchEmpty : state.isSearchCaretAtEnd
+            if key == .right && stroke.hasNoModifier && canLeaveSearchInput {
                 return .focusTypeFilter
             }
             return nil
@@ -157,10 +177,10 @@ public enum SearchWindowKeyRouter {
         case .typeFilter:
             return state.isTypeMenuOpen
                 ? resolveTypeMenuKey(stroke: stroke)
-                : resolveTypeFilterKey(stroke: stroke)
+                : resolveTypeFilterKey(key: key)
 
         case .tagBar:
-            switch stroke.key {
+            switch key {
             case .left: return .highlightPrevTag
             case .right: return .highlightNextTag
             case .enter, .space: return .activateTag
@@ -169,7 +189,7 @@ public enum SearchWindowKeyRouter {
             }
 
         case .settings:
-            switch stroke.key {
+            switch key {
             case .left: return .focusTagBarEnd
             case .enter, .space: return .openSettings
             case .down: return .focusPasteList
@@ -181,8 +201,8 @@ public enum SearchWindowKeyRouter {
         }
     }
 
-    private static func resolveTypeFilterKey(stroke: SearchKeyStroke) -> SearchWindowKeyAction {
-        switch stroke.key {
+    private static func resolveTypeFilterKey(key: SearchKeyCode) -> SearchWindowKeyAction {
+        switch key {
         case .enter, .space: return .openTypeMenu
         case .left, .up: return .focusSearchInput
         case .right: return .focusTagBar
@@ -201,13 +221,14 @@ public enum SearchWindowKeyRouter {
     }
 
     private static func resolveBubbleKey(
-        zone: SearchFocusZone,
+        state: SearchKeyState,
         stroke: SearchKeyStroke
     ) -> SearchWindowKeyAction? {
-        if selfContainedZones.contains(zone) {
+        if selfContainedZones.contains(state.zone) {
             return nil
         }
-        switch stroke.key {
+        let key = logicalKey(stroke.key, isRightToLeft: state.isRightToLeft)
+        switch key {
         case .enter: return .paste
         case .up: return .focusSearchInput
         case .left: return .selectPrev

@@ -99,6 +99,7 @@ Focus zones in `Tab` order (`Shift+Tab` reverses; entering Tag Bar from right la
 
 - [x] **macOS**: Bottom-docked full-width frame (`250..420`, default `332`), `64` top bar, `252×252` horizontal card strip, type filter menu, tag filter/create/rename/delete, vertical wheel → horizontal scroll, `Ctrl+1..9` quick paste, IME protection
 - [x] **macOS**: `QuickPasteView` clickable keycaps, Settings button in top bar, `ToStartView` (>3 screens), `Tab` 5-zone focus navigation + `KeyboardHighlightRing`, tag long-press drag reorder, `Cancel Cut` pill
-- [ ] **macOS**: Fluent i18n strings & Settings button navigation to Main Window (pending Main Window implementation)
+- [x] **macOS**: Fluent 10-locale i18n strings & RTL layout direction (`LocaleStore`)
+- [ ] **macOS**: Settings button navigation to Main Window (pending Main Window implementation)
 - [ ] **Windows**: Migrate WinUI 3 prototype from vertical list to 1:1 bottom-docked horizontal search window
 - [ ] **Linux**: Migrate GTK4 prototype from vertical list to 1:1 bottom-docked horizontal search window (with normal-window fallback on compositors without bottom-edge positioning)

@@ -8,6 +8,7 @@ public struct PasteDetailSheetView: View {
     public let detail: PasteDetailViewModel
     public let tags: [PasteTagViewModel]
     public let relativeTime: String
+    @ObservedObject private var localeStore: LocaleStore
     public let onCopy: () -> Void
     public let onPaste: (PasteWriteMode) -> Void
     public let onToggleTag: (Int64) -> Void
@@ -17,10 +18,12 @@ public struct PasteDetailSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
 
+    @MainActor
     public init(
         detail: PasteDetailViewModel,
         tags: [PasteTagViewModel],
         relativeTime: String,
+        localeStore: LocaleStore? = nil,
         onCopy: @escaping () -> Void,
         onPaste: @escaping (PasteWriteMode) -> Void,
         onToggleTag: @escaping (Int64) -> Void,
@@ -30,6 +33,7 @@ public struct PasteDetailSheetView: View {
         self.detail = detail
         self.tags = tags
         self.relativeTime = relativeTime
+        self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
         self.onCopy = onCopy
         self.onPaste = onPaste
         self.onToggleTag = onToggleTag
@@ -51,6 +55,7 @@ public struct PasteDetailSheetView: View {
         }
         .frame(width: 520, height: 420)
         .background(.regularMaterial)
+        .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
     }
 
     private var header: some View {
@@ -60,7 +65,7 @@ public struct PasteDetailSheetView: View {
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(detail.title ?? SearchWindowMetrics.defaultTypeTitle(for: detail.kind))
+                Text(detail.title ?? localeStore.pasteKindTitle(for: detail.kind))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(fg)
                     .lineLimit(1)
@@ -262,23 +267,23 @@ public struct PasteDetailSheetView: View {
             Button(role: .destructive) {
                 onDelete()
             } label: {
-                Label("Delete", systemImage: "trash")
+                Label(localeStore.t("delete"), systemImage: "trash")
             }
 
             Spacer(minLength: 0)
 
-            Button("Copy") {
+            Button(localeStore.t("copy")) {
                 onCopy()
             }
-            Button("Paste Primary Category") {
+            Button(localeStore.t("paste_primary_type")) {
                 onPaste(.primaryOnly)
             }
-            Button("Paste") {
+            Button(localeStore.t("paste")) {
                 onPaste(.default)
             }
             .keyboardShortcut(.defaultAction)
 
-            Button("Close") {
+            Button(localeStore.t("cancel")) {
                 onClose()
             }
             .keyboardShortcut(.cancelAction)

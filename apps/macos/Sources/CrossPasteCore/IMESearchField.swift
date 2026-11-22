@@ -96,6 +96,10 @@ public struct IMESearchField: NSViewRepresentable {
     public func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
 
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+
         let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
         if !isComposing && nsView.stringValue != text {
             nsView.stringValue = text

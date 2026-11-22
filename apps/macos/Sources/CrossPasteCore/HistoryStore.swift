@@ -302,6 +302,7 @@ public final class HistoryStore: ObservableObject {
     private let tagQueue = DispatchQueue(label: "com.crosspaste.macos.history-tags", qos: .userInitiated)
     private let tailRefreshExecutor = TailRefreshExecutor()
 
+    public let localeStore: LocaleStore
     private var host: AppHostProtocol?
     private var subscriptionHandle: SubscriptionHandleProtocol?
     private var listenerBridge: HistoryListenerBridge?
@@ -322,7 +323,11 @@ public final class HistoryStore: ObservableObject {
     private var latestCommittedPasteTags: [Int64: (version: UInt64, tagIds: [Int64])] = [:]
     private var inFlightPasteTagLoads: Set<Int64> = []
 
-    public init(pageSize: UInt32 = HistoryStore.defaultPageSize) {
+    public init(
+        pageSize: UInt32 = HistoryStore.defaultPageSize,
+        localeStore: LocaleStore? = nil
+    ) {
+        self.localeStore = localeStore ?? LocaleStore()
         self.pageSize = pageSize
     }
 

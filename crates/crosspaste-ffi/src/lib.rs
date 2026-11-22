@@ -482,6 +482,121 @@ impl SubscriptionHandle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LayoutDirection {
+    LeftToRight,
+    RightToLeft,
+}
+
+impl From<ui::LayoutDirection> for LayoutDirection {
+    fn from(direction: ui::LayoutDirection) -> Self {
+        match direction {
+            ui::LayoutDirection::LeftToRight => Self::LeftToRight,
+            ui::LayoutDirection::RightToLeft => Self::RightToLeft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LocaleInfo {
+    pub code: String,
+    pub legacy_code: String,
+    pub display_name: String,
+    pub layout_direction: LayoutDirection,
+}
+
+impl From<ui::LocaleInfo> for LocaleInfo {
+    fn from(info: ui::LocaleInfo) -> Self {
+        Self {
+            code: info.code,
+            legacy_code: info.legacy_code,
+            display_name: info.display_name,
+            layout_direction: info.layout_direction.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LocaleSnapshot {
+    pub locale: String,
+    pub legacy_code: String,
+    pub display_name: String,
+    pub layout_direction: LayoutDirection,
+    pub revision: u64,
+}
+
+impl From<ui::LocaleSnapshot> for LocaleSnapshot {
+    fn from(snapshot: ui::LocaleSnapshot) -> Self {
+        Self {
+            locale: snapshot.locale,
+            legacy_code: snapshot.legacy_code,
+            display_name: snapshot.display_name,
+            layout_direction: snapshot.layout_direction.into(),
+            revision: snapshot.revision,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TextArg {
+    pub name: String,
+    pub value: String,
+}
+
+impl From<TextArg> for ui::TextArg {
+    fn from(arg: TextArg) -> Self {
+        Self {
+            name: arg.name,
+            value: arg.value,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait LocaleListener: Send + Sync {
+    fn on_locale_changed(&self, snapshot: LocaleSnapshot);
+}
+
+struct LocaleListenerBridge {
+    foreign: Arc<dyn LocaleListener>,
+}
+
+impl ui::LocaleListener for LocaleListenerBridge {
+    fn on_locale_changed(&self, snapshot: ui::LocaleSnapshot) {
+        self.foreign.on_locale_changed(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct LocaleSubscriptionHandle {
+    inner: ui::LocaleSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl LocaleSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+#[uniffi::export]
+pub fn supported_locales() -> Vec<LocaleInfo> {
+    ui::supported_locales()
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn translate_for_locale(locale: String, key: String, args: Vec<TextArg>) -> String {
+    let core_args: Vec<ui::TextArg> = args.into_iter().map(Into::into).collect();
+    ui::translate_for_locale(&locale, &key, &core_args)
+}
+
 #[derive(uniffi::Object)]
 pub struct AppHost {
     inner: ui::AppHost,
@@ -636,6 +751,36 @@ impl AppHost {
         Ok(self.inner.toggle_paste_tag(paste_id, tag_id)?)
     }
 
+    pub fn current_locale(&self) -> LocaleSnapshot {
+        self.inner.current_locale().into()
+    }
+
+    pub fn supported_locales(&self) -> Vec<LocaleInfo> {
+        self.inner
+            .supported_locales()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn set_locale(&self, locale: String) -> Result<LocaleSnapshot, CrossPasteError> {
+        Ok(self.inner.set_locale(&locale)?.into())
+    }
+
+    pub fn subscribe_locale(
+        &self,
+        listener: Arc<dyn LocaleListener>,
+    ) -> Result<Arc<LocaleSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(LocaleListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_locale(bridge)?;
+        Ok(Arc::new(LocaleSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn translate(&self, key: String, args: Vec<TextArg>) -> String {
+        let core_args: Vec<ui::TextArg> = args.into_iter().map(Into::into).collect();
+        self.inner.translate(&key, &core_args)
+    }
+
     pub fn format_relative_times(&self, timestamps_ms: Vec<i64>) -> Vec<RelativeTime> {
         self.inner
             .format_relative_times(&timestamps_ms)
@@ -757,6 +902,37 @@ mod tests {
             SyncStatus::Unavailable {
                 reason: "port in use".into()
             }
+        );
+    }
+
+    #[test]
+    fn localization_ffi_helpers_work_for_all_locales() {
+        let locales = supported_locales();
+        assert_eq!(locales.len(), 10);
+        assert!(
+            locales
+                .iter()
+                .any(|l| l.code == "zh-Hant" && l.legacy_code == "zh_hant")
+        );
+        assert!(
+            locales
+                .iter()
+                .any(|l| l.code == "fa" && l.layout_direction == LayoutDirection::RightToLeft)
+        );
+        assert_eq!(
+            translate_for_locale("zh".into(), "all_types".into(), vec![]),
+            "全部类型"
+        );
+        assert_eq!(
+            translate_for_locale(
+                "en".into(),
+                "character_count".into(),
+                vec![TextArg {
+                    name: "count".into(),
+                    value: "12".into(),
+                }],
+            ),
+            "12 characters"
         );
     }
 }

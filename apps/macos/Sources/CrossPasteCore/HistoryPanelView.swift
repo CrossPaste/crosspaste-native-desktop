@@ -179,6 +179,8 @@ private struct EditableTagChipView: View {
 /// separator, Delete) while leaving left-click, double-click, and long-press drag untouched.
 private struct TagContextMenuOverlay: NSViewRepresentable {
     let selectedColor: Int64
+    let renameTitle: String
+    let deleteTitle: String
     let onRename: () -> Void
     let onSelectColor: (Int64) -> Void
     let onDelete: () -> Void
@@ -195,6 +197,8 @@ private struct TagContextMenuOverlay: NSViewRepresentable {
 
     private func update(_ view: TagContextMenuNSView) {
         view.selectedColor = selectedColor
+        view.renameTitle = renameTitle
+        view.deleteTitle = deleteTitle
         view.onRename = onRename
         view.onSelectColor = onSelectColor
         view.onDelete = onDelete
@@ -303,6 +307,8 @@ private final class TagColorSwatchButton: NSControl {
 
 private final class TagContextMenuNSView: NSView {
     var selectedColor: Int64 = 0
+    var renameTitle: String = "Rename"
+    var deleteTitle: String = "Delete"
     var onRename: () -> Void = {}
     var onSelectColor: (Int64) -> Void = { _ in }
     var onDelete: () -> Void = {}
@@ -324,7 +330,7 @@ private final class TagContextMenuNSView: NSView {
         )
 
         let renameItem = NSMenuItem(
-            title: "Rename Tag",
+            title: renameTitle,
             action: #selector(TagContextMenuTarget.handleRename(_:)),
             keyEquivalent: ""
         )
@@ -339,7 +345,7 @@ private final class TagContextMenuNSView: NSView {
         menu.addItem(.separator())
 
         let deleteItem = NSMenuItem(
-            title: "Delete Tag",
+            title: deleteTitle,
             action: #selector(TagContextMenuTarget.handleDelete(_:)),
             keyEquivalent: ""
         )
@@ -417,6 +423,7 @@ public struct HistoryPanelView: View {
     @State private var dragStartTranslationX: CGFloat = 0
 
     @State private var visibleCardIndices: Set<Int> = []
+    @ObservedObject private var localeStore: LocaleStore
     @State private var stripWidth: CGFloat = 1200
     @State private var isToStartHovered: Bool = false
     @State private var searchFieldFrame: CGRect = .zero
@@ -435,6 +442,7 @@ public struct HistoryPanelView: View {
         onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in }
     ) {
         self.store = store
+        self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self.focusToken = focusToken
         self.previousAppName = previousAppName
         self.isAccessibilityTrusted = isAccessibilityTrusted
@@ -461,6 +469,7 @@ public struct HistoryPanelView: View {
             }
         }
         .coordinateSpace(name: "SearchWindowSpace")
+        .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
             onSearchFieldFrameChange(frame)
@@ -501,6 +510,7 @@ public struct HistoryPanelView: View {
                     detail: detail,
                     tags: store.tags,
                     relativeTime: store.relativeTimeLabel(for: detail.id),
+                    localeStore: localeStore,
                     onCopy: {
                         store.copyPaste(pasteId: detail.id)
                     },
@@ -545,7 +555,7 @@ public struct HistoryPanelView: View {
     private var leftRegion: some View {
         HStack(spacing: 8) {
             if let appName = previousAppName, !appName.isEmpty {
-                Text("Paste to \(appName)")
+                Text("\(localeStore.t("paste_to")) \(appName)")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -557,14 +567,14 @@ public struct HistoryPanelView: View {
             Spacer(minLength: 4)
 
             if case let .unavailable(reason) = store.syncStatus {
-                Label("Sync offline", systemImage: "exclamationmark.triangle.fill")
+                Label(localeStore.t("sync_status_disconnected"), systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .help("Sync unavailable: \(reason)")
             }
 
             if !isAccessibilityTrusted {
-                Button("Grant Accessibility") {
+                Button(localeStore.t("accessibility_permission_btn")) {
                     onOpenAccessibilitySettings()
                 }
                 .buttonStyle(.link)
@@ -584,7 +594,7 @@ public struct HistoryPanelView: View {
             Text("/")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            quickPasteKeycap("Double-click") {
+            quickPasteKeycap(localeStore.t("double_click")) {
                 if let selected = store.selectedCard {
                     onSelectPaste(selected.id, .default)
                 }
@@ -622,7 +632,7 @@ public struct HistoryPanelView: View {
                     get: { store.searchText },
                     set: { store.updateSearchText($0) }
                 ),
-                placeholder: "Search clipboard…",
+                placeholder: localeStore.t("search_clipboard"),
                 focusToken: focusToken,
                 isFocused: store.focusedZone == .searchInput,
                 onFocusChanged: { focused in
@@ -874,6 +884,8 @@ public struct HistoryPanelView: View {
         .overlay {
             TagContextMenuOverlay(
                 selectedColor: tag.color,
+                renameTitle: localeStore.t("rename"),
+                deleteTitle: localeStore.t("delete"),
                 onRename: {
                     store.startEditingTag(tag.id)
                 },
@@ -895,7 +907,7 @@ public struct HistoryPanelView: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.uturn.backward")
                     .font(.system(size: 11, weight: .semibold))
-                Text("Cancel Cut")
+                Text(localeStore.t("cancel_cut"))
                     .font(.system(size: 11, weight: .medium))
             }
             .foregroundStyle(.white)
@@ -959,6 +971,7 @@ public struct HistoryPanelView: View {
                                             pasteTagsState: store.pasteTagsState(for: card.id),
                                             connectedDevices: store.connectedDevices,
                                             isEditingTitle: store.editingCardTitlePasteId == card.id,
+                                            localeStore: localeStore,
                                             onSelect: {
                                                 store.select(pasteId: card.id)
                                                 store.focusZone(.pasteList)

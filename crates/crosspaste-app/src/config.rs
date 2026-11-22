@@ -15,6 +15,11 @@ pub const CONFIG_FILE_NAME: &str = "appConfig.json";
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    /// UI language code stored in `appConfig.json` (Kotlin legacy codes: `en`, `zh`, `zh_hant`, …).
+    /// `None` when the user has not explicitly saved a language preference yet, allowing first-launch
+    /// detection from the OS preferred locale.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Whether the GUI app registers itself to launch at login (Kotlin `enableAutoStartUp`).
     #[serde(default = "default_true")]
     pub enable_auto_start_up: bool,
@@ -143,6 +148,7 @@ impl Default for PasteSyncConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: None,
             enable_auto_start_up: true,
             use_default_storage_path: true,
             storage_path: String::new(),
@@ -216,6 +222,28 @@ pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
     }
 }
 
+/// Updates a single string field in `appConfig.json` while preserving all other fields
+/// (including Kotlin-only settings that Rust does not model yet).
+pub fn update_app_config_string_field(
+    persist: &OneFilePersist,
+    key: &str,
+    value: &str,
+) -> std::io::Result<()> {
+    let mut map = match persist.read::<serde_json::Map<String, serde_json::Value>>() {
+        Ok(Some(existing)) => existing,
+        Ok(None) => serde_json::Map::new(),
+        Err(crate::persist::ReadError::Io(e)) => return Err(e),
+        Err(crate::persist::ReadError::Corrupt(e)) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt app config {}: {e}", persist.path().display()),
+            ));
+        }
+    };
+    map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+    persist.save(&map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +265,7 @@ mod tests {
         assert_eq!(
             config,
             AppConfig {
+                language: Some("en".to_string()),
                 use_default_storage_path: false,
                 storage_path: "/data/cp".to_string(),
                 port: 13130,
@@ -274,7 +303,14 @@ mod tests {
 
     #[test]
     fn missing_fields_use_kotlin_defaults() {
-        assert_eq!(load(br#"{"language":"en"}"#), AppConfig::default());
+        assert_eq!(load(br#"{}"#), AppConfig::default());
+        assert_eq!(
+            load(br#"{"language":"en"}"#),
+            AppConfig {
+                language: Some("en".to_string()),
+                ..AppConfig::default()
+            }
+        );
         assert!(!AppConfig::default().enable_clipboard_relay);
     }
 
@@ -331,5 +367,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let persist = OneFilePersist::new(dir.path().join(CONFIG_FILE_NAME));
         assert_eq!(load_app_config(&persist), AppConfig::default());
+    }
+
+    #[test]
+    fn update_string_field_preserves_unknown_kotlin_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let persist = OneFilePersist::new(dir.path().join(CONFIG_FILE_NAME));
+        persist
+            .save_bytes(br#"{"language":"en","customKotlinKey":123,"port":13130}"#)
+            .unwrap();
+
+        update_app_config_string_field(&persist, "language", "zh_hant").unwrap();
+
+        let raw: serde_json::Value = persist.read().unwrap().unwrap();
+        assert_eq!(raw["language"], "zh_hant");
+        assert_eq!(raw["customKotlinKey"], 123);
+        assert_eq!(raw["port"], 13130);
+        assert_eq!(
+            load_app_config(&persist).language.as_deref(),
+            Some("zh_hant")
+        );
     }
 }
