@@ -21,6 +21,7 @@ internal static unsafe partial class Win32Interop
     public const uint VkV = 0x56;
     public const ushort VkControl = 0x11;
 
+    public const uint WmNull = 0x0000;
     public const uint WmHotkey = 0x0312;
     public const uint WmUser = 0x0400;
     public const uint WmTrayIcon = WmUser + 0x101;
@@ -52,9 +53,14 @@ internal static unsafe partial class Win32Interop
     private const uint MbSetForeground = 0x00010000;
 
     private const nint IdiApplication = 32512;
+    private const uint ImageIcon = 1;
+    private const uint LrLoadFromFile = 0x0010;
+    private const int SmCxSmIcon = 49;
+    private const int SmCySmIcon = 50;
 
     private static readonly ConcurrentDictionary<nint, Func<uint, nuint, nint, bool>> SubclassHandlers = new();
     private const nuint SubclassId = 0x4350_0001;
+    private static nint _ownedTrayIcon;
 
     [LibraryImport("user32.dll")]
     public static partial uint GetDpiForWindow(nint hWnd);
@@ -132,6 +138,20 @@ internal static unsafe partial class Win32Interop
     [LibraryImport("user32.dll", EntryPoint = "LoadIconW")]
     private static partial nint LoadIcon(nint hInstance, nint lpIconName);
 
+    [LibraryImport("user32.dll", EntryPoint = "LoadImageW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint LoadImage(nint hInst, string name, uint type, int cx, int cy, uint fuLoad);
+
+    [LibraryImport("user32.dll")]
+    private static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyIcon(nint hIcon);
+
+    [LibraryImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PostMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
+
     [LibraryImport("user32.dll")]
     private static partial nint CreatePopupMenu();
 
@@ -191,15 +211,21 @@ internal static unsafe partial class Win32Interop
         return DefSubclassProc(hWnd, uMsg, wParam, lParam);
     }
 
+    public static string? ResolveTrayIconPath()
+    {
+        var candidate = Path.Combine(AppContext.BaseDirectory, "Assets", "Icons", "crosspaste.ico");
+        return File.Exists(candidate) ? candidate : null;
+    }
+
     public static bool AddTrayIcon(nint hWnd, uint id, string tooltip)
     {
-        var data = CreateNotifyIconData(hWnd, id, tooltip);
+        var data = CreateNotifyIconData(hWnd, id, tooltip, includeIcon: true);
         return ShellNotifyIcon(NimAdd, &data);
     }
 
     public static bool UpdateTrayIconTooltip(nint hWnd, uint id, string tooltip)
     {
-        var data = CreateNotifyIconData(hWnd, id, tooltip);
+        var data = CreateNotifyIconData(hWnd, id, tooltip, includeIcon: false);
         data.uFlags = NifTip;
         return ShellNotifyIcon(NimModify, &data);
     }
@@ -213,6 +239,7 @@ internal static unsafe partial class Win32Interop
             uID = id
         };
         ShellNotifyIcon(NimDelete, &data);
+        DestroyOwnedTrayIcon();
     }
 
     public static uint ShowTrayContextMenu(nint hWnd, string syncStatusLabel, uint openCmdId, uint quitCmdId)
@@ -232,7 +259,9 @@ internal static unsafe partial class Win32Interop
 
             GetCursorPos(out var pt);
             SetForegroundWindow(hWnd);
-            return TrackPopupMenu(menu, TpmReturnCmd | TpmRightButton, pt.X, pt.Y, 0, hWnd, 0);
+            var cmd = TrackPopupMenu(menu, TpmReturnCmd | TpmRightButton, pt.X, pt.Y, 0, hWnd, 0);
+            PostMessage(hWnd, WmNull, 0, 0);
+            return cmd;
         }
         finally
         {
@@ -266,16 +295,45 @@ internal static unsafe partial class Win32Interop
         return input;
     }
 
-    private static NotifyIconDataW CreateNotifyIconData(nint hWnd, uint id, string tooltip)
+    private static nint LoadTrayIcon()
+    {
+        DestroyOwnedTrayIcon();
+
+        var iconPath = ResolveTrayIconPath();
+        if (iconPath is not null)
+        {
+            var cx = GetSystemMetrics(SmCxSmIcon);
+            var cy = GetSystemMetrics(SmCySmIcon);
+            var loaded = LoadImage(0, iconPath, ImageIcon, cx > 0 ? cx : 16, cy > 0 ? cy : 16, LrLoadFromFile);
+            if (loaded != 0)
+            {
+                _ownedTrayIcon = loaded;
+                return loaded;
+            }
+        }
+
+        return LoadIcon(0, IdiApplication);
+    }
+
+    private static void DestroyOwnedTrayIcon()
+    {
+        if (_ownedTrayIcon != 0)
+        {
+            DestroyIcon(_ownedTrayIcon);
+            _ownedTrayIcon = 0;
+        }
+    }
+
+    private static NotifyIconDataW CreateNotifyIconData(nint hWnd, uint id, string tooltip, bool includeIcon)
     {
         var data = new NotifyIconDataW
         {
             cbSize = (uint)sizeof(NotifyIconDataW),
             hWnd = hWnd,
             uID = id,
-            uFlags = NifMessage | NifIcon | NifTip,
+            uFlags = includeIcon ? (NifMessage | NifIcon | NifTip) : NifTip,
             uCallbackMessage = WmTrayIcon,
-            hIcon = LoadIcon(0, IdiApplication)
+            hIcon = includeIcon ? LoadTrayIcon() : 0
         };
 
         var span = tooltip.AsSpan();

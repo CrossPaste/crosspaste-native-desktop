@@ -2,14 +2,71 @@ import AppKit
 import CrossPasteFFI
 import Foundation
 
+/// Action triggered by clicking the macOS menu bar status item.
+public enum StatusBarClickAction: Equatable, Sendable {
+    case togglePanel
+    case showMenu
+}
+
+/// Pure event router for status bar clicks: primary click toggles the search window,
+/// secondary click (or Control-click) opens the context menu.
+public enum StatusBarClickRouter {
+    public static func action(
+        for eventType: NSEvent.EventType?,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> StatusBarClickAction {
+        switch eventType {
+        case .rightMouseUp, .rightMouseDown:
+            return .showMenu
+        case .leftMouseUp where modifierFlags.contains(.control),
+             .leftMouseDown where modifierFlags.contains(.control):
+            return .showMenu
+        default:
+            return .togglePanel
+        }
+    }
+}
+
+/// Loads the CrossPaste monochrome menu bar template icon from the app or SwiftPM resource bundle.
+public enum TrayIconLoader {
+    public static let iconPointSize = NSSize(width: 18, height: 18)
+
+    public static func loadMenuBarIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "crosspaste_mac_tray", withExtension: "png"),
+           let image = makeTemplateImage(from: url)
+        {
+            return image
+        }
+        if let url = Bundle.module.url(forResource: "crosspaste_mac_tray", withExtension: "png"),
+           let image = makeTemplateImage(from: url)
+        {
+            return image
+        }
+        let fallback = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "CrossPaste")
+        fallback?.isTemplate = true
+        return fallback
+    }
+
+    private static func makeTemplateImage(from url: URL) -> NSImage? {
+        guard let image = NSImage(contentsOf: url) else {
+            return nil
+        }
+        image.size = iconPointSize
+        image.isTemplate = true
+        image.accessibilityDescription = "CrossPaste"
+        return image
+    }
+}
+
 @MainActor
-public final class AppDelegate: NSObject, NSApplicationDelegate {
+public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let launchOptions: LaunchOptions
     private let lifecycle: AppLifecycleController
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private var hotKeyManager: GlobalHotKeyManager?
     private var statusItem: NSStatusItem?
+    private var statusMenu: NSMenu?
     private var syncStatusMenuItem: NSMenuItem?
     private var signalSources: [DispatchSourceSignal] = []
 
@@ -67,12 +124,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusBarItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: "CrossPaste")
-            button.image?.isTemplate = true
+            button.image = TrayIconLoader.loadMenuBarIcon()
             button.toolTip = "CrossPaste (\(GlobalHotKeyManager.defaultDisplayString))"
+            button.target = self
+            button.action = #selector(handleStatusItemClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         let menu = NSMenu()
+        menu.delegate = self
 
         let openItem = NSMenuItem(
             title: "Open History (\(GlobalHotKeyManager.defaultDisplayString))",
@@ -105,8 +165,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        item.menu = menu
+        self.statusMenu = menu
         self.statusItem = item
+        self.panelController.statusItemScreenFrameProvider = { [weak item] in
+            item?.button?.window?.frame
+        }
+    }
+
+    public func menuDidClose(_ menu: NSMenu) {
+        if menu === statusMenu {
+            statusItem?.menu = nil
+        }
+    }
+
+    @objc private func handleStatusItemClick(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let action = StatusBarClickRouter.action(
+            for: event?.type,
+            modifierFlags: event?.modifierFlags ?? []
+        )
+        switch action {
+        case .togglePanel:
+            panelController.togglePanel()
+        case .showMenu:
+            panelController.hidePanel(restoreFocus: false)
+            guard let statusItem, let statusMenu else { return }
+            statusItem.menu = statusMenu
+            statusItem.button?.performClick(nil)
+            // Ensure menu is cleared if performClick did not present synchronously.
+            if statusItem.menu === statusMenu {
+                statusItem.menu = nil
+            }
+        }
     }
 
     private func updateSyncMenuLabel(_ status: SyncStatus) {

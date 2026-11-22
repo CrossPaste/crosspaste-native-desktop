@@ -37,6 +37,9 @@ let package = Package(
             name: "CrossPasteCore",
             dependencies: ["CrossPasteFFI"],
             path: "Sources/CrossPasteCore",
+            resources: [
+                .copy("Resources/crosspaste_mac_tray.png"),
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("AVFoundation"),
