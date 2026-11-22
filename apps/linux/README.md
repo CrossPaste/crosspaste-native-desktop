@@ -56,8 +56,8 @@ For sessions without a built-in system tray or global shortcut portal (such as G
 ```bash
 install -Dm644 apps/linux/data/com.crosspaste.desktop.desktop \
   ~/.local/share/applications/com.crosspaste.desktop.desktop
-install -Dm644 assets/icons/app/crosspaste.png \
-  ~/.local/share/icons/hicolor/1024x1024/apps/com.crosspaste.desktop.png
+install -Dm644 apps/linux/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png \
+  ~/.local/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png
 ```
 
 ## Linux Session Validation Checklist
