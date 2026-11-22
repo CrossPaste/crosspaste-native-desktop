@@ -39,10 +39,12 @@ let package = Package(
             path: "Sources/CrossPasteCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),
+                .linkedFramework("AVFoundation"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("SwiftUI"),
+                .linkedFramework("Vision"),
             ]
         ),
         .executableTarget(

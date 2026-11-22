@@ -1,13 +1,22 @@
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use crosspaste_app::paste::plugin::type_plugin::PasteWriteScope;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
+use crosspaste_core::paste::search_content::create_search_content;
+use crosspaste_core::paste::{PasteType, reader};
+use crosspaste_core::time::now_epoch_millis;
+use crosspaste_storage::paste::files::clear_paste_data;
+use crosspaste_storage::sync::sync_state;
+use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::model::{
-    HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT,
-    PasteDetailViewModel, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+    ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT,
+    MIN_SEARCH_WINDOW_HEIGHT, PasteDetailViewModel, PasteTagViewModel, PasteWriteMode,
+    PasteWriteOutcome, SyncStatus,
 };
 use crate::relative_time::{RelativeTime, format_relative_times_now};
 
@@ -24,7 +33,8 @@ pub struct AppHost {
     app_instance_id: String,
     search_window_height: u32,
     history: Mutex<Option<Arc<HistoryService>>>,
-    service_host: Mutex<Option<ServiceHost>>,
+    pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
+    service_host: RwLock<Option<ServiceHost>>,
 }
 
 impl AppHost {
@@ -54,13 +64,49 @@ impl AppHost {
             MAX_SEARCH_WINDOW_HEIGHT as i32,
         ) as u32;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
-        let history = Arc::new(HistoryService::new(app.paste_dao().clone(), runtime));
+        let paste_dao = app.paste_dao().clone();
+        let task_dao = Arc::new(SqlTaskDao::new(app.database().clone()));
+        let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
+        let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
+
+        // Resume any pending delayed-delete tasks left in PREPARING/EXECUTING across restarts.
+        if let Ok(tasks) = task_dao.get_preparing_delayed_delete_tasks() {
+            let now = now_epoch_millis();
+            for task in tasks {
+                let Some(paste_id) = task.paste_data_id else {
+                    continue;
+                };
+                let already_executing = task.status == task_status::EXECUTING;
+                let delay_ms = if already_executing {
+                    0
+                } else {
+                    match PasteTaskExtraInfo::from_json(&task.extra_info) {
+                        Ok(PasteTaskExtraInfo::DelayedDelete(info)) => {
+                            (info.execute_after - now).max(0) as u64
+                        }
+                        _ => 0,
+                    }
+                };
+                Self::spawn_delayed_delete(
+                    &runtime,
+                    &pending_cut_tasks,
+                    paste_dao.clone(),
+                    task_dao.clone(),
+                    paste_id,
+                    task.task_id,
+                    Duration::from_millis(delay_ms),
+                    already_executing,
+                );
+            }
+        }
+
         Ok(Self {
             sync_status,
             app_instance_id,
             search_window_height,
             history: Mutex::new(Some(history)),
-            service_host: Mutex::new(Some(service_host)),
+            pending_cut_tasks,
+            service_host: RwLock::new(Some(service_host)),
         })
     }
 
@@ -79,7 +125,7 @@ impl AppHost {
 
     pub fn is_running(&self) -> bool {
         self.service_host
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .is_some_and(ServiceHost::is_running)
@@ -115,7 +161,7 @@ impl AppHost {
         let (paste_dao, pasteboard, runtime) = {
             let guard = self
                 .service_host
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let host = guard.as_ref().ok_or(UiError::HostStopped)?;
             let app = host.app().ok_or(UiError::HostStopped)?;
@@ -187,6 +233,245 @@ impl AppHost {
         let (paste_dao, _) = self.daos()?;
         paste_dao.mark_delete_paste_data(paste_id)?;
         Ok(())
+    }
+
+    /// Updates a paste's user-edited display title (`extraInfo.name`) using CAS against the
+    /// stored appear item (matching Kotlin `UpdatePasteItemHelper.updateName`), retrying up to
+    /// 3 times if concurrent metadata writes (such as OpenGraph titles) raced with the edit.
+    pub fn update_paste_title(&self, paste_id: i64, title: String) -> Result<(), UiError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::InvalidInput("paste title cannot be empty".into()));
+        }
+        let (paste_dao, _) = self.daos()?;
+        for _ in 0..3 {
+            let paste = paste_dao
+                .get_loaded_paste_data(paste_id)?
+                .ok_or(UiError::PasteNotFound { paste_id })?;
+            let Some(mut updated_item) = paste.paste_appear_item.clone() else {
+                return Err(UiError::PasteNotFound { paste_id });
+            };
+            updated_item.set_user_edit_name(trimmed.to_owned());
+            let body_content = reader::get_search_content(&updated_item);
+            let mut search_parts: Vec<&str> = vec![trimmed];
+            if let Some(body) = body_content.as_deref() {
+                search_parts.push(body);
+            }
+            let search_content = create_search_content(paste.source.as_deref(), search_parts);
+            if paste_dao.update_paste_appear_item_if_unchanged(
+                &paste,
+                &updated_item,
+                &search_content,
+                0,
+            )? {
+                return Ok(());
+            }
+        }
+        Err(UiError::Database(format!(
+            "concurrent update prevented saving title for paste {paste_id}"
+        )))
+    }
+
+    /// Copies the paste to the system clipboard (`local_only = true`) and marks it for delayed
+    /// deletion (`cut_paste_data`), scheduling physical managed-file cleanup + row deletion once
+    /// the undo window expires (matching Kotlin `DesktopPasteMenuService.cutPasteData`).
+    ///
+    /// Product design note: CrossPaste intentionally supports only a single active cut operation
+    /// per item (and tracks a single pending undo pill in the UI). Duplicate cuts on the same
+    /// paste are ignored atomically inside `cut_paste_data`.
+    pub fn cut_paste(
+        &self,
+        paste_id: i64,
+        undo_delay_ms: i64,
+    ) -> Result<PasteWriteOutcome, UiError> {
+        let outcome = self.copy_paste(paste_id, PasteWriteMode::Default, false)?;
+        let delay = undo_delay_ms.max(1_000);
+        self.schedule_cut_deletion(paste_id, delay)?;
+        Ok(outcome)
+    }
+
+    /// Cancels a pending cut by atomically transitioning its `PREPARING` delayed-delete task to
+    /// `SUCCESS` and restoring the paste to `LOADED` inside a single SQLite write transaction.
+    ///
+    /// Returns [`UiError::PasteNotFound`] if the undo window has already expired and cleanup
+    /// claimed execution, so the UI never reports a false cancellation after files are deleted.
+    pub fn cancel_cut(&self, paste_id: i64) -> Result<(), UiError> {
+        if let Some(handles) = self
+            .pending_cut_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&paste_id)
+        {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+        let (_, task_dao) = self.paste_and_task_daos()?;
+        let cancelled = task_dao.cancel_delayed_delete_and_restore_paste(paste_id)?;
+        if !cancelled {
+            return Err(UiError::PasteNotFound { paste_id });
+        }
+        Ok(())
+    }
+
+    fn schedule_cut_deletion(&self, paste_id: i64, delay_ms: i64) -> Result<(), UiError> {
+        let (paste_dao, task_dao, runtime) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+            (
+                app.paste_dao().clone(),
+                Arc::new(SqlTaskDao::new(app.database().clone())),
+                runtime,
+            )
+        };
+        let task_ids = paste_dao.cut_paste_data(paste_id, delay_ms)?;
+        let delay = Duration::from_millis(delay_ms.max(0) as u64);
+        for task_id in task_ids {
+            Self::spawn_delayed_delete(
+                &runtime,
+                &self.pending_cut_tasks,
+                paste_dao.clone(),
+                task_dao.clone(),
+                paste_id,
+                task_id,
+                delay,
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_delayed_delete(
+        runtime: &tokio::runtime::Handle,
+        pending_cut_tasks: &Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
+        paste_dao: Arc<crosspaste_storage::paste::SqlPasteDao>,
+        task_dao: Arc<SqlTaskDao>,
+        paste_id: i64,
+        task_id: i64,
+        delay: Duration,
+        already_executing: bool,
+    ) {
+        let pending_map = pending_cut_tasks.clone();
+        let handle = runtime.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                // Atomically claim the PREPARING task (unless resuming an interrupted EXECUTING
+                // task from a prior run). If cancel_cut already won the transaction, do nothing.
+                let owns_cleanup = already_executing
+                    || task_dao
+                        .claim_delayed_delete_task(task_id, paste_id)
+                        .unwrap_or(false);
+                if owns_cleanup {
+                    if let Ok(Some(paste)) = paste_dao.get_delete_paste_data(paste_id) {
+                        clear_paste_data(&paste, paste_dao.user_data_path_provider());
+                        let _ = paste_dao.delete_paste_data(paste_id);
+                    }
+                    let _ = task_dao.success_task(task_id, None);
+                }
+            })
+            .await;
+            pending_map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&paste_id);
+        });
+        pending_cut_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(paste_id)
+            .or_default()
+            .push(handle.abort_handle());
+    }
+
+    fn paste_and_task_daos(
+        &self,
+    ) -> Result<(Arc<crosspaste_storage::paste::SqlPasteDao>, Arc<SqlTaskDao>), UiError> {
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        Ok((
+            app.paste_dao().clone(),
+            Arc::new(SqlTaskDao::new(app.database().clone())),
+        ))
+    }
+
+    /// Returns currently `CONNECTED` paired devices for the card context menu's "Sync to" submenu.
+    pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, UiError> {
+        let sync_manager = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            app.sync_manager().clone()
+        };
+        let infos = sync_manager.subscribe_real_time_sync_runtime_infos();
+        let connected = infos
+            .borrow()
+            .iter()
+            .filter(|info| info.connect_state == sync_state::CONNECTED)
+            .map(|info| ConnectedDeviceViewModel {
+                app_instance_id: info.app_instance_id.clone(),
+                display_name: info.display_name().to_owned(),
+            })
+            .collect();
+        Ok(connected)
+    }
+
+    /// Sends a single local paste directly to a specific paired peer device ("Sync to"),
+    /// routing file/image pastes through `send_file_paste` and non-file pastes through
+    /// `send_paste`. Holds only a shared read lock on `service_host` so concurrent UI reads
+    /// (`get_paste_detail`, history queries, device list) never block during network transfer.
+    pub fn sync_paste_to_device(
+        &self,
+        paste_id: i64,
+        target_app_instance_id: String,
+    ) -> Result<(), UiError> {
+        let target = target_app_instance_id.trim();
+        if target.is_empty() {
+            return Err(UiError::InvalidInput(
+                "target device id cannot be empty".into(),
+            ));
+        }
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        let paste = app
+            .paste_dao()
+            .get_loaded_paste_data(paste_id)?
+            .ok_or(UiError::PasteNotFound { paste_id })?;
+        if paste.remote {
+            return Err(UiError::InvalidInput(
+                "only local pastes can be sent to another device".into(),
+            ));
+        }
+        let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+        let paste_type = paste.paste_type();
+        if paste_type == PasteType::FILE || paste_type == PasteType::IMAGE {
+            runtime
+                .block_on(app.send_file_paste(paste_id, target))
+                .map(|_| ())
+                .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
+        } else {
+            runtime
+                .block_on(app.send_paste(paste_id, target))
+                .map_err(|err| UiError::SyncFailed(format!("{err:?}")))
+        }
     }
 
     /// Returns all tags ordered by `sortOrder ASC`.
@@ -283,7 +568,7 @@ impl AppHost {
     > {
         let guard = self
             .service_host
-            .lock()
+            .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
@@ -293,6 +578,16 @@ impl AppHost {
     /// Cancels all remaining history subscriptions, stops application services, closes SQLite,
     /// and releases `app.lock`. Safe to call more than once.
     pub fn shutdown(&self) {
+        let handles: Vec<tokio::task::AbortHandle> = self
+            .pending_cut_tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .flat_map(|(_, list)| list)
+            .collect();
+        for handle in handles {
+            handle.abort();
+        }
         if let Some(history) = self
             .history
             .lock()
@@ -303,7 +598,7 @@ impl AppHost {
         }
         if let Some(mut host) = self
             .service_host
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         {
@@ -381,7 +676,7 @@ mod tests {
 
         // Insert a paste directly through the underlying DAO and verify query_history_page sees it.
         let paste_id = {
-            let guard = host.service_host.lock().unwrap();
+            let guard = host.service_host.read().unwrap();
             let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
             let paste = PasteData {
                 app_instance_id: "ui-core-test".into(),
@@ -469,7 +764,7 @@ mod tests {
         assert_eq!(host.search_window_height(), 332);
 
         let (p1, p2) = {
-            let guard = host.service_host.lock().unwrap();
+            let guard = host.service_host.read().unwrap();
             let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
             let paste1 = PasteData {
                 app_instance_id: "ui-core-test".into(),
@@ -601,6 +896,222 @@ mod tests {
         )
         .unwrap();
         assert_eq!(host.search_window_height(), MIN_SEARCH_WINDOW_HEIGHT);
+        host.shutdown();
+    }
+
+    #[test]
+    fn update_paste_title_cancel_cut_and_connected_devices_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let paste_id = {
+            let guard = host.service_host.read().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 5000,
+                source: Some("Safari".into()),
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "body text".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            dao.create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap()
+        };
+
+        assert!(matches!(
+            host.update_paste_title(paste_id, "   ".into()),
+            Err(UiError::InvalidInput(_))
+        ));
+
+        host.update_paste_title(paste_id, "Release Notes".into())
+            .unwrap();
+        for term in ["Safari", "Release", "body"] {
+            let found = host
+                .query_history_page(HistoryQuery {
+                    generation: 1,
+                    search_text: term.into(),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert_eq!(
+                found.items.len(),
+                1,
+                "expected renamed paste to match search term `{term}`"
+            );
+            assert_eq!(found.items[0].title.as_deref(), Some("Release Notes"));
+        }
+
+        // Schedule cut deletion and cancel it before expiry -> row restored & task invalidated.
+        host.schedule_cut_deletion(paste_id, 5_000).unwrap();
+        let after_cut = host
+            .query_history_page(HistoryQuery {
+                generation: 2,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(after_cut.items.is_empty());
+
+        host.cancel_cut(paste_id).unwrap();
+        let after_cancel = host
+            .query_history_page(HistoryQuery {
+                generation: 3,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(after_cancel.items.len(), 1);
+        assert_eq!(after_cancel.items[0].id, paste_id);
+        {
+            let (_, task_dao) = host.paste_and_task_daos().unwrap();
+            assert!(
+                task_dao
+                    .get_preparing_delayed_delete_tasks()
+                    .unwrap()
+                    .is_empty(),
+                "cancel_cut must invalidate preparing delayed-delete tasks"
+            );
+        }
+
+        // Let a short delayed-delete cut expire and verify managed file & row are physically deleted.
+        let (file_paste_id, managed_file_path) = {
+            let guard = host.service_host.read().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let paths = dao.user_data_path_provider();
+            let rel_path = "cut-test/sample.txt";
+            let full_path = paths
+                .resolve(crosspaste_storage::path::AppFileType::File)
+                .join(rel_path);
+            std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+            std::fs::write(&full_path, b"hello").unwrap();
+
+            let mut tree = indexmap::IndexMap::new();
+            tree.insert(
+                "sample.txt".into(),
+                crosspaste_core::paste::FileInfoTree::File {
+                    size: 5,
+                    hash: "h".into(),
+                },
+            );
+            let paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::FILE.code,
+                create_time: 6000,
+                paste_appear_item: Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    None,
+                    vec![rel_path.into()],
+                    tree,
+                    None,
+                ))),
+                ..Default::default()
+            };
+            let id = dao
+                .create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap();
+            (id, full_path)
+        };
+        assert!(managed_file_path.exists());
+        host.schedule_cut_deletion(file_paste_id, 50).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while managed_file_path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !managed_file_path.exists(),
+            "expired cut must physically delete managed file"
+        );
+        {
+            let (paste_dao, task_dao) = host.paste_and_task_daos().unwrap();
+            assert!(
+                paste_dao
+                    .get_delete_paste_data(file_paste_id)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                task_dao
+                    .get_preparing_delayed_delete_tasks()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        assert!(host.list_connected_devices().unwrap().is_empty());
+        assert!(matches!(
+            host.sync_paste_to_device(paste_id, "  ".into()),
+            Err(UiError::InvalidInput(_))
+        ));
+
+        // Verify atomic race between cleanup claim and cancel_cut: once cleanup claims EXECUTING,
+        // cancel_cut must fail and never restore the paste to LOADED.
+        let race_paste_id = {
+            let guard = host.service_host.read().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 7000,
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "race item".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            dao.create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap()
+        };
+        let (paste_dao, task_dao) = host.paste_and_task_daos().unwrap();
+        let race_tasks = paste_dao.cut_paste_data(race_paste_id, 60_000).unwrap();
+        assert_eq!(race_tasks.len(), 1);
+        // Product design: duplicate cut on the same item must not enqueue a second active task.
+        assert!(
+            paste_dao
+                .cut_paste_data(race_paste_id, 60_000)
+                .unwrap()
+                .is_empty(),
+            "duplicate cut_paste_data must be a no-op while an active cut task exists"
+        );
+        assert!(
+            task_dao
+                .claim_delayed_delete_task(race_tasks[0], race_paste_id)
+                .unwrap()
+        );
+        // Even if a stray PREPARING task existed alongside an EXECUTING task, cancel_cut must
+        // refuse to restore the paste while cleanup is executing.
+        let _ = task_dao
+            .create_task(
+                Some(race_paste_id),
+                crosspaste_storage::task::task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::DelayedDelete(
+                    crosspaste_storage::task::DelayedDeleteExtraInfo::new(
+                        now_epoch_millis() + 60_000,
+                    ),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            host.cancel_cut(race_paste_id),
+            Err(UiError::PasteNotFound {
+                paste_id: race_paste_id
+            })
+        );
+        assert!(
+            paste_dao
+                .get_loaded_paste_data(race_paste_id)
+                .unwrap()
+                .is_none(),
+            "claimed cut must never be restored to LOADED by late cancel_cut"
+        );
+
         host.shutdown();
     }
 }

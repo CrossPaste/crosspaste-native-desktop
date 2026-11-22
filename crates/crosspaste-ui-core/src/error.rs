@@ -23,6 +23,8 @@ pub enum UiError {
     PasteboardUnavailable,
     /// Writing the selected paste to the system clipboard failed.
     ClipboardWriteFailed(String),
+    /// Sending a paste to a paired peer failed.
+    SyncFailed(String),
 }
 
 impl fmt::Display for UiError {
@@ -47,6 +49,7 @@ impl fmt::Display for UiError {
             Self::ClipboardWriteFailed(msg) => {
                 write!(f, "failed to write paste to clipboard: {msg}")
             }
+            Self::SyncFailed(msg) => write!(f, "sync failed: {msg}"),
         }
     }
 }

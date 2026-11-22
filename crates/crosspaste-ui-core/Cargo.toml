@@ -17,4 +17,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-platform = { path = "../crosspaste-platform" }
+indexmap = { workspace = true }
 tempfile = { workspace = true }

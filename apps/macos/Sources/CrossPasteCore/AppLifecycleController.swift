@@ -120,6 +120,8 @@ public final class AppLifecycleController: @unchecked Sendable {
             return "System clipboard is unavailable."
         case let .ClipboardWriteFailed(message):
             return "Failed to write to clipboard: \(message)"
+        case let .SyncFailed(message):
+            return "Sync failed: \(message)"
         }
     }
 }

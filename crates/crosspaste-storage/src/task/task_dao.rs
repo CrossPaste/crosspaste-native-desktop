@@ -116,6 +116,134 @@ impl SqlTaskDao {
         )?;
         Ok(())
     }
+
+    /// Returns all `PREPARING` or interrupted `EXECUTING` `DELAYED_DELETE_PASTE_TASK` rows so
+    /// pending cuts can be resumed after an app restart.
+    pub fn get_preparing_delayed_delete_tasks(&self) -> Result<Vec<PasteTask>> {
+        let conn = self.database.connection();
+        let mut stmt = conn.prepare(
+            "SELECT taskId, pasteDataId, taskType, status, createTime, modifyTime, extraInfo
+FROM PasteTaskEntity
+WHERE taskType = ?1 AND status IN (?2, ?3)
+ORDER BY taskId ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING,
+                task_status::EXECUTING,
+            ],
+            |row| {
+                Ok(PasteTask {
+                    task_id: row.get(0)?,
+                    paste_data_id: row.get(1)?,
+                    task_type: row.get(2)?,
+                    status: row.get(3)?,
+                    create_time: row.get(4)?,
+                    modify_time: row.get(5)?,
+                    extra_info: row.get(6)?,
+                })
+            },
+        )?;
+        rows.collect()
+    }
+
+    /// Atomically claims a `PREPARING` delayed-delete task for execution (`PREPARING -> EXECUTING`)
+    /// inside a write transaction, verifying the paste is still in `DELETED` state. Returns `true`
+    /// only if this caller now exclusively owns physical cleanup; returns `false` if `cancel_cut`
+    /// already cancelled the task or restored the paste.
+    pub fn claim_delayed_delete_task(&self, task_id: i64, paste_id: i64) -> Result<bool> {
+        let mut conn = self.database.connection();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let paste_is_deleted: bool = tx
+            .query_row(
+                "SELECT pasteState = ?1 FROM PasteDataEntity WHERE id = ?2",
+                params![crosspaste_core::paste::paste_state::DELETED, paste_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !paste_is_deleted {
+            tx.execute(
+                "UPDATE PasteTaskEntity SET status = ?1, modifyTime = ?2 WHERE taskId = ?3 AND status = ?4",
+                params![
+                    task_status::SUCCESS,
+                    now_epoch_millis(),
+                    task_id,
+                    task_status::PREPARING,
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(false);
+        }
+        let claimed = tx.execute(
+            "UPDATE PasteTaskEntity
+SET status = ?1, modifyTime = ?2
+WHERE taskId = ?3 AND pasteDataId = ?4 AND taskType = ?5 AND status = ?6",
+            params![
+                task_status::EXECUTING,
+                now_epoch_millis(),
+                task_id,
+                paste_id,
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(claimed == 1)
+    }
+
+    /// Atomically cancels any `PREPARING` delayed-delete task for `paste_id` and restores the
+    /// paste from `DELETED` back to `LOADED` inside a single write transaction.
+    ///
+    /// Returns `true` if cancellation won the race (so cleanup will not delete files), or `false`
+    /// if cleanup has already claimed `EXECUTING` or completed.
+    pub fn cancel_delayed_delete_and_restore_paste(&self, paste_id: i64) -> Result<bool> {
+        let mut conn = self.database.connection();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let has_executing: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM PasteTaskEntity
+                WHERE pasteDataId = ?1 AND taskType = ?2 AND status = ?3
+            )",
+            params![
+                paste_id,
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::EXECUTING,
+            ],
+            |row| row.get(0),
+        )?;
+        if has_executing {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let cancelled = tx.execute(
+            "UPDATE PasteTaskEntity
+SET status = ?1, modifyTime = ?2
+WHERE pasteDataId = ?3 AND taskType = ?4 AND status = ?5",
+            params![
+                task_status::SUCCESS,
+                now_epoch_millis(),
+                paste_id,
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::PREPARING,
+            ],
+        )?;
+        if cancelled == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let restored = tx.execute(
+            "UPDATE PasteDataEntity SET pasteState = ?1 WHERE id = ?2 AND pasteState = ?3",
+            params![
+                crosspaste_core::paste::paste_state::LOADED,
+                paste_id,
+                crosspaste_core::paste::paste_state::DELETED,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(restored > 0)
+    }
 }
 
 /// Inserts a `PREPARING` task on `conn`, which may be inside a caller's transaction (Kotlin's
