@@ -354,9 +354,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 case .pastedAutomatically:
                     break
                 case .copiedManualPasteRequired:
-                    let message = self.permissionChecker.isAccessibilityTrusted()
-                        ? "Copied to clipboard — press ⌘V to paste (previous app could not be focused)"
-                        : "Copied to clipboard — press ⌘V to paste (Accessibility permission not granted)"
+                    let message = self.store.localeStore.t("paste_manually_required", ["shortcut": "⌘V"])
                     self.fallbackHUD.show(message: message)
                 case let .failed(message):
                     self.store.bannerMessage = message
@@ -466,17 +464,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             // 2) 5-zone keyboard navigation matching Kotlin SearchWindowKeys.kt.
             let stroke = Self.makeSearchKeyStroke(from: event)
             let isSearchCaretAtEnd: Bool
+            let isSearchEmpty: Bool
             if let activeTextView {
                 let range = activeTextView.selectedRange()
                 let length = (activeTextView.string as NSString).length
-                isSearchCaretAtEnd = range.length == 0 && range.location == length && !activeTextView.hasMarkedText()
+                let isComposing = activeTextView.hasMarkedText()
+                isSearchCaretAtEnd = range.length == 0 && range.location == length && !isComposing
+                isSearchEmpty = length == 0 && !isComposing
             } else {
                 isSearchCaretAtEnd = self.store.isSearchCaretAtEnd
+                isSearchEmpty = self.store.searchText.isEmpty
             }
             let state = SearchKeyState(
                 zone: self.store.focusedZone,
                 isSearchCaretAtEnd: isSearchCaretAtEnd,
-                isTypeMenuOpen: self.store.isTypeMenuOpen
+                isSearchEmpty: isSearchEmpty,
+                isTypeMenuOpen: self.store.isTypeMenuOpen,
+                isRightToLeft: self.store.localeStore.snapshot.layoutDirection == .rightToLeft
             )
 
             if let previewAction = SearchWindowKeyRouter.resolve(phase: .preview, state: state, stroke: stroke) {

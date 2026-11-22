@@ -13,12 +13,16 @@ use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
+use crate::i18n::{
+    LocaleInfo, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle, LocalizationService,
+    TextArg,
+};
 use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT,
     MIN_SEARCH_WINDOW_HEIGHT, PasteDetailViewModel, PasteTagViewModel, PasteWriteMode,
     PasteWriteOutcome, SyncStatus,
 };
-use crate::relative_time::{RelativeTime, format_relative_times_now};
+use crate::relative_time::RelativeTime;
 
 /// Long-lived in-process GUI application host.
 ///
@@ -32,6 +36,7 @@ pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
     search_window_height: u32,
+    localization: Arc<LocalizationService>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
@@ -66,6 +71,10 @@ impl AppHost {
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
         let paste_dao = app.paste_dao().clone();
         let task_dao = Arc::new(SqlTaskDao::new(app.database().clone()));
+        let localization = Arc::new(LocalizationService::new(
+            app.initial_language(),
+            runtime.clone(),
+        ));
         let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
         let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
 
@@ -104,6 +113,7 @@ impl AppHost {
             sync_status,
             app_instance_id,
             search_window_height,
+            localization,
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
@@ -559,9 +569,56 @@ impl AppHost {
         }
     }
 
-    /// Computes relative time labels for visible rows without republishing history snapshots.
+    /// Returns the active locale and layout direction snapshot.
+    pub fn current_locale(&self) -> LocaleSnapshot {
+        self.localization.current_locale()
+    }
+
+    /// Lists all 10 supported desktop locales in Kotlin's `SupportedLanguages.LANGUAGE_LIST` order.
+    pub fn supported_locales(&self) -> Vec<LocaleInfo> {
+        self.localization.supported_locales()
+    }
+
+    /// Switches the active UI language, persists Kotlin's legacy language code to `appConfig.json`,
+    /// and notifies all locale subscribers.
+    pub fn set_locale(&self, locale: &str) -> Result<LocaleSnapshot, UiError> {
+        let info = crate::i18n::I18nCatalog::global()
+            .locale_info(locale)
+            .ok_or_else(|| UiError::InvalidInput(format!("unsupported locale: {locale}")))?;
+        {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            app.save_language(&info.legacy_code).map_err(|e| {
+                UiError::InvalidInput(format!("failed to persist language setting: {e}"))
+            })?;
+        }
+        self.localization.set_locale(&info.code)
+    }
+
+    /// Subscribes to active-locale and layout-direction changes.
+    pub fn subscribe_locale(
+        &self,
+        listener: Arc<dyn LocaleListener>,
+    ) -> Result<LocaleSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.localization.subscribe(listener))
+    }
+
+    /// Formats a Fluent message key in the active locale with English fallback.
+    pub fn translate(&self, key: &str, args: &[TextArg]) -> String {
+        self.localization.translate(key, args)
+    }
+
+    /// Computes relative time labels for visible rows in the active locale without republishing
+    /// history snapshots.
     pub fn format_relative_times(&self, timestamps_ms: &[i64]) -> Vec<RelativeTime> {
-        format_relative_times_now(timestamps_ms)
+        self.localization.format_relative_times_now(timestamps_ms)
     }
 
     fn daos(
@@ -595,6 +652,7 @@ impl AppHost {
         for handle in handles {
             handle.abort();
         }
+        self.localization.shutdown();
         if let Some(history) = self
             .history
             .lock()

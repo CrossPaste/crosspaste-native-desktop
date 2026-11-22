@@ -30,10 +30,12 @@ private final class TypeFilterMenuPanel: NSPanel {
 /// for active selection, and accent highlight for keyboard/pointer focus).
 public struct TypeFilterMenuContentView: View {
     @ObservedObject public var store: HistoryStore
+    @ObservedObject private var localeStore: LocaleStore
     public let onSelect: (PasteKind?) -> Void
 
     public init(store: HistoryStore, onSelect: @escaping (PasteKind?) -> Void) {
         self.store = store
+        self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self.onSelect = onSelect
     }
 
@@ -58,10 +60,11 @@ public struct TypeFilterMenuContentView: View {
                 .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
                 .allowsHitTesting(false)
         )
+        .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
     }
 
     private func menuRow(index: Int, choice: PasteKind?) -> some View {
-        let title = choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All"
+        let title = choice.map { localeStore.pasteKindTitle(for: $0) } ?? localeStore.t("all")
         let isSelected = store.selectedKind == choice
         let isHighlighted = store.highlightedTypeIndex == index
 

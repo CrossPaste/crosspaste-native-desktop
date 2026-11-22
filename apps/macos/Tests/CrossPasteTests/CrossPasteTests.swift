@@ -291,6 +291,42 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         return [tagId]
     }
 
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(
+            locale: "en",
+            legacyCode: "en",
+            displayName: "English",
+            layoutDirection: .leftToRight,
+            revision: 1
+        )
+    }
+
+    func supportedLocales() -> [LocaleInfo] {
+        CrossPasteFFI.supportedLocales()
+    }
+
+    func setLocale(locale: String) throws -> LocaleSnapshot {
+        let all = CrossPasteFFI.supportedLocales()
+        guard let matched = all.first(where: { $0.code == locale || $0.legacyCode == locale }) else {
+            throw CrossPasteError.InvalidInput(message: "unsupported locale: \(locale)")
+        }
+        return LocaleSnapshot(
+            locale: matched.code,
+            legacyCode: matched.legacyCode,
+            displayName: matched.displayName,
+            layoutDirection: matched.layoutDirection,
+            revision: 2
+        )
+    }
+
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func translate(key: String, args: [TextArg]) -> String {
+        translateForLocale(locale: "en", key: key, args: args)
+    }
+
     func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] {
         timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
     }
@@ -4476,5 +4512,137 @@ final class CrossPasteTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
 
         XCTAssertEqual(store.tags.first?.color, 0xFF00_7AFF)
+    }
+
+    @MainActor
+    func testLocaleStoreLoadsTenLocalesSupportsRtlAndFormatsArgs() throws {
+        let localeStore = LocaleStore()
+        XCTAssertEqual(localeStore.supportedLocales.count, 10)
+        XCTAssertEqual(localeStore.snapshot.locale, "en")
+        XCTAssertEqual(localeStore.swiftUILayoutDirection, .leftToRight)
+        XCTAssertEqual(localeStore.t("character_count", ["count": "18"]), "18 characters")
+
+        try localeStore.setLocale("zh_hant")
+        XCTAssertEqual(localeStore.snapshot.locale, "zh-Hant")
+        XCTAssertEqual(localeStore.snapshot.legacyCode, "zh_hant")
+        XCTAssertEqual(localeStore.t("current_language"), "繁體中文")
+
+        try localeStore.setLocale("fa")
+        XCTAssertEqual(localeStore.snapshot.locale, "fa")
+        XCTAssertEqual(localeStore.swiftUILayoutDirection, .rightToLeft)
+        XCTAssertEqual(localeStore.appKitLayoutDirection, .rightToLeft)
+        XCTAssertEqual(localeStore.t("quick_preview"), "پیش‌نمایش سریع")
+    }
+
+    func testSearchWindowKeyRouterFlipsHorizontalArrowsInRtlLayout() {
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .selectNext
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .selectPrev
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .highlightNextTag
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .highlightPrevTag
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(
+                    zone: .searchInput,
+                    isSearchCaretAtEnd: true,
+                    isSearchEmpty: true,
+                    isRightToLeft: true
+                ),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .focusTypeFilter
+        )
+        XCTAssertNil(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(
+                    zone: .searchInput,
+                    isSearchCaretAtEnd: true,
+                    isSearchEmpty: false,
+                    isRightToLeft: true
+                ),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            "Non-empty RTL search field must leave physical left arrow to AppKit for bidirectional editing"
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusSearchInput
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .settings, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusTagBarEnd
+        )
+    }
+
+    @MainActor
+    func testImeSearchFieldUpdatesPlaceholderWhenLocaleChanges() {
+        func findTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            for subview in view.subviews {
+                if let found = findTextField(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let hostView = NSHostingView(
+            rootView: IMESearchField(
+                text: .constant(""),
+                placeholder: "Search clipboard",
+                focusToken: 0,
+                isFocused: false,
+                onCommand: { _ in }
+            )
+        )
+        hostView.frame = NSRect(x: 0, y: 0, width: 300, height: 36)
+        hostView.layoutSubtreeIfNeeded()
+        let field = findTextField(in: hostView)
+        XCTAssertEqual(field?.placeholderString, "Search clipboard")
+
+        hostView.rootView = IMESearchField(
+            text: .constant(""),
+            placeholder: "搜索剪贴板",
+            focusToken: 0,
+            isFocused: false,
+            onCommand: { _ in }
+        )
+        hostView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(field?.placeholderString, "搜索剪贴板")
     }
 }

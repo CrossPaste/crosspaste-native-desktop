@@ -11,6 +11,7 @@
 mod error;
 mod history;
 mod host;
+pub mod i18n;
 mod image_size;
 mod model;
 mod relative_time;
@@ -19,6 +20,11 @@ pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use error::UiError;
 pub use history::{HistoryListener, SubscriptionHandle};
 pub use host::AppHost;
+pub use i18n::{
+    DEFAULT_LOCALE, I18nCatalog, LayoutDirection, LocaleInfo, LocaleListener, LocaleSnapshot,
+    LocaleSubscriptionHandle, LocalizationService, TextArg, resolve_supported_locale,
+    supported_locales, translate_for_locale,
+};
 pub use model::{
     ConnectedDeviceViewModel, DEFAULT_HISTORY_LIMIT, DEFAULT_SEARCH_WINDOW_HEIGHT, HistoryCursor,
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
