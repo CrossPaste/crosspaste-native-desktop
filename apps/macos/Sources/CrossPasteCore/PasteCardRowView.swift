@@ -2,6 +2,41 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
+public enum CardTapOutcome: Equatable, Sendable {
+    case select
+    case doubleTap
+}
+
+/// Distinguishes immediate single-click selection from double-click paste without attaching
+/// competing SwiftUI `count: 2` and `count: 1` tap gestures (which delay single-click selection
+/// by `NSEvent.doubleClickInterval`).
+public struct CardTapDetector: Equatable, Sendable {
+    private var lastTapTimestamp: TimeInterval?
+
+    public init() {}
+
+    public mutating func registerTap(
+        at timestamp: TimeInterval,
+        doubleClickInterval: TimeInterval = NSEvent.doubleClickInterval,
+        allowDoubleTap: Bool = true
+    ) -> CardTapOutcome {
+        if allowDoubleTap,
+           let last = lastTapTimestamp,
+           timestamp >= last,
+           timestamp - last <= doubleClickInterval
+        {
+            lastTapTimestamp = nil
+            return .doubleTap
+        }
+        lastTapTimestamp = allowDoubleTap ? timestamp : nil
+        return .select
+    }
+
+    public mutating func reset() {
+        lastTapTimestamp = nil
+    }
+}
+
 /// Single-line AppKit text field for inline card title editing with automatic focus, select-all,
 /// Enter/focus-loss commit, and Escape cancellation, matching Kotlin `SidePasteTitleView.kt`.
 private struct InlineTitleTextField: NSViewRepresentable {
@@ -130,6 +165,7 @@ public struct PasteCardRowView: View {
     @State private var videoThumbnail: NSImage?
     @State private var isAnimatedImage: Bool = false
     @State private var cachedMultiFileURLs: [URL] = []
+    @State private var tapDetector = CardTapDetector()
 
     public init(
         card: PasteCardViewModel,
@@ -233,13 +269,26 @@ public struct PasteCardRowView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .onTapGesture(count: 2) {
-            guard !isEditingTitle else { return }
+        .onTapGesture {
+            let outcome = tapDetector.registerTap(
+                at: ProcessInfo.processInfo.systemUptime,
+                doubleClickInterval: NSEvent.doubleClickInterval,
+                allowDoubleTap: !isEditingTitle
+            )
             onSelect()
-            onDoubleTap()
+            if outcome == .doubleTap {
+                onDoubleTap()
+            }
         }
-        .onTapGesture(count: 1) {
-            onSelect()
+        .onChange(of: isSelected) { _, selected in
+            if !selected {
+                tapDetector.reset()
+            }
+        }
+        .onChange(of: isEditingTitle) { _, editing in
+            if editing {
+                tapDetector.reset()
+            }
         }
         .onDrag {
             CardDragProvider.makeItemProvider(for: card, loadDetailAsync: onLoadDetailForDragAsync)

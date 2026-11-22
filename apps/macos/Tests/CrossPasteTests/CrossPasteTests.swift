@@ -729,6 +729,37 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertFalse(panel.canBecomeMain)
         XCTAssertTrue(panel.isFloatingPanel)
         XCTAssertFalse(panel.hidesOnDeactivate)
+        let popUpMenuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        XCTAssertEqual(panel.level.rawValue, popUpMenuLevel)
+        XCTAssertGreaterThan(panel.level.rawValue, dockLevel)
+    }
+
+    func testCardTapDetectorSelectsImmediatelyAndDetectsDoubleTapWithinInterval() {
+        var detector = CardTapDetector()
+
+        // First click selects immediately.
+        XCTAssertEqual(detector.registerTap(at: 10.0, doubleClickInterval: 0.5), .select)
+
+        // Second click within the double-click interval triggers double-tap and resets state.
+        XCTAssertEqual(detector.registerTap(at: 10.25, doubleClickInterval: 0.5), .doubleTap)
+
+        // Third click right after does not fire a duplicate double-tap.
+        XCTAssertEqual(detector.registerTap(at: 10.4, doubleClickInterval: 0.5), .select)
+
+        // Click after interval expires is a fresh single selection.
+        XCTAssertEqual(detector.registerTap(at: 11.2, doubleClickInterval: 0.5), .select)
+
+        // Reset (e.g. when another card is selected) prevents pairing across deselection.
+        detector.reset()
+        XCTAssertEqual(detector.registerTap(at: 11.3, doubleClickInterval: 0.5), .select)
+
+        // Double-tap is suppressed while editing card title inline.
+        XCTAssertEqual(
+            detector.registerTap(at: 11.4, doubleClickInterval: 0.5, allowDoubleTap: false),
+            .select
+        )
+        XCTAssertEqual(detector.registerTap(at: 11.5, doubleClickInterval: 0.5), .select)
     }
 
     @MainActor

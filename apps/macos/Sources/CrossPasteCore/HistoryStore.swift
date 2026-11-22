@@ -1372,6 +1372,7 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func select(pasteId: Int64) {
+        guard selectedPasteId != pasteId else { return }
         guard items.contains(where: { $0.id == pasteId }) else { return }
         selectedPasteId = pasteId
     }
