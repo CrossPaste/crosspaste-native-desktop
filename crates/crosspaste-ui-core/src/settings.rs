@@ -1,0 +1,589 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crosspaste_app::app_startup::DesktopAppStartUpService;
+use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+
+use crate::error::UiError;
+use crate::i18n::I18nCatalog;
+use crate::model::{MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT};
+
+/// UI theme selection mapped to Kotlin `isFollowSystemTheme` + `isDarkTheme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    Light,
+    System,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn from_config(is_follow_system: bool, is_dark: bool) -> Self {
+        if is_follow_system {
+            Self::System
+        } else if is_dark {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+
+    pub fn to_config_flags(self) -> (bool, bool) {
+        match self {
+            Self::Light => (false, false),
+            Self::System => (true, false),
+            Self::Dark => (false, true),
+        }
+    }
+}
+
+/// Floating paste panel button size mapped to Kotlin `pastePanelButtonSize` (`"normal"` / `"small"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastePanelButtonSize {
+    Normal,
+    Small,
+}
+
+impl PastePanelButtonSize {
+    pub fn from_config(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("small") {
+            Self::Small
+        } else {
+            Self::Normal
+        }
+    }
+
+    pub fn as_config_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Small => "small",
+        }
+    }
+}
+
+/// Self-contained, revisioned snapshot of user settings for native desktop shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsSnapshot {
+    pub revision: u64,
+    pub app_version: String,
+    pub language_code: Option<String>,
+    pub font: String,
+    pub theme_mode: ThemeMode,
+    pub enable_auto_start_up: bool,
+    pub enable_debug_mode: bool,
+    pub search_window_height: u32,
+    pub show_dock_icon: bool,
+    pub show_paste_panel_button: bool,
+    pub paste_panel_button_size: PastePanelButtonSize,
+    pub enable_pasteboard_listening: bool,
+    pub enable_skip_pre_launch_pasteboard_content: bool,
+    pub paste_primary_type_only: bool,
+    pub enable_url_preview: bool,
+    pub enable_sound_effect: bool,
+    pub max_non_file_paste_size_mib: i64,
+    pub max_backup_file_size_mib: i64,
+    pub large_file_destination_path: String,
+    pub port: u16,
+    pub enable_discovery: bool,
+    pub enable_encrypt_sync: bool,
+    pub enable_clipboard_relay: bool,
+    pub enable_auto_paste_pull: bool,
+    pub enable_auto_pull_write_clipboard: bool,
+    pub enable_remote_show_pairing_code: bool,
+    pub enable_sync_text: bool,
+    pub enable_sync_url: bool,
+    pub enable_sync_html: bool,
+    pub enable_sync_rtf: bool,
+    pub enable_sync_image: bool,
+    pub enable_sync_file: bool,
+    pub enable_sync_color: bool,
+    pub enabled_sync_file_size_limit: bool,
+    pub max_sync_file_size_mib: i64,
+    pub use_default_storage_path: bool,
+    pub storage_path: String,
+    pub effective_storage_path: String,
+    pub enable_expiration_cleanup: bool,
+    pub image_clean_time_index: i32,
+    pub file_clean_time_index: i32,
+    pub enable_threshold_cleanup: bool,
+    pub max_storage_mib: i64,
+    pub cleanup_percentage: i32,
+    pub show_tutorial: bool,
+    pub last_seen_changelog_version: String,
+}
+
+/// Partial settings update applied through [`SettingsService::update`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsPatch {
+    pub font: Option<String>,
+    pub theme_mode: Option<ThemeMode>,
+    pub enable_auto_start_up: Option<bool>,
+    pub enable_debug_mode: Option<bool>,
+    pub search_window_height: Option<u32>,
+    pub show_dock_icon: Option<bool>,
+    pub show_paste_panel_button: Option<bool>,
+    pub paste_panel_button_size: Option<PastePanelButtonSize>,
+    pub enable_pasteboard_listening: Option<bool>,
+    pub enable_skip_pre_launch_pasteboard_content: Option<bool>,
+    pub paste_primary_type_only: Option<bool>,
+    pub enable_url_preview: Option<bool>,
+    pub enable_sound_effect: Option<bool>,
+    pub max_non_file_paste_size_mib: Option<i64>,
+    pub max_backup_file_size_mib: Option<i64>,
+    pub large_file_destination_path: Option<String>,
+    pub port: Option<u16>,
+    pub enable_discovery: Option<bool>,
+    pub enable_encrypt_sync: Option<bool>,
+    pub enable_clipboard_relay: Option<bool>,
+    pub enable_auto_paste_pull: Option<bool>,
+    pub enable_auto_pull_write_clipboard: Option<bool>,
+    pub enable_remote_show_pairing_code: Option<bool>,
+    pub enable_sync_text: Option<bool>,
+    pub enable_sync_url: Option<bool>,
+    pub enable_sync_html: Option<bool>,
+    pub enable_sync_rtf: Option<bool>,
+    pub enable_sync_image: Option<bool>,
+    pub enable_sync_file: Option<bool>,
+    pub enable_sync_color: Option<bool>,
+    pub enabled_sync_file_size_limit: Option<bool>,
+    pub max_sync_file_size_mib: Option<i64>,
+    pub enable_expiration_cleanup: Option<bool>,
+    pub image_clean_time_index: Option<i32>,
+    pub file_clean_time_index: Option<i32>,
+    pub enable_threshold_cleanup: Option<bool>,
+    pub max_storage_mib: Option<i64>,
+    pub cleanup_percentage: Option<i32>,
+    pub show_tutorial: Option<bool>,
+    pub last_seen_changelog_version: Option<String>,
+}
+
+/// Callback receiving coalesced [`SettingsSnapshot`] updates.
+pub trait SettingsListener: Send + Sync + 'static {
+    fn on_snapshot(&self, snapshot: SettingsSnapshot);
+}
+
+/// Cancels a settings subscription when dropped or when [`Self::cancel`] is called.
+pub struct SettingsSubscriptionHandle {
+    cancelled: Arc<AtomicBool>,
+    cancel_tx: Option<watch::Sender<bool>>,
+}
+
+impl SettingsSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.cancel_tx {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl Drop for SettingsSubscriptionHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Presentation-layer facade over [`ConfigManager`].
+///
+/// Maps raw [`AppConfig`] fields into typed UI snapshots, validates patches, applies OS-level
+/// side effects (such as launch-at-login), and delivers coalesced snapshots to native shells.
+pub struct SettingsService {
+    config_manager: Arc<ConfigManager>,
+    effective_storage_path: String,
+    app_version: String,
+    apply_launch_at_login: bool,
+    runtime: Handle,
+    revision: Arc<AtomicU64>,
+}
+
+impl SettingsService {
+    pub fn new(
+        config_manager: Arc<ConfigManager>,
+        effective_storage_root: PathBuf,
+        app_version: impl Into<String>,
+        apply_launch_at_login: bool,
+        runtime: Handle,
+    ) -> Self {
+        Self {
+            config_manager,
+            effective_storage_path: effective_storage_root.to_string_lossy().into_owned(),
+            app_version: app_version.into(),
+            apply_launch_at_login,
+            runtime,
+            revision: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
+    pub fn current_snapshot(&self) -> SettingsSnapshot {
+        let cfg = self.config_manager.current();
+        self.build_snapshot(&cfg, self.revision.load(Ordering::SeqCst))
+    }
+
+    pub fn update(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
+        let mut updates: Vec<(&str, ConfigValue)> = Vec::new();
+
+        if let Some(font) = patch.font {
+            updates.push(("font", ConfigValue::String(font)));
+        }
+        if let Some(theme_mode) = patch.theme_mode {
+            let (follow_system, is_dark) = theme_mode.to_config_flags();
+            updates.push(("isFollowSystemTheme", ConfigValue::Bool(follow_system)));
+            updates.push(("isDarkTheme", ConfigValue::Bool(is_dark)));
+        }
+        if let Some(enabled) = patch.enable_auto_start_up {
+            updates.push(("enableAutoStartUp", ConfigValue::Bool(enabled)));
+        }
+        if let Some(enabled) = patch.enable_debug_mode {
+            updates.push(("enableDebugMode", ConfigValue::Bool(enabled)));
+        }
+        if let Some(height) = patch.search_window_height {
+            let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
+            updates.push(("searchWindowHeight", ConfigValue::Int(i64::from(clamped))));
+        }
+        if let Some(show_dock) = patch.show_dock_icon {
+            updates.push(("showDockIcon", ConfigValue::Bool(show_dock)));
+        }
+        if let Some(show_panel_btn) = patch.show_paste_panel_button {
+            updates.push(("showPastePanelButton", ConfigValue::Bool(show_panel_btn)));
+        }
+        if let Some(size) = patch.paste_panel_button_size {
+            updates.push((
+                "pastePanelButtonSize",
+                ConfigValue::String(size.as_config_str().to_owned()),
+            ));
+        }
+        if let Some(v) = patch.enable_pasteboard_listening {
+            updates.push(("enablePasteboardListening", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_skip_pre_launch_pasteboard_content {
+            updates.push(("enableSkipPreLaunchPasteboardContent", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.paste_primary_type_only {
+            updates.push(("pastePrimaryTypeOnly", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_url_preview {
+            updates.push(("enableUrlPreview", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sound_effect {
+            updates.push(("enableSoundEffect", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.max_non_file_paste_size_mib {
+            if v < 1 {
+                return Err(UiError::InvalidInput(
+                    "max_non_file_paste_size_mib must be at least 1".into(),
+                ));
+            }
+            updates.push(("maxNonFilePasteSize", ConfigValue::Int(v)));
+        }
+        if let Some(v) = patch.max_backup_file_size_mib {
+            if v < 1 {
+                return Err(UiError::InvalidInput(
+                    "max_backup_file_size_mib must be at least 1".into(),
+                ));
+            }
+            updates.push(("maxBackupFileSize", ConfigValue::Int(v)));
+        }
+        if let Some(path) = patch.large_file_destination_path {
+            updates.push(("largeFileDestinationPath", ConfigValue::String(path)));
+        }
+        if let Some(port) = patch.port {
+            if port < 1024 {
+                return Err(UiError::InvalidInput(
+                    "port must be between 1024 and 65535".into(),
+                ));
+            }
+            updates.push(("port", ConfigValue::Int(i64::from(port))));
+        }
+        if let Some(v) = patch.enable_discovery {
+            updates.push(("enableDiscovery", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_encrypt_sync {
+            updates.push(("enableEncryptSync", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_clipboard_relay {
+            updates.push(("enableClipboardRelay", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_auto_paste_pull {
+            updates.push(("enableAutoPastePull", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_auto_pull_write_clipboard {
+            updates.push(("enableAutoPullWriteClipboard", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_remote_show_pairing_code {
+            updates.push(("enableRemoteShowPairingCode", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_text {
+            updates.push(("enableSyncText", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_url {
+            updates.push(("enableSyncUrl", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_html {
+            updates.push(("enableSyncHtml", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_rtf {
+            updates.push(("enableSyncRtf", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_image {
+            updates.push(("enableSyncImage", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_file {
+            updates.push(("enableSyncFile", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enable_sync_color {
+            updates.push(("enableSyncColor", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.enabled_sync_file_size_limit {
+            updates.push(("enabledSyncFileSizeLimit", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.max_sync_file_size_mib {
+            if v < 1 {
+                return Err(UiError::InvalidInput(
+                    "max_sync_file_size_mib must be at least 1".into(),
+                ));
+            }
+            updates.push(("maxSyncFileSize", ConfigValue::Int(v)));
+        }
+        if let Some(v) = patch.enable_expiration_cleanup {
+            updates.push(("enableExpirationCleanup", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.image_clean_time_index {
+            updates.push(("imageCleanTimeIndex", ConfigValue::Int(i64::from(v))));
+        }
+        if let Some(v) = patch.file_clean_time_index {
+            updates.push(("fileCleanTimeIndex", ConfigValue::Int(i64::from(v))));
+        }
+        if let Some(v) = patch.enable_threshold_cleanup {
+            updates.push(("enableThresholdCleanup", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.max_storage_mib {
+            if v < 1 {
+                return Err(UiError::InvalidInput(
+                    "max_storage_mib must be at least 1".into(),
+                ));
+            }
+            updates.push(("maxStorage", ConfigValue::Int(v)));
+        }
+        if let Some(v) = patch.cleanup_percentage {
+            let clamped = v.clamp(1, 100);
+            updates.push(("cleanupPercentage", ConfigValue::Int(i64::from(clamped))));
+        }
+        if let Some(v) = patch.show_tutorial {
+            updates.push(("showTutorial", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.last_seen_changelog_version {
+            updates.push(("lastSeenChangelogVersion", ConfigValue::String(v)));
+        }
+
+        if updates.is_empty() {
+            return Ok(self.current_snapshot());
+        }
+
+        let updated = self
+            .config_manager
+            .update_fields(&updates)
+            .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
+
+        if let Some(enabled) = patch.enable_auto_start_up
+            && self.apply_launch_at_login
+        {
+            match DesktopAppStartUpService::for_current_app() {
+                Ok(startup) => startup.follow_config(enabled),
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to update launch-at-login registration");
+                }
+            }
+        }
+
+        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(self.build_snapshot(&updated, rev))
+    }
+
+    pub fn subscribe(&self, listener: Arc<dyn SettingsListener>) -> SettingsSubscriptionHandle {
+        let mut rx = self.config_manager.subscribe();
+        let initial = self.current_snapshot();
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_for_task = cancelled.clone();
+        let effective_storage_path = self.effective_storage_path.clone();
+        let app_version = self.app_version.clone();
+        let revision = self.revision.clone();
+
+        self.runtime.spawn(async move {
+            if !cancelled_for_task.load(Ordering::SeqCst) {
+                listener.on_snapshot(initial);
+            }
+            loop {
+                tokio::select! {
+                    changed = rx.changed() => {
+                        if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let cfg = rx.borrow_and_update().clone();
+                        let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
+                        let snap = snapshot_from_config(
+                            &cfg,
+                            rev,
+                            &app_version,
+                            &effective_storage_path,
+                        );
+                        listener.on_snapshot(snap);
+                    }
+                    _ = cancel_rx.changed() => {
+                        break;
+                    }
+                }
+            }
+        });
+
+        SettingsSubscriptionHandle {
+            cancelled,
+            cancel_tx: Some(cancel_tx),
+        }
+    }
+
+    fn build_snapshot(&self, cfg: &AppConfig, revision: u64) -> SettingsSnapshot {
+        snapshot_from_config(
+            cfg,
+            revision,
+            &self.app_version,
+            &self.effective_storage_path,
+        )
+    }
+}
+
+fn snapshot_from_config(
+    cfg: &AppConfig,
+    revision: u64,
+    app_version: &str,
+    effective_storage_path: &str,
+) -> SettingsSnapshot {
+    let language_code = cfg
+        .language
+        .as_deref()
+        .and_then(|raw| I18nCatalog::global().locale_info(raw).map(|info| info.code));
+    let search_window_height = cfg.search_window_height.clamp(
+        MIN_SEARCH_WINDOW_HEIGHT as i32,
+        MAX_SEARCH_WINDOW_HEIGHT as i32,
+    ) as u32;
+    let port = u16::try_from(cfg.port).unwrap_or(crosspaste_app::config::DEFAULT_PORT);
+
+    SettingsSnapshot {
+        revision,
+        app_version: app_version.to_owned(),
+        language_code,
+        font: cfg.font.clone(),
+        theme_mode: ThemeMode::from_config(cfg.is_follow_system_theme, cfg.is_dark_theme),
+        enable_auto_start_up: cfg.enable_auto_start_up,
+        enable_debug_mode: cfg.enable_debug_mode,
+        search_window_height,
+        show_dock_icon: cfg.show_dock_icon,
+        show_paste_panel_button: cfg.show_paste_panel_button,
+        paste_panel_button_size: PastePanelButtonSize::from_config(&cfg.paste_panel_button_size),
+        enable_pasteboard_listening: cfg.enable_pasteboard_listening,
+        enable_skip_pre_launch_pasteboard_content: cfg.enable_skip_pre_launch_pasteboard_content,
+        paste_primary_type_only: cfg.paste_primary_type_only,
+        enable_url_preview: cfg.enable_url_preview,
+        enable_sound_effect: cfg.enable_sound_effect,
+        max_non_file_paste_size_mib: cfg.max_non_file_paste_size,
+        max_backup_file_size_mib: cfg.max_backup_file_size,
+        large_file_destination_path: cfg.large_file_destination_path.clone(),
+        port,
+        enable_discovery: cfg.enable_discovery,
+        enable_encrypt_sync: cfg.enable_encrypt_sync,
+        enable_clipboard_relay: cfg.enable_clipboard_relay,
+        enable_auto_paste_pull: cfg.enable_auto_paste_pull,
+        enable_auto_pull_write_clipboard: cfg.enable_auto_pull_write_clipboard,
+        enable_remote_show_pairing_code: cfg.enable_remote_show_pairing_code,
+        enable_sync_text: cfg.paste_sync.enable_sync_text,
+        enable_sync_url: cfg.paste_sync.enable_sync_url,
+        enable_sync_html: cfg.paste_sync.enable_sync_html,
+        enable_sync_rtf: cfg.paste_sync.enable_sync_rtf,
+        enable_sync_image: cfg.paste_sync.enable_sync_image,
+        enable_sync_file: cfg.paste_sync.enable_sync_file,
+        enable_sync_color: cfg.paste_sync.enable_sync_color,
+        enabled_sync_file_size_limit: cfg.paste_sync.enabled_sync_file_size_limit,
+        max_sync_file_size_mib: cfg.paste_sync.max_sync_file_size,
+        use_default_storage_path: cfg.use_default_storage_path,
+        storage_path: cfg.storage_path.clone(),
+        effective_storage_path: effective_storage_path.to_owned(),
+        enable_expiration_cleanup: cfg.enable_expiration_cleanup,
+        image_clean_time_index: cfg.image_clean_time_index,
+        file_clean_time_index: cfg.file_clean_time_index,
+        enable_threshold_cleanup: cfg.enable_threshold_cleanup,
+        max_storage_mib: cfg.max_storage,
+        cleanup_percentage: cfg.cleanup_percentage,
+        show_tutorial: cfg.show_tutorial,
+        last_seen_changelog_version: cfg.last_seen_changelog_version.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crosspaste_app::config::JsonConfigStore;
+
+    use super::*;
+
+    struct CollectingListener(Mutex<Vec<SettingsSnapshot>>);
+
+    impl SettingsListener for CollectingListener {
+        fn on_snapshot(&self, snapshot: SettingsSnapshot) {
+            self.0.lock().unwrap().push(snapshot);
+        }
+    }
+
+    #[test]
+    fn settings_service_updates_clamps_and_notifies() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "2.4.0",
+            false,
+            rt.handle().clone(),
+        );
+
+        let listener = Arc::new(CollectingListener(Mutex::new(Vec::new())));
+        let _handle = service.subscribe(listener.clone());
+
+        let updated = service
+            .update(SettingsPatch {
+                theme_mode: Some(ThemeMode::Dark),
+                search_window_height: Some(999),
+                show_dock_icon: Some(false),
+                paste_panel_button_size: Some(PastePanelButtonSize::Small),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(updated.theme_mode, ThemeMode::Dark);
+        assert_eq!(updated.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
+        assert!(!updated.show_dock_icon);
+        assert_eq!(updated.paste_panel_button_size, PastePanelButtonSize::Small);
+        assert_eq!(updated.app_version, "2.4.0");
+
+        let invalid = service.update(SettingsPatch {
+            port: Some(80),
+            ..Default::default()
+        });
+        assert!(matches!(invalid, Err(UiError::InvalidInput(_))));
+
+        // Allow async subscriber task to receive the update.
+        std::thread::sleep(Duration::from_millis(40));
+        let received = listener.0.lock().unwrap();
+        assert!(!received.is_empty());
+        assert_eq!(received.last().unwrap().theme_mode, ThemeMode::Dark);
+    }
+}

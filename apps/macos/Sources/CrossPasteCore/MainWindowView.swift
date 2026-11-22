@@ -1,0 +1,348 @@
+import AppKit
+import CrossPasteFFI
+import SwiftUI
+
+/// 1:1 macOS implementation of Kotlin `CrossPasteMainWindowContent.kt`, `MainMenuView.kt`, and
+/// `WindowDecoration.kt`: `160 pt` sidebar + `1 pt` vertical divider + `440 pt` content column.
+public struct MainWindowView: View {
+    @ObservedObject public var localeStore: LocaleStore
+    @ObservedObject public var settingsStore: SettingsStore
+    @ObservedObject public var router: MainWindowRouter
+
+    public let alwaysOnTop: Bool
+    public let onToggleAlwaysOnTop: () -> Void
+    public let onPreviewSearchWindowHeight: (CGFloat) -> Void
+    public let onEndSearchWindowHeightPreview: () -> Void
+    public let onQuit: () -> Void
+
+    public init(
+        localeStore: LocaleStore,
+        settingsStore: SettingsStore,
+        router: MainWindowRouter,
+        alwaysOnTop: Bool,
+        onToggleAlwaysOnTop: @escaping () -> Void,
+        onPreviewSearchWindowHeight: @escaping (CGFloat) -> Void,
+        onEndSearchWindowHeightPreview: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.localeStore = localeStore
+        self.settingsStore = settingsStore
+        self.router = router
+        self.alwaysOnTop = alwaysOnTop
+        self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
+        self.onPreviewSearchWindowHeight = onPreviewSearchWindowHeight
+        self.onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview
+        self.onQuit = onQuit
+    }
+
+    public var body: some View {
+        HStack(spacing: 0) {
+            sidebarColumn
+                .frame(width: MainWindowMetrics.sidebarWidth)
+                .frame(maxHeight: .infinity)
+                .background(Color(nsColor: .windowBackgroundColor))
+
+            Rectangle()
+                .fill(Color(nsColor: .separatorColor))
+                .frame(width: MainWindowMetrics.dividerWidth)
+                .frame(maxHeight: .infinity)
+
+            contentColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .controlBackgroundColor))
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+    }
+
+    // MARK: - Sidebar (`MainMenuView.kt`, 160 pt)
+
+    private var sidebarColumn: some View {
+        GeometryReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    // Reserve top space for macOS traffic lights (64 pt windowDecorationHeight).
+                    Color.clear
+                        .frame(height: MainWindowMetrics.windowDecorationHeight)
+
+                    // Top primary group (height 36, icon 18, font 14)
+                    VStack(spacing: 2) {
+                        sidebarButton(route: .devices, icon: .devices, compact: false)
+                        sidebarButton(route: .pairingCode, icon: .vpnKey, compact: false)
+                        sidebarButton(route: .settings, icon: .settings, compact: false)
+                        sidebarButton(route: .extension, icon: .extension, compact: false)
+                    }
+                    .padding(.horizontal, 8)
+
+                    Spacer(minLength: 16)
+
+                    // Bottom secondary group (height 34, icon 16, font 13)
+                    VStack(spacing: 2) {
+                        Divider()
+                            .padding(.horizontal, 4)
+                            .padding(.bottom, 4)
+
+                        sidebarButton(route: .importData, icon: .download, compact: true)
+                        sidebarButton(route: .exportData, icon: .upload, compact: true)
+                        sidebarButton(route: .shortcutKeys, icon: .keyboard, compact: true)
+                        sidebarButton(route: .share, icon: .share, compact: true)
+                        sidebarButton(route: .about, icon: .info, compact: true)
+                        sidebarButton(route: .changeLog, icon: .autoAwesome, compact: true)
+
+                        SidebarActionRow(
+                            title: localeStore.t("check_for_updates"),
+                            icon: .refresh,
+                            selected: false,
+                            compact: true,
+                            tintColor: nil
+                        ) {
+                            if let url = URL(string: "https://github.com/CrossPaste/crosspaste-desktop/releases") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+
+                        SidebarActionRow(
+                            title: localeStore.t("quit"),
+                            icon: .exitToApp,
+                            selected: false,
+                            compact: true,
+                            tintColor: Color(nsColor: .systemRed)
+                        ) {
+                            onQuit()
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 16)
+                }
+                .frame(minHeight: proxy.size.height)
+            }
+        }
+    }
+
+    private func sidebarButton(route: MainWindowRoute, icon: CrossPasteIcon, compact: Bool) -> some View {
+        SidebarActionRow(
+            title: localeStore.t(route.titleKey),
+            icon: icon,
+            selected: router.sidebarRoot == route,
+            compact: compact,
+            tintColor: nil
+        ) {
+            router.navigateAndClearStack(to: route)
+        }
+    }
+
+    // MARK: - Content Column (`WindowDecoration.kt` + `DesktopScreenProvider.kt`)
+
+    private var contentColumn: some View {
+        VStack(spacing: 0) {
+            topDecorationBar
+
+            if let errorMessage = settingsStore.lastErrorMessage {
+                HStack(spacing: 8) {
+                    CrossPasteIconView(.warningFilled, size: 15)
+                        .foregroundStyle(Color(nsColor: .systemRed))
+                    Text(errorMessage)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        settingsStore.lastErrorMessage = nil
+                    } label: {
+                        CrossPasteIconView(.close, size: 14)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(nsColor: .systemRed).opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            routeContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var topDecorationBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                if router.canNavigateBack {
+                    router.navigateBack()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    if router.canNavigateBack {
+                        CrossPasteIconView(.chevronLeft, size: 22)
+                            .foregroundStyle(.primary)
+                    }
+                    Text(localeStore.t(router.currentRoute.titleKey))
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.vertical, 6)
+                .padding(.trailing, 8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!router.canNavigateBack)
+
+            Spacer()
+
+            Button(action: onToggleAlwaysOnTop) {
+                CrossPasteIconView(alwaysOnTop ? .pushPinFilled : .pushPin, size: 18)
+                    .foregroundStyle(alwaysOnTop ? Color.accentColor : Color.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(alwaysOnTop ? Color.accentColor.opacity(0.14) : Color.clear)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help(localeStore.t("always_on_top"))
+        }
+        .padding(.horizontal, 16)
+        .frame(height: MainWindowMetrics.windowDecorationHeight)
+    }
+
+    @ViewBuilder
+    private var routeContent: some View {
+        switch router.currentRoute {
+        case .settings:
+            SettingsRootView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                router: router
+            )
+        case .appearanceSettings:
+            AppearanceSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                onPreviewSearchWindowHeight: onPreviewSearchWindowHeight,
+                onEndSearchWindowHeightPreview: onEndSearchWindowHeightPreview
+            )
+        case .pasteboardSettings:
+            PasteboardSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
+        case .networkSettings:
+            NetworkSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
+        case .storageSettings:
+            StorageSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
+        case .shortcutKeys:
+            ShortcutKeysView(localeStore: localeStore)
+        case .about:
+            AboutSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                router: router
+            )
+        case .devices:
+            PlaceholderRouteView(
+                icon: .devices,
+                title: localeStore.t("devices"),
+                subtitle: "Device list and sync status UI will arrive in the next milestone."
+            )
+        case .pairingCode:
+            PlaceholderRouteView(
+                icon: .vpnKey,
+                title: localeStore.t("pairing_code"),
+                subtitle: "Pairing v3 PIN display and entry UI will arrive in the next milestone."
+            )
+        case .extension:
+            PlaceholderRouteView(
+                icon: .extension,
+                title: localeStore.t("extension"),
+                subtitle: "Extensions, CLI tool, and proxy settings will arrive in an upcoming release."
+            )
+        case .importData:
+            PlaceholderRouteView(
+                icon: .download,
+                title: localeStore.t("import"),
+                subtitle: localeStore.t("import_data_merge_notice")
+            )
+        case .exportData:
+            PlaceholderRouteView(
+                icon: .upload,
+                title: localeStore.t("export"),
+                subtitle: localeStore.t("export_tagged_only")
+            )
+        case .share:
+            ShareRouteView(localeStore: localeStore)
+        case .changeLog:
+            PlaceholderRouteView(
+                icon: .autoAwesome,
+                title: localeStore.t("change_log"),
+                subtitle: "v\(settingsStore.snapshot.appVersion)"
+            )
+        }
+    }
+}
+
+private struct SidebarActionRow: View {
+    let title: String
+    let icon: CrossPasteIcon
+    let selected: Bool
+    let compact: Bool
+    let tintColor: Color?
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var rowHeight: CGFloat { compact ? 34 : 36 }
+    private var iconSize: CGFloat { compact ? 16 : 18 }
+    private var fontSize: CGFloat { compact ? 13 : 14 }
+
+    private var foregroundColor: Color {
+        if let tintColor { return tintColor }
+        return selected ? Color.accentColor : Color.primary.opacity(0.82)
+    }
+
+    private var backgroundColor: Color {
+        if selected {
+            return Color.accentColor.opacity(0.16)
+        }
+        if isHovered {
+            return Color.primary.opacity(0.06)
+        }
+        return Color.clear
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                CrossPasteIconView(icon, size: iconSize)
+                    .foregroundStyle(foregroundColor)
+
+                Text(title)
+                    .font(.system(size: fontSize, weight: selected ? .medium : .regular))
+                    .foregroundStyle(foregroundColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity)
+            .frame(height: rowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(backgroundColor)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}

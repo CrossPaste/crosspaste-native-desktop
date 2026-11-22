@@ -331,6 +331,24 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
     }
 
+    func appVersion() -> String { "0.1.0" }
+
+    func currentSettings() throws -> SettingsSnapshot {
+        MainActor.assumeIsolated { SettingsStore.defaultSnapshot() }
+    }
+
+    func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot {
+        MainActor.assumeIsolated {
+            let store = SettingsStore()
+            store.update(patch)
+            return store.snapshot
+        }
+    }
+
+    func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
     func syncStatus() -> SyncStatus { syncStatusValue }
 }
 
@@ -4644,5 +4662,76 @@ final class CrossPasteTests: XCTestCase {
         )
         hostView.layoutSubtreeIfNeeded()
         XCTAssertEqual(field?.placeholderString, "搜索剪贴板")
+    }
+
+    func testMainWindowMetricsClampsHeightAndPreservesWidth() {
+        let normal = MainWindowMetrics.clampedSize(forUsableScreenHeight: 900)
+        XCTAssertEqual(normal.width, 600)
+        XCTAssertEqual(normal.height, 700)
+
+        let small = MainWindowMetrics.clampedSize(forUsableScreenHeight: 600)
+        XCTAssertEqual(small.width, 600)
+        XCTAssertEqual(small.height, 568) // 600 - 32
+
+        let centered = MainWindowMetrics.centeredFrame(in: NSRect(x: 0, y: 0, width: 1440, height: 900))
+        XCTAssertEqual(centered, NSRect(x: 420, y: 100, width: 600, height: 700))
+
+        // Re-clamp on a smaller screen while preserving top-left position when in bounds.
+        let dragged = NSRect(x: 120, y: 200, width: 600, height: 700)
+        let reclamped = MainWindowMetrics.reclampedFrame(
+            preservingTopLeftOf: dragged,
+            in: NSRect(x: 0, y: 0, width: 1280, height: 640)
+        )
+        XCTAssertEqual(reclamped.width, 600)
+        XCTAssertEqual(reclamped.height, 608)
+        XCTAssertEqual(reclamped.origin.x, 120)
+        XCTAssertGreaterThanOrEqual(reclamped.origin.y, 0)
+        XCTAssertLessThanOrEqual(reclamped.maxY, 640)
+    }
+
+    func testMainWindowDockIconPolicyMatchesKotlin() {
+        XCTAssertTrue(MainWindowMetrics.shouldShowDockIcon(mainWindowVisible: true, showDockIconConfig: true))
+        XCTAssertFalse(MainWindowMetrics.shouldShowDockIcon(mainWindowVisible: true, showDockIconConfig: false))
+        XCTAssertFalse(MainWindowMetrics.shouldShowDockIcon(mainWindowVisible: false, showDockIconConfig: true))
+        XCTAssertFalse(MainWindowMetrics.shouldShowDockIcon(mainWindowVisible: false, showDockIconConfig: false))
+    }
+
+    @MainActor
+    func testMainWindowRouterNavigationAndSidebarRootHighlight() {
+        let router = MainWindowRouter(initialRoute: .settings)
+        XCTAssertFalse(router.canNavigateBack)
+        XCTAssertEqual(router.sidebarRoot, .settings)
+
+        router.navigate(to: .appearanceSettings)
+        XCTAssertTrue(router.canNavigateBack)
+        XCTAssertEqual(router.currentRoute, .appearanceSettings)
+        XCTAssertEqual(router.sidebarRoot, .settings)
+
+        router.navigateBack()
+        XCTAssertFalse(router.canNavigateBack)
+        XCTAssertEqual(router.currentRoute, .settings)
+
+        router.navigateAndClearStack(to: .about)
+        XCTAssertFalse(router.canNavigateBack)
+        XCTAssertEqual(router.currentRoute, .about)
+        XCTAssertEqual(router.sidebarRoot, .about)
+    }
+
+    @MainActor
+    func testSettingsStoreUpdatesFieldsAndClampsSearchWindowHeight() {
+        let store = SettingsStore()
+        XCTAssertEqual(store.snapshot.themeMode, .system)
+        XCTAssertTrue(store.snapshot.showDockIcon)
+
+        XCTAssertTrue(store.update(SettingsPatch(
+            themeMode: .dark,
+            searchWindowHeight: 500,
+            showDockIcon: false,
+            pastePanelButtonSize: .small
+        )))
+        XCTAssertEqual(store.snapshot.themeMode, .dark)
+        XCTAssertEqual(store.snapshot.searchWindowHeight, UInt32(SearchWindowMetrics.maxHeight))
+        XCTAssertFalse(store.snapshot.showDockIcon)
+        XCTAssertEqual(store.snapshot.pastePanelButtonSize, .small)
     }
 }

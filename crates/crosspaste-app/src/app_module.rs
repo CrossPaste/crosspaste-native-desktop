@@ -96,9 +96,8 @@ pub struct AppModule {
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
-    user_dir: std::path::PathBuf,
-    initial_language: Option<String>,
-    search_window_height: i32,
+    config_manager: Arc<crate::config::ConfigManager>,
+    effective_storage_root: std::path::PathBuf,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
@@ -140,9 +139,11 @@ impl AppModule {
             user_data_path_provider.clone(),
         ));
         let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
-        let user_dir = bootstrap.user_dir.clone();
-        let initial_language = bootstrap.config.language.clone();
-        let search_window_height = bootstrap.config.search_window_height;
+        let effective_storage_root = paths::storage_root(&bootstrap.user_dir, &bootstrap.config);
+        let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
+            &bootstrap.user_dir,
+            bootstrap.config.clone(),
+        ));
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
@@ -381,9 +382,8 @@ impl AppModule {
             sync_manager,
             paste_dao,
             paste_tag_dao,
-            user_dir,
-            initial_language,
-            search_window_height,
+            config_manager,
+            effective_storage_root,
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
             file_push_service,
@@ -415,19 +415,29 @@ impl AppModule {
         &self.paste_tag_dao
     }
 
-    pub fn search_window_height(&self) -> i32 {
-        self.search_window_height
+    pub fn config_manager(&self) -> &Arc<crate::config::ConfigManager> {
+        &self.config_manager
     }
 
-    pub fn initial_language(&self) -> Option<&str> {
-        self.initial_language.as_deref()
+    pub fn effective_storage_root(&self) -> &std::path::Path {
+        &self.effective_storage_root
+    }
+
+    pub fn search_window_height(&self) -> i32 {
+        self.config_manager.current().search_window_height
+    }
+
+    pub fn initial_language(&self) -> Option<String> {
+        self.config_manager.current().language
     }
 
     pub fn save_language(&self, legacy_code: &str) -> std::io::Result<()> {
-        let persist = crate::persist::OneFilePersist::new(
-            self.user_dir.join(crate::config::CONFIG_FILE_NAME),
-        );
-        crate::config::update_app_config_string_field(&persist, "language", legacy_code)
+        self.config_manager
+            .update_fields(&[(
+                "language",
+                crate::config::ConfigValue::String(legacy_code.to_owned()),
+            )])
+            .map(|_| ())
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {

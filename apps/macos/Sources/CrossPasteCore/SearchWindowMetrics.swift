@@ -31,8 +31,12 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public let cardTitleHeight: CGFloat
     public let cardContentHeight: CGFloat
 
+    public static func clampHeight(_ height: CGFloat) -> CGFloat {
+        min(max(height, Self.minHeight), Self.maxHeight)
+    }
+
     public init(searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight) {
-        let clamped = min(max(searchWindowHeight, Self.minHeight), Self.maxHeight)
+        let clamped = Self.clampHeight(searchWindowHeight)
         self.windowHeight = clamped
         self.cardSize = clamped - Self.topBarHeight - Self.padding
         self.cardTitleHeight = self.cardSize * Self.sideTitleHeightRatio
