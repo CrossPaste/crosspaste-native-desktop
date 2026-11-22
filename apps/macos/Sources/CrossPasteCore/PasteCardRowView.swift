@@ -197,21 +197,28 @@ public struct PasteCardRowView: View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
 
         ZStack(alignment: .bottomLeading) {
-            VStack(spacing: 0) {
-                titleHeader
-                contentArea
-                    .overlay {
-                        if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
-                            MultiFileDragOverlay(
-                                resolveFileURLs: { cachedMultiFileURLs },
-                                onSelect: onSelect,
-                                onDoubleTap: {
-                                    guard !isEditingTitle else { return }
-                                    onDoubleTap()
-                                }
-                            )
-                        }
+            ZStack {
+                CardInteractionOverlay(
+                    isSelected: isSelected,
+                    isEditingTitle: isEditingTitle,
+                    onSelect: onSelect,
+                    onDoubleTap: onDoubleTap,
+                    makeDraggingItems: { location in
+                        CardDragProvider.makeDraggingItems(
+                            for: card,
+                            cachedMultiFileURLs: cachedMultiFileURLs,
+                            loadDetailAsync: onLoadDetailForDragAsync,
+                            at: location
+                        )
                     }
+                )
+                .frame(width: metrics.cardSize, height: metrics.cardSize)
+
+                VStack(spacing: 0) {
+                    titleHeader
+                    contentArea
+                        .allowsHitTesting(false)
+                }
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -221,28 +228,19 @@ public struct PasteCardRowView: View {
                     isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
                     lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
                 )
+                .allowsHitTesting(false)
             )
             .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
 
             if showTop9 && index < 9 {
                 top9Badge
+                    .allowsHitTesting(false)
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
         .contentShape(shape)
         .onHover { hovering in
             isHovered = hovering
-        }
-        .onTapGesture(count: 2) {
-            guard !isEditingTitle else { return }
-            onSelect()
-            onDoubleTap()
-        }
-        .onTapGesture(count: 1) {
-            onSelect()
-        }
-        .onDrag {
-            CardDragProvider.makeItemProvider(for: card, loadDetailAsync: onLoadDetailForDragAsync)
         }
         .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
             guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
@@ -489,17 +487,19 @@ public struct PasteCardRowView: View {
                         .font(.system(size: 11, weight: .light))
                         .foregroundStyle(fg.opacity(0.85))
                         .lineLimit(1)
+                        .allowsHitTesting(false)
                 }
             }
 
             Spacer(minLength: 0)
 
             sourceOrTypeIcon(foreground: fg)
+                .allowsHitTesting(false)
         }
         .padding(.leading, 16)
         .padding(.trailing, 12)
         .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
-        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
+        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb).allowsHitTesting(false))
     }
 
     private func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {

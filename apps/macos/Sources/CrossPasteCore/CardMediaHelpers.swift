@@ -410,6 +410,395 @@ public enum CardDragProvider {
             return provider
         }
     }
+
+    /// Creates native AppKit `NSDraggingItem` instances for all card kinds (including multi-file
+    /// drags) without blocking the main thread on drag start. Full payloads are prefetched in the
+    /// background at drag start and delivered via `NSPasteboardItemDataProvider` when dropped.
+    @MainActor
+    public static func makeDraggingItems(
+        for card: PasteCardViewModel,
+        cachedMultiFileURLs: [URL],
+        loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void,
+        at location: NSPoint,
+        detailTimeout: TimeInterval = 10.0
+    ) -> [NSDraggingItem] {
+        // Multi-file or multi-image: emit one NSDraggingItem per file URL.
+        if (card.kind == .file || card.kind == .image), cachedMultiFileURLs.count > 1 {
+            let icon = NSWorkspace.shared.icon(forFile: cachedMultiFileURLs[0].path)
+            icon.size = NSSize(width: 48, height: 48)
+            return cachedMultiFileURLs.enumerated().map { idx, url in
+                let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+                let frame = NSRect(
+                    x: location.x - 24 + CGFloat(min(idx, 3) * 4),
+                    y: location.y - 24 - CGFloat(min(idx, 3) * 4),
+                    width: 48,
+                    height: 48
+                )
+                item.setDraggingFrame(frame, contents: icon)
+                return item
+            }
+        }
+
+        let dragImage = dragPreviewImage(for: card)
+        let frame = NSRect(
+            x: location.x - dragImage.size.width / 2,
+            y: location.y - dragImage.size.height / 2,
+            width: dragImage.size.width,
+            height: dragImage.size.height
+        )
+
+        if card.kind == .file,
+           let path = card.primaryFilePath,
+           FileManager.default.fileExists(atPath: path)
+        {
+            let item = NSDraggingItem(pasteboardWriter: URL(fileURLWithPath: path) as NSURL)
+            item.setDraggingFrame(frame, contents: dragImage)
+            return [item]
+        }
+
+        let pasteboardItem = NSPasteboardItem()
+        if card.kind == .color {
+            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            pasteboardItem.setString(hex, forType: .string)
+        } else {
+            let provider = LazyCardPasteboardProvider(
+                card: card,
+                loadDetailAsync: loadDetailAsync,
+                detailTimeout: detailTimeout
+            )
+            let types = pasteboardTypes(for: card)
+            pasteboardItem.setDataProvider(provider, forTypes: types)
+            LazyCardPasteboardProvider.retain(provider)
+        }
+
+        let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
+        draggingItem.setDraggingFrame(frame, contents: dragImage)
+        return [draggingItem]
+    }
+
+    private static func pasteboardTypes(for card: PasteCardViewModel) -> [NSPasteboard.PasteboardType] {
+        switch card.kind {
+        case .image:
+            let imageType = NSPasteboard.PasteboardType(imageUTType(forPath: card.thumbnailPath ?? card.primaryFilePath).identifier)
+            return [imageType, .fileURL]
+        case .file:
+            return [.fileURL]
+        case .url:
+            return [.URL, .string]
+        case .html:
+            return [.html, .string]
+        case .rtf:
+            return [.rtf, .string]
+        case .color, .text, .unknown:
+            return [.string]
+        }
+    }
+
+    @MainActor
+    private static func dragPreviewImage(for card: PasteCardViewModel) -> NSImage {
+        if let path = card.thumbnailPath,
+           let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: 512)
+        {
+            let copy = cached.copy() as? NSImage ?? cached
+            copy.size = NSSize(width: 56, height: 56)
+            return copy
+        }
+        if let path = card.primaryFilePath ?? card.thumbnailPath,
+           FileManager.default.fileExists(atPath: path)
+        {
+            let icon = NSWorkspace.shared.icon(forFile: path)
+            icon.size = NSSize(width: 48, height: 48)
+            return icon
+        }
+        let symbolName = SearchWindowMetrics.symbolName(for: card.kind)
+        if let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 28, weight: .medium)
+            let configured = symbol.withSymbolConfiguration(config) ?? symbol
+            configured.size = NSSize(width: 40, height: 40)
+            return configured
+        }
+        let fallback = NSImage(size: NSSize(width: 40, height: 40))
+        return fallback
+    }
+}
+
+/// Lazy AppKit `NSPasteboardItemDataProvider` that prefetches full card details asynchronously
+/// when a drag begins and delivers them when the drop target requests data. If detail loading
+/// times out, it leaves the pasteboard item empty rather than silently delivering a truncated
+/// preview as full content.
+private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+    private static let retentionLock = NSLock()
+    private static var activeProviders: [ObjectIdentifier: LazyCardPasteboardProvider] = [:]
+
+    static func retain(_ provider: LazyCardPasteboardProvider) {
+        retentionLock.lock()
+        activeProviders[ObjectIdentifier(provider)] = provider
+        retentionLock.unlock()
+    }
+
+    private static func release(_ provider: LazyCardPasteboardProvider) {
+        retentionLock.lock()
+        activeProviders.removeValue(forKey: ObjectIdentifier(provider))
+        retentionLock.unlock()
+    }
+
+    private enum DetailLoadResult {
+        case loaded(PasteDetailViewModel?)
+        case timedOut
+    }
+
+    private final class PrefetchState: @unchecked Sendable {
+        let condition = NSCondition()
+        var isCompleted = false
+        var detail: PasteDetailViewModel?
+    }
+
+    private let card: PasteCardViewModel
+    private let detailTimeout: TimeInterval
+    private let prefetchState = PrefetchState()
+
+    init(
+        card: PasteCardViewModel,
+        loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void,
+        detailTimeout: TimeInterval = 10.0
+    ) {
+        self.card = card
+        self.detailTimeout = detailTimeout
+        super.init()
+
+        // Start prefetching immediately at drag start so the full payload is typically ready
+        // before the user drops onto the target application.
+        let state = prefetchState
+        loadDetailAsync { detail in
+            state.condition.lock()
+            state.detail = detail
+            state.isCompleted = true
+            state.condition.broadcast()
+            state.condition.unlock()
+        }
+    }
+
+    private func awaitDetail() -> DetailLoadResult {
+        let deadline = Date().addingTimeInterval(max(0, detailTimeout))
+        prefetchState.condition.lock()
+        defer { prefetchState.condition.unlock() }
+
+        while !prefetchState.isCompleted {
+            if !prefetchState.condition.wait(until: deadline) {
+                return prefetchState.isCompleted ? .loaded(prefetchState.detail) : .timedOut
+            }
+        }
+        return .loaded(prefetchState.detail)
+    }
+
+    func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        guard case let .loaded(detail) = awaitDetail() else {
+            // Do not silently deliver truncated `card.preview` when full detail loading timed out.
+            return
+        }
+
+        switch card.kind {
+        case .image:
+            let urls = CardDragProvider.fileURLs(for: card, detail: detail)
+            if type == .fileURL {
+                if let first = urls.first {
+                    item.setString(first.absoluteString, forType: .fileURL)
+                }
+            } else if let first = urls.first, let data = try? Data(contentsOf: first) {
+                item.setData(data, forType: type)
+            }
+        case .file:
+            if type == .fileURL,
+               let first = CardDragProvider.fileURLs(for: card, detail: detail).first
+            {
+                item.setString(first.absoluteString, forType: .fileURL)
+            }
+        case .url:
+            if let raw = detail?.url ?? card.urlRaw {
+                item.setString(raw, forType: type)
+            }
+        case .html:
+            if type == .html {
+                if let html = detail?.html ?? detail?.fullText {
+                    item.setString(html, forType: .html)
+                }
+            } else if let text = detail?.fullText {
+                item.setString(text, forType: .string)
+            }
+        case .rtf:
+            if type == .rtf {
+                if let rtf = detail?.rtf ?? detail?.fullText {
+                    item.setString(rtf, forType: .rtf)
+                }
+            } else if let text = detail?.fullText {
+                item.setString(text, forType: .string)
+            }
+        case .color:
+            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            item.setString(hex, forType: .string)
+        case .text, .unknown:
+            if let fullText = detail?.fullText {
+                item.setString(fullText, forType: .string)
+            }
+        }
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        Self.release(self)
+    }
+}
+
+/// Native AppKit interaction layer for `PasteCardRowView`: selects immediately on `mouseDown`
+/// (matching Kotlin `SidePasteItemView`'s `onPress`), triggers double-click paste using AppKit's
+/// native `NSEvent.clickCount == 2` paired with this view's first click, and starts threshold
+/// `NSDraggingSource` sessions for all single/multi-item card types.
+public struct CardInteractionOverlay: NSViewRepresentable {
+    public let isSelected: Bool
+    public let isEditingTitle: Bool
+    public let onSelect: () -> Void
+    public let onDoubleTap: () -> Void
+    public let makeDraggingItems: (NSPoint) -> [NSDraggingItem]
+
+    public init(
+        isSelected: Bool,
+        isEditingTitle: Bool,
+        onSelect: @escaping () -> Void,
+        onDoubleTap: @escaping () -> Void,
+        makeDraggingItems: @escaping (NSPoint) -> [NSDraggingItem]
+    ) {
+        self.isSelected = isSelected
+        self.isEditingTitle = isEditingTitle
+        self.onSelect = onSelect
+        self.onDoubleTap = onDoubleTap
+        self.makeDraggingItems = makeDraggingItems
+    }
+
+    public func makeNSView(context: Context) -> CardInteractionNSView {
+        let view = CardInteractionNSView()
+        view.isEditingTitle = isEditingTitle
+        view.onSelect = onSelect
+        view.onDoubleTap = onDoubleTap
+        view.makeDraggingItems = makeDraggingItems
+        return view
+    }
+
+    public func updateNSView(_ nsView: CardInteractionNSView, context: Context) {
+        if !isSelected {
+            nsView.resetDoubleClickState()
+        }
+        nsView.isEditingTitle = isEditingTitle
+        nsView.onSelect = onSelect
+        nsView.onDoubleTap = onDoubleTap
+        nsView.makeDraggingItems = makeDraggingItems
+    }
+}
+
+public final class CardInteractionNSView: NSView, NSDraggingSource {
+    public var isEditingTitle: Bool = false {
+        didSet {
+            if isEditingTitle {
+                resetDoubleClickState()
+            }
+        }
+    }
+    public var onSelect: (() -> Void)?
+    public var onDoubleTap: (() -> Void)?
+    public var makeDraggingItems: ((NSPoint) -> [NSDraggingItem])?
+
+    private var mouseDownEvent: NSEvent?
+    private var mouseDownPoint: NSPoint = .zero
+    private var didStartDrag = false
+    /// Timestamp of this view's most recent `clickCount == 1` `mouseDown` event. Pairing
+    /// `clickCount == 2` against this `mouseDown` timestamp guarantees the first click landed on
+    /// this card within AppKit's double-click window without being affected by `mouseUp` hold time.
+    private var firstClickDownTimestamp: TimeInterval?
+    private var pendingDoubleTap = false
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    public func resetDoubleClickState() {
+        firstClickDownTimestamp = nil
+        pendingDoubleTap = false
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        mouseDownEvent = event
+        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
+
+        // Select immediately on press (0 ms latency, 1:1 with Kotlin SidePasteItemView onPress).
+        onSelect?()
+
+        guard !isEditingTitle else {
+            resetDoubleClickState()
+            return
+        }
+
+        if event.clickCount == 1 {
+            firstClickDownTimestamp = event.timestamp
+            pendingDoubleTap = false
+        } else if event.clickCount == 2 {
+            if let firstDown = firstClickDownTimestamp,
+               event.timestamp >= firstDown,
+               event.timestamp - firstDown <= NSEvent.doubleClickInterval
+            {
+                pendingDoubleTap = true
+            } else {
+                pendingDoubleTap = false
+            }
+            firstClickDownTimestamp = nil
+        } else {
+            resetDoubleClickState()
+        }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard !didStartDrag, let startEvent = mouseDownEvent else {
+            return
+        }
+        let current = convert(event.locationInWindow, from: nil)
+        guard hypot(current.x - mouseDownPoint.x, current.y - mouseDownPoint.y) >= 5 else {
+            return
+        }
+
+        let draggingItems = makeDraggingItems?(current) ?? []
+        guard !draggingItems.isEmpty else {
+            return
+        }
+
+        didStartDrag = true
+        resetDoubleClickState()
+        beginDraggingSession(with: draggingItems, event: startEvent, source: self)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        let wasDragging = didStartDrag
+        let shouldDoubleTap = pendingDoubleTap
+            && !wasDragging
+            && !isEditingTitle
+            && bounds.contains(convert(event.locationInWindow, from: nil))
+
+        mouseDownEvent = nil
+        didStartDrag = false
+        pendingDoubleTap = false
+
+        if shouldDoubleTap {
+            onDoubleTap?()
+        }
+    }
+
+    public func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        .copy
+    }
 }
 
 /// AppKit dragging source overlay used for multi-file/multi-image card content areas so a single
