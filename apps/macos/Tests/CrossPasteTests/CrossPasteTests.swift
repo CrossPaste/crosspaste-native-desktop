@@ -2,6 +2,7 @@ import AppKit
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
+import SwiftUI
 import XCTest
 
 private final class LockedBox<T>: @unchecked Sendable {
@@ -735,31 +736,141 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertGreaterThan(panel.level.rawValue, dockLevel)
     }
 
-    func testCardTapDetectorSelectsImmediatelyAndDetectsDoubleTapWithinInterval() {
+    @MainActor
+    func testPasteCardSingleClickSelectsImmediatelyAndSeparateClicksDoNotPaste() {
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let card = makeCard(id: 901, preview: "Hello world")
+
+        var selectCount = 0
+        var doubleTapCount = 0
+        var titleEditCount = 0
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: metrics,
+                isSelected: false,
+                showTop9: false,
+                relativeTime: "now",
+                tags: [],
+                onSelect: { selectCount += 1 },
+                onDoubleTap: { doubleTapCount += 1 },
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onBeginTitleEdit: { titleEditCount += 1 },
+                onToggleTag: { _ in },
+                onDelete: {}
+            )
+        )
+        hostingView.frame = NSRect(origin: .zero, size: NSSize(width: metrics.cardSize, height: metrics.cardSize))
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func sendClick(at point: NSPoint, clickCount: Int, timestamp: TimeInterval, viaApp: Bool = false) {
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) else {
+                XCTFail("Failed to construct mouse events")
+                return
+            }
+            if viaApp {
+                NSApp.sendEvent(down)
+                NSApp.sendEvent(up)
+            } else {
+                window.sendEvent(down)
+                window.sendEvent(up)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        // 1) First click selects immediately without waiting for double-click timeout.
+        let t0 = ProcessInfo.processInfo.systemUptime
+        sendClick(at: NSPoint(x: 40, y: 40), clickCount: 1, timestamp: t0)
+        XCTAssertEqual(selectCount, 1, "Single click should select immediately")
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // 2) Second independent click (clickCount == 1, 172 pt away, 0.4 s later) must NOT trigger paste.
+        sendClick(at: NSPoint(x: 212, y: 40), clickCount: 1, timestamp: t0 + 0.4)
+        XCTAssertEqual(selectCount, 2, "Second independent click should only select")
+        XCTAssertEqual(doubleTapCount, 0, "Separate single clicks must not trigger double-click paste")
+
+        // 3) Two independent single clicks (clickCount == 1) via NSApp even at the same point must NOT paste.
+        let t1 = t0 + 1.2
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t1, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t1 + 0.1, viaApp: true)
+        XCTAssertEqual(doubleTapCount, 0, "Two clickCount == 1 events must not trigger paste")
+
+        // 4) True in-place double-click (clickCount 1 -> 2) triggers paste once; triple-click does not repeat.
+        let t2 = t1 + 0.8
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t2, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 2, timestamp: t2 + 0.1, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 3, timestamp: t2 + 0.2, viaApp: true)
+        XCTAssertEqual(doubleTapCount, 1, "In-place double-click should trigger paste exactly once")
+
+        // 5) Clicking the title text starts inline title editing without triggering paste.
+        sendClick(
+            at: NSPoint(x: 40, y: metrics.cardSize - 20),
+            clickCount: 1,
+            timestamp: t2 + 1.0,
+            viaApp: true
+        )
+        XCTAssertEqual(titleEditCount, 1, "Clicking title should begin inline title edit")
+        XCTAssertEqual(doubleTapCount, 1)
+    }
+
+    func testCardTapDetectorRespectsClickCountDistanceAndInterval() {
         var detector = CardTapDetector()
+        let p1 = CGPoint(x: 40, y: 40)
+        let pFar = CGPoint(x: 212, y: 40)
 
-        // First click selects immediately.
-        XCTAssertEqual(detector.registerTap(at: 10.0, doubleClickInterval: 0.5), .select)
+        // When mouse clickCount is provided, clickCount == 1 never triggers double-tap.
+        XCTAssertEqual(detector.registerTap(at: 10.0, location: p1, clickCount: 1, doubleClickInterval: 0.5), .select)
+        XCTAssertEqual(detector.registerTap(at: 10.2, location: p1, clickCount: 1, doubleClickInterval: 0.5), .select)
+        XCTAssertEqual(detector.registerTap(at: 10.3, location: p1, clickCount: 2, doubleClickInterval: 0.5), .doubleTap)
+        XCTAssertEqual(detector.registerTap(at: 10.4, location: p1, clickCount: 3, doubleClickInterval: 0.5), .select)
 
-        // Second click within the double-click interval triggers double-tap and resets state.
-        XCTAssertEqual(detector.registerTap(at: 10.25, doubleClickInterval: 0.5), .doubleTap)
-
-        // Third click right after does not fire a duplicate double-tap.
-        XCTAssertEqual(detector.registerTap(at: 10.4, doubleClickInterval: 0.5), .select)
-
-        // Click after interval expires is a fresh single selection.
-        XCTAssertEqual(detector.registerTap(at: 11.2, doubleClickInterval: 0.5), .select)
-
-        // Reset (e.g. when another card is selected) prevents pairing across deselection.
+        // Fallback path without clickCount enforces both spatial proximity and time interval.
         detector.reset()
-        XCTAssertEqual(detector.registerTap(at: 11.3, doubleClickInterval: 0.5), .select)
+        XCTAssertEqual(detector.registerTap(at: 20.0, location: p1, doubleClickInterval: 0.5), .select)
+        XCTAssertEqual(detector.registerTap(at: 20.4, location: pFar, doubleClickInterval: 0.5), .select)
+        XCTAssertEqual(detector.registerTap(at: 20.6, location: CGPoint(x: 214, y: 42), doubleClickInterval: 0.5), .doubleTap)
 
-        // Double-tap is suppressed while editing card title inline.
+        // Double-tap is suppressed while editing title inline.
         XCTAssertEqual(
-            detector.registerTap(at: 11.4, doubleClickInterval: 0.5, allowDoubleTap: false),
+            detector.registerTap(at: 21.0, location: p1, clickCount: 2, doubleClickInterval: 0.5, allowDoubleTap: false),
             .select
         )
-        XCTAssertEqual(detector.registerTap(at: 11.5, doubleClickInterval: 0.5), .select)
     }
 
     @MainActor
