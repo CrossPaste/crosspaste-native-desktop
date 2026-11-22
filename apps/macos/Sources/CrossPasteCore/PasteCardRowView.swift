@@ -266,7 +266,10 @@ public struct PasteCardRowView: View {
                 }
                 return
             }
-            if IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) != nil {
+            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
+                if cached == nil && extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
                 // Already read synchronously in `titleHeader`; avoid triggering a redundant redraw.
                 return
             }
