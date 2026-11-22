@@ -1006,6 +1006,348 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
+    func testPasteCardRowViewRendersCardDragSnapshotAtCardSizeAndScale() throws {
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let textCard = makeCard(id: 951, preview: "Snapshot preview text")
+        let rowView = PasteCardRowView(
+            card: textCard,
+            index: 0,
+            metrics: metrics,
+            isSelected: true,
+            showTop9: false,
+            relativeTime: "1m ago",
+            tags: [],
+            isEditingTitle: true,
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+
+        let lightSnapshot = try XCTUnwrap(
+            rowView.renderDragSnapshotImage(colorScheme: .light, displayScale: 2.0)
+        )
+        XCTAssertEqual(lightSnapshot.size.width, metrics.cardSize, accuracy: 0.5)
+        XCTAssertEqual(lightSnapshot.size.height, metrics.cardSize, accuracy: 0.5)
+
+        let cgImage = try XCTUnwrap(lightSnapshot.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(cgImage.width, Int((metrics.cardSize * 2.0).rounded()))
+        XCTAssertEqual(cgImage.height, Int((metrics.cardSize * 2.0).rounded()))
+
+        let darkSnapshot = try XCTUnwrap(
+            rowView.renderDragSnapshotImage(colorScheme: .dark, displayScale: 1.0)
+        )
+        XCTAssertEqual(darkSnapshot.size.width, metrics.cardSize, accuracy: 0.5)
+        XCTAssertEqual(darkSnapshot.size.height, metrics.cardSize, accuracy: 0.5)
+
+        let loadingCard = PasteCardViewModel(
+            id: 952,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            preview: "",
+            title: nil,
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 0,
+            favorite: false,
+            isRemote: false,
+            isLoading: true
+        )
+        let loadingView = PasteCardRowView(
+            card: loadingCard,
+            index: 1,
+            metrics: metrics,
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "",
+            tags: [],
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+        let loadingSnapshot = try XCTUnwrap(
+            loadingView.renderDragSnapshotImage(colorScheme: .light, displayScale: 2.0)
+        )
+        XCTAssertEqual(loadingSnapshot.size.width, metrics.cardSize, accuracy: 0.5)
+        XCTAssertEqual(loadingSnapshot.size.height, metrics.cardSize, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testCardDragProviderUsesCustomCardSnapshotAndDeduplicatesMultiFileGhost() throws {
+        let cardFrame = NSRect(x: 0, y: 0, width: 220, height: 220)
+        let snapshot = NSImage(size: cardFrame.size)
+
+        // 1) Single-item drag uses the custom snapshot at the exact card frame.
+        let textCard = makeCard(id: 953, preview: "Drag snapshot card")
+        let singleItems = CardDragProvider.makeDraggingItems(
+            for: textCard,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { $0(nil) },
+            at: NSPoint(x: 30, y: 40),
+            dragImage: snapshot,
+            dragFrame: cardFrame
+        )
+        XCTAssertEqual(singleItems.count, 1)
+        XCTAssertEqual(singleItems[0].draggingFrame, cardFrame)
+        XCTAssertEqual(singleItems[0].imageComponents?.count, 1)
+
+        // 2) Multi-file drag emits one NSDraggingItem per URL, attaching the card snapshot only to
+        //    the primary item so secondary items do not stack duplicate ghosts.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let file1 = tmpDir.appendingPathComponent("a.txt")
+        let file2 = tmpDir.appendingPathComponent("b.txt")
+        try Data("a".utf8).write(to: file1)
+        try Data("b".utf8).write(to: file2)
+
+        let multiFileCard = PasteCardViewModel(
+            id: 954,
+            createdAtMs: 1_700_000_000_000,
+            kind: .file,
+            preview: "a.txt",
+            title: "2 Files",
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: 2,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "a.txt",
+            primaryFilePath: file1.path,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 2,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+        let multiItems = CardDragProvider.makeDraggingItems(
+            for: multiFileCard,
+            cachedMultiFileURLs: [file1, file2],
+            loadDetailAsync: { $0(nil) },
+            at: NSPoint(x: 30, y: 40),
+            dragImage: snapshot,
+            dragFrame: cardFrame
+        )
+        XCTAssertEqual(multiItems.count, 2)
+        XCTAssertEqual(multiItems[0].draggingFrame, cardFrame)
+        XCTAssertEqual(multiItems[0].imageComponents?.count, 1)
+        XCTAssertEqual(multiItems[1].draggingFrame, cardFrame)
+        XCTAssertTrue(multiItems[1].imageComponents?.isEmpty ?? true)
+    }
+
+    @MainActor
+    func testDragSnapshotPreservesSmallAnimatedImageNativeSizeAndLoadedThumbnailAfterCacheMiss() throws {
+        // 1) Pure helper check matching NSImageScaling.scaleProportionallyDown.
+        XCTAssertEqual(
+            PasteCardRowView.proportionallyDownFittedSize(
+                imageSize: NSSize(width: 24, height: 24),
+                containerSize: NSSize(width: 200, height: 150)
+            ),
+            CGSize(width: 24, height: 24)
+        )
+        XCTAssertEqual(
+            PasteCardRowView.proportionallyDownFittedSize(
+                imageSize: NSSize(width: 400, height: 200),
+                containerSize: NSSize(width: 200, height: 150)
+            ),
+            CGSize(width: 200, height: 100)
+        )
+
+        func makeSolidImage(width: Int, height: Int, color: NSColor) -> NSImage {
+            let image = NSImage(size: NSSize(width: width, height: height))
+            image.lockFocus()
+            color.setFill()
+            NSRect(x: 0, y: 0, width: width, height: height).fill()
+            image.unlockFocus()
+            return image
+        }
+
+        func matchingPixelBoundingWidth(
+            in image: NSImage,
+            predicate: (_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Bool
+        ) throws -> Int {
+            let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let width = cgImage.width
+            let height = cgImage.height
+            var bytes = [UInt8](repeating: 0, count: width * height * 4)
+            let context = try XCTUnwrap(CGContext(
+                data: &bytes,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            var minX = width
+            var maxX = -1
+            for y in 0..<height {
+                for x in 0..<width {
+                    let offset = (y * width + x) * 4
+                    if predicate(bytes[offset], bytes[offset + 1], bytes[offset + 2]) {
+                        minX = min(minX, x)
+                        maxX = max(maxX, x)
+                    }
+                }
+            }
+            return maxX >= minX ? (maxX - minX + 1) : 0
+        }
+
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+
+        // 2) Small 24x24 animated image snapshot must not upscale to fill the content area.
+        let smallGifCard = PasteCardViewModel(
+            id: 955,
+            createdAtMs: 1_700_000_000_000,
+            kind: .image,
+            preview: "",
+            title: "Small GIF",
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: "/nonexistent/small.gif",
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: 24,
+            imageHeight: 24,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 128,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+        let smallGifView = PasteCardRowView(
+            card: smallGifCard,
+            index: 0,
+            metrics: metrics,
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "",
+            tags: [],
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+        let smallGreen = makeSolidImage(width: 24, height: 24, color: NSColor(calibratedRed: 0, green: 1, blue: 0, alpha: 1))
+        let animatedSnapshot = try XCTUnwrap(
+            smallGifView.renderDragSnapshotImage(
+                colorScheme: .light,
+                displayScale: 1.0,
+                loadedThumbnail: smallGreen,
+                isAnimatedImage: true
+            )
+        )
+        let greenWidth = try matchingPixelBoundingWidth(in: animatedSnapshot) { r, g, b in
+            g > 200 && r < 40 && b < 40
+        }
+        XCTAssertEqual(greenWidth, 24, accuracy: 2, "Small animated GIF must keep its native 24pt width in drag snapshot")
+
+        // 3) Static image snapshot must reuse loadedThumbnail even when ImageCache.shared has no entry.
+        let staticCard = PasteCardViewModel(
+            id: 956,
+            createdAtMs: 1_700_000_000_000,
+            kind: .image,
+            preview: "",
+            title: "Evicted PNG",
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: "/nonexistent/evicted-\(UUID().uuidString).png",
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: 100,
+            imageHeight: 100,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 1024,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+        let staticView = PasteCardRowView(
+            card: staticCard,
+            index: 0,
+            metrics: metrics,
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "",
+            tags: [],
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+        let redImage = makeSolidImage(width: 100, height: 100, color: NSColor(calibratedRed: 1, green: 0, blue: 0, alpha: 1))
+        let staticSnapshot = try XCTUnwrap(
+            staticView.renderDragSnapshotImage(
+                colorScheme: .light,
+                displayScale: 1.0,
+                loadedThumbnail: redImage,
+                isAnimatedImage: false
+            )
+        )
+        let redWidth = try matchingPixelBoundingWidth(in: staticSnapshot) { r, g, b in
+            r > 200 && g < 40 && b < 40
+        }
+        XCTAssertGreaterThan(redWidth, 80, "Static image snapshot must render loadedThumbnail even after shared cache eviction")
+    }
+
+    @MainActor
     func testPasteCardGapClickFollowedByAdjacentCardDoubleClickCountDoesNotPaste() {
         let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
         let card1 = makeCard(id: 911, preview: "First card")
