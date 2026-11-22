@@ -198,6 +198,10 @@ public struct PasteCardRowView: View {
 
         ZStack(alignment: .bottomLeading) {
             ZStack {
+                shape
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
+
                 CardInteractionOverlay(
                     isSelected: isSelected,
                     isEditingTitle: isEditingTitle,
@@ -219,18 +223,17 @@ public struct PasteCardRowView: View {
                     contentArea
                         .allowsHitTesting(false)
                 }
+                .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .clipShape(shape)
+
+                shape
+                    .strokeBorder(
+                        isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
+                        lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
+                    )
+                    .allowsHitTesting(false)
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .clipShape(shape)
-            .overlay(
-                shape.strokeBorder(
-                    isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
-                    lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
-                )
-                .allowsHitTesting(false)
-            )
-            .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
 
             if showTop9 && index < 9 {
                 top9Badge
@@ -499,7 +502,17 @@ public struct PasteCardRowView: View {
         .padding(.leading, 16)
         .padding(.trailing, 12)
         .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
-        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb).allowsHitTesting(false))
+        .background(
+            UnevenRoundedRectangle(
+                topLeadingRadius: SearchWindowMetrics.cardCornerRadius,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: SearchWindowMetrics.cardCornerRadius,
+                style: .continuous
+            )
+            .fill(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
+            .allowsHitTesting(false)
+        )
     }
 
     private func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {
@@ -647,6 +660,7 @@ public struct PasteCardRowView: View {
             if let path = card.thumbnailPath {
                 if isAnimatedImage {
                     AnimatedImageView(path: path)
+                        .padding(6)
                         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
                 } else {
                     AsyncCachedImage(
