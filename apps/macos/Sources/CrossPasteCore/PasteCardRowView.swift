@@ -91,6 +91,23 @@ private struct InlineTitleTextField: NSViewRepresentable {
     }
 }
 
+/// Non-observable reference box storing the last resolved thumbnail image for a card path so drag
+/// snapshot rendering reuses the currently visible image even if `ImageCache`'s `NSCache` evicts it.
+private final class SnapshotImageBox {
+    private var path: String?
+    private var image: NSImage?
+
+    func store(_ image: NSImage, forPath path: String) {
+        self.path = path
+        self.image = image
+    }
+
+    func image(forPath path: String?) -> NSImage? {
+        guard let path, self.path == path else { return nil }
+        return image
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SidePasteItemView` + `SidePasteLayoutView` +
 /// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView` + `DesktopPasteMenuService`.
 public struct PasteCardRowView: View {
@@ -131,6 +148,7 @@ public struct PasteCardRowView: View {
     @State private var videoThumbnail: NSImage?
     @State private var isAnimatedImage: Bool = false
     @State private var cachedMultiFileURLs: [URL] = []
+    @State private var thumbnailSnapshotBox = SnapshotImageBox()
 
     public init(
         card: PasteCardViewModel,
@@ -209,20 +227,43 @@ public struct PasteCardRowView: View {
                     onSelect: onSelect,
                     onDoubleTap: onDoubleTap,
                     makeDraggingItems: { location in
-                        CardDragProvider.makeDraggingItems(
+                        let cardFrame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
+                        let snapshot = renderDragSnapshotImage(
+                            colorScheme: colorScheme,
+                            displayScale: displayScale,
+                            extractedHeaderArgb: extractedHeaderArgb,
+                            richAttributedPreview: richAttributedPreview,
+                            videoThumbnail: videoThumbnail,
+                            loadedThumbnail: thumbnailSnapshotBox.image(forPath: card.thumbnailPath),
+                            isAnimatedImage: isAnimatedImage
+                        )
+                        return CardDragProvider.makeDraggingItems(
                             for: card,
                             cachedMultiFileURLs: cachedMultiFileURLs,
                             loadDetailAsync: onLoadDetailForDragAsync,
-                            at: location
+                            at: location,
+                            dragImage: snapshot,
+                            dragFrame: cardFrame
                         )
                     }
                 )
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
 
                 VStack(spacing: 0) {
-                    titleHeader
-                    contentArea
-                        .allowsHitTesting(false)
+                    titleHeader(
+                        isDark: colorScheme == .dark,
+                        displayScale: displayScale,
+                        headerArgbOverride: extractedHeaderArgb,
+                        forDragSnapshot: false
+                    )
+                    contentArea(
+                        richPreview: richAttributedPreview,
+                        videoThumb: videoThumbnail,
+                        loadedThumbnail: nil,
+                        animatedImage: isAnimatedImage,
+                        forDragSnapshot: false
+                    )
+                    .allowsHitTesting(false)
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
                 .clipShape(shape)
@@ -442,20 +483,142 @@ public struct PasteCardRowView: View {
         }
     }
 
+    // MARK: - Drag Snapshot Rendering (1:1 with Kotlin SidePasteItemView graphicsLayer)
+
+    /// Pure SwiftUI representation of the clipboard card used by `ImageRenderer` to capture a
+    /// crisp drag ghost image without AppKit `NSViewRepresentable` placeholders.
+    private func dragSnapshotView(
+        colorScheme targetColorScheme: ColorScheme,
+        displayScale targetDisplayScale: CGFloat,
+        extractedHeaderArgb headerArgbOverride: Int32?,
+        richAttributedPreview richPreview: AttributedString?,
+        videoThumbnail videoThumb: NSImage?,
+        loadedThumbnail: NSImage?,
+        isAnimatedImage animatedImage: Bool
+    ) -> some View {
+        let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
+        return ZStack(alignment: .bottomLeading) {
+            ZStack {
+                shape
+                    .fill(Color(nsColor: .controlBackgroundColor))
+
+                VStack(spacing: 0) {
+                    titleHeader(
+                        isDark: targetColorScheme == .dark,
+                        displayScale: targetDisplayScale,
+                        headerArgbOverride: headerArgbOverride,
+                        forDragSnapshot: true
+                    )
+                    contentArea(
+                        richPreview: richPreview,
+                        videoThumb: videoThumb,
+                        loadedThumbnail: loadedThumbnail,
+                        animatedImage: animatedImage,
+                        forDragSnapshot: true
+                    )
+                }
+                .frame(width: metrics.cardSize, height: metrics.cardSize)
+                .clipShape(shape)
+
+                shape
+                    .strokeBorder(
+                        Color.primary.opacity(0.14),
+                        lineWidth: 0.5
+                    )
+            }
+            .frame(width: metrics.cardSize, height: metrics.cardSize)
+
+            if showTop9 && index < 9 {
+                top9Badge
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardSize)
+        .clipShape(shape)
+        .environment(\.colorScheme, targetColorScheme)
+        .environment(\.displayScale, targetDisplayScale)
+    }
+
+    /// Computes a target size matching `NSImageScaling.scaleProportionallyDown`: preserves native
+    /// dimensions when the image fits inside `containerSize`, and scales down proportionally only
+    /// when it exceeds the container.
+    public static func proportionallyDownFittedSize(
+        imageSize: NSSize,
+        containerSize: NSSize
+    ) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0,
+              containerSize.width > 0, containerSize.height > 0
+        else {
+            return .zero
+        }
+        let scale = min(1.0, containerSize.width / imageSize.width, containerSize.height / imageSize.height)
+        return CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
+    }
+
+    /// Renders the clipboard card view into a Retina-scaled `NSImage` for the native AppKit drag
+    /// session, matching Kotlin `SidePasteItemView`'s recorded card layer drag decoration.
+    @MainActor
+    public func renderDragSnapshotImage(
+        colorScheme targetColorScheme: ColorScheme,
+        displayScale targetDisplayScale: CGFloat = 2.0,
+        extractedHeaderArgb headerArgbOverride: Int32? = nil,
+        richAttributedPreview richPreview: AttributedString? = nil,
+        videoThumbnail videoThumb: NSImage? = nil,
+        loadedThumbnail: NSImage? = nil,
+        isAnimatedImage animatedImage: Bool = false
+    ) -> NSImage? {
+        let size = NSSize(width: metrics.cardSize, height: metrics.cardSize)
+        guard size.width > 0, size.height > 0 else {
+            return nil
+        }
+
+        let effectiveScale = max(targetDisplayScale, 1.0)
+        let appearance = NSAppearance(named: targetColorScheme == .dark ? .darkAqua : .aqua)
+        var rendered: NSImage?
+        let renderBlock = {
+            let renderer = ImageRenderer(
+                content: dragSnapshotView(
+                    colorScheme: targetColorScheme,
+                    displayScale: effectiveScale,
+                    extractedHeaderArgb: headerArgbOverride,
+                    richAttributedPreview: richPreview,
+                    videoThumbnail: videoThumb,
+                    loadedThumbnail: loadedThumbnail,
+                    isAnimatedImage: animatedImage
+                )
+            )
+            renderer.proposedSize = ProposedViewSize(width: size.width, height: size.height)
+            renderer.scale = effectiveScale
+            renderer.isOpaque = false
+            if let cgImage = renderer.cgImage {
+                rendered = NSImage(cgImage: cgImage, size: size)
+            }
+        }
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance(renderBlock)
+        } else {
+            renderBlock()
+        }
+        return rendered
+    }
+
     // MARK: - Colored Title Header + Dynamic Icon Color + Inline Title Rename
 
-    private var titleHeader: some View {
-        let isDark = colorScheme == .dark
+    private func titleHeader(
+        isDark: Bool,
+        displayScale targetDisplayScale: CGFloat,
+        headerArgbOverride: Int32?,
+        forDragSnapshot: Bool
+    ) -> some View {
         let cachedHeaderArgb: Int32? = card.sourceIconPath.flatMap {
             IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
         }
-        let bgArgb = cachedHeaderArgb ?? extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
+        let bgArgb = cachedHeaderArgb ?? headerArgbOverride ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
         let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
         let nsFg = bestNSColor(forBackgroundArgb: bgArgb)
 
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
-                if isEditingTitle {
+                if isEditingTitle && !forDragSnapshot {
                     InlineTitleTextField(
                         text: $editedTitleText,
                         textColor: nsFg,
@@ -483,6 +646,12 @@ public struct PasteCardRowView: View {
                         }
                     )
                     .frame(height: 18)
+                } else if forDragSnapshot {
+                    Text(displayTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
                         .font(.system(size: 14, weight: .semibold))
@@ -509,7 +678,7 @@ public struct PasteCardRowView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
-            sourceOrTypeIcon(isDark: isDark)
+            sourceOrTypeIcon(isDark: isDark, displayScale: targetDisplayScale)
                 .layoutPriority(1)
                 .allowsHitTesting(false)
         }
@@ -538,8 +707,8 @@ public struct PasteCardRowView: View {
     }
 
     @ViewBuilder
-    private func sourceOrTypeIcon(isDark: Bool) -> some View {
-        let sizePx = max(Int((metrics.cardTitleHeight * displayScale).rounded()), 1)
+    private func sourceOrTypeIcon(isDark: Bool, displayScale targetDisplayScale: CGFloat) -> some View {
+        let sizePx = max(Int((metrics.cardTitleHeight * targetDisplayScale).rounded()), 1)
         let requestSizePx = SourceIconCropper.sideCardRequestSize(sizePx: sizePx)
         let maxIconWidth = metrics.cardSize * SearchWindowMetrics.maxSideIconWidthRatio
         if let iconPath = card.sourceIconPath {
@@ -585,11 +754,23 @@ public struct PasteCardRowView: View {
     // MARK: - Content Area (7 types + Loading)
 
     @ViewBuilder
-    private var contentArea: some View {
+    private func contentArea(
+        richPreview: AttributedString?,
+        videoThumb: NSImage?,
+        loadedThumbnail: NSImage?,
+        animatedImage: Bool,
+        forDragSnapshot: Bool
+    ) -> some View {
         if card.isLoading {
             VStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
+                if forDragSnapshot {
+                    Image(systemName: "hourglass")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.secondary)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Text("Loading…")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -600,13 +781,20 @@ public struct PasteCardRowView: View {
             case .color:
                 colorContent
             case .image:
-                imageContent
+                imageContent(
+                    animatedImage: animatedImage,
+                    loadedThumbnail: loadedThumbnail,
+                    forDragSnapshot: forDragSnapshot
+                )
             case .url:
-                urlContent
+                urlContent(
+                    loadedThumbnail: loadedThumbnail,
+                    forDragSnapshot: forDragSnapshot
+                )
             case .file:
-                fileContent
+                fileContent(videoThumb: videoThumb)
             case .html, .rtf:
-                richTextContent
+                richTextContent(richPreview: richPreview)
             case .text, .unknown:
                 textContent
             }
@@ -634,7 +822,7 @@ public struct PasteCardRowView: View {
     }
 
     /// 1:1 with `RichTextSidePreviewView.kt`: renders styled HTML/RTF preview with extracted background color.
-    private var richTextContent: some View {
+    private func richTextContent(richPreview: AttributedString?) -> some View {
         let bgColor: Color = card.richBackgroundArgb.map {
             ColorFormatting.swiftUIColor(fromArgb: $0)
         } ?? Color(nsColor: .controlBackgroundColor)
@@ -644,7 +832,7 @@ public struct PasteCardRowView: View {
 
         return ZStack(alignment: .bottom) {
             Group {
-                if let attributed = richAttributedPreview {
+                if let attributed = richPreview {
                     Text(attributed)
                         .lineLimit(9)
                         .multilineTextAlignment(.leading)
@@ -686,17 +874,60 @@ public struct PasteCardRowView: View {
     }
 
     /// 1:1 with `ImageSidePreviewView.kt`: static or animated preview + multi-image badge + format/resolution/size overlay.
-    private var imageContent: some View {
+    private func imageContent(
+        animatedImage: Bool,
+        loadedThumbnail: NSImage?,
+        forDragSnapshot: Bool
+    ) -> some View {
         ZStack {
             if let path = card.thumbnailPath {
-                if isAnimatedImage {
+                if animatedImage && !forDragSnapshot {
                     AnimatedImageView(path: path)
                         .padding(6)
                         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+                } else if forDragSnapshot && animatedImage {
+                    if let frameImage = loadedThumbnail
+                        ?? NSImage(contentsOfFile: path)
+                        ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: 512)
+                    {
+                        let fittedSize = Self.proportionallyDownFittedSize(
+                            imageSize: frameImage.size,
+                            containerSize: NSSize(
+                                width: max(metrics.cardSize - 12, 1),
+                                height: max(metrics.cardContentHeight - 12, 1)
+                            )
+                        )
+                        Image(nsImage: frameImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .frame(width: fittedSize.width, height: fittedSize.height)
+                            .padding(6)
+                    } else {
+                        Image(systemName: "photo")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                    }
+                } else if forDragSnapshot {
+                    if let image = loadedThumbnail
+                        ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: 512)
+                    {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .padding(6)
+                    } else {
+                        Image(systemName: "photo")
+                            .font(.system(size: 36))
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
                     AsyncCachedImage(
                         path: path,
                         maxPixelSize: 512,
+                        onImageResolved: { image in
+                            thumbnailSnapshotBox.store(image, forPath: path)
+                        },
                         placeholder: {
                             ProgressView()
                                 .controlSize(.small)
@@ -775,24 +1006,42 @@ public struct PasteCardRowView: View {
     }
 
     /// 1:1 with `UrlSidePreviewView.kt`: OpenGraph thumbnail above `60pt` bottom solid bar, globe fallback.
-    private var urlContent: some View {
+    private func urlContent(loadedThumbnail: NSImage?, forDragSnapshot: Bool) -> some View {
         VStack(spacing: 0) {
             ZStack {
                 if let ogPath = card.thumbnailPath {
-                    AsyncCachedImage(
-                        path: ogPath,
-                        maxPixelSize: 512,
-                        placeholder: {
-                            Image(systemName: "globe")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.secondary.opacity(0.65))
-                        },
-                        failure: {
+                    if forDragSnapshot {
+                        if let image = loadedThumbnail
+                            ?? ImageCache.shared.cachedImage(forPath: ogPath, maxPixelSize: 512)
+                        {
+                            Image(nsImage: image)
+                                .resizable()
+                                .interpolation(.high)
+                                .scaledToFit()
+                        } else {
                             Image(systemName: "globe")
                                 .font(.system(size: 40))
                                 .foregroundStyle(.secondary.opacity(0.65))
                         }
-                    )
+                    } else {
+                        AsyncCachedImage(
+                            path: ogPath,
+                            maxPixelSize: 512,
+                            onImageResolved: { image in
+                                thumbnailSnapshotBox.store(image, forPath: ogPath)
+                            },
+                            placeholder: {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 40))
+                                    .foregroundStyle(.secondary.opacity(0.65))
+                            },
+                            failure: {
+                                Image(systemName: "globe")
+                                    .font(.system(size: 40))
+                                    .foregroundStyle(.secondary.opacity(0.65))
+                            }
+                        )
+                    }
                 } else {
                     Image(systemName: "globe")
                         .font(.system(size: 40))
@@ -822,10 +1071,10 @@ public struct PasteCardRowView: View {
     }
 
     /// 1:1 with `FilesSidePreviewView.kt`: single-video thumbnail or file icon + count badge + bottom solid bar.
-    private var fileContent: some View {
+    private func fileContent(videoThumb: NSImage?) -> some View {
         VStack(spacing: 0) {
             ZStack {
-                if let videoImage = videoThumbnail {
+                if let videoImage = videoThumb {
                     Image(nsImage: videoImage)
                         .resizable()
                         .scaledToFill()

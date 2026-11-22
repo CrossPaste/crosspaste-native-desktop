@@ -165,6 +165,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     public let transform: SourceIconTransform
     public let fixedHeight: CGFloat?
     public let maxWidth: CGFloat?
+    public let onImageResolved: ((NSImage) -> Void)?
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
@@ -176,6 +177,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
         transform: SourceIconTransform = .none,
         fixedHeight: CGFloat? = nil,
         maxWidth: CGFloat? = nil,
+        onImageResolved: ((NSImage) -> Void)? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
@@ -184,6 +186,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
         self.transform = transform
         self.fixedHeight = fixedHeight
         self.maxWidth = maxWidth
+        self.onImageResolved = onImageResolved
         self.placeholder = placeholder
         self.failure = failure
     }
@@ -214,6 +217,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
         // Fast path: when already cached (the common case during scrolling), render directly
         // without spawning a SwiftUI `.task` or mutating `@State`.
         if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+            let _ = onImageResolved?(cached)
             renderedImage(cached)
         } else {
             Group {
@@ -221,6 +225,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                 case .loading:
                     placeholder()
                 case let .loaded(image):
+                    let _ = onImageResolved?(image)
                     renderedImage(image)
                 case .failed:
                     failure()
@@ -228,6 +233,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
             }
             .task(id: "\(path)#\(maxPixelSize)#\(transform.rawValue)") {
                 if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                    onImageResolved?(cached)
                     state = .loaded(cached)
                     return
                 }
@@ -242,6 +248,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                 ) { image in
                     guard path == expectedPath && maxPixelSize == expectedSize && transform == expectedTransform else { return }
                     if let image {
+                        onImageResolved?(image)
                         state = .loaded(image)
                     } else {
                         state = .failed
