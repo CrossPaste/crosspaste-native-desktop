@@ -244,7 +244,7 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var displayedGeneration: UInt64 = 0
 
     // 5-zone focus navigation, pending cut undo, connected devices, and scroll-to-start trigger.
-    @Published public var focusedZone: SearchFocusZone = .searchInput
+    @Published public var focusedZone: SearchFocusZone = .pasteList
     @Published public var isTypeMenuOpen: Bool = false
     @Published public var highlightedTypeIndex: Int = 0
     @Published public var highlightedTagIndex: Int = 0
@@ -452,7 +452,7 @@ public final class HistoryStore: ObservableObject {
         selectedKind = nil
         selectedTagId = nil
         isSearchCaretAtEnd = true
-        focusedZone = .searchInput
+        focusedZone = .pasteList
         isTypeMenuOpen = false
         editingCardTitlePasteId = nil
         scrollToTopToken &+= 1
