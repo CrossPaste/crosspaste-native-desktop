@@ -1,5 +1,384 @@
+import AppKit
 import CrossPasteFFI
 import SwiftUI
+
+/// Single-line AppKit text field for inline tag creation and renaming, matching Kotlin
+/// `EditableTagChip` (`BasicTextField`) with auto-focus, select-all, IME safety, Enter/focus-loss
+/// submit, and Escape cancellation.
+private struct InlineTagTextField: NSViewRepresentable {
+    @Binding var text: String
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        field.textColor = .labelColor
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byClipping
+        field.cell?.isScrollable = true
+        field.cell?.wraps = false
+        field.delegate = context.coordinator
+        field.stringValue = text
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
+        if !isComposing && nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+        if !context.coordinator.didAutoFocus {
+            context.coordinator.didAutoFocus = true
+            DispatchQueue.main.async {
+                guard let window = nsView.window else { return }
+                window.makeFirstResponder(nsView)
+                if let editor = nsView.currentEditor() {
+                    editor.selectAll(nil)
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: InlineTagTextField
+        var didAutoFocus = false
+        private var finished = false
+
+        init(parent: InlineTagTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard !finished else { return }
+            finished = true
+            let finalText = (obj.object as? NSTextField)?.stringValue ?? parent.text
+            parent.text = finalText
+            if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parent.onCancel()
+            } else {
+                parent.onSubmit(finalText)
+            }
+        }
+
+        func control(
+            _ control: NSControl,
+            textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if textView.hasMarkedText() {
+                return false
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:))
+                || commandSelector == #selector(NSResponder.insertLineBreak(_:))
+            {
+                guard !finished else { return true }
+                finished = true
+                let finalText = textView.string
+                parent.text = finalText
+                parent.onSubmit(finalText)
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                guard !finished else { return true }
+                finished = true
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+}
+
+/// Inline editable pill chip matching Kotlin `EditableTagChip.kt` interaction while preserving the
+/// macOS translucent pill material and unified tag chip height.
+private struct EditableTagChipView: View {
+    let color: Int64
+    let onSubmit: (String) -> Void
+    let onCancel: () -> Void
+
+    @State private var text: String
+
+    init(
+        initialName: String,
+        color: Int64,
+        onSubmit: @escaping (String) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.color = color
+        self.onSubmit = onSubmit
+        self.onCancel = onCancel
+        self._text = State(initialValue: initialName)
+    }
+
+    var body: some View {
+        let dotColor = ColorFormatting.swiftUIColor(fromArgb: Int32(truncatingIfNeeded: color))
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 8, height: 8)
+
+            ZStack(alignment: .leading) {
+                Text(text.isEmpty ? " " : text)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .padding(.trailing, 6)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+
+                InlineTagTextField(
+                    text: $text,
+                    onSubmit: onSubmit,
+                    onCancel: onCancel
+                )
+            }
+            .frame(minWidth: 24, maxWidth: 160, alignment: .leading)
+            .frame(height: 18)
+
+            Button {
+                onSubmit(text)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 16, height: 16)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Done")
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .frame(height: SearchWindowMetrics.tagChipHeight)
+        .background(Color.accentColor.opacity(0.12))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
+        )
+    }
+}
+
+/// Native macOS context menu overlay for tag chips that only intercepts right-click / Ctrl+click,
+/// matching Kotlin `DesktopPasteTagMenuService` (Rename, horizontal 8-swatch color palette,
+/// separator, Delete) while leaving left-click, double-click, and long-press drag untouched.
+private struct TagContextMenuOverlay: NSViewRepresentable {
+    let selectedColor: Int64
+    let onRename: () -> Void
+    let onSelectColor: (Int64) -> Void
+    let onDelete: () -> Void
+
+    func makeNSView(context: Context) -> TagContextMenuNSView {
+        let view = TagContextMenuNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: TagContextMenuNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: TagContextMenuNSView) {
+        view.selectedColor = selectedColor
+        view.onRename = onRename
+        view.onSelectColor = onSelectColor
+        view.onDelete = onDelete
+    }
+}
+
+private final class TagContextMenuTarget: NSObject {
+    let onRename: () -> Void
+    let onSelectColor: (Int64) -> Void
+    let onDelete: () -> Void
+
+    init(
+        onRename: @escaping () -> Void,
+        onSelectColor: @escaping (Int64) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.onRename = onRename
+        self.onSelectColor = onSelectColor
+        self.onDelete = onDelete
+    }
+
+    @objc func handleRename(_ sender: Any?) {
+        onRename()
+    }
+
+    @objc func handleDelete(_ sender: Any?) {
+        onDelete()
+    }
+}
+
+private final class TagColorSwatchButton: NSControl {
+    let colorValue: Int64
+    let isSwatchSelected: Bool
+    private let onSelect: (Int64) -> Void
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(colorValue: Int64, isSelected: Bool, onSelect: @escaping (Int64) -> Void) {
+        self.colorValue = colorValue
+        self.isSwatchSelected = isSelected
+        self.onSelect = onSelect
+        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect(colorValue)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let components = ColorFormatting.components(fromArgb: Int32(truncatingIfNeeded: colorValue))
+        let fillColor = NSColor(
+            srgbRed: components.red,
+            green: components.green,
+            blue: components.blue,
+            alpha: components.alpha
+        )
+
+        if isSwatchSelected || isHovered {
+            let ringRect = bounds.insetBy(dx: 1, dy: 1)
+            let ringPath = NSBezierPath(ovalIn: ringRect)
+            ringPath.lineWidth = isSwatchSelected ? 1.8 : 1.2
+            let ringColor = isSwatchSelected
+                ? NSColor.labelColor
+                : NSColor.labelColor.withAlphaComponent(0.45)
+            ringColor.setStroke()
+            ringPath.stroke()
+        }
+
+        let dotRect = bounds.insetBy(dx: 3, dy: 3)
+        let dotPath = NSBezierPath(ovalIn: dotRect)
+        fillColor.setFill()
+        dotPath.fill()
+    }
+}
+
+private final class TagContextMenuNSView: NSView {
+    var selectedColor: Int64 = 0
+    var onRename: () -> Void = {}
+    var onSelectColor: (Int64) -> Void = { _ in }
+    var onDelete: () -> Void = {}
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        let isContextClick = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return isContextClick ? super.hitTest(point) : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let target = TagContextMenuTarget(
+            onRename: onRename,
+            onSelectColor: onSelectColor,
+            onDelete: onDelete
+        )
+
+        let renameItem = NSMenuItem(
+            title: "Rename Tag",
+            action: #selector(TagContextMenuTarget.handleRename(_:)),
+            keyEquivalent: ""
+        )
+        renameItem.target = target
+        renameItem.representedObject = target
+        menu.addItem(renameItem)
+
+        let paletteItem = NSMenuItem()
+        paletteItem.view = makeColorPaletteView(menu: menu, target: target)
+        menu.addItem(paletteItem)
+
+        menu.addItem(.separator())
+
+        let deleteItem = NSMenuItem(
+            title: "Delete Tag",
+            action: #selector(TagContextMenuTarget.handleDelete(_:)),
+            keyEquivalent: ""
+        )
+        deleteItem.target = target
+        deleteItem.representedObject = target
+        menu.addItem(deleteItem)
+
+        return menu
+    }
+
+    private func makeColorPaletteView(menu: NSMenu, target: TagContextMenuTarget) -> NSView {
+        let colors = SearchWindowMetrics.defaultTagColors
+        let swatchSize: CGFloat = 22
+        let spacing: CGFloat = 8
+        let horizontalPadding: CGFloat = 14
+        let verticalPadding: CGFloat = 6
+
+        let width = horizontalPadding * 2
+            + CGFloat(colors.count) * swatchSize
+            + CGFloat(max(0, colors.count - 1)) * spacing
+        let height = swatchSize + verticalPadding * 2
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        for (index, colorVal) in colors.enumerated() {
+            let x = horizontalPadding + CGFloat(index) * (swatchSize + spacing)
+            let swatch = TagColorSwatchButton(
+                colorValue: colorVal,
+                isSelected: colorVal == selectedColor
+            ) { [weak menu] chosen in
+                target.onSelectColor(chosen)
+                menu?.cancelTracking()
+            }
+            swatch.frame = NSRect(x: x, y: verticalPadding, width: swatchSize, height: swatchSize)
+            container.addSubview(swatch)
+        }
+
+        return container
+    }
+}
 
 private struct TagChipFramePreferenceKey: PreferenceKey {
     static var defaultValue: [Int64: CGRect] = [:]
@@ -32,11 +411,6 @@ public struct HistoryPanelView: View {
     public let onOpenSettings: () -> Void
     public let onOpenTypeMenu: (CGRect) -> Void
     public let onSearchFieldFrameChange: (CGRect) -> Void
-
-    @State private var isAddingTag: Bool = false
-    @State private var newTagName: String = ""
-    @State private var renamingTag: PasteTagViewModel?
-    @State private var renameTagText: String = ""
 
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
@@ -104,10 +478,6 @@ public struct HistoryPanelView: View {
         .onChange(of: store.tags) { _, newTags in
             tagDragState.syncFromSource(newTags)
         }
-        .onChange(of: store.requestCreateTagToken) { _, _ in
-            newTagName = ""
-            isAddingTag = true
-        }
         .onChange(of: focusToken) { _, _ in
             cardStripScrollController.resetVisibility()
         }
@@ -149,18 +519,6 @@ public struct HistoryPanelView: View {
                     }
                 )
             }
-        }
-        .popover(
-            isPresented: Binding(
-                get: { renamingTag != nil },
-                set: { presented in
-                    if !presented {
-                        renamingTag = nil
-                    }
-                }
-            )
-        ) {
-            renameTagPopover
         }
     }
 
@@ -341,7 +699,7 @@ public struct HistoryPanelView: View {
     }
 
     private var tagBarScrollView: some View {
-        let isTagBarFocused = store.focusedZone == .tagBar
+        let isTagBarFocused = store.focusedZone == .tagBar && !store.isEditingTag
         let highlightIndex = min(store.highlightedTagIndex, store.tags.count)
         let highlightedTagId = highlightIndex < store.tags.count ? store.tags[highlightIndex].id : nil
         let highlightedScrollTarget = highlightedTagId.map { "tag-\($0)" } ?? "tag-add"
@@ -350,31 +708,58 @@ public struct HistoryPanelView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(tagDragState.displayList, id: \.id) { tag in
-                        tagChip(
-                            tag,
-                            isHighlighted: isTagBarFocused && tag.id == highlightedTagId
-                        )
+                        Group {
+                            if store.editingTagId == tag.id {
+                                EditableTagChipView(
+                                    initialName: tag.name,
+                                    color: tag.color,
+                                    onSubmit: { submitted in
+                                        store.commitTagRename(tagId: tag.id, name: submitted)
+                                    },
+                                    onCancel: {
+                                        store.cancelTagEditing(restorePasteListFocus: true)
+                                    }
+                                )
+                            } else {
+                                tagChip(
+                                    tag,
+                                    isHighlighted: isTagBarFocused && tag.id == highlightedTagId
+                                )
+                            }
+                        }
                         .id("tag-\(tag.id)")
                     }
 
+                    if let draft = store.draftNewTag {
+                        EditableTagChipView(
+                            initialName: draft.name,
+                            color: draft.color,
+                            onSubmit: { submitted in
+                                store.commitNewTag(name: submitted)
+                            },
+                            onCancel: {
+                                store.cancelTagEditing(restorePasteListFocus: true)
+                            }
+                        )
+                        .id("tag-new-\(draft.sortOrder)")
+                    }
+
                     Button {
-                        newTagName = ""
-                        isAddingTag = true
+                        store.startCreatingTag()
                     } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(Color.accentColor)
-                            .frame(width: 32, height: 32)
+                            .padding(.horizontal, 12)
+                            .frame(minWidth: SearchWindowMetrics.tagAddChipMinWidth)
+                            .frame(height: SearchWindowMetrics.tagChipHeight)
                             .background(Color.primary.opacity(0.06))
-                            .clipShape(Circle())
+                            .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .keyboardHighlightRing(visible: isTagBarFocused && highlightIndex == store.tags.count)
                     .help("New tag")
                     .id("tag-add")
-                    .popover(isPresented: $isAddingTag) {
-                        newTagPopover
-                    }
                 }
                 .padding(.horizontal, 4)
                 .padding(.vertical, 4)
@@ -384,16 +769,30 @@ public struct HistoryPanelView: View {
                 tagFramesById = frames
             }
             .onChange(of: store.focusedZone) { _, newZone in
-                if newZone == .tagBar {
+                if newZone == .tagBar && !store.isEditingTag {
                     withAnimation(.easeOut(duration: 0.12)) {
                         proxy.scrollTo(highlightedScrollTarget)
                     }
                 }
             }
             .onChange(of: store.highlightedTagIndex) { _, _ in
-                if store.focusedZone == .tagBar {
+                if store.focusedZone == .tagBar && !store.isEditingTag {
                     withAnimation(.easeOut(duration: 0.12)) {
                         proxy.scrollTo(highlightedScrollTarget)
+                    }
+                }
+            }
+            .onChange(of: store.draftNewTag) { _, newDraft in
+                if let newDraft {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo("tag-new-\(newDraft.sortOrder)", anchor: .trailing)
+                    }
+                }
+            }
+            .onChange(of: store.editingTagId) { _, newId in
+                if let newId {
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo("tag-\(newId)")
                     }
                 }
             }
@@ -443,7 +842,7 @@ public struct HistoryPanelView: View {
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
-        .frame(height: 28)
+        .frame(height: SearchWindowMetrics.tagChipHeight)
         .background(
             isDragging
                 ? Color(nsColor: .controlBackgroundColor)
@@ -465,22 +864,26 @@ public struct HistoryPanelView: View {
         )
         .contentShape(Capsule())
         .onTapGesture(count: 2) {
-            renameTagText = tag.name
-            renamingTag = tag
+            store.startEditingTag(tag.id)
         }
         .onTapGesture(count: 1) {
             store.toggleTagFilter(tag.id)
             store.focusZone(.pasteList)
         }
         .highPriorityGesture(reorderGesture)
-        .contextMenu {
-            Button("Rename Tag…") {
-                renameTagText = tag.name
-                renamingTag = tag
-            }
-            Button("Delete Tag", role: .destructive) {
-                store.deleteTag(tagId: tag.id)
-            }
+        .overlay {
+            TagContextMenuOverlay(
+                selectedColor: tag.color,
+                onRename: {
+                    store.startEditingTag(tag.id)
+                },
+                onSelectColor: { color in
+                    store.updateTagColor(tagId: tag.id, color: color)
+                },
+                onDelete: {
+                    store.deleteTag(tagId: tag.id)
+                }
+            )
         }
     }
 
@@ -522,73 +925,6 @@ public struct HistoryPanelView: View {
             cornerRadius: 6
         )
         .help("Settings")
-    }
-
-    private var newTagPopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("New Tag")
-                .font(.system(size: 13, weight: .semibold))
-            TextField("Tag name", text: $newTagName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
-                .onSubmit {
-                    submitNewTag()
-                }
-            HStack {
-                Spacer()
-                Button("Cancel") {
-                    isAddingTag = false
-                }
-                Button("Create") {
-                    submitNewTag()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(newTagName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(12)
-    }
-
-    private var renameTagPopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Rename Tag")
-                .font(.system(size: 13, weight: .semibold))
-            TextField("Tag name", text: $renameTagText)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 180)
-                .onSubmit {
-                    submitRenameTag()
-                }
-            HStack {
-                Spacer()
-                Button("Cancel") {
-                    renamingTag = nil
-                }
-                Button("Save") {
-                    submitRenameTag()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(renameTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(12)
-    }
-
-    private func submitNewTag() {
-        let name = newTagName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
-        let color = SearchWindowMetrics.defaultTagColors[store.tags.count % SearchWindowMetrics.defaultTagColors.count]
-        store.createTag(name: name, color: color)
-        isAddingTag = false
-        newTagName = ""
-    }
-
-    private func submitRenameTag() {
-        let trimmed = renameTagText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let tag = renamingTag, !trimmed.isEmpty else { return }
-        store.renameTag(tagId: tag.id, name: trimmed)
-        renamingTag = nil
-        renameTagText = ""
     }
 
     // MARK: - Horizontal Card Strip (matching SidePasteboardContentView.kt + ToStartView.kt)

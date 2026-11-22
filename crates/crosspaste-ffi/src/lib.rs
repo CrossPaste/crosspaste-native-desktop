@@ -612,6 +612,10 @@ impl AppHost {
         Ok(self.inner.rename_tag(tag_id, name)?)
     }
 
+    pub fn update_tag_color(&self, tag_id: i64, color: i64) -> Result<(), CrossPasteError> {
+        Ok(self.inner.update_tag_color(tag_id, color)?)
+    }
+
     pub fn delete_tag(&self, tag_id: i64) -> Result<(), CrossPasteError> {
         Ok(self.inner.delete_tag(tag_id)?)
     }

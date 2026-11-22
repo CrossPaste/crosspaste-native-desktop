@@ -405,6 +405,15 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 return event
             }
 
+            // While creating or renaming a tag inline, let the inline text field handle keys except Esc.
+            if self.store.isEditingTag {
+                if event.keyCode == 53 {
+                    self.store.cancelTagEditing(restorePasteListFocus: true)
+                    return nil
+                }
+                return event
+            }
+
             // Global Escape priority: close type menu -> close detail -> dismiss search window.
             if event.keyCode == 53 {
                 if self.store.isTypeMenuOpen {

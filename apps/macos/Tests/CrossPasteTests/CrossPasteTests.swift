@@ -220,6 +220,15 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         }
     }
 
+    func updateTagColor(tagId: Int64, color: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let idx = tagsValue.firstIndex(where: { $0.id == tagId }) {
+            let old = tagsValue[idx]
+            tagsValue[idx] = PasteTagViewModel(id: old.id, name: old.name, color: color, sortOrder: old.sortOrder)
+        }
+    }
+
     func deleteTag(tagId: Int64) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -4235,5 +4244,237 @@ final class CrossPasteTests: XCTestCase {
             StatusBarClickRouter.action(for: .leftMouseUp, modifierFlags: [.control]),
             .showMenu
         )
+    }
+
+    func testDefaultTagColorAndPillMetricsMatchKotlinPasteTag() {
+        XCTAssertEqual(SearchWindowMetrics.defaultTagColors.count, 8)
+        XCTAssertEqual(SearchWindowMetrics.defaultTagColor(forNextSortOrder: 0), 0xFFFF_9500)
+        XCTAssertEqual(SearchWindowMetrics.defaultTagColor(forNextSortOrder: 3), 0xFF00_7AFF)
+        XCTAssertEqual(SearchWindowMetrics.defaultTagColor(forNextSortOrder: 7), 0xFFFF_3B30)
+        XCTAssertGreaterThan(
+            SearchWindowMetrics.tagAddChipMinWidth,
+            SearchWindowMetrics.tagChipHeight,
+            "Add-tag button must remain pill-shaped (wider than tall) at the same height as tag chips"
+        )
+    }
+
+    @MainActor
+    func testInlineCreateTagPrefillsUnnamedColorAndCommitsOrCancels() async throws {
+        let host = FakeAppHost()
+        let existing = PasteTagViewModel(id: 1, name: "review", color: 0xFFFF_9500, sortOrder: 3)
+        host.tagsValue = [existing]
+
+        let created = LockedBox<[(String, Int64)]>([])
+        host.createTagHandler = { name, color in
+            created.withLock { $0.append((name, color)) }
+            let next = PasteTagViewModel(id: 2, name: name, color: color, sortOrder: 4)
+            host.tagsValue = [existing, next]
+            return next
+        }
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Keyboard activation on the trailing "+" pill starts inline creation.
+        store.focusZone(.tagBar, tagBarAtEnd: true)
+        XCTAssertEqual(store.highlightedTagIndex, 1)
+        store.activateHighlightedTag()
+
+        XCTAssertEqual(
+            store.draftNewTag,
+            DraftNewTag(
+                name: SearchWindowMetrics.defaultNewTagName,
+                color: SearchWindowMetrics.defaultTagColor(forNextSortOrder: 3),
+                sortOrder: 4
+            )
+        )
+        XCTAssertNil(store.editingTagId)
+        XCTAssertTrue(store.isEditingTag)
+
+        // Blank submit cancels without creating and returns focus to pasteList.
+        store.commitNewTag(name: "   ")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(store.draftNewTag)
+        XCTAssertFalse(store.isEditingTag)
+        XCTAssertEqual(store.focusedZone, .pasteList)
+        XCTAssertTrue(created.withLock { $0.isEmpty })
+
+        // Non-blank submit creates the tag with the drafted color and returns focus to pasteList.
+        store.startCreatingTag()
+        store.commitNewTag(name: "  Work  ")
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertNil(store.draftNewTag)
+        XCTAssertEqual(store.focusedZone, .pasteList)
+        let recorded = created.withLock { $0 }
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded[0].0, "Work")
+        XCTAssertEqual(recorded[0].1, 0xFF00_7AFF)
+        XCTAssertEqual(store.tags.map(\.name), ["review", "Work"])
+    }
+
+    @MainActor
+    func testInlineRenameTagCommitsDeletesOnBlankAndResetsOnClose() async throws {
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 7, name: "review", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        // Starting rename clears any draft new tag.
+        store.startCreatingTag()
+        XCTAssertNotNil(store.draftNewTag)
+        store.startEditingTag(7)
+        XCTAssertNil(store.draftNewTag)
+        XCTAssertEqual(store.editingTagId, 7)
+
+        // Cancel leaves tag unchanged and restores pasteList focus.
+        store.cancelTagEditing(restorePasteListFocus: true)
+        XCTAssertNil(store.editingTagId)
+        XCTAssertEqual(store.focusedZone, .pasteList)
+        XCTAssertEqual(store.tags.first?.name, "review")
+
+        // Non-blank rename updates tag and restores pasteList focus.
+        store.startEditingTag(7)
+        store.commitTagRename(tagId: 7, name: "  docs  ")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(store.editingTagId)
+        XCTAssertEqual(store.focusedZone, .pasteList)
+        XCTAssertEqual(store.tags.first?.name, "docs")
+
+        // Blank rename deletes tag (matching Kotlin SearchTagItem.onSubmitName).
+        store.startEditingTag(7)
+        store.commitTagRename(tagId: 7, name: "   ")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNil(store.editingTagId)
+        XCTAssertEqual(store.focusedZone, .pasteList)
+        XCTAssertTrue(store.tags.isEmpty)
+
+        // resetSearch and deactivateSubscription both clear active inline tag editing.
+        store.startCreatingTag()
+        XCTAssertTrue(store.isEditingTag)
+        store.resetSearch()
+        XCTAssertFalse(store.isEditingTag)
+
+        store.startCreatingTag()
+        XCTAssertTrue(store.isEditingTag)
+        store.deactivateSubscription()
+        XCTAssertFalse(store.isEditingTag)
+    }
+
+    @MainActor
+    func testInlineRenameBlankFocusLossCancelsWithoutDeletingWhileEnterDeletes() async throws {
+        func findTextFields(in view: NSView) -> [NSTextField] {
+            var result: [NSTextField] = []
+            if let field = view as? NSTextField {
+                result.append(field)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: findTextFields(in: subview))
+            }
+            return result
+        }
+
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 9, name: "review", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        let hosting = NSHostingView(
+            rootView: HistoryPanelView(
+                store: store,
+                focusToken: 1,
+                isAccessibilityTrusted: true,
+                onSelectPaste: { _, _ in },
+                onClose: {},
+                onOpenAccessibilitySettings: {}
+            )
+        )
+        hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
+        panel.contentView = hosting
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        defer { panel.orderOut(nil) }
+
+        // 1. Start inline rename, clear text, then lose focus -> must cancel and keep tag intact.
+        store.startEditingTag(9)
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let inlineField1 = try XCTUnwrap(
+            findTextFields(in: hosting).first(where: { $0.stringValue == "review" })
+        )
+        if inlineField1.currentEditor() == nil {
+            panel.makeFirstResponder(inlineField1)
+        }
+        let editor1 = try XCTUnwrap(inlineField1.currentEditor() as? NSTextView)
+        editor1.string = "   "
+        editor1.didChangeText()
+        panel.makeFirstResponder(nil)
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertNil(store.editingTagId)
+        XCTAssertEqual(store.tags.map(\.id), [9], "Blank focus loss must not delete an existing tag")
+        XCTAssertEqual(store.tags.first?.name, "review")
+
+        // 2. Start inline rename again, clear text, then submit via Enter -> deletes tag.
+        store.startEditingTag(9)
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let inlineField2 = try XCTUnwrap(
+            findTextFields(in: hosting).first(where: { $0.stringValue == "review" })
+        )
+        if inlineField2.currentEditor() == nil {
+            panel.makeFirstResponder(inlineField2)
+        }
+        let editor2 = try XCTUnwrap(inlineField2.currentEditor() as? NSTextView)
+        editor2.string = "   "
+        editor2.didChangeText()
+        let returnEvent = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            )
+        )
+        editor2.keyDown(with: returnEvent)
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertNil(store.editingTagId)
+        XCTAssertTrue(store.tags.isEmpty, "Explicit Enter on blank rename should delete the tag")
+    }
+
+    @MainActor
+    func testUpdateTagColorUpdatesTagSwatchInStore() async throws {
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 5, name: "review", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.tags.first?.color, 0xFFFF_9500)
+        store.updateTagColor(tagId: 5, color: 0xFF00_7AFF)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.tags.first?.color, 0xFF00_7AFF)
     }
 }
