@@ -4355,4 +4355,100 @@ final class CrossPasteTests: XCTestCase {
         store.deactivateSubscription()
         XCTAssertFalse(store.isEditingTag)
     }
+
+    @MainActor
+    func testInlineRenameBlankFocusLossCancelsWithoutDeletingWhileEnterDeletes() async throws {
+        func findTextFields(in view: NSView) -> [NSTextField] {
+            var result: [NSTextField] = []
+            if let field = view as? NSTextField {
+                result.append(field)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: findTextFields(in: subview))
+            }
+            return result
+        }
+
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 9, name: "review", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        let hosting = NSHostingView(
+            rootView: HistoryPanelView(
+                store: store,
+                focusToken: 1,
+                isAccessibilityTrusted: true,
+                onSelectPaste: { _, _ in },
+                onClose: {},
+                onOpenAccessibilitySettings: {}
+            )
+        )
+        hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
+        panel.contentView = hosting
+        panel.orderFrontRegardless()
+        panel.makeKey()
+        defer { panel.orderOut(nil) }
+
+        // 1. Start inline rename, clear text, then lose focus -> must cancel and keep tag intact.
+        store.startEditingTag(9)
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let inlineField1 = try XCTUnwrap(
+            findTextFields(in: hosting).first(where: { $0.stringValue == "review" })
+        )
+        if inlineField1.currentEditor() == nil {
+            panel.makeFirstResponder(inlineField1)
+        }
+        let editor1 = try XCTUnwrap(inlineField1.currentEditor() as? NSTextView)
+        editor1.string = "   "
+        editor1.didChangeText()
+        panel.makeFirstResponder(nil)
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertNil(store.editingTagId)
+        XCTAssertEqual(store.tags.map(\.id), [9], "Blank focus loss must not delete an existing tag")
+        XCTAssertEqual(store.tags.first?.name, "review")
+
+        // 2. Start inline rename again, clear text, then submit via Enter -> deletes tag.
+        store.startEditingTag(9)
+        try await Task.sleep(for: .milliseconds(80))
+        hosting.layoutSubtreeIfNeeded()
+
+        let inlineField2 = try XCTUnwrap(
+            findTextFields(in: hosting).first(where: { $0.stringValue == "review" })
+        )
+        if inlineField2.currentEditor() == nil {
+            panel.makeFirstResponder(inlineField2)
+        }
+        let editor2 = try XCTUnwrap(inlineField2.currentEditor() as? NSTextView)
+        editor2.string = "   "
+        editor2.didChangeText()
+        let returnEvent = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            )
+        )
+        editor2.keyDown(with: returnEvent)
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertNil(store.editingTagId)
+        XCTAssertTrue(store.tags.isEmpty, "Explicit Enter on blank rename should delete the tag")
+    }
 }

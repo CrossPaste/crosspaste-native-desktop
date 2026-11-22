@@ -68,7 +68,11 @@ private struct InlineTagTextField: NSViewRepresentable {
             finished = true
             let finalText = (obj.object as? NSTextField)?.stringValue ?? parent.text
             parent.text = finalText
-            parent.onSubmit(finalText)
+            if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parent.onCancel()
+            } else {
+                parent.onSubmit(finalText)
+            }
         }
 
         func control(
@@ -84,7 +88,7 @@ private struct InlineTagTextField: NSViewRepresentable {
             {
                 guard !finished else { return true }
                 finished = true
-                let finalText = (control as? NSTextField)?.stringValue ?? parent.text
+                let finalText = textView.string
                 parent.text = finalText
                 parent.onSubmit(finalText)
                 return true
