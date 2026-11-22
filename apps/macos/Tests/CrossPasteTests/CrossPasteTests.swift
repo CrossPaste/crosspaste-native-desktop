@@ -930,6 +930,82 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
+    func testCardDragProviderNativeDraggingItemsDeliversFullTextOnSlowLoadAndOmitsTruncatedPreviewOnTimeout() {
+        let fullText = String(repeating: "A", count: 400)
+        let truncatedPreview = String(repeating: "A", count: 240) + "…"
+        let card = makeCard(id: 950, preview: truncatedPreview)
+        let detail = PasteDetailViewModel(
+            id: 950,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            title: nil,
+            sourceApp: nil,
+            sourceIconPath: nil,
+            fullText: fullText,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: [],
+            sizeBytes: 400,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+
+        // 1) Slow detail load (>2s, exceeding previous hardcoded 2s limit) still delivers full text.
+        let slowPasteboard = NSPasteboard.withUniqueName()
+        defer { slowPasteboard.releaseGlobally() }
+
+        let slowItems = CardDragProvider.makeDraggingItems(
+            for: card,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { completion in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.25) {
+                    completion(detail)
+                }
+            },
+            at: NSPoint(x: 50, y: 50)
+        )
+        XCTAssertEqual(slowItems.count, 1)
+        let slowWriters = slowItems.compactMap { $0.item as? NSPasteboardWriting }
+        XCTAssertEqual(slowWriters.count, 1)
+        XCTAssertTrue(slowPasteboard.writeObjects(slowWriters))
+        XCTAssertEqual(
+            slowPasteboard.string(forType: .string),
+            fullText,
+            "Slow detail load must deliver full non-truncated text rather than preview"
+        )
+
+        // 2) Timeout must omit data rather than silently delivering the truncated preview.
+        let timeoutPasteboard = NSPasteboard.withUniqueName()
+        defer { timeoutPasteboard.releaseGlobally() }
+
+        let timeoutItems = CardDragProvider.makeDraggingItems(
+            for: card,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { completion in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+                    completion(detail)
+                }
+            },
+            at: NSPoint(x: 50, y: 50),
+            detailTimeout: 0.05
+        )
+        let timeoutWriters = timeoutItems.compactMap { $0.item as? NSPasteboardWriting }
+        XCTAssertEqual(timeoutWriters.count, 1)
+        XCTAssertTrue(timeoutPasteboard.writeObjects(timeoutWriters))
+        XCTAssertNil(
+            timeoutPasteboard.string(forType: .string),
+            "Timed-out detail load must not silently deliver truncated card.preview"
+        )
+    }
+
+    @MainActor
     func testPasteCardGapClickFollowedByAdjacentCardDoubleClickCountDoesNotPaste() {
         let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
         let card1 = makeCard(id: 911, preview: "First card")

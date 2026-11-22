@@ -412,14 +412,15 @@ public enum CardDragProvider {
     }
 
     /// Creates native AppKit `NSDraggingItem` instances for all card kinds (including multi-file
-    /// drags) without blocking the main thread on drag start. Full payloads are resolved lazily via
-    /// `NSPasteboardItemDataProvider` only when the drop target requests data.
+    /// drags) without blocking the main thread on drag start. Full payloads are prefetched in the
+    /// background at drag start and delivered via `NSPasteboardItemDataProvider` when dropped.
     @MainActor
     public static func makeDraggingItems(
         for card: PasteCardViewModel,
         cachedMultiFileURLs: [URL],
         loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void,
-        at location: NSPoint
+        at location: NSPoint,
+        detailTimeout: TimeInterval = 10.0
     ) -> [NSDraggingItem] {
         // Multi-file or multi-image: emit one NSDraggingItem per file URL.
         if (card.kind == .file || card.kind == .image), cachedMultiFileURLs.count > 1 {
@@ -460,7 +461,11 @@ public enum CardDragProvider {
             let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
             pasteboardItem.setString(hex, forType: .string)
         } else {
-            let provider = LazyCardPasteboardProvider(card: card, loadDetailAsync: loadDetailAsync)
+            let provider = LazyCardPasteboardProvider(
+                card: card,
+                loadDetailAsync: loadDetailAsync,
+                detailTimeout: detailTimeout
+            )
             let types = pasteboardTypes(for: card)
             pasteboardItem.setDataProvider(provider, forTypes: types)
             LazyCardPasteboardProvider.retain(provider)
@@ -517,8 +522,10 @@ public enum CardDragProvider {
     }
 }
 
-/// Lazy AppKit `NSPasteboardItemDataProvider` that fetches full card payloads only when a drop
-/// target reads the dragged item, keeping drag start instant and non-blocking.
+/// Lazy AppKit `NSPasteboardItemDataProvider` that prefetches full card details asynchronously
+/// when a drag begins and delivers them when the drop target requests data. If detail loading
+/// times out, it leaves the pasteboard item empty rather than silently delivering a truncated
+/// preview as full content.
 private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
     private static let retentionLock = NSLock()
     private static var activeProviders: [ObjectIdentifier: LazyCardPasteboardProvider] = [:]
@@ -535,38 +542,53 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
         retentionLock.unlock()
     }
 
-    private let card: PasteCardViewModel
-    private let loadDetailAsync: (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
-    private var cachedDetail: PasteDetailViewModel?
-    private var didLoadDetail = false
-
-    init(
-        card: PasteCardViewModel,
-        loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
-    ) {
-        self.card = card
-        self.loadDetailAsync = loadDetailAsync
-        super.init()
+    private enum DetailLoadResult {
+        case loaded(PasteDetailViewModel?)
+        case timedOut
     }
 
-    private final class DetailBox: @unchecked Sendable {
+    private final class PrefetchState: @unchecked Sendable {
+        let condition = NSCondition()
+        var isCompleted = false
         var detail: PasteDetailViewModel?
     }
 
-    private func resolveDetail() -> PasteDetailViewModel? {
-        if didLoadDetail {
-            return cachedDetail
-        }
-        didLoadDetail = true
-        let semaphore = DispatchSemaphore(value: 0)
-        let box = DetailBox()
+    private let card: PasteCardViewModel
+    private let detailTimeout: TimeInterval
+    private let prefetchState = PrefetchState()
+
+    init(
+        card: PasteCardViewModel,
+        loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void,
+        detailTimeout: TimeInterval = 10.0
+    ) {
+        self.card = card
+        self.detailTimeout = detailTimeout
+        super.init()
+
+        // Start prefetching immediately at drag start so the full payload is typically ready
+        // before the user drops onto the target application.
+        let state = prefetchState
         loadDetailAsync { detail in
-            box.detail = detail
-            semaphore.signal()
+            state.condition.lock()
+            state.detail = detail
+            state.isCompleted = true
+            state.condition.broadcast()
+            state.condition.unlock()
         }
-        _ = semaphore.wait(timeout: .now() + .seconds(2))
-        cachedDetail = box.detail
-        return box.detail
+    }
+
+    private func awaitDetail() -> DetailLoadResult {
+        let deadline = Date().addingTimeInterval(max(0, detailTimeout))
+        prefetchState.condition.lock()
+        defer { prefetchState.condition.unlock() }
+
+        while !prefetchState.isCompleted {
+            if !prefetchState.condition.wait(until: deadline) {
+                return prefetchState.isCompleted ? .loaded(prefetchState.detail) : .timedOut
+            }
+        }
+        return .loaded(prefetchState.detail)
     }
 
     func pasteboard(
@@ -574,7 +596,11 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
         item: NSPasteboardItem,
         provideDataForType type: NSPasteboard.PasteboardType
     ) {
-        let detail = resolveDetail()
+        guard case let .loaded(detail) = awaitDetail() else {
+            // Do not silently deliver truncated `card.preview` when full detail loading timed out.
+            return
+        }
+
         switch card.kind {
         case .image:
             let urls = CardDragProvider.fileURLs(for: card, detail: detail)
@@ -592,25 +618,32 @@ private final class LazyCardPasteboardProvider: NSObject, NSPasteboardItemDataPr
                 item.setString(first.absoluteString, forType: .fileURL)
             }
         case .url:
-            let raw = detail?.url ?? card.urlRaw ?? card.preview
-            item.setString(raw, forType: type)
+            if let raw = detail?.url ?? card.urlRaw {
+                item.setString(raw, forType: type)
+            }
         case .html:
             if type == .html {
-                item.setString(detail?.html ?? detail?.fullText ?? card.preview, forType: .html)
-            } else {
-                item.setString(detail?.fullText ?? card.preview, forType: .string)
+                if let html = detail?.html ?? detail?.fullText {
+                    item.setString(html, forType: .html)
+                }
+            } else if let text = detail?.fullText {
+                item.setString(text, forType: .string)
             }
         case .rtf:
             if type == .rtf {
-                item.setString(detail?.rtf ?? detail?.fullText ?? card.preview, forType: .rtf)
-            } else {
-                item.setString(detail?.fullText ?? card.preview, forType: .string)
+                if let rtf = detail?.rtf ?? detail?.fullText {
+                    item.setString(rtf, forType: .rtf)
+                }
+            } else if let text = detail?.fullText {
+                item.setString(text, forType: .string)
             }
         case .color:
             let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
             item.setString(hex, forType: .string)
         case .text, .unknown:
-            item.setString(detail?.fullText ?? card.preview, forType: .string)
+            if let fullText = detail?.fullText {
+                item.setString(fullText, forType: .string)
+            }
         }
     }
 
