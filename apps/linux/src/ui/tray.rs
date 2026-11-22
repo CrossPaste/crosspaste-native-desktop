@@ -233,6 +233,6 @@ mod tests {
         assert_eq!(icons[1].height, 64);
         assert_eq!(icons[1].data.len(), 64 * 64 * 4);
         // Must contain non-transparent pixels.
-        assert!(icons[0].data.chunks_exact(4).any(|px| px[0] > 0));
+        assert!(icons[0].data.as_chunks::<4>().0.iter().any(|px| px[0] > 0));
     }
 }
