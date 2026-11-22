@@ -43,13 +43,17 @@ public final class TypeFilterMenuPresenter: NSObject {
         return menu
     }
 
-    /// Computes the `NSMenu.popUp(positioning: nil, at:in:)` origin in `view`'s coordinate space
-    /// so the menu opens just below `searchFieldFrame` with its right edge aligned to
-    /// `searchFieldFrame.maxX`.
+    /// Computes the `NSMenu.popUp(positioning:at:in:)` origin in `view`'s coordinate space so the
+    /// menu's top edge opens just below `searchFieldFrame` and its right edge aligns with
+    /// `searchFieldFrame.maxX`. When `positionedItemIndex` is non-nil (for `positioning: item`),
+    /// the vertical origin is shifted down by that item's vertical offset within the menu so the
+    /// menu's top edge stays anchored below the search field instead of shifting upward.
     public static func popUpLocation(
         searchFieldFrame: CGRect,
         menuSize: NSSize,
         in view: NSView,
+        positionedItemIndex: Int? = nil,
+        itemCount: Int = SearchWindowMetrics.filterTypeChoices.count,
         verticalGap: CGFloat = 4
     ) -> NSPoint {
         let effectiveFrame: CGRect
@@ -66,7 +70,14 @@ public final class TypeFilterMenuPresenter: NSObject {
         }
 
         let x = max(8, effectiveFrame.maxX - menuSize.width)
-        let yFromTop = effectiveFrame.maxY + verticalGap
+        var yFromTop = effectiveFrame.maxY + verticalGap
+        if let index = positionedItemIndex, itemCount > 0 {
+            let clampedIndex = min(max(index, 0), itemCount - 1)
+            // Native NSMenu has ~5pt top/bottom chrome padding around uniform menu rows.
+            let verticalChrome: CGFloat = 10
+            let rowHeight = max(1, (menuSize.height - verticalChrome) / CGFloat(itemCount))
+            yFromTop += CGFloat(clampedIndex) * rowHeight
+        }
         let y = view.isFlipped ? yFromTop : (view.bounds.height - yFromTop)
         return NSPoint(x: x, y: y)
     }
@@ -78,12 +89,16 @@ public final class TypeFilterMenuPresenter: NSObject {
         onSelect: @escaping (PasteKind?) -> Void
     ) {
         let menu = buildMenu(selectedKind: selectedKind, onSelect: onSelect)
+        let selectedIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind) ?? 0
+        let positioningItem = menu.items.indices.contains(selectedIndex) ? menu.items[selectedIndex] : nil
         let location = Self.popUpLocation(
             searchFieldFrame: searchFieldFrame,
             menuSize: menu.size,
-            in: view
+            in: view,
+            positionedItemIndex: positioningItem != nil ? selectedIndex : nil,
+            itemCount: menu.items.count
         )
-        menu.popUp(positioning: nil, at: location, in: view)
+        menu.popUp(positioning: positioningItem, at: location, in: view)
     }
 
     @objc private func handleMenuItem(_ sender: NSMenuItem) {

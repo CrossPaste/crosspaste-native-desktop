@@ -2841,6 +2841,82 @@ final class CrossPasteTests: XCTestCase {
         )
         XCTAssertEqual(nonFlippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
         XCTAssertEqual(nonFlippedLoc.y, 332 - (searchFrame.maxY + 4), accuracy: 0.01)
+
+        // When positioned on a non-zero item (e.g. Image at index 5), the vertical origin shifts
+        // downward so the menu's top edge stays below the search field instead of shifting upward.
+        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
+        let shiftedFlippedLoc = TypeFilterMenuPresenter.popUpLocation(
+            searchFieldFrame: searchFrame,
+            menuSize: menuSize,
+            in: flippedView,
+            positionedItemIndex: imageIndex,
+            itemCount: SearchWindowMetrics.filterTypeChoices.count
+        )
+        XCTAssertEqual(shiftedFlippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
+        XCTAssertGreaterThan(shiftedFlippedLoc.y, flippedLoc.y)
+    }
+
+    @MainActor
+    func testTypeFilterMenuKeyboardNavigationStartsFromSelectedKind() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 200, y: 200, width: 1200, height: 332),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
+        window.contentView = contentView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+
+        let presenter = TypeFilterMenuPresenter()
+        let searchFrame = CGRect(x: 300, y: 12, width: 600, height: 40)
+        var picked: PasteKind??
+
+        let timer = Timer(timeInterval: 0.05, repeats: false) { _ in
+            if let down = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: String(UnicodeScalar(NSDownArrowFunctionKey)!),
+                charactersIgnoringModifiers: String(UnicodeScalar(NSDownArrowFunctionKey)!),
+                isARepeat: false,
+                keyCode: 125
+            ) {
+                NSApp.postEvent(down, atStart: false)
+            }
+            if let enter = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+                windowNumber: 0,
+                context: nil,
+                characters: "\r",
+                charactersIgnoringModifiers: "\r",
+                isARepeat: false,
+                keyCode: 36
+            ) {
+                NSApp.postEvent(enter, atStart: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+
+        presenter.present(
+            selectedKind: .image,
+            searchFieldFrame: searchFrame,
+            in: contentView
+        ) { kind in
+            picked = .some(kind)
+        }
+
+        // Starting from .image (index 5), pressing Down + Return must advance to .file (index 6),
+        // not reset to All (nil).
+        XCTAssertEqual(picked, .some(.file))
     }
 
     @MainActor
