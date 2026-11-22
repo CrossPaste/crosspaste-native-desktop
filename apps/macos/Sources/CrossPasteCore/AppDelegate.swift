@@ -62,20 +62,29 @@ public enum TrayIconLoader {
 public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let launchOptions: LaunchOptions
     private let lifecycle: AppLifecycleController
+    private let localeStore: LocaleStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private var hotKeyManager: GlobalHotKeyManager?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
+    private var openHistoryMenuItem: NSMenuItem?
     private var syncStatusMenuItem: NSMenuItem?
+    private var accessibilityMenuItem: NSMenuItem?
+    private var quitMenuItem: NSMenuItem?
     private var signalSources: [DispatchSourceSignal] = []
 
     public init(launchOptions: LaunchOptions) {
         self.launchOptions = launchOptions
         self.lifecycle = AppLifecycleController()
-        self.store = HistoryStore()
+        self.localeStore = LocaleStore()
+        self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(store: store, lifecycle: lifecycle)
         super.init()
+        self.localeStore.onLocaleChanged = { [weak self] _ in
+            self?.refreshLocalizedMenuTitles()
+            self?.store.refreshRelativeTimes()
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -91,14 +100,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager?.unregister()
         panelController.hidePanel(restoreFocus: false)
+        localeStore.detach()
         lifecycle.shutdownSynchronously()
     }
 
     private func handleStartupState(_ state: HostLifecycleState) {
         switch state {
         case let .running(syncStatus, _):
+            if let host = lifecycle.activeHost {
+                localeStore.attach(host: host)
+            }
             store.updateSyncStatus(syncStatus)
             updateSyncMenuLabel(syncStatus)
+            refreshLocalizedMenuTitles()
             if !launchOptions.startMinimized {
                 panelController.showPanel()
             }
@@ -135,12 +149,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.delegate = self
 
         let openItem = NSMenuItem(
-            title: "Open History (\(GlobalHotKeyManager.defaultDisplayString))",
+            title: "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))",
             action: #selector(toggleHistoryPanel),
             keyEquivalent: ""
         )
         openItem.target = self
         menu.addItem(openItem)
+        self.openHistoryMenuItem = openItem
 
         let syncItem = NSMenuItem(title: "Sync: Starting…", action: nil, keyEquivalent: "")
         syncItem.isEnabled = false
@@ -148,28 +163,37 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.syncStatusMenuItem = syncItem
 
         let accessibilityItem = NSMenuItem(
-            title: "Accessibility Settings…",
+            title: localeStore.t("accessibility_permission_btn"),
             action: #selector(openAccessibilitySettings),
             keyEquivalent: ""
         )
         accessibilityItem.target = self
         menu.addItem(accessibilityItem)
+        self.accessibilityMenuItem = accessibilityItem
 
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: "Quit CrossPaste",
+            title: localeStore.t("quit"),
             action: #selector(quitApplication),
             keyEquivalent: "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
+        self.quitMenuItem = quitItem
 
         self.statusMenu = menu
         self.statusItem = item
         self.panelController.statusItemScreenFrameProvider = { [weak item] in
             item?.button?.window?.frame
         }
+    }
+
+    private func refreshLocalizedMenuTitles() {
+        openHistoryMenuItem?.title = "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))"
+        accessibilityMenuItem?.title = localeStore.t("accessibility_permission_btn")
+        quitMenuItem?.title = localeStore.t("quit")
+        statusMenu?.userInterfaceLayoutDirection = localeStore.appKitLayoutDirection
     }
 
     public func menuDidClose(_ menu: NSMenu) {

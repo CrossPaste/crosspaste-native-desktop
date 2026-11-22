@@ -291,6 +291,42 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         return [tagId]
     }
 
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(
+            locale: "en",
+            legacyCode: "en",
+            displayName: "English",
+            layoutDirection: .leftToRight,
+            revision: 1
+        )
+    }
+
+    func supportedLocales() -> [LocaleInfo] {
+        CrossPasteFFI.supportedLocales()
+    }
+
+    func setLocale(locale: String) throws -> LocaleSnapshot {
+        let all = CrossPasteFFI.supportedLocales()
+        guard let matched = all.first(where: { $0.code == locale || $0.legacyCode == locale }) else {
+            throw CrossPasteError.InvalidInput(message: "unsupported locale: \(locale)")
+        }
+        return LocaleSnapshot(
+            locale: matched.code,
+            legacyCode: matched.legacyCode,
+            displayName: matched.displayName,
+            layoutDirection: matched.layoutDirection,
+            revision: 2
+        )
+    }
+
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func translate(key: String, args: [TextArg]) -> String {
+        translateForLocale(locale: "en", key: key, args: args)
+    }
+
     func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] {
         timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
     }
@@ -4476,5 +4512,24 @@ final class CrossPasteTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
 
         XCTAssertEqual(store.tags.first?.color, 0xFF00_7AFF)
+    }
+
+    @MainActor
+    func testLocaleStoreLoadsTenLocalesSupportsRtlAndFormatsArgs() throws {
+        let localeStore = LocaleStore()
+        XCTAssertEqual(localeStore.supportedLocales.count, 10)
+        XCTAssertEqual(localeStore.snapshot.locale, "en")
+        XCTAssertEqual(localeStore.swiftUILayoutDirection, .leftToRight)
+        XCTAssertEqual(localeStore.t("character_count", ["count": "18"]), "18 characters")
+
+        try localeStore.setLocale("zh_hant")
+        XCTAssertEqual(localeStore.snapshot.locale, "zh-Hant")
+        XCTAssertEqual(localeStore.snapshot.legacyCode, "zh_hant")
+        XCTAssertEqual(localeStore.t("current_language"), "繁體中文")
+
+        try localeStore.setLocale("fa")
+        XCTAssertEqual(localeStore.snapshot.locale, "fa")
+        XCTAssertEqual(localeStore.swiftUILayoutDirection, .rightToLeft)
+        XCTAssertEqual(localeStore.appKitLayoutDirection, .rightToLeft)
     }
 }

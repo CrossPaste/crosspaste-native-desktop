@@ -354,9 +354,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 case .pastedAutomatically:
                     break
                 case .copiedManualPasteRequired:
-                    let message = self.permissionChecker.isAccessibilityTrusted()
-                        ? "Copied to clipboard — press ⌘V to paste (previous app could not be focused)"
-                        : "Copied to clipboard — press ⌘V to paste (Accessibility permission not granted)"
+                    let message = self.store.localeStore.t("paste_manually_required", ["shortcut": "⌘V"])
                     self.fallbackHUD.show(message: message)
                 case let .failed(message):
                     self.store.bannerMessage = message

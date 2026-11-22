@@ -96,6 +96,8 @@ pub struct AppModule {
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
+    user_dir: std::path::PathBuf,
+    initial_language: String,
     search_window_height: i32,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
@@ -138,6 +140,8 @@ impl AppModule {
             user_data_path_provider.clone(),
         ));
         let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let user_dir = bootstrap.user_dir.clone();
+        let initial_language = bootstrap.config.language.clone();
         let search_window_height = bootstrap.config.search_window_height;
 
         // Paste component module: local clipboard capture
@@ -377,6 +381,8 @@ impl AppModule {
             sync_manager,
             paste_dao,
             paste_tag_dao,
+            user_dir,
+            initial_language,
             search_window_height,
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
@@ -411,6 +417,17 @@ impl AppModule {
 
     pub fn search_window_height(&self) -> i32 {
         self.search_window_height
+    }
+
+    pub fn initial_language(&self) -> &str {
+        &self.initial_language
+    }
+
+    pub fn save_language(&self, legacy_code: &str) -> std::io::Result<()> {
+        let persist = crate::persist::OneFilePersist::new(
+            self.user_dir.join(crate::config::CONFIG_FILE_NAME),
+        );
+        crate::config::update_app_config_string_field(&persist, "language", legacy_code)
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {

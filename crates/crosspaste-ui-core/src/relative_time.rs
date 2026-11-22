@@ -26,72 +26,52 @@ const MINUTE_MS: i64 = 60 * SECOND_MS;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// Computes the relative time bucket and English label for `timestamp_ms` relative to `now_ms`,
-/// matching Kotlin `DateUtils.getRelativeTime`.
-pub fn format_relative_time(timestamp_ms: i64, now_ms: i64) -> RelativeTime {
+/// Computes the relative time bucket and numeric count matching Kotlin `DateUtils.getRelativeTime`.
+pub(crate) fn compute_relative_time_bucket(
+    timestamp_ms: i64,
+    now_ms: i64,
+) -> (RelativeTimeUnit, Option<u32>) {
     let diff_ms = now_ms.saturating_sub(timestamp_ms);
     if diff_ms < 10 * SECOND_MS {
-        return RelativeTime {
-            value: None,
-            unit: RelativeTimeUnit::Now,
-            label: "just now".to_owned(),
-        };
+        return (RelativeTimeUnit::Now, None);
     }
     if diff_ms < MINUTE_MS {
-        let secs = (diff_ms / SECOND_MS) as u32;
-        return RelativeTime {
-            value: Some(secs),
-            unit: RelativeTimeUnit::SecondsAgo,
-            label: format!("{secs} seconds ago"),
-        };
+        return (
+            RelativeTimeUnit::SecondsAgo,
+            Some((diff_ms / SECOND_MS) as u32),
+        );
     }
     if diff_ms < HOUR_MS {
-        let mins = (diff_ms / MINUTE_MS) as u32;
-        return RelativeTime {
-            value: Some(mins),
-            unit: RelativeTimeUnit::MinutesAgo,
-            label: format!("{mins} minutes ago"),
-        };
+        return (
+            RelativeTimeUnit::MinutesAgo,
+            Some((diff_ms / MINUTE_MS) as u32),
+        );
     }
     if diff_ms < DAY_MS {
-        let hours = (diff_ms / HOUR_MS) as u32;
-        return RelativeTime {
-            value: Some(hours),
-            unit: RelativeTimeUnit::HoursAgo,
-            label: format!("{hours} hours ago"),
-        };
+        return (RelativeTimeUnit::HoursAgo, Some((diff_ms / HOUR_MS) as u32));
     }
     let days = diff_ms / DAY_MS;
     if days < 7 {
-        let count = days as u32;
-        return RelativeTime {
-            value: Some(count),
-            unit: RelativeTimeUnit::DaysAgo,
-            label: format!("{count} days ago"),
-        };
+        return (RelativeTimeUnit::DaysAgo, Some(days as u32));
     }
     if days < 31 {
-        let weeks = (days / 7) as u32;
-        return RelativeTime {
-            value: Some(weeks),
-            unit: RelativeTimeUnit::WeeksAgo,
-            label: format!("{weeks} weeks ago"),
-        };
+        return (RelativeTimeUnit::WeeksAgo, Some((days / 7) as u32));
     }
     if days < 365 {
-        let months = (days / 30) as u32;
-        return RelativeTime {
-            value: Some(months),
-            unit: RelativeTimeUnit::MonthsAgo,
-            label: format!("{months} months ago"),
-        };
+        return (RelativeTimeUnit::MonthsAgo, Some((days / 30) as u32));
     }
     let years = (days / 365).min(i64::from(u32::MAX)) as u32;
-    RelativeTime {
-        value: Some(years),
-        unit: RelativeTimeUnit::YearsAgo,
-        label: format!("{years} years ago"),
-    }
+    (RelativeTimeUnit::YearsAgo, Some(years))
+}
+
+/// Computes the relative time bucket and English label for `timestamp_ms` relative to `now_ms`,
+/// matching Kotlin `DateUtils.getRelativeTime`.
+pub fn format_relative_time(timestamp_ms: i64, now_ms: i64) -> RelativeTime {
+    crate::i18n::I18nCatalog::global().format_relative_time(
+        crate::i18n::DEFAULT_LOCALE,
+        timestamp_ms,
+        now_ms,
+    )
 }
 
 /// Computes relative time labels for a batch of timestamps using the current system wall clock.

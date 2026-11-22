@@ -121,6 +121,7 @@ public struct PasteCardRowView: View {
     public let pasteTagsState: PasteTagsLoadState
     public let connectedDevices: [ConnectedDeviceViewModel]
     public let isEditingTitle: Bool
+    @ObservedObject private var localeStore: LocaleStore
     public let onSelect: () -> Void
     public let onDoubleTap: () -> Void
     public let onCopy: () -> Void
@@ -150,6 +151,7 @@ public struct PasteCardRowView: View {
     @State private var cachedMultiFileURLs: [URL] = []
     @State private var thumbnailSnapshotBox = SnapshotImageBox()
 
+    @MainActor
     public init(
         card: PasteCardViewModel,
         index: Int,
@@ -161,6 +163,7 @@ public struct PasteCardRowView: View {
         pasteTagsState: PasteTagsLoadState = .loaded([]),
         connectedDevices: [ConnectedDeviceViewModel] = [],
         isEditingTitle: Bool = false,
+        localeStore: LocaleStore? = nil,
         onSelect: @escaping () -> Void,
         onDoubleTap: @escaping () -> Void,
         onCopy: @escaping () -> Void,
@@ -190,6 +193,7 @@ public struct PasteCardRowView: View {
         self.pasteTagsState = pasteTagsState
         self.connectedDevices = connectedDevices
         self.isEditingTitle = isEditingTitle
+        self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
         self.onSelect = onSelect
         self.onDoubleTap = onDoubleTap
         self.onCopy = onCopy
@@ -209,7 +213,7 @@ public struct PasteCardRowView: View {
     }
 
     private var displayTitle: String {
-        card.title ?? SearchWindowMetrics.defaultTypeTitle(for: card.kind)
+        card.title ?? localeStore.pasteKindTitle(for: card.kind)
     }
 
     public var body: some View {
@@ -381,33 +385,33 @@ public struct PasteCardRowView: View {
     @ViewBuilder
     private var cardContextMenu: some View {
         if card.isLoading {
-            Button("Copy") { onCopy() }
+            Button(localeStore.t("copy")) { onCopy() }
             Divider()
-            Button("Delete", role: .destructive) { onDelete() }
+            Button(localeStore.t("delete"), role: .destructive) { onDelete() }
         } else {
             // Primary actions ordered by PasteKind
-            Button("Paste") { onPaste(.default) }
+            Button(localeStore.t("paste")) { onPaste(.default) }
             if card.kind == .text || card.kind == .html || card.kind == .rtf {
-                Button("Paste Primary Category") { onPaste(.primaryOnly) }
+                Button(localeStore.t("paste_primary_type")) { onPaste(.primaryOnly) }
             }
-            Button("Copy") { onCopy() }
+            Button(localeStore.t("copy")) { onCopy() }
 
             if (card.kind == .image || card.kind == .file) && !card.isRefFiles {
-                Button("Cut") { onCut() }
+                Button(localeStore.t("cut")) { onCut() }
             }
 
             switch card.kind {
             case .text, .html, .image:
-                Button("Edit…") { onOpenDetail() }
+                Button(localeStore.t("edit")) { onOpenDetail() }
             case .color, .url, .rtf, .file:
-                Button("Open") { onOpen() }
+                Button(localeStore.t("open")) { onOpen() }
                 Button("Quick Preview…") { onOpenDetail() }
             case .unknown:
                 Button("Quick Preview…") { onOpenDetail() }
             }
 
             if card.kind == .image, let imagePath = card.thumbnailPath {
-                Button("Extract Text (OCR)") {
+                Button(localeStore.t("extract_text")) {
                     onExtractText(imagePath)
                 }
             }
@@ -421,20 +425,20 @@ public struct PasteCardRowView: View {
 
             Divider()
 
-            Button("Delete", role: .destructive) {
+            Button(localeStore.t("delete"), role: .destructive) {
                 onDelete()
             }
         }
     }
 
     private var tagsSubmenu: some View {
-        Menu("Tags") {
+        Menu(localeStore.t("tags")) {
             if tags.isEmpty {
-                Text("No tags")
+                Text(localeStore.t("no_tags"))
             } else {
                 switch pasteTagsState {
                 case .loading:
-                    Text("Loading tags…")
+                    Text("Loading…")
                     ForEach(tags, id: \.id) { tag in
                         Button {} label: {
                             Label(tag.name, systemImage: "tag.fill")
@@ -442,7 +446,7 @@ public struct PasteCardRowView: View {
                         .disabled(true)
                     }
                 case .failed:
-                    Button("Retry Loading Tags") {
+                    Button(localeStore.t("retry")) {
                         onRetryLoadTags()
                     }
                     Divider()
@@ -470,9 +474,9 @@ public struct PasteCardRowView: View {
     }
 
     private var syncToSubmenu: some View {
-        Menu("Sync to") {
+        Menu(localeStore.t("sync_to")) {
             if connectedDevices.isEmpty {
-                Text("No connected devices")
+                Text(localeStore.t("no_connected_devices"))
             } else {
                 ForEach(connectedDevices, id: \.appInstanceId) { device in
                     Button(device.displayName) {
@@ -1112,7 +1116,7 @@ public struct PasteCardRowView: View {
                     .lineLimit(card.externalFolderName == nil ? 2 : 1)
 
                 if let folder = card.externalFolderName {
-                    Text("In \(folder)")
+                    Text(localeStore.t("in_folder", ["folder": folder]))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
