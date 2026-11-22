@@ -43,9 +43,22 @@ cargo run -p crosspaste-linux -- --minimize
 - `Esc`: close the window and cancel active history subscriptions
 - `Ctrl+Q`: quit CrossPaste cleanly (cancels subscriptions, shuts down `AppHost`, releases `app.lock`)
 
-## Desktop Launcher Entry
+## System Tray & Desktop Launcher Entry
 
-For sessions without a built-in system tray or global shortcut portal (such as GNOME on Wayland without extensions), install `apps/linux/data/com.crosspaste.desktop.desktop` into `~/.local/share/applications/` after placing `crosspaste-linux` on your `PATH`.
+CrossPaste registers a Freedesktop StatusNotifierItem (SNI) tray icon with `MENU_ON_ACTIVATE = false`:
+
+- **Left-click (`Activate`)**: toggles the search window (supported directly on KDE Plasma and SNI hosts that dispatch single-click `Activate`).
+- **Right-click**: opens the tray context menu (`Open Search Window`, sync status, `Quit CrossPaste`).
+- **GNOME AppIndicator note**: GNOME Shell's Ubuntu AppIndicator extension maps single left-click to opening the menu by design; on that host, double-click the tray icon (or select `Open Search Window` from the menu) to open the search window.
+
+For sessions without a built-in system tray or global shortcut portal (such as GNOME on Wayland without extensions), install both the desktop entry and the application icon after placing `crosspaste-linux` on your `PATH`:
+
+```bash
+install -Dm644 apps/linux/data/com.crosspaste.desktop.desktop \
+  ~/.local/share/applications/com.crosspaste.desktop.desktop
+install -Dm644 apps/linux/data/icons/hicolor/512x512/apps/com.crosspaste.desktop.png \
+  ~/.local/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png
+```
 
 ## Linux Session Validation Checklist
 

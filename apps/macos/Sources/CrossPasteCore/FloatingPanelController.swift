@@ -104,6 +104,7 @@ public final class CrossPastePanel: NSPanel {
 @MainActor
 public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public let store: HistoryStore
+    public var statusItemScreenFrameProvider: (() -> NSRect?)?
 
     private let lifecycle: AppLifecycleController
     private let pasteController: PasteActionController
@@ -205,6 +206,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public func windowDidResignKey(_ notification: Notification) {
         // Don't dismiss the panel when its own sheet (detail preview) is active.
         if panel.attachedSheet != nil {
+            return
+        }
+        // Let the status bar item's click handler perform a single deterministic toggle instead
+        // of hiding on resign-key and immediately reopening on mouse-up.
+        if let statusFrame = statusItemScreenFrameProvider?(),
+           statusFrame.contains(NSEvent.mouseLocation)
+        {
             return
         }
         if panel.isVisible {
@@ -627,7 +635,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 let clickLocation = NSEvent.mouseLocation
                 let insidePanel = self.panel.frame.contains(clickLocation)
                 let insideTypeMenu = self.typeFilterMenuPresenter.presentedFrame?.contains(clickLocation) ?? false
-                if !insidePanel && !insideTypeMenu {
+                let insideStatusItem = self.statusItemScreenFrameProvider?()?.contains(clickLocation) ?? false
+                if !insidePanel && !insideTypeMenu && !insideStatusItem {
                     self.hidePanel(restoreFocus: false)
                 }
             }

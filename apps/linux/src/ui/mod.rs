@@ -6,6 +6,7 @@
 //! startup/shutdown/paste work off the UI thread.
 
 pub mod icons;
+pub mod tray;
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -100,6 +101,7 @@ enum UiEvent {
         path: String,
         decoded: Option<DecodedThumbnail>,
     },
+    Tray(tray::TrayAction),
 }
 
 struct EventBridge {
@@ -267,6 +269,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
     app.connect_shutdown(move |_| {
         ACTIVE_SHELL.with(|slot| {
             if let Some(shell) = slot.borrow_mut().take() {
+                shell.shutdown_tray();
                 shell.detach_history();
             }
         });
@@ -303,6 +306,7 @@ struct ShellController {
     capabilities: SessionCapabilities,
     lifecycle: Arc<AppLifecycleController<AppHost>>,
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
+    tray_handle: RefCell<Option<tray::TrayHandle>>,
     paste_controller: Arc<PasteActionController>,
     events: Arc<EventBridge>,
     thumbnail_worker: ThumbnailWorker,
@@ -330,6 +334,7 @@ impl ShellController {
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("CrossPaste")
+            .icon_name(APPLICATION_ID)
             .default_width(460)
             .default_height(600)
             .build();
@@ -436,6 +441,14 @@ impl ShellController {
         let events = EventBridge::new();
         let thumbnail_worker = ThumbnailWorker::spawn(events.clone());
 
+        let events_for_tray = events.clone();
+        let tray_handle = tray::spawn_tray(Arc::new(move |action| {
+            events_for_tray.post(UiEvent::Tray(action));
+        }));
+        if tray_handle.is_some() && hold_guard.borrow().is_none() {
+            *hold_guard.borrow_mut() = Some(app.hold());
+        }
+
         let controller = Rc::new(Self {
             app: app.clone(),
             window: window.clone(),
@@ -450,6 +463,7 @@ impl ShellController {
             capabilities,
             lifecycle,
             hold_guard,
+            tray_handle: RefCell::new(tray_handle),
             paste_controller: Arc::new(PasteActionController::new()),
             events,
             thumbnail_worker,
@@ -592,6 +606,23 @@ impl ShellController {
         }
     }
 
+    fn toggle_window(&self, activation_token: Option<String>) {
+        if self.window.is_visible() {
+            self.close_or_hide_window();
+        } else {
+            if let Some(token) = activation_token {
+                self.window.set_startup_id(&token);
+            }
+            self.reopen_window();
+        }
+    }
+
+    fn shutdown_tray(&self) {
+        if let Some(handle) = self.tray_handle.borrow_mut().take() {
+            handle.shutdown();
+        }
+    }
+
     fn close_or_hide_window(&self) {
         self.detach_history();
         if self.hold_guard.borrow().is_some() {
@@ -646,6 +677,20 @@ impl ShellController {
                 UiEvent::ThumbnailDecoded { path, decoded } => {
                     self.handle_thumbnail_decoded(path, decoded);
                 }
+                UiEvent::Tray(action) => match action {
+                    tray::TrayAction::ToggleWindow { activation_token } => {
+                        self.toggle_window(activation_token);
+                    }
+                    tray::TrayAction::OpenWindow { activation_token } => {
+                        if let Some(token) = activation_token {
+                            self.window.set_startup_id(&token);
+                        }
+                        self.reopen_window();
+                    }
+                    tray::TrayAction::Quit => {
+                        self.quit_application();
+                    }
+                },
             }
         }
     }
@@ -691,10 +736,16 @@ impl ShellController {
                 match &sync_status {
                     SyncStatus::Running { port } => {
                         self.sync_badge.set_text(&format!("Sync :{port}"));
+                        if let Some(handle) = self.tray_handle.borrow().as_ref() {
+                            handle.update_sync_status(format!("Sync: listening on port {port}"));
+                        }
                     }
                     SyncStatus::Unavailable { reason } => {
                         self.sync_badge.set_text("Sync unavailable");
                         self.sync_badge.set_tooltip_text(Some(reason));
+                        if let Some(handle) = self.tray_handle.borrow().as_ref() {
+                            handle.update_sync_status("Sync: unavailable".into());
+                        }
                     }
                 }
                 if !self.start_minimized || self.window.is_visible() {
