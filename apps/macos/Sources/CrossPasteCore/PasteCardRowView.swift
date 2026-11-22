@@ -122,6 +122,7 @@ public struct PasteCardRowView: View {
     public let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
     @State private var isHovered: Bool = false
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
@@ -260,14 +261,24 @@ public struct PasteCardRowView: View {
         }
         .task(id: card.sourceIconPath) {
             guard let iconPath = card.sourceIconPath else {
-                extractedHeaderArgb = nil
+                if extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
                 return
             }
             if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
-                extractedHeaderArgb = cached
+                if cached == nil && extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
+                // Already read synchronously in `titleHeader`; avoid triggering a redundant redraw.
                 return
             }
-            IconColorExtractor.shared.extractColorArgb(forPath: iconPath) { argb in
+            if extractedHeaderArgb != nil {
+                extractedHeaderArgb = nil
+            }
+            let expectedPath = iconPath
+            IconColorExtractor.shared.extractColorArgb(forPath: expectedPath) { argb in
+                guard card.sourceIconPath == expectedPath else { return }
                 extractedHeaderArgb = argb
             }
         }
@@ -435,11 +446,14 @@ public struct PasteCardRowView: View {
 
     private var titleHeader: some View {
         let isDark = colorScheme == .dark
-        let bgArgb = extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
+        let cachedHeaderArgb: Int32? = card.sourceIconPath.flatMap {
+            IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
+        }
+        let bgArgb = cachedHeaderArgb ?? extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
         let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
         let nsFg = bestNSColor(forBackgroundArgb: bgArgb)
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 if isEditingTitle {
                     InlineTitleTextField(
@@ -493,14 +507,13 @@ public struct PasteCardRowView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
-            Spacer(minLength: 0)
-
-            sourceOrTypeIcon(foreground: fg)
+            sourceOrTypeIcon(isDark: isDark)
+                .layoutPriority(1)
                 .allowsHitTesting(false)
         }
         .padding(.leading, 16)
-        .padding(.trailing, 12)
         .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
         .background(
             UnevenRoundedRectangle(
@@ -525,30 +538,48 @@ public struct PasteCardRowView: View {
     }
 
     @ViewBuilder
-    private func sourceOrTypeIcon(foreground: Color) -> some View {
+    private func sourceOrTypeIcon(isDark: Bool) -> some View {
+        let sizePx = max(Int((metrics.cardTitleHeight * displayScale).rounded()), 1)
+        let requestSizePx = SourceIconCropper.sideCardRequestSize(sizePx: sizePx)
+        let maxIconWidth = metrics.cardSize * SearchWindowMetrics.maxSideIconWidthRatio
         if let iconPath = card.sourceIconPath {
             AsyncCachedImage(
                 path: iconPath,
-                maxPixelSize: 64,
+                maxPixelSize: requestSizePx,
+                transform: .sideCardCrop,
+                fixedHeight: metrics.cardTitleHeight,
+                maxWidth: maxIconWidth,
                 placeholder: {
-                    Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(foreground.opacity(0.9))
+                    defaultSideTypeIcon(isDark: isDark)
                 },
                 failure: {
-                    Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
-                        .font(.system(size: 20, weight: .medium))
-                        .foregroundStyle(foreground.opacity(0.9))
+                    defaultSideTypeIcon(isDark: isDark)
                 }
             )
-            .frame(width: 30, height: 30)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         } else {
-            Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
-                .font(.system(size: 20, weight: .medium))
-                .foregroundStyle(foreground.opacity(0.9))
-                .frame(width: 30, height: 30)
+            defaultSideTypeIcon(isDark: isDark)
         }
+    }
+
+    private func defaultSideTypeIcon(isDark: Bool) -> some View {
+        let iconColors = SearchWindowMetrics.defaultTypeIconColors(for: card.kind, isDark: isDark)
+        let iconBoxSize = min(SearchWindowMetrics.defaultSideIconSize, metrics.cardTitleHeight)
+        return Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
+            .font(.system(size: min(30, iconBoxSize * 0.62), weight: .regular))
+            .foregroundStyle(ColorFormatting.swiftUIColor(fromArgb: iconColors.foregroundArgb))
+            .frame(width: iconBoxSize, height: iconBoxSize)
+            .padding(.horizontal, SearchWindowMetrics.defaultSideIconHorizontalPadding)
+            .frame(height: metrics.cardTitleHeight)
+            .background(
+                UnevenRoundedRectangle(
+                    topLeadingRadius: SearchWindowMetrics.defaultSideIconCornerRadius,
+                    bottomLeadingRadius: SearchWindowMetrics.defaultSideIconCornerRadius,
+                    bottomTrailingRadius: 0,
+                    topTrailingRadius: 0,
+                    style: .continuous
+                )
+                .fill(ColorFormatting.swiftUIColor(fromArgb: iconColors.backgroundArgb))
+            )
     }
 
     // MARK: - Content Area (7 types + Loading)
