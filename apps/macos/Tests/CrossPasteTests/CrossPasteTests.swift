@@ -2808,9 +2808,28 @@ final class CrossPasteTests: XCTestCase {
 
         XCTAssertEqual(menu.items.count, SearchWindowMetrics.filterTypeChoices.count)
         XCTAssertEqual(menu.items.first?.title, "All")
-        let checkedIndices = menu.items.enumerated().compactMap { $0.element.state == .on ? $0.offset : nil }
-        XCTAssertEqual(checkedIndices, [SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!])
+        XCTAssertFalse(menu.showsStateColumn)
+        XCTAssertTrue(menu.items.allSatisfy { $0.state == .off })
         XCTAssertTrue(menu.items.allSatisfy { $0.image != nil })
+
+        // Selected item uses semibold accent-colored text & tinted icon (no checkmark),
+        // and flips to selectedMenuItemTextColor + template icon when highlighted.
+        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
+        let selectedItem = menu.items[imageIndex]
+        let normalAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
+        XCTAssertEqual(normalAttrs?[.foregroundColor] as? NSColor, .controlAccentColor)
+        XCTAssertEqual(selectedItem.image?.isTemplate, false)
+        XCTAssertNil(menu.items[0].attributedTitle)
+
+        presenter.menu(menu, willHighlight: selectedItem)
+        let highlightedAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
+        XCTAssertEqual(highlightedAttrs?[.foregroundColor] as? NSColor, .selectedMenuItemTextColor)
+        XCTAssertEqual(selectedItem.image?.isTemplate, true)
+
+        presenter.menu(menu, willHighlight: menu.items[0])
+        let unhighlightedAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
+        XCTAssertEqual(unhighlightedAttrs?[.foregroundColor] as? NSColor, .controlAccentColor)
+        XCTAssertEqual(selectedItem.image?.isTemplate, false)
 
         // Invoking an item delivers the corresponding PasteKind.
         let urlIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .url)!
@@ -2844,7 +2863,6 @@ final class CrossPasteTests: XCTestCase {
 
         // When positioned on a non-zero item (e.g. Image at index 5), the vertical origin shifts
         // downward so the menu's top edge stays below the search field instead of shifting upward.
-        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
         let shiftedFlippedLoc = TypeFilterMenuPresenter.popUpLocation(
             searchFieldFrame: searchFrame,
             menuSize: menuSize,

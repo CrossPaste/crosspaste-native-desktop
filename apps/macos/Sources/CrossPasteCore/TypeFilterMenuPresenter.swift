@@ -3,10 +3,13 @@ import CrossPasteFFI
 import Foundation
 
 /// Presents the type-filter dropdown as a native macOS `NSMenu` whose right edge aligns with the
-/// search field's right edge.
+/// search field's right edge. Uses accent-colored icon + semibold accent text (without a checkmark
+/// column) to indicate the active filter, flipping to white when highlighted for contrast.
 @MainActor
-public final class TypeFilterMenuPresenter: NSObject {
+public final class TypeFilterMenuPresenter: NSObject, NSMenuDelegate {
     private var onSelect: ((PasteKind?) -> Void)?
+    private var selectedItemIndex: Int?
+    private weak var selectedMenuItem: NSMenuItem?
 
     public override init() {
         super.init()
@@ -17,9 +20,15 @@ public final class TypeFilterMenuPresenter: NSObject {
         onSelect: @escaping (PasteKind?) -> Void
     ) -> NSMenu {
         self.onSelect = onSelect
+        self.selectedItemIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind)
+        self.selectedMenuItem = nil
+
         let menu = NSMenu(title: "Filter by type")
         menu.autoenablesItems = false
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        menu.showsStateColumn = false
+        menu.delegate = self
+
+        let regularSymbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
 
         for (index, choice) in SearchWindowMetrics.filterTypeChoices.enumerated() {
             let title = choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All"
@@ -30,17 +39,79 @@ public final class TypeFilterMenuPresenter: NSObject {
             )
             item.target = self
             item.tag = index
-            item.state = (selectedKind == choice) ? .on : .off
-            if let image = NSImage(
+            item.state = .off
+
+            if selectedKind == choice {
+                self.selectedMenuItem = item
+                applySelectedAppearance(to: item, choice: choice, title: title, isHighlighted: false)
+            } else if let image = NSImage(
                 systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
                 accessibilityDescription: title
-            )?.withSymbolConfiguration(symbolConfig) {
+            )?.withSymbolConfiguration(regularSymbolConfig) {
                 image.isTemplate = true
                 item.image = image
             }
+
             menu.addItem(item)
         }
         return menu
+    }
+
+    private func applySelectedAppearance(
+        to item: NSMenuItem,
+        choice: PasteKind?,
+        title: String,
+        isHighlighted: Bool
+    ) {
+        let fontSize = NSFont.menuFont(ofSize: 0).pointSize
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let textColor: NSColor = isHighlighted ? .selectedMenuItemTextColor : .controlAccentColor
+        item.attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: font,
+                .foregroundColor: textColor,
+            ]
+        )
+
+        let baseConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        if isHighlighted {
+            if let image = NSImage(
+                systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
+                accessibilityDescription: title
+            )?.withSymbolConfiguration(baseConfig) {
+                image.isTemplate = true
+                item.image = image
+            }
+        } else {
+            let tintedConfig = baseConfig.applying(
+                NSImage.SymbolConfiguration(paletteColors: [.controlAccentColor])
+            )
+            if let image = NSImage(
+                systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
+                accessibilityDescription: title
+            )?.withSymbolConfiguration(tintedConfig) {
+                image.isTemplate = false
+                item.image = image
+            }
+        }
+    }
+
+    public func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        guard let selectedIndex = selectedItemIndex,
+              let selectedItem = selectedMenuItem,
+              SearchWindowMetrics.filterTypeChoices.indices.contains(selectedIndex)
+        else {
+            return
+        }
+        let choice = SearchWindowMetrics.filterTypeChoices[selectedIndex]
+        let title = choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All"
+        applySelectedAppearance(
+            to: selectedItem,
+            choice: choice,
+            title: title,
+            isHighlighted: item === selectedItem
+        )
     }
 
     /// Computes the `NSMenu.popUp(positioning:at:in:)` origin in `view`'s coordinate space so the
