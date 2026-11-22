@@ -108,8 +108,16 @@ public struct CardTapDetector: Equatable, Sendable {
 
         if let clickCount {
             if clickCount == 2 {
+                if let lastTime = lastTapTimestamp,
+                   timestamp >= lastTime,
+                   timestamp - lastTime <= doubleClickInterval
+                {
+                    reset()
+                    return .doubleTap
+                }
+                // First click did not land on this card (e.g. gap or another card).
                 reset()
-                return .doubleTap
+                return .select
             }
             if clickCount == 1 {
                 lastTapTimestamp = timestamp
