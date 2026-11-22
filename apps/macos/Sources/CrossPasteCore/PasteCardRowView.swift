@@ -1,154 +1,6 @@
 import AppKit
 import CrossPasteFFI
-import ObjectiveC.runtime
 import SwiftUI
-
-/// Lightweight per-contentView observer installed once on `window.contentView` to capture the
-/// authoritative AppKit `NSEvent.clickCount` on `leftMouseDown` without consuming or delaying
-/// any SwiftUI tap, drag, scroll, or context-menu gesture.
-@MainActor
-private final class WindowClickCountObserver: NSGestureRecognizer {
-    private static var associatedKey: UInt8 = 0
-
-    private var pendingClickCount: Int?
-
-    static func installIfNeeded(on window: NSWindow) -> WindowClickCountObserver? {
-        guard let contentView = window.contentView else { return nil }
-        if let existing = objc_getAssociatedObject(contentView, &associatedKey) as? WindowClickCountObserver {
-            return existing
-        }
-        let observer = WindowClickCountObserver(target: nil, action: nil)
-        observer.delaysPrimaryMouseButtonEvents = false
-        contentView.addGestureRecognizer(observer)
-        objc_setAssociatedObject(contentView, &associatedKey, observer, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        return observer
-    }
-
-    func consumeClickCount() -> Int? {
-        defer { pendingClickCount = nil }
-        return pendingClickCount
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        pendingClickCount = event.clickCount
-        state = .failed
-    }
-}
-
-@MainActor
-private final class WindowClickCountObserverRef {
-    weak var observer: WindowClickCountObserver?
-}
-
-private struct WindowClickCountAnchor: NSViewRepresentable {
-    final class AnchorView: NSView {
-        weak var observerRef: WindowClickCountObserverRef?
-
-        override func hitTest(_ point: NSPoint) -> NSView? {
-            nil
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else {
-                observerRef?.observer = nil
-                return
-            }
-            observerRef?.observer = WindowClickCountObserver.installIfNeeded(on: window)
-        }
-    }
-
-    let observerRef: WindowClickCountObserverRef
-
-    func makeNSView(context: Context) -> AnchorView {
-        let view = AnchorView()
-        view.observerRef = observerRef
-        return view
-    }
-
-    func updateNSView(_ nsView: AnchorView, context: Context) {
-        nsView.observerRef = observerRef
-        if let window = nsView.window, observerRef.observer == nil {
-            observerRef.observer = WindowClickCountObserver.installIfNeeded(on: window)
-        }
-    }
-}
-
-public enum CardTapOutcome: Equatable, Sendable {
-    case select
-    case doubleTap
-}
-
-/// Distinguishes immediate single-click selection from double-click paste without attaching
-/// competing SwiftUI `count: 2` and `count: 1` tap gestures (which delay single-click selection
-/// by `NSEvent.doubleClickInterval`).
-///
-/// When an AppKit mouse event `clickCount` is available, it is authoritative so two separate
-/// single clicks (`clickCount == 1`) never trigger a paste; spatial proximity and elapsed time are
-/// also enforced as a fallback when no AppKit event is present.
-public struct CardTapDetector: Equatable, Sendable {
-    public static let maxDoubleClickDistance: CGFloat = 5.0
-
-    private var lastTapTimestamp: TimeInterval?
-    private var lastTapLocation: CGPoint?
-
-    public init() {}
-
-    public mutating func registerTap(
-        at timestamp: TimeInterval,
-        location: CGPoint,
-        clickCount: Int? = nil,
-        doubleClickInterval: TimeInterval = NSEvent.doubleClickInterval,
-        allowDoubleTap: Bool = true
-    ) -> CardTapOutcome {
-        guard allowDoubleTap else {
-            reset()
-            return .select
-        }
-
-        if let clickCount {
-            if clickCount == 2 {
-                if let lastTime = lastTapTimestamp,
-                   timestamp >= lastTime,
-                   timestamp - lastTime <= doubleClickInterval
-                {
-                    reset()
-                    return .doubleTap
-                }
-                // First click did not land on this card (e.g. gap or another card).
-                reset()
-                return .select
-            }
-            if clickCount == 1 {
-                lastTapTimestamp = timestamp
-                lastTapLocation = location
-                return .select
-            }
-            // Triple-click or higher: do not re-trigger paste.
-            reset()
-            return .select
-        }
-
-        if let lastTime = lastTapTimestamp,
-           let lastLocation = lastTapLocation,
-           timestamp >= lastTime,
-           timestamp - lastTime <= doubleClickInterval,
-           hypot(location.x - lastLocation.x, location.y - lastLocation.y) <= Self.maxDoubleClickDistance
-        {
-            reset()
-            return .doubleTap
-        }
-
-        lastTapTimestamp = timestamp
-        lastTapLocation = location
-        return .select
-    }
-
-    public mutating func reset() {
-        lastTapTimestamp = nil
-        lastTapLocation = nil
-    }
-}
 
 /// Single-line AppKit text field for inline card title editing with automatic focus, select-all,
 /// Enter/focus-loss commit, and Escape cancellation, matching Kotlin `SidePasteTitleView.kt`.
@@ -278,8 +130,6 @@ public struct PasteCardRowView: View {
     @State private var videoThumbnail: NSImage?
     @State private var isAnimatedImage: Bool = false
     @State private var cachedMultiFileURLs: [URL] = []
-    @State private var tapDetector = CardTapDetector()
-    @State private var clickCountObserverRef = WindowClickCountObserverRef()
 
     public init(
         card: PasteCardViewModel,
@@ -347,21 +197,28 @@ public struct PasteCardRowView: View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
 
         ZStack(alignment: .bottomLeading) {
-            VStack(spacing: 0) {
-                titleHeader
-                contentArea
-                    .overlay {
-                        if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
-                            MultiFileDragOverlay(
-                                resolveFileURLs: { cachedMultiFileURLs },
-                                onSelect: onSelect,
-                                onDoubleTap: {
-                                    guard !isEditingTitle else { return }
-                                    onDoubleTap()
-                                }
-                            )
-                        }
+            ZStack {
+                CardInteractionOverlay(
+                    isSelected: isSelected,
+                    isEditingTitle: isEditingTitle,
+                    onSelect: onSelect,
+                    onDoubleTap: onDoubleTap,
+                    makeDraggingItems: { location in
+                        CardDragProvider.makeDraggingItems(
+                            for: card,
+                            cachedMultiFileURLs: cachedMultiFileURLs,
+                            loadDetailAsync: onLoadDetailForDragAsync,
+                            at: location
+                        )
                     }
+                )
+                .frame(width: metrics.cardSize, height: metrics.cardSize)
+
+                VStack(spacing: 0) {
+                    titleHeader
+                    contentArea
+                        .allowsHitTesting(false)
+                }
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -371,51 +228,19 @@ public struct PasteCardRowView: View {
                     isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
                     lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
                 )
+                .allowsHitTesting(false)
             )
             .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
 
             if showTop9 && index < 9 {
                 top9Badge
+                    .allowsHitTesting(false)
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
         .contentShape(shape)
         .onHover { hovering in
             isHovered = hovering
-        }
-        .background(
-            WindowClickCountAnchor(observerRef: clickCountObserverRef)
-        )
-        .gesture(
-            SpatialTapGesture(count: 1).onEnded { value in
-                let event = NSApp.currentEvent
-                let mouseClickCount: Int? = clickCountObserverRef.observer?.consumeClickCount()
-                    ?? ((event?.type == .leftMouseUp || event?.type == .leftMouseDown) ? event?.clickCount : nil)
-                let outcome = tapDetector.registerTap(
-                    at: ProcessInfo.processInfo.systemUptime,
-                    location: value.location,
-                    clickCount: mouseClickCount,
-                    doubleClickInterval: NSEvent.doubleClickInterval,
-                    allowDoubleTap: !isEditingTitle
-                )
-                onSelect()
-                if outcome == .doubleTap {
-                    onDoubleTap()
-                }
-            }
-        )
-        .onChange(of: isSelected) { _, selected in
-            if !selected {
-                tapDetector.reset()
-            }
-        }
-        .onChange(of: isEditingTitle) { _, editing in
-            if editing {
-                tapDetector.reset()
-            }
-        }
-        .onDrag {
-            CardDragProvider.makeItemProvider(for: card, loadDetailAsync: onLoadDetailForDragAsync)
         }
         .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
             guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
@@ -662,17 +487,19 @@ public struct PasteCardRowView: View {
                         .font(.system(size: 11, weight: .light))
                         .foregroundStyle(fg.opacity(0.85))
                         .lineLimit(1)
+                        .allowsHitTesting(false)
                 }
             }
 
             Spacer(minLength: 0)
 
             sourceOrTypeIcon(foreground: fg)
+                .allowsHitTesting(false)
         }
         .padding(.leading, 16)
         .padding(.trailing, 12)
         .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
-        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
+        .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb).allowsHitTesting(false))
     }
 
     private func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {

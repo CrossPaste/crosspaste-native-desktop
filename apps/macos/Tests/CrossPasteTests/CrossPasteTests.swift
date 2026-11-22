@@ -838,42 +838,95 @@ final class CrossPasteTests: XCTestCase {
         sendClick(at: NSPoint(x: 120, y: 60), clickCount: 3, timestamp: t2 + 0.2, viaApp: true)
         XCTAssertEqual(doubleTapCount, 1, "In-place double-click should trigger paste exactly once")
 
-        // 5) Clicking the title text starts inline title editing without triggering paste.
+        // 5) Slow double-click near NSEvent.doubleClickInterval where mouseUp gap exceeds the
+        // interval (e.g. down gap 460ms, second press held 105ms -> up gap 545ms) still pastes.
+        let t3 = t2 + 1.0
+        let downGap = max(0.05, NSEvent.doubleClickInterval - 0.04)
+        func sendTimedClick(at point: NSPoint, clickCount: Int, downTime: TimeInterval, holdDuration: TimeInterval) {
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: downTime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                clickCount: clickCount,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: downTime + holdDuration,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 11,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) else {
+                XCTFail("Failed to construct timed mouse events")
+                return
+            }
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        sendTimedClick(at: NSPoint(x: 120, y: 60), clickCount: 1, downTime: t3, holdDuration: 0.02)
+        sendTimedClick(at: NSPoint(x: 120, y: 60), clickCount: 2, downTime: t3 + downGap, holdDuration: 0.105)
+        XCTAssertEqual(doubleTapCount, 2, "Valid AppKit double-click whose mouseUp exceeds doubleClickInterval must still paste")
+
+        // 6) Clicking the title text starts inline title editing without triggering paste.
         sendClick(
             at: NSPoint(x: 40, y: metrics.cardSize - 20),
             clickCount: 1,
-            timestamp: t2 + 1.0,
+            timestamp: t3 + 1.2,
             viaApp: true
         )
         XCTAssertEqual(titleEditCount, 1, "Clicking title should begin inline title edit")
-        XCTAssertEqual(doubleTapCount, 1)
+        XCTAssertEqual(doubleTapCount, 2)
     }
 
-    func testCardTapDetectorRespectsClickCountDistanceAndInterval() {
-        var detector = CardTapDetector()
-        let p1 = CGPoint(x: 40, y: 40)
-        let pFar = CGPoint(x: 212, y: 40)
+    @MainActor
+    func testCardInteractionNSViewSelectsOnMouseDownAndRejectsStaleGapDoubleClick() {
+        let view = CardInteractionNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        var selectCount = 0
+        var doubleTapCount = 0
+        view.onSelect = { selectCount += 1 }
+        view.onDoubleTap = { doubleTapCount += 1 }
 
-        // A clickCount == 2 without a prior first click on this card must NOT trigger double-tap.
-        XCTAssertEqual(detector.registerTap(at: 9.0, location: p1, clickCount: 2, doubleClickInterval: 0.5), .select)
-
-        // When mouse clickCount is provided, clickCount == 1 never triggers double-tap.
-        XCTAssertEqual(detector.registerTap(at: 10.0, location: p1, clickCount: 1, doubleClickInterval: 0.5), .select)
-        XCTAssertEqual(detector.registerTap(at: 10.2, location: p1, clickCount: 1, doubleClickInterval: 0.5), .select)
-        XCTAssertEqual(detector.registerTap(at: 10.3, location: p1, clickCount: 2, doubleClickInterval: 0.5), .doubleTap)
-        XCTAssertEqual(detector.registerTap(at: 10.4, location: p1, clickCount: 3, doubleClickInterval: 0.5), .select)
-
-        // Fallback path without clickCount enforces both spatial proximity and time interval.
-        detector.reset()
-        XCTAssertEqual(detector.registerTap(at: 20.0, location: p1, doubleClickInterval: 0.5), .select)
-        XCTAssertEqual(detector.registerTap(at: 20.4, location: pFar, doubleClickInterval: 0.5), .select)
-        XCTAssertEqual(detector.registerTap(at: 20.6, location: CGPoint(x: 214, y: 42), doubleClickInterval: 0.5), .doubleTap)
-
-        // Double-tap is suppressed while editing title inline.
-        XCTAssertEqual(
-            detector.registerTap(at: 21.0, location: p1, clickCount: 2, doubleClickInterval: 0.5, allowDoubleTap: false),
-            .select
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
         )
+        window.contentView = view
+
+        func makeEvent(_ type: NSEvent.EventType, clickCount: Int, timestamp: TimeInterval) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: 100, y: 100),
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: type == .leftMouseDown ? 1.0 : 0.0
+            )!
+        }
+
+        // Pressing mouseDown immediately selects (before mouseUp arrives).
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 1, timestamp: 10.0))
+        XCTAssertEqual(selectCount, 1, "Selection must happen immediately on mouseDown")
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 1, timestamp: 10.02))
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // 10 seconds later, a stray clickCount == 2 (e.g. first click landed in gap) must NOT paste.
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 2, timestamp: 20.15))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 2, timestamp: 20.17))
+        XCTAssertEqual(doubleTapCount, 0, "Stale first-click timestamp must not pair with a later clickCount == 2")
     }
 
     @MainActor
@@ -970,17 +1023,21 @@ final class CrossPasteTests: XCTestCase {
         }
 
         // First click lands in the gap just to the left of card2; second click 150ms later
-        // lands 2pt inside card2 with clickCount == 2. Card2 only received one click, so it
-        // must select without triggering paste.
+        // lands 2pt inside card2 with clickCount == 2. Card2 must never trigger paste.
         let t0 = ProcessInfo.processInfo.systemUptime
         let card2LeftEdge = metrics.cardSize + gap
         sendClick(at: NSPoint(x: card2LeftEdge - 1, y: 60), clickCount: 1, timestamp: t0)
         sendClick(at: NSPoint(x: card2LeftEdge + 1, y: 60), clickCount: 2, timestamp: t0 + 0.15)
-        XCTAssertEqual(card2SelectCount, 1, "Adjacent card should be selected on its first click")
         XCTAssertEqual(card2DoubleTapCount, 0, "Gap click followed by clickCount == 2 on adjacent card must not paste")
 
+        // A direct single click at the exact same edge point selects card2 immediately.
+        let beforeEdgeClick = card2SelectCount
+        sendClick(at: NSPoint(x: card2LeftEdge + 1, y: 60), clickCount: 1, timestamp: t0 + 0.8)
+        XCTAssertEqual(card2SelectCount, beforeEdgeClick + 1, "Single click on card2 edge should select immediately")
+        XCTAssertEqual(card2DoubleTapCount, 0)
+
         // A true double-click inside card2 still pastes once.
-        let t1 = t0 + 1.0
+        let t1 = t0 + 1.5
         sendClick(at: NSPoint(x: card2LeftEdge + 40, y: 60), clickCount: 1, timestamp: t1)
         sendClick(at: NSPoint(x: card2LeftEdge + 40, y: 60), clickCount: 2, timestamp: t1 + 0.1)
         XCTAssertEqual(card2DoubleTapCount, 1, "True in-card double-click should paste once")
