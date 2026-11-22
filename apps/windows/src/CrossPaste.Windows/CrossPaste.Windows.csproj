@@ -6,6 +6,7 @@
     <WindowsSdkPackageVersion>10.0.22621.38</WindowsSdkPackageVersion>
     <RootNamespace>CrossPaste.Windows</RootNamespace>
     <AssemblyName>CrossPaste.Windows</AssemblyName>
+    <ApplicationIcon>..\..\..\..\assets\icons\app\crosspaste.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
@@ -29,6 +30,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="..\..\..\..\assets\icons\app\crosspaste.ico" Link="Assets\Icons\crosspaste.ico" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\..\..\assets\icons\custom\*.svg" Link="Assets\Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\..\..\assets\icons\material\LICENSE" Link="Assets\Icons\LICENSE-material-symbols.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

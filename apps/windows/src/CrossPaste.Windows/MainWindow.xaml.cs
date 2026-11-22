@@ -132,6 +132,10 @@ public sealed partial class MainWindow : Window
     {
         var windowId = Win32InteropWindowId(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
+        if (Win32Interop.ResolveTrayIconPath() is { } iconPath)
+        {
+            appWindow.SetIcon(iconPath);
+        }
         var dpi = Win32Interop.GetDpiForWindow(_hwnd);
         var scale = dpi > 0 ? dpi / 96.0 : 1.0;
         appWindow.Resize(new SizeInt32(

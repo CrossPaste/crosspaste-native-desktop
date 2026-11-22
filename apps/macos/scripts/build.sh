@@ -22,6 +22,7 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+cp "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac_tray.png" "${APP_BUNDLE}/Contents/Resources/crosspaste_mac_tray.png"
 cp "${MACOS_DIR}/../../assets/icons/material/LICENSE" "${APP_BUNDLE}/Contents/Resources/LICENSE-material-symbols.txt"
 
 # Prefer a real local signing identity (stable Designated Requirement) so macOS Keychain

@@ -3860,4 +3860,38 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertTrue(cachedAgain === first)
         XCTAssertEqual(cache.decodeCount, decodeCountBefore)
     }
+
+    func testTrayIconLoaderLoadsTemplateMenuBarIcon() throws {
+        let icon = try XCTUnwrap(TrayIconLoader.loadMenuBarIcon())
+        XCTAssertTrue(icon.isTemplate, "macOS menu bar tray icon must be a template image")
+        XCTAssertEqual(icon.size, TrayIconLoader.iconPointSize)
+        XCTAssertEqual(icon.accessibilityDescription, "CrossPaste")
+    }
+
+    func testStatusBarClickRouterPrimaryTogglesPanelAndSecondaryOpensMenu() {
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: .leftMouseUp, modifierFlags: []),
+            .togglePanel
+        )
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: .leftMouseDown, modifierFlags: []),
+            .togglePanel
+        )
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: nil, modifierFlags: []),
+            .togglePanel
+        )
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: .rightMouseUp, modifierFlags: []),
+            .showMenu
+        )
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: .rightMouseDown, modifierFlags: []),
+            .showMenu
+        )
+        XCTAssertEqual(
+            StatusBarClickRouter.action(for: .leftMouseUp, modifierFlags: [.control]),
+            .showMenu
+        )
+    }
 }
