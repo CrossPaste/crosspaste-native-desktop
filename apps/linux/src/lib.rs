@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod history_store;
+pub mod icons;
 pub mod launch;
 pub mod lifecycle;
 pub mod mailbox;

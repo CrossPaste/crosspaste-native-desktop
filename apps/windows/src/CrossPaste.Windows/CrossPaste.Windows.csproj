@@ -27,4 +27,8 @@
   <ItemGroup>
     <ProjectReference Include="..\CrossPaste.Core\CrossPaste.Core.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="..\..\..\..\assets\icons\custom\*.svg" Link="Assets\Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

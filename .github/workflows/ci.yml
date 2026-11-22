@@ -21,6 +21,11 @@ jobs:
       - name: Install the mingw-w64 C compiler for the Windows cross lint
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
       - uses: Swatinem/rust-cache@v2
+      - name: Verify shared icon assets and generated catalogs
+        run: |
+          python3 tools/icon-gen/sync_material.py --verify
+          python3 tools/icon-gen/generate.py --check
+          python3 -m unittest discover -s tools/icon-gen
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # macOS has no C toolchain that runs here, so the whole graph cannot be linted for it.
