@@ -2959,4 +2959,246 @@ final class CrossPasteTests: XCTestCase {
 
         XCTAssertEqual(store.focusedZone, .pasteList)
     }
+
+    func testHorizontalScrollbarMetricsCalculatesThumbWidthOffsetAndReverseMapping() {
+        let nonScrollable = HorizontalScrollbarMetrics(
+            contentOffsetX: 0,
+            viewportWidth: 1000,
+            contentWidth: 900,
+            trackWidth: 992
+        )
+        XCTAssertFalse(nonScrollable.isScrollable)
+        XCTAssertEqual(nonScrollable.thumbWidth, 0)
+        XCTAssertEqual(nonScrollable.thumbOffsetX, 0)
+
+        let atStart = HorizontalScrollbarMetrics(
+            contentOffsetX: 0,
+            viewportWidth: 500,
+            contentWidth: 2000,
+            trackWidth: 1000
+        )
+        XCTAssertTrue(atStart.isScrollable)
+        XCTAssertEqual(atStart.maxScrollOffset, 1500, accuracy: 0.01)
+        XCTAssertEqual(atStart.thumbWidth, 250, accuracy: 0.01)
+        XCTAssertEqual(atStart.thumbOffsetX, 0, accuracy: 0.01)
+
+        let atMid = HorizontalScrollbarMetrics(
+            contentOffsetX: 750,
+            viewportWidth: 500,
+            contentWidth: 2000,
+            trackWidth: 1000
+        )
+        XCTAssertEqual(atMid.thumbOffsetX, 375, accuracy: 0.01)
+
+        let atEnd = HorizontalScrollbarMetrics(
+            contentOffsetX: 1500,
+            viewportWidth: 500,
+            contentWidth: 2000,
+            trackWidth: 1000
+        )
+        XCTAssertEqual(atEnd.thumbOffsetX, 750, accuracy: 0.01)
+
+        // Very long content clamps thumb to minThumbWidth (16pt).
+        let clampedThumb = HorizontalScrollbarMetrics(
+            contentOffsetX: 0,
+            viewportWidth: 100,
+            contentWidth: 100_000,
+            trackWidth: 1000
+        )
+        XCTAssertEqual(clampedThumb.thumbWidth, HorizontalScrollbarMetrics.minThumbWidth, accuracy: 0.01)
+
+        // Reverse mapping from thumb position back to content offset.
+        XCTAssertEqual(
+            HorizontalScrollbarMetrics.contentOffsetX(
+                forThumbOffsetX: 375,
+                thumbWidth: 250,
+                trackWidth: 1000,
+                maxScrollOffset: 1500
+            ),
+            750,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            HorizontalScrollbarMetrics.contentOffsetX(
+                forThumbOffsetX: -50,
+                thumbWidth: 250,
+                trackWidth: 1000,
+                maxScrollOffset: 1500
+            ),
+            0,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            HorizontalScrollbarMetrics.contentOffsetX(
+                forThumbOffsetX: 9999,
+                thumbWidth: 250,
+                trackWidth: 1000,
+                maxScrollOffset: 1500
+            ),
+            1500,
+            accuracy: 0.01
+        )
+    }
+
+    @MainActor
+    func testHorizontalScrollControllerStaysHiddenAtRestRevealsOnScrollAndAutoHides() async throws {
+        let controller = HorizontalScrollController(hideDelayNanoseconds: 60_000_000)
+
+        // Initial layout metrics must not flash the scrollbar when resting at x = 0.
+        controller.updateMetrics(contentOffsetX: 0, viewportWidth: 1000, contentWidth: 3000)
+        XCTAssertTrue(controller.isScrollable)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Scrolling reveals the scrollbar and schedules auto-hide.
+        controller.updateMetrics(contentOffsetX: 120, viewportWidth: 1000, contentWidth: 3000)
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Hover keeps it visible until pointer leaves, then auto-hides.
+        controller.setHovered(true)
+        XCTAssertTrue(controller.isScrollbarVisible)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        controller.setHovered(false)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Non-scrollable content always hides the scrollbar immediately.
+        controller.setHovered(true)
+        XCTAssertTrue(controller.isScrollbarVisible)
+        controller.updateMetrics(contentOffsetX: 0, viewportWidth: 1000, contentWidth: 800)
+        XCTAssertFalse(controller.isScrollable)
+        XCTAssertFalse(controller.isScrollbarVisible)
+    }
+
+    @MainActor
+    func testHorizontalScrollControllerFilterRecoveryReattachAndAccessibilitySteps() async throws {
+        func makeScrollView(viewportWidth: CGFloat, contentWidth: CGFloat) -> NSScrollView {
+            let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: viewportWidth, height: 268))
+            let doc = NSView(frame: NSRect(x: 0, y: 0, width: contentWidth, height: 268))
+            sv.documentView = doc
+            sv.layoutSubtreeIfNeeded()
+            return sv
+        }
+
+        let controller = HorizontalScrollController(hideDelayNanoseconds: 60_000_000)
+        let firstSV = makeScrollView(viewportWidth: 500, contentWidth: 2000)
+        controller.attach(scrollView: firstSV)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Scroll away from start -> reveals scrollbar.
+        controller.scrollTo(offsetX: 900)
+        XCTAssertEqual(controller.contentOffsetX, 900, accuracy: 0.5)
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        // Simulate filter yielding empty results (unmounting scroll view) and clearing filter
+        // (attaching a fresh NSScrollView starting at x = 0): scrollbar must stay hidden.
+        controller.resetVisibility()
+        let secondSV = makeScrollView(viewportWidth: 500, contentWidth: 2000)
+        controller.attach(scrollView: secondSV)
+        XCTAssertEqual(controller.contentOffsetX, 0, accuracy: 0.5)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Accessibility increment/decrement steps scroll the attached NSScrollView.
+        controller.scrollByAccessibilityStep(increment: true)
+        XCTAssertEqual(controller.contentOffsetX, 400, accuracy: 0.5)
+        XCTAssertEqual(secondSV.contentView.bounds.origin.x, 400, accuracy: 0.5)
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        controller.scrollByAccessibilityStep(increment: false)
+        XCTAssertEqual(controller.contentOffsetX, 0, accuracy: 0.5)
+        XCTAssertEqual(secondSV.contentView.bounds.origin.x, 0, accuracy: 0.5)
+
+        // Verify observer defers initial metric publishing off the synchronous attach/update turn.
+        let deferredController = HorizontalScrollController(hideDelayNanoseconds: 60_000_000)
+        let thirdSV = makeScrollView(viewportWidth: 600, contentWidth: 2400)
+        let observerView = HorizontalScrollObserver.ObserverNSView()
+        let coordinator = HorizontalScrollObserver.Coordinator(controller: deferredController)
+        observerView.onAttach = { [weak coordinator] view in
+            coordinator?.attachIfNeeded(from: view)
+        }
+        thirdSV.documentView?.addSubview(observerView)
+        // Must still be 0 synchronously right after addSubview/attachIfNeeded.
+        XCTAssertEqual(deferredController.viewportWidth, 0)
+        XCTAssertEqual(deferredController.contentWidth, 0)
+
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(deferredController.viewportWidth, 600, accuracy: 0.5)
+        XCTAssertEqual(deferredController.contentWidth, 2400, accuracy: 0.5)
+        XCTAssertFalse(deferredController.isScrollbarVisible)
+    }
+
+    @MainActor
+    func testPasteCardRowViewRendersRoundedCornersAndSquareBounds() throws {
+        _ = NSApplication.shared
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        XCTAssertEqual(metrics.cardSize, 252)
+
+        var card = makeCard(id: 1, preview: "#FF0000")
+        card.kind = .color
+        card.colorArgb = Int32(bitPattern: 0xFFFF_0000)
+        card.title = "Color"
+
+        let view = PasteCardRowView(
+            card: card,
+            index: 0,
+            metrics: metrics,
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "1m ago",
+            tags: [],
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+
+        let size = NSSize(width: metrics.cardSize, height: metrics.cardSize)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -2000, y: -2000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(hosting.fittingSize.width, metrics.cardSize, accuracy: 0.5)
+        XCTAssertEqual(hosting.fittingSize.height, metrics.cardSize, accuracy: 0.5)
+
+        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            XCTFail("Failed to allocate bitmap image rep")
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+        let maxX = rep.pixelsWide - 1
+        let maxY = rep.pixelsHigh - 1
+        // All four outer corner pixels must be transparent (clipped by the 10pt corner radius),
+        // while the interior remains opaque.
+        let topLeftAlpha: CGFloat = rep.colorAt(x: 0, y: 0)?.alphaComponent ?? 1.0
+        let topRightAlpha: CGFloat = rep.colorAt(x: maxX, y: 0)?.alphaComponent ?? 1.0
+        let bottomLeftAlpha: CGFloat = rep.colorAt(x: 0, y: maxY)?.alphaComponent ?? 1.0
+        let bottomRightAlpha: CGFloat = rep.colorAt(x: maxX, y: maxY)?.alphaComponent ?? 1.0
+        let cornerAlphas: [CGFloat] = [topLeftAlpha, topRightAlpha, bottomLeftAlpha, bottomRightAlpha]
+        for (idx, alpha) in cornerAlphas.enumerated() {
+            XCTAssertLessThan(alpha, 0.25, "Corner \(idx) should be clipped transparent, got alpha \(alpha)")
+        }
+
+        let centerAlpha: CGFloat = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0.0
+        XCTAssertGreaterThan(centerAlpha, 0.9)
+    }
 }
