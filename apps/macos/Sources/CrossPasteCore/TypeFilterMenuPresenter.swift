@@ -39,7 +39,9 @@ public final class TypeFilterMenuPresenter: NSObject, NSMenuDelegate {
             )
             item.target = self
             item.tag = index
-            item.state = .off
+            // Keep `.on` on the active filter for AppKit accessibility (`AXMenuItemMarkChar`)
+            // while `showsStateColumn = false` keeps the visual checkmark gutter hidden.
+            item.state = (selectedKind == choice) ? .on : .off
 
             if selectedKind == choice {
                 self.selectedMenuItem = item

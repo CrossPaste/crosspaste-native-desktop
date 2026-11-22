@@ -2809,12 +2809,14 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(menu.items.count, SearchWindowMetrics.filterTypeChoices.count)
         XCTAssertEqual(menu.items.first?.title, "All")
         XCTAssertFalse(menu.showsStateColumn)
-        XCTAssertTrue(menu.items.allSatisfy { $0.state == .off })
+        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
+        let checkedIndices = menu.items.enumerated().compactMap { $0.element.state == .on ? $0.offset : nil }
+        XCTAssertEqual(checkedIndices, [imageIndex])
         XCTAssertTrue(menu.items.allSatisfy { $0.image != nil })
 
-        // Selected item uses semibold accent-colored text & tinted icon (no checkmark),
-        // and flips to selectedMenuItemTextColor + template icon when highlighted.
-        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
+        // Selected item keeps `.on` state for accessibility while hiding the checkmark column,
+        // uses semibold accent-colored text & tinted icon, and flips to selectedMenuItemTextColor
+        // + template icon when highlighted.
         let selectedItem = menu.items[imageIndex]
         let normalAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
         XCTAssertEqual(normalAttrs?[.foregroundColor] as? NSColor, .controlAccentColor)
