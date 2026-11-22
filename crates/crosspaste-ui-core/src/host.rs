@@ -517,6 +517,13 @@ impl AppHost {
         Ok(())
     }
 
+    /// Updates a tag's ARGB color swatch.
+    pub fn update_tag_color(&self, tag_id: i64, color: i64) -> Result<(), UiError> {
+        let (_, tag_dao) = self.daos()?;
+        tag_dao.update_paste_tag_color(tag_id, color)?;
+        Ok(())
+    }
+
     /// Deletes a tag and unlinks it from all pastes.
     pub fn delete_tag(&self, tag_id: i64) -> Result<(), UiError> {
         let (_, tag_dao) = self.daos()?;

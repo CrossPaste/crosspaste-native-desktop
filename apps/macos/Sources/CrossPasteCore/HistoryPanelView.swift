@@ -174,6 +174,212 @@ private struct EditableTagChipView: View {
     }
 }
 
+/// Native macOS context menu overlay for tag chips that only intercepts right-click / Ctrl+click,
+/// matching Kotlin `DesktopPasteTagMenuService` (Rename, horizontal 8-swatch color palette,
+/// separator, Delete) while leaving left-click, double-click, and long-press drag untouched.
+private struct TagContextMenuOverlay: NSViewRepresentable {
+    let selectedColor: Int64
+    let onRename: () -> Void
+    let onSelectColor: (Int64) -> Void
+    let onDelete: () -> Void
+
+    func makeNSView(context: Context) -> TagContextMenuNSView {
+        let view = TagContextMenuNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: TagContextMenuNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: TagContextMenuNSView) {
+        view.selectedColor = selectedColor
+        view.onRename = onRename
+        view.onSelectColor = onSelectColor
+        view.onDelete = onDelete
+    }
+}
+
+private final class TagContextMenuTarget: NSObject {
+    let onRename: () -> Void
+    let onSelectColor: (Int64) -> Void
+    let onDelete: () -> Void
+
+    init(
+        onRename: @escaping () -> Void,
+        onSelectColor: @escaping (Int64) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.onRename = onRename
+        self.onSelectColor = onSelectColor
+        self.onDelete = onDelete
+    }
+
+    @objc func handleRename(_ sender: Any?) {
+        onRename()
+    }
+
+    @objc func handleDelete(_ sender: Any?) {
+        onDelete()
+    }
+}
+
+private final class TagColorSwatchButton: NSControl {
+    let colorValue: Int64
+    let isSwatchSelected: Bool
+    private let onSelect: (Int64) -> Void
+    private var isHovered = false
+    private var trackingAreaRef: NSTrackingArea?
+
+    init(colorValue: Int64, isSelected: Bool, onSelect: @escaping (Int64) -> Void) {
+        self.colorValue = colorValue
+        self.isSwatchSelected = isSelected
+        self.onSelect = onSelect
+        super.init(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSelect(colorValue)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let components = ColorFormatting.components(fromArgb: Int32(truncatingIfNeeded: colorValue))
+        let fillColor = NSColor(
+            srgbRed: components.red,
+            green: components.green,
+            blue: components.blue,
+            alpha: components.alpha
+        )
+
+        if isSwatchSelected || isHovered {
+            let ringRect = bounds.insetBy(dx: 1, dy: 1)
+            let ringPath = NSBezierPath(ovalIn: ringRect)
+            ringPath.lineWidth = isSwatchSelected ? 1.8 : 1.2
+            let ringColor = isSwatchSelected
+                ? NSColor.labelColor
+                : NSColor.labelColor.withAlphaComponent(0.45)
+            ringColor.setStroke()
+            ringPath.stroke()
+        }
+
+        let dotRect = bounds.insetBy(dx: 3, dy: 3)
+        let dotPath = NSBezierPath(ovalIn: dotRect)
+        fillColor.setFill()
+        dotPath.fill()
+    }
+}
+
+private final class TagContextMenuNSView: NSView {
+    var selectedColor: Int64 = 0
+    var onRename: () -> Void = {}
+    var onSelectColor: (Int64) -> Void = { _ in }
+    var onDelete: () -> Void = {}
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        let isContextClick = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return isContextClick ? super.hitTest(point) : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        let target = TagContextMenuTarget(
+            onRename: onRename,
+            onSelectColor: onSelectColor,
+            onDelete: onDelete
+        )
+
+        let renameItem = NSMenuItem(
+            title: "Rename Tag",
+            action: #selector(TagContextMenuTarget.handleRename(_:)),
+            keyEquivalent: ""
+        )
+        renameItem.target = target
+        renameItem.representedObject = target
+        menu.addItem(renameItem)
+
+        let paletteItem = NSMenuItem()
+        paletteItem.view = makeColorPaletteView(menu: menu, target: target)
+        menu.addItem(paletteItem)
+
+        menu.addItem(.separator())
+
+        let deleteItem = NSMenuItem(
+            title: "Delete Tag",
+            action: #selector(TagContextMenuTarget.handleDelete(_:)),
+            keyEquivalent: ""
+        )
+        deleteItem.target = target
+        deleteItem.representedObject = target
+        menu.addItem(deleteItem)
+
+        return menu
+    }
+
+    private func makeColorPaletteView(menu: NSMenu, target: TagContextMenuTarget) -> NSView {
+        let colors = SearchWindowMetrics.defaultTagColors
+        let swatchSize: CGFloat = 22
+        let spacing: CGFloat = 8
+        let horizontalPadding: CGFloat = 14
+        let verticalPadding: CGFloat = 6
+
+        let width = horizontalPadding * 2
+            + CGFloat(colors.count) * swatchSize
+            + CGFloat(max(0, colors.count - 1)) * spacing
+        let height = swatchSize + verticalPadding * 2
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+
+        for (index, colorVal) in colors.enumerated() {
+            let x = horizontalPadding + CGFloat(index) * (swatchSize + spacing)
+            let swatch = TagColorSwatchButton(
+                colorValue: colorVal,
+                isSelected: colorVal == selectedColor
+            ) { [weak menu] chosen in
+                target.onSelectColor(chosen)
+                menu?.cancelTracking()
+            }
+            swatch.frame = NSRect(x: x, y: verticalPadding, width: swatchSize, height: swatchSize)
+            container.addSubview(swatch)
+        }
+
+        return container
+    }
+}
+
 private struct TagChipFramePreferenceKey: PreferenceKey {
     static var defaultValue: [Int64: CGRect] = [:]
     static func reduce(value: inout [Int64: CGRect], nextValue: () -> [Int64: CGRect]) {
@@ -665,13 +871,19 @@ public struct HistoryPanelView: View {
             store.focusZone(.pasteList)
         }
         .highPriorityGesture(reorderGesture)
-        .contextMenu {
-            Button("Rename Tag") {
-                store.startEditingTag(tag.id)
-            }
-            Button("Delete Tag", role: .destructive) {
-                store.deleteTag(tagId: tag.id)
-            }
+        .overlay {
+            TagContextMenuOverlay(
+                selectedColor: tag.color,
+                onRename: {
+                    store.startEditingTag(tag.id)
+                },
+                onSelectColor: { color in
+                    store.updateTagColor(tagId: tag.id, color: color)
+                },
+                onDelete: {
+                    store.deleteTag(tagId: tag.id)
+                }
+            )
         }
     }
 

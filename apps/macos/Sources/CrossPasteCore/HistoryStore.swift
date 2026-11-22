@@ -753,6 +753,40 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
+    public func updateTagColor(tagId: Int64, color: Int64) {
+        guard isSubscribed, let host else { return }
+        let epoch = subscriptionEpoch
+        tagListVersion &+= 1
+        let version = tagListVersion
+        tagQueue.async { [weak self] in
+            do {
+                try host.updateTagColor(tagId: tagId, color: color)
+                let fetched = try host.listTags()
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          version >= self.lastAppliedTagVersion
+                    else {
+                        return
+                    }
+                    self.lastAppliedTagVersion = version
+                    self.applyTags(fetched)
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = AppLifecycleController.describe(error)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                    self.bannerMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
     public func deleteTag(tagId: Int64) {
         guard isSubscribed, let host else { return }
         let epoch = subscriptionEpoch

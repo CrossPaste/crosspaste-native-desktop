@@ -220,6 +220,15 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         }
     }
 
+    func updateTagColor(tagId: Int64, color: Int64) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let idx = tagsValue.firstIndex(where: { $0.id == tagId }) {
+            let old = tagsValue[idx]
+            tagsValue[idx] = PasteTagViewModel(id: old.id, name: old.name, color: color, sortOrder: old.sortOrder)
+        }
+    }
+
     func deleteTag(tagId: Int64) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -4450,5 +4459,22 @@ final class CrossPasteTests: XCTestCase {
 
         XCTAssertNil(store.editingTagId)
         XCTAssertTrue(store.tags.isEmpty, "Explicit Enter on blank rename should delete the tag")
+    }
+
+    @MainActor
+    func testUpdateTagColorUpdatesTagSwatchInStore() async throws {
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 5, name: "review", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+
+        let store = HistoryStore(pageSize: 10)
+        store.activateSubscription(host: host)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.tags.first?.color, 0xFFFF_9500)
+        store.updateTagColor(tagId: 5, color: 0xFF00_7AFF)
+        try await Task.sleep(for: .milliseconds(40))
+
+        XCTAssertEqual(store.tags.first?.color, 0xFF00_7AFF)
     }
 }
