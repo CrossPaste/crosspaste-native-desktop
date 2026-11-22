@@ -2799,144 +2799,181 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
-    func testTypeFilterMenuPresenterBuildsNativeMenuAndAlignsRightEdgeWithSearchField() {
-        let presenter = TypeFilterMenuPresenter()
-        var picked: PasteKind??
-        let menu = presenter.buildMenu(selectedKind: .image) { kind in
-            picked = .some(kind)
-        }
-
-        XCTAssertEqual(menu.items.count, SearchWindowMetrics.filterTypeChoices.count)
-        XCTAssertEqual(menu.items.first?.title, "All")
-        XCTAssertFalse(menu.showsStateColumn)
-        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
-        let checkedIndices = menu.items.enumerated().compactMap { $0.element.state == .on ? $0.offset : nil }
-        XCTAssertEqual(checkedIndices, [imageIndex])
-        XCTAssertTrue(menu.items.allSatisfy { $0.image != nil })
-
-        // Selected item keeps `.on` state for accessibility while hiding the checkmark column,
-        // uses semibold accent-colored text & tinted icon, and flips to selectedMenuItemTextColor
-        // + template icon when highlighted.
-        let selectedItem = menu.items[imageIndex]
-        let normalAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
-        XCTAssertEqual(normalAttrs?[.foregroundColor] as? NSColor, .controlAccentColor)
-        XCTAssertEqual(selectedItem.image?.isTemplate, false)
-        XCTAssertNil(menu.items[0].attributedTitle)
-
-        presenter.menu(menu, willHighlight: selectedItem)
-        let highlightedAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
-        XCTAssertEqual(highlightedAttrs?[.foregroundColor] as? NSColor, .selectedMenuItemTextColor)
-        XCTAssertEqual(selectedItem.image?.isTemplate, true)
-
-        presenter.menu(menu, willHighlight: menu.items[0])
-        let unhighlightedAttrs = selectedItem.attributedTitle?.attributes(at: 0, effectiveRange: nil)
-        XCTAssertEqual(unhighlightedAttrs?[.foregroundColor] as? NSColor, .controlAccentColor)
-        XCTAssertEqual(selectedItem.image?.isTemplate, false)
-
-        // Invoking an item delivers the corresponding PasteKind.
-        let urlIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .url)!
-        menu.performActionForItem(at: urlIndex)
-        XCTAssertEqual(picked, .some(.url))
-
-        // Right edge of menu must align with searchFieldFrame.maxX for both flipped and non-flipped views.
+    func testTypeFilterMenuPresenterAlignsRightEdgeClampsScreenAndRendersOpaque() {
         let searchFrame = CGRect(x: 300, y: 12, width: 600, height: 40)
-        let menuSize = NSSize(width: 120, height: 180)
+        let parentFrame = NSRect(x: 0, y: 0, width: 1200, height: 332)
+        let screenFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let menuSize = TypeFilterMenuPresenter.menuSize()
 
-        final class FlippedView: NSView {
-            override var isFlipped: Bool { true }
-        }
-        let flippedView = FlippedView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
-        let flippedLoc = TypeFilterMenuPresenter.popUpLocation(
+        let frame = TypeFilterMenuPresenter.panelFrame(
             searchFieldFrame: searchFrame,
-            menuSize: menuSize,
-            in: flippedView
+            parentPanelFrame: parentFrame,
+            screenFrame: screenFrame,
+            menuSize: menuSize
         )
-        XCTAssertEqual(flippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
-        XCTAssertEqual(flippedLoc.y, searchFrame.maxY + 4, accuracy: 0.01)
+        XCTAssertEqual(frame.maxX, parentFrame.minX + searchFrame.maxX, accuracy: 0.01)
+        XCTAssertEqual(frame.maxY, parentFrame.maxY - (searchFrame.maxY + 4), accuracy: 0.01)
+        XCTAssertEqual(frame.size.width, menuSize.width, accuracy: 0.01)
+        XCTAssertEqual(frame.size.height, menuSize.height, accuracy: 0.01)
 
-        let nonFlippedView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
-        let nonFlippedLoc = TypeFilterMenuPresenter.popUpLocation(
+        // When the search window is at minimum height (250pt), the menu flips above the search
+        // field instead of overlapping the search field or its type-filter trigger button.
+        let shortParent = NSRect(x: 0, y: 0, width: 1200, height: 250)
+        let flipped = TypeFilterMenuPresenter.panelFrame(
             searchFieldFrame: searchFrame,
-            menuSize: menuSize,
-            in: nonFlippedView
+            parentPanelFrame: shortParent,
+            screenFrame: screenFrame,
+            menuSize: menuSize
         )
-        XCTAssertEqual(nonFlippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
-        XCTAssertEqual(nonFlippedLoc.y, 332 - (searchFrame.maxY + 4), accuracy: 0.01)
-
-        // When positioned on a non-zero item (e.g. Image at index 5), the vertical origin shifts
-        // downward so the menu's top edge stays below the search field instead of shifting upward.
-        let shiftedFlippedLoc = TypeFilterMenuPresenter.popUpLocation(
-            searchFieldFrame: searchFrame,
-            menuSize: menuSize,
-            in: flippedView,
-            positionedItemIndex: imageIndex,
-            itemCount: SearchWindowMetrics.filterTypeChoices.count
+        let searchFieldScreenRect = NSRect(
+            x: shortParent.minX + searchFrame.minX,
+            y: shortParent.maxY - searchFrame.maxY,
+            width: searchFrame.width,
+            height: searchFrame.height
         )
-        XCTAssertEqual(shiftedFlippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
-        XCTAssertGreaterThan(shiftedFlippedLoc.y, flippedLoc.y)
-    }
+        XCTAssertFalse(flipped.intersects(searchFieldScreenRect), "Flipped menu must not overlap search field/trigger")
+        XCTAssertEqual(flipped.minY, searchFieldScreenRect.maxY + 4, accuracy: 0.01)
+        XCTAssertEqual(flipped.maxX, shortParent.minX + searchFrame.maxX, accuracy: 0.01)
 
-    @MainActor
-    func testTypeFilterMenuKeyboardNavigationStartsFromSelectedKind() throws {
+        // Verify the rendered menu surface is opaque (no Liquid Glass bleed-through).
         _ = NSApplication.shared
+        let store = HistoryStore()
+        store.selectKind(nil)
+        let view = TypeFilterMenuContentView(store: store, onSelect: { _ in })
         let window = NSWindow(
-            contentRect: NSRect(x: 200, y: 200, width: 1200, height: 332),
+            contentRect: NSRect(origin: NSPoint(x: -2000, y: -2000), size: menuSize),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
-        window.contentView = contentView
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: menuSize)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            XCTFail("Failed to allocate bitmap image rep")
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+        let interiorAlpha: CGFloat = rep.colorAt(x: rep.pixelsWide / 2, y: rep.pixelsHigh / 2)?.alphaComponent ?? 0
+        XCTAssertGreaterThan(interiorAlpha, 0.98, "Type filter menu background must be opaque")
+    }
+
+    @MainActor
+    func testTypeFilterMenuKeyboardNavigationStartsFromSelectedKind() {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
 
+        let store = HistoryStore()
+        store.selectKind(.image)
+        let imageIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!
+
         let presenter = TypeFilterMenuPresenter()
-        let searchFrame = CGRect(x: 300, y: 12, width: 600, height: 40)
-        var picked: PasteKind??
-
-        let timer = Timer(timeInterval: 0.05, repeats: false) { _ in
-            if let down = NSEvent.keyEvent(
-                with: .keyDown,
-                location: .zero,
-                modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: 0,
-                context: nil,
-                characters: String(UnicodeScalar(NSDownArrowFunctionKey)!),
-                charactersIgnoringModifiers: String(UnicodeScalar(NSDownArrowFunctionKey)!),
-                isARepeat: false,
-                keyCode: 125
-            ) {
-                NSApp.postEvent(down, atStart: false)
-            }
-            if let enter = NSEvent.keyEvent(
-                with: .keyDown,
-                location: .zero,
-                modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
-                windowNumber: 0,
-                context: nil,
-                characters: "\r",
-                charactersIgnoringModifiers: "\r",
-                isARepeat: false,
-                keyCode: 36
-            ) {
-                NSApp.postEvent(enter, atStart: false)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-
+        store.openTypeMenu()
         presenter.present(
-            selectedKind: .image,
-            searchFieldFrame: searchFrame,
-            in: contentView
-        ) { kind in
-            picked = .some(kind)
+            store: store,
+            searchFieldFrame: CGRect(x: 300, y: 12, width: 600, height: 40),
+            in: window,
+            onSelect: { store.selectKind($0) },
+            onDismiss: { store.closeTypeMenu() }
+        )
+        defer { presenter.dismiss(notify: false) }
+
+        XCTAssertTrue(presenter.isPresented)
+        XCTAssertEqual(store.highlightedTypeIndex, imageIndex)
+
+        // Starting from .image (index 5), moving Down + confirming must select .file (index 6).
+        store.moveHighlightedType(delta: 1)
+        XCTAssertEqual(store.highlightedTypeIndex, imageIndex + 1)
+        store.confirmHighlightedType()
+        presenter.dismiss(notify: false)
+
+        XCTAssertEqual(store.selectedKind, .file)
+        XCTAssertFalse(store.isTypeMenuOpen)
+        XCTAssertFalse(presenter.isPresented)
+    }
+
+    @MainActor
+    func testTypeFilterMenuBlocksDeleteShortcutAndDismissesOnTab() async throws {
+        let host = FakeAppHost()
+        let lifecycle = AppLifecycleController { host }
+        let startExp = expectation(description: "lifecycle started")
+        lifecycle.start { _ in startExp.fulfill() }
+        await fulfillment(of: [startExp], timeout: 2.0)
+
+        let store = HistoryStore()
+        let controller = FloatingPanelController(
+            store: store,
+            lifecycle: lifecycle,
+            permissionChecker: FakePermissionChecker(trusted: true)
+        )
+        controller.showPanel()
+        defer { controller.hidePanel(restoreFocus: false) }
+        try await Task.sleep(for: .milliseconds(40))
+
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: store.currentGeneration,
+            items: [makeCard(id: 42, preview: "keep me")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertEqual(store.selectedPasteId, 42)
+
+        // Focus typeFilter and open menu via Enter.
+        store.focusZone(.typeFilter)
+        guard let panelWindow = NSApp.windows.first(where: { $0 is CrossPastePanel }) else {
+            XCTFail("Expected CrossPastePanel")
+            return
+        }
+        panelWindow.makeKey()
+        try await Task.sleep(for: .milliseconds(30))
+
+        func sendKey(keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [], chars: String = "") {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panelWindow.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ) else { return }
+            NSApp.sendEvent(event)
         }
 
-        // Starting from .image (index 5), pressing Down + Return must advance to .file (index 6),
-        // not reset to All (nil).
-        XCTAssertEqual(picked, .some(.file))
+        // Open type menu with Return.
+        sendKey(keyCode: 36, chars: "\r")
+        XCTAssertTrue(store.isTypeMenuOpen)
+        XCTAssertTrue(controller.isTypeFilterMenuPresented)
+
+        // Pressing Cmd+Backspace while type menu is open must NOT delete the card behind it.
+        sendKey(keyCode: 51, modifiers: [.command], chars: "\u{7f}")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(host.deletedPasteIds.isEmpty, "Cmd+Backspace must not delete card while type menu is open")
+        XCTAssertTrue(store.isTypeMenuOpen)
+        XCTAssertTrue(controller.isTypeFilterMenuPresented)
+
+        // Pressing Tab while type menu is open must dismiss the floating menu panel and move focus to tagBar.
+        sendKey(keyCode: 48, chars: "\t")
+        XCTAssertFalse(store.isTypeMenuOpen)
+        XCTAssertFalse(controller.isTypeFilterMenuPresented, "Tab must dismiss the type menu child panel")
+        XCTAssertEqual(store.focusedZone, .tagBar)
     }
 
     @MainActor

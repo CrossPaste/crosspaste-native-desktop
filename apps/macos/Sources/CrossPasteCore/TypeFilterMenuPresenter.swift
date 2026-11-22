@@ -1,182 +1,305 @@
 import AppKit
 import CrossPasteFFI
-import Foundation
+import SwiftUI
 
-/// Presents the type-filter dropdown as a native macOS `NSMenu` whose right edge aligns with the
-/// search field's right edge. Uses accent-colored icon + semibold accent text (without a checkmark
-/// column) to indicate the active filter, flipping to white when highlighted for contrast.
-@MainActor
-public final class TypeFilterMenuPresenter: NSObject, NSMenuDelegate {
-    private var onSelect: ((PasteKind?) -> Void)?
-    private var selectedItemIndex: Int?
-    private weak var selectedMenuItem: NSMenuItem?
-
-    public override init() {
-        super.init()
+/// Non-activating borderless floating panel that hosts the opaque type-filter dropdown menu
+/// without stealing key-window focus from the bottom search panel.
+private final class TypeFilterMenuPanel: NSPanel {
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.nonactivatingPanel, .borderless],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
     }
 
-    public func buildMenu(
-        selectedKind: PasteKind?,
-        onSelect: @escaping (PasteKind?) -> Void
-    ) -> NSMenu {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Opaque SwiftUI dropdown menu for selecting a clipboard type filter, matching Kotlin
+/// `SearchTrailingIcon.kt` (no checkmark column, solid high-contrast background, container fill
+/// for active selection, and accent highlight for keyboard/pointer focus).
+public struct TypeFilterMenuContentView: View {
+    @ObservedObject public var store: HistoryStore
+    public let onSelect: (PasteKind?) -> Void
+
+    public init(store: HistoryStore, onSelect: @escaping (PasteKind?) -> Void) {
+        self.store = store
         self.onSelect = onSelect
-        self.selectedItemIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind)
-        self.selectedMenuItem = nil
-
-        let menu = NSMenu(title: "Filter by type")
-        menu.autoenablesItems = false
-        menu.showsStateColumn = false
-        menu.delegate = self
-
-        let regularSymbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-
-        for (index, choice) in SearchWindowMetrics.filterTypeChoices.enumerated() {
-            let title = choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All"
-            let item = NSMenuItem(
-                title: title,
-                action: #selector(handleMenuItem(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.tag = index
-            // Keep `.on` on the active filter for AppKit accessibility (`AXMenuItemMarkChar`)
-            // while `showsStateColumn = false` keeps the visual checkmark gutter hidden.
-            item.state = (selectedKind == choice) ? .on : .off
-
-            if selectedKind == choice {
-                self.selectedMenuItem = item
-                applySelectedAppearance(to: item, choice: choice, title: title, isHighlighted: false)
-            } else if let image = NSImage(
-                systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
-                accessibilityDescription: title
-            )?.withSymbolConfiguration(regularSymbolConfig) {
-                image.isTemplate = true
-                item.image = image
-            }
-
-            menu.addItem(item)
-        }
-        return menu
     }
 
-    private func applySelectedAppearance(
-        to item: NSMenuItem,
-        choice: PasteKind?,
-        title: String,
-        isHighlighted: Bool
-    ) {
-        let fontSize = NSFont.menuFont(ofSize: 0).pointSize
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let textColor: NSColor = isHighlighted ? .selectedMenuItemTextColor : .controlAccentColor
-        item.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [
-                .font: font,
-                .foregroundColor: textColor,
-            ]
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: TypeFilterMenuPresenter.cornerRadius, style: .continuous)
+
+        VStack(alignment: .leading, spacing: TypeFilterMenuPresenter.rowSpacing) {
+            ForEach(Array(SearchWindowMetrics.filterTypeChoices.enumerated()), id: \.offset) { index, choice in
+                menuRow(index: index, choice: choice)
+            }
+        }
+        .padding(.horizontal, TypeFilterMenuPresenter.horizontalPadding)
+        .padding(.vertical, TypeFilterMenuPresenter.verticalPadding)
+        .frame(
+            width: TypeFilterMenuPresenter.menuWidth,
+            height: TypeFilterMenuPresenter.menuSize(itemCount: SearchWindowMetrics.filterTypeChoices.count).height
         )
-
-        let baseConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        if isHighlighted {
-            if let image = NSImage(
-                systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
-                accessibilityDescription: title
-            )?.withSymbolConfiguration(baseConfig) {
-                image.isTemplate = true
-                item.image = image
-            }
-        } else {
-            let tintedConfig = baseConfig.applying(
-                NSImage.SymbolConfiguration(paletteColors: [.controlAccentColor])
-            )
-            if let image = NSImage(
-                systemSymbolName: SearchWindowMetrics.symbolName(for: choice),
-                accessibilityDescription: title
-            )?.withSymbolConfiguration(tintedConfig) {
-                image.isTemplate = false
-                item.image = image
-            }
-        }
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(shape)
+        .overlay(
+            shape
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        )
     }
 
-    public func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
-        guard let selectedIndex = selectedItemIndex,
-              let selectedItem = selectedMenuItem,
-              SearchWindowMetrics.filterTypeChoices.indices.contains(selectedIndex)
-        else {
-            return
-        }
-        let choice = SearchWindowMetrics.filterTypeChoices[selectedIndex]
+    private func menuRow(index: Int, choice: PasteKind?) -> some View {
         let title = choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All"
-        applySelectedAppearance(
-            to: selectedItem,
-            choice: choice,
-            title: title,
-            isHighlighted: item === selectedItem
+        let isSelected = store.selectedKind == choice
+        let isHighlighted = store.highlightedTypeIndex == index
+
+        let rowBackground: Color = if isHighlighted {
+            Color.accentColor
+        } else if isSelected {
+            Color.primary.opacity(0.12)
+        } else {
+            Color.clear
+        }
+
+        let iconColor: Color = if isHighlighted {
+            .white
+        } else if isSelected {
+            Color.accentColor
+        } else {
+            .secondary
+        }
+
+        let textColor: Color = isHighlighted ? .white : .primary
+
+        return HStack(spacing: 10) {
+            Image(systemName: SearchWindowMetrics.symbolName(for: choice))
+                .font(.system(size: 13, weight: (isSelected || isHighlighted) ? .semibold : .regular))
+                .foregroundStyle(iconColor)
+                .frame(width: 18, height: 18)
+
+            Text(title)
+                .font(.system(size: 13, weight: (isSelected || isHighlighted) ? .semibold : .regular))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: TypeFilterMenuPresenter.rowHeight)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(rowBackground)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onHover { hovering in
+            if hovering && store.highlightedTypeIndex != index {
+                store.highlightedTypeIndex = index
+            }
+        }
+        .onTapGesture {
+            onSelect(choice)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityIdentifier("TypeFilterOption-\(title)")
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+/// Presents the type-filter dropdown as an opaque, non-activating floating child panel aligned to
+/// the search field's right edge. Avoids macOS Liquid Glass `NSMenu` bleed-through and forced
+/// checkmark gutters while keeping keyboard navigation (`↑`/`↓`/`↵`/`Esc`) inside the search panel.
+@MainActor
+public final class TypeFilterMenuPresenter {
+    public nonisolated static let menuWidth: CGFloat = 136
+    public nonisolated static let rowHeight: CGFloat = 28
+    public nonisolated static let rowSpacing: CGFloat = 2
+    public nonisolated static let horizontalPadding: CGFloat = 5
+    public nonisolated static let verticalPadding: CGFloat = 5
+    public nonisolated static let cornerRadius: CGFloat = 10
+
+    private var menuPanel: TypeFilterMenuPanel?
+    private weak var parentWindow: NSWindow?
+    private var localMouseMonitor: Any?
+    private var onDismissCallback: (() -> Void)?
+    private var triggerExclusionRectInParent: CGRect = .zero
+
+    public var isPresented: Bool {
+        menuPanel?.isVisible ?? false
     }
 
-    /// Computes the `NSMenu.popUp(positioning:at:in:)` origin in `view`'s coordinate space so the
-    /// menu's top edge opens just below `searchFieldFrame` and its right edge aligns with
-    /// `searchFieldFrame.maxX`. When `positionedItemIndex` is non-nil (for `positioning: item`),
-    /// the vertical origin is shifted down by that item's vertical offset within the menu so the
-    /// menu's top edge stays anchored below the search field instead of shifting upward.
-    public static func popUpLocation(
+    public var presentedFrame: NSRect? {
+        menuPanel?.frame
+    }
+
+    public init() {}
+
+    public nonisolated static func menuSize(
+        itemCount: Int = SearchWindowMetrics.filterTypeChoices.count
+    ) -> NSSize {
+        let count = max(1, itemCount)
+        let height = verticalPadding * 2
+            + CGFloat(count) * rowHeight
+            + CGFloat(max(0, count - 1)) * rowSpacing
+        return NSSize(width: menuWidth, height: height)
+    }
+
+    /// Computes the floating menu panel's screen-coordinate frame (AppKit bottom-left origin) so its
+    /// right edge aligns with `searchFieldFrame.maxX` and its top edge sits `verticalGap` below
+    /// `searchFieldFrame.maxY`, clamped to stay inside `screenFrame`.
+    public static func panelFrame(
         searchFieldFrame: CGRect,
-        menuSize: NSSize,
-        in view: NSView,
-        positionedItemIndex: Int? = nil,
-        itemCount: Int = SearchWindowMetrics.filterTypeChoices.count,
+        parentPanelFrame: NSRect,
+        screenFrame: NSRect?,
+        menuSize: NSSize = TypeFilterMenuPresenter.menuSize(),
         verticalGap: CGFloat = 4
-    ) -> NSPoint {
+    ) -> NSRect {
         let effectiveFrame: CGRect
         if searchFieldFrame.width > 0 && searchFieldFrame.height > 0 {
             effectiveFrame = searchFieldFrame
         } else {
-            let fallbackWidth = min(600, max(360, view.bounds.width - 64))
+            let fallbackWidth = min(600, max(360, parentPanelFrame.width - 64))
             effectiveFrame = CGRect(
-                x: (view.bounds.width - fallbackWidth) / 2,
+                x: (parentPanelFrame.width - fallbackWidth) / 2,
                 y: 12,
                 width: fallbackWidth,
                 height: 40
             )
         }
 
-        let x = max(8, effectiveFrame.maxX - menuSize.width)
-        var yFromTop = effectiveFrame.maxY + verticalGap
-        if let index = positionedItemIndex, itemCount > 0 {
-            let clampedIndex = min(max(index, 0), itemCount - 1)
-            // Native NSMenu has ~5pt top/bottom chrome padding around uniform menu rows.
-            let verticalChrome: CGFloat = 10
-            let rowHeight = max(1, (menuSize.height - verticalChrome) / CGFloat(itemCount))
-            yFromTop += CGFloat(clampedIndex) * rowHeight
+        let bounds = screenFrame ?? parentPanelFrame
+        let rawX = parentPanelFrame.minX + effectiveFrame.maxX - menuSize.width
+        let minX = bounds.minX + 8
+        let maxX = max(minX, bounds.maxX - menuSize.width - 8)
+        let x = min(max(rawX, minX), maxX)
+
+        // SwiftUI `searchFieldFrame` uses top-left origin inside the parent panel.
+        let belowTopY = parentPanelFrame.maxY - (effectiveFrame.maxY + verticalGap)
+        let belowY = belowTopY - menuSize.height
+        let minY = bounds.minY + 8
+        let maxY = max(minY, bounds.maxY - menuSize.height - 8)
+
+        let y: CGFloat
+        if belowY >= minY {
+            y = min(belowY, maxY)
+        } else {
+            // Flip above the search field when bottom space is insufficient (e.g. 250pt min height)
+            // so the menu never overlaps the search field or its type-filter trigger button.
+            let aboveY = parentPanelFrame.maxY - effectiveFrame.minY + verticalGap
+            y = min(max(aboveY, minY), maxY)
         }
-        let y = view.isFlipped ? yFromTop : (view.bounds.height - yFromTop)
-        return NSPoint(x: x, y: y)
+
+        return NSRect(x: x, y: y, width: menuSize.width, height: menuSize.height)
     }
 
     public func present(
-        selectedKind: PasteKind?,
+        store: HistoryStore,
         searchFieldFrame: CGRect,
-        in view: NSView,
-        onSelect: @escaping (PasteKind?) -> Void
+        in parentWindow: NSWindow,
+        onSelect: @escaping (PasteKind?) -> Void,
+        onDismiss: @escaping () -> Void
     ) {
-        let menu = buildMenu(selectedKind: selectedKind, onSelect: onSelect)
-        let selectedIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: selectedKind) ?? 0
-        let positioningItem = menu.items.indices.contains(selectedIndex) ? menu.items[selectedIndex] : nil
-        let location = Self.popUpLocation(
+        dismiss(notify: false)
+
+        let size = Self.menuSize(itemCount: SearchWindowMetrics.filterTypeChoices.count)
+        let screenFrame = parentWindow.screen?.frame ?? NSScreen.main?.frame
+        let targetFrame = Self.panelFrame(
             searchFieldFrame: searchFieldFrame,
-            menuSize: menu.size,
-            in: view,
-            positionedItemIndex: positioningItem != nil ? selectedIndex : nil,
-            itemCount: menu.items.count
+            parentPanelFrame: parentWindow.frame,
+            screenFrame: screenFrame,
+            menuSize: size
         )
-        menu.popUp(positioning: positioningItem, at: location, in: view)
+
+        let panel = TypeFilterMenuPanel(contentRect: targetFrame)
+        panel.level = NSWindow.Level(rawValue: parentWindow.level.rawValue + 1)
+
+        let rootView = TypeFilterMenuContentView(store: store) { [weak self] kind in
+            self?.dismiss(notify: false)
+            onSelect(kind)
+            onDismiss()
+        }
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(origin: .zero, size: targetFrame.size)
+        hosting.autoresizingMask = [.width, .height]
+        panel.contentView = hosting
+        panel.setFrame(targetFrame, display: true)
+
+        parentWindow.addChildWindow(panel, ordered: .above)
+        panel.orderFrontRegardless()
+
+        self.menuPanel = panel
+        self.parentWindow = parentWindow
+        self.onDismissCallback = onDismiss
+
+        // Exclude the trailing trigger button region so clicking the trigger button toggles the
+        // menu closed via its own action instead of dismissing and immediately reopening.
+        if searchFieldFrame.width > 0 && searchFieldFrame.height > 0 {
+            self.triggerExclusionRectInParent = CGRect(
+                x: searchFieldFrame.maxX - 42,
+                y: searchFieldFrame.minY,
+                width: 42,
+                height: searchFieldFrame.height
+            )
+        } else {
+            self.triggerExclusionRectInParent = .zero
+        }
+
+        installLocalMouseMonitor()
     }
 
-    @objc private func handleMenuItem(_ sender: NSMenuItem) {
-        let choices = SearchWindowMetrics.filterTypeChoices
-        guard choices.indices.contains(sender.tag) else { return }
-        onSelect?(choices[sender.tag])
+    public func dismiss(notify: Bool = true) {
+        removeLocalMouseMonitor()
+        if let panel = menuPanel {
+            parentWindow?.removeChildWindow(panel)
+            panel.orderOut(nil)
+            menuPanel = nil
+        }
+        parentWindow = nil
+        let callback = onDismissCallback
+        onDismissCallback = nil
+        if notify {
+            callback?()
+        }
+    }
+
+    private func installLocalMouseMonitor() {
+        removeLocalMouseMonitor()
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let panel = self.menuPanel, panel.isVisible else { return event }
+            if event.window === panel {
+                return event
+            }
+            if let parent = self.parentWindow, event.window === parent,
+               self.triggerExclusionRectInParent != .zero
+            {
+                let loc = event.locationInWindow
+                let topOriginY = parent.frame.height - loc.y
+                if self.triggerExclusionRectInParent.contains(CGPoint(x: loc.x, y: topOriginY)) {
+                    return event
+                }
+            }
+            self.dismiss(notify: true)
+            return event
+        }
+    }
+
+    private func removeLocalMouseMonitor() {
+        if let monitor = localMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            localMouseMonitor = nil
+        }
     }
 }
