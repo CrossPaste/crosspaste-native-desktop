@@ -2816,16 +2816,24 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(frame.size.width, menuSize.width, accuracy: 0.01)
         XCTAssertEqual(frame.size.height, menuSize.height, accuracy: 0.01)
 
-        // When the search window is at minimum height (250pt), the menu clamps above the screen bottom.
+        // When the search window is at minimum height (250pt), the menu flips above the search
+        // field instead of overlapping the search field or its type-filter trigger button.
         let shortParent = NSRect(x: 0, y: 0, width: 1200, height: 250)
-        let clamped = TypeFilterMenuPresenter.panelFrame(
+        let flipped = TypeFilterMenuPresenter.panelFrame(
             searchFieldFrame: searchFrame,
             parentPanelFrame: shortParent,
             screenFrame: screenFrame,
             menuSize: menuSize
         )
-        XCTAssertGreaterThanOrEqual(clamped.minY, screenFrame.minY + 8)
-        XCTAssertEqual(clamped.maxX, shortParent.minX + searchFrame.maxX, accuracy: 0.01)
+        let searchFieldScreenRect = NSRect(
+            x: shortParent.minX + searchFrame.minX,
+            y: shortParent.maxY - searchFrame.maxY,
+            width: searchFrame.width,
+            height: searchFrame.height
+        )
+        XCTAssertFalse(flipped.intersects(searchFieldScreenRect), "Flipped menu must not overlap search field/trigger")
+        XCTAssertEqual(flipped.minY, searchFieldScreenRect.maxY + 4, accuracy: 0.01)
+        XCTAssertEqual(flipped.maxX, shortParent.minX + searchFrame.maxX, accuracy: 0.01)
 
         // Verify the rendered menu surface is opaque (no Liquid Glass bleed-through).
         _ = NSApplication.shared
@@ -2895,6 +2903,77 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.selectedKind, .file)
         XCTAssertFalse(store.isTypeMenuOpen)
         XCTAssertFalse(presenter.isPresented)
+    }
+
+    @MainActor
+    func testTypeFilterMenuBlocksDeleteShortcutAndDismissesOnTab() async throws {
+        let host = FakeAppHost()
+        let lifecycle = AppLifecycleController { host }
+        let startExp = expectation(description: "lifecycle started")
+        lifecycle.start { _ in startExp.fulfill() }
+        await fulfillment(of: [startExp], timeout: 2.0)
+
+        let store = HistoryStore()
+        let controller = FloatingPanelController(
+            store: store,
+            lifecycle: lifecycle,
+            permissionChecker: FakePermissionChecker(trusted: true)
+        )
+        controller.showPanel()
+        defer { controller.hidePanel(restoreFocus: false) }
+        try await Task.sleep(for: .milliseconds(40))
+
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: store.currentGeneration,
+            items: [makeCard(id: 42, preview: "keep me")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertEqual(store.selectedPasteId, 42)
+
+        // Focus typeFilter and open menu via Enter.
+        store.focusZone(.typeFilter)
+        guard let panelWindow = NSApp.windows.first(where: { $0 is CrossPastePanel }) else {
+            XCTFail("Expected CrossPastePanel")
+            return
+        }
+        panelWindow.makeKey()
+        try await Task.sleep(for: .milliseconds(30))
+
+        func sendKey(keyCode: UInt16, modifiers: NSEvent.ModifierFlags = [], chars: String = "") {
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panelWindow.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ) else { return }
+            NSApp.sendEvent(event)
+        }
+
+        // Open type menu with Return.
+        sendKey(keyCode: 36, chars: "\r")
+        XCTAssertTrue(store.isTypeMenuOpen)
+        XCTAssertTrue(controller.isTypeFilterMenuPresented)
+
+        // Pressing Cmd+Backspace while type menu is open must NOT delete the card behind it.
+        sendKey(keyCode: 51, modifiers: [.command], chars: "\u{7f}")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(host.deletedPasteIds.isEmpty, "Cmd+Backspace must not delete card while type menu is open")
+        XCTAssertTrue(store.isTypeMenuOpen)
+        XCTAssertTrue(controller.isTypeFilterMenuPresented)
+
+        // Pressing Tab while type menu is open must dismiss the floating menu panel and move focus to tagBar.
+        sendKey(keyCode: 48, chars: "\t")
+        XCTAssertFalse(store.isTypeMenuOpen)
+        XCTAssertFalse(controller.isTypeFilterMenuPresented, "Tab must dismiss the type menu child panel")
+        XCTAssertEqual(store.focusedZone, .tagBar)
     }
 
     @MainActor

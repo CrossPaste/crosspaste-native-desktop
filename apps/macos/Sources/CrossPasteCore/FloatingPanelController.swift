@@ -130,6 +130,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel.frame
     }
 
+    public var isTypeFilterMenuPresented: Bool {
+        typeFilterMenuPresenter.isPresented
+    }
+
     public init(
         store: HistoryStore,
         lifecycle: AppLifecycleController,
@@ -289,6 +293,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
         let frame = searchFieldFrame ?? latestSearchFieldFrame
         zoneBeforeTypeMenu = store.focusedZone
+        store.showTop9Badges = false
         store.openTypeMenu()
         typeFilterMenuPresenter.present(
             store: store,
@@ -360,6 +365,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             Task { @MainActor [weak self] in
                 guard let self, self.panel.isVisible else { return }
                 let showBadges = PanelKeyShortcutRouter.shouldShowTop9Badges(modifierFlags: event.modifierFlags)
+                    && !self.store.isTypeMenuOpen
                     && self.panel.attachedSheet == nil
                     && self.panel.isKeyWindow
                 if self.store.showTop9Badges != showBadges {
@@ -406,7 +412,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             }
 
             // 1) Panel-level global shortcuts (Ctrl+1..9, Ctrl+N/P, Cmd+Y, Cmd+Backspace).
-            if let action = PanelKeyShortcutRouter.route(
+            // Disabled while the type-filter menu is open so keys cannot act on cards behind it.
+            if !self.store.isTypeMenuOpen,
+               let action = PanelKeyShortcutRouter.route(
                 modifierFlags: event.modifierFlags,
                 keyCode: event.keyCode,
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers,
@@ -556,16 +564,22 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         case .openSettings:
             handleOpenSettings()
         case .focusSearchInput:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.searchInput)
         case .focusTypeFilter:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.typeFilter)
         case .focusTagBar:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.tagBar, tagBarAtEnd: false)
         case .focusTagBarEnd:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.tagBar, tagBarAtEnd: true)
         case .focusSettings:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.settings)
         case .focusPasteList:
+            dismissTypeFilterMenu(restoreZone: false)
             store.focusZone(.pasteList)
         case .consume:
             break

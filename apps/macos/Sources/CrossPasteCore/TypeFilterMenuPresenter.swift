@@ -187,11 +187,20 @@ public final class TypeFilterMenuPresenter {
         let x = min(max(rawX, minX), maxX)
 
         // SwiftUI `searchFieldFrame` uses top-left origin inside the parent panel.
-        let topY = parentPanelFrame.maxY - (effectiveFrame.maxY + verticalGap)
-        let rawY = topY - menuSize.height
+        let belowTopY = parentPanelFrame.maxY - (effectiveFrame.maxY + verticalGap)
+        let belowY = belowTopY - menuSize.height
         let minY = bounds.minY + 8
         let maxY = max(minY, bounds.maxY - menuSize.height - 8)
-        let y = min(max(rawY, minY), maxY)
+
+        let y: CGFloat
+        if belowY >= minY {
+            y = min(belowY, maxY)
+        } else {
+            // Flip above the search field when bottom space is insufficient (e.g. 250pt min height)
+            // so the menu never overlaps the search field or its type-filter trigger button.
+            let aboveY = parentPanelFrame.maxY - effectiveFrame.minY + verticalGap
+            y = min(max(aboveY, minY), maxY)
+        }
 
         return NSRect(x: x, y: y, width: menuSize.width, height: menuSize.height)
     }
