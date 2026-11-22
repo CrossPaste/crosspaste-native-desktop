@@ -2074,6 +2074,17 @@ final class CrossPasteTests: XCTestCase {
         store.toggleTagFilter(77)
         try await Task.sleep(for: .milliseconds(40))
 
+        // Simulate filtered snapshot containing only ID 2.
+        let filteredGen = store.currentGeneration
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: filteredGen,
+            items: [makeCard(id: 2, preview: "filtered")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertEqual(store.selectedPasteId, 2)
+
         XCTAssertEqual(store.searchText, "query")
         XCTAssertEqual(store.selectedKind, .image)
         XCTAssertEqual(store.selectedTagId, 77)
@@ -2084,10 +2095,22 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.searchText, "")
         XCTAssertNil(store.selectedKind)
         XCTAssertNil(store.selectedTagId)
+        XCTAssertNil(store.selectedPasteId)
         let lastQuery = host.activeSubscriptionHandle?.queries.last
         XCTAssertEqual(lastQuery?.searchText, "")
         XCTAssertEqual(lastQuery?.kindFilter, [])
         XCTAssertNil(lastQuery?.tagId)
+
+        // When unfiltered snapshot [1, 2] arrives, selection must move to index 0 (ID 1), not keep stale ID 2.
+        store.applySnapshot(HistorySnapshot(
+            revision: 1,
+            queryGeneration: store.currentGeneration,
+            items: [makeCard(id: 1, preview: "newest"), makeCard(id: 2, preview: "filtered")],
+            nextCursor: nil,
+            hasMore: false
+        ))
+        XCTAssertEqual(store.selectedPasteId, 1)
+        XCTAssertEqual(store.selectedCard?.id, 1)
     }
 
     func testCardDragProviderUsesFullDetailAndAllMultiFileURLs() throws {
@@ -2116,11 +2139,21 @@ final class CrossPasteTests: XCTestCase {
             tagIds: []
         )
 
-        let provider = CardDragProvider.makeItemProvider(for: truncatedCard) { detail }
+        var loaderInvokedSynchronously = false
+        let provider = CardDragProvider.makeItemProvider(for: truncatedCard) { completion in
+            loaderInvokedSynchronously = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                completion(detail)
+            }
+        }
+        XCTAssertFalse(loaderInvokedSynchronously, "makeItemProvider must return immediately without blocking main thread")
+
         let exp = expectation(description: "load full text")
         var loaded: String?
-        _ = provider.loadObject(ofClass: NSString.self) { obj, _ in
-            loaded = obj as? String
+        _ = provider.loadDataRepresentation(forTypeIdentifier: "public.utf8-plain-text") { data, _ in
+            if let data {
+                loaded = String(data: data, encoding: .utf8)
+            }
             exp.fulfill()
         }
         wait(for: [exp], timeout: 2.0)
@@ -2159,5 +2192,68 @@ final class CrossPasteTests: XCTestCase {
         )
         let urls = CardDragProvider.fileURLs(for: makeCard(id: 100), detail: fileDetail)
         XCTAssertEqual(urls.map(\.path), [f1.path, f2.path])
+    }
+
+    @MainActor
+    func testMultiFileDragOverlayHandlesSingleAndDoubleClickWithoutSwallowing() throws {
+        let view = MultiFileDragNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 150))
+        var selectCount = 0
+        var doubleTapCount = 0
+        view.onSelect = { selectCount += 1 }
+        view.onDoubleTap = { doubleTapCount += 1 }
+
+        let singleDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 50, y: 50),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let singleUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 50, y: 50),
+            modifierFlags: [],
+            timestamp: 0.05,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+        view.mouseDown(with: singleDown)
+        view.mouseUp(with: singleUp)
+        XCTAssertEqual(selectCount, 1)
+        XCTAssertEqual(doubleTapCount, 0)
+
+        let doubleDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 50, y: 50),
+            modifierFlags: [],
+            timestamp: 0.1,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 2,
+            pressure: 1
+        ))
+        let doubleUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: NSPoint(x: 50, y: 50),
+            modifierFlags: [],
+            timestamp: 0.15,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 4,
+            clickCount: 2,
+            pressure: 0
+        ))
+        view.mouseDown(with: doubleDown)
+        view.mouseUp(with: doubleUp)
+        XCTAssertEqual(selectCount, 2)
+        XCTAssertEqual(doubleTapCount, 1)
     }
 }

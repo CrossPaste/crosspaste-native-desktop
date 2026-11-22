@@ -719,8 +719,8 @@ public struct HistoryPanelView: View {
                                             onSyncToDevice: { device in
                                                 store.syncPasteToDevice(pasteId: card.id, device: device)
                                             },
-                                            onLoadDetailForDrag: {
-                                                store.loadDetailForDrag(pasteId: card.id)
+                                            onLoadDetailForDragAsync: { completion in
+                                                store.loadDetailForDragAsync(pasteId: card.id, completion: completion)
                                             },
                                             onDelete: {
                                                 store.deletePaste(pasteId: card.id)

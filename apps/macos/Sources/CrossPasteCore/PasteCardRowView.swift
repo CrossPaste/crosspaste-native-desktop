@@ -118,7 +118,7 @@ public struct PasteCardRowView: View {
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
     public let onSyncToDevice: (ConnectedDeviceViewModel) -> Void
-    public let onLoadDetailForDrag: () -> PasteDetailViewModel?
+    public let onLoadDetailForDragAsync: (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
     public let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -129,6 +129,7 @@ public struct PasteCardRowView: View {
     @State private var richAttributedPreview: AttributedString?
     @State private var videoThumbnail: NSImage?
     @State private var isAnimatedImage: Bool = false
+    @State private var cachedMultiFileURLs: [URL] = []
 
     public init(
         card: PasteCardViewModel,
@@ -157,7 +158,7 @@ public struct PasteCardRowView: View {
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
         onSyncToDevice: @escaping (ConnectedDeviceViewModel) -> Void = { _ in },
-        onLoadDetailForDrag: @escaping () -> PasteDetailViewModel? = { nil },
+        onLoadDetailForDragAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void = { done in done(nil) },
         onDelete: @escaping () -> Void
     ) {
         self.card = card
@@ -184,7 +185,7 @@ public struct PasteCardRowView: View {
         self.onToggleTag = onToggleTag
         self.onRetryLoadTags = onRetryLoadTags
         self.onSyncToDevice = onSyncToDevice
-        self.onLoadDetailForDrag = onLoadDetailForDrag
+        self.onLoadDetailForDragAsync = onLoadDetailForDragAsync
         self.onDelete = onDelete
     }
 
@@ -199,6 +200,18 @@ public struct PasteCardRowView: View {
             VStack(spacing: 0) {
                 titleHeader
                 contentArea
+                    .overlay {
+                        if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
+                            MultiFileDragOverlay(
+                                resolveFileURLs: { cachedMultiFileURLs },
+                                onSelect: onSelect,
+                                onDoubleTap: {
+                                    guard !isEditingTitle else { return }
+                                    onDoubleTap()
+                                }
+                            )
+                        }
+                    }
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -229,12 +242,18 @@ public struct PasteCardRowView: View {
             onSelect()
         }
         .onDrag {
-            CardDragProvider.makeItemProvider(for: card, loadDetail: onLoadDetailForDrag)
+            CardDragProvider.makeItemProvider(for: card, loadDetailAsync: onLoadDetailForDragAsync)
         }
-        .overlay {
-            if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
-                MultiFileDragOverlay {
-                    CardDragProvider.fileURLs(for: card, detail: onLoadDetailForDrag())
+        .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
+            guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
+                cachedMultiFileURLs = []
+                return
+            }
+            let expectedCard = card
+            onLoadDetailForDragAsync { detail in
+                let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
+                Task { @MainActor in
+                    cachedMultiFileURLs = urls
                 }
             }
         }

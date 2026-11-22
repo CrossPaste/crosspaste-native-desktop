@@ -455,12 +455,16 @@ public final class HistoryStore: ObservableObject {
         focusedZone = .searchInput
         isTypeMenuOpen = false
         editingCardTitlePasteId = nil
-        if let first = items.first {
-            selectedPasteId = first.id
-        }
         scrollToTopToken &+= 1
-        if hadFilters && isSubscribed {
-            submitCurrentQuery()
+        if hadFilters || !isSubscribed {
+            // Clear selection so the first snapshot of the unfiltered query selects index 0
+            // instead of preserving an item ID left over from the previous filtered snapshot.
+            selectedPasteId = nil
+            if hadFilters && isSubscribed {
+                submitCurrentQuery()
+            }
+        } else {
+            selectedPasteId = items.first?.id
         }
     }
 
@@ -960,11 +964,20 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    /// Synchronous detail fetch used by drag-and-drop providers so full text, rich HTML/RTF,
-    /// and multi-file paths are transferred without truncation.
-    public func loadDetailForDrag(pasteId: Int64) -> PasteDetailViewModel? {
-        guard let host else { return nil }
-        return try? host.getPasteDetail(pasteId: pasteId)
+    /// Asynchronous detail fetch used by drag-and-drop providers so full text, rich HTML/RTF,
+    /// and multi-file paths load off the main thread without blocking UI interaction.
+    public func loadDetailForDragAsync(
+        pasteId: Int64,
+        completion: @escaping @Sendable (PasteDetailViewModel?) -> Void
+    ) {
+        guard let host else {
+            completion(nil)
+            return
+        }
+        actionQueue.async {
+            let detail = try? host.getPasteDetail(pasteId: pasteId)
+            completion(detail)
+        }
     }
 
     private func startConnectedDevicesTimer() {

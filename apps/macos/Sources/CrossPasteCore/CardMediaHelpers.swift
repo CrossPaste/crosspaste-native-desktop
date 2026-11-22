@@ -227,7 +227,7 @@ public enum ImageOCRService {
     }
 }
 
-// MARK: - Card Drag & Drop Provider (Full Content & Multi-File Support)
+// MARK: - Card Drag & Drop Provider (Non-Blocking Full Content & Multi-File Support)
 
 public enum CardDragProvider {
     /// Resolves all existing file URLs from a full paste detail (or falls back to the card's primary path).
@@ -248,115 +248,158 @@ public enum CardDragProvider {
         return []
     }
 
-    /// Builds an `NSItemProvider` carrying the paste's full, non-truncated payload by loading
-    /// `PasteDetailViewModel` on demand via `loadDetail`.
+    /// Immediately returns an `NSItemProvider` without blocking the main thread; full non-truncated
+    /// payloads are fetched asynchronously inside each representation loader via `loadDetailAsync`.
     public static func makeItemProvider(
         for card: PasteCardViewModel,
-        loadDetail: @escaping () -> PasteDetailViewModel?
+        loadDetailAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
     ) -> NSItemProvider {
-        let detail = loadDetail()
+        let provider = NSItemProvider()
 
         switch card.kind {
         case .image, .file:
-            let urls = fileURLs(for: card, detail: detail)
-            if let first = urls.first {
-                if let provider = NSItemProvider(contentsOf: first) {
-                    return provider
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.fileURL.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let urls = fileURLs(for: card, detail: detail)
+                    if let first = urls.first {
+                        completion(first.dataRepresentation, nil)
+                    } else {
+                        completion(nil, nil)
+                    }
                 }
-                return NSItemProvider(object: first as NSURL)
+                return nil
             }
-            return NSItemProvider(object: (detail?.fullText ?? card.preview) as NSString)
+            return provider
 
         case .url:
-            let raw = detail?.url ?? card.urlRaw ?? card.preview
-            let provider = NSItemProvider()
-            if let url = URL(string: raw) {
-                provider.registerObject(url as NSURL, visibility: .all)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.url.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let raw = detail?.url ?? card.urlRaw ?? card.preview
+                    completion(raw.data(using: .utf8), nil)
+                }
+                return nil
             }
-            provider.registerObject(raw as NSString, visibility: .all)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.utf8PlainText.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let raw = detail?.url ?? card.urlRaw ?? card.preview
+                    completion(raw.data(using: .utf8), nil)
+                }
+                return nil
+            }
             return provider
 
         case .color:
-            let argb = detail?.colorArgb ?? card.colorArgb
-            let hex = argb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
+            let hex = card.colorArgb.map { ColorFormatting.hexString(fromArgb: $0) } ?? card.preview
             return NSItemProvider(object: hex as NSString)
 
         case .html:
-            let provider = NSItemProvider()
-            if let html = detail?.html, let data = html.data(using: .utf8) {
-                provider.registerDataRepresentation(
-                    forTypeIdentifier: UTType.html.identifier,
-                    visibility: .all
-                ) { completion in
-                    completion(data, nil)
-                    return nil
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.html.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let html = detail?.html ?? detail?.fullText ?? card.preview
+                    completion(html.data(using: .utf8), nil)
                 }
+                return nil
             }
-            let fullText = detail?.fullText ?? card.preview
-            if let textData = fullText.data(using: .utf8) {
-                provider.registerDataRepresentation(
-                    forTypeIdentifier: UTType.utf8PlainText.identifier,
-                    visibility: .all
-                ) { completion in
-                    completion(textData, nil)
-                    return nil
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.utf8PlainText.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let fullText = detail?.fullText ?? card.preview
+                    completion(fullText.data(using: .utf8), nil)
                 }
+                return nil
             }
             return provider
 
         case .rtf:
-            let provider = NSItemProvider()
-            if let rtf = detail?.rtf, let data = rtf.data(using: .utf8) {
-                provider.registerDataRepresentation(
-                    forTypeIdentifier: UTType.rtf.identifier,
-                    visibility: .all
-                ) { completion in
-                    completion(data, nil)
-                    return nil
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.rtf.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let rtf = detail?.rtf ?? detail?.fullText ?? card.preview
+                    completion(rtf.data(using: .utf8), nil)
                 }
+                return nil
             }
-            let fullText = detail?.fullText ?? card.preview
-            if let textData = fullText.data(using: .utf8) {
-                provider.registerDataRepresentation(
-                    forTypeIdentifier: UTType.utf8PlainText.identifier,
-                    visibility: .all
-                ) { completion in
-                    completion(textData, nil)
-                    return nil
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.utf8PlainText.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let fullText = detail?.fullText ?? card.preview
+                    completion(fullText.data(using: .utf8), nil)
                 }
+                return nil
             }
             return provider
 
         case .text, .unknown:
-            let fullText = detail?.fullText ?? card.preview
-            return NSItemProvider(object: fullText as NSString)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.utf8PlainText.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let fullText = detail?.fullText ?? card.preview
+                    completion(fullText.data(using: .utf8), nil)
+                }
+                return nil
+            }
+            return provider
         }
     }
 }
 
-/// AppKit dragging source overlay used for multi-file/multi-image cards so a single drag gesture
-/// delivers every file `NSURL` as an individual `NSDraggingItem` to Finder and external apps,
-/// while passing single clicks, double-clicks, and context menus straight through.
+/// AppKit dragging source overlay used for multi-file/multi-image card content areas so a single
+/// drag gesture delivers every file `NSURL` as an individual `NSDraggingItem` without swallowing
+/// single-click selection or double-click quick paste.
 public struct MultiFileDragOverlay: NSViewRepresentable {
     public let resolveFileURLs: () -> [URL]
+    public let onSelect: () -> Void
+    public let onDoubleTap: () -> Void
 
-    public init(resolveFileURLs: @escaping () -> [URL]) {
+    public init(
+        resolveFileURLs: @escaping () -> [URL],
+        onSelect: @escaping () -> Void,
+        onDoubleTap: @escaping () -> Void
+    ) {
         self.resolveFileURLs = resolveFileURLs
+        self.onSelect = onSelect
+        self.onDoubleTap = onDoubleTap
     }
 
     public func makeNSView(context: Context) -> MultiFileDragNSView {
         let view = MultiFileDragNSView()
         view.resolveFileURLs = resolveFileURLs
+        view.onSelect = onSelect
+        view.onDoubleTap = onDoubleTap
         return view
     }
 
     public func updateNSView(_ nsView: MultiFileDragNSView, context: Context) {
         nsView.resolveFileURLs = resolveFileURLs
+        nsView.onSelect = onSelect
+        nsView.onDoubleTap = onDoubleTap
     }
 }
 
 public final class MultiFileDragNSView: NSView, NSDraggingSource {
-    var resolveFileURLs: (() -> [URL])?
+    public var resolveFileURLs: (() -> [URL])?
+    public var onSelect: (() -> Void)?
+    public var onDoubleTap: (() -> Void)?
     private var mouseDownEvent: NSEvent?
     private var mouseDownPoint: NSPoint = .zero
     private var didStartDrag = false
@@ -365,12 +408,10 @@ public final class MultiFileDragNSView: NSView, NSDraggingSource {
         mouseDownEvent = event
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         didStartDrag = false
-        super.mouseDown(with: event)
     }
 
     public override func mouseDragged(with event: NSEvent) {
         guard !didStartDrag, let startEvent = mouseDownEvent else {
-            super.mouseDragged(with: event)
             return
         }
         let current = convert(event.locationInWindow, from: nil)
@@ -382,7 +423,6 @@ public final class MultiFileDragNSView: NSView, NSDraggingSource {
 
         let urls = resolveFileURLs?() ?? []
         guard urls.count > 1 else {
-            super.mouseDragged(with: event)
             return
         }
 
@@ -404,9 +444,15 @@ public final class MultiFileDragNSView: NSView, NSDraggingSource {
     }
 
     public override func mouseUp(with event: NSEvent) {
+        let wasDragging = didStartDrag
         mouseDownEvent = nil
         didStartDrag = false
-        super.mouseUp(with: event)
+        guard !wasDragging else { return }
+
+        onSelect?()
+        if event.clickCount >= 2 {
+            onDoubleTap?()
+        }
     }
 
     public func draggingSession(
