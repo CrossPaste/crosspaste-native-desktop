@@ -120,7 +120,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var focusToken: Int = 0
     private let typeFilterMenuPresenter = TypeFilterMenuPresenter()
     private var latestSearchFieldFrame: CGRect = .zero
-    private var isPresentingNativeMenu: Bool = false
+    private var zoneBeforeTypeMenu: SearchFocusZone = .pasteList
 
     public var isVisible: Bool {
         panel.isVisible
@@ -185,6 +185,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func hidePanel(restoreFocus: Bool) {
+        dismissTypeFilterMenu(restoreZone: false)
         removeOutsideClickMonitor()
         removeLocalKeyMonitors()
         store.deactivateSubscription()
@@ -198,8 +199,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
-        // Don't dismiss the panel when its own sheet (detail preview) or native menu is active.
-        if panel.attachedSheet != nil || isPresentingNativeMenu {
+        // Don't dismiss the panel when its own sheet (detail preview) is active.
+        if panel.attachedSheet != nil {
             return
         }
         if panel.isVisible {
@@ -282,23 +283,33 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func presentTypeFilterMenu(searchFieldFrame: CGRect?) {
-        guard let contentView = panel.contentView, !isPresentingNativeMenu else { return }
+        if typeFilterMenuPresenter.isPresented {
+            dismissTypeFilterMenu(restoreZone: true)
+            return
+        }
         let frame = searchFieldFrame ?? latestSearchFieldFrame
-        let previousZone = store.focusedZone
-        isPresentingNativeMenu = true
+        zoneBeforeTypeMenu = store.focusedZone
         store.openTypeMenu()
         typeFilterMenuPresenter.present(
-            selectedKind: store.selectedKind,
+            store: store,
             searchFieldFrame: frame,
-            in: contentView
-        ) { [weak self] kind in
-            self?.store.selectKind(kind)
-        }
-        store.closeTypeMenu()
-        store.focusZone(previousZone)
-        isPresentingNativeMenu = false
-        if panel.isVisible && !panel.isKeyWindow {
-            panel.makeKey()
+            in: panel,
+            onSelect: { [weak self] kind in
+                self?.store.selectKind(kind)
+            },
+            onDismiss: { [weak self] in
+                self?.dismissTypeFilterMenu(restoreZone: true)
+            }
+        )
+    }
+
+    private func dismissTypeFilterMenu(restoreZone: Bool) {
+        typeFilterMenuPresenter.dismiss(notify: false)
+        if store.isTypeMenuOpen {
+            store.closeTypeMenu()
+            if restoreZone {
+                store.focusZone(zoneBeforeTypeMenu)
+            }
         }
     }
 
@@ -383,7 +394,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             // Global Escape priority: close type menu -> close detail -> dismiss search window.
             if event.keyCode == 53 {
                 if self.store.isTypeMenuOpen {
-                    self.store.closeTypeMenu()
+                    self.dismissTypeFilterMenu(restoreZone: true)
                     return nil
                 }
                 if self.store.activeDetail != nil {
@@ -535,6 +546,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             store.moveHighlightedType(delta: 1)
         case .confirmType:
             store.confirmHighlightedType()
+            dismissTypeFilterMenu(restoreZone: true)
         case .highlightPrevTag:
             store.moveHighlightedTag(delta: -1)
         case .highlightNextTag:
@@ -599,7 +611,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             Task { @MainActor [weak self] in
                 guard let self, self.panel.isVisible, self.panel.attachedSheet == nil else { return }
                 let clickLocation = NSEvent.mouseLocation
-                if !self.panel.frame.contains(clickLocation) {
+                let insidePanel = self.panel.frame.contains(clickLocation)
+                let insideTypeMenu = self.typeFilterMenuPresenter.presentedFrame?.contains(clickLocation) ?? false
+                if !insidePanel && !insideTypeMenu {
                     self.hidePanel(restoreFocus: false)
                 }
             }
