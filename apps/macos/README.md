@@ -21,6 +21,12 @@ open apps/macos/.build/debug/CrossPaste.app
 apps/macos/.build/debug/CrossPaste.app/Contents/MacOS/CrossPaste --minimize
 ```
 
+### Code Signing & Keychain Trust
+
+`build.sh` automatically signs `CrossPaste.app` with your first valid `Apple Development` (or `Developer ID Application`) certificate from `security find-identity -v -p codesigning`, falling back to ad-hoc signing (`-`) only when none is installed. You can override this with `CROSSPASTE_CODESIGN_IDENTITY` (e.g. `CROSSPASTE_CODESIGN_IDENTITY="-"`).
+
+With a real certificate, macOS attaches a stable Designated Requirement (`CFBundleIdentifier` + team/certificate) to the app bundle, so choosing **Always Allow** once on the login Keychain prompt persists across launches and rebuilds. Ad-hoc signatures bind Keychain ACLs to a single build's CDHash and will re-prompt after every rebuild.
+
 ## Unit Tests
 
 ```bash
