@@ -2,8 +2,97 @@ import AppKit
 import CrossPasteFFI
 import SwiftUI
 
+/// Single-line AppKit text field for inline card title editing with automatic focus, select-all,
+/// Enter/focus-loss commit, and Escape cancellation, matching Kotlin `SidePasteTitleView.kt`.
+private struct InlineTitleTextField: NSViewRepresentable {
+    @Binding var text: String
+    let textColor: NSColor
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        field.textColor = textColor
+        field.usesSingleLineMode = true
+        field.lineBreakMode = .byTruncatingTail
+        field.delegate = context.coordinator
+        field.stringValue = text
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        nsView.textColor = textColor
+        if !context.coordinator.didAutoFocus {
+            context.coordinator.didAutoFocus = true
+            DispatchQueue.main.async {
+                guard let window = nsView.window else { return }
+                window.makeFirstResponder(nsView)
+                if let editor = nsView.currentEditor() {
+                    editor.selectAll(nil)
+                }
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: InlineTitleTextField
+        var didAutoFocus = false
+        private var finished = false
+
+        init(parent: InlineTitleTextField) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            guard !finished else { return }
+            finished = true
+            parent.onCommit()
+        }
+
+        func control(
+            _ control: NSControl,
+            textView: NSTextView,
+            doCommandBy commandSelector: Selector
+        ) -> Bool {
+            if textView.hasMarkedText() {
+                return false
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:))
+                || commandSelector == #selector(NSResponder.insertLineBreak(_:))
+            {
+                guard !finished else { return true }
+                finished = true
+                parent.onCommit()
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                guard !finished else { return true }
+                finished = true
+                parent.onCancel()
+                return true
+            }
+            return false
+        }
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SidePasteItemView` + `SidePasteLayoutView` +
-/// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView`.
+/// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView` + `DesktopPasteMenuService`.
 public struct PasteCardRowView: View {
     public let card: PasteCardViewModel
     public let index: Int
@@ -13,17 +102,34 @@ public struct PasteCardRowView: View {
     public let relativeTime: String
     public let tags: [PasteTagViewModel]
     public let pasteTagsState: PasteTagsLoadState
+    public let connectedDevices: [ConnectedDeviceViewModel]
+    public let isEditingTitle: Bool
     public let onSelect: () -> Void
     public let onDoubleTap: () -> Void
     public let onCopy: () -> Void
+    public let onCut: () -> Void
     public let onPaste: (PasteWriteMode) -> Void
+    public let onOpen: () -> Void
     public let onOpenDetail: () -> Void
+    public let onBeginTitleEdit: () -> Void
+    public let onEndTitleEdit: () -> Void
+    public let onCommitTitle: (String, @escaping @MainActor (Bool) -> Void) -> Void
+    public let onExtractText: (String) -> Void
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
+    public let onSyncToDevice: (ConnectedDeviceViewModel) -> Void
+    public let onLoadDetailForDragAsync: (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void
     public let onDelete: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var isHovered: Bool = false
+    @State private var extractedHeaderArgb: Int32?
+    @State private var editedTitleText: String = ""
+    @State private var titleCommitter = TitleEditCommitter()
+    @State private var richAttributedPreview: AttributedString?
+    @State private var videoThumbnail: NSImage?
+    @State private var isAnimatedImage: Bool = false
+    @State private var cachedMultiFileURLs: [URL] = []
 
     public init(
         card: PasteCardViewModel,
@@ -34,13 +140,25 @@ public struct PasteCardRowView: View {
         relativeTime: String,
         tags: [PasteTagViewModel],
         pasteTagsState: PasteTagsLoadState = .loaded([]),
+        connectedDevices: [ConnectedDeviceViewModel] = [],
+        isEditingTitle: Bool = false,
         onSelect: @escaping () -> Void,
         onDoubleTap: @escaping () -> Void,
         onCopy: @escaping () -> Void,
+        onCut: @escaping () -> Void = {},
         onPaste: @escaping (PasteWriteMode) -> Void,
+        onOpen: @escaping () -> Void = {},
         onOpenDetail: @escaping () -> Void,
+        onBeginTitleEdit: @escaping () -> Void = {},
+        onEndTitleEdit: @escaping () -> Void = {},
+        onCommitTitle: @escaping (String, @escaping @MainActor (Bool) -> Void) -> Void = { _, done in
+            Task { @MainActor in done(false) }
+        },
+        onExtractText: @escaping (String) -> Void = { _ in },
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
+        onSyncToDevice: @escaping (ConnectedDeviceViewModel) -> Void = { _ in },
+        onLoadDetailForDragAsync: @escaping (@escaping @Sendable (PasteDetailViewModel?) -> Void) -> Void = { done in done(nil) },
         onDelete: @escaping () -> Void
     ) {
         self.card = card
@@ -51,14 +169,28 @@ public struct PasteCardRowView: View {
         self.relativeTime = relativeTime
         self.tags = tags
         self.pasteTagsState = pasteTagsState
+        self.connectedDevices = connectedDevices
+        self.isEditingTitle = isEditingTitle
         self.onSelect = onSelect
         self.onDoubleTap = onDoubleTap
         self.onCopy = onCopy
+        self.onCut = onCut
         self.onPaste = onPaste
+        self.onOpen = onOpen
         self.onOpenDetail = onOpenDetail
+        self.onBeginTitleEdit = onBeginTitleEdit
+        self.onEndTitleEdit = onEndTitleEdit
+        self.onCommitTitle = onCommitTitle
+        self.onExtractText = onExtractText
         self.onToggleTag = onToggleTag
         self.onRetryLoadTags = onRetryLoadTags
+        self.onSyncToDevice = onSyncToDevice
+        self.onLoadDetailForDragAsync = onLoadDetailForDragAsync
         self.onDelete = onDelete
+    }
+
+    private var displayTitle: String {
+        card.title ?? SearchWindowMetrics.defaultTypeTitle(for: card.kind)
     }
 
     public var body: some View {
@@ -68,6 +200,18 @@ public struct PasteCardRowView: View {
             VStack(spacing: 0) {
                 titleHeader
                 contentArea
+                    .overlay {
+                        if (card.kind == .file || card.kind == .image) && (card.fileCount ?? 1) > 1 {
+                            MultiFileDragOverlay(
+                                resolveFileURLs: { cachedMultiFileURLs },
+                                onSelect: onSelect,
+                                onDoubleTap: {
+                                    guard !isEditingTitle else { return }
+                                    onDoubleTap()
+                                }
+                            )
+                        }
+                    }
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
             .background(Color(nsColor: .controlBackgroundColor))
@@ -90,65 +234,136 @@ public struct PasteCardRowView: View {
             isHovered = hovering
         }
         .onTapGesture(count: 2) {
+            guard !isEditingTitle else { return }
             onSelect()
             onDoubleTap()
         }
         .onTapGesture(count: 1) {
             onSelect()
         }
+        .onDrag {
+            CardDragProvider.makeItemProvider(for: card, loadDetailAsync: onLoadDetailForDragAsync)
+        }
+        .task(id: "\(card.id)#\(card.fileCount ?? 0)") {
+            guard (card.kind == .file || card.kind == .image), (card.fileCount ?? 1) > 1 else {
+                cachedMultiFileURLs = []
+                return
+            }
+            let expectedCard = card
+            onLoadDetailForDragAsync { detail in
+                let urls = CardDragProvider.fileURLs(for: expectedCard, detail: detail)
+                Task { @MainActor in
+                    cachedMultiFileURLs = urls
+                }
+            }
+        }
+        .task(id: card.sourceIconPath) {
+            guard let iconPath = card.sourceIconPath else {
+                extractedHeaderArgb = nil
+                return
+            }
+            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
+                extractedHeaderArgb = cached
+                return
+            }
+            IconColorExtractor.shared.extractColorArgb(forPath: iconPath) { argb in
+                extractedHeaderArgb = argb
+            }
+        }
+        .task(id: "\(card.id)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)") {
+            guard card.kind == .html || card.kind == .rtf else {
+                richAttributedPreview = nil
+                return
+            }
+            guard card.richPreviewHtml != nil || card.richPreviewRtf != nil else {
+                richAttributedPreview = nil
+                return
+            }
+            let key = "\(card.id)-\(card.sizeBytes)"
+            if let cached = RichTextPreviewCache.shared.cached(key: key) {
+                richAttributedPreview = try? AttributedString(cached, including: \.appKit)
+                return
+            }
+            RichTextPreviewCache.shared.loadAttributedString(
+                cacheKey: key,
+                html: card.richPreviewHtml,
+                rtf: card.richPreviewRtf
+            ) { nsAttr in
+                if let nsAttr {
+                    richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
+                }
+            }
+        }
+        .task(id: card.thumbnailPath) {
+            guard card.kind == .image, let path = card.thumbnailPath else {
+                isAnimatedImage = false
+                return
+            }
+            isAnimatedImage = AnimatedImageDetector.isAnimatedImage(atPath: path)
+        }
+        .task(id: card.primaryFilePath) {
+            guard card.kind == .file,
+                  (card.fileCount ?? 1) == 1,
+                  let path = card.primaryFilePath,
+                  VideoThumbnailCache.isVideoFile(path: path)
+            else {
+                videoThumbnail = nil
+                return
+            }
+            if let cached = VideoThumbnailCache.shared.cachedThumbnail(forPath: path) {
+                videoThumbnail = cached
+                return
+            }
+            VideoThumbnailCache.shared.loadThumbnail(path: path) { image in
+                videoThumbnail = image
+            }
+        }
         .contextMenu {
-            Button("Paste") {
-                onPaste(.default)
+            cardContextMenu
+        }
+    }
+
+    // MARK: - Context Menu (1:1 with DesktopPasteMenuService.kt)
+
+    @ViewBuilder
+    private var cardContextMenu: some View {
+        if card.isLoading {
+            Button("Copy") { onCopy() }
+            Divider()
+            Button("Delete", role: .destructive) { onDelete() }
+        } else {
+            // Primary actions ordered by PasteKind
+            Button("Paste") { onPaste(.default) }
+            if card.kind == .text || card.kind == .html || card.kind == .rtf {
+                Button("Paste Primary Category") { onPaste(.primaryOnly) }
             }
-            Button("Paste Primary Category") {
-                onPaste(.primaryOnly)
+            Button("Copy") { onCopy() }
+
+            if (card.kind == .image || card.kind == .file) && !card.isRefFiles {
+                Button("Cut") { onCut() }
             }
-            Button("Copy") {
-                onCopy()
+
+            switch card.kind {
+            case .text, .html, .image:
+                Button("Edit…") { onOpenDetail() }
+            case .color, .url, .rtf, .file:
+                Button("Open") { onOpen() }
+                Button("Quick Preview…") { onOpenDetail() }
+            case .unknown:
+                Button("Quick Preview…") { onOpenDetail() }
             }
-            Button("Quick Preview…") {
-                onOpenDetail()
+
+            if card.kind == .image, let imagePath = card.thumbnailPath {
+                Button("Extract Text (OCR)") {
+                    onExtractText(imagePath)
+                }
             }
 
             Divider()
 
-            Menu("Tags") {
-                if tags.isEmpty {
-                    Text("No tags")
-                } else {
-                    switch pasteTagsState {
-                    case .loading:
-                        Text("Loading tags…")
-                        ForEach(tags, id: \.id) { tag in
-                            Button {} label: {
-                                Label(tag.name, systemImage: "tag.fill")
-                            }
-                            .disabled(true)
-                        }
-                    case .failed:
-                        Button("Retry Loading Tags") {
-                            onRetryLoadTags()
-                        }
-                        Divider()
-                        ForEach(tags, id: \.id) { tag in
-                            Button {} label: {
-                                Label(tag.name, systemImage: "tag.fill")
-                            }
-                            .disabled(true)
-                        }
-                    case .loaded(let linkedTagIds):
-                        ForEach(tags, id: \.id) { tag in
-                            Toggle(
-                                isOn: Binding(
-                                    get: { linkedTagIds.contains(tag.id) },
-                                    set: { _ in onToggleTag(tag.id) }
-                                )
-                            ) {
-                                Label(tag.name, systemImage: "tag.fill")
-                            }
-                        }
-                    }
-                }
+            tagsSubmenu
+            if !card.isRemote {
+                syncToSubmenu
             }
 
             Divider()
@@ -159,22 +374,119 @@ public struct PasteCardRowView: View {
         }
     }
 
+    private var tagsSubmenu: some View {
+        Menu("Tags") {
+            if tags.isEmpty {
+                Text("No tags")
+            } else {
+                switch pasteTagsState {
+                case .loading:
+                    Text("Loading tags…")
+                    ForEach(tags, id: \.id) { tag in
+                        Button {} label: {
+                            Label(tag.name, systemImage: "tag.fill")
+                        }
+                        .disabled(true)
+                    }
+                case .failed:
+                    Button("Retry Loading Tags") {
+                        onRetryLoadTags()
+                    }
+                    Divider()
+                    ForEach(tags, id: \.id) { tag in
+                        Button {} label: {
+                            Label(tag.name, systemImage: "tag.fill")
+                        }
+                        .disabled(true)
+                    }
+                case .loaded(let linkedTagIds):
+                    ForEach(tags, id: \.id) { tag in
+                        Toggle(
+                            isOn: Binding(
+                                get: { linkedTagIds.contains(tag.id) },
+                                set: { _ in onToggleTag(tag.id) }
+                            )
+                        ) {
+                            Label(tag.name, systemImage: "circle.fill")
+                                .tint(ColorFormatting.swiftUIColor(fromArgb: Int32(truncatingIfNeeded: tag.color)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var syncToSubmenu: some View {
+        Menu("Sync to") {
+            if connectedDevices.isEmpty {
+                Text("No connected devices")
+            } else {
+                ForEach(connectedDevices, id: \.appInstanceId) { device in
+                    Button(device.displayName) {
+                        onSyncToDevice(device)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Colored Title Header + Dynamic Icon Color + Inline Title Rename
+
     private var titleHeader: some View {
         let isDark = colorScheme == .dark
-        let bgArgb = SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
+        let bgArgb = extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
         let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
+        let nsFg = bestNSColor(forBackgroundArgb: bgArgb)
 
         return HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(card.title ?? SearchWindowMetrics.defaultTypeTitle(for: card.kind))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(fg)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if isEditingTitle {
+                    InlineTitleTextField(
+                        text: $editedTitleText,
+                        textColor: nsFg,
+                        onCommit: {
+                            titleCommitter.commit(
+                                text: editedTitleText,
+                                originalTitle: displayTitle,
+                                updateName: onCommitTitle,
+                                onRevert: {
+                                    editedTitleText = displayTitle
+                                    onEndTitleEdit()
+                                },
+                                onSaved: { _ in
+                                    onEndTitleEdit()
+                                },
+                                onFailure: {
+                                    // Keep edit mode unlocked so user can retry or press Esc.
+                                }
+                            )
+                        },
+                        onCancel: {
+                            titleCommitter.reset()
+                            editedTitleText = displayTitle
+                            onEndTitleEdit()
+                        }
+                    )
+                    .frame(height: 18)
+                } else {
+                    Text(displayTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(displayTitle)
+                        .onTapGesture {
+                            guard !card.isLoading else { return }
+                            onSelect()
+                            titleCommitter.reset()
+                            editedTitleText = displayTitle
+                            onBeginTitleEdit()
+                        }
+                }
 
                 if !relativeTime.isEmpty {
                     Text(relativeTime)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11, weight: .light))
                         .foregroundStyle(fg.opacity(0.85))
                         .lineLimit(1)
                 }
@@ -188,6 +500,15 @@ public struct PasteCardRowView: View {
         .padding(.trailing, 12)
         .frame(width: metrics.cardSize, height: metrics.cardTitleHeight)
         .background(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
+    }
+
+    private func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {
+        let c = ColorFormatting.components(fromArgb: argb)
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.03928 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linearize(c.red) + 0.7152 * linearize(c.green) + 0.0722 * linearize(c.blue)
+        return luminance > 0.45 ? NSColor.black.withAlphaComponent(0.88) : NSColor.white
     }
 
     @ViewBuilder
@@ -217,6 +538,8 @@ public struct PasteCardRowView: View {
         }
     }
 
+    // MARK: - Content Area (7 types + Loading)
+
     @ViewBuilder
     private var contentArea: some View {
         if card.isLoading {
@@ -238,7 +561,9 @@ public struct PasteCardRowView: View {
                 urlContent
             case .file:
                 fileContent
-            case .text, .html, .rtf, .unknown:
+            case .html, .rtf:
+                richTextContent
+            case .text, .unknown:
                 textContent
             }
         }
@@ -255,7 +580,49 @@ public struct PasteCardRowView: View {
                 .padding(12)
 
             if let charCount = card.charCount {
-                bottomGradientBar(text: "\(charCount) characters")
+                bottomGradientBar(
+                    text: "\(charCount) characters",
+                    backgroundColor: Color(nsColor: .controlBackgroundColor)
+                )
+            }
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+    }
+
+    /// 1:1 with `RichTextSidePreviewView.kt`: renders styled HTML/RTF preview with extracted background color.
+    private var richTextContent: some View {
+        let bgColor: Color = card.richBackgroundArgb.map {
+            ColorFormatting.swiftUIColor(fromArgb: $0)
+        } ?? Color(nsColor: .controlBackgroundColor)
+        let fallbackFg: Color = card.richBackgroundArgb.map {
+            SearchWindowMetrics.bestTextColor(forBackgroundArgb: $0)
+        } ?? .primary
+
+        return ZStack(alignment: .bottom) {
+            Group {
+                if let attributed = richAttributedPreview {
+                    Text(attributed)
+                        .lineLimit(9)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(12)
+                } else {
+                    Text(card.preview.isEmpty ? "Empty" : card.preview)
+                        .font(.system(size: 13))
+                        .foregroundStyle(fallbackFg)
+                        .lineLimit(9)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(12)
+                }
+            }
+            .background(bgColor)
+
+            if let charCount = card.charCount {
+                bottomGradientBar(
+                    text: "\(charCount) characters",
+                    backgroundColor: bgColor
+                )
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
@@ -274,40 +641,121 @@ public struct PasteCardRowView: View {
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
+    /// 1:1 with `ImageSidePreviewView.kt`: static or animated preview + multi-image badge + format/resolution/size overlay.
     private var imageContent: some View {
         ZStack {
             if let path = card.thumbnailPath {
-                AsyncCachedImage(
-                    path: path,
-                    maxPixelSize: 512,
-                    placeholder: {
-                        ProgressView()
-                            .controlSize(.small)
-                    },
-                    failure: {
-                        Image(systemName: "photo")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.secondary)
-                    }
-                )
-                .padding(6)
+                if isAnimatedImage {
+                    AnimatedImageView(path: path)
+                        .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+                } else {
+                    AsyncCachedImage(
+                        path: path,
+                        maxPixelSize: 512,
+                        placeholder: {
+                            ProgressView()
+                                .controlSize(.small)
+                        },
+                        failure: {
+                            Image(systemName: "photo")
+                                .font(.system(size: 36))
+                                .foregroundStyle(.secondary)
+                        }
+                    )
+                    .padding(6)
+                }
             } else {
                 Image(systemName: "photo")
                     .font(.system(size: 36))
                     .foregroundStyle(.secondary)
             }
+
+            if let count = card.fileCount, count > 1 {
+                VStack {
+                    HStack {
+                        Spacer()
+                        countBadge(count)
+                            .padding(.top, 12)
+                            .padding(.trailing, 12)
+                    }
+                    Spacer()
+                }
+            }
+
+            imageInfoOverlay
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
+    @ViewBuilder
+    private var imageInfoOverlay: some View {
+        let formatLabel = card.thumbnailPath
+            .map { ($0 as NSString).pathExtension.uppercased() }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let resolutionLabel: String? = {
+            guard let w = card.imageWidth, let h = card.imageHeight, w > 0, h > 0 else { return nil }
+            return "\(w)×\(h)"
+        }()
+        let sizeLabel: String? = card.sizeBytes > 0 ? ColorFormatting.formatByteCount(card.sizeBytes) : nil
+        let chips = [formatLabel, resolutionLabel, sizeLabel].compactMap { $0 }
+
+        if card.externalFolderName != nil || !chips.isEmpty {
+            VStack(spacing: 4) {
+                Spacer()
+                if let folder = card.externalFolderName {
+                    infoPill("In \(folder)")
+                }
+                if !chips.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(chips, id: \.self) { label in
+                            infoPill(label)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 10)
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private func infoPill(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.black.opacity(0.58))
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .lineLimit(1)
+    }
+
+    /// 1:1 with `UrlSidePreviewView.kt`: OpenGraph thumbnail above `60pt` bottom solid bar, globe fallback.
     private var urlContent: some View {
         VStack(spacing: 0) {
             ZStack {
-                Image(systemName: "globe")
-                    .font(.system(size: 40))
-                    .foregroundStyle(.secondary.opacity(0.65))
+                if let ogPath = card.thumbnailPath {
+                    AsyncCachedImage(
+                        path: ogPath,
+                        maxPixelSize: 512,
+                        placeholder: {
+                            Image(systemName: "globe")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.secondary.opacity(0.65))
+                        },
+                        failure: {
+                            Image(systemName: "globe")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.secondary.opacity(0.65))
+                        }
+                    )
+                } else {
+                    Image(systemName: "globe")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.secondary.opacity(0.65))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             VStack(alignment: .leading, spacing: 2) {
                 if let urlTitle = card.urlTitle, !urlTitle.isEmpty {
@@ -321,47 +769,80 @@ public struct PasteCardRowView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(card.urlTitle == nil ? 2 : 1)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
             .background(Color.primary.opacity(0.05))
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
+    /// 1:1 with `FilesSidePreviewView.kt`: single-video thumbnail or file icon + count badge + bottom solid bar.
     private var fileContent: some View {
         VStack(spacing: 0) {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: (card.fileCount ?? 1) > 1 ? "doc.on.doc" : "doc.fill")
-                    .font(.system(size: 42))
-                    .foregroundStyle(.secondary.opacity(0.75))
+            ZStack {
+                if let videoImage = videoThumbnail {
+                    Image(nsImage: videoImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(color: .black.opacity(0.45), radius: 4)
+                } else {
+                    Image(systemName: (card.fileCount ?? 1) > 1 ? "doc.on.doc" : "doc.fill")
+                        .font(.system(size: 42))
+                        .foregroundStyle(.secondary.opacity(0.75))
+                }
 
                 if let count = card.fileCount, count > 1 {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.accentColor)
-                        .clipShape(Capsule())
-                        .offset(x: 10, y: -6)
+                    VStack {
+                        HStack {
+                            Spacer()
+                            countBadge(count)
+                                .padding(.top, 12)
+                                .padding(.trailing, 12)
+                        }
+                        Spacer()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(card.primaryFileName ?? card.preview)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(card.externalFolderName == nil ? 2 : 1)
+
+                if let folder = card.externalFolderName {
+                    Text("In \(folder)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
             .background(Color.primary.opacity(0.05))
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
-    private func bottomGradientBar(text: String) -> some View {
+    private func countBadge(_ count: UInt32) -> some View {
+        let label = count > 99 ? "99+" : "\(count)"
+        return Text(label)
+            .font(.system(size: 10, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.accentColor)
+            .clipShape(Capsule())
+    }
+
+    private func bottomGradientBar(text: String, backgroundColor: Color) -> some View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
@@ -370,8 +851,8 @@ public struct PasteCardRowView: View {
             .background(
                 LinearGradient(
                     colors: [
-                        Color(nsColor: .controlBackgroundColor).opacity(0),
-                        Color(nsColor: .controlBackgroundColor).opacity(0.92),
+                        backgroundColor.opacity(0),
+                        backgroundColor.opacity(0.92),
                     ],
                     startPoint: .top,
                     endPoint: .bottom
@@ -383,9 +864,10 @@ public struct PasteCardRowView: View {
         Text("#\(index + 1)")
             .font(.system(size: 10, weight: .bold, design: .monospaced))
             .foregroundStyle(.white)
-            .frame(width: 24, height: 16)
+            .frame(minWidth: 20, minHeight: 16)
+            .padding(.horizontal, 2)
             .background(Color.accentColor)
-            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
             .padding(.leading, 16)
             .padding(.bottom, 8)
     }

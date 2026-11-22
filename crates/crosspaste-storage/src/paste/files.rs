@@ -335,6 +335,53 @@ fn generated_rendering_file_path(
         .join(create_paste_relative_path(coordinate, file_name))
 }
 
+/// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
+/// (preferring the content-addressed `openGraphImage-<hash>.png` and falling back to legacy
+/// `openGraphImage.png`), or `None` when no preview image has been generated yet.
+pub fn url_rendering_file_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if !matches!(item, PasteItem::Url(_)) {
+        return None;
+    }
+    let content_addressed = generated_rendering_file_path(
+        coordinate,
+        provider,
+        &format!("openGraphImage-{}.png", item.hash()),
+    );
+    if content_addressed.is_file() {
+        return Some(content_addressed);
+    }
+    let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+/// Kotlin `PasteFiles.externalFolderName`: returns the leaf folder name when a files/images item
+/// references files stored outside CrossPaste's managed storage directory, or `None` for managed
+/// items. Falls back to `"/"` for a filesystem root path.
+pub fn external_folder_name(item: &PasteItem, provider: &UserDataPathProvider) -> Option<String> {
+    let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+        return None;
+    };
+    let base_str = files.base_path.as_deref()?;
+    let base = Path::new(base_str);
+    let managed = provider.resolve(app_file_type(item));
+    if base == managed || base.starts_with(&managed) {
+        return None;
+    }
+    Some(
+        base.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "/".to_owned()),
+    )
+}
+
 /// Kotlin `PasteFiles.getAppFileType`.
 fn app_file_type(item: &PasteItem) -> AppFileType {
     match item {

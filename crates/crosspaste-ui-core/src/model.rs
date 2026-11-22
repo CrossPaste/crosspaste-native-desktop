@@ -1,8 +1,10 @@
 use crosspaste_app::SyncStartupState;
 use crosspaste_core::paste::{
-    PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
+    PasteCoordinate, PasteData, PasteItem, PasteTag, PasteType, paste_state, properties, reader,
 };
-use crosspaste_storage::paste::files::get_file_paths;
+use crosspaste_storage::paste::files::{
+    external_folder_name, get_file_paths, url_rendering_file_path,
+};
 use crosspaste_storage::paste::{PasteCursor, PasteSearch, SourceIcon};
 use crosspaste_storage::path::UserDataPathProvider;
 
@@ -14,6 +16,8 @@ pub const DEFAULT_HISTORY_LIMIT: u32 = 50;
 pub const MAX_HISTORY_LIMIT: u32 = 200;
 /// Maximum number of Unicode scalar values included in [`PasteCardViewModel::preview`].
 pub const MAX_PREVIEW_CHARS: usize = 240;
+/// Maximum byte length for bounded inline HTML/RTF card previews so history snapshots stay light.
+pub const MAX_RICH_PREVIEW_BYTES: usize = 16_384;
 /// Kotlin `DesktopAppSize.MIN_SEARCH_WINDOW_HEIGHT`.
 pub const MIN_SEARCH_WINDOW_HEIGHT: u32 = 250;
 /// Kotlin `DesktopAppSize.MAX_SEARCH_WINDOW_HEIGHT`.
@@ -80,6 +84,13 @@ impl PasteKind {
     }
 }
 
+/// Connected paired device available as a targeted "Sync to" destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDeviceViewModel {
+    pub app_instance_id: String,
+    pub display_name: String,
+}
+
 /// Lightweight card row in a history snapshot.
 ///
 /// Never embeds full text, HTML, RTF, or image byte payloads; full content is fetched on demand.
@@ -99,6 +110,14 @@ pub struct PasteCardViewModel {
     pub url_title: Option<String>,
     pub url_raw: Option<String>,
     pub primary_file_name: Option<String>,
+    pub primary_file_path: Option<String>,
+    pub external_folder_name: Option<String>,
+    pub is_ref_files: bool,
+    pub image_width: Option<u32>,
+    pub image_height: Option<u32>,
+    pub rich_background_argb: Option<i32>,
+    pub rich_preview_html: Option<String>,
+    pub rich_preview_rtf: Option<String>,
     pub size_bytes: i64,
     pub favorite: bool,
     pub is_remote: bool,
@@ -133,11 +152,77 @@ impl PasteCardViewModel {
                 .map(|path| path.to_string_lossy().into_owned())
         });
 
+        let first_existing_file = match appear {
+            Some(item @ (PasteItem::Images(_) | PasteItem::Files(_))) => {
+                get_file_paths(item, paths)
+                    .into_iter()
+                    .find(|path| path.exists())
+            }
+            _ => None,
+        };
+
+        let primary_file_path = first_existing_file
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+
+        let (image_width, image_height) = match (appear, first_existing_file.as_ref()) {
+            (Some(PasteItem::Images(_)), Some(path)) if path.is_file() => read_image_size(path)
+                .map(|(w, h)| (Some(w), Some(h)))
+                .unwrap_or((None, None)),
+            _ => (None, None),
+        };
+
         let thumbnail_path = match appear {
-            Some(item @ PasteItem::Images(_)) => get_file_paths(item, paths)
-                .into_iter()
-                .find(|path| path.is_file())
+            Some(PasteItem::Images(_)) => first_existing_file
+                .as_ref()
+                .filter(|path| path.is_file())
                 .map(|path| path.to_string_lossy().into_owned()),
+            Some(item @ PasteItem::Url(_)) => {
+                let coordinate = PasteCoordinate {
+                    id: paste.id,
+                    app_instance_id: paste.app_instance_id.clone(),
+                    create_time: paste.create_time,
+                };
+                url_rendering_file_path(item, &coordinate, paths)
+                    .map(|path| path.to_string_lossy().into_owned())
+            }
+            _ => None,
+        };
+
+        let ext_folder_name = appear.and_then(|item| external_folder_name(item, paths));
+
+        let is_ref_files = matches!(
+            appear,
+            Some(PasteItem::Files(files) | PasteItem::Images(files)) if files.base_path.is_some()
+        );
+
+        let rich_background_argb = match appear {
+            Some(PasteItem::Html(h)) => {
+                let bg = h.background_color();
+                (bg != 0).then_some(bg)
+            }
+            Some(PasteItem::Rtf(r)) => {
+                let bg = r.background_color();
+                (bg != 0).then_some(bg)
+            }
+            _ => None,
+        };
+
+        let rich_preview_html = match appear {
+            Some(PasteItem::Html(h))
+                if !h.html.is_empty() && h.html.len() <= MAX_RICH_PREVIEW_BYTES =>
+            {
+                Some(h.html.clone())
+            }
+            _ => None,
+        };
+
+        let rich_preview_rtf = match appear {
+            Some(PasteItem::Rtf(r))
+                if !r.rtf.is_empty() && r.rtf.len() <= MAX_RICH_PREVIEW_BYTES =>
+            {
+                Some(r.rtf.clone())
+            }
             _ => None,
         };
 
@@ -196,6 +281,14 @@ impl PasteCardViewModel {
             url_title,
             url_raw,
             primary_file_name,
+            primary_file_path,
+            external_folder_name: ext_folder_name,
+            is_ref_files,
+            image_width,
+            image_height,
+            rich_background_argb,
+            rich_preview_html,
+            rich_preview_rtf,
             size_bytes: paste.size,
             favorite: paste.favorite,
             is_remote: paste.remote,

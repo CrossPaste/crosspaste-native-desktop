@@ -162,6 +162,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             capturePreviousApplication()
         }
 
+        store.resetSearch()
         store.activateSubscription(host: host)
 
         focusToken &+= 1
@@ -241,6 +242,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onOpenAccessibilitySettings: {
                 PasteActionController.openAccessibilitySettings()
+            },
+            onOpenSettings: { [weak self] in
+                self?.handleOpenSettings()
             }
         )
 
@@ -256,6 +260,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             panel.contentView = hosting
             hostingView = hosting
         }
+    }
+
+    private func handleOpenSettings() {
+        store.bannerMessage = "Settings window is not yet available in the native macOS shell"
     }
 
     private func handlePasteSelection(pasteId: Int64, mode: PasteWriteMode) {
@@ -316,43 +324,94 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isVisible, event.window === self.panel else { return event }
+            guard self.panel.attachedSheet == nil, self.panel.isKeyWindow else { return event }
+
             let activeTextView = self.panel.firstResponder as? NSTextView
             let isEditingText = activeTextView != nil
             let hasMarkedText = activeTextView?.hasMarkedText() ?? false
 
-            guard let action = PanelKeyShortcutRouter.route(
+            // Never interfere with active IME composition.
+            if hasMarkedText {
+                return event
+            }
+
+            // While editing a card title inline, let the text field handle keys except Esc.
+            if self.store.editingCardTitlePasteId != nil {
+                if event.keyCode == 53 {
+                    self.store.editingCardTitlePasteId = nil
+                    return nil
+                }
+                return event
+            }
+
+            // Global Escape priority: close type menu -> close detail -> dismiss search window.
+            if event.keyCode == 53 {
+                if self.store.isTypeMenuOpen {
+                    self.store.closeTypeMenu()
+                    return nil
+                }
+                if self.store.activeDetail != nil {
+                    self.store.closeDetail()
+                    return nil
+                }
+                self.hidePanel(restoreFocus: true)
+                return nil
+            }
+
+            // 1) Panel-level global shortcuts (Ctrl+1..9, Ctrl+N/P, Cmd+Y, Cmd+Backspace).
+            if let action = PanelKeyShortcutRouter.route(
                 modifierFlags: event.modifierFlags,
                 keyCode: event.keyCode,
                 charactersIgnoringModifiers: event.charactersIgnoringModifiers,
                 isEditingText: isEditingText,
                 hasMarkedText: hasMarkedText,
-                hasAttachedSheet: self.panel.attachedSheet != nil,
-                isPanelKeyWindow: self.panel.isKeyWindow
-            ) else {
-                return event
+                hasAttachedSheet: false,
+                isPanelKeyWindow: true
+            ) {
+                switch action {
+                case let .quickPaste(index):
+                    guard index < self.store.items.count else { return event }
+                    let pasteId = self.store.items[index].id
+                    self.handlePasteSelection(pasteId: pasteId, mode: .default)
+                    return nil
+                case .selectNext:
+                    self.store.moveSelection(delta: 1)
+                    return nil
+                case .selectPrev:
+                    self.store.moveSelection(delta: -1)
+                    return nil
+                case .openDetail:
+                    guard let selected = self.store.selectedCard else { return event }
+                    self.store.openDetail(pasteId: selected.id)
+                    return nil
+                case .deleteSelected:
+                    guard let selected = self.store.selectedCard else { return event }
+                    self.store.deletePaste(pasteId: selected.id)
+                    return nil
+                }
             }
 
-            switch action {
-            case let .quickPaste(index):
-                guard index < self.store.items.count else { return event }
-                let pasteId = self.store.items[index].id
-                self.handlePasteSelection(pasteId: pasteId, mode: .default)
-                return nil
-            case .selectNext:
-                self.store.moveSelection(delta: 1)
-                return nil
-            case .selectPrev:
-                self.store.moveSelection(delta: -1)
-                return nil
-            case .openDetail:
-                guard let selected = self.store.selectedCard else { return event }
-                self.store.openDetail(pasteId: selected.id)
-                return nil
-            case .deleteSelected:
-                guard let selected = self.store.selectedCard else { return event }
-                self.store.deletePaste(pasteId: selected.id)
+            // 2) 5-zone keyboard navigation matching Kotlin SearchWindowKeys.kt.
+            let stroke = Self.makeSearchKeyStroke(from: event)
+            let state = SearchKeyState(
+                zone: self.store.focusedZone,
+                isSearchCaretAtEnd: self.store.isSearchCaretAtEnd,
+                isTypeMenuOpen: self.store.isTypeMenuOpen
+            )
+
+            if let previewAction = SearchWindowKeyRouter.resolve(phase: .preview, state: state, stroke: stroke) {
+                self.executeNavigationAction(previewAction)
                 return nil
             }
+
+            if self.store.focusedZone == .pasteList,
+               let bubbleAction = SearchWindowKeyRouter.resolve(phase: .bubble, state: state, stroke: stroke)
+            {
+                self.executeNavigationAction(bubbleAction)
+                return nil
+            }
+
+            return event
         }
 
         // Translate pure vertical mouse-wheel events over horizontal-only scroll views (the card
@@ -384,6 +443,76 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             clipView.scroll(to: NSPoint(x: nextX, y: clipView.bounds.origin.y))
             scrollView.reflectScrolledClipView(clipView)
             return nil
+        }
+    }
+
+    private static func makeSearchKeyStroke(from event: NSEvent) -> SearchKeyStroke {
+        let mods = event.modifierFlags.intersection(PanelKeyShortcutRouter.relevantModifiers)
+        let key: SearchKeyCode
+        switch event.keyCode {
+        case 48: key = .tab
+        case 36, 76: key = .enter
+        case 49: key = .space
+        case 123: key = .left
+        case 124: key = .right
+        case 125: key = .down
+        case 126: key = .up
+        case 53: key = .escape
+        default:
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "n": key = .letterN
+            case "p": key = .letterP
+            default: key = .other
+            }
+        }
+        return SearchKeyStroke(
+            key: key,
+            isCtrlPressed: mods.contains(.control),
+            isShiftPressed: mods.contains(.shift),
+            isAltPressed: mods.contains(.option),
+            isMetaPressed: mods.contains(.command)
+        )
+    }
+
+    private func executeNavigationAction(_ action: SearchWindowKeyAction) {
+        switch action {
+        case .paste:
+            guard let selected = store.selectedCard else { return }
+            handlePasteSelection(pasteId: selected.id, mode: .default)
+        case .selectPrev:
+            store.moveSelection(delta: -1)
+        case .selectNext:
+            store.moveSelection(delta: 1)
+        case .openTypeMenu:
+            store.openTypeMenu()
+        case .highlightPrevType:
+            store.moveHighlightedType(delta: -1)
+        case .highlightNextType:
+            store.moveHighlightedType(delta: 1)
+        case .confirmType:
+            store.confirmHighlightedType()
+        case .highlightPrevTag:
+            store.moveHighlightedTag(delta: -1)
+        case .highlightNextTag:
+            store.moveHighlightedTag(delta: 1)
+        case .activateTag:
+            store.activateHighlightedTag()
+        case .openSettings:
+            handleOpenSettings()
+        case .focusSearchInput:
+            store.focusZone(.searchInput)
+        case .focusTypeFilter:
+            store.focusZone(.typeFilter)
+        case .focusTagBar:
+            store.focusZone(.tagBar, tagBarAtEnd: false)
+        case .focusTagBarEnd:
+            store.focusZone(.tagBar, tagBarAtEnd: true)
+        case .focusSettings:
+            store.focusZone(.settings)
+        case .focusPasteList:
+            store.focusZone(.pasteList)
+        case .consume:
+            break
         }
     }
 
