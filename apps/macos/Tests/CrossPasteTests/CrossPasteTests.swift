@@ -3610,4 +3610,182 @@ final class CrossPasteTests: XCTestCase {
         let topRightCornerAlpha = rep.colorAt(x: rep.pixelsWide - 1, y: 0)?.alphaComponent ?? 1.0
         XCTAssertLessThan(topRightCornerAlpha, 0.25)
     }
+
+    func testSideCardDisplaySizeCapsWideIconsAndPreservesSquareFullHeight() {
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let maxWidth = metrics.cardSize * SearchWindowMetrics.maxSideIconWidthRatio
+
+        // Normal square icon after sideCardCrop (76x66): fills full cardTitleHeight without hitting cap.
+        let square = SourceIconCropper.sideCardDisplaySize(
+            imageSize: CGSize(width: 76, height: 66),
+            titleHeight: metrics.cardTitleHeight,
+            maxWidth: maxWidth
+        )
+        XCTAssertEqual(square.height, metrics.cardTitleHeight, accuracy: 0.01)
+        XCTAssertEqual(square.width, metrics.cardTitleHeight * (76.0 / 66.0), accuracy: 0.01)
+        XCTAssertLessThan(square.width, maxWidth)
+
+        // Wide 400x80 icon after crop (352x61): capped at maxWidth and scaled down proportionally.
+        let wide = SourceIconCropper.sideCardDisplaySize(
+            imageSize: CGSize(width: 352, height: 61),
+            titleHeight: metrics.cardTitleHeight,
+            maxWidth: maxWidth
+        )
+        XCTAssertEqual(wide.width, maxWidth, accuracy: 0.01)
+        XCTAssertEqual(wide.height, maxWidth * (61.0 / 352.0), accuracy: 0.01)
+        XCTAssertLessThan(wide.height, metrics.cardTitleHeight)
+    }
+
+    @MainActor
+    func testPasteCardRowViewWithWideSourceIconPreservesTitleAndTimeArea() throws {
+        // Create a panoramic 400x80 bright red PNG (simulating a wide Linux desktop entry icon).
+        let width = 400
+        let height = 80
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            for x in 0..<width {
+                let o = (y * width + x) * 4
+                rgba[o] = 240; rgba[o + 1] = 20; rgba[o + 2] = 20; rgba[o + 3] = 255
+            }
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let cgImage: CGImage = try rgba.withUnsafeMutableBytes { buf in
+            let ctx = try XCTUnwrap(CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+        let iconRep = NSBitmapImageRep(cgImage: cgImage)
+        let pngData = try XCTUnwrap(iconRep.representation(using: .png, properties: [:]))
+        let iconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-wide-icon-\(UUID().uuidString).png")
+        try pngData.write(to: iconURL)
+        defer { try? FileManager.default.removeItem(at: iconURL) }
+
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        for scale in [1.0, 2.0] {
+            let sizePx = max(Int((metrics.cardTitleHeight * scale).rounded()), 1)
+            let req = SourceIconCropper.sideCardRequestSize(sizePx: sizePx)
+            let exp = expectation(description: "warm wide icon cache \(scale)x")
+            ImageCache.shared.loadImage(path: iconURL.path, maxPixelSize: req, transform: .sideCardCrop) { _ in
+                exp.fulfill()
+            }
+            wait(for: [exp], timeout: 2.0)
+        }
+
+        let card = PasteCardViewModel(
+            id: 203,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            preview: "Body text",
+            title: "Clipboard Title",
+            sourceApp: "WideLinuxApp",
+            sourceIconPath: iconURL.path,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: 9,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 9,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+
+        let view = PasteCardRowView(
+            card: card,
+            index: 0,
+            metrics: metrics,
+            isSelected: false,
+            showTop9: false,
+            relativeTime: "2m ago",
+            tags: [],
+            connectedDevices: [],
+            onSelect: {},
+            onDoubleTap: {},
+            onCopy: {},
+            onPaste: { _ in },
+            onOpenDetail: {},
+            onToggleTag: { _ in },
+            onDelete: {}
+        )
+
+        let size = NSSize(width: metrics.cardSize, height: metrics.cardSize)
+        let window = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -2000, y: -2000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+
+        let hosting = NSHostingView(rootView: view)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+            XCTFail("Failed to allocate bitmap image rep")
+            return
+        }
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+        let scaleX = Double(rep.pixelsWide) / Double(metrics.cardSize)
+        let scaleY = Double(rep.pixelsHigh) / Double(metrics.cardSize)
+
+        // The wide icon must still render flush at the right edge (vertical center of header).
+        let rightCenterX = Int((Double(metrics.cardSize) - 2.0) * scaleX)
+        let rightCenterY = Int((Double(metrics.cardTitleHeight) * 0.5) * scaleY)
+        let rightCenterColor = try XCTUnwrap(rep.colorAt(x: rightCenterX, y: rightCenterY)?.usingColorSpace(.deviceRGB))
+        XCTAssertGreaterThan(rightCenterColor.redComponent - rightCenterColor.blueComponent, 0.4)
+
+        // The left half of the title header (x in [16..100]pt) must NOT be covered by the wide red
+        // icon — it should contain rendered title/time text contrasting with the header background.
+        let bgX = Int(4.0 * scaleX)
+        let bgY = Int((Double(metrics.cardTitleHeight) * 0.5) * scaleY)
+        let bgColor = try XCTUnwrap(rep.colorAt(x: bgX, y: bgY)?.usingColorSpace(.deviceRGB))
+
+        var titleTextPixels = 0
+        let scanMinX = Int(16.0 * scaleX)
+        let scanMaxX = Int(100.0 * scaleX)
+        let scanMinY = Int(8.0 * scaleY)
+        let scanMaxY = Int((Double(metrics.cardTitleHeight) - 8.0) * scaleY)
+        for y in scanMinY..<scanMaxY {
+            for x in scanMinX..<scanMaxX {
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) {
+                    let diff = abs(c.redComponent - bgColor.redComponent)
+                        + abs(c.greenComponent - bgColor.greenComponent)
+                        + abs(c.blueComponent - bgColor.blueComponent)
+                    if diff > 0.35 {
+                        titleTextPixels += 1
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(
+            titleTextPixels,
+            20,
+            "Title and relative time must remain visibly rendered when source icon is wide (400x80)"
+        )
+    }
 }

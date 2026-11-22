@@ -497,7 +497,6 @@ public struct PasteCardRowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
             sourceOrTypeIcon(isDark: isDark)
-                .fixedSize(horizontal: true, vertical: false)
                 .layoutPriority(1)
                 .allowsHitTesting(false)
         }
@@ -529,11 +528,14 @@ public struct PasteCardRowView: View {
     private func sourceOrTypeIcon(isDark: Bool) -> some View {
         let sizePx = max(Int((metrics.cardTitleHeight * displayScale).rounded()), 1)
         let requestSizePx = SourceIconCropper.sideCardRequestSize(sizePx: sizePx)
+        let maxIconWidth = metrics.cardSize * SearchWindowMetrics.maxSideIconWidthRatio
         if let iconPath = card.sourceIconPath {
             AsyncCachedImage(
                 path: iconPath,
                 maxPixelSize: requestSizePx,
                 transform: .sideCardCrop,
+                fixedHeight: metrics.cardTitleHeight,
+                maxWidth: maxIconWidth,
                 placeholder: {
                     defaultSideTypeIcon(isDark: isDark)
                 },
@@ -541,7 +543,6 @@ public struct PasteCardRowView: View {
                     defaultSideTypeIcon(isDark: isDark)
                 }
             )
-            .frame(height: metrics.cardTitleHeight)
         } else {
             defaultSideTypeIcon(isDark: isDark)
         }

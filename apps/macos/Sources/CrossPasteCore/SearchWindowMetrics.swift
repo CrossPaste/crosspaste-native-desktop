@@ -22,6 +22,9 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public static let defaultSideIconHorizontalPadding: CGFloat = 8
     /// Kotlin `SideDefaultPasteTypeIcon.kt`: `size(xxxxLarge)` (`xxxxLarge = 48.dp`).
     public static let defaultSideIconSize: CGFloat = 48
+    /// Maximum fraction of `cardSize` a top-right source icon may occupy so wide/panoramic icons
+    /// still leave room for the card title and relative time.
+    public static let maxSideIconWidthRatio: CGFloat = 0.45
 
     public let windowHeight: CGFloat
     public let cardSize: CGFloat

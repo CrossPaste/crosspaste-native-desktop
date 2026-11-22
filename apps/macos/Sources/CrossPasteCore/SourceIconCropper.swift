@@ -63,6 +63,29 @@ public enum SourceIconCropper {
         return max(Int((Float(sizePx) * trimOversampleFactor / trimFactor).rounded()), 1)
     }
 
+    /// Computes the rendered size for a side-card source icon inside `titleHeight` while capping
+    /// horizontal width at `maxWidth` so wide/panoramic icons (e.g. synced from Linux desktop
+    /// entries) cannot crowd out the card title and relative time.
+    /// Square icons (`aspectRatio ≈ 1.158` after crop) fit well under `maxWidth` and fill the full
+    /// `titleHeight` flush against the trailing edge.
+    public static func sideCardDisplaySize(
+        imageSize: CGSize,
+        titleHeight: CGFloat,
+        maxWidth: CGFloat
+    ) -> CGSize {
+        let clampedMaxWidth = max(maxWidth, 1)
+        let clampedHeight = max(titleHeight, 1)
+        guard imageSize.width > 0, imageSize.height > 0 else {
+            return CGSize(width: min(clampedHeight, clampedMaxWidth), height: clampedHeight)
+        }
+        let naturalWidth = clampedHeight * (imageSize.width / imageSize.height)
+        if naturalWidth <= clampedMaxWidth {
+            return CGSize(width: naturalWidth, height: clampedHeight)
+        }
+        let scaledHeight = clampedMaxWidth * (imageSize.height / imageSize.width)
+        return CGSize(width: clampedMaxWidth, height: scaledHeight)
+    }
+
     // MARK: - CGImage Transformation
 
     /// Applies the specified `SourceIconTransform` to a `CGImage`.

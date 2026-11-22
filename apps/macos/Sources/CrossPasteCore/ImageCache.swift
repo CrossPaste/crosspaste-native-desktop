@@ -99,6 +99,8 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     public let path: String
     public let maxPixelSize: Int
     public let transform: SourceIconTransform
+    public let fixedHeight: CGFloat?
+    public let maxWidth: CGFloat?
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
@@ -108,32 +110,52 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
         path: String,
         maxPixelSize: Int,
         transform: SourceIconTransform = .none,
+        fixedHeight: CGFloat? = nil,
+        maxWidth: CGFloat? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.path = path
         self.maxPixelSize = maxPixelSize
         self.transform = transform
+        self.fixedHeight = fixedHeight
+        self.maxWidth = maxWidth
         self.placeholder = placeholder
         self.failure = failure
+    }
+
+    @ViewBuilder
+    private func renderedImage(_ image: NSImage) -> some View {
+        if let fixedHeight {
+            let capWidth = maxWidth ?? .greatestFiniteMagnitude
+            let displaySize = SourceIconCropper.sideCardDisplaySize(
+                imageSize: image.size,
+                titleHeight: fixedHeight,
+                maxWidth: capWidth
+            )
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: displaySize.width, height: displaySize.height)
+                .frame(width: displaySize.width, height: fixedHeight, alignment: .trailing)
+        } else {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+        }
     }
 
     public var body: some View {
         Group {
             if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                Image(nsImage: cached)
-                    .resizable()
-                    .interpolation(.high)
-                    .scaledToFit()
+                renderedImage(cached)
             } else {
                 switch state {
                 case .loading:
                     placeholder()
                 case let .loaded(image):
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFit()
+                    renderedImage(image)
                 case .failed:
                     failure()
                 }
