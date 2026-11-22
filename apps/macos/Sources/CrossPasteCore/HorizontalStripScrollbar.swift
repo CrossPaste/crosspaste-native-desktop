@@ -87,7 +87,11 @@ public final class HorizontalScrollController: ObservableObject {
     }
 
     public func attach(scrollView: NSScrollView) {
+        let isNewScrollView = self.scrollView !== scrollView
         self.scrollView = scrollView
+        if isNewScrollView {
+            resetVisibility()
+        }
         syncFromScrollView()
     }
 
@@ -184,12 +188,29 @@ public final class HorizontalScrollController: ObservableObject {
         syncFromScrollView()
     }
 
+    public func scrollByAccessibilityStep(increment: Bool) {
+        guard isScrollable else { return }
+        let step = max(1, viewportWidth * 0.8)
+        let delta = increment ? step : -step
+        scrollTo(offsetX: contentOffsetX + delta)
+    }
+
     public func resetVisibility() {
         hideTask?.cancel()
         hideTask = nil
-        isScrollbarVisible = false
-        isHovered = false
-        isDragging = false
+        hasReceivedInitialMetrics = false
+        if contentOffsetX != 0 {
+            contentOffsetX = 0
+        }
+        if isScrollbarVisible {
+            isScrollbarVisible = false
+        }
+        if isHovered {
+            isHovered = false
+        }
+        if isDragging {
+            isDragging = false
+        }
     }
 
     private func revealTemporarily() {
@@ -242,7 +263,7 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
     }
 
     public final class ObserverNSView: NSView {
-        var onAttach: ((NSView) -> Void)?
+        public var onAttach: ((NSView) -> Void)?
 
         public override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -265,8 +286,10 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
         private weak var observedScrollView: NSScrollView?
         private weak var observedDocumentView: NSView?
         private var tokens: [NSObjectProtocol] = []
+        private var isSyncScheduled: Bool = false
+        private weak var pendingAttachScrollView: NSScrollView?
 
-        init(controller: HorizontalScrollController) {
+        public init(controller: HorizontalScrollController) {
             self.controller = controller
         }
 
@@ -276,15 +299,16 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
             }
         }
 
-        func attachIfNeeded(from view: NSView) {
+        public func attachIfNeeded(from view: NSView) {
             guard let scrollView = Self.enclosingScrollView(for: view) else { return }
             let documentView = scrollView.documentView
 
             if observedScrollView === scrollView && observedDocumentView === documentView {
-                controller.syncFromScrollView()
+                scheduleDeferredSync(attach: nil)
                 return
             }
 
+            let isNewScrollView = observedScrollView !== scrollView
             clearObservers()
             observedScrollView = scrollView
             observedDocumentView = documentView
@@ -342,7 +366,27 @@ public struct HorizontalScrollObserver: NSViewRepresentable {
                 }
             )
 
-            controller.attach(scrollView: scrollView)
+            scheduleDeferredSync(attach: isNewScrollView ? scrollView : nil)
+        }
+
+        /// Coalesces attach/update metric refreshes onto the next main-queue turn so `@Published`
+        /// scroll properties are never mutated synchronously inside a SwiftUI view update pass.
+        private func scheduleDeferredSync(attach scrollView: NSScrollView?) {
+            if let scrollView {
+                pendingAttachScrollView = scrollView
+            }
+            guard !isSyncScheduled else { return }
+            isSyncScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isSyncScheduled = false
+                if let pending = self.pendingAttachScrollView {
+                    self.pendingAttachScrollView = nil
+                    self.controller.attach(scrollView: pending)
+                } else {
+                    self.controller.syncFromScrollView()
+                }
+            }
         }
 
         private func clearObservers() {
@@ -386,6 +430,9 @@ public struct HorizontalStripScrollbarView: View {
             )
             let isVisible = metrics.isScrollable && (controller.isScrollbarVisible || controller.isHovered || controller.isDragging)
             let isActive = controller.isHovered || controller.isDragging
+            let scrollPercent = metrics.maxScrollOffset > 0
+                ? Int(round(min(max(controller.contentOffsetX / metrics.maxScrollOffset, 0), 1) * 100))
+                : 0
 
             ZStack(alignment: .bottomLeading) {
                 Color.clear
@@ -451,6 +498,21 @@ public struct HorizontalStripScrollbarView: View {
                     }
             )
             .allowsHitTesting(metrics.isScrollable)
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("ClipboardHistoryHorizontalScrollbar")
+            .accessibilityLabel("Clipboard history scrollbar")
+            .accessibilityValue("\(scrollPercent)%")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment:
+                    controller.scrollByAccessibilityStep(increment: true)
+                case .decrement:
+                    controller.scrollByAccessibilityStep(increment: false)
+                @unknown default:
+                    break
+                }
+            }
+            .accessibilityHidden(!metrics.isScrollable)
         }
         .frame(height: HorizontalScrollbarMetrics.hitAreaHeight)
     }

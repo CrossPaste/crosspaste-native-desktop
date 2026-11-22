@@ -3075,6 +3075,63 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
+    func testHorizontalScrollControllerFilterRecoveryReattachAndAccessibilitySteps() async throws {
+        func makeScrollView(viewportWidth: CGFloat, contentWidth: CGFloat) -> NSScrollView {
+            let sv = NSScrollView(frame: NSRect(x: 0, y: 0, width: viewportWidth, height: 268))
+            let doc = NSView(frame: NSRect(x: 0, y: 0, width: contentWidth, height: 268))
+            sv.documentView = doc
+            sv.layoutSubtreeIfNeeded()
+            return sv
+        }
+
+        let controller = HorizontalScrollController(hideDelayNanoseconds: 60_000_000)
+        let firstSV = makeScrollView(viewportWidth: 500, contentWidth: 2000)
+        controller.attach(scrollView: firstSV)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Scroll away from start -> reveals scrollbar.
+        controller.scrollTo(offsetX: 900)
+        XCTAssertEqual(controller.contentOffsetX, 900, accuracy: 0.5)
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        // Simulate filter yielding empty results (unmounting scroll view) and clearing filter
+        // (attaching a fresh NSScrollView starting at x = 0): scrollbar must stay hidden.
+        controller.resetVisibility()
+        let secondSV = makeScrollView(viewportWidth: 500, contentWidth: 2000)
+        controller.attach(scrollView: secondSV)
+        XCTAssertEqual(controller.contentOffsetX, 0, accuracy: 0.5)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Accessibility increment/decrement steps scroll the attached NSScrollView.
+        controller.scrollByAccessibilityStep(increment: true)
+        XCTAssertEqual(controller.contentOffsetX, 400, accuracy: 0.5)
+        XCTAssertEqual(secondSV.contentView.bounds.origin.x, 400, accuracy: 0.5)
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        controller.scrollByAccessibilityStep(increment: false)
+        XCTAssertEqual(controller.contentOffsetX, 0, accuracy: 0.5)
+        XCTAssertEqual(secondSV.contentView.bounds.origin.x, 0, accuracy: 0.5)
+
+        // Verify observer defers initial metric publishing off the synchronous attach/update turn.
+        let deferredController = HorizontalScrollController(hideDelayNanoseconds: 60_000_000)
+        let thirdSV = makeScrollView(viewportWidth: 600, contentWidth: 2400)
+        let observerView = HorizontalScrollObserver.ObserverNSView()
+        let coordinator = HorizontalScrollObserver.Coordinator(controller: deferredController)
+        observerView.onAttach = { [weak coordinator] view in
+            coordinator?.attachIfNeeded(from: view)
+        }
+        thirdSV.documentView?.addSubview(observerView)
+        // Must still be 0 synchronously right after addSubview/attachIfNeeded.
+        XCTAssertEqual(deferredController.viewportWidth, 0)
+        XCTAssertEqual(deferredController.contentWidth, 0)
+
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(deferredController.viewportWidth, 600, accuracy: 0.5)
+        XCTAssertEqual(deferredController.contentWidth, 2400, accuracy: 0.5)
+        XCTAssertFalse(deferredController.isScrollbarVisible)
+    }
+
+    @MainActor
     func testPasteCardRowViewRendersRoundedCornersAndSquareBounds() throws {
         _ = NSApplication.shared
         let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
