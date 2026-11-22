@@ -275,6 +275,10 @@ impl AppHost {
     /// Copies the paste to the system clipboard (`local_only = true`) and marks it for delayed
     /// deletion (`cut_paste_data`), scheduling physical managed-file cleanup + row deletion once
     /// the undo window expires (matching Kotlin `DesktopPasteMenuService.cutPasteData`).
+    ///
+    /// Product design note: CrossPaste intentionally supports only a single active cut operation
+    /// per item (and tracks a single pending undo pill in the UI). Duplicate cuts on the same
+    /// paste are ignored atomically inside `cut_paste_data`.
     pub fn cut_paste(
         &self,
         paste_id: i64,
@@ -1068,11 +1072,32 @@ mod tests {
         let (paste_dao, task_dao) = host.paste_and_task_daos().unwrap();
         let race_tasks = paste_dao.cut_paste_data(race_paste_id, 60_000).unwrap();
         assert_eq!(race_tasks.len(), 1);
+        // Product design: duplicate cut on the same item must not enqueue a second active task.
+        assert!(
+            paste_dao
+                .cut_paste_data(race_paste_id, 60_000)
+                .unwrap()
+                .is_empty(),
+            "duplicate cut_paste_data must be a no-op while an active cut task exists"
+        );
         assert!(
             task_dao
                 .claim_delayed_delete_task(race_tasks[0], race_paste_id)
                 .unwrap()
         );
+        // Even if a stray PREPARING task existed alongside an EXECUTING task, cancel_cut must
+        // refuse to restore the paste while cleanup is executing.
+        let _ = task_dao
+            .create_task(
+                Some(race_paste_id),
+                crosspaste_storage::task::task_type::DELAYED_DELETE_PASTE_TASK,
+                &PasteTaskExtraInfo::DelayedDelete(
+                    crosspaste_storage::task::DelayedDeleteExtraInfo::new(
+                        now_epoch_millis() + 60_000,
+                    ),
+                ),
+            )
+            .unwrap();
         assert_eq!(
             host.cancel_cut(race_paste_id),
             Err(UiError::PasteNotFound {

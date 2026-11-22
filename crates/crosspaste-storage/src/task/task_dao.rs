@@ -201,6 +201,22 @@ WHERE taskId = ?3 AND pasteDataId = ?4 AND taskType = ?5 AND status = ?6",
     pub fn cancel_delayed_delete_and_restore_paste(&self, paste_id: i64) -> Result<bool> {
         let mut conn = self.database.connection();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let has_executing: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM PasteTaskEntity
+                WHERE pasteDataId = ?1 AND taskType = ?2 AND status = ?3
+            )",
+            params![
+                paste_id,
+                super::task_type::DELAYED_DELETE_PASTE_TASK,
+                task_status::EXECUTING,
+            ],
+            |row| row.get(0),
+        )?;
+        if has_executing {
+            tx.commit()?;
+            return Ok(false);
+        }
         let cancelled = tx.execute(
             "UPDATE PasteTaskEntity
 SET status = ?1, modifyTime = ?2

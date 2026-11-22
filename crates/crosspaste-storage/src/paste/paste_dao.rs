@@ -1066,9 +1066,30 @@ WHERE id = :id",
 
     /// Kotlin `cutPasteData`: as `mark_delete_paste_data`, but the delete runs only after
     /// `delay_millis`. Returns the queued task.
+    ///
+    /// By product design, CrossPaste only supports a single active cut operation at a time:
+    /// if a `PREPARING` or `EXECUTING` delayed-delete task already exists for `id`, this is a
+    /// no-op and returns an empty list so duplicate cut tasks can never race with `cancel_cut`.
     pub fn cut_paste_data(&self, id: i64, delay_millis: i64) -> Result<Vec<i64>> {
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
+        let has_active_cut: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM PasteTaskEntity
+                WHERE pasteDataId = ?1 AND taskType = ?2 AND status IN (?3, ?4)
+            )",
+            params![
+                id,
+                crate::task::task_type::DELAYED_DELETE_PASTE_TASK,
+                crate::task::task_status::PREPARING,
+                crate::task::task_status::EXECUTING,
+            ],
+            |row| row.get(0),
+        )?;
+        if has_active_cut {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
         settle_deleted_receipts(&tx, &[id])?;
         mark_delete_paste_data(&tx, &[id])?;
         let mut builder = TaskBuilder::new(&tx);

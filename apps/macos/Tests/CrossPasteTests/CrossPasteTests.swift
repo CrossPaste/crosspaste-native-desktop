@@ -2192,6 +2192,80 @@ final class CrossPasteTests: XCTestCase {
         )
         let urls = CardDragProvider.fileURLs(for: makeCard(id: 100), detail: fileDetail)
         XCTAssertEqual(urls.map(\.path), [f1.path, f2.path])
+
+        // Verify image drag provider exposes both concrete image data (public.png / public.image)
+        // and public.file-url asynchronously without blocking the main thread.
+        let pngURL = tmpDir.appendingPathComponent("sample.png")
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+        try pngBytes.write(to: pngURL)
+
+        let imageCard = PasteCardViewModel(
+            id: 101,
+            createdAtMs: 1_700_000_000_101,
+            kind: .image,
+            preview: "sample.png",
+            title: nil,
+            sourceApp: "Preview",
+            sourceIconPath: nil,
+            thumbnailPath: pngURL.path,
+            colorArgb: nil,
+            fileCount: 1,
+            charCount: nil,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: "sample.png",
+            primaryFilePath: pngURL.path,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: 1,
+            imageHeight: 1,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: Int64(pngBytes.count),
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+        let imageDetail = PasteDetailViewModel(
+            id: 101,
+            createdAtMs: 1_700_000_000_101,
+            kind: .image,
+            title: nil,
+            sourceApp: "Preview",
+            sourceIconPath: nil,
+            fullText: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: pngURL.path,
+            imageWidth: 1,
+            imageHeight: 1,
+            filePaths: [pngURL.path],
+            sizeBytes: Int64(pngBytes.count),
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+        let imageProvider = CardDragProvider.makeItemProvider(for: imageCard) { completion in
+            DispatchQueue.global(qos: .userInitiated).async {
+                completion(imageDetail)
+            }
+        }
+        XCTAssertTrue(imageProvider.hasItemConformingToTypeIdentifier("public.image"))
+        XCTAssertTrue(imageProvider.hasItemConformingToTypeIdentifier("public.png"))
+        XCTAssertTrue(imageProvider.hasItemConformingToTypeIdentifier("public.file-url"))
+
+        let pngExp = expectation(description: "load png image bytes")
+        var loadedPng: Data?
+        _ = imageProvider.loadDataRepresentation(forTypeIdentifier: "public.png") { data, _ in
+            loadedPng = data
+            pngExp.fulfill()
+        }
+        wait(for: [pngExp], timeout: 2.0)
+        XCTAssertEqual(loadedPng, pngBytes)
     }
 
     @MainActor

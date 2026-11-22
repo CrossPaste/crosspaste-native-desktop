@@ -230,6 +230,20 @@ public enum ImageOCRService {
 // MARK: - Card Drag & Drop Provider (Non-Blocking Full Content & Multi-File Support)
 
 public enum CardDragProvider {
+    /// Infers a concrete image UTType from the file extension (falling back to `.png`).
+    public static func imageUTType(forPath path: String?) -> UTType {
+        if let path {
+            let ext = (path as NSString).pathExtension.lowercased()
+            if !ext.isEmpty,
+               let inferred = UTType(filenameExtension: ext),
+               inferred.conforms(to: .image)
+            {
+                return inferred
+            }
+        }
+        return .png
+    }
+
     /// Resolves all existing file URLs from a full paste detail (or falls back to the card's primary path).
     public static func fileURLs(for card: PasteCardViewModel, detail: PasteDetailViewModel?) -> [URL] {
         if let detail, !detail.filePaths.isEmpty {
@@ -257,7 +271,42 @@ public enum CardDragProvider {
         let provider = NSItemProvider()
 
         switch card.kind {
-        case .image, .file:
+        case .image:
+            // Register both the concrete image data UTType (e.g. public.png / public.jpeg)
+            // and public.file-url asynchronously so drop targets requesting either image bytes
+            // or a file reference receive the full image without blocking the main thread.
+            let imageType = Self.imageUTType(forPath: card.thumbnailPath ?? card.primaryFilePath)
+            provider.registerDataRepresentation(
+                forTypeIdentifier: imageType.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let urls = fileURLs(for: card, detail: detail)
+                    if let first = urls.first, let data = try? Data(contentsOf: first) {
+                        completion(data, nil)
+                    } else {
+                        completion(nil, nil)
+                    }
+                }
+                return nil
+            }
+            provider.registerDataRepresentation(
+                forTypeIdentifier: UTType.fileURL.identifier,
+                visibility: .all
+            ) { completion in
+                loadDetailAsync { detail in
+                    let urls = fileURLs(for: card, detail: detail)
+                    if let first = urls.first {
+                        completion(first.dataRepresentation, nil)
+                    } else {
+                        completion(nil, nil)
+                    }
+                }
+                return nil
+            }
+            return provider
+
+        case .file:
             provider.registerDataRepresentation(
                 forTypeIdentifier: UTType.fileURL.identifier,
                 visibility: .all
