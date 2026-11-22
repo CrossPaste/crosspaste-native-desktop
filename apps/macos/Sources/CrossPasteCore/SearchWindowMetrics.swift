@@ -16,6 +16,12 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     public static let cardCornerRadius: CGFloat = 10
     public static let selectionBorderWidth: CGFloat = 3
     public static let bottomBarHeight: CGFloat = 60
+    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `RoundedCornerShape(topStart = tiny2X, bottomStart = tiny2X)` (`tiny2X = 6.dp`).
+    public static let defaultSideIconCornerRadius: CGFloat = 6
+    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `padding(start = tiny, end = tiny)` (`tiny = 8.dp`).
+    public static let defaultSideIconHorizontalPadding: CGFloat = 8
+    /// Kotlin `SideDefaultPasteTypeIcon.kt`: `size(xxxxLarge)` (`xxxxLarge = 48.dp`).
+    public static let defaultSideIconSize: CGFloat = 48
 
     public let windowHeight: CGFloat
     public let cardSize: CGFloat
@@ -73,6 +79,52 @@ public struct SearchWindowMetrics: Equatable, Sendable {
 
     public static func headerBackgroundColor(for kind: PasteKind, isDark: Bool) -> Color {
         ColorFormatting.swiftUIColor(fromArgb: headerBackgroundArgb(for: kind, isDark: isDark))
+    }
+
+    /// Exact Kotlin `PasteTypeExt` `IconData` foreground/background ARGB colors for
+    /// `SideDefaultPasteTypeIcon.kt`.
+    public static func defaultTypeIconColors(
+        for kind: PasteKind,
+        isDark: Bool
+    ) -> (foregroundArgb: Int32, backgroundArgb: Int32) {
+        let fg: UInt32
+        let bg: UInt32
+        if isDark {
+            switch kind {
+            case .text, .unknown:
+                fg = 0xFF60_A5FA; bg = 0xFF1E_3A5F
+            case .image:
+                fg = 0xFFF8_7171; bg = 0xFF5C_1A1A
+            case .file:
+                fg = 0xFFA7_8BFA; bg = 0xFF3B_1F6E
+            case .url:
+                fg = 0xFF4A_DE80; bg = 0xFF14_412A
+            case .color:
+                fg = 0xFFFB_BF24; bg = 0xFF4A_3310
+            case .html:
+                fg = 0xFFFB_923C; bg = 0xFF4A_2A0A
+            case .rtf:
+                fg = 0xFF22_D3EE; bg = 0xFF16_4E63
+            }
+        } else {
+            switch kind {
+            case .text, .unknown:
+                fg = 0xFF1B_6EF3; bg = 0xFFE8_F0FE
+            case .image:
+                fg = 0xFFEF_4444; bg = 0xFFFE_E2E2
+            case .file:
+                fg = 0xFF7C_3AED; bg = 0xFFF3_E8FF
+            case .url:
+                fg = 0xFF1E_A446; bg = 0xFFE6_F4EA
+            case .color:
+                fg = 0xFFD9_7706; bg = 0xFFFE_F3C7
+            case .html:
+                fg = 0xFFE8_710A; bg = 0xFFFE_F0E1
+            case .rtf:
+                fg = 0xFF08_91B2; bg = 0xFFE0_F7FA
+            }
+        }
+        return (Int32(bitPattern: fg), Int32(bitPattern: bg))
     }
 
     /// Returns black or white for best readability against an ARGB background, matching Kotlin

@@ -18,16 +18,21 @@ public final class ImageCache: @unchecked Sendable {
         cache.countLimit = 256
     }
 
-    public func cachedImage(forPath path: String, maxPixelSize: Int) -> NSImage? {
-        cache.object(forKey: cacheKey(path: path, maxPixelSize: maxPixelSize))
+    public func cachedImage(
+        forPath path: String,
+        maxPixelSize: Int,
+        transform: SourceIconTransform = .none
+    ) -> NSImage? {
+        cache.object(forKey: cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform))
     }
 
     public func loadImage(
         path: String,
         maxPixelSize: Int,
+        transform: SourceIconTransform = .none,
         completion: @escaping @MainActor (NSImage?) -> Void
     ) {
-        let key = cacheKey(path: path, maxPixelSize: maxPixelSize)
+        let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
         if let existing = cache.object(forKey: key) {
             Task { @MainActor in
                 completion(existing)
@@ -36,7 +41,7 @@ public final class ImageCache: @unchecked Sendable {
         }
 
         decodeQueue.async { [weak self] in
-            let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize)
+            let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
             if let decoded {
                 self?.cache.setObject(decoded, forKey: key)
             }
@@ -46,25 +51,39 @@ public final class ImageCache: @unchecked Sendable {
         }
     }
 
-    private func cacheKey(path: String, maxPixelSize: Int) -> NSString {
-        "\(path)#\(maxPixelSize)" as NSString
+    private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> NSString {
+        if transform == .none {
+            return "\(path)#\(maxPixelSize)" as NSString
+        }
+        return "\(path)#\(maxPixelSize)#\(transform.rawValue)" as NSString
     }
 
-    private static func decodeThumbnail(atPath path: String, maxPixelSize: Int) -> NSImage? {
+    private static func decodeThumbnail(
+        atPath path: String,
+        maxPixelSize: Int,
+        transform: SourceIconTransform
+    ) -> NSImage? {
         let url = URL(fileURLWithPath: path)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return NSImage(contentsOfFile: path)
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                let output = SourceIconCropper.apply(transform, to: cgImage)
+                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+            }
         }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-        ]
-        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        guard let fallback = NSImage(contentsOfFile: path) else { return nil }
+        if transform != .none,
+           let cgImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        {
+            let output = SourceIconCropper.apply(transform, to: cgImage)
+            return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
         }
-        return NSImage(contentsOfFile: path)
+        return fallback
     }
 }
 
@@ -79,6 +98,7 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
 
     public let path: String
     public let maxPixelSize: Int
+    public let transform: SourceIconTransform
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let failure: () -> Failure
 
@@ -87,18 +107,20 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     public init(
         path: String,
         maxPixelSize: Int,
+        transform: SourceIconTransform = .none,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder failure: @escaping () -> Failure
     ) {
         self.path = path
         self.maxPixelSize = maxPixelSize
+        self.transform = transform
         self.placeholder = placeholder
         self.failure = failure
     }
 
     public var body: some View {
         Group {
-            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
+            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
                 Image(nsImage: cached)
                     .resizable()
                     .interpolation(.high)
@@ -117,16 +139,21 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                 }
             }
         }
-        .task(id: "\(path)#\(maxPixelSize)") {
-            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize) {
+        .task(id: "\(path)#\(maxPixelSize)#\(transform.rawValue)") {
+            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
                 state = .loaded(cached)
                 return
             }
             state = .loading
             let expectedPath = path
             let expectedSize = maxPixelSize
-            ImageCache.shared.loadImage(path: expectedPath, maxPixelSize: expectedSize) { image in
-                guard path == expectedPath && maxPixelSize == expectedSize else { return }
+            let expectedTransform = transform
+            ImageCache.shared.loadImage(
+                path: expectedPath,
+                maxPixelSize: expectedSize,
+                transform: expectedTransform
+            ) { image in
+                guard path == expectedPath && maxPixelSize == expectedSize && transform == expectedTransform else { return }
                 if let image {
                     state = .loaded(image)
                 } else {

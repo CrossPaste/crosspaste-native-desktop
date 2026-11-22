@@ -15,6 +15,7 @@ public struct PasteDetailSheetView: View {
     public let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
     public init(
         detail: PasteDetailViewModel,
@@ -87,9 +88,11 @@ public struct PasteDetailSheetView: View {
             Spacer(minLength: 0)
 
             if let iconPath = detail.sourceIconPath {
+                let sizePx = max(Int((28 * displayScale).rounded()), 1)
                 AsyncCachedImage(
                     path: iconPath,
-                    maxPixelSize: 64,
+                    maxPixelSize: SourceIconCropper.trimRequestSize(sizePx: sizePx),
+                    transform: .alphaTrim,
                     placeholder: {
                         Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
                             .font(.system(size: 18))
@@ -102,7 +105,6 @@ public struct PasteDetailSheetView: View {
                     }
                 )
                 .frame(width: 28, height: 28)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
                 Image(systemName: SearchWindowMetrics.symbolName(for: detail.kind))
                     .font(.system(size: 18))
