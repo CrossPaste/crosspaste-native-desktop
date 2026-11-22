@@ -2,6 +2,7 @@ import AppKit
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
+import SwiftUI
 import XCTest
 
 private final class LockedBox<T>: @unchecked Sendable {
@@ -729,6 +730,393 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertFalse(panel.canBecomeMain)
         XCTAssertTrue(panel.isFloatingPanel)
         XCTAssertFalse(panel.hidesOnDeactivate)
+        let popUpMenuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        XCTAssertEqual(panel.level.rawValue, popUpMenuLevel)
+        XCTAssertGreaterThan(panel.level.rawValue, dockLevel)
+    }
+
+    @MainActor
+    func testPasteCardSingleClickSelectsImmediatelyAndSeparateClicksDoNotPaste() {
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let card = makeCard(id: 901, preview: "Hello world")
+
+        var selectCount = 0
+        var doubleTapCount = 0
+        var titleEditCount = 0
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: metrics,
+                isSelected: false,
+                showTop9: false,
+                relativeTime: "now",
+                tags: [],
+                onSelect: { selectCount += 1 },
+                onDoubleTap: { doubleTapCount += 1 },
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onBeginTitleEdit: { titleEditCount += 1 },
+                onToggleTag: { _ in },
+                onDelete: {}
+            )
+        )
+        hostingView.frame = NSRect(origin: .zero, size: NSSize(width: metrics.cardSize, height: metrics.cardSize))
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func sendClick(at point: NSPoint, clickCount: Int, timestamp: TimeInterval, viaApp: Bool = false) {
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) else {
+                XCTFail("Failed to construct mouse events")
+                return
+            }
+            if viaApp {
+                NSApp.sendEvent(down)
+                NSApp.sendEvent(up)
+            } else {
+                window.sendEvent(down)
+                window.sendEvent(up)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        // 1) First click selects immediately without waiting for double-click timeout.
+        let t0 = ProcessInfo.processInfo.systemUptime
+        sendClick(at: NSPoint(x: 40, y: 40), clickCount: 1, timestamp: t0)
+        XCTAssertEqual(selectCount, 1, "Single click should select immediately")
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // 2) Second independent click (clickCount == 1, 172 pt away, 0.4 s later) must NOT trigger paste.
+        sendClick(at: NSPoint(x: 212, y: 40), clickCount: 1, timestamp: t0 + 0.4)
+        XCTAssertEqual(selectCount, 2, "Second independent click should only select")
+        XCTAssertEqual(doubleTapCount, 0, "Separate single clicks must not trigger double-click paste")
+
+        // 3) Two independent single clicks (clickCount == 1) via NSApp even at the same point must NOT paste.
+        let t1 = t0 + 1.2
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t1, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t1 + 0.1, viaApp: true)
+        XCTAssertEqual(doubleTapCount, 0, "Two clickCount == 1 events must not trigger paste")
+
+        // 4) True in-place double-click (clickCount 1 -> 2) triggers paste once; triple-click does not repeat.
+        let t2 = t1 + 0.8
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 1, timestamp: t2, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 2, timestamp: t2 + 0.1, viaApp: true)
+        sendClick(at: NSPoint(x: 120, y: 60), clickCount: 3, timestamp: t2 + 0.2, viaApp: true)
+        XCTAssertEqual(doubleTapCount, 1, "In-place double-click should trigger paste exactly once")
+
+        // 5) Slow double-click near NSEvent.doubleClickInterval where mouseUp gap exceeds the
+        // interval (e.g. down gap 460ms, second press held 105ms -> up gap 545ms) still pastes.
+        let t3 = t2 + 1.0
+        let downGap = max(0.05, NSEvent.doubleClickInterval - 0.04)
+        func sendTimedClick(at point: NSPoint, clickCount: Int, downTime: TimeInterval, holdDuration: TimeInterval) {
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: downTime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 10,
+                clickCount: clickCount,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: downTime + holdDuration,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 11,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) else {
+                XCTFail("Failed to construct timed mouse events")
+                return
+            }
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        sendTimedClick(at: NSPoint(x: 120, y: 60), clickCount: 1, downTime: t3, holdDuration: 0.02)
+        sendTimedClick(at: NSPoint(x: 120, y: 60), clickCount: 2, downTime: t3 + downGap, holdDuration: 0.105)
+        XCTAssertEqual(doubleTapCount, 2, "Valid AppKit double-click whose mouseUp exceeds doubleClickInterval must still paste")
+
+        // 6) Clicking the title text starts inline title editing without triggering paste.
+        sendClick(
+            at: NSPoint(x: 40, y: metrics.cardSize - 20),
+            clickCount: 1,
+            timestamp: t3 + 1.2,
+            viaApp: true
+        )
+        XCTAssertEqual(titleEditCount, 1, "Clicking title should begin inline title edit")
+        XCTAssertEqual(doubleTapCount, 2)
+    }
+
+    @MainActor
+    func testCardInteractionNSViewSelectsOnMouseDownAndRejectsStaleGapDoubleClick() {
+        let view = CardInteractionNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        var selectCount = 0
+        var doubleTapCount = 0
+        view.onSelect = { selectCount += 1 }
+        view.onDoubleTap = { doubleTapCount += 1 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+
+        func makeEvent(_ type: NSEvent.EventType, clickCount: Int, timestamp: TimeInterval) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: 100, y: 100),
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: type == .leftMouseDown ? 1.0 : 0.0
+            )!
+        }
+
+        // Pressing mouseDown immediately selects (before mouseUp arrives).
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 1, timestamp: 10.0))
+        XCTAssertEqual(selectCount, 1, "Selection must happen immediately on mouseDown")
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 1, timestamp: 10.02))
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // 10 seconds later, a stray clickCount == 2 (e.g. first click landed in gap) must NOT paste.
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 2, timestamp: 20.15))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 2, timestamp: 20.17))
+        XCTAssertEqual(doubleTapCount, 0, "Stale first-click timestamp must not pair with a later clickCount == 2")
+    }
+
+    @MainActor
+    func testCardDragProviderNativeDraggingItemsDeliversFullTextOnSlowLoadAndOmitsTruncatedPreviewOnTimeout() {
+        let fullText = String(repeating: "A", count: 400)
+        let truncatedPreview = String(repeating: "A", count: 240) + "…"
+        let card = makeCard(id: 950, preview: truncatedPreview)
+        let detail = PasteDetailViewModel(
+            id: 950,
+            createdAtMs: 1_700_000_000_000,
+            kind: .text,
+            title: nil,
+            sourceApp: nil,
+            sourceIconPath: nil,
+            fullText: fullText,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            urlTitle: nil,
+            colorArgb: nil,
+            imagePath: nil,
+            imageWidth: nil,
+            imageHeight: nil,
+            filePaths: [],
+            sizeBytes: 400,
+            favorite: false,
+            isRemote: false,
+            tagIds: []
+        )
+
+        // 1) Slow detail load (>2s, exceeding previous hardcoded 2s limit) still delivers full text.
+        let slowPasteboard = NSPasteboard.withUniqueName()
+        defer { slowPasteboard.releaseGlobally() }
+
+        let slowItems = CardDragProvider.makeDraggingItems(
+            for: card,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { completion in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.25) {
+                    completion(detail)
+                }
+            },
+            at: NSPoint(x: 50, y: 50)
+        )
+        XCTAssertEqual(slowItems.count, 1)
+        let slowWriters = slowItems.compactMap { $0.item as? NSPasteboardWriting }
+        XCTAssertEqual(slowWriters.count, 1)
+        XCTAssertTrue(slowPasteboard.writeObjects(slowWriters))
+        XCTAssertEqual(
+            slowPasteboard.string(forType: .string),
+            fullText,
+            "Slow detail load must deliver full non-truncated text rather than preview"
+        )
+
+        // 2) Timeout must omit data rather than silently delivering the truncated preview.
+        let timeoutPasteboard = NSPasteboard.withUniqueName()
+        defer { timeoutPasteboard.releaseGlobally() }
+
+        let timeoutItems = CardDragProvider.makeDraggingItems(
+            for: card,
+            cachedMultiFileURLs: [],
+            loadDetailAsync: { completion in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+                    completion(detail)
+                }
+            },
+            at: NSPoint(x: 50, y: 50),
+            detailTimeout: 0.05
+        )
+        let timeoutWriters = timeoutItems.compactMap { $0.item as? NSPasteboardWriting }
+        XCTAssertEqual(timeoutWriters.count, 1)
+        XCTAssertTrue(timeoutPasteboard.writeObjects(timeoutWriters))
+        XCTAssertNil(
+            timeoutPasteboard.string(forType: .string),
+            "Timed-out detail load must not silently deliver truncated card.preview"
+        )
+    }
+
+    @MainActor
+    func testPasteCardGapClickFollowedByAdjacentCardDoubleClickCountDoesNotPaste() {
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+        let card1 = makeCard(id: 911, preview: "First card")
+        let card2 = makeCard(id: 912, preview: "Second card")
+        let gap = SearchWindowMetrics.padding
+        let totalWidth = metrics.cardSize * 2 + gap
+
+        var card2SelectCount = 0
+        var card2DoubleTapCount = 0
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: totalWidth, height: metrics.cardSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: HStack(spacing: gap) {
+                PasteCardRowView(
+                    card: card1,
+                    index: 0,
+                    metrics: metrics,
+                    isSelected: true,
+                    showTop9: false,
+                    relativeTime: "now",
+                    tags: [],
+                    onSelect: {},
+                    onDoubleTap: {},
+                    onCopy: {},
+                    onPaste: { _ in },
+                    onOpenDetail: {},
+                    onToggleTag: { _ in },
+                    onDelete: {}
+                )
+                PasteCardRowView(
+                    card: card2,
+                    index: 1,
+                    metrics: metrics,
+                    isSelected: false,
+                    showTop9: false,
+                    relativeTime: "now",
+                    tags: [],
+                    onSelect: { card2SelectCount += 1 },
+                    onDoubleTap: { card2DoubleTapCount += 1 },
+                    onCopy: {},
+                    onPaste: { _ in },
+                    onOpenDetail: {},
+                    onToggleTag: { _ in },
+                    onDelete: {}
+                )
+            }
+            .frame(width: totalWidth, height: metrics.cardSize)
+        )
+        hostingView.frame = NSRect(origin: .zero, size: NSSize(width: totalWidth, height: metrics.cardSize))
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func sendClick(at point: NSPoint, clickCount: Int, timestamp: TimeInterval) {
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: 1.0
+            ),
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: point,
+                modifierFlags: [],
+                timestamp: timestamp + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 2,
+                clickCount: clickCount,
+                pressure: 0.0
+            ) else {
+                XCTFail("Failed to construct mouse events")
+                return
+            }
+            window.sendEvent(down)
+            window.sendEvent(up)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+
+        // First click lands in the gap just to the left of card2; second click 150ms later
+        // lands 2pt inside card2 with clickCount == 2. Card2 must never trigger paste.
+        let t0 = ProcessInfo.processInfo.systemUptime
+        let card2LeftEdge = metrics.cardSize + gap
+        sendClick(at: NSPoint(x: card2LeftEdge - 1, y: 60), clickCount: 1, timestamp: t0)
+        sendClick(at: NSPoint(x: card2LeftEdge + 1, y: 60), clickCount: 2, timestamp: t0 + 0.15)
+        XCTAssertEqual(card2DoubleTapCount, 0, "Gap click followed by clickCount == 2 on adjacent card must not paste")
+
+        // A direct single click at the exact same edge point selects card2 immediately.
+        let beforeEdgeClick = card2SelectCount
+        sendClick(at: NSPoint(x: card2LeftEdge + 1, y: 60), clickCount: 1, timestamp: t0 + 0.8)
+        XCTAssertEqual(card2SelectCount, beforeEdgeClick + 1, "Single click on card2 edge should select immediately")
+        XCTAssertEqual(card2DoubleTapCount, 0)
+
+        // A true double-click inside card2 still pastes once.
+        let t1 = t0 + 1.5
+        sendClick(at: NSPoint(x: card2LeftEdge + 40, y: 60), clickCount: 1, timestamp: t1)
+        sendClick(at: NSPoint(x: card2LeftEdge + 40, y: 60), clickCount: 2, timestamp: t1 + 0.1)
+        XCTAssertEqual(card2DoubleTapCount, 1, "True in-card double-click should paste once")
     }
 
     @MainActor

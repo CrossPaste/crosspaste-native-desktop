@@ -78,7 +78,9 @@ public final class CrossPastePanel: NSPanel {
             defer: false
         )
         isFloatingPanel = true
-        level = .floating
+        // Match Kotlin MacosApi.swift (`CGWindowLevelForKey(.popUpMenuWindow)`), keeping the
+        // bottom-docked search window above the Dock and regular windows.
+        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)))
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
