@@ -5,3 +5,5 @@
 .vscode/
 /ai/
 /.dev-data/
+__pycache__/
+*.pyc

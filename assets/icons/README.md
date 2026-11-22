@@ -5,8 +5,13 @@
 ## Structure
 
 - `manifest.toml` — Declarative catalog of all icons (`material` Rounded / RoundedFilled + `custom` SVGs) and their rendering mode (`monochrome` vs `multicolor`).
-- `material/` — Upstream Google Material Symbols Rounded SVGs (`weight=400, optical_size=24`, outlined and filled), matching `com.composables:icons-material-symbols-rounded(-filled)-cmp` from the Kotlin desktop app. Committed to git so normal builds stay offline.
+- `material/` — Upstream Google Material Symbols Rounded SVGs (`weight=400, optical_size=24`, outlined and filled), matching `com.composables:icons-material-symbols-rounded(-filled)-cmp` from the Kotlin desktop app. Committed to git so normal builds stay offline. Licensed under the Apache License 2.0 — see [`material/LICENSE`](material/LICENSE).
 - `custom/` — CrossPaste custom device, UI, and brand SVGs migrated from Kotlin `composeResources/drawable/`.
+
+## Licensing & Attribution
+
+- Source SVGs in `assets/icons/material/` originate from [google/material-design-icons](https://github.com/google/material-design-icons) and are licensed under the **Apache License 2.0** (full copy in [`assets/icons/material/LICENSE`](material/LICENSE)).
+- The generated platform artifacts (`apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift`, `apps/windows/src/CrossPaste.Windows/Icons/CrossPasteIcons.g.cs`, `apps/linux/src/icons.rs`, and the corresponding `cp-*-symbolic.svg` files under `apps/linux/data/icons/hicolor/scalable/actions/`) contain modified/normalized path data derived from those Material Symbols SVGs (coordinate normalization from `0 -960 960 960` to `0 0 24 24` and explicit fill-rule annotations). Those Material Symbols entries remain subject to Apache License 2.0; binary distributions bundling the icons must include a copy of `assets/icons/material/LICENSE`.
 
 ## Generated Platform Outputs
 

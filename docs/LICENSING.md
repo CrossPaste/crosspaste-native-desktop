@@ -24,3 +24,12 @@ GPLv2-only sources, so new code must not translate such sources into Rust.
   Swing's `RTFParser`/`RTFReader` and of the JDK's `charsets/*.txt` tables. It has to be
   reimplemented from the RTF specification (and the tables regenerated from the Unicode
   Consortium's mapping data, with its notice) before the first binary release.
+- Shared Material Symbols Rounded SVGs in `assets/icons/material/` — along with the normalized
+  `0 0 24 24` path data and platform catalogs generated from them into
+  `apps/macos/Sources/CrossPasteCore/Icons/CrossPasteIcons.swift`,
+  `apps/windows/src/CrossPaste.Windows/Icons/CrossPasteIcons.g.cs`, `apps/linux/src/icons.rs`, and
+  `apps/linux/data/icons/hicolor/scalable/actions/cp-*.svg` — are derived from
+  [google/material-design-icons](https://github.com/google/material-design-icons) under the
+  **Apache License 2.0** (compatible with AGPL-3.0). A full copy of the upstream license is kept at
+  `assets/icons/material/LICENSE` and must be shipped with application distributions that bundle
+  these icons.

@@ -17,9 +17,13 @@ public struct CrossPasteIconView: View {
     public var body: some View {
         Group {
             switch icon.renderMode {
-            case .monochromeFill:
-                CrossPasteIconShape(icon: icon)
-                    .fill()
+            case let .monochromeFill(layers):
+                ZStack {
+                    ForEach(Array(layers.enumerated()), id: \.offset) { index, layer in
+                        CrossPasteIconLayerShape(icon: icon, layerIndex: index)
+                            .fill(style: FillStyle(eoFill: layer.evenOdd))
+                    }
+                }
             case let .monochromeStroke(_, strokeWidth):
                 CrossPasteIconShape(icon: icon)
                     .stroke(
@@ -51,27 +55,66 @@ public struct CrossPasteIconShape: Shape {
     }
 
     public func path(in rect: CGRect) -> Path {
-        guard let cgPath = CrossPasteIconCache.shared.cgPath(for: icon) else {
+        guard let cgPath = CrossPasteIconCache.shared.strokeCGPath(for: icon) else {
             return Path()
         }
-        let scale = min(rect.width, rect.height) / 24.0
-        let dx = rect.minX + (rect.width - 24.0 * scale) / 2.0
-        let dy = rect.minY + (rect.height - 24.0 * scale) / 2.0
-        var transform = CGAffineTransform(translationX: dx, y: dy)
-            .scaledBy(x: scale, y: scale)
-        if let scaled = cgPath.copy(using: &transform) {
-            return Path(scaled)
-        }
-        return Path(cgPath)
+        return scaledPath(cgPath, in: rect)
     }
+}
+
+private struct CrossPasteIconLayerShape: Shape {
+    let icon: CrossPasteIcon
+    let layerIndex: Int
+
+    func path(in rect: CGRect) -> Path {
+        let paths = CrossPasteIconCache.shared.fillCGPaths(for: icon)
+        guard layerIndex < paths.count else { return Path() }
+        return scaledPath(paths[layerIndex], in: rect)
+    }
+}
+
+private func scaledPath(_ cgPath: CGPath, in rect: CGRect) -> Path {
+    let scale = min(rect.width, rect.height) / 24.0
+    let dx = rect.minX + (rect.width - 24.0 * scale) / 2.0
+    let dy = rect.minY + (rect.height - 24.0 * scale) / 2.0
+    var transform = CGAffineTransform(translationX: dx, y: dy)
+        .scaledBy(x: scale, y: scale)
+    if let scaled = cgPath.copy(using: &transform) {
+        return Path(scaled)
+    }
+    return Path(cgPath)
 }
 
 public extension CrossPasteIcon {
     /// Renders an AppKit `NSImage` (template image for monochrome icons when `tintColor` is nil).
     func nsImage(size: CGFloat = 16, tintColor: NSColor? = nil) -> NSImage? {
         switch renderMode {
-        case .monochromeFill, .monochromeStroke:
-            guard let cgPath = CrossPasteIconCache.shared.cgPath(for: self) else { return nil }
+        case let .monochromeFill(layers):
+            let cgPaths = CrossPasteIconCache.shared.fillCGPaths(for: self)
+            guard !cgPaths.isEmpty else { return nil }
+            let imageSize = NSSize(width: size, height: size)
+            let image = NSImage(size: imageSize, flipped: true) { rect in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let scale = min(rect.width, rect.height) / 24.0
+                let dx = (rect.width - 24.0 * scale) / 2.0
+                let dy = (rect.height - 24.0 * scale) / 2.0
+                ctx.saveGState()
+                ctx.translateBy(x: dx, y: dy)
+                ctx.scaleBy(x: scale, y: scale)
+                let color = (tintColor ?? .labelColor).cgColor
+                ctx.setFillColor(color)
+                for (cgPath, layer) in zip(cgPaths, layers) {
+                    ctx.addPath(cgPath)
+                    ctx.fillPath(using: layer.evenOdd ? .evenOdd : .winding)
+                }
+                ctx.restoreGState()
+                return true
+            }
+            image.isTemplate = (tintColor == nil)
+            return image
+
+        case let .monochromeStroke(_, strokeWidth):
+            guard let cgPath = CrossPasteIconCache.shared.strokeCGPath(for: self) else { return nil }
             let imageSize = NSSize(width: size, height: size)
             let image = NSImage(size: imageSize, flipped: true) { rect in
                 guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
@@ -83,31 +126,39 @@ public extension CrossPasteIcon {
                 ctx.scaleBy(x: scale, y: scale)
                 ctx.addPath(cgPath)
                 let color = (tintColor ?? .labelColor).cgColor
-                switch self.renderMode {
-                case .monochromeFill:
-                    ctx.setFillColor(color)
-                    ctx.fillPath()
-                case let .monochromeStroke(_, strokeWidth):
-                    ctx.setStrokeColor(color)
-                    ctx.setLineWidth(strokeWidth)
-                    ctx.setLineCap(.round)
-                    ctx.setLineJoin(.round)
-                    ctx.strokePath()
-                case .multicolor:
-                    break
-                }
+                ctx.setStrokeColor(color)
+                ctx.setLineWidth(strokeWidth)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.strokePath()
                 ctx.restoreGState()
                 return true
             }
             image.isTemplate = (tintColor == nil)
             return image
+
         case let .multicolor(svgMarkup):
             guard let base = CrossPasteIconCache.shared.multicolorImage(for: self, svgMarkup: svgMarkup) else {
                 return nil
             }
-            let resized = base.copy() as? NSImage ?? base
-            resized.size = NSSize(width: size, height: size)
-            return resized
+            let srcSize = base.size
+            guard srcSize.width > 0, srcSize.height > 0 else {
+                return base
+            }
+            let canvasSize = NSSize(width: size, height: size)
+            return NSImage(size: canvasSize, flipped: false) { rect in
+                let scale = min(rect.width / srcSize.width, rect.height / srcSize.height)
+                let drawWidth = srcSize.width * scale
+                let drawHeight = srcSize.height * scale
+                let drawRect = NSRect(
+                    x: rect.minX + (rect.width - drawWidth) / 2.0,
+                    y: rect.minY + (rect.height - drawHeight) / 2.0,
+                    width: drawWidth,
+                    height: drawHeight
+                )
+                base.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                return true
+            }
         }
     }
 }
@@ -116,28 +167,44 @@ final class CrossPasteIconCache: @unchecked Sendable {
     static let shared = CrossPasteIconCache()
 
     private let lock = NSLock()
-    private var pathCache: [CrossPasteIcon: CGPath] = [:]
+    private var fillPathCache: [CrossPasteIcon: [CGPath]] = [:]
+    private var strokePathCache: [CrossPasteIcon: CGPath] = [:]
     private var multicolorCache: [CrossPasteIcon: NSImage] = [:]
 
-    func cgPath(for icon: CrossPasteIcon) -> CGPath? {
+    func fillCGPaths(for icon: CrossPasteIcon) -> [CGPath] {
         lock.lock()
-        if let cached = pathCache[icon] {
+        if let cached = fillPathCache[icon] {
             lock.unlock()
             return cached
         }
         lock.unlock()
 
-        let pathData: String
-        switch icon.renderMode {
-        case let .monochromeFill(data), let .monochromeStroke(data, _):
-            pathData = data
-        case .multicolor:
+        guard case let .monochromeFill(layers) = icon.renderMode else {
+            return []
+        }
+
+        let parsed = layers.map { SVGPathParser.parse($0.pathData) }
+        lock.lock()
+        fillPathCache[icon] = parsed
+        lock.unlock()
+        return parsed
+    }
+
+    func strokeCGPath(for icon: CrossPasteIcon) -> CGPath? {
+        lock.lock()
+        if let cached = strokePathCache[icon] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard case let .monochromeStroke(data, _) = icon.renderMode else {
             return nil
         }
 
-        let parsed = SVGPathParser.parse(pathData)
+        let parsed = SVGPathParser.parse(data)
         lock.lock()
-        pathCache[icon] = parsed
+        strokePathCache[icon] = parsed
         lock.unlock()
         return parsed
     }

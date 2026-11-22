@@ -69,39 +69,72 @@ public sealed class CrossPasteIconView : ContentControl
         switch (spec.Mode)
         {
             case CrossPasteIconMode.MonochromeFill:
-            case CrossPasteIconMode.MonochromeStroke:
             {
-                if (string.IsNullOrEmpty(spec.PathData))
+                if (spec.FillPaths is null || spec.FillPaths.Length == 0)
                 {
                     Content = null;
                     return;
                 }
 
-                var geometry = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), spec.PathData);
+                var canvas = new Canvas
+                {
+                    Width = 24.0,
+                    Height = 24.0,
+                };
+
+                foreach (var pathMarkup in spec.FillPaths)
+                {
+                    var geometry = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), pathMarkup);
+                    var shape = new XamlPath
+                    {
+                        Data = geometry,
+                    };
+                    shape.SetBinding(
+                        Microsoft.UI.Xaml.Shapes.Shape.FillProperty,
+                        new Binding
+                        {
+                            Source = this,
+                            Path = new PropertyPath(nameof(Foreground)),
+                            Mode = BindingMode.OneWay,
+                        });
+                    canvas.Children.Add(shape);
+                }
+
+                Content = new Viewbox
+                {
+                    Width = size,
+                    Height = size,
+                    Stretch = Stretch.Uniform,
+                    Child = canvas,
+                };
+                break;
+            }
+
+            case CrossPasteIconMode.MonochromeStroke:
+            {
+                if (string.IsNullOrEmpty(spec.StrokePath))
+                {
+                    Content = null;
+                    return;
+                }
+
+                var geometry = (Geometry)XamlBindingHelper.ConvertValue(typeof(Geometry), spec.StrokePath);
                 var shape = new XamlPath
                 {
                     Data = geometry,
+                    StrokeThickness = spec.StrokeWidth,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
                 };
-
-                var foregroundBinding = new Binding
-                {
-                    Source = this,
-                    Path = new PropertyPath(nameof(Foreground)),
-                    Mode = BindingMode.OneWay,
-                };
-
-                if (spec.Mode == CrossPasteIconMode.MonochromeFill)
-                {
-                    shape.SetBinding(Microsoft.UI.Xaml.Shapes.Shape.FillProperty, foregroundBinding);
-                }
-                else
-                {
-                    shape.SetBinding(Microsoft.UI.Xaml.Shapes.Shape.StrokeProperty, foregroundBinding);
-                    shape.StrokeThickness = spec.StrokeWidth;
-                    shape.StrokeStartLineCap = PenLineCap.Round;
-                    shape.StrokeEndLineCap = PenLineCap.Round;
-                    shape.StrokeLineJoin = PenLineJoin.Round;
-                }
+                shape.SetBinding(
+                    Microsoft.UI.Xaml.Shapes.Shape.StrokeProperty,
+                    new Binding
+                    {
+                        Source = this,
+                        Path = new PropertyPath(nameof(Foreground)),
+                        Mode = BindingMode.OneWay,
+                    });
 
                 var canvas = new Canvas
                 {

@@ -33,7 +33,7 @@ class IconGeneratorTests(unittest.TestCase):
         )
         icon = gen.normalize_monochrome_svg("box", svg, "material/box.svg")
         self.assertEqual(icon.mode, "monochrome_fill")
-        self.assertEqual(icon.path_data, "M6 18 H18 V6 H6 V18 Z")
+        self.assertEqual(icon.fill_layers, (("nonzero", "M6 18 H18 V6 H6 V18 Z"),))
 
     def test_non_square_viewbox_centers_preserving_aspect_ratio(self) -> None:
         svg = (
@@ -42,7 +42,7 @@ class IconGeneratorTests(unittest.TestCase):
             "</svg>"
         )
         icon = gen.normalize_monochrome_svg("tall", svg, "custom/tall.svg")
-        self.assertEqual(icon.path_data, "M6 0 H18 V24 H6 Z")
+        self.assertEqual(icon.fill_layers, (("nonzero", "M6 0 H18 V24 H6 Z"),))
 
     def test_compact_arc_flags_without_spaces(self) -> None:
         svg = (
@@ -54,7 +54,7 @@ class IconGeneratorTests(unittest.TestCase):
         icon = gen.normalize_monochrome_svg("arc", svg, "custom/arc.svg")
         self.assertEqual(icon.mode, "monochrome_stroke")
         self.assertEqual(icon.stroke_width, 2.0)
-        self.assertEqual(icon.path_data, "M9 9 A3 3 0 0 1 14.5 10")
+        self.assertEqual(icon.stroke_path, "M9 9 A3 3 0 0 1 14.5 10")
 
     def test_basic_shapes_converted_to_paths(self) -> None:
         svg = (
@@ -66,8 +66,49 @@ class IconGeneratorTests(unittest.TestCase):
         )
         icon = gen.normalize_monochrome_svg("combo", svg, "custom/combo.svg")
         self.assertEqual(icon.mode, "monochrome_stroke")
-        self.assertIn("A10 10 0 1 0 22 12", icon.path_data or "")
-        self.assertIn("M12 8 L12 16", icon.path_data or "")
+        self.assertIn("A10 10 0 1 0 22 12", icon.stroke_path or "")
+        self.assertIn("M12 8 L12 16", icon.stroke_path or "")
+
+    def test_fill_rule_preservation_and_mixed_rule_grouping(self) -> None:
+        even_odd_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+            '<path fill-rule="evenodd" d="M2 2h20v20H2Z M8 8h8v8H8Z"/>'
+            "</svg>"
+        )
+        icon = gen.normalize_monochrome_svg("eo", even_odd_svg, "custom/eo.svg")
+        self.assertEqual(len(icon.fill_layers), 1)
+        self.assertEqual(icon.fill_layers[0][0], "evenodd")
+
+        mixed_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+            '<path fill-rule="evenodd" d="M2 2h8v8H2Z"/>'
+            '<path fill-rule="nonzero" d="M12 12h8v8h-8Z"/>'
+            "</svg>"
+        )
+        mixed = gen.normalize_monochrome_svg("mixed", mixed_svg, "custom/mixed.svg")
+        self.assertEqual([rule for rule, _ in mixed.fill_layers], ["evenodd", "nonzero"])
+
+    def test_generated_platform_fill_rules_match_source(self) -> None:
+        swift_text = gen.MACOS_OUT.read_text(encoding="utf-8")
+        self.assertRegex(swift_text, r"case \.deviceIpad:.*evenOdd: true")
+        self.assertRegex(swift_text, r"case \.deviceIphone:.*evenOdd: true")
+        self.assertRegex(swift_text, r"case \.deviceHarmony:.*evenOdd: true.*evenOdd: false")
+        self.assertRegex(swift_text, r"case \.linkOff:.*evenOdd: false")
+        self.assertRegex(swift_text, r"case \.power:.*evenOdd: false")
+
+        cs_text = gen.WINDOWS_OUT.read_text(encoding="utf-8")
+        self.assertRegex(cs_text, r'CrossPasteIcon\.DeviceIpad => new\("device_ipad", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F0 ')
+        self.assertRegex(cs_text, r'CrossPasteIcon\.DeviceHarmony => new\("device_harmony", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F0 .*", "F1 ')
+        self.assertRegex(cs_text, r'CrossPasteIcon\.LinkOff => new\("link_off", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F1 ')
+        self.assertRegex(cs_text, r'CrossPasteIcon\.Power => new\("power", CrossPasteIconMode\.MonochromeFill, new\[\] \{ "F1 ')
+
+        ipad_linux = (gen.LINUX_ICONS_DIR / "cp-device-ipad-symbolic.svg").read_text(encoding="utf-8")
+        self.assertIn('fill-rule="evenodd"', ipad_linux)
+        harmony_linux = (gen.LINUX_ICONS_DIR / "cp-device-harmony-symbolic.svg").read_text(encoding="utf-8")
+        self.assertIn('fill-rule="evenodd"', harmony_linux)
+        self.assertIn('fill-rule="nonzero"', harmony_linux)
+        power_linux = (gen.LINUX_ICONS_DIR / "cp-power-symbolic.svg").read_text(encoding="utf-8")
+        self.assertIn('fill-rule="nonzero"', power_linux)
 
     def test_manifest_and_generated_outputs_are_in_sync(self) -> None:
         self.assertEqual(sync.main(["--verify"]), 0)

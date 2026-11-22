@@ -76,7 +76,8 @@ SWIFT_KEYWORDS = {
 class NormalizedIcon:
     icon_id: str
     mode: str  # "monochrome_fill", "monochrome_stroke", "multicolor"
-    path_data: str | None
+    fill_layers: tuple[tuple[str, str], ...]  # ((fill_rule, path_data), ...)
+    stroke_path: str | None
     stroke_width: float
     source_rel_path: str
     raw_svg: str
@@ -403,15 +404,30 @@ def shape_element_to_path(elem: ET.Element) -> str | None:
     return None
 
 
-def iter_shape_elements(elem: ET.Element) -> Iterable[ET.Element]:
+def extract_fill_rule(elem: ET.Element, inherited: str) -> str:
+    attr = elem.attrib.get("fill-rule", "").strip().lower()
+    if attr in ("evenodd", "nonzero"):
+        return attr
+    style = elem.attrib.get("style", "")
+    if style:
+        m = re.search(r"fill-rule\s*:\s*(evenodd|nonzero)", style, re.IGNORECASE)
+        if m:
+            return m.group(1).lower()
+    return inherited
+
+
+def iter_shape_elements(
+    elem: ET.Element, inherited_fill_rule: str = "nonzero"
+) -> Iterable[tuple[ET.Element, str]]:
+    current_rule = extract_fill_rule(elem, inherited_fill_rule)
     for child in elem:
         tag = strip_ns(child.tag)
         if tag in ("defs", "title", "desc", "metadata"):
             continue
         if tag == "g":
-            yield from iter_shape_elements(child)
+            yield from iter_shape_elements(child, current_rule)
         else:
-            yield child
+            yield child, extract_fill_rule(child, current_rule)
 
 
 def normalize_monochrome_svg(icon_id: str, svg_text: str, rel_path: str) -> NormalizedIcon:
@@ -429,8 +445,9 @@ def normalize_monochrome_svg(icon_id: str, svg_text: str, rel_path: str) -> Norm
     is_stroke = root_fill == "none" and bool(root_stroke) and root_stroke != "none"
     stroke_width_raw = parse_length(root.attrib.get("stroke-width")) or 2.0
 
-    transformed_parts: list[str] = []
-    for elem in iter_shape_elements(root):
+    stroke_parts: list[str] = []
+    fill_groups: list[tuple[str, list[str]]] = []
+    for elem, elem_fill_rule in iter_shape_elements(root):
         elem_fill = elem.attrib.get("fill", "").strip().lower()
         elem_stroke = elem.attrib.get("stroke", "").strip().lower()
         if elem_fill == "none" and not is_stroke and not elem_stroke:
@@ -444,20 +461,38 @@ def normalize_monochrome_svg(icon_id: str, svg_text: str, rel_path: str) -> Norm
 
         raw_d = shape_element_to_path(elem)
         if raw_d:
-            transformed_parts.append(transform_path_data(raw_d, scale, offset_x, offset_y))
+            transformed = transform_path_data(raw_d, scale, offset_x, offset_y)
+            if is_stroke:
+                stroke_parts.append(transformed)
+            else:
+                if fill_groups and fill_groups[-1][0] == elem_fill_rule:
+                    fill_groups[-1][1].append(transformed)
+                else:
+                    fill_groups.append((elem_fill_rule, [transformed]))
 
-    if not transformed_parts:
+    if is_stroke:
+        if not stroke_parts:
+            raise ValueError(f"No drawable vector paths found for monochrome icon '{icon_id}'")
+        return NormalizedIcon(
+            icon_id=icon_id,
+            mode="monochrome_stroke",
+            fill_layers=(),
+            stroke_path=" ".join(stroke_parts),
+            stroke_width=round(stroke_width_raw * scale, 3),
+            source_rel_path=rel_path,
+            raw_svg=svg_text.strip(),
+        )
+
+    if not fill_groups:
         raise ValueError(f"No drawable vector paths found for monochrome icon '{icon_id}'")
 
-    combined_d = " ".join(transformed_parts)
-    normalized_sw = round(stroke_width_raw * scale, 3) if is_stroke else 0.0
-    mode = "monochrome_stroke" if is_stroke else "monochrome_fill"
-
+    fill_layers = tuple((rule, " ".join(parts)) for rule, parts in fill_groups)
     return NormalizedIcon(
         icon_id=icon_id,
-        mode=mode,
-        path_data=combined_d,
-        stroke_width=normalized_sw,
+        mode="monochrome_fill",
+        fill_layers=fill_layers,
+        stroke_path=None,
+        stroke_width=0.0,
         source_rel_path=rel_path,
         raw_svg=svg_text.strip(),
     )
@@ -500,7 +535,8 @@ def load_icons() -> list[NormalizedIcon]:
                 NormalizedIcon(
                     icon_id=icon_id,
                     mode="multicolor",
-                    path_data=None,
+                    fill_layers=(),
+                    stroke_path=None,
                     stroke_width=0.0,
                     source_rel_path=rel_path,
                     raw_svg=svg_text.strip(),
@@ -539,8 +575,18 @@ def generate_macos_swift(icons: list[NormalizedIcon]) -> str:
         "import CoreGraphics",
         "import Foundation",
         "",
+        "public struct CrossPasteIconFillLayer: Equatable, Sendable {",
+        "    public let pathData: String",
+        "    public let evenOdd: Bool",
+        "",
+        "    public init(pathData: String, evenOdd: Bool) {",
+        "        self.pathData = pathData",
+        "        self.evenOdd = evenOdd",
+        "    }",
+        "}",
+        "",
         "public enum CrossPasteIconRenderMode: Equatable, Sendable {",
-        "    case monochromeFill(pathData: String)",
+        "    case monochromeFill(layers: [CrossPasteIconFillLayer])",
         "    case monochromeStroke(pathData: String, strokeWidth: CGFloat)",
         "    case multicolor(svgMarkup: String)",
         "}",
@@ -563,12 +609,15 @@ def generate_macos_swift(icons: list[NormalizedIcon]) -> str:
     for icon in icons:
         case_name = swift_identifier(icon.icon_id)
         if icon.mode == "monochrome_fill":
-            escaped = escape_swift_string(icon.path_data or "")
+            layer_exprs = [
+                f'CrossPasteIconFillLayer(pathData: "{escape_swift_string(d)}", evenOdd: {"true" if rule == "evenodd" else "false"})'
+                for rule, d in icon.fill_layers
+            ]
             lines.append(
-                f'        case .{case_name}: return .monochromeFill(pathData: "{escaped}")'
+                f'        case .{case_name}: return .monochromeFill(layers: [{", ".join(layer_exprs)}])'
             )
         elif icon.mode == "monochrome_stroke":
-            escaped = escape_swift_string(icon.path_data or "")
+            escaped = escape_swift_string(icon.stroke_path or "")
             lines.append(
                 f'        case .{case_name}: return .monochromeStroke(pathData: "{escaped}", strokeWidth: {fmt_num(icon.stroke_width)})'
             )
@@ -612,7 +661,8 @@ def generate_windows_csharp(icons: list[NormalizedIcon]) -> str:
         "public readonly record struct CrossPasteIconSpec(",
         "    string Id,",
         "    CrossPasteIconMode Mode,",
-        "    string? PathData,",
+        "    string[]? FillPaths,",
+        "    string? StrokePath,",
         "    double StrokeWidth,",
         "    string? AssetRelativePath);",
         "",
@@ -637,19 +687,23 @@ def generate_windows_csharp(icons: list[NormalizedIcon]) -> str:
     for icon in icons:
         enum_name = to_pascal_case(icon.icon_id)
         if icon.mode == "monochrome_fill":
-            escaped = escape_csharp_string(icon.path_data or "")
+            # WinUI Geometry path markup defaults to EvenOdd (F0); prefix every layer with F0/F1 explicitly.
+            layer_literals = [
+                f'"{escape_csharp_string(("F0 " if rule == "evenodd" else "F1 ") + d)}"'
+                for rule, d in icon.fill_layers
+            ]
             lines.append(
-                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.MonochromeFill, "{escaped}", 0.0, null),'
+                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.MonochromeFill, new[] {{ {", ".join(layer_literals)} }}, null, 0.0, null),'
             )
         elif icon.mode == "monochrome_stroke":
-            escaped = escape_csharp_string(icon.path_data or "")
+            escaped = escape_csharp_string(icon.stroke_path or "")
             lines.append(
-                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.MonochromeStroke, "{escaped}", {fmt_num(icon.stroke_width)}, null),'
+                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.MonochromeStroke, null, "{escaped}", {fmt_num(icon.stroke_width)}, null),'
             )
         else:
             asset_file = Path(icon.source_rel_path).name
             lines.append(
-                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.Multicolor, null, 0.0, "Assets/Icons/{asset_file}"),'
+                f'        CrossPasteIcon.{enum_name} => new("{icon.icon_id}", CrossPasteIconMode.Multicolor, null, null, 0.0, "Assets/Icons/{asset_file}"),'
             )
 
     lines.extend(
@@ -672,16 +726,20 @@ def linux_icon_name(icon: NormalizedIcon) -> str:
 
 def render_linux_svg(icon: NormalizedIcon) -> str:
     if icon.mode == "monochrome_fill":
+        paths = "".join(
+            f'<path fill="#000000" fill-rule="{rule}" d="{d}"/>'
+            for rule, d in icon.fill_layers
+        )
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
-            f'<path fill="#000000" d="{icon.path_data}"/>'
+            f"{paths}"
             f"</svg>\n"
         )
     if icon.mode == "monochrome_stroke":
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
             f'<path fill="none" stroke="#000000" stroke-width="{fmt_num(icon.stroke_width)}" '
-            f'stroke-linecap="round" stroke-linejoin="round" d="{icon.path_data}"/>'
+            f'stroke-linecap="round" stroke-linejoin="round" d="{icon.stroke_path}"/>'
             f"</svg>\n"
         )
     return icon.raw_svg + "\n"
