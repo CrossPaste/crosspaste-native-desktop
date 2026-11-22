@@ -2718,4 +2718,149 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(selectCount, 2)
         XCTAssertEqual(doubleTapCount, 1)
     }
+
+    @MainActor
+    func testSearchWindowDefaultsFocusToPasteListAndSupportsArrowNavigation() {
+        let store = HistoryStore()
+        XCTAssertEqual(store.focusedZone, .pasteList)
+
+        store.focusZone(.searchInput)
+        XCTAssertEqual(store.focusedZone, .searchInput)
+        store.resetSearch()
+        XCTAssertEqual(store.focusedZone, .pasteList)
+
+        // From pasteList: Left/Right switch cards, Up focuses searchInput.
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .selectPrev
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .selectNext
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList),
+                stroke: SearchKeyStroke(key: .up)
+            ),
+            .focusSearchInput
+        )
+
+        // From searchInput -> typeFilter -> tagBar via Right, and back via Left.
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .searchInput, isSearchCaretAtEnd: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusTypeFilter
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusTagBar
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .focusSearchInput
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .highlightPrevTag
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .highlightNextTag
+        )
+    }
+
+    @MainActor
+    func testTypeFilterMenuPresenterBuildsNativeMenuAndAlignsRightEdgeWithSearchField() {
+        let presenter = TypeFilterMenuPresenter()
+        var picked: PasteKind??
+        let menu = presenter.buildMenu(selectedKind: .image) { kind in
+            picked = .some(kind)
+        }
+
+        XCTAssertEqual(menu.items.count, SearchWindowMetrics.filterTypeChoices.count)
+        XCTAssertEqual(menu.items.first?.title, "All")
+        let checkedIndices = menu.items.enumerated().compactMap { $0.element.state == .on ? $0.offset : nil }
+        XCTAssertEqual(checkedIndices, [SearchWindowMetrics.filterTypeChoices.firstIndex(of: .image)!])
+        XCTAssertTrue(menu.items.allSatisfy { $0.image != nil })
+
+        // Invoking an item delivers the corresponding PasteKind.
+        let urlIndex = SearchWindowMetrics.filterTypeChoices.firstIndex(of: .url)!
+        menu.performActionForItem(at: urlIndex)
+        XCTAssertEqual(picked, .some(.url))
+
+        // Right edge of menu must align with searchFieldFrame.maxX for both flipped and non-flipped views.
+        let searchFrame = CGRect(x: 300, y: 12, width: 600, height: 40)
+        let menuSize = NSSize(width: 120, height: 180)
+
+        final class FlippedView: NSView {
+            override var isFlipped: Bool { true }
+        }
+        let flippedView = FlippedView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
+        let flippedLoc = TypeFilterMenuPresenter.popUpLocation(
+            searchFieldFrame: searchFrame,
+            menuSize: menuSize,
+            in: flippedView
+        )
+        XCTAssertEqual(flippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
+        XCTAssertEqual(flippedLoc.y, searchFrame.maxY + 4, accuracy: 0.01)
+
+        let nonFlippedView = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 332))
+        let nonFlippedLoc = TypeFilterMenuPresenter.popUpLocation(
+            searchFieldFrame: searchFrame,
+            menuSize: menuSize,
+            in: nonFlippedView
+        )
+        XCTAssertEqual(nonFlippedLoc.x + menuSize.width, searchFrame.maxX, accuracy: 0.01)
+        XCTAssertEqual(nonFlippedLoc.y, 332 - (searchFrame.maxY + 4), accuracy: 0.01)
+    }
+
+    @MainActor
+    func testFloatingPanelControllerShowPanelKeepsInitialFocusOnPasteList() throws {
+        let host = FakeAppHost()
+        let lifecycle = AppLifecycleController { host }
+        let startExp = expectation(description: "lifecycle started")
+        lifecycle.start { _ in startExp.fulfill() }
+        wait(for: [startExp], timeout: 2.0)
+
+        let store = HistoryStore()
+        let controller = FloatingPanelController(
+            store: store,
+            lifecycle: lifecycle,
+            permissionChecker: FakePermissionChecker(trusted: true)
+        )
+        controller.showPanel()
+        defer { controller.hidePanel(restoreFocus: false) }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(store.focusedZone, .pasteList)
+    }
 }

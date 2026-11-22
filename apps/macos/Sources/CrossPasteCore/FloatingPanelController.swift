@@ -87,6 +87,7 @@ public final class CrossPastePanel: NSPanel {
         backgroundColor = .clear
         isOpaque = false
         hasShadow = true
+        autorecalculatesKeyViewLoop = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
     }
 
@@ -117,6 +118,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var localFlagsMonitor: Any?
     private var localScrollMonitor: Any?
     private var focusToken: Int = 0
+    private let typeFilterMenuPresenter = TypeFilterMenuPresenter()
+    private var latestSearchFieldFrame: CGRect = .zero
+    private var isPresentingNativeMenu: Bool = false
 
     public var isVisible: Bool {
         panel.isVisible
@@ -173,6 +177,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         panel.orderFrontRegardless()
         panel.makeKey()
+        if store.focusedZone != .searchInput {
+            panel.makeFirstResponder(nil)
+        }
         installOutsideClickMonitor()
         installLocalKeyMonitors()
     }
@@ -191,8 +198,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func windowDidResignKey(_ notification: Notification) {
-        // Don't dismiss the panel when its own sheet (detail preview) becomes key.
-        if panel.attachedSheet != nil {
+        // Don't dismiss the panel when its own sheet (detail preview) or native menu is active.
+        if panel.attachedSheet != nil || isPresentingNativeMenu {
             return
         }
         if panel.isVisible {
@@ -247,6 +254,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             },
             onOpenSettings: { [weak self] in
                 self?.handleOpenSettings()
+            },
+            onOpenTypeMenu: { [weak self] frame in
+                self?.presentTypeFilterMenu(searchFieldFrame: frame)
+            },
+            onSearchFieldFrameChange: { [weak self] frame in
+                self?.latestSearchFieldFrame = frame
             }
         )
 
@@ -266,6 +279,27 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     private func handleOpenSettings() {
         store.bannerMessage = "Settings window is not yet available in the native macOS shell"
+    }
+
+    private func presentTypeFilterMenu(searchFieldFrame: CGRect?) {
+        guard let contentView = panel.contentView, !isPresentingNativeMenu else { return }
+        let frame = searchFieldFrame ?? latestSearchFieldFrame
+        let previousZone = store.focusedZone
+        isPresentingNativeMenu = true
+        store.openTypeMenu()
+        typeFilterMenuPresenter.present(
+            selectedKind: store.selectedKind,
+            searchFieldFrame: frame,
+            in: contentView
+        ) { [weak self] kind in
+            self?.store.selectKind(kind)
+        }
+        store.closeTypeMenu()
+        store.focusZone(previousZone)
+        isPresentingNativeMenu = false
+        if panel.isVisible && !panel.isKeyWindow {
+            panel.makeKey()
+        }
     }
 
     private func handlePasteSelection(pasteId: Int64, mode: PasteWriteMode) {
@@ -395,21 +429,29 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
             // 2) 5-zone keyboard navigation matching Kotlin SearchWindowKeys.kt.
             let stroke = Self.makeSearchKeyStroke(from: event)
+            let isSearchCaretAtEnd: Bool
+            if let activeTextView {
+                let range = activeTextView.selectedRange()
+                let length = (activeTextView.string as NSString).length
+                isSearchCaretAtEnd = range.length == 0 && range.location == length && !activeTextView.hasMarkedText()
+            } else {
+                isSearchCaretAtEnd = self.store.isSearchCaretAtEnd
+            }
             let state = SearchKeyState(
                 zone: self.store.focusedZone,
-                isSearchCaretAtEnd: self.store.isSearchCaretAtEnd,
+                isSearchCaretAtEnd: isSearchCaretAtEnd,
                 isTypeMenuOpen: self.store.isTypeMenuOpen
             )
 
             if let previewAction = SearchWindowKeyRouter.resolve(phase: .preview, state: state, stroke: stroke) {
-                self.executeNavigationAction(previewAction)
+                self.executeNavigationAction(previewAction, shiftPressed: stroke.isShiftPressed)
                 return nil
             }
 
             if self.store.focusedZone == .pasteList,
                let bubbleAction = SearchWindowKeyRouter.resolve(phase: .bubble, state: state, stroke: stroke)
             {
-                self.executeNavigationAction(bubbleAction)
+                self.executeNavigationAction(bubbleAction, shiftPressed: stroke.isShiftPressed)
                 return nil
             }
 
@@ -476,17 +518,17 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    private func executeNavigationAction(_ action: SearchWindowKeyAction) {
+    private func executeNavigationAction(_ action: SearchWindowKeyAction, shiftPressed: Bool = false) {
         switch action {
         case .paste:
             guard let selected = store.selectedCard else { return }
-            handlePasteSelection(pasteId: selected.id, mode: .default)
+            handlePasteSelection(pasteId: selected.id, mode: shiftPressed ? .primaryOnly : .default)
         case .selectPrev:
             store.moveSelection(delta: -1)
         case .selectNext:
             store.moveSelection(delta: 1)
         case .openTypeMenu:
-            store.openTypeMenu()
+            presentTypeFilterMenu(searchFieldFrame: nil)
         case .highlightPrevType:
             store.moveHighlightedType(delta: -1)
         case .highlightNextType:
