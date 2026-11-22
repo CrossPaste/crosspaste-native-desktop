@@ -30,6 +30,8 @@ public struct HistoryPanelView: View {
     public let onClose: () -> Void
     public let onOpenAccessibilitySettings: () -> Void
     public let onOpenSettings: () -> Void
+    public let onOpenTypeMenu: (CGRect) -> Void
+    public let onSearchFieldFrameChange: (CGRect) -> Void
 
     @State private var isAddingTag: Bool = false
     @State private var newTagName: String = ""
@@ -53,7 +55,9 @@ public struct HistoryPanelView: View {
         onSelectPaste: @escaping (Int64, PasteWriteMode) -> Void,
         onClose: @escaping () -> Void,
         onOpenAccessibilitySettings: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void = {}
+        onOpenSettings: @escaping () -> Void = {},
+        onOpenTypeMenu: @escaping (CGRect) -> Void = { _ in },
+        onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in }
     ) {
         self.store = store
         self.focusToken = focusToken
@@ -63,6 +67,8 @@ public struct HistoryPanelView: View {
         self.onClose = onClose
         self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
         self.onOpenSettings = onOpenSettings
+        self.onOpenTypeMenu = onOpenTypeMenu
+        self.onSearchFieldFrameChange = onSearchFieldFrameChange
     }
 
     public var body: some View {
@@ -78,26 +84,11 @@ public struct HistoryPanelView: View {
             .overlay(alignment: .top) {
                 Divider()
             }
-
-            if store.isTypeMenuOpen {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        store.closeTypeMenu()
-                    }
-                    .zIndex(15)
-
-                typeFilterPopup
-                    .offset(
-                        x: max(16, searchFieldFrame.maxX - 168),
-                        y: searchFieldFrame.minY + 48
-                    )
-                    .zIndex(20)
-            }
         }
         .coordinateSpace(name: "SearchWindowSpace")
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
+            onSearchFieldFrameChange(frame)
         }
         .overlay(alignment: .topTrailing) {
             if let banner = store.bannerMessage, !banner.isEmpty {
@@ -308,11 +299,7 @@ public struct HistoryPanelView: View {
 
     private var typeFilterTrigger: some View {
         Button {
-            if store.isTypeMenuOpen {
-                store.closeTypeMenu()
-            } else {
-                store.openTypeMenu()
-            }
+            onOpenTypeMenu(searchFieldFrame)
         } label: {
             Image(systemName: SearchWindowMetrics.symbolName(for: store.selectedKind))
                 .font(.system(size: 14, weight: .medium))
@@ -327,52 +314,6 @@ public struct HistoryPanelView: View {
             cornerRadius: 6
         )
         .help(store.selectedKind.map { "Filter: \(SearchWindowMetrics.defaultTypeTitle(for: $0))" } ?? "Filter by type")
-    }
-
-    /// Non-focusable popup matching Kotlin `SearchTrailingIcon.kt` (y-offset 48, radius 6, shadow 14, 32pt row).
-    private var typeFilterPopup: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(SearchWindowMetrics.filterTypeChoices.enumerated()), id: \.offset) { idx, choice in
-                let isSelected = store.selectedKind == choice
-                let isHighlighted = store.focusedZone == .typeFilter && store.highlightedTypeIndex == idx
-
-                Button {
-                    store.selectKind(choice)
-                    store.closeTypeMenu()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: SearchWindowMetrics.symbolName(for: choice))
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 18)
-                        Text(choice.map { SearchWindowMetrics.defaultTypeTitle(for: $0) } ?? "All")
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 8)
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(width: 156, height: 32)
-                    .background(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .keyboardHighlightRing(visible: isHighlighted, outset: 0, cornerRadius: 6)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(6)
-        .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(0.22), radius: 14, y: 4)
-        .zIndex(20)
     }
 
     // MARK: - Right Region: Tag Bar + Cancel Cut Pill + Settings Button
@@ -520,6 +461,7 @@ public struct HistoryPanelView: View {
         }
         .onTapGesture(count: 1) {
             store.toggleTagFilter(tag.id)
+            store.focusZone(.pasteList)
         }
         .highPriorityGesture(reorderGesture)
         .contextMenu {
@@ -658,7 +600,7 @@ public struct HistoryPanelView: View {
                     } else {
                         ScrollViewReader { proxy in
                             ScrollView(.horizontal, showsIndicators: true) {
-                                LazyHStack(spacing: SearchWindowMetrics.padding) {
+                                LazyHStack(spacing: 0) {
                                     ForEach(Array(store.items.enumerated()), id: \.element.id) { index, card in
                                         PasteCardRowView(
                                             card: card,
@@ -673,6 +615,7 @@ public struct HistoryPanelView: View {
                                             isEditingTitle: store.editingCardTitlePasteId == card.id,
                                             onSelect: {
                                                 store.select(pasteId: card.id)
+                                                store.focusZone(.pasteList)
                                             },
                                             onDoubleTap: {
                                                 onSelectPaste(card.id, .default)
@@ -726,6 +669,15 @@ public struct HistoryPanelView: View {
                                                 store.deletePaste(pasteId: card.id)
                                             }
                                         )
+                                        // Keep the leading (and last-card trailing) spacing inside each
+                                        // keyed item container (matching Kotlin SidePasteboardContentView)
+                                        // so `proxy.scrollTo(firstId, anchor: .leading)` preserves the left
+                                        // padding instead of pinning the first card flush to x = 0.
+                                        .padding(.leading, SearchWindowMetrics.padding)
+                                        .padding(
+                                            .trailing,
+                                            index == store.items.count - 1 ? SearchWindowMetrics.padding : 0
+                                        )
                                         .id(card.id)
                                         .onAppear {
                                             visibleCardIndices.insert(index)
@@ -757,9 +709,9 @@ public struct HistoryPanelView: View {
                                             }
                                         }
                                         .frame(width: metrics.cardSize, height: metrics.cardSize)
+                                        .padding(.trailing, SearchWindowMetrics.padding)
                                     }
                                 }
-                                .padding(.horizontal, SearchWindowMetrics.padding)
                             }
                             .onChange(of: store.selectedPasteId) { _, newValue in
                                 if let id = newValue {
@@ -866,7 +818,9 @@ public struct HistoryPanelView: View {
 
     private func handleKeyCommand(_ command: IMEKeyCommand) {
         switch command {
-        case .moveUp, .moveLeft:
+        case .moveUp:
+            break
+        case .moveLeft:
             store.moveSelection(delta: -1)
         case .moveDown:
             store.focusZone(.pasteList)

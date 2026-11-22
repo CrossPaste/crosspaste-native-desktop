@@ -60,7 +60,7 @@ public struct IMESearchField: NSViewRepresentable {
         text: Binding<String>,
         placeholder: String = "Search clipboard history…",
         focusToken: Int,
-        isFocused: Bool = true,
+        isFocused: Bool = false,
         onFocusChanged: @escaping (Bool) -> Void = { _ in },
         onCaretAtEndChanged: @escaping (Bool) -> Void = { _ in },
         onCommand: @escaping (IMEKeyCommand) -> Void
@@ -117,7 +117,7 @@ public struct IMESearchField: NSViewRepresentable {
                         editor.selectedRange = NSRange(location: end, length: 0)
                         context.coordinator.reportCaretState(editor)
                     }
-                } else if window.firstResponder === nsView.currentEditor() {
+                } else if window.firstResponder === nsView.currentEditor() || window.firstResponder === nsView {
                     window.makeFirstResponder(nil)
                 }
             }
