@@ -109,6 +109,7 @@ plugin_unsupported_platform = Nicht verfügbar für { $platform }
 plugin_unsupported_runtime = Nicht unterstützte Laufzeit: { $runtime }
 proxy_extension_network_requests = Proxy für Linkvorschauen, Updates und Downloads
 quick_action = Schnellaktionen
+quick_preview = Schnellvorschau
 quit = Beenden
 search_window_height = Fensterhöhe
 shortcut_already_assigned = Dieses Tastenkürzel ist bereits „{ $action }“ zugewiesen

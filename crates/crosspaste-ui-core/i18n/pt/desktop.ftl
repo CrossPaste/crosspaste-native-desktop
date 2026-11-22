@@ -109,6 +109,7 @@ plugin_unsupported_platform = Indisponível em { $platform }
 plugin_unsupported_runtime = Ambiente de execução não suportado: { $runtime }
 proxy_extension_network_requests = Proxy para prévias de links, atualizações e downloads
 quick_action = Ações rápidas
+quick_preview = Pré-visualização rápida
 quit = Sair
 search_window_height = Altura da janela
 shortcut_already_assigned = Este atalho já está atribuído a "{ $action }"

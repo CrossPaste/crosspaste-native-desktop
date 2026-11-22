@@ -16,8 +16,10 @@ pub const CONFIG_FILE_NAME: &str = "appConfig.json";
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     /// UI language code stored in `appConfig.json` (Kotlin legacy codes: `en`, `zh`, `zh_hant`, …).
-    #[serde(default = "default_language")]
-    pub language: String,
+    /// `None` when the user has not explicitly saved a language preference yet, allowing first-launch
+    /// detection from the OS preferred locale.
+    #[serde(default)]
+    pub language: Option<String>,
     /// Whether the GUI app registers itself to launch at login (Kotlin `enableAutoStartUp`).
     #[serde(default = "default_true")]
     pub enable_auto_start_up: bool,
@@ -146,7 +148,7 @@ impl Default for PasteSyncConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            language: default_language(),
+            language: None,
             enable_auto_start_up: true,
             use_default_storage_path: true,
             storage_path: String::new(),
@@ -171,10 +173,6 @@ impl Default for AppConfig {
             paste_sync: PasteSyncConfig::default(),
         }
     }
-}
-
-fn default_language() -> String {
-    "en".into()
 }
 
 fn default_empty_json_list() -> String {
@@ -267,6 +265,7 @@ mod tests {
         assert_eq!(
             config,
             AppConfig {
+                language: Some("en".to_string()),
                 use_default_storage_path: false,
                 storage_path: "/data/cp".to_string(),
                 port: 13130,
@@ -304,7 +303,14 @@ mod tests {
 
     #[test]
     fn missing_fields_use_kotlin_defaults() {
-        assert_eq!(load(br#"{"language":"en"}"#), AppConfig::default());
+        assert_eq!(load(br#"{}"#), AppConfig::default());
+        assert_eq!(
+            load(br#"{"language":"en"}"#),
+            AppConfig {
+                language: Some("en".to_string()),
+                ..AppConfig::default()
+            }
+        );
         assert!(!AppConfig::default().enable_clipboard_relay);
     }
 
@@ -377,6 +383,9 @@ mod tests {
         assert_eq!(raw["language"], "zh_hant");
         assert_eq!(raw["customKotlinKey"], 123);
         assert_eq!(raw["port"], 13130);
-        assert_eq!(load_app_config(&persist).language, "zh_hant");
+        assert_eq!(
+            load_app_config(&persist).language.as_deref(),
+            Some("zh_hant")
+        );
     }
 }

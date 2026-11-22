@@ -72,6 +72,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private var syncStatusMenuItem: NSMenuItem?
     private var accessibilityMenuItem: NSMenuItem?
     private var quitMenuItem: NSMenuItem?
+    private var lastSyncStatus: SyncStatus?
     private var signalSources: [DispatchSourceSignal] = []
 
     public init(launchOptions: LaunchOptions) {
@@ -157,7 +158,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(openItem)
         self.openHistoryMenuItem = openItem
 
-        let syncItem = NSMenuItem(title: "Sync: Starting…", action: nil, keyEquivalent: "")
+        let syncItem = NSMenuItem(
+            title: formattedSyncMenuTitle(for: lastSyncStatus),
+            action: nil,
+            keyEquivalent: ""
+        )
         syncItem.isEnabled = false
         menu.addItem(syncItem)
         self.syncStatusMenuItem = syncItem
@@ -191,9 +196,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func refreshLocalizedMenuTitles() {
         openHistoryMenuItem?.title = "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))"
+        syncStatusMenuItem?.title = formattedSyncMenuTitle(for: lastSyncStatus)
         accessibilityMenuItem?.title = localeStore.t("accessibility_permission_btn")
         quitMenuItem?.title = localeStore.t("quit")
         statusMenu?.userInterfaceLayoutDirection = localeStore.appKitLayoutDirection
+    }
+
+    private func formattedSyncMenuTitle(for status: SyncStatus?) -> String {
+        let syncLabel = localeStore.t("sync")
+        guard let status else {
+            return "\(syncLabel): \(localeStore.t("sync_status_connecting"))…"
+        }
+        switch status {
+        case let .running(port):
+            return "\(syncLabel): \(localeStore.t("port")) \(port)"
+        case let .unavailable(reason):
+            return "\(syncLabel): \(localeStore.t("sync_status_disconnected")) (\(reason))"
+        }
     }
 
     public func menuDidClose(_ menu: NSMenu) {
@@ -224,12 +243,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func updateSyncMenuLabel(_ status: SyncStatus) {
-        switch status {
-        case let .running(port):
-            syncStatusMenuItem?.title = "Sync: Listening on port \(port)"
-        case let .unavailable(reason):
-            syncStatusMenuItem?.title = "Sync: Unavailable (\(reason))"
-        }
+        lastSyncStatus = status
+        syncStatusMenuItem?.title = formattedSyncMenuTitle(for: status)
     }
 
     private func setupHotKey() {

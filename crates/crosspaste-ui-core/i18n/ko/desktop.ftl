@@ -109,6 +109,7 @@ plugin_unsupported_platform = { $platform } 에서는 사용할 수 없습니다
 plugin_unsupported_runtime = 지원하지 않는 런타임: { $runtime }
 proxy_extension_network_requests = 링크 미리보기, 업데이트, 다운로드에 사용할 프록시
 quick_action = 빠른 작업
+quick_preview = 빠른 미리보기
 quit = 종료
 search_window_height = 창 높이
 shortcut_already_assigned = 이 단축키는 이미 "{ $action }"에 할당되어 있습니다

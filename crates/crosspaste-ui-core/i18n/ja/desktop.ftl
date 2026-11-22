@@ -109,6 +109,7 @@ plugin_unsupported_platform = { $platform } には対応していません
 plugin_unsupported_runtime = 未対応のランタイム：{ $runtime }
 proxy_extension_network_requests = リンクプレビュー、更新、ダウンロードに使うプロキシ
 quick_action = クイックアクション
+quick_preview = クイックプレビュー
 quit = 終了
 search_window_height = ウインドウの高さ
 shortcut_already_assigned = このショートカットはすでに「{ $action }」に割り当てられています

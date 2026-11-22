@@ -382,6 +382,35 @@ pub fn resolve_supported_locale(input: &str) -> Option<&'static str> {
     None
 }
 
+/// Detects the best supported locale from the OS preferred language list (e.g. macOS
+/// `NSLocale.preferredLanguages`, Windows `GetUserDefaultLocaleName`, Linux `LC_ALL`/`LANG`),
+/// falling back to [`DEFAULT_LOCALE`] (`"en"`) when none match.
+pub fn detect_system_locale() -> &'static str {
+    detect_supported_locale_from_iter(sys_locale::get_locales())
+}
+
+fn detect_supported_locale_from_iter<I, S>(locales: I) -> &'static str
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    for tag in locales {
+        if let Some(code) = resolve_supported_locale(tag.as_ref()) {
+            return code;
+        }
+    }
+    DEFAULT_LOCALE
+}
+
+/// Resolves the startup locale: prefers an explicit configured language from `appConfig.json`,
+/// otherwise inspects the OS preferred languages, falling back to `"en"`.
+pub fn resolve_initial_locale(configured: Option<&str>) -> &'static str {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return resolve_supported_locale(raw).unwrap_or(DEFAULT_LOCALE);
+    }
+    detect_system_locale()
+}
+
 /// Translates `key` in `locale` (or English fallback) using the global embedded catalog.
 /// Safe to call even before `AppHost` finishes starting.
 pub fn translate_for_locale(locale: &str, key: &str, args: &[TextArg]) -> String {
@@ -439,9 +468,9 @@ pub struct LocalizationService {
 }
 
 impl LocalizationService {
-    pub fn new(initial_locale: &str, runtime: Handle) -> Self {
+    pub fn new(initial_locale: Option<&str>, runtime: Handle) -> Self {
         let catalog = I18nCatalog::global();
-        let canonical = resolve_supported_locale(initial_locale).unwrap_or(DEFAULT_LOCALE);
+        let canonical = resolve_initial_locale(initial_locale);
         let info = catalog
             .locale_info(canonical)
             .expect("default locale must exist in catalog");
@@ -659,7 +688,7 @@ mod tests {
         }
 
         let en = per_locale.get("en").expect("en catalog");
-        assert_eq!(en.len(), 469, "expected all 469 migrated Kotlin keys");
+        assert_eq!(en.len(), 470, "expected all 470 desktop Fluent keys");
 
         let catalog = I18nCatalog::global();
         for (code, messages) in &per_locale {
@@ -766,7 +795,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let service = LocalizationService::new("zh_hant", rt.handle().clone());
+        let service = LocalizationService::new(Some("zh_hant"), rt.handle().clone());
         assert_eq!(service.current_locale().locale, "zh-Hant");
         assert_eq!(service.current_locale().legacy_code, "zh_hant");
 
@@ -805,5 +834,18 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         });
         assert_eq!(received.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn initial_locale_prefers_explicit_config_then_system_list_then_english() {
+        assert_eq!(resolve_initial_locale(Some("en")), "en");
+        assert_eq!(resolve_initial_locale(Some("zh_hant")), "zh-Hant");
+        assert_eq!(resolve_initial_locale(Some("unsupported")), "en");
+        assert_eq!(
+            detect_supported_locale_from_iter(["xx-YY", "zh-TW", "fr-FR"]),
+            "zh-Hant"
+        );
+        assert_eq!(detect_supported_locale_from_iter(["fr-CA", "en-US"]), "fr");
+        assert_eq!(detect_supported_locale_from_iter(["xx-YY"]), "en");
     }
 }

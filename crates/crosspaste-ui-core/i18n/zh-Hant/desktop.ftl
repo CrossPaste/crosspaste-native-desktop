@@ -109,6 +109,7 @@ plugin_unsupported_platform = 不支援 { $platform }
 plugin_unsupported_runtime = 不支援的執行環境：{ $runtime }
 proxy_extension_network_requests = 用於連結預覽、更新與下載的代理
 quick_action = 快捷操作
+quick_preview = 快速預覽
 quit = 結束
 search_window_height = 視窗高度
 shortcut_already_assigned = 此快捷鍵已指派給「{ $action }」

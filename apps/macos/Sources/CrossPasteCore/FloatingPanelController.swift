@@ -474,7 +474,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             let state = SearchKeyState(
                 zone: self.store.focusedZone,
                 isSearchCaretAtEnd: isSearchCaretAtEnd,
-                isTypeMenuOpen: self.store.isTypeMenuOpen
+                isTypeMenuOpen: self.store.isTypeMenuOpen,
+                isRightToLeft: self.store.localeStore.snapshot.layoutDirection == .rightToLeft
             )
 
             if let previewAction = SearchWindowKeyRouter.resolve(phase: .preview, state: state, stroke: stroke) {

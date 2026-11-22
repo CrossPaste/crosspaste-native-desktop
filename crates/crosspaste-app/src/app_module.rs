@@ -97,7 +97,7 @@ pub struct AppModule {
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
     user_dir: std::path::PathBuf,
-    initial_language: String,
+    initial_language: Option<String>,
     search_window_height: i32,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
@@ -419,8 +419,8 @@ impl AppModule {
         self.search_window_height
     }
 
-    pub fn initial_language(&self) -> &str {
-        &self.initial_language
+    pub fn initial_language(&self) -> Option<&str> {
+        self.initial_language.as_deref()
     }
 
     pub fn save_language(&self, legacy_code: &str) -> std::io::Result<()> {

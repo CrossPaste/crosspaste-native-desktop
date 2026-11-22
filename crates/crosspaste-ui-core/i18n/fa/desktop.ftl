@@ -109,6 +109,7 @@ plugin_unsupported_platform = در { $platform } در دسترس نیست
 plugin_unsupported_runtime = محیط اجرای پشتیبانی‌نشده: { $runtime }
 proxy_extension_network_requests = پروکسی برای پیش‌نمایش پیوندها، به‌روزرسانی‌ها و دانلودها
 quick_action = عملیات سریع
+quick_preview = پیش‌نمایش سریع
 quit = خروج
 search_window_height = ارتفاع پنجره
 shortcut_already_assigned = این میانبر قبلاً به «{ $action }» اختصاص داده شده است

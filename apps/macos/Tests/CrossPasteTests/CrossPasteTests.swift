@@ -4531,5 +4531,100 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(localeStore.snapshot.locale, "fa")
         XCTAssertEqual(localeStore.swiftUILayoutDirection, .rightToLeft)
         XCTAssertEqual(localeStore.appKitLayoutDirection, .rightToLeft)
+        XCTAssertEqual(localeStore.t("quick_preview"), "پیش‌نمایش سریع")
+    }
+
+    func testSearchWindowKeyRouterFlipsHorizontalArrowsInRtlLayout() {
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .selectNext
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .bubble,
+                state: SearchKeyState(zone: .pasteList, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .selectPrev
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .highlightNextTag
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .tagBar, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .highlightPrevTag
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .searchInput, isSearchCaretAtEnd: true, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .left)
+            ),
+            .focusTypeFilter
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .typeFilter, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusSearchInput
+        )
+        XCTAssertEqual(
+            SearchWindowKeyRouter.resolve(
+                phase: .preview,
+                state: SearchKeyState(zone: .settings, isRightToLeft: true),
+                stroke: SearchKeyStroke(key: .right)
+            ),
+            .focusTagBarEnd
+        )
+    }
+
+    @MainActor
+    func testImeSearchFieldUpdatesPlaceholderWhenLocaleChanges() {
+        func findTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            for subview in view.subviews {
+                if let found = findTextField(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let hostView = NSHostingView(
+            rootView: IMESearchField(
+                text: .constant(""),
+                placeholder: "Search clipboard",
+                focusToken: 0,
+                isFocused: false,
+                onCommand: { _ in }
+            )
+        )
+        hostView.frame = NSRect(x: 0, y: 0, width: 300, height: 36)
+        hostView.layoutSubtreeIfNeeded()
+        let field = findTextField(in: hostView)
+        XCTAssertEqual(field?.placeholderString, "Search clipboard")
+
+        hostView.rootView = IMESearchField(
+            text: .constant(""),
+            placeholder: "搜索剪贴板",
+            focusToken: 0,
+            isFocused: false,
+            onCommand: { _ in }
+        )
+        hostView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(field?.placeholderString, "搜索剪贴板")
     }
 }

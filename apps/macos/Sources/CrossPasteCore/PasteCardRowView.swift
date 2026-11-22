@@ -405,9 +405,9 @@ public struct PasteCardRowView: View {
                 Button(localeStore.t("edit")) { onOpenDetail() }
             case .color, .url, .rtf, .file:
                 Button(localeStore.t("open")) { onOpen() }
-                Button("Quick Preview…") { onOpenDetail() }
+                Button(localeStore.t("quick_preview")) { onOpenDetail() }
             case .unknown:
-                Button("Quick Preview…") { onOpenDetail() }
+                Button(localeStore.t("quick_preview")) { onOpenDetail() }
             }
 
             if card.kind == .image, let imagePath = card.thumbnailPath {

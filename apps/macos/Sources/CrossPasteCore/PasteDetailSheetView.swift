@@ -65,7 +65,7 @@ public struct PasteDetailSheetView: View {
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(detail.title ?? SearchWindowMetrics.defaultTypeTitle(for: detail.kind))
+                Text(detail.title ?? localeStore.pasteKindTitle(for: detail.kind))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(fg)
                     .lineLimit(1)

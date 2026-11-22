@@ -109,6 +109,7 @@ plugin_unsupported_platform = Non disponible sur { $platform }
 plugin_unsupported_runtime = Environnement d'exécution non pris en charge : { $runtime }
 proxy_extension_network_requests = Proxy pour les aperçus de liens, les mises à jour et les téléchargements
 quick_action = Actions rapides
+quick_preview = Aperçu rapide
 quit = Quitter
 search_window_height = Hauteur de la fenêtre
 shortcut_already_assigned = Ce raccourci est déjà attribué à « { $action } »
