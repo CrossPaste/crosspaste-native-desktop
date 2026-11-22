@@ -30,5 +30,6 @@
 
   <ItemGroup>
     <Content Include="..\..\..\..\assets\icons\custom\*.svg" Link="Assets\Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\..\..\assets\icons\material\LICENSE" Link="Assets\Icons\LICENSE-material-symbols.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

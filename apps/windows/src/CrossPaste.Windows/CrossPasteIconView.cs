@@ -17,7 +17,7 @@ namespace CrossPaste.Windows.Icons;
 /// so they automatically adapt to light/dark themes and button states; multicolor icons render
 /// via <see cref="SvgImageSource"/> from shared repository SVG assets.
 /// </summary>
-public sealed class CrossPasteIconView : ContentControl
+public sealed partial class CrossPasteIconView : ContentControl
 {
     public static readonly DependencyProperty IconProperty = DependencyProperty.Register(
         nameof(Icon),

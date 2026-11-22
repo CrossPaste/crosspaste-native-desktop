@@ -25,7 +25,7 @@ public struct CrossPasteIconView: View {
                     }
                 }
             case let .monochromeStroke(_, strokeWidth):
-                CrossPasteIconShape(icon: icon)
+                CrossPasteIconStrokeShape(icon: icon)
                     .stroke(
                         style: StrokeStyle(
                             lineWidth: strokeWidth * (size / 24.0),
@@ -47,14 +47,10 @@ public struct CrossPasteIconView: View {
     }
 }
 
-public struct CrossPasteIconShape: Shape {
-    public let icon: CrossPasteIcon
+private struct CrossPasteIconStrokeShape: Shape {
+    let icon: CrossPasteIcon
 
-    public init(icon: CrossPasteIcon) {
-        self.icon = icon
-    }
-
-    public func path(in rect: CGRect) -> Path {
+    func path(in rect: CGRect) -> Path {
         guard let cgPath = CrossPasteIconCache.shared.strokeCGPath(for: icon) else {
             return Path()
         }
