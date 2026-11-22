@@ -4,18 +4,38 @@ import ImageIO
 import SwiftUI
 
 /// Lightweight in-memory image cache that decodes thumbnails and source app icons off the main thread.
+///
+/// Transformed source app icons (`.sideCardCrop` / `.alphaTrim`) are stored in a dedicated cache
+/// isolated from general clipboard image thumbnails so scrolling through large image histories never
+/// evicts cropped app icons, and concurrent requests for the same key are coalesced (singleflight)
+/// so identical icons are decoded and cropped only once.
 public final class ImageCache: @unchecked Sendable {
     public static let shared = ImageCache()
 
-    private let cache = NSCache<NSString, NSImage>()
+    private let thumbnailCache = NSCache<NSString, NSImage>()
+    private let lock = NSLock()
+    private var sourceIconCache: [String: NSImage] = [:]
+    private var sourceIconOrder: [String] = []
+    private let maxSourceIconEntries: Int
+    private var inFlight: [String: [@MainActor (NSImage?) -> Void]] = [:]
+    private var _decodeCount: Int = 0
+
     private let decodeQueue = DispatchQueue(
         label: "com.crosspaste.macos.image-decode",
         qos: .userInitiated,
         attributes: .concurrent
     )
 
-    public init() {
-        cache.countLimit = 256
+    public init(thumbnailCountLimit: Int = 256, maxSourceIconEntries: Int = 256) {
+        self.thumbnailCache.countLimit = thumbnailCountLimit
+        self.maxSourceIconEntries = max(maxSourceIconEntries, 1)
+    }
+
+    /// Number of actual decode/transform operations performed by this cache instance (for testing).
+    public var decodeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _decodeCount
     }
 
     public func cachedImage(
@@ -23,7 +43,13 @@ public final class ImageCache: @unchecked Sendable {
         maxPixelSize: Int,
         transform: SourceIconTransform = .none
     ) -> NSImage? {
-        cache.object(forKey: cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform))
+        let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
+        if transform == .none {
+            return thumbnailCache.object(forKey: key as NSString)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return sourceIconCache[key]
     }
 
     public func loadImage(
@@ -33,29 +59,67 @@ public final class ImageCache: @unchecked Sendable {
         completion: @escaping @MainActor (NSImage?) -> Void
     ) {
         let key = cacheKey(path: path, maxPixelSize: maxPixelSize, transform: transform)
-        if let existing = cache.object(forKey: key) {
+        if let existing = cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
             Task { @MainActor in
                 completion(existing)
             }
             return
         }
 
-        decodeQueue.async { [weak self] in
-            let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
-            if let decoded {
-                self?.cache.setObject(decoded, forKey: key)
-            }
+        // Coalesce concurrent requests for the same key so identical icons are never decoded or
+        // cropped more than once simultaneously (singleflight).
+        lock.lock()
+        if transform != .none, let existing = sourceIconCache[key] {
+            lock.unlock()
             Task { @MainActor in
-                completion(decoded)
+                completion(existing)
+            }
+            return
+        }
+        if inFlight[key] != nil {
+            inFlight[key]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[key] = [completion]
+        lock.unlock()
+
+        decodeQueue.async { [weak self] in
+            guard let self else { return }
+            let decoded = Self.decodeThumbnail(atPath: path, maxPixelSize: maxPixelSize, transform: transform)
+
+            self.lock.lock()
+            self._decodeCount += 1
+            if let decoded {
+                if transform == .none {
+                    self.thumbnailCache.setObject(decoded, forKey: key as NSString)
+                } else {
+                    if self.sourceIconCache[key] == nil {
+                        self.sourceIconOrder.append(key)
+                        if self.sourceIconOrder.count > self.maxSourceIconEntries {
+                            let evicted = self.sourceIconOrder.removeFirst()
+                            self.sourceIconCache.removeValue(forKey: evicted)
+                        }
+                    }
+                    self.sourceIconCache[key] = decoded
+                }
+            }
+            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
+            self.lock.unlock()
+
+            Task { @MainActor in
+                for callback in callbacks {
+                    callback(decoded)
+                }
             }
         }
     }
 
-    private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> NSString {
+    private func cacheKey(path: String, maxPixelSize: Int, transform: SourceIconTransform) -> String {
         if transform == .none {
-            return "\(path)#\(maxPixelSize)" as NSString
+            return "\(path)#\(maxPixelSize)"
         }
-        return "\(path)#\(maxPixelSize)#\(transform.rawValue)" as NSString
+        return "\(path)#\(maxPixelSize)#\(transform.rawValue)"
     }
 
     private static func decodeThumbnail(
@@ -147,10 +211,12 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
     }
 
     public var body: some View {
-        Group {
-            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                renderedImage(cached)
-            } else {
+        // Fast path: when already cached (the common case during scrolling), render directly
+        // without spawning a SwiftUI `.task` or mutating `@State`.
+        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+            renderedImage(cached)
+        } else {
+            Group {
                 switch state {
                 case .loading:
                     placeholder()
@@ -160,26 +226,26 @@ public struct AsyncCachedImage<Placeholder: View, Failure: View>: View {
                     failure()
                 }
             }
-        }
-        .task(id: "\(path)#\(maxPixelSize)#\(transform.rawValue)") {
-            if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
-                state = .loaded(cached)
-                return
-            }
-            state = .loading
-            let expectedPath = path
-            let expectedSize = maxPixelSize
-            let expectedTransform = transform
-            ImageCache.shared.loadImage(
-                path: expectedPath,
-                maxPixelSize: expectedSize,
-                transform: expectedTransform
-            ) { image in
-                guard path == expectedPath && maxPixelSize == expectedSize && transform == expectedTransform else { return }
-                if let image {
-                    state = .loaded(image)
-                } else {
-                    state = .failed
+            .task(id: "\(path)#\(maxPixelSize)#\(transform.rawValue)") {
+                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPixelSize, transform: transform) {
+                    state = .loaded(cached)
+                    return
+                }
+                state = .loading
+                let expectedPath = path
+                let expectedSize = maxPixelSize
+                let expectedTransform = transform
+                ImageCache.shared.loadImage(
+                    path: expectedPath,
+                    maxPixelSize: expectedSize,
+                    transform: expectedTransform
+                ) { image in
+                    guard path == expectedPath && maxPixelSize == expectedSize && transform == expectedTransform else { return }
+                    if let image {
+                        state = .loaded(image)
+                    } else {
+                        state = .failed
+                    }
                 }
             }
         }

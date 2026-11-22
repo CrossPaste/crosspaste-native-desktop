@@ -3788,4 +3788,76 @@ final class CrossPasteTests: XCTestCase {
             "Title and relative time must remain visibly rendered when source icon is wide (400x80)"
         )
     }
+
+    func testImageCacheCoalescesConcurrentSourceIconCropsAndIsolatesFromThumbnailEviction() throws {
+        // Write a 100x100 PNG with 10px transparent padding to a temp file.
+        let width = 100
+        let height = 100
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 10..<90 {
+            for x in 10..<90 {
+                let o = (y * width + x) * 4
+                rgba[o] = 30; rgba[o + 1] = 160; rgba[o + 2] = 240; rgba[o + 3] = 255
+            }
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let cgImage: CGImage = try rgba.withUnsafeMutableBytes { buf in
+            let ctx = try XCTUnwrap(CGContext(
+                data: buf.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+        let pngData = try XCTUnwrap(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
+        let iconURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-singleflight-icon-\(UUID().uuidString).png")
+        try pngData.write(to: iconURL)
+        defer { try? FileManager.default.removeItem(at: iconURL) }
+
+        // Small thumbnail limit (2) verifies thumbnail pressure cannot evict cropped source icons.
+        let cache = ImageCache(thumbnailCountLimit: 2, maxSourceIconEntries: 32)
+        let requestCount = 20
+        var expectations: [XCTestExpectation] = []
+        var results = Array<NSImage?>(repeating: nil, count: requestCount)
+
+        for i in 0..<requestCount {
+            let exp = expectation(description: "concurrent crop \(i)")
+            expectations.append(exp)
+            cache.loadImage(path: iconURL.path, maxPixelSize: 100, transform: .sideCardCrop) { img in
+                results[i] = img
+                exp.fulfill()
+            }
+        }
+        wait(for: expectations, timeout: 3.0)
+
+        XCTAssertEqual(cache.decodeCount, 1, "Concurrent requests for identical icon must only decode/crop once")
+        let first = try XCTUnwrap(results[0])
+        XCTAssertEqual(first.size, NSSize(width: 76, height: 66))
+        for img in results {
+            XCTAssertTrue(img === first, "All callers must reuse the exact same cropped NSImage instance")
+        }
+
+        // Fill thumbnail cache well past thumbnailCountLimit (2) with `.none` decodes.
+        var thumbExps: [XCTestExpectation] = []
+        for size in [40, 50, 60, 70, 80] {
+            let exp = expectation(description: "thumb \(size)")
+            thumbExps.append(exp)
+            cache.loadImage(path: iconURL.path, maxPixelSize: size, transform: .none) { _ in
+                exp.fulfill()
+            }
+        }
+        wait(for: thumbExps, timeout: 3.0)
+
+        // Cropped source icon must remain cached and never re-crop.
+        let decodeCountBefore = cache.decodeCount
+        let cachedAgain = cache.cachedImage(forPath: iconURL.path, maxPixelSize: 100, transform: .sideCardCrop)
+        XCTAssertTrue(cachedAgain === first)
+        XCTAssertEqual(cache.decodeCount, decodeCountBefore)
+    }
 }

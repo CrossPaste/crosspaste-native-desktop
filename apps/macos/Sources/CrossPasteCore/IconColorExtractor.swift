@@ -11,6 +11,7 @@ public final class IconColorExtractor: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cache: [String: Int32?] = [:]
+    private var inFlight: [String: [@MainActor (Int32?) -> Void]] = [:]
     private let workQueue = DispatchQueue(
         label: "com.crosspaste.macos.icon-color-extractor",
         qos: .userInitiated,
@@ -29,20 +30,33 @@ public final class IconColorExtractor: @unchecked Sendable {
         forPath path: String,
         completion: @escaping @MainActor (Int32?) -> Void
     ) {
-        if let existing = cachedColorArgb(forPath: path) {
+        lock.lock()
+        if let existing = cache[path] {
+            lock.unlock()
             Task { @MainActor in
                 completion(existing)
             }
             return
         }
+        if inFlight[path] != nil {
+            inFlight[path]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[path] = [completion]
+        lock.unlock()
 
         workQueue.async { [weak self] in
+            guard let self else { return }
             let argb = Self.extractFromFile(atPath: path)
-            self?.lock.lock()
-            self?.cache[path] = argb
-            self?.lock.unlock()
+            self.lock.lock()
+            self.cache[path] = argb
+            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            self.lock.unlock()
             Task { @MainActor in
-                completion(argb)
+                for callback in callbacks {
+                    callback(argb)
+                }
             }
         }
     }

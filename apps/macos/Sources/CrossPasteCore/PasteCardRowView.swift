@@ -261,14 +261,21 @@ public struct PasteCardRowView: View {
         }
         .task(id: card.sourceIconPath) {
             guard let iconPath = card.sourceIconPath else {
+                if extractedHeaderArgb != nil {
+                    extractedHeaderArgb = nil
+                }
+                return
+            }
+            if IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) != nil {
+                // Already read synchronously in `titleHeader`; avoid triggering a redundant redraw.
+                return
+            }
+            if extractedHeaderArgb != nil {
                 extractedHeaderArgb = nil
-                return
             }
-            if let cached = IconColorExtractor.shared.cachedColorArgb(forPath: iconPath) {
-                extractedHeaderArgb = cached
-                return
-            }
-            IconColorExtractor.shared.extractColorArgb(forPath: iconPath) { argb in
+            let expectedPath = iconPath
+            IconColorExtractor.shared.extractColorArgb(forPath: expectedPath) { argb in
+                guard card.sourceIconPath == expectedPath else { return }
                 extractedHeaderArgb = argb
             }
         }
@@ -436,7 +443,10 @@ public struct PasteCardRowView: View {
 
     private var titleHeader: some View {
         let isDark = colorScheme == .dark
-        let bgArgb = extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
+        let cachedHeaderArgb: Int32? = card.sourceIconPath.flatMap {
+            IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
+        }
+        let bgArgb = cachedHeaderArgb ?? extractedHeaderArgb ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
         let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
         let nsFg = bestNSColor(forBackgroundArgb: bgArgb)
 
