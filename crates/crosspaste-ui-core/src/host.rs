@@ -18,11 +18,13 @@ use crate::i18n::{
     TextArg,
 };
 use crate::model::{
-    ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, MAX_SEARCH_WINDOW_HEIGHT,
-    MIN_SEARCH_WINDOW_HEIGHT, PasteDetailViewModel, PasteTagViewModel, PasteWriteMode,
-    PasteWriteOutcome, SyncStatus,
+    ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
+    PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
 };
 use crate::relative_time::RelativeTime;
+use crate::settings::{
+    SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot, SettingsSubscriptionHandle,
+};
 
 /// Long-lived in-process GUI application host.
 ///
@@ -35,8 +37,8 @@ use crate::relative_time::RelativeTime;
 pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
-    search_window_height: u32,
     localization: Arc<LocalizationService>,
+    settings: Arc<SettingsService>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
@@ -63,16 +65,21 @@ impl AppHost {
     fn from_service_host(service_host: ServiceHost) -> Result<Self, UiError> {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
+        let apply_launch_at_login = service_host.apply_launch_at_login();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
-        let search_window_height = app.search_window_height().clamp(
-            MIN_SEARCH_WINDOW_HEIGHT as i32,
-            MAX_SEARCH_WINDOW_HEIGHT as i32,
-        ) as u32;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
         let paste_dao = app.paste_dao().clone();
         let task_dao = Arc::new(SqlTaskDao::new(app.database().clone()));
+        let initial_language = app.initial_language();
         let localization = Arc::new(LocalizationService::new(
-            app.initial_language(),
+            initial_language.as_deref(),
+            runtime.clone(),
+        ));
+        let settings = Arc::new(SettingsService::new(
+            app.config_manager().clone(),
+            app.effective_storage_root().to_path_buf(),
+            env!("CARGO_PKG_VERSION"),
+            apply_launch_at_login,
             runtime.clone(),
         ));
         let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
@@ -112,8 +119,8 @@ impl AppHost {
         Ok(Self {
             sync_status,
             app_instance_id,
-            search_window_height,
             localization,
+            settings,
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
@@ -128,9 +135,41 @@ impl AppHost {
         &self.app_instance_id
     }
 
+    pub fn app_version(&self) -> &str {
+        self.settings.app_version()
+    }
+
     /// Configured bottom search window height in logical units (dp/pt), clamped to `250..=420`.
     pub fn search_window_height(&self) -> u32 {
-        self.search_window_height
+        self.settings.current_snapshot().search_window_height
+    }
+
+    /// Returns the current revisioned settings snapshot.
+    pub fn current_settings(&self) -> Result<SettingsSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.settings.current_snapshot())
+    }
+
+    /// Applies a partial settings update through the abstracted [`ConfigManager`] / [`ConfigStore`]
+    /// and notifies all settings subscribers.
+    pub fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.settings.update(patch)
+    }
+
+    /// Subscribes to live, watch-coalesced settings snapshots.
+    pub fn subscribe_settings(
+        &self,
+        listener: Arc<dyn SettingsListener>,
+    ) -> Result<SettingsSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.settings.subscribe(listener))
     }
 
     pub fn is_running(&self) -> bool {
@@ -700,6 +739,7 @@ mod tests {
     use crosspaste_crypto::SecureKeyPair;
 
     use super::*;
+    use crate::model::MIN_SEARCH_WINDOW_HEIGHT;
 
     fn single_instance_for(dir: &Path, port: i32) -> SingleInstanceBootstrap {
         let mut app_lock = AppLock::new(dir);

@@ -15,6 +15,7 @@ pub mod i18n;
 mod image_size;
 mod model;
 mod relative_time;
+pub mod settings;
 
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use error::UiError;
@@ -33,4 +34,8 @@ pub use model::{
 };
 pub use relative_time::{
     RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,
+};
+pub use settings::{
+    PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,
+    SettingsSubscriptionHandle, ThemeMode,
 };

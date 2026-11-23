@@ -597,6 +597,318 @@ pub fn translate_for_locale(locale: String, key: String, args: Vec<TextArg>) -> 
     ui::translate_for_locale(&locale, &key, &core_args)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ThemeMode {
+    Light,
+    System,
+    Dark,
+}
+
+impl From<ui::ThemeMode> for ThemeMode {
+    fn from(mode: ui::ThemeMode) -> Self {
+        match mode {
+            ui::ThemeMode::Light => Self::Light,
+            ui::ThemeMode::System => Self::System,
+            ui::ThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ThemeMode> for ui::ThemeMode {
+    fn from(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::Light,
+            ThemeMode::System => Self::System,
+            ThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PastePanelButtonSize {
+    Normal,
+    Small,
+}
+
+impl From<ui::PastePanelButtonSize> for PastePanelButtonSize {
+    fn from(size: ui::PastePanelButtonSize) -> Self {
+        match size {
+            ui::PastePanelButtonSize::Normal => Self::Normal,
+            ui::PastePanelButtonSize::Small => Self::Small,
+        }
+    }
+}
+
+impl From<PastePanelButtonSize> for ui::PastePanelButtonSize {
+    fn from(size: PastePanelButtonSize) -> Self {
+        match size {
+            PastePanelButtonSize::Normal => Self::Normal,
+            PastePanelButtonSize::Small => Self::Small,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SettingsSnapshot {
+    pub revision: u64,
+    pub app_version: String,
+    pub language_code: Option<String>,
+    pub font: String,
+    pub theme_mode: ThemeMode,
+    pub enable_auto_start_up: bool,
+    pub enable_debug_mode: bool,
+    pub search_window_height: u32,
+    pub show_dock_icon: bool,
+    pub show_paste_panel_button: bool,
+    pub paste_panel_button_size: PastePanelButtonSize,
+    pub enable_pasteboard_listening: bool,
+    pub enable_skip_pre_launch_pasteboard_content: bool,
+    pub paste_primary_type_only: bool,
+    pub enable_url_preview: bool,
+    pub enable_sound_effect: bool,
+    pub max_non_file_paste_size_mib: i64,
+    pub max_backup_file_size_mib: i64,
+    pub large_file_destination_path: String,
+    pub port: u16,
+    pub enable_discovery: bool,
+    pub enable_encrypt_sync: bool,
+    pub enable_clipboard_relay: bool,
+    pub enable_auto_paste_pull: bool,
+    pub enable_auto_pull_write_clipboard: bool,
+    pub enable_remote_show_pairing_code: bool,
+    pub enable_sync_text: bool,
+    pub enable_sync_url: bool,
+    pub enable_sync_html: bool,
+    pub enable_sync_rtf: bool,
+    pub enable_sync_image: bool,
+    pub enable_sync_file: bool,
+    pub enable_sync_color: bool,
+    pub enabled_sync_file_size_limit: bool,
+    pub max_sync_file_size_mib: i64,
+    pub use_default_storage_path: bool,
+    pub storage_path: String,
+    pub effective_storage_path: String,
+    pub enable_expiration_cleanup: bool,
+    pub image_clean_time_index: i32,
+    pub file_clean_time_index: i32,
+    pub enable_threshold_cleanup: bool,
+    pub max_storage_mib: i64,
+    pub cleanup_percentage: i32,
+    pub show_tutorial: bool,
+    pub last_seen_changelog_version: String,
+}
+
+impl From<ui::SettingsSnapshot> for SettingsSnapshot {
+    fn from(s: ui::SettingsSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            app_version: s.app_version,
+            language_code: s.language_code,
+            font: s.font,
+            theme_mode: s.theme_mode.into(),
+            enable_auto_start_up: s.enable_auto_start_up,
+            enable_debug_mode: s.enable_debug_mode,
+            search_window_height: s.search_window_height,
+            show_dock_icon: s.show_dock_icon,
+            show_paste_panel_button: s.show_paste_panel_button,
+            paste_panel_button_size: s.paste_panel_button_size.into(),
+            enable_pasteboard_listening: s.enable_pasteboard_listening,
+            enable_skip_pre_launch_pasteboard_content: s.enable_skip_pre_launch_pasteboard_content,
+            paste_primary_type_only: s.paste_primary_type_only,
+            enable_url_preview: s.enable_url_preview,
+            enable_sound_effect: s.enable_sound_effect,
+            max_non_file_paste_size_mib: s.max_non_file_paste_size_mib,
+            max_backup_file_size_mib: s.max_backup_file_size_mib,
+            large_file_destination_path: s.large_file_destination_path,
+            port: s.port,
+            enable_discovery: s.enable_discovery,
+            enable_encrypt_sync: s.enable_encrypt_sync,
+            enable_clipboard_relay: s.enable_clipboard_relay,
+            enable_auto_paste_pull: s.enable_auto_paste_pull,
+            enable_auto_pull_write_clipboard: s.enable_auto_pull_write_clipboard,
+            enable_remote_show_pairing_code: s.enable_remote_show_pairing_code,
+            enable_sync_text: s.enable_sync_text,
+            enable_sync_url: s.enable_sync_url,
+            enable_sync_html: s.enable_sync_html,
+            enable_sync_rtf: s.enable_sync_rtf,
+            enable_sync_image: s.enable_sync_image,
+            enable_sync_file: s.enable_sync_file,
+            enable_sync_color: s.enable_sync_color,
+            enabled_sync_file_size_limit: s.enabled_sync_file_size_limit,
+            max_sync_file_size_mib: s.max_sync_file_size_mib,
+            use_default_storage_path: s.use_default_storage_path,
+            storage_path: s.storage_path,
+            effective_storage_path: s.effective_storage_path,
+            enable_expiration_cleanup: s.enable_expiration_cleanup,
+            image_clean_time_index: s.image_clean_time_index,
+            file_clean_time_index: s.file_clean_time_index,
+            enable_threshold_cleanup: s.enable_threshold_cleanup,
+            max_storage_mib: s.max_storage_mib,
+            cleanup_percentage: s.cleanup_percentage,
+            show_tutorial: s.show_tutorial,
+            last_seen_changelog_version: s.last_seen_changelog_version,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct SettingsPatch {
+    #[uniffi(default = None)]
+    pub font: Option<String>,
+    #[uniffi(default = None)]
+    pub theme_mode: Option<ThemeMode>,
+    #[uniffi(default = None)]
+    pub enable_auto_start_up: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_debug_mode: Option<bool>,
+    #[uniffi(default = None)]
+    pub search_window_height: Option<u32>,
+    #[uniffi(default = None)]
+    pub show_dock_icon: Option<bool>,
+    #[uniffi(default = None)]
+    pub show_paste_panel_button: Option<bool>,
+    #[uniffi(default = None)]
+    pub paste_panel_button_size: Option<PastePanelButtonSize>,
+    #[uniffi(default = None)]
+    pub enable_pasteboard_listening: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_skip_pre_launch_pasteboard_content: Option<bool>,
+    #[uniffi(default = None)]
+    pub paste_primary_type_only: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_url_preview: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sound_effect: Option<bool>,
+    #[uniffi(default = None)]
+    pub max_non_file_paste_size_mib: Option<i64>,
+    #[uniffi(default = None)]
+    pub max_backup_file_size_mib: Option<i64>,
+    #[uniffi(default = None)]
+    pub large_file_destination_path: Option<String>,
+    #[uniffi(default = None)]
+    pub port: Option<u16>,
+    #[uniffi(default = None)]
+    pub enable_discovery: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_encrypt_sync: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_clipboard_relay: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_auto_paste_pull: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_auto_pull_write_clipboard: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_remote_show_pairing_code: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_text: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_url: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_html: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_rtf: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_image: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_file: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_sync_color: Option<bool>,
+    #[uniffi(default = None)]
+    pub enabled_sync_file_size_limit: Option<bool>,
+    #[uniffi(default = None)]
+    pub max_sync_file_size_mib: Option<i64>,
+    #[uniffi(default = None)]
+    pub enable_expiration_cleanup: Option<bool>,
+    #[uniffi(default = None)]
+    pub image_clean_time_index: Option<i32>,
+    #[uniffi(default = None)]
+    pub file_clean_time_index: Option<i32>,
+    #[uniffi(default = None)]
+    pub enable_threshold_cleanup: Option<bool>,
+    #[uniffi(default = None)]
+    pub max_storage_mib: Option<i64>,
+    #[uniffi(default = None)]
+    pub cleanup_percentage: Option<i32>,
+    #[uniffi(default = None)]
+    pub show_tutorial: Option<bool>,
+    #[uniffi(default = None)]
+    pub last_seen_changelog_version: Option<String>,
+}
+
+impl From<SettingsPatch> for ui::SettingsPatch {
+    fn from(p: SettingsPatch) -> Self {
+        Self {
+            font: p.font,
+            theme_mode: p.theme_mode.map(Into::into),
+            enable_auto_start_up: p.enable_auto_start_up,
+            enable_debug_mode: p.enable_debug_mode,
+            search_window_height: p.search_window_height,
+            show_dock_icon: p.show_dock_icon,
+            show_paste_panel_button: p.show_paste_panel_button,
+            paste_panel_button_size: p.paste_panel_button_size.map(Into::into),
+            enable_pasteboard_listening: p.enable_pasteboard_listening,
+            enable_skip_pre_launch_pasteboard_content: p.enable_skip_pre_launch_pasteboard_content,
+            paste_primary_type_only: p.paste_primary_type_only,
+            enable_url_preview: p.enable_url_preview,
+            enable_sound_effect: p.enable_sound_effect,
+            max_non_file_paste_size_mib: p.max_non_file_paste_size_mib,
+            max_backup_file_size_mib: p.max_backup_file_size_mib,
+            large_file_destination_path: p.large_file_destination_path,
+            port: p.port,
+            enable_discovery: p.enable_discovery,
+            enable_encrypt_sync: p.enable_encrypt_sync,
+            enable_clipboard_relay: p.enable_clipboard_relay,
+            enable_auto_paste_pull: p.enable_auto_paste_pull,
+            enable_auto_pull_write_clipboard: p.enable_auto_pull_write_clipboard,
+            enable_remote_show_pairing_code: p.enable_remote_show_pairing_code,
+            enable_sync_text: p.enable_sync_text,
+            enable_sync_url: p.enable_sync_url,
+            enable_sync_html: p.enable_sync_html,
+            enable_sync_rtf: p.enable_sync_rtf,
+            enable_sync_image: p.enable_sync_image,
+            enable_sync_file: p.enable_sync_file,
+            enable_sync_color: p.enable_sync_color,
+            enabled_sync_file_size_limit: p.enabled_sync_file_size_limit,
+            max_sync_file_size_mib: p.max_sync_file_size_mib,
+            enable_expiration_cleanup: p.enable_expiration_cleanup,
+            image_clean_time_index: p.image_clean_time_index,
+            file_clean_time_index: p.file_clean_time_index,
+            enable_threshold_cleanup: p.enable_threshold_cleanup,
+            max_storage_mib: p.max_storage_mib,
+            cleanup_percentage: p.cleanup_percentage,
+            show_tutorial: p.show_tutorial,
+            last_seen_changelog_version: p.last_seen_changelog_version,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait SettingsListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: SettingsSnapshot);
+}
+
+struct SettingsListenerBridge {
+    foreign: Arc<dyn SettingsListener>,
+}
+
+impl ui::SettingsListener for SettingsListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::SettingsSnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct SettingsSubscriptionHandle {
+    inner: ui::SettingsSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl SettingsSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct AppHost {
     inner: ui::AppHost,
@@ -616,6 +928,30 @@ impl AppHost {
 
     pub fn app_instance_id(&self) -> String {
         self.inner.app_instance_id().to_owned()
+    }
+
+    pub fn app_version(&self) -> String {
+        self.inner.app_version().to_owned()
+    }
+
+    pub fn current_settings(&self) -> Result<SettingsSnapshot, CrossPasteError> {
+        Ok(self.inner.current_settings()?.into())
+    }
+
+    pub fn update_settings(
+        &self,
+        patch: SettingsPatch,
+    ) -> Result<SettingsSnapshot, CrossPasteError> {
+        Ok(self.inner.update_settings(patch.into())?.into())
+    }
+
+    pub fn subscribe_settings(
+        &self,
+        listener: Arc<dyn SettingsListener>,
+    ) -> Result<Arc<SettingsSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(SettingsListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_settings(bridge)?;
+        Ok(Arc::new(SettingsSubscriptionHandle { inner: handle }))
     }
 
     pub fn is_running(&self) -> bool {

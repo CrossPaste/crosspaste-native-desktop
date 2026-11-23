@@ -63,12 +63,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let launchOptions: LaunchOptions
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
+    private let settingsStore: SettingsStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
+    private let mainWindowController: MainWindowController
     private var hotKeyManager: GlobalHotKeyManager?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var openHistoryMenuItem: NSMenuItem?
+    private var openMainWindowMenuItem: NSMenuItem?
     private var syncStatusMenuItem: NSMenuItem?
     private var accessibilityMenuItem: NSMenuItem?
     private var quitMenuItem: NSMenuItem?
@@ -79,12 +82,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.launchOptions = launchOptions
         self.lifecycle = AppLifecycleController()
         self.localeStore = LocaleStore()
+        self.settingsStore = SettingsStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(store: store, lifecycle: lifecycle)
+        self.mainWindowController = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore
+        )
         super.init()
         self.localeStore.onLocaleChanged = { [weak self] _ in
             self?.refreshLocalizedMenuTitles()
             self?.store.refreshRelativeTimes()
+        }
+        self.settingsStore.onSettingsChanged = { [weak self] next in
+            self?.panelController.updateConfiguredHeight(CGFloat(next.searchWindowHeight))
+            self?.mainWindowController.refreshDockPolicy()
+        }
+        self.panelController.onOpenSettings = { [weak self] in
+            self?.mainWindowController.show(route: .settings)
+        }
+        self.mainWindowController.onPreviewSearchWindowHeight = { [weak self] height in
+            self?.panelController.showHeightPreview(height: height)
+        }
+        self.mainWindowController.onEndSearchWindowHeightPreview = { [weak self] in
+            guard let self else { return }
+            self.panelController.hideHeightPreview(
+                restoringHeight: CGFloat(self.settingsStore.snapshot.searchWindowHeight)
+            )
+        }
+        self.mainWindowController.onQuitApplication = {
+            NSApp.terminate(nil)
         }
     }
 
@@ -100,7 +127,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager?.unregister()
+        mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
+        settingsStore.detach()
         localeStore.detach()
         lifecycle.shutdownSynchronously()
     }
@@ -110,6 +139,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         case let .running(syncStatus, _):
             if let host = lifecycle.activeHost {
                 localeStore.attach(host: host)
+                settingsStore.attach(host: host)
             }
             store.updateSyncStatus(syncStatus)
             updateSyncMenuLabel(syncStatus)
@@ -158,6 +188,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         menu.addItem(openItem)
         self.openHistoryMenuItem = openItem
 
+        let openMainItem = NSMenuItem(
+            title: localeStore.t("settings"),
+            action: #selector(openMainWindowSettings),
+            keyEquivalent: ","
+        )
+        openMainItem.target = self
+        menu.addItem(openMainItem)
+        self.openMainWindowMenuItem = openMainItem
+
         let syncItem = NSMenuItem(
             title: formattedSyncMenuTitle(for: lastSyncStatus),
             action: nil,
@@ -196,6 +235,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     private func refreshLocalizedMenuTitles() {
         openHistoryMenuItem?.title = "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))"
+        openMainWindowMenuItem?.title = localeStore.t("settings")
         syncStatusMenuItem?.title = formattedSyncMenuTitle(for: lastSyncStatus)
         accessibilityMenuItem?.title = localeStore.t("accessibility_permission_btn")
         quitMenuItem?.title = localeStore.t("quit")
@@ -283,6 +323,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     @objc private func toggleHistoryPanel() {
         panelController.togglePanel()
+    }
+
+    @objc private func openMainWindowSettings() {
+        panelController.hidePanel(restoreFocus: false)
+        mainWindowController.show(route: .settings)
     }
 
     @objc private func openAccessibilitySettings() {

@@ -138,6 +138,7 @@ pub struct ServiceHost {
     data_dir: PathBuf,
     app_instance_id: String,
     first_launch: bool,
+    apply_launch_at_login: bool,
     sync_state: SyncStartupState,
     // Ordered teardown in `shutdown_with_hook` / `Drop`:
     // 1. `app.shutdown().await` on `runtime`
@@ -238,6 +239,7 @@ impl ServiceHost {
             data_dir,
             app_instance_id,
             first_launch,
+            apply_launch_at_login: options.apply_launch_at_login,
             sync_state,
             app: Some(app),
             runtime: Some(runtime),
@@ -263,6 +265,10 @@ impl ServiceHost {
 
     pub fn first_launch(&self) -> bool {
         self.first_launch
+    }
+
+    pub fn apply_launch_at_login(&self) -> bool {
+        self.apply_launch_at_login
     }
 
     pub fn sync_state(&self) -> &SyncStartupState {

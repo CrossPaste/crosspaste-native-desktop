@@ -31,6 +31,7 @@ pub struct PullRouting {
     paste_dao: Arc<SqlPasteDao>,
     sync_manager: Arc<SyncManager>,
     config: PasteSyncConfig,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     batch_byte_budget: usize,
 }
 
@@ -226,8 +227,20 @@ impl PullRouting {
             paste_dao,
             sync_manager,
             config,
+            config_manager: None,
             batch_byte_budget: MAX_JSON_RESPONSE_PLAINTEXT_SIZE as usize,
         }
+    }
+
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.config_manager = Some(manager);
+        self
+    }
+
+    fn live_paste_sync_config(&self) -> PasteSyncConfig {
+        self.config_manager
+            .as_ref()
+            .map_or_else(|| self.config.clone(), |m| m.current().paste_sync)
     }
 
     fn check_sender(&self, caller: &str) -> Result<(), StandardErrorCode> {
@@ -258,7 +271,7 @@ impl PullRouting {
                     && paste.is_file_type()
             })
             .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
-        if !self.config.allows_paste(&paste) {
+        if !self.live_paste_sync_config().allows_paste(&paste) {
             return Err(Code::SYNC_NOT_ALLOW_SEND_BY_APP);
         }
         let unavailable = |error: std::io::Error| {
@@ -302,7 +315,7 @@ impl PullRouting {
         // Kotlin applies the sender's sync policy after selecting the recent window.
         let mut allowed = pastes
             .iter()
-            .filter(|paste| self.config.allows_paste(paste));
+            .filter(|paste| self.live_paste_sync_config().allows_paste(paste));
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
                 Some(paste) => success_json(paste),
@@ -397,6 +410,7 @@ mod tests {
                 )),
                 sync_manager: manager,
                 config,
+                config_manager: None,
                 batch_byte_budget,
             });
             let router = pull_routing(routing.clone()).layer(middleware::from_fn_with_state(

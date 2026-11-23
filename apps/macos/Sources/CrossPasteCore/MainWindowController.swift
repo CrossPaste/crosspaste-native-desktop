@@ -1,0 +1,313 @@
+import AppKit
+import CrossPasteFFI
+import Foundation
+import SwiftUI
+
+/// Exact geometry and Dock policy constants matching Kotlin `DesktopAppSize.kt` and `MacAppWindowManager.kt`.
+public enum MainWindowMetrics {
+    public static let defaultWidth: CGFloat = 600
+    public static let defaultHeight: CGFloat = 700
+    public static let sidebarWidth: CGFloat = 160
+    public static let dividerWidth: CGFloat = 1
+    public static let contentWidth: CGFloat = defaultWidth - sidebarWidth - dividerWidth
+    public static let windowDecorationHeight: CGFloat = 64
+    public static let clampMargin: CGFloat = 32
+    public static let minUsableHeightForClamp: CGFloat = 200
+
+    /// Clamps window height to `min(700, usableHeight - 32)` when `usableHeight >= 200`.
+    /// Width stays fixed at `600` (the two-column layout does not reflow).
+    public static func clampedSize(forUsableScreenHeight usableHeight: CGFloat) -> NSSize {
+        let height: CGFloat
+        if usableHeight >= minUsableHeightForClamp {
+            height = min(defaultHeight, max(minUsableHeightForClamp, usableHeight - clampMargin))
+        } else {
+            height = defaultHeight
+        }
+        return NSSize(width: defaultWidth, height: height)
+    }
+
+    /// Computes a centered frame on `usableFrame` with the clamped `600 × H` dimensions.
+    public static func centeredFrame(in usableFrame: NSRect) -> NSRect {
+        let size = clampedSize(forUsableScreenHeight: usableFrame.height)
+        let origin = NSPoint(
+            x: floor(usableFrame.minX + (usableFrame.width - size.width) / 2.0),
+            y: floor(usableFrame.minY + (usableFrame.height - size.height) / 2.0)
+        )
+        return NSRect(origin: origin, size: size)
+    }
+
+    /// Re-clamps height on re-show while preserving the user's last dragged top-left origin.
+    public static func reclampedFrame(preservingTopLeftOf previousFrame: NSRect, in usableFrame: NSRect) -> NSRect {
+        let size = clampedSize(forUsableScreenHeight: usableFrame.height)
+        var x = previousFrame.origin.x
+        let previousTop = previousFrame.maxY
+        var y = previousTop - size.height
+
+        if x < usableFrame.minX { x = usableFrame.minX }
+        if x + size.width > usableFrame.maxX { x = usableFrame.maxX - size.width }
+        if y < usableFrame.minY { y = usableFrame.minY }
+        if y + size.height > usableFrame.maxY { y = usableFrame.maxY - size.height }
+
+        return NSRect(origin: NSPoint(x: floor(x), y: floor(y)), size: size)
+    }
+
+    /// Matches Kotlin `MacAppWindowManager`: Dock icon is visible iff the main window is open and
+    /// `config.showDockIcon` is enabled.
+    public static func shouldShowDockIcon(mainWindowVisible: Bool, showDockIconConfig: Bool) -> Bool {
+        mainWindowVisible && showDockIconConfig
+    }
+}
+
+/// Routes rendered in the `440 pt` Main Window content pane, mirroring `DesktopRoute.kt`.
+public enum MainWindowRoute: String, CaseIterable, Equatable, Hashable, Sendable {
+    // Primary sidebar group
+    case devices = "devices"
+    case pairingCode = "pairing_code"
+    case settings = "settings"
+    case `extension` = "extension"
+
+    // Secondary sidebar group
+    case importData = "import"
+    case exportData = "export"
+    case shortcutKeys = "shortcut_keys"
+    case share = "share"
+    case about = "about"
+    case changeLog = "change_log"
+
+    // Settings sub-pages
+    case appearanceSettings = "appearance_settings"
+    case pasteboardSettings = "pasteboard_settings"
+    case networkSettings = "network_settings"
+    case storageSettings = "storage_settings"
+
+    /// Localization key for the route title shown in the `64 pt` top decoration bar.
+    public var titleKey: String { rawValue }
+
+    /// Root sidebar destination highlighted for this route (matching Kotlin `getRootRouteName`).
+    public var sidebarRoot: MainWindowRoute {
+        switch self {
+        case .appearanceSettings, .pasteboardSettings, .networkSettings, .storageSettings:
+            return .settings
+        default:
+            return self
+        }
+    }
+}
+
+/// Navigation stack state for the Main Window content pane.
+@MainActor
+public final class MainWindowRouter: ObservableObject {
+    @Published public private(set) var stack: [MainWindowRoute]
+
+    public init(initialRoute: MainWindowRoute = .settings) {
+        self.stack = [initialRoute]
+    }
+
+    public var currentRoute: MainWindowRoute {
+        stack.last ?? .settings
+    }
+
+    public var canNavigateBack: Bool {
+        stack.count > 1
+    }
+
+    public var sidebarRoot: MainWindowRoute {
+        currentRoute.sidebarRoot
+    }
+
+    public func navigate(to route: MainWindowRoute) {
+        if currentRoute == route { return }
+        stack.append(route)
+    }
+
+    public func navigateAndClearStack(to route: MainWindowRoute) {
+        stack = [route]
+    }
+
+    public func navigateBack() {
+        guard stack.count > 1 else { return }
+        stack.removeLast()
+    }
+}
+
+/// Manages the centered `600 × 700` Main Window (`CrossPaste`), its macOS Dock icon policy,
+/// always-on-top state, and live search-window height preview callbacks.
+@MainActor
+public final class MainWindowController: NSObject, NSWindowDelegate {
+    private let localeStore: LocaleStore
+    private let settingsStore: SettingsStore
+    public let router: MainWindowRouter
+
+    private var window: NSWindow?
+    private var hostingView: NSHostingView<MainWindowView>?
+    private var hasShownOnce = false
+    private var lastFrame: NSRect?
+    private var alwaysOnTop = false
+
+    public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
+    public var onEndSearchWindowHeightPreview: (() -> Void)?
+    public var onQuitApplication: (() -> Void)?
+
+    public init(
+        localeStore: LocaleStore,
+        settingsStore: SettingsStore,
+        router: MainWindowRouter? = nil
+    ) {
+        self.localeStore = localeStore
+        self.settingsStore = settingsStore
+        self.router = router ?? MainWindowRouter(initialRoute: .settings)
+        super.init()
+    }
+
+    public var isVisible: Bool {
+        window?.isVisible ?? false
+    }
+
+    public func show(route: MainWindowRoute? = nil) {
+        if let route {
+            router.navigateAndClearStack(to: route)
+        }
+
+        let win = ensureWindow()
+        let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
+        let targetFrame: NSRect
+        if hasShownOnce, let previous = lastFrame {
+            targetFrame = MainWindowMetrics.reclampedFrame(preservingTopLeftOf: previous, in: usableFrame)
+        } else {
+            targetFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
+            hasShownOnce = true
+        }
+        win.setFrame(targetFrame, display: true)
+        lastFrame = targetFrame
+
+        applyDockPolicy(mainWindowVisible: true)
+        win.level = alwaysOnTop ? .floating : .normal
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+    }
+
+    public func hide() {
+        guard let window, window.isVisible else { return }
+        lastFrame = window.frame
+        onEndSearchWindowHeightPreview?()
+        window.orderOut(nil)
+        applyDockPolicy(mainWindowVisible: false)
+    }
+
+    public func toggle(route: MainWindowRoute? = nil) {
+        if isVisible {
+            if let route, router.currentRoute != route {
+                router.navigateAndClearStack(to: route)
+                window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                hide()
+            }
+        } else {
+            show(route: route)
+        }
+    }
+
+    public func toggleAlwaysOnTop() {
+        alwaysOnTop.toggle()
+        window?.level = alwaysOnTop ? .floating : .normal
+        rebuildRootView()
+    }
+
+    /// Re-evaluates the macOS Dock icon policy whenever `settings.showDockIcon` changes.
+    public func refreshDockPolicy() {
+        applyDockPolicy(mainWindowVisible: isVisible)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hide()
+        return false
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        if let window {
+            lastFrame = window.frame
+        }
+    }
+
+    // MARK: - Private
+
+    private func ensureWindow() -> NSWindow {
+        if let window {
+            rebuildRootView()
+            return window
+        }
+
+        let usableFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initialFrame = MainWindowMetrics.centeredFrame(in: usableFrame)
+
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        let win = NSWindow(
+            contentRect: initialFrame,
+            styleMask: styleMask,
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "CrossPaste"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = true
+        win.isReleasedWhenClosed = false
+        win.delegate = self
+
+        let hosting = NSHostingView(rootView: makeRootView())
+        hosting.sizingOptions = []
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = NSRect(origin: .zero, size: initialFrame.size)
+        win.contentView = hosting
+
+        self.window = win
+        self.hostingView = hosting
+        return win
+    }
+
+    private func rebuildRootView() {
+        hostingView?.rootView = makeRootView()
+    }
+
+    private func makeRootView() -> MainWindowView {
+        MainWindowView(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            router: router,
+            alwaysOnTop: alwaysOnTop,
+            onToggleAlwaysOnTop: { [weak self] in
+                self?.toggleAlwaysOnTop()
+            },
+            onPreviewSearchWindowHeight: { [weak self] height in
+                self?.onPreviewSearchWindowHeight?(height)
+            },
+            onEndSearchWindowHeightPreview: { [weak self] in
+                self?.onEndSearchWindowHeightPreview?()
+            },
+            onQuit: { [weak self] in
+                self?.onQuitApplication?()
+            }
+        )
+    }
+
+    private func applyDockPolicy(mainWindowVisible: Bool) {
+        guard let app = NSApp else { return }
+        let showDock = MainWindowMetrics.shouldShowDockIcon(
+            mainWindowVisible: mainWindowVisible,
+            showDockIconConfig: settingsStore.snapshot.showDockIcon
+        )
+        let desiredPolicy: NSApplication.ActivationPolicy = showDock ? .regular : .accessory
+        if app.activationPolicy() != desiredPolicy {
+            app.setActivationPolicy(desiredPolicy)
+            if desiredPolicy == .regular {
+                app.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+}

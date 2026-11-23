@@ -96,9 +96,8 @@ pub struct AppModule {
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
-    user_dir: std::path::PathBuf,
-    initial_language: Option<String>,
-    search_window_height: i32,
+    config_manager: Arc<crate::config::ConfigManager>,
+    effective_storage_root: std::path::PathBuf,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
@@ -117,7 +116,6 @@ pub struct AppModule {
     paste_server: PasteServer,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
-    enable_pasteboard_listening: bool,
     pid_file: DesktopPidFileService,
 }
 
@@ -140,9 +138,11 @@ impl AppModule {
             user_data_path_provider.clone(),
         ));
         let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
-        let user_dir = bootstrap.user_dir.clone();
-        let initial_language = bootstrap.config.language.clone();
-        let search_window_height = bootstrap.config.search_window_height;
+        let effective_storage_root = paths::storage_root(&bootstrap.user_dir, &bootstrap.config);
+        let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
+            &bootstrap.user_dir,
+            bootstrap.config.clone(),
+        ));
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
@@ -193,7 +193,6 @@ impl AppModule {
                 ),
             )
         });
-        let enable_pasteboard_listening = config.enable_pasteboard_listening;
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
         // paste server; here the server publishes it on this channel once it listens.
@@ -233,9 +232,11 @@ impl AppModule {
         let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
         let pull_client_api =
-            PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
+            PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync)
+                .with_config_manager(config_manager.clone());
         let push_client_api =
-            PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
+            PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync)
+                .with_config_manager(config_manager.clone());
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
             paste_client.clone(),
@@ -254,6 +255,7 @@ impl AppModule {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
         let paste_sync = Arc::new(paste_sync);
+        paste_sync.attach_config_manager(&config_manager);
         paste_release_service.attach_paste_sync(&paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
@@ -284,6 +286,7 @@ impl AppModule {
         paste_sync.attach_sync_manager(&sync_manager);
         if let Some(pasteboard) = &pasteboard_service {
             pasteboard.attach_sync_manager(&sync_manager);
+            pasteboard.attach_config_manager(&config_manager);
         }
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
@@ -298,13 +301,15 @@ impl AppModule {
             paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
         }
         let paste_pull_service = Arc::new(paste_pull_service);
+        paste_pull_service.attach_config_manager(&config_manager);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
             paste_pull_service.clone(),
             bootstrap.config.enable_auto_paste_pull,
-        );
+        )
+        .with_config_manager(config_manager.clone());
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -324,12 +329,15 @@ impl AppModule {
         ));
 
         // Network module: server
-        let pull_routing = Arc::new(PullRouting::new(
-            app_info.app_instance_id.clone(),
-            paste_dao.clone(),
-            sync_manager.clone(),
-            bootstrap.config.paste_sync.clone(),
-        ));
+        let pull_routing = Arc::new(
+            PullRouting::new(
+                app_info.app_instance_id.clone(),
+                paste_dao.clone(),
+                sync_manager.clone(),
+                bootstrap.config.paste_sync.clone(),
+            )
+            .with_config_manager(config_manager.clone()),
+        );
         let mut push_sessions = PushSessionManager::new(
             paste_dao.clone(),
             user_data_path_provider,
@@ -359,6 +367,7 @@ impl AppModule {
             sync_manager: sync_manager.clone(),
             control_challenge_store: ControlChallengeStore::default(),
             enable_remote_show_pairing_code: bootstrap.config.enable_remote_show_pairing_code,
+            config_manager: Some(config_manager.clone()),
             acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
         });
         let paste_server = PasteServer::new(
@@ -381,9 +390,8 @@ impl AppModule {
             sync_manager,
             paste_dao,
             paste_tag_dao,
-            user_dir,
-            initial_language,
-            search_window_height,
+            config_manager,
+            effective_storage_root,
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
             file_push_service,
@@ -398,7 +406,6 @@ impl AppModule {
             push_sweep: None,
             paste_server,
             pasteboard_service,
-            enable_pasteboard_listening,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
@@ -415,19 +422,29 @@ impl AppModule {
         &self.paste_tag_dao
     }
 
-    pub fn search_window_height(&self) -> i32 {
-        self.search_window_height
+    pub fn config_manager(&self) -> &Arc<crate::config::ConfigManager> {
+        &self.config_manager
     }
 
-    pub fn initial_language(&self) -> Option<&str> {
-        self.initial_language.as_deref()
+    pub fn effective_storage_root(&self) -> &std::path::Path {
+        &self.effective_storage_root
+    }
+
+    pub fn search_window_height(&self) -> i32 {
+        self.config_manager.current().search_window_height
+    }
+
+    pub fn initial_language(&self) -> Option<String> {
+        self.config_manager.current().language
     }
 
     pub fn save_language(&self, legacy_code: &str) -> std::io::Result<()> {
-        let persist = crate::persist::OneFilePersist::new(
-            self.user_dir.join(crate::config::CONFIG_FILE_NAME),
-        );
-        crate::config::update_app_config_string_field(&persist, "language", legacy_code)
+        self.config_manager
+            .update_fields(&[(
+                "language",
+                crate::config::ConfigValue::String(legacy_code.to_owned()),
+            )])
+            .map(|_| ())
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {
@@ -514,6 +531,9 @@ impl AppModule {
                 "Expected a file or image paste",
             ));
         }
+        // Product design: explicit manual sync ("Sync to" / CLI send-file) has highest priority
+        // and keeps its existing startup-configured check rather than blocking on runtime auto-sync
+        // type toggle changes.
         if !self.paste_sync_config.allows_paste(&paste) {
             return Err(ClientApiError::with_code(
                 Code::SYNC_NOT_ALLOW_SEND_BY_APP,
@@ -548,10 +568,10 @@ impl AppModule {
     /// capture, and the PID file remain active. In [`LaunchMode::Headless`], a bind failure
     /// aborts startup with an error.
     pub async fn start_with_mode(&mut self, mode: LaunchMode) -> io::Result<SyncStartupState> {
-        // Kotlin starts the pasteboard service first, when listening is enabled.
-        if self.enable_pasteboard_listening
-            && let Some(pasteboard_service) = &self.pasteboard_service
-        {
+        // Always start the pasteboard service loop so toggling `enablePasteboardListening` at
+        // runtime takes effect immediately without restarting; when disabled, polling tracks the
+        // change count without capturing or writing remote pastes.
+        if let Some(pasteboard_service) = &self.pasteboard_service {
             pasteboard_service.start();
         }
         if self.push_sweep.is_none() {

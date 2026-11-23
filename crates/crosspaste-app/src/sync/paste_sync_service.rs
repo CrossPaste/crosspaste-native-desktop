@@ -51,6 +51,7 @@ pub struct PasteSyncService {
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
     paste_pull: OnceLock<Weak<PastePullService>>,
+    config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
     auto_sync_enabled: AtomicBool,
 }
@@ -136,6 +137,7 @@ impl PasteSyncService {
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
                 paste_pull: OnceLock::new(),
+                config_manager: OnceLock::new(),
                 pasteboard: None,
                 auto_sync_enabled: AtomicBool::new(true),
             },
@@ -163,6 +165,28 @@ impl PasteSyncService {
 
     pub fn attach_paste_pull(&self, pull: &Arc<PastePullService>) {
         let _ = self.paste_pull.set(Arc::downgrade(pull));
+    }
+
+    pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
+        let _ = self.config_manager.set(manager.clone());
+    }
+
+    fn live_paste_sync_config(&self) -> PasteSyncConfig {
+        self.config_manager
+            .get()
+            .map_or_else(|| self.config.clone(), |m| m.current().paste_sync)
+    }
+
+    fn live_encrypt(&self) -> bool {
+        self.config_manager
+            .get()
+            .map_or(self.encrypt, |m| m.current().enable_encrypt_sync)
+    }
+
+    fn live_enable_relay(&self) -> bool {
+        self.config_manager
+            .get()
+            .map_or(self.enable_relay, |m| m.current().enable_clipboard_relay)
     }
 
     /// Disables local auto-sync enqueueing (used when sync degrades to unavailable in GUI mode).
@@ -220,7 +244,7 @@ impl PasteSyncService {
         let dao = self.dao.clone();
         let peers = self.peers.clone();
         let max_non_file_bytes = self.max_non_file_bytes;
-        let enable_relay = self.enable_relay;
+        let enable_relay = self.live_enable_relay();
         let sync_jobs = self.sync_jobs.clone();
         let recent = self.recent.clone();
         let locks = self.receive_locks.clone();
@@ -330,7 +354,7 @@ impl PasteSyncService {
         let Some(paste) = paste.filter(|paste| !paste.remote) else {
             return Ok(());
         };
-        if !self.config.allows_paste(&paste) {
+        if !self.live_paste_sync_config().allows_paste(&paste) {
             return Ok(());
         }
         let mut pending =
@@ -454,7 +478,7 @@ impl PasteSyncService {
         let Some(paste) = paste else {
             return Ok(());
         };
-        if !self.config.allows_paste(&paste) {
+        if !self.live_paste_sync_config().allows_paste(&paste) {
             return Ok(());
         }
         let Some(source) = peers
@@ -529,7 +553,7 @@ impl PasteSyncService {
         {
             return Err(fail(Code::SYNC_PASTE_NOT_FOUND_RESOURCE));
         }
-        if !self.config.allows_paste(&paste) {
+        if !self.live_paste_sync_config().allows_paste(&paste) {
             return Err(fail(Code::SYNC_NOT_ALLOW_SEND_BY_APP));
         }
         self.send(&paste, &info, &[self.local_id.clone(), peer.to_owned()])
@@ -561,7 +585,7 @@ impl PasteSyncService {
                     paste,
                     Some(Target {
                         app_instance_id: id,
-                        secure: self.encrypt,
+                        secure: self.live_encrypt(),
                     }),
                     &address.url("sync/paste"),
                     HTTP_SEND_TIMEOUT,
@@ -583,7 +607,7 @@ impl PasteSyncService {
             seen.to_vec()
         };
         self.sessions
-            .send_paste(id, paste, seen, self.encrypt, is_extension)
+            .send_paste(id, paste, seen, self.live_encrypt(), is_extension)
             .await
     }
 }

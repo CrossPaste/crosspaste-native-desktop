@@ -24,6 +24,7 @@ const ICON_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct PushClientApi {
     paste_client: Arc<PasteClient>,
     encrypt_sync: bool,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     chunk_timeout: Duration,
 }
 
@@ -32,8 +33,20 @@ impl PushClientApi {
         Self {
             paste_client,
             encrypt_sync,
+            config_manager: None,
             chunk_timeout: CHUNK_TIMEOUT,
         }
+    }
+
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.config_manager = Some(manager);
+        self
+    }
+
+    fn encrypt_sync(&self) -> bool {
+        self.config_manager
+            .as_ref()
+            .map_or(self.encrypt_sync, |m| m.current().enable_encrypt_sync)
     }
 
     #[cfg(test)]
@@ -162,7 +175,7 @@ impl PushClientApi {
     fn target<'a>(&self, peer: &'a str) -> Target<'a> {
         Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync,
+            secure: self.encrypt_sync(),
         }
     }
 }
