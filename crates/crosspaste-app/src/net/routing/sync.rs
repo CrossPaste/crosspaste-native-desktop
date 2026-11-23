@@ -44,11 +44,23 @@ pub struct SyncRouting {
     pub sync_info_factory: Arc<SyncInfoFactory>,
     pub sync_manager: Arc<SyncManager>,
     pub control_challenge_store: ControlChallengeStore,
-    /// Kotlin `configManager.getCurrentConfig().enableRemoteShowPairingCode`, read at startup.
+    /// Kotlin `configManager.getCurrentConfig().enableRemoteShowPairingCode`.
     pub enable_remote_show_pairing_code: bool,
+    /// Optional live config manager; when set, `enable_remote_show_pairing_code` is read live.
+    pub config_manager: Option<Arc<crate::config::ConfigManager>>,
     /// The pairing v3 service's window. Kotlin passes `openPairingV3AcceptanceWindow`, a
     /// lambda that opens it with `WindowOpenSource.REMOTE`.
     pub acceptance_window: Arc<PairingAcceptanceWindow>,
+}
+
+impl SyncRouting {
+    fn allow_remote_show_pairing_code(&self) -> bool {
+        self.config_manager
+            .as_ref()
+            .map_or(self.enable_remote_show_pairing_code, |m| {
+                m.current().enable_remote_show_pairing_code
+            })
+    }
 }
 
 type Routing = State<Arc<SyncRouting>>;
@@ -301,7 +313,7 @@ async fn authenticated_control(
 /// (see `pin_display`).
 async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Response {
     let host = request_host(&headers).unwrap_or_default();
-    if !routing.enable_remote_show_pairing_code {
+    if !routing.allow_remote_show_pairing_code() {
         tracing::info!("show pairing code rejected (disabled) from {host}");
         return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED);
     }
@@ -466,6 +478,7 @@ pub(crate) mod test_support {
             sync_manager,
             control_challenge_store: ControlChallengeStore::default(),
             enable_remote_show_pairing_code,
+            config_manager: None,
             acceptance_window,
         });
         Fixture {

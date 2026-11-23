@@ -62,7 +62,9 @@ Vertically scrollable `Column` with `Arrangement.SpaceBetween` (bottom group pin
 
 ## Parity Checklist
 
-- [ ] **Shared (`crosspaste-ui-core` / `crosspaste-ffi`)**: Config read/write API, Fluent 10-locale catalog, Devices & Pairing v3 snapshots/commands, Storage migration & Import/Export commands
-- [ ] **macOS**: `600×700` Main Window shell + sidebar + Devices/Pairing + Settings + Shortcuts
+- [x] **Shared (`crosspaste-app` / `crosspaste-ui-core` / `crosspaste-ffi`)**: Abstracted `ConfigStore` / `ConfigManager`, typed `SettingsSnapshot` / `SettingsPatch` / `SettingsListener` API, Fluent 10-locale catalog
+- [ ] **Shared (`crosspaste-ui-core` / `crosspaste-ffi`)**: Devices & Pairing v3 snapshots/commands, Storage migration & Import/Export commands
+- [x] **macOS**: `600×700` Main Window shell + `160` sidebar + `64` decoration bar + Dock icon policy + Settings (General, Appearance with live Search Window height preview, Pasteboard, Network, Storage) + Shortcuts + About
+- [ ] **macOS**: Devices/Pairing v3 screens, Extensions, Import/Export, Changelog
 - [ ] **Windows**: `600×700` Main Window shell + sidebar + Devices/Pairing + Settings + Shortcuts
 - [ ] **Linux**: `600×700` Main Window shell + sidebar + Devices/Pairing + Settings + Shortcuts

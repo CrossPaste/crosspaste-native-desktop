@@ -14,6 +14,7 @@ pub struct PastePullTrigger {
     sync_manager: Arc<SyncManager>,
     pull_service: Arc<PastePullService>,
     enabled: bool,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -27,19 +28,41 @@ impl PastePullTrigger {
             sync_manager,
             pull_service,
             enabled,
+            config_manager: None,
             task: None,
         }
     }
 
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.config_manager = Some(manager);
+        self
+    }
+
     pub fn start(&mut self) {
-        if !self.enabled || self.task.is_some() {
+        if self.task.is_some() {
+            return;
+        }
+        if self.config_manager.is_none() && !self.enabled {
             return;
         }
         let devices = self.sync_manager.subscribe_real_time_sync_runtime_infos();
         let service = self.pull_service.clone();
+        let config_manager = self.config_manager.clone();
+        let static_enabled = self.enabled;
+        // Product design: catch-up history pull only triggers on startup / peer connection
+        // transitions, not retroactively for already-connected peers when `enableAutoPastePull`
+        // is toggled mid-session.
         self.task = Some(tokio::spawn(collect(devices, move |peer| {
             let service = service.clone();
-            async move { service.pull_device(&peer).await }
+            let config_manager = config_manager.clone();
+            async move {
+                let enabled = config_manager
+                    .as_ref()
+                    .map_or(static_enabled, |m| m.current().enable_auto_paste_pull);
+                if enabled {
+                    service.pull_device(&peer).await;
+                }
+            }
         })));
     }
 

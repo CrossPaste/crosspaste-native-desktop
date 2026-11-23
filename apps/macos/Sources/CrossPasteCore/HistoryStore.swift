@@ -248,6 +248,10 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var isLoadingDetail: Bool = false
     @Published public var showTop9Badges: Bool = false
     @Published public private(set) var searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight
+
+    public func updateSearchWindowHeight(_ height: CGFloat) {
+        searchWindowHeight = SearchWindowMetrics.clampHeight(height)
+    }
     @Published public private(set) var items: [PasteCardViewModel] = []
     @Published public private(set) var selectedPasteId: Int64?
     @Published public private(set) var hasMore: Bool = false

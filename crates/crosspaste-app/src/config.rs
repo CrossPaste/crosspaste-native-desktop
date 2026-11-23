@@ -1,12 +1,17 @@
-//! Read-only view of `appConfig.json` (Kotlin `DesktopAppConfig`).
+//! Application configuration model (`AppConfig`, matching Kotlin `DesktopAppConfig`) and
+//! abstracted config persistence (`ConfigStore` / `ConfigManager`).
 //!
-//! Only the fields the Rust app uses so far are read, including the pull sender's sync
-//! settings. This phase never writes the file,
-//! so a corrupt file is not quarantined yet and defaults are used; see
-//! `docs/rewrite/divergences/data-and-storage.md`.
+//! Reads and updates are routed through [`ConfigStore`] so all desktop shells share a single
+//! typed config layer today (backed by Kotlin's legacy `appConfig.json` via [`JsonConfigStore`])
+//! while enabling a clean migration to a new config storage format in a future release.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use crate::persist::OneFilePersist;
 
@@ -20,9 +25,60 @@ pub struct AppConfig {
     /// detection from the OS preferred locale.
     #[serde(default)]
     pub language: Option<String>,
+    /// Optional custom UI font family name (`""` means system default).
+    #[serde(default)]
+    pub font: String,
     /// Whether the GUI app registers itself to launch at login (Kotlin `enableAutoStartUp`).
     #[serde(default = "default_true")]
     pub enable_auto_start_up: bool,
+    /// Whether debug UI indicators are shown (Kotlin `enableDebugMode`).
+    #[serde(default)]
+    pub enable_debug_mode: bool,
+    /// Whether UI theme follows the OS appearance (Kotlin `isFollowSystemTheme`).
+    #[serde(default = "default_true")]
+    pub is_follow_system_theme: bool,
+    /// Explicit dark theme flag when `is_follow_system_theme` is `false` (Kotlin `isDarkTheme`).
+    #[serde(default)]
+    pub is_dark_theme: bool,
+    /// macOS only: show the app icon in the Dock while the main window is open.
+    #[serde(default = "default_true")]
+    pub show_dock_icon: bool,
+    /// Whether the edge-docked floating paste panel button is shown.
+    #[serde(default)]
+    pub show_paste_panel_button: bool,
+    /// Floating paste panel button size (`"normal"` or `"small"`).
+    #[serde(default = "default_paste_panel_button_size")]
+    pub paste_panel_button_size: String,
+    /// Whether paste sound effects are enabled.
+    #[serde(default = "default_true")]
+    pub enable_sound_effect: bool,
+    /// Whether URL OpenGraph / favicon preview fetching is enabled.
+    #[serde(default = "default_true")]
+    pub enable_url_preview: bool,
+    /// Whether time-based expiration cleanup is enabled.
+    #[serde(default = "default_true")]
+    pub enable_expiration_cleanup: bool,
+    /// Image expiration index (Kotlin `imageCleanTimeIndex`, default `6`).
+    #[serde(default = "default_clean_time_index")]
+    pub image_clean_time_index: i32,
+    /// File expiration index (Kotlin `fileCleanTimeIndex`, default `6`).
+    #[serde(default = "default_clean_time_index")]
+    pub file_clean_time_index: i32,
+    /// Whether storage-threshold cleanup is enabled.
+    #[serde(default = "default_true")]
+    pub enable_threshold_cleanup: bool,
+    /// Maximum managed storage in MiB (Kotlin `maxStorage`, default `2048`).
+    #[serde(default = "default_max_storage")]
+    pub max_storage: i64,
+    /// Percentage of storage cleaned when threshold is exceeded (Kotlin `cleanupPercentage`, default `20`).
+    #[serde(default = "default_cleanup_percentage")]
+    pub cleanup_percentage: i32,
+    /// Whether the sidebar tutorial button is shown.
+    #[serde(default = "default_true")]
+    pub show_tutorial: bool,
+    /// Highest version whose changelog the user has seen.
+    #[serde(default)]
+    pub last_seen_changelog_version: String,
     #[serde(default = "default_true")]
     pub use_default_storage_path: bool,
     #[serde(default)]
@@ -149,7 +205,24 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: None,
+            font: String::new(),
             enable_auto_start_up: true,
+            enable_debug_mode: false,
+            is_follow_system_theme: true,
+            is_dark_theme: false,
+            show_dock_icon: true,
+            show_paste_panel_button: false,
+            paste_panel_button_size: default_paste_panel_button_size(),
+            enable_sound_effect: true,
+            enable_url_preview: true,
+            enable_expiration_cleanup: true,
+            image_clean_time_index: default_clean_time_index(),
+            file_clean_time_index: default_clean_time_index(),
+            enable_threshold_cleanup: true,
+            max_storage: default_max_storage(),
+            cleanup_percentage: default_cleanup_percentage(),
+            show_tutorial: true,
+            last_seen_changelog_version: String::new(),
             use_default_storage_path: true,
             storage_path: String::new(),
             port: DEFAULT_PORT.into(),
@@ -177,6 +250,22 @@ impl Default for AppConfig {
 
 fn default_empty_json_list() -> String {
     "[]".into()
+}
+
+fn default_paste_panel_button_size() -> String {
+    "normal".into()
+}
+
+fn default_clean_time_index() -> i32 {
+    6
+}
+
+fn default_max_storage() -> i64 {
+    2048
+}
+
+fn default_cleanup_percentage() -> i32 {
+    20
 }
 
 /// Kotlin `DesktopAppConfig.port` default.
@@ -209,6 +298,171 @@ fn default_search_window_height() -> i32 {
     DEFAULT_SEARCH_WINDOW_HEIGHT
 }
 
+/// Typed value persisted through [`ConfigStore`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigValue {
+    Bool(bool),
+    Int(i64),
+    String(String),
+}
+
+impl ConfigValue {
+    fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Bool(v) => serde_json::Value::Bool(*v),
+            Self::Int(v) => serde_json::Value::Number((*v).into()),
+            Self::String(v) => serde_json::Value::String(v.clone()),
+        }
+    }
+}
+
+/// Abstract persistence backend for [`AppConfig`].
+///
+/// Keeping reads and updates behind this trait allows all OS shells to share a single typed
+/// config layer today (backed by Kotlin's legacy `appConfig.json` via [`JsonConfigStore`]) while
+/// making it straightforward to migrate to a new config storage format in a future release without
+/// changing `crosspaste-ui-core`, `crosspaste-ffi`, or any native shell.
+pub trait ConfigStore: Send + Sync {
+    /// Loads the current [`AppConfig`] from the backing store.
+    fn load(&self) -> io::Result<AppConfig>;
+
+    /// Applies one or more `(key, ConfigValue)` updates to the backing store, preserving any
+    /// unmodeled legacy fields, and returns the resulting [`AppConfig`].
+    fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> io::Result<AppConfig>;
+}
+
+/// Legacy Kotlin-compatible `appConfig.json` implementation of [`ConfigStore`].
+///
+/// Serializes read-modify-write updates in-process with a mutex and preserves unknown keys written
+/// by the Kotlin desktop app.
+pub struct JsonConfigStore {
+    persist: OneFilePersist,
+    write_lock: Mutex<()>,
+}
+
+impl JsonConfigStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            persist: OneFilePersist::new(path),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn for_user_dir(user_dir: &Path) -> Self {
+        Self::new(user_dir.join(CONFIG_FILE_NAME))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.persist.path()
+    }
+}
+
+impl ConfigStore for JsonConfigStore {
+    fn load(&self) -> io::Result<AppConfig> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(load_app_config(&self.persist))
+    }
+
+    fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> io::Result<AppConfig> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut map = match self
+            .persist
+            .read::<serde_json::Map<String, serde_json::Value>>()
+        {
+            Ok(Some(existing)) => existing,
+            Ok(None) => serde_json::Map::new(),
+            Err(crate::persist::ReadError::Io(e)) => return Err(e),
+            Err(crate::persist::ReadError::Corrupt(e)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt app config {}: {e}", self.persist.path().display()),
+                ));
+            }
+        };
+        for (key, value) in updates {
+            map.insert((*key).to_owned(), value.to_json_value());
+        }
+        let decoded: AppConfig = serde_json::from_value(serde_json::Value::Object(map.clone()))
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "failed to decode updated app config {}: {e}",
+                        self.persist.path().display()
+                    ),
+                )
+            })?;
+        self.persist.save(&map)?;
+        Ok(decoded)
+    }
+}
+
+/// Observable in-process configuration manager (mirroring Kotlin `DesktopConfigManager`).
+///
+/// Serializes updates against the backing [`ConfigStore`], assigns one monotonic revision per
+/// committed update, and publishes coalesced `(revision, AppConfig)` snapshots via a Tokio
+/// `watch` channel so services and UI layers stay in sync.
+pub struct ConfigManager {
+    store: Arc<dyn ConfigStore>,
+    update_lock: Mutex<()>,
+    tx: watch::Sender<(u64, AppConfig)>,
+}
+
+impl ConfigManager {
+    pub fn new(store: Arc<dyn ConfigStore>, initial: AppConfig) -> Self {
+        let (tx, _) = watch::channel((1, initial));
+        Self {
+            store,
+            update_lock: Mutex::new(()),
+            tx,
+        }
+    }
+
+    pub fn for_user_dir(user_dir: &Path, initial: AppConfig) -> Self {
+        Self::new(Arc::new(JsonConfigStore::for_user_dir(user_dir)), initial)
+    }
+
+    pub fn current(&self) -> AppConfig {
+        self.tx.borrow().1.clone()
+    }
+
+    pub fn current_with_revision(&self) -> (u64, AppConfig) {
+        self.tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<(u64, AppConfig)> {
+        self.tx.subscribe()
+    }
+
+    pub fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> io::Result<AppConfig> {
+        self.update_fields_with_revision(updates)
+            .map(|(_, cfg)| cfg)
+    }
+
+    pub fn update_fields_with_revision(
+        &self,
+        updates: &[(&str, ConfigValue)],
+    ) -> io::Result<(u64, AppConfig)> {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if updates.is_empty() {
+            return Ok(self.current_with_revision());
+        }
+        let updated = self.store.update_fields(updates)?;
+        let next_rev = self.tx.borrow().0.saturating_add(1);
+        self.tx.send_replace((next_rev, updated.clone()));
+        Ok((next_rev, updated))
+    }
+}
+
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {
     match persist.read() {
         Ok(config) => config.unwrap_or_default(),
@@ -229,19 +483,10 @@ pub fn update_app_config_string_field(
     key: &str,
     value: &str,
 ) -> std::io::Result<()> {
-    let mut map = match persist.read::<serde_json::Map<String, serde_json::Value>>() {
-        Ok(Some(existing)) => existing,
-        Ok(None) => serde_json::Map::new(),
-        Err(crate::persist::ReadError::Io(e)) => return Err(e),
-        Err(crate::persist::ReadError::Corrupt(e)) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("corrupt app config {}: {e}", persist.path().display()),
-            ));
-        }
-    };
-    map.insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
-    persist.save(&map)
+    let store = JsonConfigStore::new(persist.path().to_path_buf());
+    store
+        .update_fields(&[(key, ConfigValue::String(value.to_owned()))])
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -387,5 +632,86 @@ mod tests {
             load_app_config(&persist).language.as_deref(),
             Some("zh_hant")
         );
+    }
+
+    #[test]
+    fn config_manager_updates_multiple_types_and_notifies_watchers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let persist = OneFilePersist::new(dir.path().join(CONFIG_FILE_NAME));
+        persist
+            .save_bytes(br#"{"unknownLegacyFlag":true,"port":13129}"#)
+            .unwrap();
+
+        let initial = store.load().unwrap();
+        let manager = ConfigManager::new(store.clone(), initial);
+        let rx = manager.subscribe();
+
+        let updated = manager
+            .update_fields(&[
+                ("isFollowSystemTheme", ConfigValue::Bool(false)),
+                ("isDarkTheme", ConfigValue::Bool(true)),
+                ("searchWindowHeight", ConfigValue::Int(380)),
+                ("pastePanelButtonSize", ConfigValue::String("small".into())),
+            ])
+            .unwrap();
+
+        assert!(!updated.is_follow_system_theme);
+        assert!(updated.is_dark_theme);
+        assert_eq!(updated.search_window_height, 380);
+        assert_eq!(updated.paste_panel_button_size, "small");
+        assert_eq!(rx.borrow().0, 2);
+        assert_eq!(rx.borrow().1, updated);
+
+        let raw: serde_json::Value = persist.read().unwrap().unwrap();
+        assert_eq!(raw["unknownLegacyFlag"], true);
+        assert_eq!(raw["isFollowSystemTheme"], false);
+        assert_eq!(raw["isDarkTheme"], true);
+        assert_eq!(raw["searchWindowHeight"], 380);
+        assert_eq!(raw["pastePanelButtonSize"], "small");
+    }
+
+    #[test]
+    fn config_manager_accepts_custom_store_backend() {
+        struct InMemoryStore(Mutex<AppConfig>);
+        impl ConfigStore for InMemoryStore {
+            fn load(&self) -> io::Result<AppConfig> {
+                Ok(self.0.lock().unwrap().clone())
+            }
+            fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> io::Result<AppConfig> {
+                let mut cfg = self.0.lock().unwrap();
+                for (key, value) in updates {
+                    if *key == "showDockIcon"
+                        && let ConfigValue::Bool(v) = value
+                    {
+                        cfg.show_dock_icon = *v;
+                    }
+                }
+                Ok(cfg.clone())
+            }
+        }
+
+        let store = Arc::new(InMemoryStore(Mutex::new(AppConfig::default())));
+        let manager = ConfigManager::new(store, AppConfig::default());
+        assert!(manager.current().show_dock_icon);
+        let updated = manager
+            .update_fields(&[("showDockIcon", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(!updated.show_dock_icon);
+        assert!(!manager.current().show_dock_icon);
+    }
+
+    #[test]
+    fn json_config_store_rejects_invalid_value_without_modifying_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        store
+            .update_fields(&[("port", ConfigValue::Int(13130))])
+            .unwrap();
+        assert_eq!(store.load().unwrap().port, 13130);
+
+        let err = store.update_fields(&[("port", ConfigValue::String("not-a-number".into()))]);
+        assert!(err.is_err());
+        assert_eq!(store.load().unwrap().port, 13130);
     }
 }

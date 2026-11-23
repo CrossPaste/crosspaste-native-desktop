@@ -105,6 +105,7 @@ public final class CrossPastePanel: NSPanel {
 public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public let store: HistoryStore
     public var statusItemScreenFrameProvider: (() -> NSRect?)?
+    public var onOpenSettings: (() -> Void)?
 
     private let lifecycle: AppLifecycleController
     private let pasteController: PasteActionController
@@ -113,6 +114,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private let panel: CrossPastePanel
 
     private var hostingView: NSHostingView<HistoryPanelView>?
+    private var isShowingHeightPreview = false
     private var previousApp: NSRunningApplication?
     private var outsideClickMonitor: Any?
     private var localKeyMonitor: Any?
@@ -169,6 +171,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             return
         }
 
+        isShowingHeightPreview = false
         if !panel.isVisible {
             capturePreviousApplication()
         }
@@ -190,6 +193,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func hidePanel(restoreFocus: Bool) {
+        isShowingHeightPreview = false
         dismissTypeFilterMenu(restoreZone: false)
         removeOutsideClickMonitor()
         removeLocalKeyMonitors()
@@ -200,6 +204,41 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         previousApp = nil
         if restoreFocus, let targetApp, !targetApp.isTerminated {
             targetApp.activate(options: [])
+        }
+    }
+
+    /// Shows the bottom search window non-activating at `height` while the user drags the
+    /// Appearance -> Search Window Height slider (1:1 with Kotlin `showSearchWindowPreview`).
+    public func showHeightPreview(height: CGFloat) {
+        let clamped = SearchWindowMetrics.clampHeight(height)
+        isShowingHeightPreview = true
+        if let host = lifecycle.activeHost, !panel.isVisible {
+            store.activateSubscription(host: host)
+        }
+        // Apply preview height AFTER `activateSubscription` so the subscription's initial read
+        // of the persisted height never overwrites the dragged preview height.
+        store.updateSearchWindowHeight(clamped)
+        rebuildContentView()
+        positionPanelAtBottomOfActiveScreen(height: clamped)
+        panel.orderFrontRegardless()
+    }
+
+    /// Dismisses a live height preview and restores the persisted search window height.
+    public func hideHeightPreview(restoringHeight height: CGFloat) {
+        let clamped = SearchWindowMetrics.clampHeight(height)
+        store.updateSearchWindowHeight(clamped)
+        guard isShowingHeightPreview else { return }
+        isShowingHeightPreview = false
+        store.deactivateSubscription()
+        panel.orderOut(nil)
+    }
+
+    public func updateConfiguredHeight(_ height: CGFloat) {
+        guard !isShowingHeightPreview else { return }
+        let clamped = SearchWindowMetrics.clampHeight(height)
+        store.updateSearchWindowHeight(clamped)
+        if panel.isVisible {
+            positionPanelAtBottomOfActiveScreen(height: clamped)
         }
     }
 
@@ -291,7 +330,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     private func handleOpenSettings() {
-        store.bannerMessage = "Settings window is not yet available in the native macOS shell"
+        hidePanel(restoreFocus: false)
+        onOpenSettings?()
     }
 
     private func presentTypeFilterMenu(searchFieldFrame: CGRect?) {

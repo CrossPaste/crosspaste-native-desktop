@@ -22,6 +22,7 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(50);
 pub struct PullClientApi {
     paste_client: Arc<PasteClient>,
     encrypt_sync: bool,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
 }
 
 impl PullClientApi {
@@ -29,7 +30,19 @@ impl PullClientApi {
         Self {
             paste_client,
             encrypt_sync,
+            config_manager: None,
         }
+    }
+
+    pub fn with_config_manager(mut self, manager: Arc<crate::config::ConfigManager>) -> Self {
+        self.config_manager = Some(manager);
+        self
+    }
+
+    fn encrypt_sync(&self) -> bool {
+        self.config_manager
+            .as_ref()
+            .map_or(self.encrypt_sync, |m| m.current().enable_encrypt_sync)
     }
 
     pub async fn pull_file_chunk(
@@ -41,7 +54,7 @@ impl PullClientApi {
     ) -> ClientApiResult<Vec<u8>> {
         let target = Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync,
+            secure: self.encrypt_sync(),
         };
         let response = check_response(
             self.paste_client
@@ -92,7 +105,7 @@ impl PullClientApi {
             .push(source);
         let target = Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync,
+            secure: self.encrypt_sync(),
         };
         let limit = MAX_ICON_SIZE as usize;
         // Allow framing overhead from short Kotlin records, as on the file pull route.
@@ -128,7 +141,7 @@ impl PullClientApi {
         };
         let target = Target {
             app_instance_id: peer,
-            secure: self.encrypt_sync,
+            secure: self.encrypt_sync(),
         };
         request_json(
             self.paste_client
