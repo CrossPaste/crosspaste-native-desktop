@@ -472,7 +472,6 @@ struct AppearanceSettingsView: View {
     @Environment(\.crossPasteTheme) private var theme
     @State private var sliderHeight: Double = Double(SearchWindowMetrics.defaultHeight)
     @State private var isDraggingHeight = false
-    @State private var lastPreviewedHeight: Int?
     @State private var previewHideTask: Task<Void, Never>?
     @State private var fontRowAnchor: NSView?
     @State private var isFontRowHovered = false
@@ -517,33 +516,25 @@ struct AppearanceSettingsView: View {
                             .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
-                        Slider(
+                        NativeHeightSlider(
                             value: $sliderHeight,
-                            in: Double(SearchWindowMetrics.minHeight)...Double(SearchWindowMetrics.maxHeight),
-                            onEditingChanged: { isEditing in
-                                isDraggingHeight = isEditing
-                                if !isEditing {
-                                    let committed = UInt32(sliderHeight.rounded())
-                                    sliderHeight = Double(committed)
-                                    lastPreviewedHeight = Int(committed)
-                                    settingsStore.update(SettingsPatch(searchWindowHeight: committed))
-                                    schedulePreviewHide()
-                                }
+                            range: Double(SearchWindowMetrics.minHeight)...Double(SearchWindowMetrics.maxHeight),
+                            accentColor: NSColor(argb: theme.palette.scheme.primary),
+                            onDraggingChanged: { isDragging in
+                                isDraggingHeight = isDragging
+                            },
+                            onPreview: { roundedInt in
+                                onPreviewSearchWindowHeight(CGFloat(roundedInt))
+                                schedulePreviewHide()
+                            },
+                            onCommit: { committedInt in
+                                let committed = UInt32(committedInt)
+                                sliderHeight = Double(committed)
+                                settingsStore.update(SettingsPatch(searchWindowHeight: committed))
+                                schedulePreviewHide()
                             }
                         )
-                        .tint(theme.primary)
-                        .controlSize(.regular)
-                        .frame(width: 144)
-                        .onChange(of: sliderHeight) { _, newValue in
-                            let roundedInt = Int(newValue.rounded())
-                            guard isDraggingHeight || roundedInt != Int(settingsStore.snapshot.searchWindowHeight) else {
-                                return
-                            }
-                            guard roundedInt != lastPreviewedHeight else { return }
-                            lastPreviewedHeight = roundedInt
-                            onPreviewSearchWindowHeight(CGFloat(roundedInt))
-                            schedulePreviewHide()
-                        }
+                        .frame(width: 144, height: 22)
                         Text("\(Int(sliderHeight.rounded()))")
                             .font(theme.font(size: 14).monospacedDigit())
                             .foregroundStyle(theme.onSurface)
@@ -621,9 +612,7 @@ struct AppearanceSettingsView: View {
             .padding(.bottom, CrossPasteUISize.medium)
         }
         .onAppear {
-            let initial = Int(settingsStore.snapshot.searchWindowHeight)
-            sliderHeight = Double(initial)
-            lastPreviewedHeight = initial
+            sliderHeight = Double(settingsStore.snapshot.searchWindowHeight)
             if availableFonts.count <= 1 {
                 availableFonts = CrossPasteFontResolver.selectableFonts()
             }
@@ -631,7 +620,6 @@ struct AppearanceSettingsView: View {
         .onChange(of: settingsStore.snapshot.searchWindowHeight) { _, newHeight in
             if !isDraggingHeight {
                 sliderHeight = Double(newHeight)
-                lastPreviewedHeight = Int(newHeight)
             }
         }
         .onDisappear {
@@ -701,17 +689,150 @@ struct AppearanceSettingsView: View {
     }
 }
 
+/// Native continuous `NSSlider` (zero tick marks, circular thumb) that steps by exact `±1`
+/// integer units on arrow keys and commits immediately on non-drag input paths.
+public final class ContinuousIntegerStepSlider: NSSlider {
+    public private(set) var isHandlingKeyboardStep = false
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        sliderType = .linear
+        controlSize = .regular
+        isContinuous = true
+        numberOfTickMarks = 0
+        allowsTickMarkValuesOnly = false
+        altIncrementValue = 1.0
+    }
+
+    @discardableResult
+    public func stepBy(_ delta: Double) -> Bool {
+        let next = min(max((doubleValue + delta).rounded(), minValue), maxValue)
+        guard next != doubleValue else { return false }
+        isHandlingKeyboardStep = true
+        defer { isHandlingKeyboardStep = false }
+        doubleValue = next
+        if let action {
+            sendAction(action, to: target)
+        }
+        return true
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        let isRTL = userInterfaceLayoutDirection == .rightToLeft
+        let delta: Double?
+        switch event.keyCode {
+        case 123: // Left arrow
+            delta = isRTL ? 1 : -1
+        case 124: // Right arrow
+            delta = isRTL ? -1 : 1
+        case 125: // Down arrow
+            delta = -1
+        case 126: // Up arrow
+            delta = 1
+        default:
+            delta = nil
+        }
+        if let delta {
+            _ = stepBy(delta)
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+private struct NativeHeightSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let accentColor: NSColor
+    let onDraggingChanged: (Bool) -> Void
+    let onPreview: (Int) -> Void
+    let onCommit: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> ContinuousIntegerStepSlider {
+        let slider = ContinuousIntegerStepSlider(frame: .zero)
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.trackFillColor = accentColor
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.valueChanged(_:))
+        return slider
+    }
+
+    func updateNSView(_ nsView: ContinuousIntegerStepSlider, context: Context) {
+        context.coordinator.parent = self
+        nsView.minValue = range.lowerBound
+        nsView.maxValue = range.upperBound
+        nsView.trackFillColor = accentColor
+        if !context.coordinator.isDragging && abs(nsView.doubleValue - value) > 0.001 {
+            nsView.doubleValue = value
+            context.coordinator.lastPreviewedValue = Int(value.rounded())
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NativeHeightSlider
+        var isDragging = false
+        var lastPreviewedValue: Int?
+
+        init(parent: NativeHeightSlider) {
+            self.parent = parent
+            self.lastPreviewedValue = Int(parent.value.rounded())
+        }
+
+        @objc func valueChanged(_ sender: ContinuousIntegerStepSlider) {
+            let rounded = Int(sender.doubleValue.rounded())
+            let eventType = sender.window?.currentEvent?.type ?? NSApp.currentEvent?.type
+            let draggingNow = !sender.isHandlingKeyboardStep
+                && (eventType == .leftMouseDown || eventType == .leftMouseDragged)
+
+            if draggingNow != isDragging {
+                isDragging = draggingNow
+                parent.onDraggingChanged(draggingNow)
+            }
+
+            if draggingNow {
+                parent.value = sender.doubleValue
+                if rounded != lastPreviewedValue {
+                    lastPreviewedValue = rounded
+                    parent.onPreview(rounded)
+                }
+            } else {
+                sender.doubleValue = Double(rounded)
+                parent.value = Double(rounded)
+                if rounded != lastPreviewedValue {
+                    lastPreviewedValue = rounded
+                    parent.onPreview(rounded)
+                }
+                parent.onCommit(rounded)
+            }
+        }
+    }
+}
+
 /// Three-position animated pill slider (Light / System / Dark) matching Kotlin `ThemeSettingItem.kt`.
-private struct ThemeModeSlider: View {
+struct ThemeModeSlider: View {
     let selectedMode: ThemeMode
     let onSelect: (ThemeMode) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
-    @Environment(\.layoutDirection) private var layoutDirection
 
-    private let cellWidth: CGFloat = 46
-    private let thumbHeight: CGFloat = 28
-    private let trackPadding: CGFloat = 2
+    static let cellWidth: CGFloat = 46
+    static let thumbHeight: CGFloat = 28
+    static let trackPadding: CGFloat = 2
 
     private let modes: [(ThemeMode, CrossPasteIcon)] = [
         (.light, .lightMode),
@@ -723,17 +844,24 @@ private struct ThemeModeSlider: View {
         modes.firstIndex(where: { $0.0 == selectedMode }) ?? 1
     }
 
-    private var thumbOffsetX: CGFloat {
-        let direction: CGFloat = layoutDirection == .rightToLeft ? -1 : 1
-        return direction * CGFloat(selectedIndex) * cellWidth
+    /// SwiftUI automatically mirrors `.offset(x:)` in RTL layout directions, so the offset is
+    /// always positive along the leading-to-trailing axis.
+    static func thumbOffsetX(for mode: ThemeMode) -> CGFloat {
+        let index: Int
+        switch mode {
+        case .light: index = 0
+        case .system: index = 1
+        case .dark: index = 2
+        }
+        return CGFloat(index) * cellWidth
     }
 
     var body: some View {
         ZStack(alignment: .leading) {
             Capsule()
                 .fill(theme.primary)
-                .frame(width: cellWidth, height: thumbHeight)
-                .offset(x: thumbOffsetX)
+                .frame(width: Self.cellWidth, height: Self.thumbHeight)
+                .offset(x: Self.thumbOffsetX(for: selectedMode))
                 .animation(.spring(response: 0.28, dampingFraction: 0.82), value: selectedIndex)
 
             HStack(spacing: 0) {
@@ -745,17 +873,17 @@ private struct ThemeModeSlider: View {
                         CrossPasteIconView(icon, size: 18)
                             .foregroundStyle(isSelected ? theme.onPrimary : theme.onSurfaceVariant)
                             .animation(.easeInOut(duration: 0.2), value: isSelected)
-                            .frame(width: cellWidth, height: thumbHeight)
+                            .frame(width: Self.cellWidth, height: Self.thumbHeight)
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
-        .padding(trackPadding)
+        .padding(Self.trackPadding)
         .frame(
-            width: cellWidth * CGFloat(modes.count) + trackPadding * 2,
-            height: thumbHeight + trackPadding * 2
+            width: Self.cellWidth * CGFloat(modes.count) + Self.trackPadding * 2,
+            height: Self.thumbHeight + Self.trackPadding * 2
         )
         .background(
             Capsule()

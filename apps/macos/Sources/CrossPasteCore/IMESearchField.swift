@@ -56,6 +56,8 @@ public struct IMESearchField: NSViewRepresentable {
     public let onCaretAtEndChanged: (Bool) -> Void
     public let onCommand: (IMEKeyCommand) -> Void
 
+    @Environment(\.crossPasteFontFamily) private var fontFamily
+
     public init(
         text: Binding<String>,
         placeholder: String = "Search clipboard history…",
@@ -84,7 +86,7 @@ public struct IMESearchField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 15, weight: .regular)
+        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 15, weight: .regular)
         field.placeholderString = placeholder
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
@@ -95,6 +97,11 @@ public struct IMESearchField: NSViewRepresentable {
 
     public func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
+
+        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 15, weight: .regular)
+        if nsView.font != desiredFont {
+            nsView.font = desiredFont
+        }
 
         if nsView.placeholderString != placeholder {
             nsView.placeholderString = placeholder

@@ -10,6 +10,8 @@ private struct InlineTagTextField: NSViewRepresentable {
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
+    @Environment(\.crossPasteFontFamily) private var fontFamily
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -20,7 +22,7 @@ private struct InlineTagTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 12, weight: .semibold)
         field.textColor = .labelColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byClipping
@@ -33,6 +35,10 @@ private struct InlineTagTextField: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
+        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 12, weight: .semibold)
+        if nsView.font != desiredFont {
+            nsView.font = desiredFont
+        }
         let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
         if !isComposing && nsView.stringValue != text {
             nsView.stringValue = text

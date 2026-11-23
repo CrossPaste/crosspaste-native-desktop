@@ -10,6 +10,8 @@ private struct InlineTitleTextField: NSViewRepresentable {
     let onCommit: () -> Void
     let onCancel: () -> Void
 
+    @Environment(\.crossPasteFontFamily) private var fontFamily
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -20,7 +22,7 @@ private struct InlineTitleTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
         field.textColor = textColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
@@ -32,6 +34,10 @@ private struct InlineTitleTextField: NSViewRepresentable {
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
         nsView.textColor = textColor
+        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
+        if nsView.font != desiredFont {
+            nsView.font = desiredFont
+        }
         if !context.coordinator.didAutoFocus {
             context.coordinator.didAutoFocus = true
             DispatchQueue.main.async {
