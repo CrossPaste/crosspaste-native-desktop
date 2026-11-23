@@ -412,6 +412,23 @@ public enum LanguageMenuPresenter {
         return (menu, target)
     }
 
+    /// Computes the top-left origin in `anchorBounds` coordinates so the menu opens downward
+    /// below the language row, aligned to its trailing edge (right in LTR, left in RTL).
+    public static func popupOrigin(
+        anchorBounds: NSRect,
+        isFlipped: Bool,
+        menuWidth: CGFloat,
+        isRTL: Bool
+    ) -> NSPoint {
+        let effectiveWidth = menuWidth > 0 ? menuWidth : 120
+        let edgeInset = CrossPasteUISize.tiny
+        let x: CGFloat = isRTL
+            ? anchorBounds.minX + edgeInset
+            : max(anchorBounds.minX + edgeInset, anchorBounds.maxX - effectiveWidth - edgeInset)
+        let y: CGFloat = isFlipped ? anchorBounds.maxY : anchorBounds.minY
+        return NSPoint(x: x, y: y)
+    }
+
     public static func present(
         from anchorView: NSView?,
         locales: [LocaleInfo],
@@ -424,17 +441,21 @@ public enum LanguageMenuPresenter {
             currentLocale: currentLocale,
             onSelect: onSelect
         )
-        let selectedItem = menu.items.first { $0.state == .on }
         withExtendedLifetime(target) {
             if let anchorView, anchorView.window != nil {
-                let menuWidth = max(menu.size.width, 160)
-                let x: CGFloat = isRTL
-                    ? CrossPasteUISize.medium
-                    : max(CrossPasteUISize.medium, anchorView.bounds.maxX - menuWidth - CrossPasteUISize.medium)
-                let y: CGFloat = anchorView.isFlipped ? anchorView.bounds.maxY : anchorView.bounds.minY
-                menu.popUp(positioning: selectedItem, at: NSPoint(x: x, y: y), in: anchorView)
+                menu.update()
+                let origin = popupOrigin(
+                    anchorBounds: anchorView.bounds,
+                    isFlipped: anchorView.isFlipped,
+                    menuWidth: menu.size.width,
+                    isRTL: isRTL
+                )
+                // Pass `positioning: nil` so the menu opens downward from `origin` below the
+                // row instead of shifting upward to center the checked locale (which overflows
+                // past the top of the window for locales near the bottom of the list).
+                menu.popUp(positioning: nil, at: origin, in: anchorView)
             } else {
-                menu.popUp(positioning: selectedItem, at: NSEvent.mouseLocation, in: nil)
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
             }
         }
     }

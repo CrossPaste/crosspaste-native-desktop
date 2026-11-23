@@ -76,6 +76,7 @@ final class CrossPasteThemeTests: XCTestCase {
 
     @MainActor
     func testLanguageMenuPresenterMarksCurrentLocaleAndInvokesSelection() {
+        _ = NSApplication.shared
         let locales = CrossPasteFFI.supportedLocales()
         var selectedCode: String?
         let (menu, target) = LanguageMenuPresenter.buildMenu(
@@ -98,5 +99,34 @@ final class CrossPasteThemeTests: XCTestCase {
             }
         }
         XCTAssertEqual(selectedCode, "en")
+    }
+
+    @MainActor
+    func testLanguageMenuPopupOriginAlignsToTrailingBottomEdge() {
+        let bounds = NSRect(x: 0, y: 0, width: 408, height: 60)
+
+        let ltrUnflipped = LanguageMenuPresenter.popupOrigin(
+            anchorBounds: bounds,
+            isFlipped: false,
+            menuWidth: 120,
+            isRTL: false
+        )
+        XCTAssertEqual(ltrUnflipped, NSPoint(x: 280, y: 0))
+
+        let ltrFlipped = LanguageMenuPresenter.popupOrigin(
+            anchorBounds: bounds,
+            isFlipped: true,
+            menuWidth: 120,
+            isRTL: false
+        )
+        XCTAssertEqual(ltrFlipped, NSPoint(x: 280, y: 60))
+
+        let rtlUnflipped = LanguageMenuPresenter.popupOrigin(
+            anchorBounds: bounds,
+            isFlipped: false,
+            menuWidth: 120,
+            isRTL: true
+        )
+        XCTAssertEqual(rtlUnflipped, NSPoint(x: 8, y: 0))
     }
 }
