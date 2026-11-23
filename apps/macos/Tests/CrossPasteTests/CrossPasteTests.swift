@@ -4857,6 +4857,14 @@ final class CrossPasteTests: XCTestCase {
         controller.handleLiveScroll()
         XCTAssertTrue(controller.isScrollbarVisible)
 
+        // Accessibility step scrolls down and back up within bounds.
+        controller.scrollTo(offsetY: 0)
+        XCTAssertEqual(controller.contentOffsetY, 0, accuracy: 0.5)
+        controller.scrollByAccessibilityStep(increment: true)
+        XCTAssertEqual(controller.contentOffsetY, 400, accuracy: 0.5)
+        controller.scrollByAccessibilityStep(increment: false)
+        XCTAssertEqual(controller.contentOffsetY, 0, accuracy: 0.5)
+
         // Non-scrollable content immediately hides it.
         controller.updateMetrics(contentOffsetY: 0, viewportHeight: 636, contentHeight: 560)
         XCTAssertFalse(controller.isScrollbarVisible)

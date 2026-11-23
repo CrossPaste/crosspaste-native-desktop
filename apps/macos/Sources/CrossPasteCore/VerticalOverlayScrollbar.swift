@@ -196,6 +196,13 @@ public final class VerticalScrollController: ObservableObject {
         syncFromScrollView()
     }
 
+    public func scrollByAccessibilityStep(increment: Bool) {
+        guard isScrollable else { return }
+        let step = max(1, viewportHeight * 0.8)
+        let delta = increment ? step : -step
+        scrollTo(offsetY: contentOffsetY + delta)
+    }
+
     public func resetVisibility() {
         hideTask?.cancel()
         hideTask = nil
@@ -428,6 +435,9 @@ public struct VerticalOverlayScrollbarView: View {
             )
             let isVisible = metrics.isScrollable && (controller.isScrollbarVisible || controller.isDragging)
             let isActive = controller.isHovered || controller.isDragging
+            let scrollPercent = metrics.maxScrollOffset > 0
+                ? Int(round(min(max(controller.contentOffsetY / metrics.maxScrollOffset, 0), 1) * 100))
+                : 0
 
             ZStack(alignment: .topTrailing) {
                 Color.clear
@@ -493,6 +503,21 @@ public struct VerticalOverlayScrollbarView: View {
                     }
             )
             .allowsHitTesting(isVisible)
+            .accessibilityElement(children: .ignore)
+            .accessibilityIdentifier("MainWindowVerticalScrollbar")
+            .accessibilityLabel("Vertical scrollbar")
+            .accessibilityValue("\(scrollPercent)%")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment:
+                    controller.scrollByAccessibilityStep(increment: true)
+                case .decrement:
+                    controller.scrollByAccessibilityStep(increment: false)
+                @unknown default:
+                    break
+                }
+            }
+            .accessibilityHidden(!metrics.isScrollable)
         }
         .frame(width: VerticalScrollbarMetrics.hitAreaWidth)
     }
