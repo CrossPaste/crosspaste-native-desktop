@@ -372,6 +372,78 @@ final class CrossPasteThemeTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeHeightSliderMirrorsInRTLEnvironment() throws {
+        _ = NSApplication.shared
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(settingsStore.update(SettingsPatch(searchWindowHeight: 320)))
+
+        let hostingView = NSHostingView(
+            rootView: AppearanceSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                onPreviewSearchWindowHeight: { _ in },
+                onEndSearchWindowHeightPreview: {}
+            )
+            .environment(\.crossPasteTheme, .light)
+            .environment(\.layoutDirection, SwiftUI.LayoutDirection.rightToLeft)
+            .frame(width: 440, height: 600)
+        )
+        hostingView.layoutSubtreeIfNeeded()
+
+        func findSlider(in view: NSView) -> ContinuousIntegerStepSlider? {
+            if let slider = view as? ContinuousIntegerStepSlider {
+                return slider
+            }
+            for subview in view.subviews {
+                if let found = findSlider(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let slider = try XCTUnwrap(findSlider(in: hostingView))
+        XCTAssertEqual(slider.userInterfaceLayoutDirection, .rightToLeft)
+
+        let rightArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 124
+            )
+        )
+        slider.keyDown(with: rightArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 319)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 319)
+
+        let leftArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 123
+            )
+        )
+        slider.keyDown(with: leftArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 320)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 320)
+    }
+
+    @MainActor
     func testIMESearchFieldAppliesAndUpdatesCustomFontFromEnvironment() throws {
         _ = NSApplication.shared
 

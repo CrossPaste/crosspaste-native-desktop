@@ -767,6 +767,8 @@ private struct NativeHeightSlider: NSViewRepresentable {
         slider.maxValue = range.upperBound
         slider.doubleValue = value
         slider.trackFillColor = accentColor
+        slider.userInterfaceLayoutDirection =
+            context.environment.layoutDirection == .rightToLeft ? .rightToLeft : .leftToRight
         slider.target = context.coordinator
         slider.action = #selector(Coordinator.valueChanged(_:))
         return slider
@@ -777,6 +779,11 @@ private struct NativeHeightSlider: NSViewRepresentable {
         nsView.minValue = range.lowerBound
         nsView.maxValue = range.upperBound
         nsView.trackFillColor = accentColor
+        let desiredDirection: NSUserInterfaceLayoutDirection =
+            context.environment.layoutDirection == .rightToLeft ? .rightToLeft : .leftToRight
+        if nsView.userInterfaceLayoutDirection != desiredDirection {
+            nsView.userInterfaceLayoutDirection = desiredDirection
+        }
         if !context.coordinator.isDragging && abs(nsView.doubleValue - value) > 0.001 {
             nsView.doubleValue = value
             context.coordinator.lastPreviewedValue = Int(value.rounded())
