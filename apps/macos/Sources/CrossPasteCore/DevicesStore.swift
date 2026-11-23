@@ -38,11 +38,20 @@ final class DevicesListenerBridge: DevicesListener, @unchecked Sendable {
     }
 }
 
+/// Modal dialogs presented over the Main Window for device actions (1:1 with Kotlin dialogs).
+public enum DevicesDialog: Equatable {
+    case currentDevice
+    case addDevice
+    case editNote(PairedDeviceViewModel)
+    case removeDevice(PairedDeviceViewModel)
+}
+
 /// Shared observable devices & Pairing v3 store backed by Rust `AppHost`.
 @MainActor
 public final class DevicesStore: ObservableObject {
     @Published public private(set) var snapshot: DevicesSnapshot
     @Published public private(set) var isAttached: Bool = false
+    @Published public var activeDialog: DevicesDialog?
 
     private var host: AppHostProtocol?
     private var subscription: DevicesSubscriptionHandle?

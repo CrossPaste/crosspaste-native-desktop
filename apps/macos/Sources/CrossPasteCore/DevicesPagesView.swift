@@ -12,9 +12,6 @@ public struct DevicesPageView: View {
     @Environment(\.crossPasteTheme) private var theme
     @AppStorage("crosspaste.devices.offlineExpanded") private var offlineExpanded = false
 
-    @State private var showAddDeviceDialog = false
-    @State private var showCurrentDeviceDialog = false
-
     public init(
         localeStore: LocaleStore,
         devicesStore: DevicesStore,
@@ -49,7 +46,7 @@ public struct DevicesPageView: View {
                         localeStore: localeStore,
                         localDevice: snapshot.localDevice
                     ) {
-                        showCurrentDeviceDialog = true
+                        devicesStore.activeDialog = .currentDevice
                     }
 
                     // Online paired devices
@@ -111,7 +108,7 @@ public struct DevicesPageView: View {
 
             // Floating Action Button (`+ 手动添加设备`)
             AddDeviceFloatingButton(title: localeStore.t("add_device_manually")) {
-                showAddDeviceDialog = true
+                devicesStore.activeDialog = .addDevice
             }
             .padding(.trailing, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
@@ -119,31 +116,9 @@ public struct DevicesPageView: View {
         .onAppear {
             devicesStore.refreshAllDevices()
         }
-        .sheet(isPresented: $showAddDeviceDialog) {
-            AddDeviceSheet(
-                localeStore: localeStore,
-                devicesStore: devicesStore,
-                onDismiss: { showAddDeviceDialog = false }
-            )
-            .environment(\.crossPasteTheme, theme)
-        }
-        .sheet(isPresented: $showCurrentDeviceDialog) {
-            CurrentDeviceSheet(
-                localeStore: localeStore,
-                localDevice: devicesStore.snapshot.localDevice,
-                onDismiss: { showCurrentDeviceDialog = false }
-            )
-            .environment(\.crossPasteTheme, theme)
-        }
     }
 }
 
-struct UnverifiedDeviceSheetItem: Identifiable {
-    let device: PairedDeviceViewModel
-    var id: String { device.appInstanceId }
-}
-
-/// Reusable blacklist device row for `NetworkSettingsView` (matches Kotlin `BlackListDeviceView.kt`).
 struct BlockedDeviceRowCard: View {
     @ObservedObject var localeStore: LocaleStore
     let device: NearbyDeviceViewModel
@@ -155,6 +130,7 @@ struct BlockedDeviceRowCard: View {
         DeviceCardContainer(isClickable: false, onClick: nil) {
             HStack(spacing: CrossPasteUISize.medium) {
                 DevicePlatformBadge(icon: device.platformKind.icon, tint: theme.infoColor)
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.deviceName)
@@ -169,8 +145,8 @@ struct BlockedDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(0)
 
                 CircleIconActionButton(
                     icon: .remove,
@@ -179,6 +155,8 @@ struct BlockedDeviceRowCard: View {
                     helpText: localeStore.t("remove_blacklist"),
                     action: onUnblock
                 )
+                .fixedSize()
+                .layoutPriority(1)
             }
         }
     }
@@ -463,15 +441,13 @@ private struct DeviceCardContainer<Content: View>: View {
             .contentShape(shape)
 
         if enabled, let onClick {
-            Button(action: onClick) {
-                cardContent
-            }
-            .buttonStyle(.plain)
-            .onHover { hovered in
-                withAnimation(.easeInOut(duration: 0.12)) {
-                    isHovered = hovered
+            cardContent
+                .onTapGesture(perform: onClick)
+                .onHover { hovered in
+                    withAnimation(.easeInOut(duration: 0.12)) {
+                        isHovered = hovered
+                    }
                 }
-            }
         } else {
             cardContent
         }
@@ -530,9 +506,6 @@ private struct PairedDeviceRowCard: View {
     @State private var connectingSince: Date?
     @State private var holdTask: Task<Void, Never>?
 
-    @State private var showEditNoteDialog = false
-    @State private var showRemoveDeviceDialog = false
-
     private var rawConnecting: Bool {
         isManuallyRefreshing || device.connectState == .connecting
     }
@@ -547,6 +520,7 @@ private struct PairedDeviceRowCard: View {
         DeviceCardContainer(isClickable: isClickable, onClick: onClick) {
             HStack(spacing: CrossPasteUISize.medium) {
                 DevicePlatformBadge(icon: device.platformKind.icon, tint: visual.iconColor)
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.displayName)
@@ -561,8 +535,8 @@ private struct PairedDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(0)
 
                 HStack(spacing: CrossPasteUISize.tiny) {
                     SyncStateTagView(localeStore: localeStore, style: visual.tag)
@@ -590,28 +564,18 @@ private struct PairedDeviceRowCard: View {
                         }
                     )
 
-                    Menu {
-                        Button {
-                            showEditNoteDialog = true
-                        } label: {
-                            Label(localeStore.t("add_nickname"), systemImage: "pencil")
+                    MyDeviceMenuButton(
+                        localeStore: localeStore,
+                        onEditNickname: {
+                            devicesStore.activeDialog = .editNote(device)
+                        },
+                        onRemoveDevice: {
+                            devicesStore.activeDialog = .removeDevice(device)
                         }
-
-                        Button(role: .destructive) {
-                            showRemoveDeviceDialog = true
-                        } label: {
-                            Label(localeStore.t("remove_device"), systemImage: "delete.left")
-                        }
-                    } label: {
-                        CrossPasteIconView(.moreVert, size: CrossPasteUISize.large2X)
-                            .foregroundStyle(theme.onSurfaceVariant)
-                            .frame(width: CrossPasteUISize.xxLarge, height: CrossPasteUISize.xxLarge)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .frame(width: CrossPasteUISize.xxLarge, height: CrossPasteUISize.xxLarge)
+                    )
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
         }
         .onAppear {
@@ -622,24 +586,6 @@ private struct PairedDeviceRowCard: View {
         }
         .onDisappear {
             holdTask?.cancel()
-        }
-        .sheet(isPresented: $showEditNoteDialog) {
-            EditNoteSheet(
-                localeStore: localeStore,
-                devicesStore: devicesStore,
-                device: device,
-                onDismiss: { showEditNoteDialog = false }
-            )
-            .environment(\.crossPasteTheme, theme)
-        }
-        .sheet(isPresented: $showRemoveDeviceDialog) {
-            RemoveDeviceSheet(
-                localeStore: localeStore,
-                devicesStore: devicesStore,
-                device: device,
-                onDismiss: { showRemoveDeviceDialog = false }
-            )
-            .environment(\.crossPasteTheme, theme)
         }
     }
 
@@ -678,6 +624,7 @@ private struct NearbyDeviceRowCard: View {
         DeviceCardContainer(isClickable: isClickable, onClick: onClick) {
             HStack(spacing: CrossPasteUISize.medium) {
                 DevicePlatformBadge(icon: device.platformKind.icon, tint: theme.infoColor)
+                    .fixedSize()
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.deviceName)
@@ -692,8 +639,8 @@ private struct NearbyDeviceRowCard: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-
-                Spacer(minLength: 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(0)
 
                 HStack(spacing: CrossPasteUISize.tiny) {
                     CircleIconActionButton(
@@ -714,6 +661,8 @@ private struct NearbyDeviceRowCard: View {
                         devicesStore.pairNearbyDevice(appInstanceId: device.appInstanceId)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             }
         }
     }
@@ -876,9 +825,11 @@ private struct SyncStateTagView: View {
                 .font(theme.font(size: 11, weight: .bold))
                 .foregroundStyle(style.contentColor)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
         .padding(.horizontal, CrossPasteUISize.small3X)
         .frame(height: CrossPasteUISize.xLarge)
+        .fixedSize(horizontal: true, vertical: false)
         .background(style.containerColor)
         .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous))
         .shadow(color: Color.black.opacity(0.08), radius: 1.5, x: 0, y: 1)
@@ -926,6 +877,90 @@ private struct DeviceActionButtonView: View {
         default:
             EmptyView()
         }
+    }
+}
+
+private struct MyDeviceMenuButton: View {
+    @ObservedObject var localeStore: LocaleStore
+    let onEditNickname: () -> Void
+    let onRemoveDevice: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var showMenu = false
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            showMenu.toggle()
+        } label: {
+            CrossPasteIconView(.moreVert, size: CrossPasteUISize.large2X)
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: CrossPasteUISize.xxLarge, height: CrossPasteUISize.xxLarge)
+                .background(
+                    Circle()
+                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .popover(isPresented: $showMenu, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                DeviceMenuRowButton(
+                    icon: .edit,
+                    title: localeStore.t("add_nickname"),
+                    tint: theme.onSurface
+                ) {
+                    showMenu = false
+                    onEditNickname()
+                }
+
+                DeviceMenuRowButton(
+                    icon: .backspace,
+                    title: localeStore.t("remove_device"),
+                    tint: theme.error
+                ) {
+                    showMenu = false
+                    onRemoveDevice()
+                }
+            }
+            .padding(6)
+            .frame(minWidth: 148)
+            .background(theme.surfaceBright)
+        }
+    }
+}
+
+private struct DeviceMenuRowButton: View {
+    let icon: CrossPasteIcon
+    let title: String
+    let tint: Color
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                CrossPasteIconView(icon, size: CrossPasteUISize.large)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(theme.font(size: 13, weight: .regular))
+                    .foregroundStyle(tint)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: CrossPasteUISize.xxxLarge)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -1300,11 +1335,99 @@ private struct DeviceInfoCard: View {
 
 // MARK: - Dialogs (`CurrentDeviceDialog`, `AddDeviceDialog`, `EditNoteDialog`, `RemoveDeviceDialog`)
 
-private struct CurrentDeviceSheet: View {
+/// Centered in-window modal overlay with scrim backdrop matching Kotlin Compose `Dialog` /
+/// `AlertDialog`: clicking outside the card dismisses when `dismissOnClickOutside` is enabled.
+struct DevicesModalOverlay: View {
+    @ObservedObject var localeStore: LocaleStore
+    @ObservedObject var devicesStore: DevicesStore
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        if let unverified = devicesStore.snapshot.unverifiedDevice {
+            modalContainer(
+                dismissOnClickOutside: true,
+                onDismiss: {
+                    devicesStore.ignoreVerifyDevice(appInstanceId: unverified.appInstanceId)
+                }
+            ) {
+                PairingV3TrustDeviceSheet(
+                    localeStore: localeStore,
+                    devicesStore: devicesStore,
+                    device: unverified
+                )
+            }
+        } else if let dialog = devicesStore.activeDialog {
+            modalContainer(
+                dismissOnClickOutside: true,
+                onDismiss: { devicesStore.activeDialog = nil }
+            ) {
+                switch dialog {
+                case .currentDevice:
+                    CurrentDeviceSheet(
+                        localeStore: localeStore,
+                        localDevice: devicesStore.snapshot.localDevice,
+                        onDismiss: { devicesStore.activeDialog = nil }
+                    )
+                case .addDevice:
+                    AddDeviceSheet(
+                        localeStore: localeStore,
+                        devicesStore: devicesStore,
+                        onDismiss: { devicesStore.activeDialog = nil }
+                    )
+                case let .editNote(device):
+                    EditNoteSheet(
+                        localeStore: localeStore,
+                        devicesStore: devicesStore,
+                        device: device,
+                        onDismiss: { devicesStore.activeDialog = nil }
+                    )
+                case let .removeDevice(device):
+                    RemoveDeviceSheet(
+                        localeStore: localeStore,
+                        devicesStore: devicesStore,
+                        device: device,
+                        onDismiss: { devicesStore.activeDialog = nil }
+                    )
+                }
+            }
+        }
+    }
+
+    private func modalContainer<Content: View>(
+        dismissOnClickOutside: Bool,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        ZStack {
+            Color.black.opacity(theme.isDark ? 0.55 : 0.32)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if dismissOnClickOutside {
+                        onDismiss()
+                    }
+                }
+
+            content()
+                .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
+                        .stroke(theme.outlineVariant.opacity(theme.isDark ? 0.6 : 0.35), lineWidth: 1)
+                )
+                .shadow(color: Color.black.opacity(theme.isDark ? 0.55 : 0.18), radius: 24, x: 0, y: 10)
+        }
+        .transition(.opacity)
+        .zIndex(50)
+    }
+}
+
+struct CurrentDeviceSheet: View {
     @ObservedObject var localeStore: LocaleStore
     let localDevice: LocalDeviceViewModel
     let onDismiss: () -> Void
     @Environment(\.crossPasteTheme) private var theme
+    @State private var isCloseHovered = false
 
     var body: some View {
         let unknown = localeStore.t("unknown")
@@ -1329,9 +1452,15 @@ private struct CurrentDeviceSheet: View {
                 Button(action: onDismiss) {
                     CrossPasteIconView(.close, size: 18)
                         .foregroundStyle(theme.onSurfaceVariant)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 32, height: 32)
+                        .background(
+                            Circle()
+                                .fill(isCloseHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                        )
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .onHover { isCloseHovered = $0 }
             }
 
             Text(localeStore.t("current_device_desc"))

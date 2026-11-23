@@ -79,6 +79,11 @@ public struct MainWindowView: View {
                     .background(activeTheme.contentBackground)
             }
 
+            DevicesModalOverlay(
+                localeStore: localeStore,
+                devicesStore: devicesStore
+            )
+
             NotificationToastOverlay(notificationStore: notificationStore)
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -86,25 +91,6 @@ public struct MainWindowView: View {
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .preferredColorScheme(preferredScheme)
-        .sheet(
-            item: Binding(
-                get: {
-                    devicesStore.snapshot.unverifiedDevice.map { UnverifiedDeviceSheetItem(device: $0) }
-                },
-                set: { item in
-                    if item == nil, let current = devicesStore.snapshot.unverifiedDevice {
-                        devicesStore.ignoreVerifyDevice(appInstanceId: current.appInstanceId)
-                    }
-                }
-            )
-        ) { item in
-            PairingV3TrustDeviceSheet(
-                localeStore: localeStore,
-                devicesStore: devicesStore,
-                device: item.device
-            )
-            .environment(\.crossPasteTheme, activeTheme)
-        }
     }
 
     // MARK: - Sidebar (`MainMenuView.kt`, 160 pt)
