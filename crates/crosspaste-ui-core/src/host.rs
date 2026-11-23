@@ -1526,4 +1526,81 @@ mod tests {
 
         host.shutdown();
     }
+
+    #[test]
+    fn concurrent_unblock_device_preserves_both_removals() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+
+        let make_info = |id: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "dev".into(),
+                user_name: "user".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{id}"),
+                device_name: format!("Device {id}"),
+                platform: Platform {
+                    name: Platform::WINDOWS.into(),
+                    arch: "x86_64".into(),
+                    bit_mode: 64,
+                    version: "11".into(),
+                },
+                host_info_list: vec![HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "192.168.1.10".into(),
+                    last_seen: 0,
+                }],
+                port: 13129,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(start_test_host(dir.path(), 0));
+        let encoded =
+            serde_json::to_string(&vec![make_info("peer-a"), make_info("peer-b")]).unwrap();
+        {
+            let guard = host.service_host.read().unwrap();
+            let config = guard.as_ref().unwrap().app().unwrap().config_manager();
+            config
+                .update_fields(&[(
+                    "blacklist",
+                    crosspaste_app::config::ConfigValue::String(encoded),
+                )])
+                .unwrap();
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let h1 = host.clone();
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            h1.unblock_device("peer-a").unwrap()
+        });
+        let h2 = host.clone();
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            h2.unblock_device("peer-b").unwrap()
+        });
+
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+
+        let remaining = {
+            let guard = host.service_host.read().unwrap();
+            let config = guard.as_ref().unwrap().app().unwrap().config_manager();
+            crate::devices::parse_blacklist(&config.current().blacklist)
+        };
+        assert!(
+            remaining.is_empty(),
+            "concurrent unblock must not restore an already-removed entry: {remaining:?}"
+        );
+
+        host.shutdown();
+    }
 }

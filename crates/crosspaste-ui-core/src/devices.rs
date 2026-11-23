@@ -26,7 +26,7 @@ use crosspaste_app::pairing::protocol_service::{
 use crosspaste_app::pairing::session::PairingSessionUiState;
 use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSessionState;
 use crosspaste_app::platform_utils::platform;
-use crosspaste_app::sync::sync_manager::SyncManager;
+use crosspaste_app::sync::sync_manager::{SyncManager, UpsertUnpairedOutcome};
 use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
 use crosspaste_core::dto::sync::SyncInfo;
@@ -522,6 +522,7 @@ pub struct DevicesService {
     revision: AtomicU64,
     snapshot_tx: watch::Sender<DevicesSnapshot>,
     sticky_groups: Mutex<StickyDeviceGroups>,
+    blacklist_lock: Mutex<()>,
     watcher_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -570,6 +571,7 @@ impl DevicesService {
             revision: AtomicU64::new(0),
             snapshot_tx,
             sticky_groups: Mutex::new(StickyDeviceGroups::default()),
+            blacklist_lock: Mutex::new(()),
             watcher_task: Mutex::new(None),
         });
         // Subscribe to upstream channels before the initial recompute so no transition
@@ -832,8 +834,8 @@ impl DevicesService {
         }
     }
 
-    /// Pairs a discovered nearby device by inserting its `SyncInfo` if not already known
-    /// (matching Kotlin `NearbyDeviceActions.pairNearbyDevice` without overwriting paired endpoints).
+    /// Pairs a discovered nearby device by inserting/replacing its unpaired `SyncInfo`
+    /// without overwriting an already-paired device's endpoint.
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
         let Some(discovery) = &self.discovery else {
             return Err(UiError::InvalidInput(
@@ -846,10 +848,35 @@ impl DevicesService {
                 "nearby device not found: {app_instance_id}"
             )));
         };
-        if self.sync_manager.add_new_sync_info(sync_info) {
+        if matches!(
+            self.sync_manager.upsert_unpaired_sync_info(sync_info),
+            UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified
+        ) {
             self.sync_manager.to_verify(app_instance_id);
         }
         Ok(())
+    }
+
+    /// Serializes read-modify-write updates to `config.blacklist` so concurrent block /
+    /// unblock calls never clobber one another's changes.
+    fn mutate_blacklist(
+        &self,
+        mutate: impl FnOnce(&mut Vec<SyncInfo>) -> bool,
+    ) -> Result<bool, UiError> {
+        let _guard = self
+            .blacklist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
+        if !mutate(&mut list) {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(&list)
+            .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
+        self.config_manager
+            .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+            .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
+        Ok(true)
     }
 
     /// Blocks a discovered nearby device by adding it to `config.blacklist` and emitting
@@ -867,18 +894,17 @@ impl DevicesService {
             )));
         };
 
-        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
-        if !list
-            .iter()
-            .any(|item| item.app_info.app_instance_id == app_instance_id)
-        {
-            list.push(sync_info.clone());
-            let encoded = serde_json::to_string(&list)
-                .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
-            self.config_manager
-                .update_fields(&[("blacklist", ConfigValue::String(encoded))])
-                .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
-        }
+        let target = sync_info.clone();
+        self.mutate_blacklist(|list| {
+            if list
+                .iter()
+                .any(|item| item.app_info.app_instance_id == app_instance_id)
+            {
+                return false;
+            }
+            list.push(target);
+            true
+        })?;
 
         let blocked_label = self.localization.translate("device_blocked", &[]);
         let blocked_desc = self.localization.translate("device_blocked_desc", &[]);
@@ -895,28 +921,22 @@ impl DevicesService {
     /// Removes a previously blocked device from `config.blacklist` (matching Kotlin
     /// `GeneralNearbyDeviceManager.unblockDevice`).
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
-        let list = parse_blacklist(&self.config_manager.current().blacklist);
-        let original_len = list.len();
-        let remaining: Vec<SyncInfo> = list
-            .into_iter()
-            .filter(|item| item.app_info.app_instance_id != app_instance_id)
-            .collect();
-        if remaining.len() == original_len {
-            return Ok(false);
-        }
-        let encoded = serde_json::to_string(&remaining)
-            .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
-        self.config_manager
-            .update_fields(&[("blacklist", ConfigValue::String(encoded))])
-            .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
-        Ok(true)
+        self.mutate_blacklist(|list| {
+            let original_len = list.len();
+            list.retain(|item| item.app_info.app_instance_id != app_instance_id);
+            list.len() != original_len
+        })
     }
 
     /// Manually fetches `SyncInfo` from `ip:port` and adds the device if reachable and
     /// discoverable, emitting localized error notifications on failure (matching Kotlin
-    /// `AddDeviceDialog.kt`). Existing paired devices are never overwritten with
-    /// unauthenticated endpoints; they are routed through the authenticated discovery
-    /// refresh path instead.
+    /// `AddDeviceDialog.kt`).
+    ///
+    /// - New peers are inserted and immediately queued for Pairing v3 verification.
+    /// - Existing `UNVERIFIED` (not-yet-paired) peers have their stale endpoint replaced
+    ///   with the newly fetched `SyncInfo` so a port change before first pairing recovers cleanly.
+    /// - Existing paired peers are never overwritten with unauthenticated endpoints; they
+    ///   are routed through the authenticated discovery refresh path instead.
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
         let trimmed_ip = ip.trim();
         let Ok(parsed_ip) = trimmed_ip.parse::<Ipv4Addr>() else {
@@ -942,26 +962,15 @@ impl DevicesService {
                 if peer_id == self.app_info.app_instance_id {
                     return Ok(AddDeviceOutcome::Added);
                 }
-                if self.sync_manager.add_new_sync_info(&sync_info) {
-                    self.sync_manager.to_verify(&peer_id);
-                } else {
-                    // Existing device: do not overwrite its stored endpoint without
-                    // authentication. Re-open verification if still UNVERIFIED; otherwise
-                    // probe via the authenticated discovery refresh path.
-                    let existing_unverified = self
-                        .sync_manager
-                        .current_real_time_sync_runtime_infos()
-                        .iter()
-                        .any(|info| {
-                            info.app_instance_id == peer_id
-                                && info.connect_state == sync_state::UNVERIFIED
-                        });
-                    if existing_unverified {
+                match self.sync_manager.upsert_unpaired_sync_info(&sync_info) {
+                    UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
                         self.sync_manager.to_verify(&peer_id);
-                    } else {
+                    }
+                    UpsertUnpairedOutcome::AlreadyPaired => {
                         self.sync_manager
                             .refresh_from_discovery(sync_info, &[std::net::IpAddr::V4(parsed_ip)]);
                     }
+                    UpsertUnpairedOutcome::Skipped => {}
                 }
                 Ok(AddDeviceOutcome::Added)
             }

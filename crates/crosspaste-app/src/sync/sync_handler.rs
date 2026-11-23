@@ -45,7 +45,7 @@ impl Emitter {
     }
 
     /// Kotlin `createCallback`: a manual resolve, which never moves the polling backoff.
-    fn callback(&self, on_complete: Option<oneshot::Sender<()>>) -> ResolveCallback {
+    fn callback(&self, on_complete: Option<oneshot::Sender<i32>>) -> ResolveCallback {
         ResolveCallback::new(self.version_relation.clone(), None, on_complete)
     }
 
@@ -212,14 +212,15 @@ impl SyncHandler {
     }
 
     /// Forces an immediate resolve and awaits completion (Kotlin `SyncHandler.resolveSync`).
-    /// Returns `true` when the resolver ran to completion and `false` if dropped/cancelled.
-    pub async fn refresh_resolve(&self) -> bool {
+    /// Returns `Some(final_connect_state)` when the resolver ran to completion, or `None`
+    /// if the event was skipped, failed with an error, or cancelled.
+    pub async fn refresh_resolve(&self) -> Option<i32> {
         let (on_complete, completed) = oneshot::channel();
         self.emitter.emit(SyncEvent::ForceResolve {
             sync_runtime_info: self.current_sync_runtime_info(),
             callback: self.emitter.callback(Some(on_complete)),
         });
-        completed.await.is_ok()
+        completed.await.ok()
     }
 
     /// Discovery-driven fast reconnect, for when mDNS sees a paired but disconnected peer

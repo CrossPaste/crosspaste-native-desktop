@@ -26,6 +26,19 @@ const MAX_DISCOVERY_PROBES: usize = 4;
 /// How long shutdown waits for every peer to be told this device is leaving.
 const NOTIFY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Outcome of inserting or replacing an unpaired device's `SyncInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertUnpairedOutcome {
+    /// Device was not stored locally and has been inserted as `UNVERIFIED`.
+    Inserted,
+    /// Device existed locally in `UNVERIFIED` state and its endpoint was replaced with the new info.
+    UpdatedUnverified,
+    /// Device is already paired locally; its stored endpoint was intentionally left untouched.
+    AlreadyPaired,
+    /// Write was skipped (e.g. device removal in progress or database error).
+    Skipped,
+}
+
 pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
@@ -316,47 +329,73 @@ impl SyncManager {
         self.ignore_verify_set.borrow().clone()
     }
 
-    /// Inserts a newly discovered or manually added peer's `SyncInfo` only if that
-    /// `app_instance_id` is not already stored locally.
+    /// Inserts a newly discovered or manually added peer's `SyncInfo`, or replaces an
+    /// existing `UNVERIFIED` (not-yet-paired) record so a peer that changed port before
+    /// first pairing can be recovered via manual add.
     ///
-    /// Existing paired devices must update their endpoints through the authenticated
-    /// `refresh_endpoint` / heartbeat paths rather than unauthenticated manual-add payloads.
-    /// Returns `true` if a new record was inserted, `false` if the peer already existed
-    /// (or is being removed / failed to persist).
-    pub fn add_new_sync_info(&self, sync_info: &SyncInfo) -> bool {
+    /// Existing paired devices (any state other than `UNVERIFIED`) are never overwritten
+    /// with unauthenticated payloads; they must update endpoints via the authenticated
+    /// `refresh_endpoint` / heartbeat paths.
+    pub fn upsert_unpaired_sync_info(&self, sync_info: &SyncInfo) -> UpsertUnpairedOutcome {
         let app_instance_id = &sync_info.app_info.app_instance_id;
         let removing = lock(&self.removing_devices);
         if removing.contains(app_instance_id) {
-            tracing::info!("Drop SyncInfo insert for {app_instance_id}: removal in progress");
-            return false;
+            tracing::info!("Drop SyncInfo upsert for {app_instance_id}: removal in progress");
+            return UpsertUnpairedOutcome::Skipped;
+        }
+        let is_paired = match self.sync_resolver.is_paired(app_instance_id) {
+            Ok(paired) => paired,
+            Err(e) => {
+                tracing::error!("failed to check pairing key for {app_instance_id}: {e}");
+                return UpsertUnpairedOutcome::Skipped;
+            }
+        };
+        if is_paired {
+            tracing::info!(
+                "Skip unauthenticated SyncInfo overwrite for paired device {app_instance_id}"
+            );
+            return UpsertUnpairedOutcome::AlreadyPaired;
         }
         match self
             .sync_runtime_info_dao
             .get_sync_runtime_info(app_instance_id)
         {
             Ok(Some(_)) => {
-                tracing::info!(
-                    "Skip unauthenticated SyncInfo overwrite for existing device {app_instance_id}"
-                );
-                return false;
+                // Replace the stale unpaired record (whether CONNECTING, DISCONNECTED, or
+                // UNVERIFIED) so both port and cached connect_host_address reflect the new endpoint.
+                if let Err(e) = self
+                    .sync_runtime_info_dao
+                    .delete_sync_runtime_info(app_instance_id)
+                {
+                    tracing::error!("failed to replace unpaired device {app_instance_id}: {e}");
+                    return UpsertUnpairedOutcome::Skipped;
+                }
+                match self
+                    .sync_runtime_info_dao
+                    .insert_or_update_sync_info(sync_info, None)
+                {
+                    Ok(()) => UpsertUnpairedOutcome::UpdatedUnverified,
+                    Err(e) => {
+                        tracing::error!(
+                            "failed to save updated unpaired sync info of {app_instance_id}: {e}"
+                        );
+                        UpsertUnpairedOutcome::Skipped
+                    }
+                }
             }
-            Ok(None) => {}
+            Ok(None) => match self
+                .sync_runtime_info_dao
+                .insert_or_update_sync_info(sync_info, None)
+            {
+                Ok(()) => UpsertUnpairedOutcome::Inserted,
+                Err(e) => {
+                    tracing::error!("failed to save the sync info of {app_instance_id}: {e}");
+                    UpsertUnpairedOutcome::Skipped
+                }
+            },
             Err(e) => {
                 tracing::error!("failed to check existing device {app_instance_id}: {e}");
-                return false;
-            }
-        }
-        match self
-            .sync_runtime_info_dao
-            .insert_or_update_sync_info(sync_info, None)
-        {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::error!(
-                    "failed to save the sync info of {}: {e}",
-                    sync_info.app_info.app_instance_id
-                );
-                false
+                UpsertUnpairedOutcome::Skipped
             }
         }
     }
@@ -379,24 +418,17 @@ impl SyncManager {
         while set.join_next().await.is_some() {}
     }
 
-    /// Refreshes a single device and reports whether the resolve succeeded in reaching a
-    /// non-disconnected state (returns `false` when the handler is missing, resolve was
-    /// cancelled, or the device remains `DISCONNECTED` after probing).
+    /// Refreshes a single device and reports whether the resolve completed in a
+    /// non-disconnected state (returns `false` when the handler is missing, the resolve
+    /// was skipped/errored/cancelled, or the peer remained `DISCONNECTED`).
     pub async fn refresh_one(&self, app_instance_id: &str) -> bool {
         let Some(handler) = self.get_sync_handler(app_instance_id) else {
             return false;
         };
-        if !handler.refresh_resolve().await {
+        let Some(final_state) = handler.refresh_resolve().await else {
             return false;
-        }
-        let state = self
-            .sync_runtime_info_dao
-            .get_sync_runtime_info(app_instance_id)
-            .ok()
-            .flatten()
-            .map(|info| info.connect_state)
-            .unwrap_or(crosspaste_storage::sync::sync_state::DISCONNECTED);
-        state != crosspaste_storage::sync::sync_state::DISCONNECTED
+        };
+        final_state != crosspaste_storage::sync::sync_state::DISCONNECTED
     }
 
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
@@ -570,22 +602,89 @@ mod tests {
     }
 
     #[test]
-    fn add_new_sync_info_inserts_new_peer_without_overwriting_existing_endpoint() {
+    fn upsert_unpaired_sync_info_replaces_unverified_but_protects_paired_endpoint() {
         let desktop = Device::new("desktop");
         let manager = desktop.sync_manager();
+
+        // 1. Brand new peer -> Inserted
         let original = sync_info("phone", vec![host_at("192.168.1.20", 24)]);
-        assert!(manager.add_new_sync_info(&original));
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&original),
+            UpsertUnpairedOutcome::Inserted
+        );
+        assert_eq!(desktop.stored("phone").port, 13129);
 
-        // A spoofed/unauthenticated payload for the same appInstanceId must not overwrite
-        // the stored port or merge attacker-controlled host addresses.
-        let mut spoofed = sync_info("phone", vec![host_at("10.99.99.99", 8)]);
-        spoofed.endpoint_info.port = 55555;
-        assert!(!manager.add_new_sync_info(&spoofed));
-
+        // 2. Peer is still UNVERIFIED and changes port -> UpdatedUnverified replaces port & hosts
+        let mut rotated = sync_info("phone", vec![host_at("192.168.1.25", 24)]);
+        rotated.endpoint_info.port = 14444;
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&rotated),
+            UpsertUnpairedOutcome::UpdatedUnverified
+        );
         let stored = desktop.stored("phone");
-        assert_eq!(stored.port, 13129);
+        assert_eq!(stored.port, 14444);
         assert_eq!(stored.host_info_list.len(), 1);
-        assert_eq!(stored.host_info_list[0].host_address, "192.168.1.20");
+        assert_eq!(stored.host_info_list[0].host_address, "192.168.1.25");
+
+        // 3. Once paired (trusted key stored), an unauthenticated payload must NOT overwrite its endpoint
+        let tablet = Device::new("tablet");
+        desktop.pair(&tablet);
+        let paired_peer = sync_info("tablet", vec![host_at("192.168.1.30", 24)]);
+        manager.trust_sync_info(&paired_peer, Some("192.168.1.5"));
+        let mut spoofed = sync_info("tablet", vec![host_at("10.99.99.99", 8)]);
+        spoofed.endpoint_info.port = 55555;
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&spoofed),
+            UpsertUnpairedOutcome::AlreadyPaired
+        );
+        let stored_tablet = desktop.stored("tablet");
+        assert_eq!(stored_tablet.port, 13129);
+        assert_eq!(stored_tablet.host_info_list.len(), 1);
+        assert_eq!(stored_tablet.host_info_list[0].host_address, "192.168.1.30");
+    }
+
+    #[tokio::test]
+    async fn refresh_one_returns_true_for_reachable_peer_and_false_for_unreachable() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let served = phone.serve().await;
+        desktop.know(
+            &phone,
+            served.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        desktop.know_as(
+            "ghost",
+            1,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler("phone").is_some()
+                && manager.get_sync_handler("ghost").is_some()
+        })
+        .await;
+
+        assert!(
+            manager.refresh_one("phone").await,
+            "refresh_one must return true when the peer is reachable and connects"
+        );
+        assert_eq!(desktop.state_of("phone"), sync_state::CONNECTED);
+
+        assert!(
+            !manager.refresh_one("ghost").await,
+            "refresh_one must return false when the peer remains unreachable/DISCONNECTED"
+        );
+        assert!(!manager.refresh_one("nonexistent").await);
+
+        manager.stop();
     }
 
     #[tokio::test]

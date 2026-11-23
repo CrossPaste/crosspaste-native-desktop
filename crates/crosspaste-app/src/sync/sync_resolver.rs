@@ -58,6 +58,11 @@ impl SyncResolver {
         self.ws_connector.sessions()
     }
 
+    /// Whether this device holds a trusted pairing key for `app_instance_id`.
+    pub fn is_paired(&self, app_instance_id: &str) -> Result<bool> {
+        self.secure_store.exist_crypt_public_key(app_instance_id)
+    }
+
     /// Kotlin wires these through its DI module; every one is a separate service.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -272,13 +277,16 @@ impl SyncResolver {
                 // peer retries on the short schedule; CONNECTED resets it in the handler, and
                 // INCOMPATIBLE/UNVERIFIED wait on the user at the default interval. Only the
                 // polling callback moves it.
-                if self.resolve(&info, callback).await? == sync_state::DISCONNECTED {
+                let final_state = self.resolve(&info, callback).await?;
+                if final_state == sync_state::DISCONNECTED {
                     callback.mark_poll_failure();
                 }
+                callback.complete(final_state);
             }
             SyncEvent::ForceResolve { callback, .. } => {
                 tracing::info!("Force resolve {}", info.app_instance_id);
-                self.resolve(&info, callback).await?;
+                let final_state = self.resolve(&info, callback).await?;
+                callback.complete(final_state);
             }
             SyncEvent::UpdateAllowSend { allow_send, .. } => {
                 self.sync_device_manager
