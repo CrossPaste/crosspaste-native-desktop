@@ -72,7 +72,7 @@ public final class SettingsStore: ObservableObject {
     public nonisolated static func defaultSnapshot() -> SettingsSnapshot {
         SettingsSnapshot(
             revision: 0,
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0",
             languageCode: nil,
             font: "",
             themeMode: .system,

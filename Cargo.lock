@@ -519,7 +519,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crosspaste-app"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-core"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -569,7 +569,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-crypto"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-ffi"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "crosspaste-ui-core",
  "uniffi",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-linux"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "crosspaste-ui-core",
  "gtk4",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-platform"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "core-foundation",
  "objc2",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-storage"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "crosspaste-core",
  "rusqlite",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "crosspaste-ui-core"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "crosspaste-app",
  "crosspaste-core",
