@@ -1,4 +1,4 @@
-import CrossPasteCore
+@testable import CrossPasteCore
 import CrossPasteFFI
 import SwiftUI
 import XCTest
@@ -128,5 +128,365 @@ final class CrossPasteThemeTests: XCTestCase {
             isRTL: true
         )
         XCTAssertEqual(rtlUnflipped, NSPoint(x: 8, y: 0))
+    }
+
+    func testFontURIRoundTripMatchesKotlinSystemScheme() {
+        XCTAssertEqual(CrossPasteFontResolver.systemFontURI(forFamily: "Helvetica Neue"), "system:Helvetica%20Neue")
+        XCTAssertEqual(CrossPasteFontResolver.systemFontURI(forFamily: ""), "")
+
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: ""))
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "system:Helvetica%20Neue"), "Helvetica Neue")
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "system:PingFang%20SC"), "PingFang SC")
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "Menlo"), "Menlo")
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: "file:///tmp/custom.ttf"))
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: "resource:fonts/app.ttf"))
+
+        XCTAssertEqual(CrossPasteFontResolver.displayName(forURI: ""), "Default")
+        XCTAssertEqual(CrossPasteFontResolver.displayName(forURI: "system:Helvetica%20Neue"), "Helvetica Neue")
+    }
+
+    func testSelectableFontsStartsWithDefaultAndExcludesPrivateFonts() {
+        let fonts = CrossPasteFontResolver.selectableFonts()
+        XCTAssertGreaterThan(fonts.count, 1)
+        XCTAssertEqual(fonts.first, .systemDefault)
+        XCTAssertTrue(fonts.dropFirst().allSatisfy { !($0.familyName?.hasPrefix(".") ?? true) })
+
+        let resolved = CrossPasteFontResolver.resolveOption(
+            forURI: "system:helvetica%20neue",
+            availableFonts: fonts
+        )
+        if fonts.contains(where: { $0.familyName == "Helvetica Neue" }) {
+            XCTAssertEqual(resolved.familyName, "Helvetica Neue")
+        }
+
+        let unknown = CrossPasteFontResolver.resolveOption(
+            forURI: "system:NonExistentCrossPasteFontXYZ",
+            availableFonts: fonts
+        )
+        XCTAssertEqual(unknown, .systemDefault)
+    }
+
+    func testResolveThemePropagatesFontFamily() {
+        let withFont = CrossPasteTheme.resolve(
+            themeMode: .dark,
+            systemColorScheme: .light,
+            fontURI: "system:Helvetica%20Neue"
+        )
+        XCTAssertTrue(withFont.isDark)
+        XCTAssertEqual(withFont.fontFamily, "Helvetica Neue")
+
+        let defaultFont = CrossPasteTheme.resolve(
+            themeMode: .light,
+            systemColorScheme: .dark,
+            fontURI: ""
+        )
+        XCTAssertFalse(defaultFont.isDark)
+        XCTAssertNil(defaultFont.fontFamily)
+    }
+
+    @MainActor
+    func testFontMenuPresenterMarksCurrentFontAndInvokesSelection() {
+        _ = NSApplication.shared
+        let options = [
+            CrossPasteFontOption.systemDefault,
+            CrossPasteFontOption(
+                id: "system:Helvetica%20Neue",
+                uri: "system:Helvetica%20Neue",
+                name: "Helvetica Neue",
+                familyName: "Helvetica Neue"
+            ),
+            CrossPasteFontOption(
+                id: "system:Menlo",
+                uri: "system:Menlo",
+                name: "Menlo",
+                familyName: "Menlo"
+            ),
+        ]
+
+        var selectedURI: String?
+        let (menu, target) = FontMenuPresenter.buildMenu(
+            fonts: options,
+            currentFontURI: "system:Helvetica%20Neue"
+        ) { uri in
+            selectedURI = uri
+        }
+
+        XCTAssertEqual(menu.items.count, options.count)
+        let checked = menu.items.filter { $0.state == .on }
+        XCTAssertEqual(checked.count, 1)
+        XCTAssertEqual(checked.first?.representedObject as? String, "system:Helvetica%20Neue")
+        XCTAssertNotNil(menu.items[1].attributedTitle)
+
+        withExtendedLifetime(target) {
+            menu.performActionForItem(at: 2)
+        }
+        XCTAssertEqual(selectedURI, "system:Menlo")
+    }
+
+    @MainActor
+    func testSettingsStoreUpdatesFontAndPastePanelSettings() {
+        let store = SettingsStore(allowOfflineMutations: true)
+        XCTAssertEqual(store.snapshot.font, "")
+        XCTAssertFalse(store.snapshot.showPastePanelButton)
+        XCTAssertEqual(store.snapshot.pastePanelButtonSize, .normal)
+
+        XCTAssertTrue(
+            store.update(
+                SettingsPatch(
+                    font: "system:Helvetica%20Neue",
+                    showPastePanelButton: true,
+                    pastePanelButtonSize: .small
+                )
+            )
+        )
+
+        XCTAssertEqual(store.snapshot.font, "system:Helvetica%20Neue")
+        XCTAssertTrue(store.snapshot.showPastePanelButton)
+        XCTAssertEqual(store.snapshot.pastePanelButtonSize, .small)
+    }
+
+    @MainActor
+    func testThemeModeSliderThumbAlignsInLTRAndRTL() {
+        _ = NSApplication.shared
+        let theme = CrossPasteTheme.light
+        let expectedPrimary = NSColor(argb: theme.palette.scheme.primary)
+            .usingColorSpace(.sRGB)!
+        let expectedTrack = NSColor(argb: theme.palette.scheme.surfaceContainerHighest)
+            .usingColorSpace(.sRGB)!
+
+        func colorDistance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+            let dr = a.redComponent - b.redComponent
+            let dg = a.greenComponent - b.greenComponent
+            let db = a.blueComponent - b.blueComponent
+            return sqrt(dr * dr + dg * dg + db * db)
+        }
+
+        func sampleIsCloserToPrimary(_ cgImage: CGImage, x: Int, y: Int) -> Bool {
+            guard let rep = NSBitmapImageRep(cgImage: cgImage).colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                return false
+            }
+            return colorDistance(rep, expectedPrimary) < colorDistance(rep, expectedTrack)
+        }
+
+        // Cell centers in a 142x32 slider (trackPadding=2, cellWidth=46): x = 25, 71, 117; sample near top edge (y = 5) away from the centered icon.
+        let cellSampleXs = [25, 71, 117]
+        let modes: [ThemeMode] = [.light, .system, .dark]
+
+        for direction in [SwiftUI.LayoutDirection.leftToRight, SwiftUI.LayoutDirection.rightToLeft] {
+            for (index, mode) in modes.enumerated() {
+                let view = ThemeModeSlider(selectedMode: mode) { _ in }
+                    .environment(\.crossPasteTheme, theme)
+                    .environment(\.layoutDirection, direction)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 1.0
+                guard let cgImage = renderer.cgImage else {
+                    XCTFail("Failed to render ThemeModeSlider for \(mode) in \(direction)")
+                    continue
+                }
+                let expectedCell = direction == .leftToRight ? index : (modes.count - 1 - index)
+                for (cellIdx, sampleX) in cellSampleXs.enumerated() {
+                    let isPrimary = sampleIsCloserToPrimary(cgImage, x: sampleX, y: 5)
+                    XCTAssertEqual(
+                        isPrimary,
+                        cellIdx == expectedCell,
+                        "Expected thumb at cell \(expectedCell) for \(mode) in \(direction), checked cell \(cellIdx)"
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testContinuousIntegerStepSliderStepsByOneAndPersistsOnArrowKey() throws {
+        _ = NSApplication.shared
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(settingsStore.update(SettingsPatch(searchWindowHeight: 320)))
+
+        var previewedHeights: [CGFloat] = []
+        let hostingView = NSHostingView(
+            rootView: AppearanceSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                onPreviewSearchWindowHeight: { previewedHeights.append($0) },
+                onEndSearchWindowHeightPreview: {}
+            )
+            .environment(\.crossPasteTheme, .light)
+            .frame(width: 440, height: 600)
+        )
+        hostingView.layoutSubtreeIfNeeded()
+
+        func findSlider(in view: NSView) -> ContinuousIntegerStepSlider? {
+            if let slider = view as? ContinuousIntegerStepSlider {
+                return slider
+            }
+            for subview in view.subviews {
+                if let found = findSlider(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let slider = try XCTUnwrap(findSlider(in: hostingView))
+        XCTAssertEqual(slider.numberOfTickMarks, 0)
+        XCTAssertFalse(slider.allowsTickMarkValuesOnly)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 320)
+
+        let rightArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 124
+            )
+        )
+        slider.keyDown(with: rightArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 321)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 321)
+        XCTAssertEqual(previewedHeights.last, 321)
+
+        let leftArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 123
+            )
+        )
+        slider.keyDown(with: leftArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 320)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 320)
+    }
+
+    @MainActor
+    func testNativeHeightSliderMirrorsInRTLEnvironment() throws {
+        _ = NSApplication.shared
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(settingsStore.update(SettingsPatch(searchWindowHeight: 320)))
+
+        let hostingView = NSHostingView(
+            rootView: AppearanceSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                onPreviewSearchWindowHeight: { _ in },
+                onEndSearchWindowHeightPreview: {}
+            )
+            .environment(\.crossPasteTheme, .light)
+            .environment(\.layoutDirection, SwiftUI.LayoutDirection.rightToLeft)
+            .frame(width: 440, height: 600)
+        )
+        hostingView.layoutSubtreeIfNeeded()
+
+        func findSlider(in view: NSView) -> ContinuousIntegerStepSlider? {
+            if let slider = view as? ContinuousIntegerStepSlider {
+                return slider
+            }
+            for subview in view.subviews {
+                if let found = findSlider(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let slider = try XCTUnwrap(findSlider(in: hostingView))
+        XCTAssertEqual(slider.userInterfaceLayoutDirection, .rightToLeft)
+
+        let rightArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 124
+            )
+        )
+        slider.keyDown(with: rightArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 319)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 319)
+
+        let leftArrow = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 123
+            )
+        )
+        slider.keyDown(with: leftArrow)
+        XCTAssertEqual(Int(slider.doubleValue.rounded()), 320)
+        XCTAssertEqual(settingsStore.snapshot.searchWindowHeight, 320)
+    }
+
+    @MainActor
+    func testIMESearchFieldAppliesAndUpdatesCustomFontFromEnvironment() throws {
+        _ = NSApplication.shared
+
+        func findTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField {
+                return field
+            }
+            for subview in view.subviews {
+                if let found = findTextField(in: subview) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        let hostingView = NSHostingView(
+            rootView: AnyView(
+                IMESearchField(
+                    text: .constant(""),
+                    placeholder: "Search",
+                    focusToken: 0,
+                    onCommand: { _ in }
+                )
+                .environment(\.crossPasteFontFamily, "Menlo")
+                .frame(width: 240, height: 28)
+            )
+        )
+        hostingView.layoutSubtreeIfNeeded()
+
+        let field = try XCTUnwrap(findTextField(in: hostingView))
+        XCTAssertEqual(field.font?.familyName, "Menlo")
+
+        hostingView.rootView = AnyView(
+            IMESearchField(
+                text: .constant(""),
+                placeholder: "Search",
+                focusToken: 0,
+                onCommand: { _ in }
+            )
+            .environment(\.crossPasteFontFamily, nil)
+            .frame(width: 240, height: 28)
+        )
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(field.font, NSFont.systemFont(ofSize: 15, weight: .regular))
     }
 }

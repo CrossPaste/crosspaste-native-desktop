@@ -10,6 +10,8 @@ private struct InlineTitleTextField: NSViewRepresentable {
     let onCommit: () -> Void
     let onCancel: () -> Void
 
+    @Environment(\.crossPasteFontFamily) private var fontFamily
+
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
@@ -20,7 +22,7 @@ private struct InlineTitleTextField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
         field.textColor = textColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
@@ -32,6 +34,10 @@ private struct InlineTitleTextField: NSViewRepresentable {
     func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
         nsView.textColor = textColor
+        let desiredFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 14, weight: .semibold)
+        if nsView.font != desiredFont {
+            nsView.font = desiredFont
+        }
         if !context.coordinator.didAutoFocus {
             context.coordinator.didAutoFocus = true
             DispatchQueue.main.async {
@@ -652,13 +658,13 @@ public struct PasteCardRowView: View {
                     .frame(height: 18)
                 } else if forDragSnapshot {
                     Text(displayTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .crossPasteFont(size: 14, weight: .semibold)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .crossPasteFont(size: 14, weight: .semibold)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -674,7 +680,7 @@ public struct PasteCardRowView: View {
 
                 if !relativeTime.isEmpty {
                     Text(relativeTime)
-                        .font(.system(size: 11, weight: .light))
+                        .crossPasteFont(size: 11, weight: .light)
                         .foregroundStyle(fg.opacity(0.85))
                         .lineLimit(1)
                         .allowsHitTesting(false)
@@ -808,7 +814,7 @@ public struct PasteCardRowView: View {
     private var textContent: some View {
         ZStack(alignment: .bottom) {
             Text(card.preview.isEmpty ? "Empty" : card.preview)
-                .font(.system(size: 13))
+                .crossPasteFont(size: 13)
                 .foregroundStyle(.primary)
                 .lineLimit(9)
                 .multilineTextAlignment(.leading)
@@ -844,7 +850,7 @@ public struct PasteCardRowView: View {
                         .padding(12)
                 } else {
                     Text(card.preview.isEmpty ? "Empty" : card.preview)
-                        .font(.system(size: 13))
+                        .crossPasteFont(size: 13)
                         .foregroundStyle(fallbackFg)
                         .lineLimit(9)
                         .multilineTextAlignment(.leading)
