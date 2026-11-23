@@ -952,17 +952,6 @@ struct PasteboardSettingsView: View {
                     SettingRowDivider()
 
                     SettingSwitchRow(
-                        title: localeStore.t("skip_pre_launch_pasteboard_content"),
-                        icon: .skipNext,
-                        iconColor: theme.iconColors.purple,
-                        isOn: s.enableSkipPreLaunchPasteboardContent
-                    ) { enabled in
-                        settingsStore.update(SettingsPatch(enableSkipPreLaunchPasteboardContent: enabled))
-                    }
-
-                    SettingRowDivider()
-
-                    SettingSwitchRow(
                         title: localeStore.t("url_preview"),
                         subtitle: localeStore.t("url_preview_desc"),
                         subtitleLineLimit: 1,
@@ -1037,25 +1026,108 @@ public enum MacAppSourceResolver {
         return names.sorted()
     }
 
-    public static func resolveAppSource(at url: URL) -> String? {
+    public static func resolveAppSource(
+        at url: URL,
+        preferredLanguages: [String]? = nil
+    ) -> String? {
         guard url.pathExtension.caseInsensitiveCompare("app") == .orderedSame else {
             return nil
         }
-        if let bundle = Bundle(url: url) {
-            if let displayName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
-               !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                return displayName
-            }
-            if let bundleName = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
-               !bundleName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            {
-                return bundleName
+
+        let standardizedURL = url.standardizedFileURL
+        let bundle = Bundle(url: standardizedURL)
+        let bundleId = bundle?.bundleIdentifier
+
+        // 1. Prefer the live `NSRunningApplication.localizedName` so the saved exclusion matches
+        //    `NSWorkspace.shared.frontmostApplication?.localizedName` byte-for-byte.
+        if preferredLanguages == nil {
+            for app in NSWorkspace.shared.runningApplications {
+                let matchesURL = app.bundleURL?.standardizedFileURL == standardizedURL
+                let matchesId = bundleId != nil && app.bundleIdentifier == bundleId
+                if (matchesURL || matchesId),
+                   let name = nonEmptyTrimmed(app.localizedName)
+                {
+                    return name
+                }
             }
         }
-        let stem = url.deletingPathExtension().lastPathComponent
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return stem.isEmpty ? nil : stem
+
+        let languages = preferredLanguages
+            ?? UserDefaults.standard.stringArray(forKey: "AppleLanguages")
+            ?? Locale.preferredLanguages
+
+        // 2. For closed apps, resolve the OS-preferred localization directly from the bundle's
+        //    `InfoPlist.loctable` (modern macOS system / Xcode 15+ apps) or `<lang>.lproj/InfoPlist.strings`.
+        if let bundle {
+            if let name = localizedNameFromLoctable(in: bundle, preferredLanguages: languages) {
+                return name
+            }
+            if let name = localizedNameFromLproj(in: bundle, preferredLanguages: languages) {
+                return name
+            }
+            if let name = nonEmptyTrimmed(bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+                ?? nonEmptyTrimmed(bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+                ?? nonEmptyTrimmed(bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+                ?? nonEmptyTrimmed(bundle.infoDictionary?["CFBundleName"] as? String)
+            {
+                return name
+            }
+        }
+
+        return nonEmptyTrimmed(url.deletingPathExtension().lastPathComponent)
+    }
+
+    private static func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else { return nil }
+        return trimmed
+    }
+
+    private static func localizedNameFromLoctable(
+        in bundle: Bundle,
+        preferredLanguages: [String]
+    ) -> String? {
+        guard let locURL = bundle.url(forResource: "InfoPlist", withExtension: "loctable"),
+              let table = NSDictionary(contentsOf: locURL) as? [String: Any]
+        else { return nil }
+        let available = Array(table.keys)
+        let ordered = Bundle.preferredLocalizations(from: available, forPreferences: preferredLanguages)
+        for lang in ordered {
+            if let entries = table[lang] as? [String: Any],
+               let name = nonEmptyTrimmed(entries["CFBundleDisplayName"] as? String)
+                ?? nonEmptyTrimmed(entries["CFBundleName"] as? String)
+            {
+                return name
+            }
+        }
+        return nil
+    }
+
+    private static func localizedNameFromLproj(
+        in bundle: Bundle,
+        preferredLanguages: [String]
+    ) -> String? {
+        let ordered = Bundle.preferredLocalizations(
+            from: bundle.localizations,
+            forPreferences: preferredLanguages
+        )
+        for lang in ordered {
+            guard let plistURL = bundle.url(
+                forResource: "InfoPlist",
+                withExtension: "strings",
+                subdirectory: nil,
+                localization: lang
+            ),
+                let dict = NSDictionary(contentsOf: plistURL) as? [String: Any]
+            else { continue }
+            if let name = nonEmptyTrimmed(dict["CFBundleDisplayName"] as? String)
+                ?? nonEmptyTrimmed(dict["CFBundleName"] as? String)
+            {
+                return name
+            }
+        }
+        return nil
     }
 
     public static func mergedCandidates(

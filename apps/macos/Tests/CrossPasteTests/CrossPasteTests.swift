@@ -4892,7 +4892,6 @@ final class CrossPasteTests: XCTestCase {
     func testRecordSettingsStoreSourceExclusionsAndPatterns() {
         let store = SettingsStore(allowOfflineMutations: true)
         XCTAssertTrue(store.snapshot.enablePasteboardListening)
-        XCTAssertTrue(store.snapshot.enableSkipPreLaunchPasteboardContent)
         XCTAssertTrue(store.snapshot.enableUrlPreview)
         XCTAssertTrue(store.snapshot.enableSoundEffect)
         XCTAssertTrue(store.snapshot.pastePrimaryTypeOnly)
@@ -4930,6 +4929,17 @@ final class CrossPasteTests: XCTestCase {
             MacAppSourceResolver.resolveAppSource(at: URL(fileURLWithPath: "/Applications/FakeApp.app")),
             "FakeApp"
         )
+        let calculatorURL = URL(fileURLWithPath: "/System/Applications/Calculator.app")
+        if FileManager.default.fileExists(atPath: calculatorURL.path) {
+            XCTAssertEqual(
+                MacAppSourceResolver.resolveAppSource(at: calculatorURL, preferredLanguages: ["zh-Hans"]),
+                "计算器"
+            )
+            XCTAssertEqual(
+                MacAppSourceResolver.resolveAppSource(at: calculatorURL, preferredLanguages: ["en"]),
+                "Calculator"
+            )
+        }
         XCTAssertEqual(MainWindowRoute.sourceControl.titleKey, "source_control_settings")
         XCTAssertEqual(MainWindowRoute.sourceControl.sidebarRoot, .settings)
     }

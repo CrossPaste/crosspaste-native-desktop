@@ -662,7 +662,6 @@ pub struct SettingsSnapshot {
     pub show_paste_panel_button: bool,
     pub paste_panel_button_size: PastePanelButtonSize,
     pub enable_pasteboard_listening: bool,
-    pub enable_skip_pre_launch_pasteboard_content: bool,
     pub paste_primary_type_only: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
@@ -715,7 +714,6 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             show_paste_panel_button: s.show_paste_panel_button,
             paste_panel_button_size: s.paste_panel_button_size.into(),
             enable_pasteboard_listening: s.enable_pasteboard_listening,
-            enable_skip_pre_launch_pasteboard_content: s.enable_skip_pre_launch_pasteboard_content,
             paste_primary_type_only: s.paste_primary_type_only,
             enable_url_preview: s.enable_url_preview,
             enable_sound_effect: s.enable_sound_effect,
@@ -775,8 +773,6 @@ pub struct SettingsPatch {
     pub paste_panel_button_size: Option<PastePanelButtonSize>,
     #[uniffi(default = None)]
     pub enable_pasteboard_listening: Option<bool>,
-    #[uniffi(default = None)]
-    pub enable_skip_pre_launch_pasteboard_content: Option<bool>,
     #[uniffi(default = None)]
     pub paste_primary_type_only: Option<bool>,
     #[uniffi(default = None)]
@@ -855,7 +851,6 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             show_paste_panel_button: p.show_paste_panel_button,
             paste_panel_button_size: p.paste_panel_button_size.map(Into::into),
             enable_pasteboard_listening: p.enable_pasteboard_listening,
-            enable_skip_pre_launch_pasteboard_content: p.enable_skip_pre_launch_pasteboard_content,
             paste_primary_type_only: p.paste_primary_type_only,
             enable_url_preview: p.enable_url_preview,
             enable_sound_effect: p.enable_sound_effect,

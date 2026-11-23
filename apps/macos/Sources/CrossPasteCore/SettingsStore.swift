@@ -83,7 +83,6 @@ public final class SettingsStore: ObservableObject {
             showPastePanelButton: false,
             pastePanelButtonSize: .normal,
             enablePasteboardListening: true,
-            enableSkipPreLaunchPasteboardContent: true,
             pastePrimaryTypeOnly: true,
             enableUrlPreview: true,
             enableSoundEffect: true,
@@ -261,7 +260,6 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.showPastePanelButton { next.showPastePanelButton = v }
         if let v = patch.pastePanelButtonSize { next.pastePanelButtonSize = v }
         if let v = patch.enablePasteboardListening { next.enablePasteboardListening = v }
-        if let v = patch.enableSkipPreLaunchPasteboardContent { next.enableSkipPreLaunchPasteboardContent = v }
         if let v = patch.pastePrimaryTypeOnly { next.pastePrimaryTypeOnly = v }
         if let v = patch.enableUrlPreview { next.enableUrlPreview = v }
         if let v = patch.enableSoundEffect { next.enableSoundEffect = v }

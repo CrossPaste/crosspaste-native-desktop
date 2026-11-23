@@ -79,7 +79,6 @@ pub struct SettingsSnapshot {
     pub show_paste_panel_button: bool,
     pub paste_panel_button_size: PastePanelButtonSize,
     pub enable_pasteboard_listening: bool,
-    pub enable_skip_pre_launch_pasteboard_content: bool,
     pub paste_primary_type_only: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
@@ -129,7 +128,6 @@ pub struct SettingsPatch {
     pub show_paste_panel_button: Option<bool>,
     pub paste_panel_button_size: Option<PastePanelButtonSize>,
     pub enable_pasteboard_listening: Option<bool>,
-    pub enable_skip_pre_launch_pasteboard_content: Option<bool>,
     pub paste_primary_type_only: Option<bool>,
     pub enable_url_preview: Option<bool>,
     pub enable_sound_effect: Option<bool>,
@@ -263,9 +261,6 @@ impl SettingsService {
         }
         if let Some(v) = patch.enable_pasteboard_listening {
             updates.push(("enablePasteboardListening", ConfigValue::Bool(v)));
-        }
-        if let Some(v) = patch.enable_skip_pre_launch_pasteboard_content {
-            updates.push(("enableSkipPreLaunchPasteboardContent", ConfigValue::Bool(v)));
         }
         if let Some(v) = patch.paste_primary_type_only {
             updates.push(("pastePrimaryTypeOnly", ConfigValue::Bool(v)));
@@ -504,7 +499,6 @@ fn snapshot_from_config(
         show_paste_panel_button: cfg.show_paste_panel_button,
         paste_panel_button_size: PastePanelButtonSize::from_config(&cfg.paste_panel_button_size),
         enable_pasteboard_listening: cfg.enable_pasteboard_listening,
-        enable_skip_pre_launch_pasteboard_content: cfg.enable_skip_pre_launch_pasteboard_content,
         paste_primary_type_only: cfg.paste_primary_type_only,
         enable_url_preview: cfg.enable_url_preview,
         enable_sound_effect: cfg.enable_sound_effect,
