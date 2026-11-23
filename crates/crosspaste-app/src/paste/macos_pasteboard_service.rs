@@ -55,7 +55,6 @@ struct IconSaveQueue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteboardConfig {
     pub enable_pasteboard_listening: bool,
-    pub enable_skip_pre_launch_pasteboard_content: bool,
     pub last_pasteboard_change_count: i64,
     pub paste_write_scope: PasteWriteScope,
 }
@@ -198,6 +197,43 @@ impl MacosPasteboardService {
             })
     }
 
+    fn last_persisted_change_count(&self) -> i64 {
+        self.config_manager
+            .get()
+            .map_or(self.config.last_pasteboard_change_count, |m| {
+                m.current().last_pasteboard_change_count
+            })
+    }
+
+    fn is_source_excluded(&self, source: Option<&str>) -> bool {
+        if let Some(manager) = self.config_manager.get() {
+            let cfg = manager.current();
+            DesktopSourceExclusionService::new(
+                &cfg.source_exclusions,
+                &cfg.source_exclusion_patterns,
+            )
+            .is_excluded(source)
+        } else {
+            self.source_exclusion.is_excluded(source)
+        }
+    }
+
+    fn persist_last_change_count(&self) {
+        let Some(manager) = self.config_manager.get() else {
+            return;
+        };
+        let current = self.change_count.load(Ordering::Relaxed);
+        if current == manager.current().last_pasteboard_change_count {
+            return;
+        }
+        if let Err(e) = manager.update_fields(&[(
+            "lastPasteboardChangeCount",
+            crate::config::ConfigValue::Int(current),
+        )]) {
+            warn!("Failed to persist lastPasteboardChangeCount ({current}): {e}");
+        }
+    }
+
     fn default_write_scope(&self) -> PasteWriteScope {
         self.config_manager
             .get()
@@ -244,6 +280,7 @@ impl MacosPasteboardService {
         if let Some(job) = self.icon_saver_job.lock().unwrap().take() {
             job.abort();
         }
+        self.persist_last_change_count();
         let mut queue = self
             .icon_save_queue
             .lock()
@@ -377,7 +414,22 @@ impl MacosPasteboardService {
     /// One poll of the change count. Returns the capture it started, if any.
     async fn poll_pasteboard(&self, first_read: bool) -> Option<JoinHandle<()>> {
         if !self.is_listening() {
-            self.was_listening.store(false, Ordering::Relaxed);
+            if self.was_listening.swap(false, Ordering::Relaxed)
+                && let Some(manager) = self.config_manager.get().cloned()
+            {
+                let current = self.change_count.load(Ordering::Relaxed);
+                if current != manager.current().last_pasteboard_change_count {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = manager.update_fields(&[(
+                            "lastPasteboardChangeCount",
+                            crate::config::ConfigValue::Int(current),
+                        )]) {
+                            warn!("Failed to persist lastPasteboardChangeCount ({current}): {e}");
+                        }
+                    })
+                    .await;
+                }
+            }
             return None;
         }
         let resumed_from_pause = !self.was_listening.swap(true, Ordering::Relaxed);
@@ -393,7 +445,7 @@ impl MacosPasteboardService {
                 "currentChangeCount {} changeCount {known}",
                 change.change_count
             );
-            let first_change = first_read && known == self.config.last_pasteboard_change_count;
+            let first_change = first_read && known == self.last_persisted_change_count();
             self.change_count
                 .store(change.change_count, Ordering::Relaxed);
 
@@ -412,14 +464,11 @@ impl MacosPasteboardService {
         if change.remote == RemoteSource::UniversalClipboard {
             debug!("Universal Clipboard content");
         }
-        // Product design: resuming clipboard listening only captures changes triggered after
-        // listening is active, using the first post-resume poll to establish the new baseline
-        // without polling AppKit while paused.
-        if resumed_from_pause {
-            debug!("Synced change count after resuming pasteboard listening");
-            None
-        } else if first_change && self.config.enable_skip_pre_launch_pasteboard_content {
-            debug!("Ignoring prior pasteboard");
+        // Always ignore clipboard content present before launch or copied while listening was
+        // paused: the first observed change only syncs `change_count` so excluded sources can
+        // never leak through a stale clipboard read.
+        if first_change || resumed_from_pause {
+            debug!("Ignoring pre-launch or pre-resume pasteboard content");
             None
         } else if is_own_write || change.from_crosspaste {
             debug!("Ignoring crosspaste change");
@@ -428,7 +477,7 @@ impl MacosPasteboardService {
             debug!("Ignoring concealed pasteboard content");
             None
         } else {
-            self.consume_change(change.change_count, first_change, change.remote.is_remote())
+            self.consume_change(change.change_count, false, change.remote.is_remote())
                 .await
         }
     }
@@ -441,7 +490,7 @@ impl MacosPasteboardService {
     ) -> Option<JoinHandle<()>> {
         let active = self.resolve_source(first_change).await;
         let source = active.as_ref().map(|app| app.name.clone());
-        if self.source_exclusion.is_excluded(source.as_deref()) {
+        if self.is_source_excluded(source.as_deref()) {
             debug!("Ignoring excluded source: {source:?}");
             return None;
         }
@@ -692,7 +741,6 @@ pub(crate) fn recording_pasteboard_service(
         DesktopSourceExclusionService::new("[]", "[]"),
         PasteboardConfig {
             enable_pasteboard_listening: true,
-            enable_skip_pre_launch_pasteboard_content: true,
             last_pasteboard_change_count: 0,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
         },
@@ -867,7 +915,6 @@ mod tests {
 
     const RECORD_PRE_LAUNCH: PasteboardConfig = PasteboardConfig {
         enable_pasteboard_listening: true,
-        enable_skip_pre_launch_pasteboard_content: false,
         last_pasteboard_change_count: -1,
         paste_write_scope: PasteWriteScope::PrimaryCategory,
     };
@@ -909,40 +956,13 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_content_from_before_launch_is_skipped_when_configured() {
-        let fixture = fixture(
-            PasteboardConfig {
-                enable_pasteboard_listening: true,
-                enable_skip_pre_launch_pasteboard_content: true,
-                last_pasteboard_change_count: -1,
-                paste_write_scope: PasteWriteScope::PrimaryCategory,
-            },
-            "[]",
-        );
+    async fn the_content_from_before_launch_is_always_skipped() {
+        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
         fixture.pasteboard.copy("before launch");
         assert!(!poll(&fixture, true).await);
         fixture.pasteboard.copy("after launch");
         assert!(poll(&fixture, false).await);
         assert_eq!(texts(&fixture), ["after launch"]);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn crosspaste_in_front_on_the_first_read_is_not_the_source() {
-        let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
-        fixture.pasteboard.state.lock().unwrap().app = Some(APP_NAME.into());
-        fixture.pasteboard.copy("first");
-        assert!(poll(&fixture, true).await);
-        fixture.pasteboard.copy("second");
-        assert!(poll(&fixture, false).await);
-        let sources: Vec<Option<String>> = fixture
-            .dao
-            .get_paste_data_list(10)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.source)
-            .collect();
-        assert!(sources.contains(&None));
-        assert!(sources.contains(&Some(APP_NAME.into())));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1006,9 +1026,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_panicking_poll_is_logged_and_polling_goes_on() {
         let fixture = fixture(RECORD_PRE_LAUNCH, "[]");
+        fixture.service.start();
+        // Let the initial poll establish the pre-launch baseline before injecting a panic.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         fixture.pasteboard.state.lock().unwrap().panic_once = true;
         fixture.pasteboard.copy("after a failed poll");
-        fixture.service.start();
         let mut recorded = Vec::new();
         for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1338,7 +1360,7 @@ mod tests {
             service.non_apple_sync_targets(),
             HashSet::from(["pixel".to_owned()])
         );
-        let task = service.poll_pasteboard(true).await.unwrap();
+        let task = service.poll_pasteboard(false).await.unwrap();
         task.await.unwrap();
         assert_eq!(dao.get_paste_data_list(10).unwrap().len(), 1);
         assert_eq!(
@@ -1432,7 +1454,7 @@ mod tests {
             state.icon_png = Some(png_bytes.clone());
         }
         pasteboard.copy("first");
-        service.poll_pasteboard(true).await.unwrap().await.unwrap();
+        service.poll_pasteboard(false).await.unwrap().await.unwrap();
 
         let icon = SourceIcon::new(&storage, "local-mac", "Notes").unwrap();
         for _ in 0..50 {
@@ -1492,5 +1514,104 @@ mod tests {
 
         icon_worker.abort();
         let _ = icon_worker.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_after_pause_always_skips_pre_resume_content() {
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+
+        let f = fixture(RECORD_PRE_LAUNCH, "[]");
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ConfigManager::for_user_dir(
+            cfg_dir.path(),
+            AppConfig {
+                enable_pasteboard_listening: true,
+                source_exclusions: r#"["1Password"]"#.into(),
+                ..AppConfig::default()
+            },
+        ));
+        f.service.attach_config_manager(&manager);
+
+        // Initial active copy establishes change_count = 1.
+        f.pasteboard.copy("initial");
+        assert!(poll(&f, false).await);
+        assert_eq!(texts(&f), ["initial"]);
+
+        // Pause listening -> persists lastPasteboardChangeCount = 1.
+        manager
+            .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(!poll(&f, false).await);
+        assert_eq!(manager.current().last_pasteboard_change_count, 1);
+
+        // Copy from an excluded app while paused -> change_count becomes 2.
+        f.pasteboard.state.lock().unwrap().app = Some("1Password".into());
+        f.pasteboard.copy("secret-while-paused");
+        assert!(!poll(&f, false).await);
+
+        // Resume while CrossPaste is in front -> skips "secret-while-paused", syncs to 2.
+        f.pasteboard.state.lock().unwrap().app = Some(APP_NAME.into());
+        manager
+            .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(true))])
+            .unwrap();
+        assert!(!poll(&f, false).await);
+        assert_eq!(texts(&f), ["initial"]);
+
+        // Subsequent copy from a non-excluded app while active IS recorded.
+        f.pasteboard.state.lock().unwrap().app = Some("Notes".into());
+        f.pasteboard.copy("after-resume-1");
+        assert!(poll(&f, false).await);
+        assert_eq!(texts(&f), ["after-resume-1", "initial"]);
+
+        // Pause and resume with NO clipboard change -> must not duplicate.
+        manager
+            .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(!poll(&f, false).await);
+        manager
+            .update_fields(&[("enablePasteboardListening", ConfigValue::Bool(true))])
+            .unwrap();
+        assert!(!poll(&f, false).await);
+        assert_eq!(texts(&f), ["after-resume-1", "initial"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_source_exclusion_updates_take_effect_without_restart() {
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+
+        let f = fixture(RECORD_PRE_LAUNCH, "[]");
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ConfigManager::for_user_dir(
+            cfg_dir.path(),
+            AppConfig::default(),
+        ));
+        f.service.attach_config_manager(&manager);
+
+        f.pasteboard.state.lock().unwrap().app = Some("Bitwarden".into());
+        f.pasteboard.copy("before-exclude");
+        assert!(poll(&f, false).await);
+        assert_eq!(texts(&f), ["before-exclude"]);
+
+        manager
+            .update_fields(&[(
+                "sourceExclusions",
+                ConfigValue::String(r#"["Bitwarden"]"#.into()),
+            )])
+            .unwrap();
+        f.pasteboard.copy("after-exact-exclude");
+        assert!(!poll(&f, false).await);
+
+        manager
+            .update_fields(&[
+                ("sourceExclusions", ConfigValue::String("[]".into())),
+                (
+                    "sourceExclusionPatterns",
+                    ConfigValue::String(r#"["warden"]"#.into()),
+                ),
+            ])
+            .unwrap();
+        f.pasteboard.copy("after-pattern-exclude");
+        assert!(!poll(&f, false).await);
+        assert_eq!(texts(&f), ["before-exclude"]);
     }
 }

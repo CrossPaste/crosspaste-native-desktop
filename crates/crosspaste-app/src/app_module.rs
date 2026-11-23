@@ -179,8 +179,6 @@ impl AppModule {
                     ),
                     PasteboardConfig {
                         enable_pasteboard_listening: config.enable_pasteboard_listening,
-                        enable_skip_pre_launch_pasteboard_content: config
-                            .enable_skip_pre_launch_pasteboard_content,
                         last_pasteboard_change_count: config.last_pasteboard_change_count,
                         paste_write_scope: PasteWriteScope::from_paste_primary_type_only(
                             config.paste_primary_type_only,

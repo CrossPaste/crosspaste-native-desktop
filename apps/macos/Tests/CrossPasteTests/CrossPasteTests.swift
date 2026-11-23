@@ -349,6 +349,10 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         throw CrossPasteError.HostStopped
     }
 
+    func distinctPasteSources() throws -> [String] { [] }
+
+    func resolveSourceIconPath(source: String) throws -> String? { nil }
+
     func syncStatus() -> SyncStatus { syncStatusValue }
 }
 
@@ -4882,5 +4886,61 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertGreaterThan(geometry.totalLength, 2500)
         XCTAssertGreaterThan(geometry.shoulderAt, 0)
         XCTAssertLessThan(geometry.shoulderAt, geometry.totalLength)
+    }
+
+    @MainActor
+    func testRecordSettingsStoreSourceExclusionsAndPatterns() {
+        let store = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(store.snapshot.enablePasteboardListening)
+        XCTAssertTrue(store.snapshot.enableUrlPreview)
+        XCTAssertTrue(store.snapshot.enableSoundEffect)
+        XCTAssertTrue(store.snapshot.pastePrimaryTypeOnly)
+        XCTAssertEqual(store.snapshot.sourceExclusions, [])
+        XCTAssertEqual(store.snapshot.sourceExclusionPatterns, [])
+
+        store.addSourceExclusion("1Password")
+        store.addSourceExclusion("1Password")
+        store.addSourceExclusion("Bitwarden")
+        XCTAssertEqual(store.snapshot.sourceExclusions, ["1Password", "Bitwarden"])
+
+        store.removeSourceExclusion("1Password")
+        XCTAssertEqual(store.snapshot.sourceExclusions, ["Bitwarden"])
+
+        XCTAssertFalse(store.addSourceExclusionPattern("   "))
+        XCTAssertTrue(store.addSourceExclusionPattern("  bitw  "))
+        XCTAssertFalse(store.addSourceExclusionPattern("BITW"))
+        XCTAssertTrue(store.addSourceExclusionPattern("keepass"))
+        XCTAssertEqual(store.snapshot.sourceExclusionPatterns, ["bitw", "keepass"])
+
+        store.removeSourceExclusionPattern("bitw")
+        XCTAssertEqual(store.snapshot.sourceExclusionPatterns, ["keepass"])
+    }
+
+    func testMacAppSourceResolverCandidatesAndAppURLResolution() {
+        let merged = MacAppSourceResolver.mergedCandidates(
+            historySources: ["Safari", "1Password", "Notes"],
+            runningApps: ["Notes", "Terminal", "Bitwarden"],
+            exclusions: ["1Password", "Bitwarden"]
+        )
+        XCTAssertEqual(merged, ["Notes", "Safari", "Terminal"])
+
+        XCTAssertNil(MacAppSourceResolver.resolveAppSource(at: URL(fileURLWithPath: "/tmp/not-an-app.txt")))
+        XCTAssertEqual(
+            MacAppSourceResolver.resolveAppSource(at: URL(fileURLWithPath: "/Applications/FakeApp.app")),
+            "FakeApp"
+        )
+        let calculatorURL = URL(fileURLWithPath: "/System/Applications/Calculator.app")
+        if FileManager.default.fileExists(atPath: calculatorURL.path) {
+            XCTAssertEqual(
+                MacAppSourceResolver.resolveAppSource(at: calculatorURL, preferredLanguages: ["zh-Hans"]),
+                "计算器"
+            )
+            XCTAssertEqual(
+                MacAppSourceResolver.resolveAppSource(at: calculatorURL, preferredLanguages: ["en"]),
+                "Calculator"
+            )
+        }
+        XCTAssertEqual(MainWindowRoute.sourceControl.titleKey, "source_control_settings")
+        XCTAssertEqual(MainWindowRoute.sourceControl.sidebarRoot, .settings)
     }
 }

@@ -172,6 +172,24 @@ impl AppHost {
         Ok(self.settings.subscribe(listener))
     }
 
+    /// Returns distinct non-deleted source app names recorded on this device.
+    pub fn distinct_paste_sources(&self) -> Result<Vec<String>, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        Ok(paste_dao.get_distinct_sources()?)
+    }
+
+    /// Resolves a cached PNG icon path for `source` under this device's icon directory (or legacy
+    /// shared icon directory), if present on disk.
+    pub fn resolve_source_icon_path(&self, source: &str) -> Result<Option<String>, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        Ok(crosspaste_storage::paste::SourceIcon::find_cached_path(
+            paste_dao.user_data_path_provider(),
+            &self.app_instance_id,
+            source,
+        )
+        .map(|path| path.to_string_lossy().into_owned()))
+    }
+
     pub fn is_running(&self) -> bool {
         self.service_host
             .read()

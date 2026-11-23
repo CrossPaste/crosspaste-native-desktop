@@ -495,6 +495,7 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
             image_writer: super::system_image_writer(),
         },
     )));
+    let initial_change_count = pasteboard.change_count();
     let service = Arc::new(MacosPasteboardService::new(
         Arc::new(pasteboard.clone()),
         consumer,
@@ -502,12 +503,13 @@ async fn the_polling_service_records_a_change_on_a_named_pasteboard() {
         DesktopSourceExclusionService::new("[]", "[]"),
         PasteboardConfig {
             enable_pasteboard_listening: true,
-            enable_skip_pre_launch_pasteboard_content: false,
-            last_pasteboard_change_count: -1,
+            last_pasteboard_change_count: initial_change_count,
             paste_write_scope: PasteWriteScope::PrimaryCategory,
         },
     ));
     service.start();
+    // Wait for the initial poll (first_read = true) to complete after AppKit is already warm.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     write_from_another_process(name, &text("after start"));
 
     let mut texts = Vec::new();
