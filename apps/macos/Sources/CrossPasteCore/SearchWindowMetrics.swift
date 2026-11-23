@@ -55,31 +55,21 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         )
     }
 
-    /// Exact Kotlin `lightSideBarColors` / `darkSideBarColors` ARGB values from `PasteTypeColors.kt`.
+    /// Exact Kotlin `lightSideBarColors` / `darkSideBarColors` ARGB values sourced from the
+    /// shared Rust `ThemePalette` (`crosspaste-ui-core::theme`), preserving the neutral fallback
+    /// for `.unknown` cards.
     public static func headerBackgroundArgb(for kind: PasteKind, isDark: Bool) -> Int32 {
+        let sideBar = CrossPasteTheme.resolve(isDark: isDark).palette.pasteTypeSideBar
         let bits: UInt32
-        if isDark {
-            switch kind {
-            case .color: bits = 0xFFF9_656B
-            case .file: bits = 0xFFE3_B220
-            case .html: bits = 0xFF71_58C4
-            case .image: bits = 0xFF00_5F53
-            case .rtf: bits = 0xFFE3_6A6A
-            case .text: bits = 0xFF2C_5F9A
-            case .url: bits = 0xFF23_6952
-            case .unknown: bits = 0xFF4A_5568
-            }
-        } else {
-            switch kind {
-            case .color: bits = 0xFFFF_E1E3
-            case .file: bits = 0xFFFB_EF92
-            case .html: bits = 0xFFEF_D6FF
-            case .image: bits = 0xFF9F_DB91
-            case .rtf: bits = 0xFFFF_D6C9
-            case .text: bits = 0xFFB6_DCF4
-            case .url: bits = 0xFFB2_DAA8
-            case .unknown: bits = 0xFFE2_E8F0
-            }
+        switch kind {
+        case .color: bits = sideBar.color
+        case .file: bits = sideBar.file
+        case .html: bits = sideBar.html
+        case .image: bits = sideBar.image
+        case .rtf: bits = sideBar.rtf
+        case .text: bits = sideBar.text
+        case .url: bits = sideBar.url
+        case .unknown: bits = isDark ? 0xFF4A_5568 : 0xFFE2_E8F0
         }
         return Int32(bitPattern: bits)
     }
@@ -88,50 +78,24 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         ColorFormatting.swiftUIColor(fromArgb: headerBackgroundArgb(for: kind, isDark: isDark))
     }
 
-    /// Exact Kotlin `PasteTypeExt` `IconData` foreground/background ARGB colors for
-    /// `SideDefaultPasteTypeIcon.kt`.
+    /// Exact Kotlin `PasteTypeExt` `IconData` foreground/background ARGB colors sourced from the
+    /// shared Rust `ThemePalette` for `SideDefaultPasteTypeIcon.kt`.
     public static func defaultTypeIconColors(
         for kind: PasteKind,
         isDark: Bool
     ) -> (foregroundArgb: Int32, backgroundArgb: Int32) {
-        let fg: UInt32
-        let bg: UInt32
-        if isDark {
-            switch kind {
-            case .text, .unknown:
-                fg = 0xFF60_A5FA; bg = 0xFF1E_3A5F
-            case .image:
-                fg = 0xFFF8_7171; bg = 0xFF5C_1A1A
-            case .file:
-                fg = 0xFFA7_8BFA; bg = 0xFF3B_1F6E
-            case .url:
-                fg = 0xFF4A_DE80; bg = 0xFF14_412A
-            case .color:
-                fg = 0xFFFB_BF24; bg = 0xFF4A_3310
-            case .html:
-                fg = 0xFFFB_923C; bg = 0xFF4A_2A0A
-            case .rtf:
-                fg = 0xFF22_D3EE; bg = 0xFF16_4E63
-            }
-        } else {
-            switch kind {
-            case .text, .unknown:
-                fg = 0xFF1B_6EF3; bg = 0xFFE8_F0FE
-            case .image:
-                fg = 0xFFEF_4444; bg = 0xFFFE_E2E2
-            case .file:
-                fg = 0xFF7C_3AED; bg = 0xFFF3_E8FF
-            case .url:
-                fg = 0xFF1E_A446; bg = 0xFFE6_F4EA
-            case .color:
-                fg = 0xFFD9_7706; bg = 0xFFFE_F3C7
-            case .html:
-                fg = 0xFFE8_710A; bg = 0xFFFE_F0E1
-            case .rtf:
-                fg = 0xFF08_91B2; bg = 0xFFE0_F7FA
-            }
+        let icons = CrossPasteTheme.resolve(isDark: isDark).palette.pasteTypeIcons
+        let pair: IconColorPair
+        switch kind {
+        case .text, .unknown: pair = icons.text
+        case .image: pair = icons.image
+        case .file: pair = icons.file
+        case .url: pair = icons.url
+        case .color: pair = icons.color
+        case .html: pair = icons.html
+        case .rtf: pair = icons.rtf
         }
-        return (Int32(bitPattern: fg), Int32(bitPattern: bg))
+        return (Int32(bitPattern: pair.color), Int32(bitPattern: pair.bgColor))
     }
 
     /// Returns black or white for best readability against an ARGB background, matching Kotlin

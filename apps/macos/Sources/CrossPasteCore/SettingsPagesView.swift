@@ -242,7 +242,7 @@ struct SettingsRootView: View {
     @ObservedObject var router: MainWindowRouter
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var isLanguageHovered = false
+    @State private var languageRowAnchor: NSView?
 
     private var currentLanguageDisplayName: String {
         if let info = localeStore.supportedLocales.first(where: { $0.code == localeStore.snapshot.locale }) {
@@ -327,49 +327,116 @@ struct SettingsRootView: View {
     }
 
     /// 1:1 visual match with Kotlin `LanguageSettingItemView.kt`: a standard list row with
-    /// indigo icon badge, current language subtitle, and trailing chevron that opens the locale menu.
+    /// indigo icon badge, current language subtitle, and trailing chevron that opens a native
+    /// `NSMenu` anchored to the row.
     private var languageRow: some View {
-        Menu {
-            ForEach(localeStore.supportedLocales, id: \.code) { info in
-                Button {
-                    _ = try? localeStore.setLocale(info.code)
-                } label: {
-                    if info.code == localeStore.snapshot.locale {
-                        Label(info.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(info.displayName)
-                    }
-                }
+        SettingNavRow(
+            title: localeStore.t("language"),
+            subtitle: currentLanguageDisplayName,
+            icon: .language,
+            iconColor: theme.iconColors.indigo
+        ) {
+            LanguageMenuPresenter.present(
+                from: languageRowAnchor,
+                locales: localeStore.supportedLocales,
+                currentLocale: localeStore.snapshot.locale,
+                isRTL: localeStore.swiftUILayoutDirection == .rightToLeft
+            ) { code in
+                _ = try? localeStore.setLocale(code)
             }
-        } label: {
-            HStack(spacing: CrossPasteUISize.medium) {
-                SettingIconBadge(icon: .language, iconColor: theme.iconColors.indigo)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(localeStore.t("language"))
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(theme.onSurface)
-                        .lineLimit(1)
-                    Text(currentLanguageDisplayName)
-                        .font(.system(size: 12, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: CrossPasteUISize.tiny)
-
-                CrossPasteIconView(.chevronRight, size: 20)
-                    .foregroundStyle(theme.onSurfaceVariant)
-            }
-            .padding(.horizontal, CrossPasteUISize.medium)
-            .padding(.vertical, 12)
-            .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
-            .background(isLanguageHovered ? theme.onSurface.opacity(0.04) : Color.clear)
-            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .onHover { isLanguageHovered = $0 }
+        .background(
+            MenuAnchorRepresentable { view in
+                if languageRowAnchor !== view {
+                    languageRowAnchor = view
+                }
+            }
+        )
+    }
+}
+
+/// Captures the backing `NSView` for a SwiftUI row so native `NSMenu.popUp` can anchor to it.
+private struct MenuAnchorRepresentable: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
+        }
+    }
+}
+
+/// Builds and presents the native macOS locale selection `NSMenu` anchored to the Language row.
+@MainActor
+public enum LanguageMenuPresenter {
+    private final class MenuTarget: NSObject {
+        let onSelect: (String) -> Void
+
+        init(onSelect: @escaping (String) -> Void) {
+            self.onSelect = onSelect
+        }
+
+        @objc func handleSelect(_ sender: NSMenuItem) {
+            guard let code = sender.representedObject as? String else { return }
+            onSelect(code)
+        }
+    }
+
+    public static func buildMenu(
+        locales: [LocaleInfo],
+        currentLocale: String,
+        onSelect: @escaping (String) -> Void
+    ) -> (menu: NSMenu, target: AnyObject) {
+        let target = MenuTarget(onSelect: onSelect)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for info in locales {
+            let item = NSMenuItem(
+                title: info.displayName,
+                action: #selector(MenuTarget.handleSelect(_:)),
+                keyEquivalent: ""
+            )
+            item.target = target
+            item.representedObject = info.code
+            item.state = info.code == currentLocale ? .on : .off
+            menu.addItem(item)
+        }
+        return (menu, target)
+    }
+
+    public static func present(
+        from anchorView: NSView?,
+        locales: [LocaleInfo],
+        currentLocale: String,
+        isRTL: Bool,
+        onSelect: @escaping (String) -> Void
+    ) {
+        let (menu, target) = buildMenu(
+            locales: locales,
+            currentLocale: currentLocale,
+            onSelect: onSelect
+        )
+        let selectedItem = menu.items.first { $0.state == .on }
+        withExtendedLifetime(target) {
+            if let anchorView, anchorView.window != nil {
+                let menuWidth = max(menu.size.width, 160)
+                let x: CGFloat = isRTL
+                    ? CrossPasteUISize.medium
+                    : max(CrossPasteUISize.medium, anchorView.bounds.maxX - menuWidth - CrossPasteUISize.medium)
+                let y: CGFloat = anchorView.isFlipped ? anchorView.bounds.maxY : anchorView.bounds.minY
+                menu.popUp(positioning: selectedItem, at: NSPoint(x: x, y: y), in: anchorView)
+            } else {
+                menu.popUp(positioning: selectedItem, at: NSEvent.mouseLocation, in: nil)
+            }
+        }
     }
 }
 

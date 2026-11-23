@@ -43,4 +43,60 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertEqual(CrossPasteUISize.iconGlyphSize(isSmall: true), 16)
         XCTAssertEqual(CrossPasteUISize.iconBadgeCornerRadius(isSmall: true), 8)
     }
+
+    func testSearchWindowMetricsColorsDelegateToSharedThemePalette() {
+        for isDark in [false, true] {
+            let palette = CrossPasteTheme.resolve(isDark: isDark).palette
+            XCTAssertEqual(
+                UInt32(bitPattern: SearchWindowMetrics.headerBackgroundArgb(for: .text, isDark: isDark)),
+                palette.pasteTypeSideBar.text
+            )
+            XCTAssertEqual(
+                UInt32(bitPattern: SearchWindowMetrics.headerBackgroundArgb(for: .image, isDark: isDark)),
+                palette.pasteTypeSideBar.image
+            )
+            XCTAssertEqual(
+                UInt32(bitPattern: SearchWindowMetrics.headerBackgroundArgb(for: .file, isDark: isDark)),
+                palette.pasteTypeSideBar.file
+            )
+            XCTAssertEqual(
+                UInt32(bitPattern: SearchWindowMetrics.headerBackgroundArgb(for: .unknown, isDark: isDark)),
+                isDark ? 0xFF4A_5568 : 0xFFE2_E8F0
+            )
+
+            let textIcon = SearchWindowMetrics.defaultTypeIconColors(for: .text, isDark: isDark)
+            XCTAssertEqual(UInt32(bitPattern: textIcon.foregroundArgb), palette.pasteTypeIcons.text.color)
+            XCTAssertEqual(UInt32(bitPattern: textIcon.backgroundArgb), palette.pasteTypeIcons.text.bgColor)
+
+            let unknownIcon = SearchWindowMetrics.defaultTypeIconColors(for: .unknown, isDark: isDark)
+            XCTAssertEqual(UInt32(bitPattern: unknownIcon.foregroundArgb), palette.pasteTypeIcons.text.color)
+            XCTAssertEqual(UInt32(bitPattern: unknownIcon.backgroundArgb), palette.pasteTypeIcons.text.bgColor)
+        }
+    }
+
+    @MainActor
+    func testLanguageMenuPresenterMarksCurrentLocaleAndInvokesSelection() {
+        let locales = CrossPasteFFI.supportedLocales()
+        var selectedCode: String?
+        let (menu, target) = LanguageMenuPresenter.buildMenu(
+            locales: locales,
+            currentLocale: "zh"
+        ) { code in
+            selectedCode = code
+        }
+
+        XCTAssertEqual(menu.items.count, locales.count)
+        let checked = menu.items.filter { $0.state == .on }
+        XCTAssertEqual(checked.count, 1)
+        XCTAssertEqual(checked.first?.representedObject as? String, "zh")
+
+        let englishIndex = menu.items.firstIndex { ($0.representedObject as? String) == "en" }
+        XCTAssertNotNil(englishIndex)
+        withExtendedLifetime(target) {
+            if let englishIndex {
+                menu.performActionForItem(at: englishIndex)
+            }
+        }
+        XCTAssertEqual(selectedCode, "en")
+    }
 }
