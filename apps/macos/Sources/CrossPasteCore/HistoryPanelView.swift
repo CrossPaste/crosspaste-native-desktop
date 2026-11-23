@@ -469,6 +469,7 @@ public struct HistoryPanelView: View {
             }
         }
         .coordinateSpace(name: "SearchWindowSpace")
+        .environment(\.crossPasteFontFamily, store.uiFontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
@@ -847,7 +848,7 @@ public struct HistoryPanelView: View {
                 .fill(dotColor)
                 .frame(width: 8, height: 8)
             Text(tag.name)
-                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .crossPasteFont(size: 12, weight: isSelected ? .semibold : .regular)
                 .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
                 .lineLimit(1)
         }

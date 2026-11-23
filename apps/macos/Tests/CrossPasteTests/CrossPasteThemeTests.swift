@@ -129,4 +129,119 @@ final class CrossPasteThemeTests: XCTestCase {
         )
         XCTAssertEqual(rtlUnflipped, NSPoint(x: 8, y: 0))
     }
+
+    func testFontURIRoundTripMatchesKotlinSystemScheme() {
+        XCTAssertEqual(CrossPasteFontResolver.systemFontURI(forFamily: "Helvetica Neue"), "system:Helvetica%20Neue")
+        XCTAssertEqual(CrossPasteFontResolver.systemFontURI(forFamily: ""), "")
+
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: ""))
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "system:Helvetica%20Neue"), "Helvetica Neue")
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "system:PingFang%20SC"), "PingFang SC")
+        XCTAssertEqual(CrossPasteFontResolver.familyName(fromURI: "Menlo"), "Menlo")
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: "file:///tmp/custom.ttf"))
+        XCTAssertNil(CrossPasteFontResolver.familyName(fromURI: "resource:fonts/app.ttf"))
+
+        XCTAssertEqual(CrossPasteFontResolver.displayName(forURI: ""), "Default")
+        XCTAssertEqual(CrossPasteFontResolver.displayName(forURI: "system:Helvetica%20Neue"), "Helvetica Neue")
+    }
+
+    func testSelectableFontsStartsWithDefaultAndExcludesPrivateFonts() {
+        let fonts = CrossPasteFontResolver.selectableFonts()
+        XCTAssertGreaterThan(fonts.count, 1)
+        XCTAssertEqual(fonts.first, .systemDefault)
+        XCTAssertTrue(fonts.dropFirst().allSatisfy { !($0.familyName?.hasPrefix(".") ?? true) })
+
+        let resolved = CrossPasteFontResolver.resolveOption(
+            forURI: "system:helvetica%20neue",
+            availableFonts: fonts
+        )
+        if fonts.contains(where: { $0.familyName == "Helvetica Neue" }) {
+            XCTAssertEqual(resolved.familyName, "Helvetica Neue")
+        }
+
+        let unknown = CrossPasteFontResolver.resolveOption(
+            forURI: "system:NonExistentCrossPasteFontXYZ",
+            availableFonts: fonts
+        )
+        XCTAssertEqual(unknown, .systemDefault)
+    }
+
+    func testResolveThemePropagatesFontFamily() {
+        let withFont = CrossPasteTheme.resolve(
+            themeMode: .dark,
+            systemColorScheme: .light,
+            fontURI: "system:Helvetica%20Neue"
+        )
+        XCTAssertTrue(withFont.isDark)
+        XCTAssertEqual(withFont.fontFamily, "Helvetica Neue")
+
+        let defaultFont = CrossPasteTheme.resolve(
+            themeMode: .light,
+            systemColorScheme: .dark,
+            fontURI: ""
+        )
+        XCTAssertFalse(defaultFont.isDark)
+        XCTAssertNil(defaultFont.fontFamily)
+    }
+
+    @MainActor
+    func testFontMenuPresenterMarksCurrentFontAndInvokesSelection() {
+        _ = NSApplication.shared
+        let options = [
+            CrossPasteFontOption.systemDefault,
+            CrossPasteFontOption(
+                id: "system:Helvetica%20Neue",
+                uri: "system:Helvetica%20Neue",
+                name: "Helvetica Neue",
+                familyName: "Helvetica Neue"
+            ),
+            CrossPasteFontOption(
+                id: "system:Menlo",
+                uri: "system:Menlo",
+                name: "Menlo",
+                familyName: "Menlo"
+            ),
+        ]
+
+        var selectedURI: String?
+        let (menu, target) = FontMenuPresenter.buildMenu(
+            fonts: options,
+            currentFontURI: "system:Helvetica%20Neue"
+        ) { uri in
+            selectedURI = uri
+        }
+
+        XCTAssertEqual(menu.items.count, options.count)
+        let checked = menu.items.filter { $0.state == .on }
+        XCTAssertEqual(checked.count, 1)
+        XCTAssertEqual(checked.first?.representedObject as? String, "system:Helvetica%20Neue")
+        XCTAssertNotNil(menu.items[1].attributedTitle)
+
+        withExtendedLifetime(target) {
+            menu.performActionForItem(at: 2)
+        }
+        XCTAssertEqual(selectedURI, "system:Menlo")
+    }
+
+    @MainActor
+    func testSettingsStoreUpdatesFontAndPastePanelSettings() {
+        let store = SettingsStore(allowOfflineMutations: true)
+        XCTAssertEqual(store.snapshot.font, "")
+        XCTAssertFalse(store.snapshot.showPastePanelButton)
+        XCTAssertEqual(store.snapshot.pastePanelButtonSize, .normal)
+
+        XCTAssertTrue(
+            store.update(
+                SettingsPatch(
+                    font: "system:Helvetica%20Neue",
+                    showPastePanelButton: true,
+                    pastePanelButtonSize: .small
+                )
+            )
+        )
+
+        XCTAssertEqual(store.snapshot.font, "system:Helvetica%20Neue")
+        XCTAssertTrue(store.snapshot.showPastePanelButton)
+        XCTAssertEqual(store.snapshot.pastePanelButtonSize, .small)
+    }
 }

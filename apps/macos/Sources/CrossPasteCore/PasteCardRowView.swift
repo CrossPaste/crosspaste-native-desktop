@@ -652,13 +652,13 @@ public struct PasteCardRowView: View {
                     .frame(height: 18)
                 } else if forDragSnapshot {
                     Text(displayTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .crossPasteFont(size: 14, weight: .semibold)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
-                        .font(.system(size: 14, weight: .semibold))
+                        .crossPasteFont(size: 14, weight: .semibold)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -674,7 +674,7 @@ public struct PasteCardRowView: View {
 
                 if !relativeTime.isEmpty {
                     Text(relativeTime)
-                        .font(.system(size: 11, weight: .light))
+                        .crossPasteFont(size: 11, weight: .light)
                         .foregroundStyle(fg.opacity(0.85))
                         .lineLimit(1)
                         .allowsHitTesting(false)
@@ -808,7 +808,7 @@ public struct PasteCardRowView: View {
     private var textContent: some View {
         ZStack(alignment: .bottom) {
             Text(card.preview.isEmpty ? "Empty" : card.preview)
-                .font(.system(size: 13))
+                .crossPasteFont(size: 13)
                 .foregroundStyle(.primary)
                 .lineLimit(9)
                 .multilineTextAlignment(.leading)
@@ -844,7 +844,7 @@ public struct PasteCardRowView: View {
                         .padding(12)
                 } else {
                     Text(card.preview.isEmpty ? "Empty" : card.preview)
-                        .font(.system(size: 13))
+                        .crossPasteFont(size: 13)
                         .foregroundStyle(fallbackFg)
                         .lineLimit(9)
                         .multilineTextAlignment(.leading)
