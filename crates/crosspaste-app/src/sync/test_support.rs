@@ -178,6 +178,7 @@ impl Device {
             sync_manager: manager,
             control_challenge_store: Default::default(),
             enable_remote_show_pairing_code: true,
+            config_manager: None,
             acceptance_window: Arc::new(
                 crate::pairing::acceptance_window::PairingAcceptanceWindow::with_defaults(
                     crate::pairing::system_clock(),

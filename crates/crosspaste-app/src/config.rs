@@ -388,32 +388,35 @@ impl ConfigStore for JsonConfigStore {
         for (key, value) in updates {
             map.insert((*key).to_owned(), value.to_json_value());
         }
+        let decoded: AppConfig = serde_json::from_value(serde_json::Value::Object(map.clone()))
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "failed to decode updated app config {}: {e}",
+                        self.persist.path().display()
+                    ),
+                )
+            })?;
         self.persist.save(&map)?;
-        serde_json::from_value(serde_json::Value::Object(map)).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "failed to decode updated app config {}: {e}",
-                    self.persist.path().display()
-                ),
-            )
-        })
+        Ok(decoded)
     }
 }
 
 /// Observable in-process configuration manager (mirroring Kotlin `DesktopConfigManager`).
 ///
-/// Serializes updates against the backing [`ConfigStore`] and publishes coalesced [`AppConfig`]
-/// snapshots via a Tokio `watch` channel so services and UI layers stay in sync.
+/// Serializes updates against the backing [`ConfigStore`], assigns one monotonic revision per
+/// committed update, and publishes coalesced `(revision, AppConfig)` snapshots via a Tokio
+/// `watch` channel so services and UI layers stay in sync.
 pub struct ConfigManager {
     store: Arc<dyn ConfigStore>,
     update_lock: Mutex<()>,
-    tx: watch::Sender<AppConfig>,
+    tx: watch::Sender<(u64, AppConfig)>,
 }
 
 impl ConfigManager {
     pub fn new(store: Arc<dyn ConfigStore>, initial: AppConfig) -> Self {
-        let (tx, _) = watch::channel(initial);
+        let (tx, _) = watch::channel((1, initial));
         Self {
             store,
             update_lock: Mutex::new(()),
@@ -426,24 +429,37 @@ impl ConfigManager {
     }
 
     pub fn current(&self) -> AppConfig {
+        self.tx.borrow().1.clone()
+    }
+
+    pub fn current_with_revision(&self) -> (u64, AppConfig) {
         self.tx.borrow().clone()
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<AppConfig> {
+    pub fn subscribe(&self) -> watch::Receiver<(u64, AppConfig)> {
         self.tx.subscribe()
     }
 
     pub fn update_fields(&self, updates: &[(&str, ConfigValue)]) -> io::Result<AppConfig> {
+        self.update_fields_with_revision(updates)
+            .map(|(_, cfg)| cfg)
+    }
+
+    pub fn update_fields_with_revision(
+        &self,
+        updates: &[(&str, ConfigValue)],
+    ) -> io::Result<(u64, AppConfig)> {
         let _guard = self
             .update_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if updates.is_empty() {
-            return Ok(self.current());
+            return Ok(self.current_with_revision());
         }
         let updated = self.store.update_fields(updates)?;
-        self.tx.send_replace(updated.clone());
-        Ok(updated)
+        let next_rev = self.tx.borrow().0.saturating_add(1);
+        self.tx.send_replace((next_rev, updated.clone()));
+        Ok((next_rev, updated))
     }
 }
 
@@ -644,7 +660,8 @@ mod tests {
         assert!(updated.is_dark_theme);
         assert_eq!(updated.search_window_height, 380);
         assert_eq!(updated.paste_panel_button_size, "small");
-        assert_eq!(*rx.borrow(), updated);
+        assert_eq!(rx.borrow().0, 2);
+        assert_eq!(rx.borrow().1, updated);
 
         let raw: serde_json::Value = persist.read().unwrap().unwrap();
         assert_eq!(raw["unknownLegacyFlag"], true);
@@ -682,5 +699,19 @@ mod tests {
             .unwrap();
         assert!(!updated.show_dock_icon);
         assert!(!manager.current().show_dock_icon);
+    }
+
+    #[test]
+    fn json_config_store_rejects_invalid_value_without_modifying_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        store
+            .update_fields(&[("port", ConfigValue::Int(13130))])
+            .unwrap();
+        assert_eq!(store.load().unwrap().port, 13130);
+
+        let err = store.update_fields(&[("port", ConfigValue::String("not-a-number".into()))]);
+        assert!(err.is_err());
+        assert_eq!(store.load().unwrap().port, 13130);
     }
 }

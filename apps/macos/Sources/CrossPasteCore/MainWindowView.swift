@@ -164,6 +164,7 @@ public struct MainWindowView: View {
 
             routeContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .disabled(!settingsStore.isAttached && !settingsStore.allowOfflineMutations)
         }
     }
 

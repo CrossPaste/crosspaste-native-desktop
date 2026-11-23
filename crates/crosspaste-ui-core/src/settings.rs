@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::DesktopAppStartUpService;
 use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
@@ -195,7 +195,6 @@ pub struct SettingsService {
     app_version: String,
     apply_launch_at_login: bool,
     runtime: Handle,
-    revision: Arc<AtomicU64>,
 }
 
 impl SettingsService {
@@ -212,7 +211,6 @@ impl SettingsService {
             app_version: app_version.into(),
             apply_launch_at_login,
             runtime,
-            revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -221,8 +219,8 @@ impl SettingsService {
     }
 
     pub fn current_snapshot(&self) -> SettingsSnapshot {
-        let cfg = self.config_manager.current();
-        self.build_snapshot(&cfg, self.revision.load(Ordering::SeqCst))
+        let (rev, cfg) = self.config_manager.current_with_revision();
+        self.build_snapshot(&cfg, rev)
     }
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
@@ -385,9 +383,9 @@ impl SettingsService {
             return Ok(self.current_snapshot());
         }
 
-        let updated = self
+        let (rev, updated) = self
             .config_manager
-            .update_fields(&updates)
+            .update_fields_with_revision(&updates)
             .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
 
         if let Some(enabled) = patch.enable_auto_start_up
@@ -401,19 +399,18 @@ impl SettingsService {
             }
         }
 
-        let rev = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(self.build_snapshot(&updated, rev))
     }
 
     pub fn subscribe(&self, listener: Arc<dyn SettingsListener>) -> SettingsSubscriptionHandle {
         let mut rx = self.config_manager.subscribe();
-        let initial = self.current_snapshot();
+        let (initial_rev, initial_cfg) = rx.borrow_and_update().clone();
+        let initial = self.build_snapshot(&initial_cfg, initial_rev);
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_for_task = cancelled.clone();
         let effective_storage_path = self.effective_storage_path.clone();
         let app_version = self.app_version.clone();
-        let revision = self.revision.clone();
 
         self.runtime.spawn(async move {
             if !cancelled_for_task.load(Ordering::SeqCst) {
@@ -425,8 +422,7 @@ impl SettingsService {
                         if changed.is_err() || cancelled_for_task.load(Ordering::SeqCst) {
                             break;
                         }
-                        let cfg = rx.borrow_and_update().clone();
-                        let rev = revision.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (rev, cfg) = rx.borrow_and_update().clone();
                         let snap = snapshot_from_config(
                             &cfg,
                             rev,

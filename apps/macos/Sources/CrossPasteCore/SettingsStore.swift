@@ -46,7 +46,12 @@ final class SettingsListenerBridge: SettingsListener, @unchecked Sendable {
 @MainActor
 public final class SettingsStore: ObservableObject {
     @Published public private(set) var snapshot: SettingsSnapshot
+    @Published public private(set) var isAttached: Bool = false
     @Published public var lastErrorMessage: String?
+
+    /// Only unit tests and SwiftUI previews should allow in-memory mutations while detached from a
+    /// live Rust host; in production, writes require an attached host so edits are never silently lost.
+    public let allowOfflineMutations: Bool
 
     /// Invoked on the main actor whenever a new settings snapshot arrives.
     public var onSettingsChanged: ((SettingsSnapshot) -> Void)?
@@ -54,9 +59,14 @@ public final class SettingsStore: ObservableObject {
     private var host: AppHostProtocol?
     private var subscription: SettingsSubscriptionHandle?
     private var listenerBridge: SettingsListenerBridge?
+    private var appliedHostRevision: UInt64 = 0
 
-    public init(initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot()) {
+    public init(
+        initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
+        allowOfflineMutations: Bool = false
+    ) {
         self.snapshot = initialSnapshot
+        self.allowOfflineMutations = allowOfflineMutations
     }
 
     public nonisolated static func defaultSnapshot() -> SettingsSnapshot {
@@ -113,12 +123,15 @@ public final class SettingsStore: ObservableObject {
     public func attach(host: AppHostProtocol) {
         detach()
         self.host = host
+        self.isAttached = true
+        self.appliedHostRevision = 0
+        self.lastErrorMessage = nil
         if let initial = try? host.currentSettings() {
-            applySnapshot(initial)
+            applySnapshot(initial, enforceMonotonicRevision: true)
         }
 
         let bridge = SettingsListenerBridge { [weak self] next in
-            self?.applySnapshot(next)
+            self?.applySnapshot(next, enforceMonotonicRevision: true)
         }
         self.listenerBridge = bridge
         do {
@@ -134,19 +147,25 @@ public final class SettingsStore: ObservableObject {
         subscription?.cancel()
         subscription = nil
         host = nil
+        isAttached = false
+        appliedHostRevision = 0
     }
 
     /// Applies a partial settings update through Rust's `ConfigStore` abstraction.
     @discardableResult
     public func update(_ patch: SettingsPatch) -> Bool {
         guard let host else {
-            applyOfflinePatch(patch)
-            return true
+            if allowOfflineMutations {
+                applyOfflinePatch(patch)
+                return true
+            }
+            lastErrorMessage = "CrossPaste is still starting…"
+            return false
         }
         do {
             let next = try host.updateSettings(patch: patch)
             lastErrorMessage = nil
-            applySnapshot(next)
+            applySnapshot(next, enforceMonotonicRevision: true)
             return true
         } catch let error as CrossPasteError {
             lastErrorMessage = AppLifecycleController.describe(error)
@@ -169,7 +188,13 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
-    private func applySnapshot(_ next: SettingsSnapshot) {
+    private func applySnapshot(_ next: SettingsSnapshot, enforceMonotonicRevision: Bool = false) {
+        if enforceMonotonicRevision {
+            if next.revision < appliedHostRevision {
+                return
+            }
+            appliedHostRevision = next.revision
+        }
         let changed = next != snapshot
         snapshot = next
         Self.applyAppearance(for: next.themeMode)

@@ -211,11 +211,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     /// Appearance -> Search Window Height slider (1:1 with Kotlin `showSearchWindowPreview`).
     public func showHeightPreview(height: CGFloat) {
         let clamped = SearchWindowMetrics.clampHeight(height)
-        store.updateSearchWindowHeight(clamped)
+        isShowingHeightPreview = true
         if let host = lifecycle.activeHost, !panel.isVisible {
             store.activateSubscription(host: host)
         }
-        isShowingHeightPreview = true
+        // Apply preview height AFTER `activateSubscription` so the subscription's initial read
+        // of the persisted height never overwrites the dragged preview height.
+        store.updateSearchWindowHeight(clamped)
         rebuildContentView()
         positionPanelAtBottomOfActiveScreen(height: clamped)
         panel.orderFrontRegardless()
@@ -232,9 +234,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     }
 
     public func updateConfiguredHeight(_ height: CGFloat) {
+        guard !isShowingHeightPreview else { return }
         let clamped = SearchWindowMetrics.clampHeight(height)
         store.updateSearchWindowHeight(clamped)
-        if panel.isVisible && !isShowingHeightPreview {
+        if panel.isVisible {
             positionPanelAtBottomOfActiveScreen(height: clamped)
         }
     }

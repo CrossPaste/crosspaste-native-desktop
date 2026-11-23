@@ -116,7 +116,6 @@ pub struct AppModule {
     paste_server: PasteServer,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
-    enable_pasteboard_listening: bool,
     pid_file: DesktopPidFileService,
 }
 
@@ -194,7 +193,6 @@ impl AppModule {
                 ),
             )
         });
-        let enable_pasteboard_listening = config.enable_pasteboard_listening;
 
         // App module. Kotlin's `EndpointInfoFactory` reads the port from the lazily created
         // paste server; here the server publishes it on this channel once it listens.
@@ -234,9 +232,11 @@ impl AppModule {
         let pairing_v3_client_api = Arc::new(PairingV3ClientApi::new(paste_client.clone()));
         let sync_client_api = Arc::new(SyncClientApi::new(paste_client.clone()));
         let pull_client_api =
-            PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
+            PullClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync)
+                .with_config_manager(config_manager.clone());
         let push_client_api =
-            PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync);
+            PushClientApi::new(paste_client.clone(), bootstrap.config.enable_encrypt_sync)
+                .with_config_manager(config_manager.clone());
         let telnet_helper = Arc::new(TelnetHelper::new(
             network_interface_service.clone(),
             paste_client.clone(),
@@ -255,6 +255,7 @@ impl AppModule {
             paste_sync = paste_sync.with_pasteboard(pasteboard.clone());
         }
         let paste_sync = Arc::new(paste_sync);
+        paste_sync.attach_config_manager(&config_manager);
         paste_release_service.attach_paste_sync(&paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
@@ -285,6 +286,7 @@ impl AppModule {
         paste_sync.attach_sync_manager(&sync_manager);
         if let Some(pasteboard) = &pasteboard_service {
             pasteboard.attach_sync_manager(&sync_manager);
+            pasteboard.attach_config_manager(&config_manager);
         }
         let file_push_service =
             FilePushService::new(push_client_api, user_data_path_provider.clone());
@@ -299,13 +301,15 @@ impl AppModule {
             paste_pull_service = paste_pull_service.with_pasteboard(pasteboard.clone());
         }
         let paste_pull_service = Arc::new(paste_pull_service);
+        paste_pull_service.attach_config_manager(&config_manager);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
             sync_manager.clone(),
             paste_pull_service.clone(),
             bootstrap.config.enable_auto_paste_pull,
-        );
+        )
+        .with_config_manager(config_manager.clone());
 
         // Network module: pairing v3. Kotlin `PairingCapabilityFlag`: one immutable
         // snapshot for the process, derived from the advertised pairing version.
@@ -325,12 +329,15 @@ impl AppModule {
         ));
 
         // Network module: server
-        let pull_routing = Arc::new(PullRouting::new(
-            app_info.app_instance_id.clone(),
-            paste_dao.clone(),
-            sync_manager.clone(),
-            bootstrap.config.paste_sync.clone(),
-        ));
+        let pull_routing = Arc::new(
+            PullRouting::new(
+                app_info.app_instance_id.clone(),
+                paste_dao.clone(),
+                sync_manager.clone(),
+                bootstrap.config.paste_sync.clone(),
+            )
+            .with_config_manager(config_manager.clone()),
+        );
         let mut push_sessions = PushSessionManager::new(
             paste_dao.clone(),
             user_data_path_provider,
@@ -360,6 +367,7 @@ impl AppModule {
             sync_manager: sync_manager.clone(),
             control_challenge_store: ControlChallengeStore::default(),
             enable_remote_show_pairing_code: bootstrap.config.enable_remote_show_pairing_code,
+            config_manager: Some(config_manager.clone()),
             acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
         });
         let paste_server = PasteServer::new(
@@ -398,7 +406,6 @@ impl AppModule {
             push_sweep: None,
             paste_server,
             pasteboard_service,
-            enable_pasteboard_listening,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
@@ -558,10 +565,10 @@ impl AppModule {
     /// capture, and the PID file remain active. In [`LaunchMode::Headless`], a bind failure
     /// aborts startup with an error.
     pub async fn start_with_mode(&mut self, mode: LaunchMode) -> io::Result<SyncStartupState> {
-        // Kotlin starts the pasteboard service first, when listening is enabled.
-        if self.enable_pasteboard_listening
-            && let Some(pasteboard_service) = &self.pasteboard_service
-        {
+        // Always start the pasteboard service loop so toggling `enablePasteboardListening` at
+        // runtime takes effect immediately without restarting; when disabled, polling tracks the
+        // change count without capturing or writing remote pastes.
+        if let Some(pasteboard_service) = &self.pasteboard_service {
             pasteboard_service.start();
         }
         if self.push_sweep.is_none() {

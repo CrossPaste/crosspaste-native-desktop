@@ -339,7 +339,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot {
         MainActor.assumeIsolated {
-            let store = SettingsStore()
+            let store = SettingsStore(allowOfflineMutations: true)
             store.update(patch)
             return store.snapshot
         }
@@ -4719,7 +4719,7 @@ final class CrossPasteTests: XCTestCase {
 
     @MainActor
     func testSettingsStoreUpdatesFieldsAndClampsSearchWindowHeight() {
-        let store = SettingsStore()
+        let store = SettingsStore(allowOfflineMutations: true)
         XCTAssertEqual(store.snapshot.themeMode, .system)
         XCTAssertTrue(store.snapshot.showDockIcon)
 
@@ -4733,5 +4733,36 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(store.snapshot.searchWindowHeight, UInt32(SearchWindowMetrics.maxHeight))
         XCTAssertFalse(store.snapshot.showDockIcon)
         XCTAssertEqual(store.snapshot.pastePanelButtonSize, .small)
+    }
+
+    @MainActor
+    func testSettingsStoreRejectsDetachedUpdatesByDefault() {
+        let store = SettingsStore()
+        XCTAssertFalse(store.isAttached)
+        XCTAssertFalse(store.update(SettingsPatch(themeMode: .dark)))
+        XCTAssertEqual(store.snapshot.themeMode, .system)
+        XCTAssertNotNil(store.lastErrorMessage)
+    }
+
+    @MainActor
+    func testFirstHeightPreviewUsesRequestedHeightInsteadOfPersistedHeight() {
+        let fakeHost = FakeAppHost()
+        let lifecycle = AppLifecycleController(hostFactory: { fakeHost })
+        let started = expectation(description: "host started")
+        lifecycle.start { _ in started.fulfill() }
+        wait(for: [started], timeout: 2.0)
+
+        let historyStore = HistoryStore()
+        let controller = FloatingPanelController(store: historyStore, lifecycle: lifecycle)
+
+        controller.showHeightPreview(height: 400)
+        XCTAssertEqual(historyStore.searchWindowHeight, 400)
+
+        // Persisted height updates arriving during preview must not override the dragged preview height.
+        controller.updateConfiguredHeight(332)
+        XCTAssertEqual(historyStore.searchWindowHeight, 400)
+
+        controller.hideHeightPreview(restoringHeight: 332)
+        XCTAssertEqual(historyStore.searchWindowHeight, 332)
     }
 }

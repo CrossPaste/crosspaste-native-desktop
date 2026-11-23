@@ -67,6 +67,7 @@ pub struct MacosPasteboardService {
     source_exclusion: DesktopSourceExclusionService,
     config: PasteboardConfig,
     change_count: AtomicI64,
+    was_listening: std::sync::atomic::AtomicBool,
     /// Serializes clipboard writes against `poll_pasteboard`'s change-count/ownership check so a
     /// poll can never observe a new `changeCount` from `write()` before `owner_change_count` is
     /// recorded (especially when `local_only == false`). Intentionally serializes writes behind
@@ -80,6 +81,7 @@ pub struct MacosPasteboardService {
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
     sync_manager: OnceLock<Weak<SyncManager>>,
+    config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     /// When set, locally captured source applications have their icon cached under
     /// `icons/<local_app_instance_id>/<source>.png` (Kotlin `saveImagePathByApp`).
     local_icon_cache: Option<(String, Arc<UserDataPathProvider>)>,
@@ -163,12 +165,14 @@ impl MacosPasteboardService {
             producer,
             source_exclusion,
             change_count: AtomicI64::new(config.last_pasteboard_change_count),
+            was_listening: std::sync::atomic::AtomicBool::new(config.enable_pasteboard_listening),
             config,
             write_lock: tokio::sync::Mutex::new(()),
             owner_change_count: Mutex::new(None),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
             sync_manager: OnceLock::new(),
+            config_manager: OnceLock::new(),
             local_icon_cache: None,
             icon_save_queue: Arc::new(Mutex::new(IconSaveQueue::default())),
             icon_save_notify: Notify::new(),
@@ -180,6 +184,26 @@ impl MacosPasteboardService {
 
     pub fn attach_sync_manager(&self, manager: &Arc<SyncManager>) {
         let _ = self.sync_manager.set(Arc::downgrade(manager));
+    }
+
+    pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
+        let _ = self.config_manager.set(manager.clone());
+    }
+
+    fn is_listening(&self) -> bool {
+        self.config_manager
+            .get()
+            .map_or(self.config.enable_pasteboard_listening, |m| {
+                m.current().enable_pasteboard_listening
+            })
+    }
+
+    fn default_write_scope(&self) -> PasteWriteScope {
+        self.config_manager
+            .get()
+            .map_or(self.config.paste_write_scope, |m| {
+                PasteWriteScope::from_paste_primary_type_only(m.current().paste_primary_type_only)
+            })
     }
 
     pub fn with_local_icon_cache(
@@ -266,7 +290,7 @@ impl MacosPasteboardService {
     ) -> bool {
         let producer = self.producer.clone();
         let paste = paste.clone();
-        let scope = scope.unwrap_or(self.config.paste_write_scope);
+        let scope = scope.unwrap_or_else(|| self.default_write_scope());
         let write = match tokio::task::spawn_blocking(move || {
             producer.produce_paste(&paste, local_only, scope)
         })
@@ -304,7 +328,7 @@ impl MacosPasteboardService {
     /// task. Conflated: if another remote paste arrives before the previous one is picked up,
     /// only the newest one is written (matching Kotlin `Channel.CONFLATED`).
     pub fn enqueue_remote_paste(&self, paste: PasteData) {
-        if !self.config.enable_pasteboard_listening {
+        if !self.is_listening() {
             return;
         }
         *self.remote_write_slot.lock().unwrap() = Some(paste);
@@ -316,7 +340,7 @@ impl MacosPasteboardService {
             let next = { self.remote_write_slot.lock().unwrap().take() };
             match next {
                 Some(paste) => {
-                    if self.config.enable_pasteboard_listening {
+                    if self.is_listening() {
                         // Run each write in its own task so a panic in an AppKit/platform call is
                         // logged and does not kill the remote writer loop.
                         let service = self.clone();
@@ -352,6 +376,12 @@ impl MacosPasteboardService {
 
     /// One poll of the change count. Returns the capture it started, if any.
     async fn poll_pasteboard(&self, first_read: bool) -> Option<JoinHandle<()>> {
+        if !self.is_listening() {
+            self.was_listening.store(false, Ordering::Relaxed);
+            return None;
+        }
+        let resumed_from_pause = !self.was_listening.swap(true, Ordering::Relaxed);
+
         let (change, first_change, is_own_write) = {
             let _guard = self.write_lock.lock().await;
             let known = self.change_count.load(Ordering::Relaxed);
@@ -382,7 +412,10 @@ impl MacosPasteboardService {
         if change.remote == RemoteSource::UniversalClipboard {
             debug!("Universal Clipboard content");
         }
-        if first_change && self.config.enable_skip_pre_launch_pasteboard_content {
+        if resumed_from_pause {
+            debug!("Synced change count after resuming pasteboard listening");
+            None
+        } else if first_change && self.config.enable_skip_pre_launch_pasteboard_content {
             debug!("Ignoring prior pasteboard");
             None
         } else if is_own_write || change.from_crosspaste {
@@ -1157,6 +1190,7 @@ mod tests {
                 sync_manager: peer.sync_manager(),
                 control_challenge_store: Default::default(),
                 enable_remote_show_pairing_code: true,
+                config_manager: None,
                 acceptance_window: Arc::new(
                     crate::pairing::acceptance_window::PairingAcceptanceWindow::with_defaults(
                         crate::pairing::system_clock(),

@@ -374,48 +374,6 @@ struct AppearanceSettingsView: View {
                     .frame(minHeight: 44)
                 }
 
-                SettingSectionHeader(title: localeStore.t("paste_panel"), topPadding: 12)
-
-                SettingSectionCard {
-                    SettingSwitchRow(
-                        title: localeStore.t("show_paste_panel_button"),
-                        subtitle: localeStore.t("show_paste_panel_button_description"),
-                        icon: .smartButton,
-                        iconColor: Color(nsColor: .systemIndigo),
-                        isOn: settingsStore.snapshot.showPastePanelButton
-                    ) { shown in
-                        settingsStore.update(SettingsPatch(showPastePanelButton: shown))
-                    }
-                    SettingRowDivider()
-                    HStack(spacing: 12) {
-                        SettingIconBadge(icon: .photoSizeSelectSmall, color: Color(nsColor: .systemOrange))
-                        Text(localeStore.t("paste_panel_button_size"))
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 8)
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { settingsStore.snapshot.pastePanelButtonSize },
-                                set: { size in
-                                    settingsStore.update(SettingsPatch(pastePanelButtonSize: size))
-                                }
-                            )
-                        ) {
-                            Text(localeStore.t("paste_panel_button_size_normal"))
-                                .tag(PastePanelButtonSize.normal)
-                            Text(localeStore.t("paste_panel_button_size_small"))
-                                .tag(PastePanelButtonSize.small)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 150)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                }
-
                 SettingSectionHeader(title: localeStore.t("dock"), topPadding: 12)
 
                 SettingSectionCard {
@@ -525,42 +483,6 @@ struct PasteboardSettingsView: View {
                     ) { v in
                         settingsStore.update(SettingsPatch(pastePrimaryTypeOnly: v))
                     }
-                    SettingRowDivider(leadingInset: 12)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_url_preview"),
-                        isOn: s.enableUrlPreview
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableUrlPreview: v))
-                    }
-                    SettingRowDivider(leadingInset: 12)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_sound_effect"),
-                        isOn: s.enableSoundEffect
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSoundEffect: v))
-                    }
-                }
-
-                SettingSectionCard {
-                    SettingNumberRow(
-                        title: localeStore.t("max_non_file_paste_size"),
-                        value: Int(s.maxNonFilePasteSizeMib),
-                        range: 1...512,
-                        step: 1,
-                        unitSuffix: " MB"
-                    ) { v in
-                        settingsStore.update(SettingsPatch(maxNonFilePasteSizeMib: Int64(v)))
-                    }
-                    SettingRowDivider(leadingInset: 12)
-                    SettingNumberRow(
-                        title: localeStore.t("max_backup_file_size"),
-                        value: Int(s.maxBackupFileSizeMib),
-                        range: 1...2048,
-                        step: 4,
-                        unitSuffix: " MB"
-                    ) { v in
-                        settingsStore.update(SettingsPatch(maxBackupFileSizeMib: Int64(v)))
-                    }
                 }
             }
             .padding(.horizontal, 16)
@@ -580,13 +502,6 @@ struct NetworkSettingsView: View {
         ScrollView(.vertical) {
             VStack(spacing: 8) {
                 SettingSectionCard {
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_discovery"),
-                        isOn: s.enableDiscovery
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableDiscovery: v))
-                    }
-                    SettingRowDivider(leadingInset: 12)
                     SettingSwitchRow(
                         title: localeStore.t("enable_encrypt_sync"),
                         isOn: s.enableEncryptSync
@@ -622,15 +537,18 @@ struct NetworkSettingsView: View {
                         settingsStore.update(SettingsPatch(enableRemoteShowPairingCode: v))
                     }
                     SettingRowDivider(leadingInset: 12)
-                    SettingNumberRow(
-                        title: localeStore.t("port"),
-                        value: Int(s.port),
-                        range: 1024...65535,
-                        step: 1,
-                        unitSuffix: ""
-                    ) { v in
-                        settingsStore.update(SettingsPatch(port: UInt16(v)))
+                    HStack(spacing: 12) {
+                        Text(localeStore.t("port"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 8)
+                        Text("\(s.port)")
+                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 44)
                 }
 
                 SettingSectionHeader(title: localeStore.t("sync_content_types"), topPadding: 12)
@@ -713,44 +631,6 @@ struct StorageSettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                }
-
-                SettingSectionCard {
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_expiration_cleanup"),
-                        isOn: s.enableExpirationCleanup
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableExpirationCleanup: v))
-                    }
-                    SettingRowDivider(leadingInset: 12)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_threshold_cleanup"),
-                        isOn: s.enableThresholdCleanup
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableThresholdCleanup: v))
-                    }
-                    if s.enableThresholdCleanup {
-                        SettingRowDivider(leadingInset: 12)
-                        SettingNumberRow(
-                            title: localeStore.t("max_storage"),
-                            value: Int(s.maxStorageMib),
-                            range: 128...65536,
-                            step: 128,
-                            unitSuffix: " MB"
-                        ) { v in
-                            settingsStore.update(SettingsPatch(maxStorageMib: Int64(v)))
-                        }
-                        SettingRowDivider(leadingInset: 12)
-                        SettingNumberRow(
-                            title: localeStore.t("cleanup_percentage"),
-                            value: Int(s.cleanupPercentage),
-                            range: 5...90,
-                            step: 5,
-                            unitSuffix: "%"
-                        ) { v in
-                            settingsStore.update(SettingsPatch(cleanupPercentage: Int32(v)))
-                        }
-                    }
                 }
             }
             .padding(.horizontal, 16)

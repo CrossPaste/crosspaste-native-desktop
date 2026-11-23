@@ -37,6 +37,7 @@ pub struct PastePullService {
     sync_manager: Arc<SyncManager>,
     pasteboard: Option<Arc<MacosPasteboardService>>,
     enable_auto_pull_write_clipboard: bool,
+    config_manager: std::sync::OnceLock<Arc<crate::config::ConfigManager>>,
     max_non_file_paste_bytes: i64,
     pull_mutex: StripedMutex,
     live_slots: Arc<Semaphore>,
@@ -67,6 +68,7 @@ impl PastePullService {
             sync_manager,
             pasteboard: None,
             enable_auto_pull_write_clipboard: config.enable_auto_pull_write_clipboard,
+            config_manager: std::sync::OnceLock::new(),
             max_non_file_paste_bytes: non_file_limit_bytes(config.max_non_file_paste_size),
             pull_mutex: StripedMutex::default(),
             live_slots: Arc::new(Semaphore::new(MAX_LIVE_DOWNLOADS)),
@@ -84,6 +86,18 @@ impl PastePullService {
     pub fn with_pasteboard(mut self, pasteboard: Arc<MacosPasteboardService>) -> Self {
         self.pasteboard = Some(pasteboard);
         self
+    }
+
+    pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
+        let _ = self.config_manager.set(manager.clone());
+    }
+
+    fn live_auto_pull_write_clipboard(&self) -> bool {
+        self.config_manager
+            .get()
+            .map_or(self.enable_auto_pull_write_clipboard, |m| {
+                m.current().enable_auto_pull_write_clipboard
+            })
     }
 
     pub async fn receive_live_file(&self, paste: PasteData) -> Result<(), StandardErrorCode> {
@@ -337,7 +351,7 @@ impl PastePullService {
                 IconEndpoint::Resolved(endpoint.1.clone()),
             );
         }
-        if self.enable_auto_pull_write_clipboard
+        if self.live_auto_pull_write_clipboard()
             && let Some(paste) = received.clipboard_paste
             && let Some(pasteboard) = &self.pasteboard
         {
@@ -359,7 +373,7 @@ impl PastePullService {
                         );
                     }
                     if write_clipboard
-                        && self.enable_auto_pull_write_clipboard
+                        && self.live_auto_pull_write_clipboard()
                         && let Some(pasteboard) = &self.pasteboard
                     {
                         pasteboard.enqueue_remote_paste(loaded);
