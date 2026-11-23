@@ -71,20 +71,39 @@ public enum CrossPasteUISize {
 /// SwiftUI-friendly wrapper around the shared Rust `ThemePalette` (`crosspaste-ui-core`).
 public struct CrossPasteTheme: Equatable, Sendable {
     public let palette: ThemePalette
+    public let fontFamily: String?
+
+    public init(palette: ThemePalette, fontFamily: String? = nil) {
+        self.palette = palette
+        self.fontFamily = fontFamily
+    }
 
     public static let light = CrossPasteTheme(palette: CrossPasteFFI.themePalette(isDark: false))
     public static let dark = CrossPasteTheme(palette: CrossPasteFFI.themePalette(isDark: true))
 
-    public static func resolve(isDark: Bool) -> CrossPasteTheme {
-        isDark ? .dark : .light
+    public static func resolve(isDark: Bool, fontFamily: String? = nil) -> CrossPasteTheme {
+        let base = isDark ? Self.dark : Self.light
+        guard let fontFamily, !fontFamily.isEmpty else {
+            return base
+        }
+        return CrossPasteTheme(palette: base.palette, fontFamily: fontFamily)
     }
 
-    public static func resolve(themeMode: ThemeMode, systemColorScheme: ColorScheme) -> CrossPasteTheme {
+    public static func resolve(
+        themeMode: ThemeMode,
+        systemColorScheme: ColorScheme,
+        fontURI: String = ""
+    ) -> CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: themeMode,
             isSystemDark: systemColorScheme == .dark
         )
-        return resolve(isDark: isDark)
+        let family = CrossPasteFontResolver.familyName(fromURI: fontURI)
+        return resolve(isDark: isDark, fontFamily: family)
+    }
+
+    public func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        CrossPasteFontResolver.swiftUIFont(familyName: fontFamily, size: size, weight: weight)
     }
 
     public var isDark: Bool { palette.isDark }

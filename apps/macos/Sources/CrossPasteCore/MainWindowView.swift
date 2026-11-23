@@ -21,7 +21,8 @@ public struct MainWindowView: View {
     private var theme: CrossPasteTheme {
         CrossPasteTheme.resolve(
             themeMode: settingsStore.snapshot.themeMode,
-            systemColorScheme: systemColorScheme
+            systemColorScheme: systemColorScheme,
+            fontURI: settingsStore.snapshot.font
         )
     }
 
@@ -72,6 +73,7 @@ public struct MainWindowView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.crossPasteTheme, activeTheme)
+        .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .preferredColorScheme(preferredScheme)
     }
@@ -165,7 +167,7 @@ public struct MainWindowView: View {
                     CrossPasteIconView(.warningFilled, size: 15)
                         .foregroundStyle(theme.onErrorContainer)
                     Text(errorMessage)
-                        .font(.system(size: 12))
+                        .font(theme.font(size: 12))
                         .foregroundStyle(theme.onErrorContainer)
                         .lineLimit(2)
                     Spacer()
@@ -244,7 +246,7 @@ public struct MainWindowView: View {
                     .foregroundStyle(theme.onSurface)
             }
             Text(localeStore.t(router.currentRoute.titleKey))
-                .font(.system(size: 24, weight: .regular))
+                .font(theme.font(size: 24, weight: .regular))
                 .foregroundStyle(theme.onSurface)
                 .lineLimit(1)
         }
@@ -369,7 +371,7 @@ private struct SidebarActionRow: View {
                     .foregroundStyle(foregroundColor)
 
                 Text(title)
-                    .font(.system(size: fontSize, weight: selected ? .medium : .regular))
+                    .font(theme.font(size: fontSize, weight: selected ? .medium : .regular))
                     .foregroundStyle(foregroundColor)
                     .lineLimit(1)
                     .truncationMode(.tail)

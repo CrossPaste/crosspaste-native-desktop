@@ -13,7 +13,7 @@ private struct SettingSectionHeader: View {
     var body: some View {
         HStack {
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
+                .font(theme.font(size: 14, weight: .semibold))
                 .foregroundStyle(theme.sectionTitleColor)
             Spacer()
         }
@@ -96,12 +96,12 @@ private struct SettingNavRow: View {
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                        .font(.system(size: 14, weight: .regular))
+                        .font(theme.font(size: 14, weight: .regular))
                         .foregroundStyle(theme.onSurface)
                         .lineLimit(1)
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
-                            .font(.system(size: 12, weight: .regular))
+                            .font(theme.font(size: 12, weight: .regular))
                             .foregroundStyle(theme.onSurfaceVariant)
                             .lineLimit(2)
                     }
@@ -144,11 +144,11 @@ private struct SettingSwitchRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.system(size: 14, weight: .regular))
+                    .font(theme.font(size: 14, weight: .regular))
                     .foregroundStyle(theme.onSurface)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(theme.font(size: 12, weight: .regular))
                         .foregroundStyle(theme.onSurfaceVariant)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -197,11 +197,11 @@ private struct SettingNumberRow: View {
         HStack(spacing: CrossPasteUISize.medium) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
-                    .font(.system(size: 14, weight: .regular))
+                    .font(theme.font(size: 14, weight: .regular))
                     .foregroundStyle(theme.onSurface)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
-                        .font(.system(size: 12, weight: .regular))
+                        .font(theme.font(size: 12, weight: .regular))
                         .foregroundStyle(theme.onSurfaceVariant)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -209,7 +209,7 @@ private struct SettingNumberRow: View {
             Spacer(minLength: CrossPasteUISize.tiny)
             HStack(spacing: 6) {
                 Text("\(value)\(unitSuffix)")
-                    .font(.system(size: 13, weight: .medium).monospacedDigit())
+                    .font(theme.font(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(theme.onSurfaceVariant)
                 Stepper(
                     "",
@@ -461,7 +461,7 @@ public enum LanguageMenuPresenter {
     }
 }
 
-// MARK: - Appearance (`AppearanceSettingsContentView.kt` + `ThemeSettingItem.kt`)
+// MARK: - Appearance (`AppearanceSettingsContentView.kt` + `ThemeSettingItem.kt` + `FontSettingItemView.kt`)
 
 struct AppearanceSettingsView: View {
     @ObservedObject var localeStore: LocaleStore
@@ -471,7 +471,15 @@ struct AppearanceSettingsView: View {
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var sliderHeight: Double = Double(SearchWindowMetrics.defaultHeight)
+    @State private var isDraggingHeight = false
     @State private var previewHideTask: Task<Void, Never>?
+    @State private var fontRowAnchor: NSView?
+    @State private var isFontRowHovered = false
+    @State private var availableFonts: [CrossPasteFontOption] = [.systemDefault]
+
+    private var currentFontDisplayName: String {
+        CrossPasteFontResolver.displayName(forURI: settingsStore.snapshot.font)
+    }
 
     var body: some View {
         ScrollView(.vertical) {
@@ -480,7 +488,7 @@ struct AppearanceSettingsView: View {
                     HStack(spacing: CrossPasteUISize.medium) {
                         SettingIconBadge(icon: .palette, iconColor: theme.iconColors.purple)
                         Text(localeStore.t("theme"))
-                            .font(.system(size: 14, weight: .regular))
+                            .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
                         ThemeModeSlider(selectedMode: settingsStore.snapshot.themeMode) { mode in
@@ -490,6 +498,10 @@ struct AppearanceSettingsView: View {
                     .padding(.horizontal, CrossPasteUISize.medium)
                     .padding(.vertical, 12)
                     .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+
+                    SettingRowDivider()
+
+                    fontSettingRow
                 }
 
                 SettingSectionHeader(
@@ -501,33 +513,78 @@ struct AppearanceSettingsView: View {
                     HStack(spacing: CrossPasteUISize.medium) {
                         SettingIconBadge(icon: .height, iconColor: theme.iconColors.blue)
                         Text(localeStore.t("search_window_height"))
-                            .font(.system(size: 14, weight: .regular))
+                            .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
-                        Slider(
+                        NativeHeightSlider(
                             value: $sliderHeight,
-                            in: Double(SearchWindowMetrics.minHeight)...Double(SearchWindowMetrics.maxHeight),
-                            step: 1,
-                            onEditingChanged: { isEditing in
-                                if !isEditing {
-                                    let committed = UInt32(sliderHeight.rounded())
-                                    settingsStore.update(SettingsPatch(searchWindowHeight: committed))
-                                    schedulePreviewHide()
-                                }
-                            }
-                        )
-                        .frame(width: 144)
-                        .onChange(of: sliderHeight) { _, newValue in
-                            let rounded = CGFloat(newValue.rounded())
-                            if Int(rounded) != Int(settingsStore.snapshot.searchWindowHeight) {
-                                onPreviewSearchWindowHeight(rounded)
+                            range: Double(SearchWindowMetrics.minHeight)...Double(SearchWindowMetrics.maxHeight),
+                            accentColor: NSColor(argb: theme.palette.scheme.primary),
+                            onDraggingChanged: { isDragging in
+                                isDraggingHeight = isDragging
+                            },
+                            onPreview: { roundedInt in
+                                onPreviewSearchWindowHeight(CGFloat(roundedInt))
+                                schedulePreviewHide()
+                            },
+                            onCommit: { committedInt in
+                                let committed = UInt32(committedInt)
+                                sliderHeight = Double(committed)
+                                settingsStore.update(SettingsPatch(searchWindowHeight: committed))
                                 schedulePreviewHide()
                             }
-                        }
+                        )
+                        .frame(width: 144, height: 22)
                         Text("\(Int(sliderHeight.rounded()))")
-                            .font(.system(size: 14).monospacedDigit())
+                            .font(theme.font(size: 14).monospacedDigit())
                             .foregroundStyle(theme.onSurface)
                             .frame(width: 32, alignment: .trailing)
+                    }
+                    .padding(.horizontal, CrossPasteUISize.medium)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+                }
+
+                SettingSectionHeader(
+                    title: localeStore.t("paste_panel"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                SettingSectionCard {
+                    SettingSwitchRow(
+                        title: localeStore.t("show_paste_panel_button"),
+                        subtitle: localeStore.t("show_paste_panel_button_description"),
+                        icon: .smartButton,
+                        iconColor: theme.iconColors.indigo,
+                        isOn: settingsStore.snapshot.showPastePanelButton
+                    ) { shown in
+                        settingsStore.update(SettingsPatch(showPastePanelButton: shown))
+                    }
+
+                    SettingRowDivider()
+
+                    HStack(spacing: CrossPasteUISize.medium) {
+                        SettingIconBadge(icon: .photoSizeSelectSmall, iconColor: theme.iconColors.amber)
+                        Text(localeStore.t("paste_panel_button_size"))
+                            .font(theme.font(size: 14, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .lineLimit(1)
+                        Spacer(minLength: CrossPasteUISize.tiny)
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { settingsStore.snapshot.pastePanelButtonSize },
+                                set: { settingsStore.update(SettingsPatch(pastePanelButtonSize: $0)) }
+                            )
+                        ) {
+                            Text(localeStore.t("paste_panel_button_size_normal"))
+                                .tag(PastePanelButtonSize.normal)
+                            Text(localeStore.t("paste_panel_button_size_small"))
+                                .tag(PastePanelButtonSize.small)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 144)
                     }
                     .padding(.horizontal, CrossPasteUISize.medium)
                     .padding(.vertical, 12)
@@ -556,15 +613,70 @@ struct AppearanceSettingsView: View {
         }
         .onAppear {
             sliderHeight = Double(settingsStore.snapshot.searchWindowHeight)
+            if availableFonts.count <= 1 {
+                availableFonts = CrossPasteFontResolver.selectableFonts()
+            }
         }
         .onChange(of: settingsStore.snapshot.searchWindowHeight) { _, newHeight in
-            sliderHeight = Double(newHeight)
+            if !isDraggingHeight {
+                sliderHeight = Double(newHeight)
+            }
         }
         .onDisappear {
             previewHideTask?.cancel()
             previewHideTask = nil
             onEndSearchWindowHeightPreview()
         }
+    }
+
+    private var fontSettingRow: some View {
+        Button {
+            let fonts = availableFonts.count > 1 ? availableFonts : CrossPasteFontResolver.selectableFonts()
+            if availableFonts.count <= 1 {
+                availableFonts = fonts
+            }
+            FontMenuPresenter.present(
+                from: fontRowAnchor,
+                fonts: fonts,
+                currentFontURI: settingsStore.snapshot.font,
+                isRTL: localeStore.swiftUILayoutDirection == .rightToLeft
+            ) { uri in
+                settingsStore.update(SettingsPatch(font: uri))
+            }
+        } label: {
+            HStack(spacing: CrossPasteUISize.medium) {
+                SettingIconBadge(icon: .fontDownload, iconColor: theme.iconColors.amber)
+                Text(localeStore.t("font"))
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                Spacer(minLength: CrossPasteUISize.tiny)
+                HStack(spacing: CrossPasteUISize.tiny3X) {
+                    Text(currentFontDisplayName)
+                        .font(theme.font(size: 14, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 144, alignment: .trailing)
+                    CrossPasteIconView(.chevronRight, size: 20)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                }
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .padding(.vertical, 12)
+            .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+            .background(isFontRowHovered ? theme.onSurface.opacity(0.04) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isFontRowHovered = $0 }
+        .background(
+            MenuAnchorRepresentable { view in
+                if fontRowAnchor !== view {
+                    fontRowAnchor = view
+                }
+            }
+        )
     }
 
     private func schedulePreviewHide() {
@@ -577,12 +689,157 @@ struct AppearanceSettingsView: View {
     }
 }
 
-/// Three-position pill slider (Light / System / Dark) matching Kotlin `ThemeSettingItem.kt`.
-private struct ThemeModeSlider: View {
+/// Native continuous `NSSlider` (zero tick marks, circular thumb) that steps by exact `±1`
+/// integer units on arrow keys and commits immediately on non-drag input paths.
+public final class ContinuousIntegerStepSlider: NSSlider {
+    public private(set) var isHandlingKeyboardStep = false
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configure()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
+
+    private func configure() {
+        sliderType = .linear
+        controlSize = .regular
+        isContinuous = true
+        numberOfTickMarks = 0
+        allowsTickMarkValuesOnly = false
+        altIncrementValue = 1.0
+    }
+
+    @discardableResult
+    public func stepBy(_ delta: Double) -> Bool {
+        let next = min(max((doubleValue + delta).rounded(), minValue), maxValue)
+        guard next != doubleValue else { return false }
+        isHandlingKeyboardStep = true
+        defer { isHandlingKeyboardStep = false }
+        doubleValue = next
+        if let action {
+            sendAction(action, to: target)
+        }
+        return true
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        let isRTL = userInterfaceLayoutDirection == .rightToLeft
+        let delta: Double?
+        switch event.keyCode {
+        case 123: // Left arrow
+            delta = isRTL ? 1 : -1
+        case 124: // Right arrow
+            delta = isRTL ? -1 : 1
+        case 125: // Down arrow
+            delta = -1
+        case 126: // Up arrow
+            delta = 1
+        default:
+            delta = nil
+        }
+        if let delta {
+            _ = stepBy(delta)
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+private struct NativeHeightSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let accentColor: NSColor
+    let onDraggingChanged: (Bool) -> Void
+    let onPreview: (Int) -> Void
+    let onCommit: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> ContinuousIntegerStepSlider {
+        let slider = ContinuousIntegerStepSlider(frame: .zero)
+        slider.minValue = range.lowerBound
+        slider.maxValue = range.upperBound
+        slider.doubleValue = value
+        slider.trackFillColor = accentColor
+        slider.userInterfaceLayoutDirection =
+            context.environment.layoutDirection == .rightToLeft ? .rightToLeft : .leftToRight
+        slider.target = context.coordinator
+        slider.action = #selector(Coordinator.valueChanged(_:))
+        return slider
+    }
+
+    func updateNSView(_ nsView: ContinuousIntegerStepSlider, context: Context) {
+        context.coordinator.parent = self
+        nsView.minValue = range.lowerBound
+        nsView.maxValue = range.upperBound
+        nsView.trackFillColor = accentColor
+        let desiredDirection: NSUserInterfaceLayoutDirection =
+            context.environment.layoutDirection == .rightToLeft ? .rightToLeft : .leftToRight
+        if nsView.userInterfaceLayoutDirection != desiredDirection {
+            nsView.userInterfaceLayoutDirection = desiredDirection
+        }
+        if !context.coordinator.isDragging && abs(nsView.doubleValue - value) > 0.001 {
+            nsView.doubleValue = value
+            context.coordinator.lastPreviewedValue = Int(value.rounded())
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NativeHeightSlider
+        var isDragging = false
+        var lastPreviewedValue: Int?
+
+        init(parent: NativeHeightSlider) {
+            self.parent = parent
+            self.lastPreviewedValue = Int(parent.value.rounded())
+        }
+
+        @objc func valueChanged(_ sender: ContinuousIntegerStepSlider) {
+            let rounded = Int(sender.doubleValue.rounded())
+            let eventType = sender.window?.currentEvent?.type ?? NSApp.currentEvent?.type
+            let draggingNow = !sender.isHandlingKeyboardStep
+                && (eventType == .leftMouseDown || eventType == .leftMouseDragged)
+
+            if draggingNow != isDragging {
+                isDragging = draggingNow
+                parent.onDraggingChanged(draggingNow)
+            }
+
+            if draggingNow {
+                parent.value = sender.doubleValue
+                if rounded != lastPreviewedValue {
+                    lastPreviewedValue = rounded
+                    parent.onPreview(rounded)
+                }
+            } else {
+                sender.doubleValue = Double(rounded)
+                parent.value = Double(rounded)
+                if rounded != lastPreviewedValue {
+                    lastPreviewedValue = rounded
+                    parent.onPreview(rounded)
+                }
+                parent.onCommit(rounded)
+            }
+        }
+    }
+}
+
+/// Three-position animated pill slider (Light / System / Dark) matching Kotlin `ThemeSettingItem.kt`.
+struct ThemeModeSlider: View {
     let selectedMode: ThemeMode
     let onSelect: (ThemeMode) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
+
+    static let cellWidth: CGFloat = 46
+    static let thumbHeight: CGFloat = 28
+    static let trackPadding: CGFloat = 2
 
     private let modes: [(ThemeMode, CrossPasteIcon)] = [
         (.light, .lightMode),
@@ -590,26 +847,51 @@ private struct ThemeModeSlider: View {
         (.dark, .darkMode),
     ]
 
+    private var selectedIndex: Int {
+        modes.firstIndex(where: { $0.0 == selectedMode }) ?? 1
+    }
+
+    /// SwiftUI automatically mirrors `.offset(x:)` in RTL layout directions, so the offset is
+    /// always positive along the leading-to-trailing axis.
+    static func thumbOffsetX(for mode: ThemeMode) -> CGFloat {
+        let index: Int
+        switch mode {
+        case .light: index = 0
+        case .system: index = 1
+        case .dark: index = 2
+        }
+        return CGFloat(index) * cellWidth
+    }
+
     var body: some View {
-        HStack(spacing: 0) {
-            ForEach(modes, id: \.0) { mode, icon in
-                let isSelected = mode == selectedMode
-                Button {
-                    onSelect(mode)
-                } label: {
-                    CrossPasteIconView(icon, size: 18)
-                        .foregroundStyle(isSelected ? theme.onPrimary : theme.onSurfaceVariant)
-                        .frame(width: 46, height: 28)
-                        .background(
-                            Capsule()
-                                .fill(isSelected ? theme.primary : Color.clear)
-                        )
-                        .contentShape(Capsule())
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(theme.primary)
+                .frame(width: Self.cellWidth, height: Self.thumbHeight)
+                .offset(x: Self.thumbOffsetX(for: selectedMode))
+                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: selectedIndex)
+
+            HStack(spacing: 0) {
+                ForEach(modes, id: \.0) { mode, icon in
+                    let isSelected = mode == selectedMode
+                    Button {
+                        onSelect(mode)
+                    } label: {
+                        CrossPasteIconView(icon, size: 18)
+                            .foregroundStyle(isSelected ? theme.onPrimary : theme.onSurfaceVariant)
+                            .animation(.easeInOut(duration: 0.2), value: isSelected)
+                            .frame(width: Self.cellWidth, height: Self.thumbHeight)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
-        .padding(2)
+        .padding(Self.trackPadding)
+        .frame(
+            width: Self.cellWidth * CGFloat(modes.count) + Self.trackPadding * 2,
+            height: Self.thumbHeight + Self.trackPadding * 2
+        )
         .background(
             Capsule()
                 .fill(theme.surfaceContainerHighest)
@@ -714,11 +996,11 @@ struct NetworkSettingsView: View {
                     SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                     HStack(spacing: CrossPasteUISize.medium) {
                         Text(localeStore.t("port"))
-                            .font(.system(size: 14, weight: .regular))
+                            .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
                         Text("\(s.port)")
-                            .font(.system(size: 13, weight: .medium).monospacedDigit())
+                            .font(theme.font(size: 13, weight: .medium).monospacedDigit())
                             .foregroundStyle(theme.onSurfaceVariant)
                     }
                     .padding(.horizontal, CrossPasteUISize.medium)
@@ -802,7 +1084,7 @@ struct StorageSettingsView: View {
                 SettingSectionCard {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(localeStore.t("storage_path"))
-                            .font(.system(size: 14, weight: .regular))
+                            .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Text(s.effectiveStoragePath.isEmpty ? "Default" : s.effectiveStoragePath)
                             .font(.system(size: 12).monospaced())
@@ -837,10 +1119,10 @@ struct ShortcutKeysView: View {
                             .foregroundStyle(theme.warningColor)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(localeStore.t("accessibility_permission_btn"))
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(theme.font(size: 13, weight: .semibold))
                                 .foregroundStyle(theme.warningOnContainer)
                             Text("Grant Accessibility permission for automatic paste and global shortcuts.")
-                                .font(.system(size: 11.5))
+                                .font(theme.font(size: 11.5))
                                 .foregroundStyle(theme.warningOnContainer.opacity(0.85))
                         }
                         Spacer()
@@ -905,7 +1187,7 @@ struct ShortcutKeysView: View {
     private func shortcutRow(_ key: String, shortcut: String?) -> some View {
         HStack {
             Text(localeStore.t(key))
-                .font(.system(size: 14, weight: .regular))
+                .font(theme.font(size: 14, weight: .regular))
                 .foregroundStyle(theme.onSurface)
             Spacer()
             if let shortcut {
@@ -920,7 +1202,7 @@ struct ShortcutKeysView: View {
                     )
             } else {
                 Text(localeStore.t("unassigned"))
-                    .font(.system(size: 12))
+                    .font(theme.font(size: 12))
                     .foregroundStyle(theme.onSurfaceVariant)
             }
         }
@@ -957,12 +1239,12 @@ struct AboutSettingsView: View {
                     }
 
                     Text(settingsStore.snapshot.enableDebugMode ? "CrossPaste [Debug]" : "CrossPaste")
-                        .font(.system(size: 22, weight: .bold))
+                        .font(theme.font(size: 22, weight: .bold))
                         .foregroundStyle(theme.onSurface)
                         .padding(.top, 14)
 
                     Text("Version \(settingsStore.snapshot.appVersion)")
-                        .font(.system(size: 12))
+                        .font(theme.font(size: 12))
                         .foregroundStyle(theme.onSurfaceVariant)
                         .padding(.top, 4)
 
@@ -1035,16 +1317,16 @@ struct AboutSettingsView: View {
                 VStack(spacing: 6) {
                     HStack(spacing: 6) {
                         Text("Made with")
-                            .font(.system(size: 11))
+                            .font(theme.font(size: 11))
                             .foregroundStyle(theme.onSurfaceVariant)
                         CrossPasteIconView(.favorite, size: 12)
                             .foregroundStyle(theme.error)
                         Text("by CrossPaste Team")
-                            .font(.system(size: 11))
+                            .font(theme.font(size: 11))
                             .foregroundStyle(theme.onSurfaceVariant)
                     }
                     Text("© 2024 Compile Future")
-                        .font(.system(size: 11))
+                        .font(theme.font(size: 11))
                         .foregroundStyle(theme.onSurfaceVariant)
                 }
                 .padding(.vertical, 18)
@@ -1087,11 +1369,11 @@ struct ShareRouteView: View {
             CrossPasteIconView(.share, size: 36)
                 .foregroundStyle(theme.primary)
             Text(localeStore.t("share_title"))
-                .font(.system(size: 15, weight: .semibold))
+                .font(theme.font(size: 15, weight: .semibold))
                 .foregroundStyle(theme.onSurface)
                 .multilineTextAlignment(.center)
             Text(localeStore.t("share_content"))
-                .font(.system(size: 13))
+                .font(theme.font(size: 13))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .multilineTextAlignment(.center)
             Button(copied ? localeStore.t("copied") : localeStore.t("copy")) {
@@ -1119,10 +1401,10 @@ struct PlaceholderRouteView: View {
             CrossPasteIconView(icon, size: 36)
                 .foregroundStyle(theme.onSurfaceVariant)
             Text(title)
-                .font(.system(size: 16, weight: .semibold))
+                .font(theme.font(size: 16, weight: .semibold))
                 .foregroundStyle(theme.onSurface)
             Text(subtitle)
-                .font(.system(size: 13))
+                .font(theme.font(size: 13))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 300)
