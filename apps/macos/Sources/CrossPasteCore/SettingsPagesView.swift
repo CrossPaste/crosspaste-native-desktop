@@ -252,7 +252,7 @@ struct SettingsRootView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionHeader(title: localeStore.t("general"))
 
@@ -482,7 +482,7 @@ struct AppearanceSettingsView: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionCard {
                     HStack(spacing: CrossPasteUISize.medium) {
@@ -907,7 +907,7 @@ struct PasteboardSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionCard {
                     SettingSwitchRow(
@@ -951,7 +951,7 @@ struct NetworkSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionCard {
                     SettingSwitchRow(
@@ -1079,7 +1079,7 @@ struct StorageSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 SettingSectionCard {
                     VStack(alignment: .leading, spacing: 6) {
@@ -1111,7 +1111,7 @@ struct ShortcutKeysView: View {
     @State private var isTrusted: Bool = AXIsProcessTrusted()
 
     var body: some View {
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
                 if !isTrusted {
                     HStack(spacing: 10) {
@@ -1222,17 +1222,11 @@ struct AboutSettingsView: View {
     @Environment(\.crossPasteTheme) private var theme
 
     var body: some View {
-        ScrollView(.vertical) {
+        MainWindowScrollView {
             VStack(spacing: 0) {
                 // Brand Section
                 VStack(spacing: 0) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(theme.brandGradient)
-                            .frame(width: 72, height: 72)
-                        CrossPasteIconView(.appLogo, size: 52)
-                    }
-                    .onTapGesture(count: 5) {
+                    AnimatedCrossPasteLogoView(size: 64) {
                         settingsStore.update(
                             SettingsPatch(enableDebugMode: !settingsStore.snapshot.enableDebugMode)
                         )
@@ -1241,21 +1235,43 @@ struct AboutSettingsView: View {
                     Text(settingsStore.snapshot.enableDebugMode ? "CrossPaste [Debug]" : "CrossPaste")
                         .font(theme.font(size: 22, weight: .bold))
                         .foregroundStyle(theme.onSurface)
-                        .padding(.top, 14)
+                        .padding(.top, 10)
 
                     Text("Version \(settingsStore.snapshot.appVersion)")
                         .font(theme.font(size: 12))
                         .foregroundStyle(theme.onSurfaceVariant)
-                        .padding(.top, 4)
+                        .padding(.top, 3)
 
-                    HStack(spacing: 16) {
-                        socialButton(icon: .code, url: "https://github.com/CrossPaste")
-                        socialButton(icon: .brandX, url: "https://x.com/CrossPaste")
-                        socialButton(icon: .language, url: "https://crosspaste.com")
+                    HStack(spacing: 14) {
+                        AboutSocialButton(
+                            icon: .brandGithub,
+                            iconSize: 19,
+                            label: "GitHub",
+                            identifier: "AboutSocialButton-github"
+                        ) {
+                            openURL("https://github.com/CrossPaste")
+                        }
+                        AboutSocialButton(
+                            icon: .brandX,
+                            iconSize: 15,
+                            label: "X",
+                            identifier: "AboutSocialButton-x"
+                        ) {
+                            openURL("https://x.com/CrossPaste")
+                        }
+                        AboutSocialButton(
+                            icon: .language,
+                            iconSize: 19,
+                            label: localeStore.t("official_website"),
+                            identifier: "AboutSocialButton-website"
+                        ) {
+                            openURL("https://crosspaste.com")
+                        }
                     }
-                    .padding(.top, 16)
+                    .padding(.top, 14)
                 }
-                .padding(.vertical, 24)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
 
                 // Resources Section
                 SettingSectionHeader(title: localeStore.t("resources"))
@@ -1291,7 +1307,7 @@ struct AboutSettingsView: View {
                 // Support Section
                 SettingSectionHeader(
                     title: localeStore.t("support"),
-                    topPadding: CrossPasteUISize.large2X
+                    topPadding: CrossPasteUISize.medium
                 )
                 SettingSectionCard {
                     SettingNavRow(
@@ -1314,8 +1330,8 @@ struct AboutSettingsView: View {
                 }
 
                 // Footer
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) {
                         Text("Made with")
                             .font(theme.font(size: 11))
                             .foregroundStyle(theme.onSurfaceVariant)
@@ -1329,31 +1345,71 @@ struct AboutSettingsView: View {
                         .font(theme.font(size: 11))
                         .foregroundStyle(theme.onSurfaceVariant)
                 }
-                .padding(.vertical, 18)
+                .padding(.top, 14)
+                .padding(.bottom, 14)
             }
             .padding(.horizontal, CrossPasteUISize.medium)
         }
-    }
-
-    private func socialButton(icon: CrossPasteIcon, url: String) -> some View {
-        Button {
-            openURL(url)
-        } label: {
-            CrossPasteIconView(icon, size: 18)
-                .foregroundStyle(theme.onSurfaceVariant)
-                .frame(width: 40, height: 40)
-                .background(
-                    Circle()
-                        .fill(theme.surfaceContainerHighest)
-                )
-        }
-        .buttonStyle(.plain)
     }
 
     private func openURL(_ raw: String) {
         if let url = URL(string: raw) {
             NSWorkspace.shared.open(url)
         }
+    }
+}
+
+private struct AboutSocialButton: View {
+    let icon: CrossPasteIcon
+    let iconSize: CGFloat
+    let label: String
+    let identifier: String
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            CrossPasteIconView(icon, size: iconSize)
+                .foregroundStyle(isHovered ? theme.primary : theme.onSurfaceVariant)
+                .frame(width: 38, height: 38)
+                .background(
+                    Circle()
+                        .fill(isHovered ? theme.primaryContainer : theme.sectionCardBackground)
+                )
+                .overlay(
+                    Circle()
+                        .stroke(
+                            isHovered ? theme.primary.opacity(0.35) : theme.sectionCardBorder,
+                            lineWidth: 1
+                        )
+                )
+                .shadow(
+                    color: theme.isDark ? Color.clear : Color.black.opacity(isHovered ? 0.08 : 0.04),
+                    radius: isHovered ? 3 : 1.5,
+                    x: 0,
+                    y: 1
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(AboutSocialButtonStyle())
+        .help(label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+private struct AboutSocialButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
+            .animation(.easeOut(duration: 0.1), value: configuration.isPressed)
     }
 }
 
