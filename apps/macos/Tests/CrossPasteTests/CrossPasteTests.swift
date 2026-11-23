@@ -93,6 +93,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var lastListener: HistoryListener?
     var lastPasteMode: PasteWriteMode?
     var writtenPasteIds: [Int64] = []
+    var currentDevicesSnapshot: DevicesSnapshot = DevicesStore.defaultSnapshot()
+    var lastDevicesListener: DevicesListener?
+    var startedPairingPeers: [String] = []
+    var cancelledPairingSessions: [String] = []
+    var ignoredVerifyPeers: [String] = []
+    var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
 
     func appInstanceId() -> String { "test-instance" }
 
@@ -355,9 +361,16 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
 
-    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+    func currentDevices() throws -> DevicesSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentDevicesSnapshot
+    }
 
     func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        lock.lock()
+        lastDevicesListener = listener
+        lock.unlock()
         throw CrossPasteError.HostStopped
     }
 
@@ -373,13 +386,36 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
     func removeDevice(appInstanceId: String) throws {}
     func toVerifyDevice(appInstanceId: String) throws {}
-    func ignoreVerifyDevice(appInstanceId: String) throws {}
-    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
+    func ignoreVerifyDevice(appInstanceId: String) throws {
+        lock.lock()
+        ignoredVerifyPeers.append(appInstanceId)
+        lock.unlock()
+    }
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult {
+        lock.lock()
+        startedPairingPeers.append(peerAppInstanceId)
+        let handler = pairingStartHandler
+        lock.unlock()
+        if let handler {
+            return handler(peerAppInstanceId)
+        }
+        return .sessionReady(
+            sessionId: "sess-\(peerAppInstanceId)",
+            tokenGeneration: 1,
+            pinExpiresAt: 9_999_999_999,
+            peerKeyFingerprintDisplay: "ABCD 1234"
+        )
+    }
     func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
     func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
     func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
-    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
-    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+    func pairingV3Cancel(sessionId: String) throws -> Bool {
+        lock.lock()
+        cancelledPairingSessions.append(sessionId)
+        lock.unlock()
+        return true
+    }
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { true }
 
     func distinctPasteSources() throws -> [String] { [] }
 
@@ -4997,5 +5033,216 @@ final class CrossPasteTests: XCTestCase {
         let toastId = notificationStore.activeToasts[0].id
         notificationStore.dismiss(id: toastId)
         XCTAssertTrue(notificationStore.activeToasts.isEmpty)
+    }
+
+    private func makeTestPairedDevice(appInstanceId: String, name: String) -> PairedDeviceViewModel {
+        PairedDeviceViewModel(
+            appInstanceId: appInstanceId,
+            deviceId: "dev-\(appInstanceId)",
+            deviceName: name,
+            noteName: nil,
+            displayName: name,
+            userName: "tester",
+            appVersion: "3.0.0",
+            platformKind: .macos,
+            platformDisplayName: "macOS",
+            platformVersion: "15.0",
+            arch: "aarch64",
+            connectHostAddress: "127.0.0.1",
+            port: 12345,
+            connectState: .unverified,
+            allowSend: true,
+            allowReceive: true,
+            versionRelation: .equalTo
+        )
+    }
+
+    private func makeTestDevicesSnapshot(
+        revision: UInt64,
+        unverifiedDevice: PairedDeviceViewModel?,
+        pairingSessions: [PairingSessionViewModel] = []
+    ) -> DevicesSnapshot {
+        let base = DevicesStore.defaultSnapshot()
+        return DevicesSnapshot(
+            revision: revision,
+            localDevice: base.localDevice,
+            onlineDevices: [],
+            offlineDevices: [],
+            nearbyDevices: [],
+            blockedDevices: [],
+            searchingNearby: false,
+            unverifiedDevice: unverifiedDevice,
+            pairingSessions: pairingSessions
+        )
+    }
+
+    @MainActor
+    private func clickWindowPoint(_ point: CGPoint, in window: NSWindow) {
+        let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: point,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        )!
+        let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: point,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.01,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0.0
+        )!
+        window.sendEvent(down)
+        window.sendEvent(up)
+    }
+
+    @MainActor
+    func testDevicesModalOverlaySwitchingUnverifiedDeviceStartsPairingForNextDevice() async {
+        let host = FakeAppHost()
+        let peerA = makeTestPairedDevice(appInstanceId: "peer-a", name: "Peer A")
+        let peerB = makeTestPairedDevice(appInstanceId: "peer-b", name: "Peer B")
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: peerA)
+
+        let store = DevicesStore()
+        store.attach(host: host)
+        let localeStore = LocaleStore()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: DevicesModalOverlay(localeStore: localeStore, devicesStore: store)
+                .frame(width: 640, height: 520)
+        )
+        hostingView.frame = NSRect(x: 0, y: 0, width: 640, height: 520)
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+
+        for _ in 0..<40 {
+            if host.startedPairingPeers.contains("peer-a") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.startedPairingPeers, ["peer-a"])
+
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(revision: 2, unverifiedDevice: peerB)
+        )
+        for _ in 0..<40 {
+            if host.startedPairingPeers.contains("peer-b") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.startedPairingPeers, ["peer-a", "peer-b"])
+
+        window.contentView = nil
+        store.detach()
+    }
+
+    @MainActor
+    func testDevicesModalOverlayScrimClickBlockedWhilePairingLoadingAndCancelsWhenIdle() async {
+        let host = FakeAppHost()
+        let peerA = makeTestPairedDevice(appInstanceId: "peer-a", name: "Peer A")
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: peerA)
+
+        let startEntered = LockedBox(false)
+        let allowStartFinish = DispatchSemaphore(value: 0)
+        host.pairingStartHandler = { peerId in
+            startEntered.withLock { $0 = true }
+            _ = allowStartFinish.wait(timeout: .now() + 5)
+            return .sessionReady(
+                sessionId: "sess-\(peerId)",
+                tokenGeneration: 1,
+                pinExpiresAt: 9_999_999_999,
+                peerKeyFingerprintDisplay: "ABCD 1234"
+            )
+        }
+
+        let store = DevicesStore()
+        store.attach(host: host)
+        let localeStore = LocaleStore()
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: DevicesModalOverlay(localeStore: localeStore, devicesStore: store)
+                .frame(width: 640, height: 520)
+        )
+        hostingView.frame = NSRect(x: 0, y: 0, width: 640, height: 520)
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+
+        // Wait until pairingV3Start is actually in flight (isLoading == true) without blocking MainActor.
+        for _ in 0..<80 {
+            if startEntered.withLock({ $0 }) { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(startEntered.withLock({ $0 }))
+
+        // Click outside scrim while loading: must NOT dismiss or ignore verification.
+        clickWindowPoint(CGPoint(x: 16, y: 16), in: window)
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertTrue(host.ignoredVerifyPeers.isEmpty)
+        XCTAssertTrue(host.cancelledPairingSessions.isEmpty)
+
+        // Publish active session and let pairingV3Start finish so the dialog becomes idle.
+        let activeSession = PairingSessionViewModel(
+            sessionId: "sess-a",
+            role: .initiator,
+            peerDisplayName: "Peer A",
+            peerAppInstanceId: "peer-a",
+            peerKeyFingerprintDisplay: "ABCD 1234",
+            pin: nil,
+            pinExpiresAt: 9_999_999_999,
+            tokenGeneration: 1,
+            state: .pinAvailable,
+            createdAt: 1
+        )
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: peerA,
+                pairingSessions: [activeSession]
+            )
+        )
+        allowStartFinish.signal()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        // Now clicking outside scrim must go through cancelPairing() (cancel session + ignore verify).
+        clickWindowPoint(CGPoint(x: 16, y: 16), in: window)
+        for _ in 0..<40 {
+            if host.ignoredVerifyPeers.contains("peer-a") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.cancelledPairingSessions, ["sess-a"])
+        XCTAssertEqual(host.ignoredVerifyPeers, ["peer-a"])
+
+        window.contentView = nil
+        store.detach()
     }
 }

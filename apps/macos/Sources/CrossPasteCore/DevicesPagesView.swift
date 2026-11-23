@@ -1337,25 +1337,33 @@ private struct DeviceInfoCard: View {
 
 /// Centered in-window modal overlay with scrim backdrop matching Kotlin Compose `Dialog` /
 /// `AlertDialog`: clicking outside the card dismisses when `dismissOnClickOutside` is enabled.
-struct DevicesModalOverlay: View {
+public struct DevicesModalOverlay: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
 
     @Environment(\.crossPasteTheme) private var theme
+    @State private var pairingDismissNonce = 0
 
-    var body: some View {
+    public init(localeStore: LocaleStore, devicesStore: DevicesStore) {
+        self.localeStore = localeStore
+        self.devicesStore = devicesStore
+    }
+
+    public var body: some View {
         if let unverified = devicesStore.snapshot.unverifiedDevice {
             modalContainer(
                 dismissOnClickOutside: true,
                 onDismiss: {
-                    devicesStore.ignoreVerifyDevice(appInstanceId: unverified.appInstanceId)
+                    pairingDismissNonce &+= 1
                 }
             ) {
                 PairingV3TrustDeviceSheet(
                     localeStore: localeStore,
                     devicesStore: devicesStore,
-                    device: unverified
+                    device: unverified,
+                    dismissNonce: pairingDismissNonce
                 )
+                .id(unverified.appInstanceId)
             }
         } else if let dialog = devicesStore.activeDialog {
             modalContainer(
@@ -1715,6 +1723,7 @@ struct PairingV3TrustDeviceSheet: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
     let device: PairedDeviceViewModel
+    var dismissNonce: Int = 0
     @Environment(\.crossPasteTheme) private var theme
 
     @State private var pinInput = ""
@@ -1902,6 +1911,9 @@ struct PairingV3TrustDeviceSheet: View {
             recovery = .none
             pinFieldFocused = true
         }
+        .onChange(of: dismissNonce) { _, _ in
+            cancelPairing()
+        }
         .onDisappear {
             if let active = devicesStore.latestActiveInitiatorSession(for: device.appInstanceId) {
                 devicesStore.pairingV3CancelDetached(sessionId: active.sessionId)
@@ -1978,8 +1990,10 @@ struct PairingV3TrustDeviceSheet: View {
 
     private func cancelPairing() {
         guard !isLoading else { return }
+        isLoading = true
         let currentSession = session
         Task {
+            defer { isLoading = false }
             if let currentSession {
                 if currentSession.state.isTerminal {
                     _ = await devicesStore.pairingV3Dismiss(sessionId: currentSession.sessionId)
