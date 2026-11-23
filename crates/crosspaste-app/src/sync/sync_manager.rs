@@ -358,43 +358,12 @@ impl SyncManager {
         }
         match self
             .sync_runtime_info_dao
-            .get_sync_runtime_info(app_instance_id)
+            .replace_unpaired_sync_info(sync_info)
         {
-            Ok(Some(_)) => {
-                // Replace the stale unpaired record (whether CONNECTING, DISCONNECTED, or
-                // UNVERIFIED) so both port and cached connect_host_address reflect the new endpoint.
-                if let Err(e) = self
-                    .sync_runtime_info_dao
-                    .delete_sync_runtime_info(app_instance_id)
-                {
-                    tracing::error!("failed to replace unpaired device {app_instance_id}: {e}");
-                    return UpsertUnpairedOutcome::Skipped;
-                }
-                match self
-                    .sync_runtime_info_dao
-                    .insert_or_update_sync_info(sync_info, None)
-                {
-                    Ok(()) => UpsertUnpairedOutcome::UpdatedUnverified,
-                    Err(e) => {
-                        tracing::error!(
-                            "failed to save updated unpaired sync info of {app_instance_id}: {e}"
-                        );
-                        UpsertUnpairedOutcome::Skipped
-                    }
-                }
-            }
-            Ok(None) => match self
-                .sync_runtime_info_dao
-                .insert_or_update_sync_info(sync_info, None)
-            {
-                Ok(()) => UpsertUnpairedOutcome::Inserted,
-                Err(e) => {
-                    tracing::error!("failed to save the sync info of {app_instance_id}: {e}");
-                    UpsertUnpairedOutcome::Skipped
-                }
-            },
+            Ok(true) => UpsertUnpairedOutcome::UpdatedUnverified,
+            Ok(false) => UpsertUnpairedOutcome::Inserted,
             Err(e) => {
-                tracing::error!("failed to check existing device {app_instance_id}: {e}");
+                tracing::error!("failed to upsert unpaired sync info of {app_instance_id}: {e}");
                 UpsertUnpairedOutcome::Skipped
             }
         }
@@ -614,7 +583,21 @@ mod tests {
         );
         assert_eq!(desktop.stored("phone").port, 13129);
 
-        // 2. Peer is still UNVERIFIED and changes port -> UpdatedUnverified replaces port & hosts
+        // Customize local settings (note name, allow_send, allow_receive) and cached host
+        // before the unpaired peer changes port.
+        let mut customized = desktop.stored("phone");
+        customized.note_name = Some("Work Phone".into());
+        customized.allow_send = false;
+        customized.allow_receive = false;
+        customized.connect_host_address = Some("192.168.1.20".into());
+        customized.connect_network_prefix_length = Some(24);
+        desktop.dao.update_note_name(&customized).unwrap();
+        desktop.dao.update_allow_send(&customized).unwrap();
+        desktop.dao.update_allow_receive(&customized).unwrap();
+        desktop.dao.update_connect_info(&customized).unwrap();
+
+        // 2. Peer is still unpaired and changes port -> UpdatedUnverified replaces endpoint
+        // in place while preserving note_name, allow_send, and allow_receive.
         let mut rotated = sync_info("phone", vec![host_at("192.168.1.25", 24)]);
         rotated.endpoint_info.port = 14444;
         assert_eq!(
@@ -625,6 +608,11 @@ mod tests {
         assert_eq!(stored.port, 14444);
         assert_eq!(stored.host_info_list.len(), 1);
         assert_eq!(stored.host_info_list[0].host_address, "192.168.1.25");
+        assert_eq!(stored.connect_host_address, None);
+        assert_eq!(stored.connect_network_prefix_length, None);
+        assert_eq!(stored.note_name.as_deref(), Some("Work Phone"));
+        assert!(!stored.allow_send);
+        assert!(!stored.allow_receive);
 
         // 3. Once paired (trusted key stored), an unauthenticated payload must NOT overwrite its endpoint
         let tablet = Device::new("tablet");
