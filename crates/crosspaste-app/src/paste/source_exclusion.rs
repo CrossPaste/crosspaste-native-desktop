@@ -31,6 +31,37 @@ impl DesktopSourceExclusionService {
                 .iter()
                 .any(|pattern| contains_ignore_case(source, pattern))
     }
+
+    pub fn decode_list(raw: &str) -> Vec<String> {
+        serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+    }
+
+    pub fn encode_exclusions(items: Vec<String>) -> Result<String, serde_json::Error> {
+        let mut normalized = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.is_empty() && !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        serde_json::to_string(&normalized)
+    }
+
+    pub fn encode_patterns(items: Vec<String>) -> Result<String, serde_json::Error> {
+        let mut normalized: Vec<String> = Vec::with_capacity(items.len());
+        for item in items {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !normalized.iter().any(|existing| {
+                existing.eq_ignore_ascii_case(trimmed)
+                    || existing.to_lowercase() == trimmed.to_lowercase()
+            }) {
+                normalized.push(trimmed.to_owned());
+            }
+        }
+        serde_json::to_string(&normalized)
+    }
 }
 
 fn decode(key: &str, json: &str) -> Vec<String> {

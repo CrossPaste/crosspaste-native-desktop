@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_app::app_startup::DesktopAppStartUpService;
 use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
+use crosspaste_app::paste::source_exclusion::DesktopSourceExclusionService;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -82,6 +83,8 @@ pub struct SettingsSnapshot {
     pub paste_primary_type_only: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
+    pub source_exclusions: Vec<String>,
+    pub source_exclusion_patterns: Vec<String>,
     pub max_non_file_paste_size_mib: i64,
     pub max_backup_file_size_mib: i64,
     pub large_file_destination_path: String,
@@ -130,6 +133,8 @@ pub struct SettingsPatch {
     pub paste_primary_type_only: Option<bool>,
     pub enable_url_preview: Option<bool>,
     pub enable_sound_effect: Option<bool>,
+    pub source_exclusions: Option<Vec<String>>,
+    pub source_exclusion_patterns: Option<Vec<String>>,
     pub max_non_file_paste_size_mib: Option<i64>,
     pub max_backup_file_size_mib: Option<i64>,
     pub large_file_destination_path: Option<String>,
@@ -270,6 +275,22 @@ impl SettingsService {
         }
         if let Some(v) = patch.enable_sound_effect {
             updates.push(("enableSoundEffect", ConfigValue::Bool(v)));
+        }
+        if let Some(exclusions) = patch.source_exclusions {
+            let encoded =
+                DesktopSourceExclusionService::encode_exclusions(exclusions).map_err(|e| {
+                    UiError::InvalidInput(format!("failed to encode source_exclusions: {e}"))
+                })?;
+            updates.push(("sourceExclusions", ConfigValue::String(encoded)));
+        }
+        if let Some(patterns) = patch.source_exclusion_patterns {
+            let encoded =
+                DesktopSourceExclusionService::encode_patterns(patterns).map_err(|e| {
+                    UiError::InvalidInput(format!(
+                        "failed to encode source_exclusion_patterns: {e}"
+                    ))
+                })?;
+            updates.push(("sourceExclusionPatterns", ConfigValue::String(encoded)));
         }
         if let Some(v) = patch.max_non_file_paste_size_mib {
             if v < 1 {
@@ -487,6 +508,10 @@ fn snapshot_from_config(
         paste_primary_type_only: cfg.paste_primary_type_only,
         enable_url_preview: cfg.enable_url_preview,
         enable_sound_effect: cfg.enable_sound_effect,
+        source_exclusions: DesktopSourceExclusionService::decode_list(&cfg.source_exclusions),
+        source_exclusion_patterns: DesktopSourceExclusionService::decode_list(
+            &cfg.source_exclusion_patterns,
+        ),
         max_non_file_paste_size_mib: cfg.max_non_file_paste_size,
         max_backup_file_size_mib: cfg.max_backup_file_size,
         large_file_destination_path: cfg.large_file_destination_path.clone(),
@@ -525,7 +550,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    use crosspaste_app::config::JsonConfigStore;
+    use crosspaste_app::config::{ConfigStore, JsonConfigStore};
 
     use super::*;
 
@@ -581,5 +606,46 @@ mod tests {
         let received = listener.0.lock().unwrap();
         assert!(!received.is_empty());
         assert_eq!(received.last().unwrap().theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn settings_service_normalizes_and_persists_source_exclusions() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store.clone(), AppConfig::default()));
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        );
+
+        let updated = service
+            .update(SettingsPatch {
+                source_exclusions: Some(vec![
+                    "1Password".into(),
+                    "".into(),
+                    "1Password".into(),
+                    "Bitwarden".into(),
+                ]),
+                source_exclusion_patterns: Some(vec![
+                    "  pass  ".into(),
+                    "".into(),
+                    "   ".into(),
+                    "PASS".into(),
+                    "vault".into(),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(updated.source_exclusions, vec!["1Password", "Bitwarden"]);
+        assert_eq!(updated.source_exclusion_patterns, vec!["pass", "vault"]);
+
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.source_exclusions, r#"["1Password","Bitwarden"]"#);
+        assert_eq!(persisted.source_exclusion_patterns, r#"["pass","vault"]"#);
     }
 }

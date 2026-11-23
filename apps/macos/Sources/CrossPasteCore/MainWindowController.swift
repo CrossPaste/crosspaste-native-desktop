@@ -77,6 +77,7 @@ public enum MainWindowRoute: String, CaseIterable, Equatable, Hashable, Sendable
     // Settings sub-pages
     case appearanceSettings = "appearance_settings"
     case pasteboardSettings = "pasteboard_settings"
+    case sourceControl = "source_control_settings"
     case networkSettings = "network_settings"
     case storageSettings = "storage_settings"
 
@@ -86,7 +87,7 @@ public enum MainWindowRoute: String, CaseIterable, Equatable, Hashable, Sendable
     /// Root sidebar destination highlighted for this route (matching Kotlin `getRootRouteName`).
     public var sidebarRoot: MainWindowRoute {
         switch self {
-        case .appearanceSettings, .pasteboardSettings, .networkSettings, .storageSettings:
+        case .appearanceSettings, .pasteboardSettings, .sourceControl, .networkSettings, .storageSettings:
             return .settings
         default:
             return self
