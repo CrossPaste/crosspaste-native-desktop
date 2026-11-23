@@ -1258,6 +1258,7 @@ pub struct DevicesSnapshot {
     pub online_devices: Vec<PairedDeviceViewModel>,
     pub offline_devices: Vec<PairedDeviceViewModel>,
     pub nearby_devices: Vec<NearbyDeviceViewModel>,
+    pub blocked_devices: Vec<NearbyDeviceViewModel>,
     pub searching_nearby: bool,
     pub unverified_device: Option<PairedDeviceViewModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
@@ -1271,6 +1272,7 @@ impl From<ui::DevicesSnapshot> for DevicesSnapshot {
             online_devices: s.online_devices.into_iter().map(Into::into).collect(),
             offline_devices: s.offline_devices.into_iter().map(Into::into).collect(),
             nearby_devices: s.nearby_devices.into_iter().map(Into::into).collect(),
+            blocked_devices: s.blocked_devices.into_iter().map(Into::into).collect(),
             searching_nearby: s.searching_nearby,
             unverified_device: s.unverified_device.map(Into::into),
             pairing_sessions: s.pairing_sessions.into_iter().map(Into::into).collect(),
@@ -1513,6 +1515,10 @@ impl AppHost {
 
     pub fn block_nearby_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
         Ok(self.inner.block_nearby_device(&app_instance_id)?)
+    }
+
+    pub fn unblock_device(&self, app_instance_id: String) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.unblock_device(&app_instance_id)?)
     }
 
     pub fn add_device_manually(

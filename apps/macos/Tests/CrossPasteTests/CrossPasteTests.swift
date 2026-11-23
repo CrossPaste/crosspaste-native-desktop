@@ -366,6 +366,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func refreshNearbyDevices() throws {}
     func pairNearbyDevice(appInstanceId: String) throws {}
     func blockNearbyDevice(appInstanceId: String) throws {}
+    func unblockDevice(appInstanceId: String) throws -> Bool { false }
     func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome { .added }
     func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
     func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}

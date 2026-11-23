@@ -280,6 +280,7 @@ pub struct DevicesSnapshot {
     pub online_devices: Vec<PairedDeviceViewModel>,
     pub offline_devices: Vec<PairedDeviceViewModel>,
     pub nearby_devices: Vec<NearbyDeviceViewModel>,
+    pub blocked_devices: Vec<NearbyDeviceViewModel>,
     pub searching_nearby: bool,
     pub unverified_device: Option<PairedDeviceViewModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
@@ -548,6 +549,7 @@ impl DevicesService {
             online_devices: Vec::new(),
             offline_devices: Vec::new(),
             nearby_devices: Vec::new(),
+            blocked_devices: Vec::new(),
             searching_nearby: discovery.as_ref().is_some_and(|d| d.is_searching()),
             unverified_device: None,
             pairing_sessions: Vec::new(),
@@ -570,8 +572,11 @@ impl DevicesService {
             sticky_groups: Mutex::new(StickyDeviceGroups::default()),
             watcher_task: Mutex::new(None),
         });
-        service.recompute_and_publish();
+        // Subscribe to upstream channels before the initial recompute so no transition
+        // between reading and watching is missed, and `send_replace` retains the snapshot
+        // even before the first UI listener attaches.
         service.start_watcher();
+        service.recompute_and_publish();
         service
     }
 
@@ -703,11 +708,16 @@ impl DevicesService {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .partition(paired_vms);
 
-        let blacklisted_ids: HashSet<String> =
-            parse_blacklist(&self.config_manager.current().blacklist)
-                .into_iter()
-                .map(|info| info.app_info.app_instance_id)
-                .collect();
+        let blacklist_entries = parse_blacklist(&self.config_manager.current().blacklist);
+        let blacklisted_ids: HashSet<String> = blacklist_entries
+            .iter()
+            .map(|info| info.app_info.app_instance_id.clone())
+            .collect();
+        let mut blocked_devices: Vec<NearbyDeviceViewModel> = blacklist_entries
+            .iter()
+            .map(sync_info_to_nearby_vm)
+            .collect();
+        blocked_devices.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
 
         let nearby_devices = if let Some(discovery) = &self.discovery {
             let discovered = discovery.current_nearby_devices();
@@ -739,11 +749,13 @@ impl DevicesService {
             online_devices,
             offline_devices,
             nearby_devices,
+            blocked_devices,
             searching_nearby,
             unverified_device,
             pairing_sessions,
         };
-        let _ = self.snapshot_tx.send(next);
+        // `send_replace` stores the latest snapshot even when no subscriber is attached yet.
+        self.snapshot_tx.send_replace(next);
     }
 
     pub fn current_snapshot(&self) -> DevicesSnapshot {
@@ -782,20 +794,21 @@ impl DevicesService {
     }
 
     /// Refreshes a single paired device, holding for at least 2 seconds like Kotlin
-    /// `DeviceActionButton.kt`, and emitting an error notification on failure.
+    /// `DeviceActionButton.kt`, and emitting an error notification if the refresh fails
+    /// or the peer remains unreachable.
     pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
         let sync_manager = self.sync_manager.clone();
         let id = app_instance_id.to_owned();
-        let result = self.runtime.block_on(async move {
+        let ok = self.runtime.block_on(async move {
             let start = tokio::time::Instant::now();
-            sync_manager.refresh(std::slice::from_ref(&id)).await;
+            let resolved = sync_manager.refresh_one(&id).await;
             let elapsed = start.elapsed();
             if let Some(remaining) = MIN_MANUAL_REFRESH_DURATION.checked_sub(elapsed) {
                 tokio::time::sleep(remaining).await;
             }
-            Ok::<(), UiError>(())
+            resolved
         });
-        if result.is_err() {
+        if !ok {
             let title = self
                 .localization
                 .translate("refresh_connection_failed", &[]);
@@ -805,8 +818,11 @@ impl DevicesService {
                 NotificationMessageType::Error,
                 Some(DEFAULT_NOTIFICATION_DURATION_MS),
             );
+            return Err(UiError::SyncFailed(format!(
+                "failed to refresh connection for {app_instance_id}"
+            )));
         }
-        result
+        Ok(())
     }
 
     /// Triggers a manual mDNS re-browse without clearing already-discovered devices.
@@ -816,8 +832,8 @@ impl DevicesService {
         }
     }
 
-    /// Pairs a discovered nearby device by persisting its `SyncInfo` (matching Kotlin
-    /// `NearbyDeviceActions.pairNearbyDevice`).
+    /// Pairs a discovered nearby device by inserting its `SyncInfo` if not already known
+    /// (matching Kotlin `NearbyDeviceActions.pairNearbyDevice` without overwriting paired endpoints).
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
         let Some(discovery) = &self.discovery else {
             return Err(UiError::InvalidInput(
@@ -830,8 +846,9 @@ impl DevicesService {
                 "nearby device not found: {app_instance_id}"
             )));
         };
-        self.sync_manager.to_verify(app_instance_id);
-        self.sync_manager.update_sync_info(sync_info);
+        if self.sync_manager.add_new_sync_info(sync_info) {
+            self.sync_manager.to_verify(app_instance_id);
+        }
         Ok(())
     }
 
@@ -875,12 +892,39 @@ impl DevicesService {
         Ok(())
     }
 
+    /// Removes a previously blocked device from `config.blacklist` (matching Kotlin
+    /// `GeneralNearbyDeviceManager.unblockDevice`).
+    pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
+        let list = parse_blacklist(&self.config_manager.current().blacklist);
+        let original_len = list.len();
+        let remaining: Vec<SyncInfo> = list
+            .into_iter()
+            .filter(|item| item.app_info.app_instance_id != app_instance_id)
+            .collect();
+        if remaining.len() == original_len {
+            return Ok(false);
+        }
+        let encoded = serde_json::to_string(&remaining)
+            .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
+        self.config_manager
+            .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+            .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
+        Ok(true)
+    }
+
     /// Manually fetches `SyncInfo` from `ip:port` and adds the device if reachable and
     /// discoverable, emitting localized error notifications on failure (matching Kotlin
-    /// `AddDeviceDialog.kt`).
+    /// `AddDeviceDialog.kt`). Existing paired devices are never overwritten with
+    /// unauthenticated endpoints; they are routed through the authenticated discovery
+    /// refresh path instead.
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
         let trimmed_ip = ip.trim();
-        if !is_valid_ipv4(trimmed_ip) || port == 0 {
+        let Ok(parsed_ip) = trimmed_ip.parse::<Ipv4Addr>() else {
+            return Err(UiError::InvalidInput(
+                "invalid IP address or port".to_owned(),
+            ));
+        };
+        if port == 0 {
             return Err(UiError::InvalidInput(
                 "invalid IP address or port".to_owned(),
             ));
@@ -894,9 +938,31 @@ impl DevicesService {
 
         match fetched {
             Ok(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
-                self.sync_manager
-                    .to_verify(&sync_info.app_info.app_instance_id);
-                self.sync_manager.update_sync_info(&sync_info);
+                let peer_id = sync_info.app_info.app_instance_id.clone();
+                if peer_id == self.app_info.app_instance_id {
+                    return Ok(AddDeviceOutcome::Added);
+                }
+                if self.sync_manager.add_new_sync_info(&sync_info) {
+                    self.sync_manager.to_verify(&peer_id);
+                } else {
+                    // Existing device: do not overwrite its stored endpoint without
+                    // authentication. Re-open verification if still UNVERIFIED; otherwise
+                    // probe via the authenticated discovery refresh path.
+                    let existing_unverified = self
+                        .sync_manager
+                        .current_real_time_sync_runtime_infos()
+                        .iter()
+                        .any(|info| {
+                            info.app_instance_id == peer_id
+                                && info.connect_state == sync_state::UNVERIFIED
+                        });
+                    if existing_unverified {
+                        self.sync_manager.to_verify(&peer_id);
+                    } else {
+                        self.sync_manager
+                            .refresh_from_discovery(sync_info, &[std::net::IpAddr::V4(parsed_ip)]);
+                    }
+                }
                 Ok(AddDeviceOutcome::Added)
             }
             Ok(_) => {

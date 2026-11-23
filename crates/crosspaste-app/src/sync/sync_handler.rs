@@ -212,13 +212,14 @@ impl SyncHandler {
     }
 
     /// Forces an immediate resolve and awaits completion (Kotlin `SyncHandler.resolveSync`).
-    pub async fn refresh_resolve(&self) {
+    /// Returns `true` when the resolver ran to completion and `false` if dropped/cancelled.
+    pub async fn refresh_resolve(&self) -> bool {
         let (on_complete, completed) = oneshot::channel();
         self.emitter.emit(SyncEvent::ForceResolve {
             sync_runtime_info: self.current_sync_runtime_info(),
             callback: self.emitter.callback(Some(on_complete)),
         });
-        let _ = completed.await;
+        completed.await.is_ok()
     }
 
     /// Discovery-driven fast reconnect, for when mDNS sees a paired but disconnected peer

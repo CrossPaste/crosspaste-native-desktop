@@ -285,6 +285,13 @@ impl AppHost {
         self.devices.block_nearby_device(app_instance_id)
     }
 
+    pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.unblock_device(app_instance_id)
+    }
+
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
         if !self.is_running() {
             return Err(UiError::HostStopped);
@@ -1471,6 +1478,51 @@ mod tests {
                 .is_none(),
             "claimed cut must never be restored to LOADED by late cancel_cut"
         );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn current_devices_is_populated_before_subscribe_and_refresh_failure_notifies() {
+        struct CollectingNotifications(Mutex<Vec<crate::notifications::UiNotification>>);
+        impl NotificationListener for CollectingNotifications {
+            fn on_notification(&self, notification: crate::notifications::UiNotification) {
+                self.0.lock().unwrap().push(notification);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        // Before any `subscribe_devices` listener attaches, `current_devices()` must already
+        // hold the initial computed snapshot (`revision >= 1`).
+        let snapshot = host.current_devices().unwrap();
+        assert!(
+            snapshot.revision >= 1,
+            "expected initial computed snapshot revision >= 1, got {}",
+            snapshot.revision
+        );
+        assert!(snapshot.blocked_devices.is_empty());
+
+        // `unblock_device` on a non-existent id returns false cleanly.
+        assert!(!host.unblock_device("missing-device").unwrap());
+
+        // Refreshing a missing/unreachable device must emit the localized failure toast.
+        let collector = Arc::new(CollectingNotifications(Mutex::new(Vec::new())));
+        let _sub = host.subscribe_notifications(collector.clone()).unwrap();
+        let err = host.refresh_device("missing-peer");
+        assert!(matches!(err, Err(UiError::SyncFailed(_))));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !collector.0.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = collector.0.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].message_type, NotificationMessageType::Error);
 
         host.shutdown();
     }

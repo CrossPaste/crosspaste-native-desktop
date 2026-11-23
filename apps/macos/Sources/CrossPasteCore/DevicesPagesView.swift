@@ -135,31 +135,53 @@ public struct DevicesPageView: View {
             )
             .environment(\.crossPasteTheme, theme)
         }
-        .sheet(
-            item: Binding(
-                get: {
-                    devicesStore.snapshot.unverifiedDevice.map { UnverifiedDeviceSheetItem(device: $0) }
-                },
-                set: { item in
-                    if item == nil, let current = devicesStore.snapshot.unverifiedDevice {
-                        devicesStore.ignoreVerifyDevice(appInstanceId: current.appInstanceId)
-                    }
-                }
-            )
-        ) { item in
-            PairingV3TrustDeviceSheet(
-                localeStore: localeStore,
-                devicesStore: devicesStore,
-                device: item.device
-            )
-            .environment(\.crossPasteTheme, theme)
-        }
     }
 }
 
-private struct UnverifiedDeviceSheetItem: Identifiable {
+struct UnverifiedDeviceSheetItem: Identifiable {
     let device: PairedDeviceViewModel
     var id: String { device.appInstanceId }
+}
+
+/// Reusable blacklist device row for `NetworkSettingsView` (matches Kotlin `BlackListDeviceView.kt`).
+struct BlockedDeviceRowCard: View {
+    @ObservedObject var localeStore: LocaleStore
+    let device: NearbyDeviceViewModel
+    let onUnblock: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        DeviceCardContainer(isClickable: false, onClick: nil) {
+            HStack(spacing: CrossPasteUISize.medium) {
+                DevicePlatformBadge(icon: device.platformKind.icon, tint: theme.infoColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.deviceName)
+                        .font(theme.font(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.onBackground)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text("\(device.platformDisplayName) \(device.platformVersion)")
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                CircleIconActionButton(
+                    icon: .remove,
+                    containerColor: theme.errorContainer,
+                    contentColor: theme.onErrorContainer,
+                    helpText: localeStore.t("remove_blacklist"),
+                    action: onUnblock
+                )
+            }
+        }
+    }
 }
 
 // MARK: - Device Detail Page (`DeviceDetailContentView.kt` 1:1 parity)
@@ -1560,7 +1582,7 @@ private struct RemoveDeviceSheet: View {
 
 // MARK: - Pairing v3 Trust Device Dialog (`PairingV3TrustDeviceDialog.kt` 1:1 parity)
 
-private struct PairingV3TrustDeviceSheet: View {
+struct PairingV3TrustDeviceSheet: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var devicesStore: DevicesStore
     let device: PairedDeviceViewModel

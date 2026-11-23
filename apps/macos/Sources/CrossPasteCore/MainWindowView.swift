@@ -86,6 +86,25 @@ public struct MainWindowView: View {
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .preferredColorScheme(preferredScheme)
+        .sheet(
+            item: Binding(
+                get: {
+                    devicesStore.snapshot.unverifiedDevice.map { UnverifiedDeviceSheetItem(device: $0) }
+                },
+                set: { item in
+                    if item == nil, let current = devicesStore.snapshot.unverifiedDevice {
+                        devicesStore.ignoreVerifyDevice(appInstanceId: current.appInstanceId)
+                    }
+                }
+            )
+        ) { item in
+            PairingV3TrustDeviceSheet(
+                localeStore: localeStore,
+                devicesStore: devicesStore,
+                device: item.device
+            )
+            .environment(\.crossPasteTheme, activeTheme)
+        }
     }
 
     // MARK: - Sidebar (`MainMenuView.kt`, 160 pt)
@@ -312,7 +331,8 @@ public struct MainWindowView: View {
         case .networkSettings:
             NetworkSettingsView(
                 localeStore: localeStore,
-                settingsStore: settingsStore
+                settingsStore: settingsStore,
+                devicesStore: devicesStore
             )
         case .storageSettings:
             StorageSettingsView(

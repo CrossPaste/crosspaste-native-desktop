@@ -73,6 +73,7 @@ public final class DevicesStore: ObservableObject {
             onlineDevices: [],
             offlineDevices: [],
             nearbyDevices: [],
+            blockedDevices: [],
             searchingNearby: false,
             unverifiedDevice: nil,
             pairingSessions: []
@@ -176,6 +177,13 @@ public final class DevicesStore: ObservableObject {
         guard let host else { return }
         Task.detached(priority: .userInitiated) {
             try? host.blockNearbyDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    public func unblockDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            _ = try? host.unblockDevice(appInstanceId: appInstanceId)
         }
     }
 

@@ -316,22 +316,48 @@ impl SyncManager {
         self.ignore_verify_set.borrow().clone()
     }
 
-    /// Records a discovered or manually added peer's `SyncInfo` (Kotlin `updateSyncInfo`).
-    pub fn update_sync_info(&self, sync_info: &SyncInfo) {
+    /// Inserts a newly discovered or manually added peer's `SyncInfo` only if that
+    /// `app_instance_id` is not already stored locally.
+    ///
+    /// Existing paired devices must update their endpoints through the authenticated
+    /// `refresh_endpoint` / heartbeat paths rather than unauthenticated manual-add payloads.
+    /// Returns `true` if a new record was inserted, `false` if the peer already existed
+    /// (or is being removed / failed to persist).
+    pub fn add_new_sync_info(&self, sync_info: &SyncInfo) -> bool {
         let app_instance_id = &sync_info.app_info.app_instance_id;
         let removing = lock(&self.removing_devices);
         if removing.contains(app_instance_id) {
-            tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
-            return;
+            tracing::info!("Drop SyncInfo insert for {app_instance_id}: removal in progress");
+            return false;
         }
-        if let Err(e) = self
+        match self
+            .sync_runtime_info_dao
+            .get_sync_runtime_info(app_instance_id)
+        {
+            Ok(Some(_)) => {
+                tracing::info!(
+                    "Skip unauthenticated SyncInfo overwrite for existing device {app_instance_id}"
+                );
+                return false;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!("failed to check existing device {app_instance_id}: {e}");
+                return false;
+            }
+        }
+        match self
             .sync_runtime_info_dao
             .insert_or_update_sync_info(sync_info, None)
         {
-            tracing::error!(
-                "failed to save the sync info of {}: {e}",
-                sync_info.app_info.app_instance_id
-            );
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(
+                    "failed to save the sync info of {}: {e}",
+                    sync_info.app_info.app_instance_id
+                );
+                false
+            }
         }
     }
 
@@ -347,10 +373,30 @@ impl SyncManager {
         let mut set = JoinSet::new();
         for handler in handlers {
             set.spawn(async move {
-                handler.refresh_resolve().await;
+                let _ = handler.refresh_resolve().await;
             });
         }
         while set.join_next().await.is_some() {}
+    }
+
+    /// Refreshes a single device and reports whether the resolve succeeded in reaching a
+    /// non-disconnected state (returns `false` when the handler is missing, resolve was
+    /// cancelled, or the device remains `DISCONNECTED` after probing).
+    pub async fn refresh_one(&self, app_instance_id: &str) -> bool {
+        let Some(handler) = self.get_sync_handler(app_instance_id) else {
+            return false;
+        };
+        if !handler.refresh_resolve().await {
+            return false;
+        }
+        let state = self
+            .sync_runtime_info_dao
+            .get_sync_runtime_info(app_instance_id)
+            .ok()
+            .flatten()
+            .map(|info| info.connect_state)
+            .unwrap_or(crosspaste_storage::sync::sync_state::DISCONNECTED);
+        state != crosspaste_storage::sync::sync_state::DISCONNECTED
     }
 
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
@@ -521,6 +567,25 @@ mod tests {
         let stored = desktop.stored("tablet");
         assert_eq!(stored.connect_host_address, None);
         assert_eq!(stored.host_info_list.len(), 1);
+    }
+
+    #[test]
+    fn add_new_sync_info_inserts_new_peer_without_overwriting_existing_endpoint() {
+        let desktop = Device::new("desktop");
+        let manager = desktop.sync_manager();
+        let original = sync_info("phone", vec![host_at("192.168.1.20", 24)]);
+        assert!(manager.add_new_sync_info(&original));
+
+        // A spoofed/unauthenticated payload for the same appInstanceId must not overwrite
+        // the stored port or merge attacker-controlled host addresses.
+        let mut spoofed = sync_info("phone", vec![host_at("10.99.99.99", 8)]);
+        spoofed.endpoint_info.port = 55555;
+        assert!(!manager.add_new_sync_info(&spoofed));
+
+        let stored = desktop.stored("phone");
+        assert_eq!(stored.port, 13129);
+        assert_eq!(stored.host_info_list.len(), 1);
+        assert_eq!(stored.host_info_list[0].host_address, "192.168.1.20");
     }
 
     #[tokio::test]
