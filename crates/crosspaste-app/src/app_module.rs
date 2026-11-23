@@ -531,6 +531,9 @@ impl AppModule {
                 "Expected a file or image paste",
             ));
         }
+        // Product design: explicit manual sync ("Sync to" / CLI send-file) has highest priority
+        // and keeps its existing startup-configured check rather than blocking on runtime auto-sync
+        // type toggle changes.
         if !self.paste_sync_config.allows_paste(&paste) {
             return Err(ClientApiError::with_code(
                 Code::SYNC_NOT_ALLOW_SEND_BY_APP,

@@ -49,6 +49,9 @@ impl PastePullTrigger {
         let service = self.pull_service.clone();
         let config_manager = self.config_manager.clone();
         let static_enabled = self.enabled;
+        // Product design: catch-up history pull only triggers on startup / peer connection
+        // transitions, not retroactively for already-connected peers when `enableAutoPastePull`
+        // is toggled mid-session.
         self.task = Some(tokio::spawn(collect(devices, move |peer| {
             let service = service.clone();
             let config_manager = config_manager.clone();

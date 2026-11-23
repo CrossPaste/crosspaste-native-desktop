@@ -412,6 +412,9 @@ impl MacosPasteboardService {
         if change.remote == RemoteSource::UniversalClipboard {
             debug!("Universal Clipboard content");
         }
+        // Product design: resuming clipboard listening only captures changes triggered after
+        // listening is active, using the first post-resume poll to establish the new baseline
+        // without polling AppKit while paused.
         if resumed_from_pause {
             debug!("Synced change count after resuming pasteboard listening");
             None
