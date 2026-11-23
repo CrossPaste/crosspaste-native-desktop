@@ -1226,32 +1226,26 @@ struct AboutSettingsView: View {
             VStack(spacing: 0) {
                 // Brand Section
                 VStack(spacing: 0) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .fill(theme.brandGradient)
-                            .frame(width: 60, height: 60)
-                        CrossPasteIconView(.appLogo, size: 42)
-                    }
-                    .onTapGesture(count: 5) {
+                    AnimatedCrossPasteLogoView(size: 64) {
                         settingsStore.update(
                             SettingsPatch(enableDebugMode: !settingsStore.snapshot.enableDebugMode)
                         )
                     }
 
                     Text(settingsStore.snapshot.enableDebugMode ? "CrossPaste [Debug]" : "CrossPaste")
-                        .font(theme.font(size: 20, weight: .bold))
+                        .font(theme.font(size: 22, weight: .bold))
                         .foregroundStyle(theme.onSurface)
                         .padding(.top, 10)
 
                     Text("Version \(settingsStore.snapshot.appVersion)")
                         .font(theme.font(size: 12))
                         .foregroundStyle(theme.onSurfaceVariant)
-                        .padding(.top, 2)
+                        .padding(.top, 3)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         AboutSocialButton(
                             icon: .brandGithub,
-                            iconSize: 18,
+                            iconSize: 19,
                             label: "GitHub",
                             identifier: "AboutSocialButton-github"
                         ) {
@@ -1259,7 +1253,7 @@ struct AboutSettingsView: View {
                         }
                         AboutSocialButton(
                             icon: .brandX,
-                            iconSize: 14,
+                            iconSize: 15,
                             label: "X",
                             identifier: "AboutSocialButton-x"
                         ) {
@@ -1267,14 +1261,14 @@ struct AboutSettingsView: View {
                         }
                         AboutSocialButton(
                             icon: .language,
-                            iconSize: 18,
+                            iconSize: 19,
                             label: localeStore.t("official_website"),
                             identifier: "AboutSocialButton-website"
                         ) {
                             openURL("https://crosspaste.com")
                         }
                     }
-                    .padding(.top, 12)
+                    .padding(.top, 14)
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 16)
@@ -1286,8 +1280,7 @@ struct AboutSettingsView: View {
                         title: localeStore.t("official_website"),
                         subtitle: localeStore.t("official_website_desc"),
                         icon: .language,
-                        iconColor: theme.iconColors.blue,
-                        isSmall: true
+                        iconColor: theme.iconColors.blue
                     ) {
                         openURL("https://crosspaste.com")
                     }
@@ -1296,8 +1289,7 @@ struct AboutSettingsView: View {
                         title: localeStore.t("getting_started"),
                         subtitle: localeStore.t("getting_started_desc"),
                         icon: .school,
-                        iconColor: theme.iconColors.green,
-                        isSmall: true
+                        iconColor: theme.iconColors.green
                     ) {
                         openURL("https://crosspaste.com/tutorial/pasteboard")
                     }
@@ -1306,8 +1298,7 @@ struct AboutSettingsView: View {
                         title: localeStore.t("change_log"),
                         subtitle: localeStore.t("change_log_desc"),
                         icon: .autoAwesome,
-                        iconColor: theme.iconColors.purple,
-                        isSmall: true
+                        iconColor: theme.iconColors.purple
                     ) {
                         router.navigateAndClearStack(to: .changeLog)
                     }
@@ -1316,15 +1307,14 @@ struct AboutSettingsView: View {
                 // Support Section
                 SettingSectionHeader(
                     title: localeStore.t("support"),
-                    topPadding: CrossPasteUISize.small
+                    topPadding: CrossPasteUISize.medium
                 )
                 SettingSectionCard {
                     SettingNavRow(
                         title: localeStore.t("feedback"),
                         subtitle: localeStore.t("feedback_desc"),
                         icon: .feedback,
-                        iconColor: theme.iconColors.amber,
-                        isSmall: true
+                        iconColor: theme.iconColors.amber
                     ) {
                         openURL("https://github.com/CrossPaste/crosspaste-desktop/issues")
                     }
@@ -1333,15 +1323,14 @@ struct AboutSettingsView: View {
                         title: localeStore.t("contact_us"),
                         subtitle: localeStore.t("contact_us_desc"),
                         icon: .mail,
-                        iconColor: theme.iconColors.cyan,
-                        isSmall: true
+                        iconColor: theme.iconColors.cyan
                     ) {
                         openURL("mailto:support@crosspaste.com")
                     }
                 }
 
                 // Footer
-                VStack(spacing: 4) {
+                VStack(spacing: 5) {
                     HStack(spacing: 5) {
                         Text("Made with")
                             .font(theme.font(size: 11))
@@ -1357,7 +1346,7 @@ struct AboutSettingsView: View {
                         .foregroundStyle(theme.onSurfaceVariant)
                 }
                 .padding(.top, 14)
-                .padding(.bottom, 12)
+                .padding(.bottom, 14)
             }
             .padding(.horizontal, CrossPasteUISize.medium)
         }
@@ -1384,7 +1373,7 @@ private struct AboutSocialButton: View {
         Button(action: action) {
             CrossPasteIconView(icon, size: iconSize)
                 .foregroundStyle(isHovered ? theme.primary : theme.onSurfaceVariant)
-                .frame(width: 36, height: 36)
+                .frame(width: 38, height: 38)
                 .background(
                     Circle()
                         .fill(isHovered ? theme.primaryContainer : theme.sectionCardBackground)

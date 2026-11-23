@@ -4874,4 +4874,13 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(FakeAppHost().appVersion(), "3.0.0")
         XCTAssertNotNil(CrossPasteIcon.brandGithub.nsImage(size: 18))
     }
+
+    func testAnimatedCrossPasteGlyphGeometryMatchesSixStrokesAndPositiveLengths() {
+        let geometry = CrossPasteGlyphMetrics.geometry
+        XCTAssertEqual(geometry.strokes.count, 6)
+        XCTAssertTrue(geometry.strokes.allSatisfy { $0.length > 0 })
+        XCTAssertGreaterThan(geometry.totalLength, 2500)
+        XCTAssertGreaterThan(geometry.shoulderAt, 0)
+        XCTAssertLessThan(geometry.shoulderAt, geometry.totalLength)
+    }
 }
