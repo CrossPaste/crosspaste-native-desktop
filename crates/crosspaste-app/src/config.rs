@@ -117,9 +117,6 @@ pub struct AppConfig {
     /// Whether the clipboard is captured at all.
     #[serde(default = "default_true")]
     pub enable_pasteboard_listening: bool,
-    /// Whether the content already on the clipboard at launch is ignored.
-    #[serde(default = "default_true")]
-    pub enable_skip_pre_launch_pasteboard_content: bool,
     /// When true, clipboard writes include only items in the primary item's category (files vs
     /// non-file content); when false, every item is offered.
     #[serde(default = "default_true")]
@@ -237,7 +234,6 @@ impl Default for AppConfig {
             large_file_destination_path: String::new(),
             enable_remote_show_pairing_code: true,
             enable_pasteboard_listening: true,
-            enable_skip_pre_launch_pasteboard_content: true,
             paste_primary_type_only: true,
             last_pasteboard_change_count: default_last_pasteboard_change_count(),
             source_exclusions: default_empty_json_list(),
@@ -533,14 +529,12 @@ mod tests {
                 "sourceExclusionPatterns":"[\"pass\"]"}"#,
         );
         assert!(!config.enable_pasteboard_listening);
-        assert!(!config.enable_skip_pre_launch_pasteboard_content);
         assert_eq!(config.last_pasteboard_change_count, 4711);
         assert_eq!(config.source_exclusions, r#"["Bitwarden"]"#);
         assert_eq!(config.source_exclusion_patterns, r#"["pass"]"#);
 
         let defaults = AppConfig::default();
         assert!(defaults.enable_pasteboard_listening);
-        assert!(defaults.enable_skip_pre_launch_pasteboard_content);
         assert_eq!(defaults.last_pasteboard_change_count, -1);
         assert_eq!(defaults.source_exclusions, "[]");
         assert_eq!(defaults.source_exclusion_patterns, "[]");

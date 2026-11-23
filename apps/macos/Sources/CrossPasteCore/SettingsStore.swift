@@ -83,10 +83,11 @@ public final class SettingsStore: ObservableObject {
             showPastePanelButton: false,
             pastePanelButtonSize: .normal,
             enablePasteboardListening: true,
-            enableSkipPreLaunchPasteboardContent: true,
             pastePrimaryTypeOnly: true,
             enableUrlPreview: true,
             enableSoundEffect: true,
+            sourceExclusions: [],
+            sourceExclusionPatterns: [],
             maxNonFilePasteSizeMib: 8,
             maxBackupFileSizeMib: 32,
             largeFileDestinationPath: "",
@@ -176,6 +177,46 @@ public final class SettingsStore: ObservableObject {
         }
     }
 
+    public func distinctPasteSources() -> [String] {
+        (try? host?.distinctPasteSources()) ?? []
+    }
+
+    public func resolveSourceIconPath(for source: String) -> String? {
+        (try? host?.resolveSourceIconPath(source: source)) ?? nil
+    }
+
+    public func addSourceExclusion(_ source: String) {
+        guard !source.isEmpty else { return }
+        var current = snapshot.sourceExclusions
+        guard !current.contains(source) else { return }
+        current.append(source)
+        update(SettingsPatch(sourceExclusions: current))
+    }
+
+    public func removeSourceExclusion(_ source: String) {
+        let updated = snapshot.sourceExclusions.filter { $0 != source }
+        guard updated != snapshot.sourceExclusions else { return }
+        update(SettingsPatch(sourceExclusions: updated))
+    }
+
+    @discardableResult
+    public func addSourceExclusionPattern(_ pattern: String) -> Bool {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var current = snapshot.sourceExclusionPatterns
+        if current.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return false
+        }
+        current.append(trimmed)
+        return update(SettingsPatch(sourceExclusionPatterns: current))
+    }
+
+    public func removeSourceExclusionPattern(_ pattern: String) {
+        let updated = snapshot.sourceExclusionPatterns.filter { $0 != pattern }
+        guard updated != snapshot.sourceExclusionPatterns else { return }
+        update(SettingsPatch(sourceExclusionPatterns: updated))
+    }
+
     public static func applyAppearance(for themeMode: ThemeMode) {
         guard let app = NSApp else { return }
         switch themeMode {
@@ -219,10 +260,27 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.showPastePanelButton { next.showPastePanelButton = v }
         if let v = patch.pastePanelButtonSize { next.pastePanelButtonSize = v }
         if let v = patch.enablePasteboardListening { next.enablePasteboardListening = v }
-        if let v = patch.enableSkipPreLaunchPasteboardContent { next.enableSkipPreLaunchPasteboardContent = v }
         if let v = patch.pastePrimaryTypeOnly { next.pastePrimaryTypeOnly = v }
         if let v = patch.enableUrlPreview { next.enableUrlPreview = v }
         if let v = patch.enableSoundEffect { next.enableSoundEffect = v }
+        if let v = patch.sourceExclusions {
+            var deduped: [String] = []
+            for item in v where !item.isEmpty && !deduped.contains(item) {
+                deduped.append(item)
+            }
+            next.sourceExclusions = deduped
+        }
+        if let v = patch.sourceExclusionPatterns {
+            var deduped: [String] = []
+            for raw in v {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if !deduped.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                    deduped.append(trimmed)
+                }
+            }
+            next.sourceExclusionPatterns = deduped
+        }
         if let v = patch.maxNonFilePasteSizeMib { next.maxNonFilePasteSizeMib = v }
         if let v = patch.maxBackupFileSizeMib { next.maxBackupFileSizeMib = v }
         if let v = patch.largeFileDestinationPath { next.largeFileDestinationPath = v }

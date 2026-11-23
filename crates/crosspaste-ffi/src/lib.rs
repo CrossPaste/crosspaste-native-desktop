@@ -662,10 +662,11 @@ pub struct SettingsSnapshot {
     pub show_paste_panel_button: bool,
     pub paste_panel_button_size: PastePanelButtonSize,
     pub enable_pasteboard_listening: bool,
-    pub enable_skip_pre_launch_pasteboard_content: bool,
     pub paste_primary_type_only: bool,
     pub enable_url_preview: bool,
     pub enable_sound_effect: bool,
+    pub source_exclusions: Vec<String>,
+    pub source_exclusion_patterns: Vec<String>,
     pub max_non_file_paste_size_mib: i64,
     pub max_backup_file_size_mib: i64,
     pub large_file_destination_path: String,
@@ -713,10 +714,11 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             show_paste_panel_button: s.show_paste_panel_button,
             paste_panel_button_size: s.paste_panel_button_size.into(),
             enable_pasteboard_listening: s.enable_pasteboard_listening,
-            enable_skip_pre_launch_pasteboard_content: s.enable_skip_pre_launch_pasteboard_content,
             paste_primary_type_only: s.paste_primary_type_only,
             enable_url_preview: s.enable_url_preview,
             enable_sound_effect: s.enable_sound_effect,
+            source_exclusions: s.source_exclusions,
+            source_exclusion_patterns: s.source_exclusion_patterns,
             max_non_file_paste_size_mib: s.max_non_file_paste_size_mib,
             max_backup_file_size_mib: s.max_backup_file_size_mib,
             large_file_destination_path: s.large_file_destination_path,
@@ -772,13 +774,15 @@ pub struct SettingsPatch {
     #[uniffi(default = None)]
     pub enable_pasteboard_listening: Option<bool>,
     #[uniffi(default = None)]
-    pub enable_skip_pre_launch_pasteboard_content: Option<bool>,
-    #[uniffi(default = None)]
     pub paste_primary_type_only: Option<bool>,
     #[uniffi(default = None)]
     pub enable_url_preview: Option<bool>,
     #[uniffi(default = None)]
     pub enable_sound_effect: Option<bool>,
+    #[uniffi(default = None)]
+    pub source_exclusions: Option<Vec<String>>,
+    #[uniffi(default = None)]
+    pub source_exclusion_patterns: Option<Vec<String>>,
     #[uniffi(default = None)]
     pub max_non_file_paste_size_mib: Option<i64>,
     #[uniffi(default = None)]
@@ -847,10 +851,11 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             show_paste_panel_button: p.show_paste_panel_button,
             paste_panel_button_size: p.paste_panel_button_size.map(Into::into),
             enable_pasteboard_listening: p.enable_pasteboard_listening,
-            enable_skip_pre_launch_pasteboard_content: p.enable_skip_pre_launch_pasteboard_content,
             paste_primary_type_only: p.paste_primary_type_only,
             enable_url_preview: p.enable_url_preview,
             enable_sound_effect: p.enable_sound_effect,
+            source_exclusions: p.source_exclusions,
+            source_exclusion_patterns: p.source_exclusion_patterns,
             max_non_file_paste_size_mib: p.max_non_file_paste_size_mib,
             max_backup_file_size_mib: p.max_backup_file_size_mib,
             large_file_destination_path: p.large_file_destination_path,
@@ -1123,6 +1128,17 @@ impl AppHost {
             .into_iter()
             .map(Into::into)
             .collect()
+    }
+
+    pub fn distinct_paste_sources(&self) -> Result<Vec<String>, CrossPasteError> {
+        Ok(self.inner.distinct_paste_sources()?)
+    }
+
+    pub fn resolve_source_icon_path(
+        &self,
+        source: String,
+    ) -> Result<Option<String>, CrossPasteError> {
+        Ok(self.inner.resolve_source_icon_path(&source)?)
     }
 
     pub fn shutdown(&self) {

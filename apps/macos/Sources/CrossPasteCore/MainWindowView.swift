@@ -272,6 +272,12 @@ public struct MainWindowView: View {
         case .pasteboardSettings:
             PasteboardSettingsView(
                 localeStore: localeStore,
+                settingsStore: settingsStore,
+                router: router
+            )
+        case .sourceControl:
+            SourceControlView(
+                localeStore: localeStore,
                 settingsStore: settingsStore
             )
         case .networkSettings:
