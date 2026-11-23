@@ -7,6 +7,8 @@ import SwiftUI
 public struct MainWindowView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
+    @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var router: MainWindowRouter
 
     @Environment(\.colorScheme) private var systemColorScheme
@@ -37,6 +39,8 @@ public struct MainWindowView: View {
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
+        devicesStore: DevicesStore,
+        notificationStore: NotificationStore,
         router: MainWindowRouter,
         alwaysOnTop: Bool,
         onToggleAlwaysOnTop: @escaping () -> Void,
@@ -46,6 +50,8 @@ public struct MainWindowView: View {
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
+        self.devicesStore = devicesStore
+        self.notificationStore = notificationStore
         self.router = router
         self.alwaysOnTop = alwaysOnTop
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
@@ -56,20 +62,24 @@ public struct MainWindowView: View {
 
     public var body: some View {
         let activeTheme = theme
-        HStack(spacing: 0) {
-            sidebarColumn
-                .frame(width: MainWindowMetrics.sidebarWidth)
-                .frame(maxHeight: .infinity)
-                .background(activeTheme.sidebarBackground)
+        ZStack {
+            HStack(spacing: 0) {
+                sidebarColumn
+                    .frame(width: MainWindowMetrics.sidebarWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(activeTheme.sidebarBackground)
 
-            Rectangle()
-                .fill(activeTheme.outlineVariant)
-                .frame(width: MainWindowMetrics.dividerWidth)
-                .frame(maxHeight: .infinity)
+                Rectangle()
+                    .fill(activeTheme.outlineVariant)
+                    .frame(width: MainWindowMetrics.dividerWidth)
+                    .frame(maxHeight: .infinity)
 
-            contentColumn
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(activeTheme.contentBackground)
+                contentColumn
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(activeTheme.contentBackground)
+            }
+
+            NotificationToastOverlay(notificationStore: notificationStore)
         }
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.crossPasteTheme, activeTheme)
@@ -223,6 +233,25 @@ public struct MainWindowView: View {
 
             Spacer()
 
+            // Notification center bell button (mirrors Kotlin `MainWindow.kt`, badge ready for NotificationCenter)
+            Button {
+                // Notification Center view will be wired here in a follow-up milestone.
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    CrossPasteIconView(.notifications, size: 20)
+                        .foregroundStyle(theme.onSurface)
+                        .frame(width: 32, height: 32)
+                    if notificationStore.hasSavedNotifications {
+                        Circle()
+                            .fill(theme.primary)
+                            .frame(width: 7, height: 7)
+                            .offset(x: -5, y: 5)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help(localeStore.t("notification_center"))
+
             Button(action: onToggleAlwaysOnTop) {
                 CrossPasteIconView(alwaysOnTop ? .pushPinFilled : .pushPin, size: 20)
                     .foregroundStyle(alwaysOnTop ? theme.primary : theme.onSurface)
@@ -299,10 +328,24 @@ public struct MainWindowView: View {
                 router: router
             )
         case .devices:
-            PlaceholderRouteView(
-                icon: .devices,
-                title: localeStore.t("devices"),
-                subtitle: "Device list and sync status UI will arrive in the next milestone."
+            DevicesPageView(
+                localeStore: localeStore,
+                devicesStore: devicesStore,
+                router: router
+            )
+        case let .deviceDetail(appInstanceId):
+            DeviceDetailPageView(
+                localeStore: localeStore,
+                devicesStore: devicesStore,
+                router: router,
+                appInstanceId: appInstanceId
+            )
+        case let .nearbyDeviceDetail(appInstanceId):
+            NearbyDeviceDetailPageView(
+                localeStore: localeStore,
+                devicesStore: devicesStore,
+                router: router,
+                appInstanceId: appInstanceId
             )
         case .pairingCode:
             PlaceholderRouteView(

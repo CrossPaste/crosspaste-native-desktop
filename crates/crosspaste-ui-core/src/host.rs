@@ -11,6 +11,10 @@ use crosspaste_storage::paste::files::clear_paste_data;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
+use crate::devices::{
+    AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
+    PairingV3UiResult,
+};
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::i18n::{
@@ -20,6 +24,10 @@ use crate::i18n::{
 use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
     PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+use crate::notifications::{
+    NotificationListener, NotificationMessageType, NotificationService,
+    NotificationSubscriptionHandle,
 };
 use crate::relative_time::RelativeTime;
 use crate::settings::{
@@ -38,7 +46,9 @@ pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
     localization: Arc<LocalizationService>,
+    notifications: Arc<NotificationService>,
     settings: Arc<SettingsService>,
+    devices: Arc<DevicesService>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
@@ -75,6 +85,7 @@ impl AppHost {
             initial_language.as_deref(),
             runtime.clone(),
         ));
+        let notifications = Arc::new(NotificationService::new(runtime.clone()));
         let settings = Arc::new(SettingsService::new(
             app.config_manager().clone(),
             app.effective_storage_root().to_path_buf(),
@@ -82,6 +93,19 @@ impl AppHost {
             apply_launch_at_login,
             runtime.clone(),
         ));
+        let devices = DevicesService::new(
+            app.app_info().clone(),
+            env!("CARGO_PKG_VERSION"),
+            app.server_port_receiver(),
+            app.sync_manager().clone(),
+            app.discovery().cloned(),
+            app.config_manager().clone(),
+            app.sync_client_api.clone(),
+            app.pairing_protocol_v3_service.clone(),
+            localization.clone(),
+            notifications.clone(),
+            runtime.clone(),
+        );
         let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
         let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
 
@@ -120,7 +144,9 @@ impl AppHost {
             sync_status,
             app_instance_id,
             localization,
+            notifications,
             settings,
+            devices,
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
@@ -170,6 +196,216 @@ impl AppHost {
             return Err(UiError::HostStopped);
         }
         Ok(self.settings.subscribe(listener))
+    }
+
+    // MARK: - Notifications
+
+    /// Subscribes to live UI notifications (toasts / status notices).
+    pub fn subscribe_notifications(
+        &self,
+        listener: Arc<dyn NotificationListener>,
+    ) -> Result<NotificationSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.notifications.subscribe(listener))
+    }
+
+    /// Emits a localized notification through the shared notification bus.
+    pub fn send_notification(
+        &self,
+        title: String,
+        message: Option<String>,
+        message_type: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.notifications
+            .send(title, message, message_type, duration_ms);
+        Ok(())
+    }
+
+    // MARK: - Devices & Pairing v3
+
+    /// Returns the current revisioned Devices page snapshot.
+    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.current_snapshot())
+    }
+
+    /// Subscribes to live, watch-coalesced Devices page snapshots.
+    pub fn subscribe_devices(
+        &self,
+        listener: Arc<dyn DevicesListener>,
+    ) -> Result<DevicesSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.subscribe(listener))
+    }
+
+    pub fn refresh_all_devices(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_all_devices();
+        Ok(())
+    }
+
+    pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_device(app_instance_id)
+    }
+
+    pub fn refresh_nearby_devices(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_nearby_devices();
+        Ok(())
+    }
+
+    pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pair_nearby_device(app_instance_id)
+    }
+
+    pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.block_nearby_device(app_instance_id)
+    }
+
+    pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.add_device_manually(ip, port)
+    }
+
+    pub fn update_device_note_name(
+        &self,
+        app_instance_id: &str,
+        note_name: &str,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.update_note_name(app_instance_id, note_name);
+        Ok(())
+    }
+
+    pub fn update_device_allow_send(
+        &self,
+        app_instance_id: &str,
+        allow_send: bool,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.update_allow_send(app_instance_id, allow_send);
+        Ok(())
+    }
+
+    pub fn update_device_allow_receive(
+        &self,
+        app_instance_id: &str,
+        allow_receive: bool,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices
+            .update_allow_receive(app_instance_id, allow_receive);
+        Ok(())
+    }
+
+    pub fn remove_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.remove_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn to_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.to_verify_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn ignore_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.ignore_verify_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn pairing_v3_start(
+        &self,
+        peer_app_instance_id: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_start(peer_app_instance_id))
+    }
+
+    pub fn pairing_v3_submit_pin(
+        &self,
+        session_id: &str,
+        pin: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_submit_pin(session_id, pin))
+    }
+
+    pub fn pairing_v3_recover(&self, session_id: &str) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_recover(session_id))
+    }
+
+    pub fn pairing_v3_restart(
+        &self,
+        session_id: &str,
+        peer_app_instance_id: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self
+            .devices
+            .pairing_v3_restart(session_id, peer_app_instance_id))
+    }
+
+    pub fn pairing_v3_cancel(&self, session_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_cancel(session_id))
+    }
+
+    pub fn pairing_v3_dismiss(&self, session_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_dismiss(session_id))
     }
 
     /// Returns distinct non-deleted source app names recorded on this device.
@@ -709,6 +945,7 @@ impl AppHost {
         for handle in handles {
             handle.abort();
         }
+        self.devices.stop();
         self.localization.shutdown();
         if let Some(history) = self
             .history

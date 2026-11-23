@@ -349,6 +349,37 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         throw CrossPasteError.HostStopped
     }
 
+    func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
+
+    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+
+    func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func refreshAllDevices() throws {}
+    func refreshDevice(appInstanceId: String) throws {}
+    func refreshNearbyDevices() throws {}
+    func pairNearbyDevice(appInstanceId: String) throws {}
+    func blockNearbyDevice(appInstanceId: String) throws {}
+    func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome { .added }
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func removeDevice(appInstanceId: String) throws {}
+    func toVerifyDevice(appInstanceId: String) throws {}
+    func ignoreVerifyDevice(appInstanceId: String) throws {}
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
+    func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
+    func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
+    func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult { .error(reason: .failed, recovery: .none) }
+    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+
     func distinctPasteSources() throws -> [String] { [] }
 
     func resolveSourceIconPath(source: String) throws -> String? { nil }
@@ -4942,5 +4973,28 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(MainWindowRoute.sourceControl.titleKey, "source_control_settings")
         XCTAssertEqual(MainWindowRoute.sourceControl.sidebarRoot, .settings)
+    }
+
+    @MainActor
+    func testDeviceRoutesAndNotificationStoreLifecycle() {
+        let deviceRoute = MainWindowRoute.deviceDetail("peer-1")
+        XCTAssertEqual(deviceRoute.titleKey, "device_detail")
+        XCTAssertEqual(deviceRoute.sidebarRoot, .devices)
+
+        let nearbyRoute = MainWindowRoute.nearbyDeviceDetail("nearby-1")
+        XCTAssertEqual(nearbyRoute.titleKey, "nearby_device_detail")
+        XCTAssertEqual(nearbyRoute.sidebarRoot, .devices)
+
+        let notificationStore = NotificationStore()
+        notificationStore.pushLocal(
+            title: "Device blocked",
+            message: "Hidden from nearby list",
+            messageType: .info,
+            durationMs: nil
+        )
+        XCTAssertEqual(notificationStore.activeToasts.count, 1)
+        let toastId = notificationStore.activeToasts[0].id
+        notificationStore.dismiss(id: toastId)
+        XCTAssertTrue(notificationStore.activeToasts.isEmpty)
     }
 }

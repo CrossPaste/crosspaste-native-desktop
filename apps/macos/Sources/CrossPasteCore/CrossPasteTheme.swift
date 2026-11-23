@@ -120,6 +120,11 @@ public struct CrossPasteTheme: Equatable, Sendable {
     public var secondaryContainer: Color { Color(argb: palette.scheme.secondaryContainer) }
     public var onSecondaryContainer: Color { Color(argb: palette.scheme.onSecondaryContainer) }
 
+    public var tertiary: Color { Color(argb: palette.scheme.tertiary) }
+    public var onTertiary: Color { Color(argb: palette.scheme.onTertiary) }
+    public var tertiaryContainer: Color { Color(argb: palette.scheme.tertiaryContainer) }
+    public var onTertiaryContainer: Color { Color(argb: palette.scheme.onTertiaryContainer) }
+
     public var error: Color { Color(argb: palette.scheme.error) }
     public var onError: Color { Color(argb: palette.scheme.onError) }
     public var errorContainer: Color { Color(argb: palette.scheme.errorContainer) }
@@ -134,6 +139,7 @@ public struct CrossPasteTheme: Equatable, Sendable {
     public var outline: Color { Color(argb: palette.scheme.outline) }
     public var outlineVariant: Color { Color(argb: palette.scheme.outlineVariant) }
 
+    public var surfaceBright: Color { Color(argb: palette.scheme.surfaceBright) }
     public var surfaceContainerLowest: Color { Color(argb: palette.scheme.surfaceContainerLowest) }
     public var surfaceContainerLow: Color { Color(argb: palette.scheme.surfaceContainerLow) }
     public var surfaceContainer: Color { Color(argb: palette.scheme.surfaceContainer) }
@@ -155,6 +161,18 @@ public struct CrossPasteTheme: Equatable, Sendable {
     // MARK: - Semantic & Icon Palettes (`ThemeExt.kt`)
 
     public var mutedText: Color { Color(argb: palette.mutedText) }
+    public var successColor: Color { Color(argb: palette.success.color) }
+    public var successContainer: Color { Color(argb: palette.success.container) }
+    public var successOnContainer: Color { Color(argb: palette.success.onContainer) }
+    public var successSurface: Color { Color(argb: palette.success.surface) }
+    public var infoColor: Color { Color(argb: palette.info.color) }
+    public var infoContainer: Color { Color(argb: palette.info.container) }
+    public var infoOnContainer: Color { Color(argb: palette.info.onContainer) }
+    public var infoSurface: Color { Color(argb: palette.info.surface) }
+    public var neutralColor: Color { Color(argb: palette.neutral.color) }
+    public var neutralContainer: Color { Color(argb: palette.neutral.container) }
+    public var neutralOnContainer: Color { Color(argb: palette.neutral.onContainer) }
+    public var neutralSurface: Color { Color(argb: palette.neutral.surface) }
     public var warningColor: Color { Color(argb: palette.warning.color) }
     public var warningContainer: Color { Color(argb: palette.warning.container) }
     public var warningOnContainer: Color { Color(argb: palette.warning.onContainer) }

@@ -93,6 +93,10 @@ pub struct AppConfig {
     /// so); `[]` lets the app pick one.
     #[serde(default = "default_empty_json_list")]
     pub use_network_interfaces: String,
+    /// Blocked nearby devices stored as a JSON array of `SyncInfo` inside a string
+    /// (matching Kotlin `CommonConfig.blacklist`).
+    #[serde(default = "default_empty_json_list")]
+    pub blacklist: String,
     #[serde(default = "default_true")]
     pub enable_auto_paste_pull: bool,
     /// Whether the newest item from a history pull is written to the system clipboard.
@@ -225,6 +229,7 @@ impl Default for AppConfig {
             port: DEFAULT_PORT.into(),
             enable_discovery: true,
             use_network_interfaces: default_empty_json_list(),
+            blacklist: default_empty_json_list(),
             enable_auto_paste_pull: true,
             enable_auto_pull_write_clipboard: false,
             enable_encrypt_sync: false,

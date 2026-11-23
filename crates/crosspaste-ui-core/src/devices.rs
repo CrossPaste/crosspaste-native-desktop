@@ -1,0 +1,1362 @@
+//! Devices page state, sticky online/offline grouping, nearby discovery filtering,
+//! manual device addition, and Pairing v3 UI controller.
+//!
+//! 1:1 port of Kotlin:
+//! - `com.crosspaste.ui.devices.DeviceGroups`
+//! - `com.crosspaste.sync.GeneralNearbyDeviceManager` (blacklist + filtering)
+//! - `com.crosspaste.ui.devices.PairingV3UiController` (`DefaultPairingV3UiController`)
+//! - Device action & notification flows from `DeviceActionButton`, `NearbyDeviceActions`,
+//!   and `AddDeviceDialog`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crosspaste_app::config::{ConfigManager, ConfigValue};
+use crosspaste_app::device::{device_id, device_name};
+use crosspaste_app::net::HostAndPort;
+use crosspaste_app::net::client_api::sync::SyncClientApi;
+use crosspaste_app::net::mdns::MdnsDiscovery;
+use crosspaste_app::net::sync_api::VersionRelation;
+use crosspaste_app::pairing::protocol_service::{
+    PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
+};
+use crosspaste_app::pairing::session::PairingSessionUiState;
+use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSessionState;
+use crosspaste_app::platform_utils::platform;
+use crosspaste_app::sync::sync_manager::SyncManager;
+use crosspaste_core::app_info::AppInfo;
+use crosspaste_core::dto::pairing_v3::PairingV3ErrorCode;
+use crosspaste_core::dto::sync::SyncInfo;
+use crosspaste_core::exception::StandardErrorCode;
+use crosspaste_core::platform::Platform;
+use crosspaste_crypto::pairing::PakeRole as CryptoPakeRole;
+use crosspaste_storage::sync::{SyncRuntimeInfo, sync_state};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+
+use crate::error::UiError;
+use crate::i18n::LocalizationService;
+use crate::notifications::{
+    DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
+};
+
+/// Minimum visible execution time for a manual per-device refresh
+/// (matches Kotlin `DeviceActionButton.kt` `ensureMinExecutionTimeForCallback(2000L)`).
+const MIN_MANUAL_REFRESH_DURATION: Duration = Duration::from_millis(2_000);
+
+/// Duration for the "device blocked" info toast (matches Kotlin `NearbyDeviceActions.kt`).
+const DEVICE_BLOCKED_NOTIFICATION_DURATION_MS: u64 = 5_000;
+
+/// Device platform kind for choosing platform icons in native shells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePlatformKind {
+    Windows,
+    Macos,
+    Linux,
+    Iphone,
+    Ipad,
+    Android,
+    Harmony,
+    ChromeExtension,
+    Unknown,
+}
+
+impl DevicePlatformKind {
+    pub fn from_platform(platform: &Platform) -> Self {
+        if platform.is_windows() {
+            Self::Windows
+        } else if platform.is_macos() {
+            Self::Macos
+        } else if platform.is_linux() {
+            Self::Linux
+        } else if platform.is_iphone() {
+            Self::Iphone
+        } else if platform.is_ipad() {
+            Self::Ipad
+        } else if platform.is_android() {
+            Self::Android
+        } else if platform.is_harmony() {
+            Self::Harmony
+        } else if platform.is_extension() {
+            Self::ChromeExtension
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+/// Sync connection state mapped from `crosspaste_storage::sync::sync_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceConnectState {
+    Connecting,
+    Connected,
+    Disconnected,
+    Unmatched,
+    Unverified,
+    Incompatible,
+}
+
+impl DeviceConnectState {
+    pub fn from_raw(raw: i32) -> Self {
+        match raw {
+            sync_state::CONNECTED => Self::Connected,
+            sync_state::DISCONNECTED => Self::Disconnected,
+            sync_state::UNMATCHED => Self::Unmatched,
+            sync_state::UNVERIFIED => Self::Unverified,
+            sync_state::INCOMPATIBLE => Self::Incompatible,
+            _ => Self::Connecting,
+        }
+    }
+}
+
+/// Protocol version compatibility relation with a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceVersionRelation {
+    EqualTo,
+    LowerThan,
+    HigherThan,
+}
+
+impl From<VersionRelation> for DeviceVersionRelation {
+    fn from(value: VersionRelation) -> Self {
+        match value {
+            VersionRelation::EqualTo => Self::EqualTo,
+            VersionRelation::LowerThan => Self::LowerThan,
+            VersionRelation::HigherThan => Self::HigherThan,
+        }
+    }
+}
+
+/// Role in a Pairing v3 session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingRole {
+    Initiator,
+    Acceptor,
+}
+
+impl From<CryptoPakeRole> for PairingRole {
+    fn from(role: CryptoPakeRole) -> Self {
+        match role {
+            CryptoPakeRole::Initiator => Self::Initiator,
+            CryptoPakeRole::Acceptor => Self::Acceptor,
+        }
+    }
+}
+
+/// Lifecycle state of a Pairing v3 session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingSessionState {
+    IntentReceived,
+    PinAvailable,
+    PakeNegotiating,
+    PeerConfirmed,
+    Committing,
+    Trusted,
+    Rejected,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+impl PairingSessionState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Trusted | Self::Rejected | Self::Cancelled | Self::Expired | Self::Failed
+        )
+    }
+}
+
+impl From<AppPairingSessionState> for PairingSessionState {
+    fn from(state: AppPairingSessionState) -> Self {
+        match state {
+            AppPairingSessionState::IntentReceived => Self::IntentReceived,
+            AppPairingSessionState::PinAvailable => Self::PinAvailable,
+            AppPairingSessionState::PakeNegotiating => Self::PakeNegotiating,
+            AppPairingSessionState::PeerConfirmed => Self::PeerConfirmed,
+            AppPairingSessionState::Committing => Self::Committing,
+            AppPairingSessionState::Trusted => Self::Trusted,
+            AppPairingSessionState::Rejected => Self::Rejected,
+            AppPairingSessionState::Cancelled => Self::Cancelled,
+            AppPairingSessionState::Expired => Self::Expired,
+            AppPairingSessionState::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Local device metadata displayed in the "My Devices" leading row and `CurrentDeviceDialog`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub device_id: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub port: u16,
+}
+
+/// A known/paired device row in "My Devices".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub note_name: Option<String>,
+    pub display_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub connect_host_address: Option<String>,
+    pub port: u16,
+    pub connect_state: DeviceConnectState,
+    pub allow_send: bool,
+    pub allow_receive: bool,
+    pub version_relation: DeviceVersionRelation,
+}
+
+/// A discovered, unpaired nearby device shown under "Nearby Devices".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearbyDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub host_addresses: Vec<String>,
+    pub port: u16,
+}
+
+/// Observable Pairing v3 session state for native UI shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingSessionViewModel {
+    pub session_id: String,
+    pub role: PairingRole,
+    pub peer_display_name: String,
+    pub peer_app_instance_id: String,
+    pub peer_key_fingerprint_display: String,
+    pub pin: Option<String>,
+    pub pin_expires_at: i64,
+    pub token_generation: i64,
+    pub state: PairingSessionState,
+    pub created_at: i64,
+}
+
+impl From<&PairingSessionUiState> for PairingSessionViewModel {
+    fn from(s: &PairingSessionUiState) -> Self {
+        Self {
+            session_id: s.session_id.clone(),
+            role: s.role.into(),
+            peer_display_name: s.peer_display_name.clone(),
+            peer_app_instance_id: s.peer_app_instance_id.clone(),
+            peer_key_fingerprint_display: s.peer_key_fingerprint_display.clone(),
+            pin: s.pin.clone(),
+            pin_expires_at: s.pin_expires_at,
+            token_generation: s.token_generation,
+            state: s.state.into(),
+            created_at: s.created_at,
+        }
+    }
+}
+
+/// Self-contained, revisioned snapshot of the Devices page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevicesSnapshot {
+    pub revision: u64,
+    pub local_device: LocalDeviceViewModel,
+    pub online_devices: Vec<PairedDeviceViewModel>,
+    pub offline_devices: Vec<PairedDeviceViewModel>,
+    pub nearby_devices: Vec<NearbyDeviceViewModel>,
+    pub searching_nearby: bool,
+    pub unverified_device: Option<PairedDeviceViewModel>,
+    pub pairing_sessions: Vec<PairingSessionViewModel>,
+}
+
+/// Outcome of [`DevicesService::add_device_manually`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddDeviceOutcome {
+    Added,
+    NotDiscoverable,
+    Unreachable,
+}
+
+/// Mapped Pairing v3 UI error reason (Kotlin `PairingV3UiError`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingV3UiError {
+    PinExpired,
+    IncorrectPin,
+    NetworkFailure,
+    NotAccepting,
+    Rejected,
+    Cancelled,
+    SessionExpired,
+    RateLimited,
+    CapacityExceeded,
+    Unsupported,
+    IdentityInvalid,
+    Failed,
+}
+
+/// Recovery action for a failed Pairing v3 step (Kotlin `PairingV3Recovery`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairingV3Recovery {
+    None,
+    RetryStart,
+    RefreshOffer,
+    RetryCommit,
+    Restart,
+}
+
+/// Result of a Pairing v3 UI controller command (Kotlin `PairingV3UiResult`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingV3UiResult {
+    SessionReady {
+        session_id: String,
+        token_generation: i64,
+        pin_expires_at: i64,
+        peer_key_fingerprint_display: String,
+    },
+    Paired,
+    Error {
+        reason: PairingV3UiError,
+        recovery: PairingV3Recovery,
+    },
+}
+
+/// Callback implemented by native UI shells to receive live [`DevicesSnapshot`] updates.
+pub trait DevicesListener: Send + Sync + 'static {
+    fn on_devices_changed(&self, snapshot: DevicesSnapshot);
+}
+
+/// Active devices subscription. Dropping or calling [`Self::cancel`] stops delivery.
+pub struct DevicesSubscriptionHandle {
+    cancelled: Arc<AtomicBool>,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl DevicesSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for DevicesSubscriptionHandle {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Sticky online / offline grouping state, 1:1 port of Kotlin `DeviceGroups`.
+///
+/// A `CONNECTING` transition inherits the device's previous bucket so periodic re-probes
+/// against an offline peer do not make it jump between online and offline lists.
+#[derive(Debug, Default, Clone)]
+pub struct StickyDeviceGroups {
+    last_online: HashMap<String, bool>,
+}
+
+impl StickyDeviceGroups {
+    pub fn partition(
+        &mut self,
+        devices: Vec<PairedDeviceViewModel>,
+    ) -> (Vec<PairedDeviceViewModel>, Vec<PairedDeviceViewModel>) {
+        let mut next_last_online = HashMap::with_capacity(devices.len());
+        let mut online = Vec::new();
+        let mut offline = Vec::new();
+
+        for device in devices {
+            let is_online = match device.connect_state {
+                DeviceConnectState::Disconnected => false,
+                DeviceConnectState::Connecting => self
+                    .last_online
+                    .get(&device.app_instance_id)
+                    .copied()
+                    .unwrap_or(false),
+                _ => true,
+            };
+            next_last_online.insert(device.app_instance_id.clone(), is_online);
+            if is_online {
+                online.push(device);
+            } else {
+                offline.push(device);
+            }
+        }
+
+        self.last_online = next_last_online;
+        (online, offline)
+    }
+}
+
+/// Validates an IPv4 address string (matching Kotlin `NetUtils.isValidIp`).
+pub fn is_valid_ipv4(input: &str) -> bool {
+    input.trim().parse::<Ipv4Addr>().is_ok()
+}
+
+/// Validates a TCP port string (`1..=65535`, matching Kotlin `NetUtils.isValidPort`).
+pub fn is_valid_port(input: &str) -> bool {
+    input
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .is_some_and(|port| port > 0)
+}
+
+/// Parses the JSON blacklist stored in `AppConfig::blacklist`.
+pub fn parse_blacklist(raw: &str) -> Vec<SyncInfo> {
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<SyncInfo>>(raw).unwrap_or_default()
+}
+
+/// Filters mDNS-discovered devices into the visible "Nearby Devices" list, matching
+/// Kotlin `GeneralNearbyDeviceManager.nearbySyncInfos`.
+pub fn filter_nearby_devices(
+    discovered: &BTreeMap<String, SyncInfo>,
+    paired_ids: &HashSet<String>,
+    blacklisted_ids: &HashSet<String>,
+    local_app_instance_id: &str,
+) -> Vec<NearbyDeviceViewModel> {
+    let mut list: Vec<NearbyDeviceViewModel> = discovered
+        .values()
+        .filter(|info| {
+            let id = &info.app_info.app_instance_id;
+            id != local_app_instance_id && !paired_ids.contains(id) && !blacklisted_ids.contains(id)
+        })
+        .map(sync_info_to_nearby_vm)
+        .collect();
+    list.sort_by(|a, b| a.app_instance_id.cmp(&b.app_instance_id));
+    list
+}
+
+fn sync_info_to_nearby_vm(info: &SyncInfo) -> NearbyDeviceViewModel {
+    let platform = &info.endpoint_info.platform;
+    NearbyDeviceViewModel {
+        app_instance_id: info.app_info.app_instance_id.clone(),
+        device_id: info.endpoint_info.device_id.clone(),
+        device_name: info.endpoint_info.device_name.clone(),
+        user_name: info.app_info.user_name.clone(),
+        app_version: info.app_info.app_version.clone(),
+        platform_kind: DevicePlatformKind::from_platform(platform),
+        platform_display_name: platform.display_name().to_owned(),
+        platform_version: platform.version.clone(),
+        arch: platform.arch.clone(),
+        host_addresses: info
+            .endpoint_info
+            .host_info_list
+            .iter()
+            .map(|h| h.host_address.clone())
+            .collect(),
+        port: u16::try_from(info.endpoint_info.port).unwrap_or(0),
+    }
+}
+
+fn runtime_info_to_paired_vm(
+    info: &SyncRuntimeInfo,
+    version_relation: VersionRelation,
+) -> PairedDeviceViewModel {
+    let platform = &info.platform;
+    let display_name = info
+        .note_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&info.device_name)
+        .to_owned();
+    PairedDeviceViewModel {
+        app_instance_id: info.app_instance_id.clone(),
+        device_id: info.device_id.clone(),
+        device_name: info.device_name.clone(),
+        note_name: info.note_name.clone(),
+        display_name,
+        user_name: info.user_name.clone(),
+        app_version: info.app_version.clone(),
+        platform_kind: DevicePlatformKind::from_platform(platform),
+        platform_display_name: platform.display_name().to_owned(),
+        platform_version: platform.version.clone(),
+        arch: platform.arch.clone(),
+        connect_host_address: info.connect_host_address.clone(),
+        port: u16::try_from(info.port).unwrap_or(0),
+        connect_state: DeviceConnectState::from_raw(info.connect_state),
+        allow_send: info.allow_send,
+        allow_receive: info.allow_receive,
+        version_relation: version_relation.into(),
+    }
+}
+
+/// Presentation service backing the Devices screen, detail screens, and Pairing v3 dialog.
+pub struct DevicesService {
+    app_info: AppInfo,
+    app_version: String,
+    server_port: watch::Receiver<u16>,
+    sync_manager: Arc<SyncManager>,
+    discovery: Option<Arc<MdnsDiscovery>>,
+    config_manager: Arc<ConfigManager>,
+    sync_client_api: Arc<SyncClientApi>,
+    pairing_service: Arc<PairingProtocolV3Service>,
+    localization: Arc<LocalizationService>,
+    notifications: Arc<NotificationService>,
+    runtime: Handle,
+    revision: AtomicU64,
+    snapshot_tx: watch::Sender<DevicesSnapshot>,
+    sticky_groups: Mutex<StickyDeviceGroups>,
+    watcher_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl DevicesService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        app_info: AppInfo,
+        app_version: impl Into<String>,
+        server_port: watch::Receiver<u16>,
+        sync_manager: Arc<SyncManager>,
+        discovery: Option<Arc<MdnsDiscovery>>,
+        config_manager: Arc<ConfigManager>,
+        sync_client_api: Arc<SyncClientApi>,
+        pairing_service: Arc<PairingProtocolV3Service>,
+        localization: Arc<LocalizationService>,
+        notifications: Arc<NotificationService>,
+        runtime: Handle,
+    ) -> Arc<Self> {
+        let app_version = app_version.into();
+        let initial_local =
+            Self::build_local_device(&app_info, &app_version, *server_port.borrow());
+        let initial_snapshot = DevicesSnapshot {
+            revision: 0,
+            local_device: initial_local,
+            online_devices: Vec::new(),
+            offline_devices: Vec::new(),
+            nearby_devices: Vec::new(),
+            searching_nearby: discovery.as_ref().is_some_and(|d| d.is_searching()),
+            unverified_device: None,
+            pairing_sessions: Vec::new(),
+        };
+        let (snapshot_tx, _) = watch::channel(initial_snapshot);
+        let service = Arc::new(Self {
+            app_info,
+            app_version,
+            server_port,
+            sync_manager,
+            discovery,
+            config_manager,
+            sync_client_api,
+            pairing_service,
+            localization,
+            notifications,
+            runtime,
+            revision: AtomicU64::new(0),
+            snapshot_tx,
+            sticky_groups: Mutex::new(StickyDeviceGroups::default()),
+            watcher_task: Mutex::new(None),
+        });
+        service.recompute_and_publish();
+        service.start_watcher();
+        service
+    }
+
+    fn build_local_device(
+        app_info: &AppInfo,
+        app_version: &str,
+        port: u16,
+    ) -> LocalDeviceViewModel {
+        let plat = platform();
+        LocalDeviceViewModel {
+            app_instance_id: app_info.app_instance_id.clone(),
+            device_name: device_name(),
+            user_name: app_info.user_name.clone(),
+            app_version: app_version.to_owned(),
+            device_id: device_id(),
+            platform_kind: DevicePlatformKind::from_platform(plat),
+            platform_display_name: plat.display_name().to_owned(),
+            platform_version: plat.version.clone(),
+            arch: plat.arch.clone(),
+            port,
+        }
+    }
+
+    fn start_watcher(self: &Arc<Self>) {
+        let service = Arc::downgrade(self);
+        let mut runtime_infos_rx = self.sync_manager.subscribe_real_time_sync_runtime_infos();
+        let mut ignore_verify_rx = self.sync_manager.subscribe_ignore_verify();
+        let mut config_rx = self.config_manager.subscribe();
+        let mut port_rx = self.server_port.clone();
+        let mut sessions_rx = self.pairing_service.session_store().subscribe_ui_sessions();
+        let mut nearby_rx = self.discovery.as_ref().map(|d| d.nearby_devices());
+        let mut searching_rx = self.discovery.as_ref().map(|d| d.subscribe_searching());
+
+        let task = self.runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    res = runtime_infos_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = ignore_verify_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = config_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = port_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = sessions_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = async {
+                        if let Some(rx) = nearby_rx.as_mut() {
+                            rx.changed().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        if res.is_err() { nearby_rx = None; }
+                    }
+                    res = async {
+                        if let Some(rx) = searching_rx.as_mut() {
+                            rx.changed().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        if res.is_err() { searching_rx = None; }
+                    }
+                }
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                service.recompute_and_publish();
+            }
+        });
+        *self
+            .watcher_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+    }
+
+    pub fn stop(&self) {
+        if let Some(task) = self
+            .watcher_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
+    fn recompute_and_publish(&self) {
+        let port = *self.server_port.borrow();
+        let local_device = Self::build_local_device(&self.app_info, &self.app_version, port);
+
+        let runtime_infos = self.sync_manager.current_real_time_sync_runtime_infos();
+        let ignore_verify = self.sync_manager.current_ignore_verify();
+        let handlers = self.sync_manager.get_sync_handlers();
+
+        let paired_vms: Vec<PairedDeviceViewModel> = runtime_infos
+            .iter()
+            .map(|info| {
+                let version_relation = handlers
+                    .get(&info.app_instance_id)
+                    .map(|h| h.current_version_relation())
+                    .unwrap_or(VersionRelation::EqualTo);
+                runtime_info_to_paired_vm(info, version_relation)
+            })
+            .collect();
+
+        let unverified_device = paired_vms
+            .iter()
+            .find(|device| {
+                device.connect_state == DeviceConnectState::Unverified
+                    && !ignore_verify.contains(&device.app_instance_id)
+            })
+            .cloned();
+
+        let paired_ids: HashSet<String> = paired_vms
+            .iter()
+            .map(|d| d.app_instance_id.clone())
+            .collect();
+
+        let (online_devices, offline_devices) = self
+            .sticky_groups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .partition(paired_vms);
+
+        let blacklisted_ids: HashSet<String> =
+            parse_blacklist(&self.config_manager.current().blacklist)
+                .into_iter()
+                .map(|info| info.app_info.app_instance_id)
+                .collect();
+
+        let nearby_devices = if let Some(discovery) = &self.discovery {
+            let discovered = discovery.current_nearby_devices();
+            filter_nearby_devices(
+                &discovered,
+                &paired_ids,
+                &blacklisted_ids,
+                &self.app_info.app_instance_id,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let searching_nearby = self.discovery.as_ref().is_some_and(|d| d.is_searching());
+
+        let pairing_sessions: Vec<PairingSessionViewModel> = self
+            .pairing_service
+            .session_store()
+            .subscribe_ui_sessions()
+            .borrow()
+            .iter()
+            .map(PairingSessionViewModel::from)
+            .collect();
+
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        let next = DevicesSnapshot {
+            revision,
+            local_device,
+            online_devices,
+            offline_devices,
+            nearby_devices,
+            searching_nearby,
+            unverified_device,
+            pairing_sessions,
+        };
+        let _ = self.snapshot_tx.send(next);
+    }
+
+    pub fn current_snapshot(&self) -> DevicesSnapshot {
+        self.snapshot_tx.borrow().clone()
+    }
+
+    pub fn subscribe(&self, listener: Arc<dyn DevicesListener>) -> DevicesSubscriptionHandle {
+        let mut rx = self.snapshot_tx.subscribe();
+        let initial = rx.borrow_and_update().clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_clone = cancelled.clone();
+        let task = self.runtime.spawn(async move {
+            if !cancelled_clone.load(Ordering::SeqCst) {
+                listener.on_devices_changed(initial);
+            }
+            while rx.changed().await.is_ok() {
+                if cancelled_clone.load(Ordering::SeqCst) {
+                    break;
+                }
+                let snapshot = rx.borrow_and_update().clone();
+                listener.on_devices_changed(snapshot);
+            }
+        });
+        DevicesSubscriptionHandle {
+            cancelled,
+            task: Mutex::new(Some(task)),
+        }
+    }
+
+    /// Triggers an asynchronous refresh of all paired devices (called when opening the Devices page).
+    pub fn refresh_all_devices(&self) {
+        let sync_manager = self.sync_manager.clone();
+        self.runtime.spawn(async move {
+            sync_manager.refresh(&[]).await;
+        });
+    }
+
+    /// Refreshes a single paired device, holding for at least 2 seconds like Kotlin
+    /// `DeviceActionButton.kt`, and emitting an error notification on failure.
+    pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let sync_manager = self.sync_manager.clone();
+        let id = app_instance_id.to_owned();
+        let result = self.runtime.block_on(async move {
+            let start = tokio::time::Instant::now();
+            sync_manager.refresh(std::slice::from_ref(&id)).await;
+            let elapsed = start.elapsed();
+            if let Some(remaining) = MIN_MANUAL_REFRESH_DURATION.checked_sub(elapsed) {
+                tokio::time::sleep(remaining).await;
+            }
+            Ok::<(), UiError>(())
+        });
+        if result.is_err() {
+            let title = self
+                .localization
+                .translate("refresh_connection_failed", &[]);
+            self.notifications.send(
+                title,
+                None,
+                NotificationMessageType::Error,
+                Some(DEFAULT_NOTIFICATION_DURATION_MS),
+            );
+        }
+        result
+    }
+
+    /// Triggers a manual mDNS re-browse without clearing already-discovered devices.
+    pub fn refresh_nearby_devices(&self) {
+        if let Some(discovery) = &self.discovery {
+            discovery.refresh_all();
+        }
+    }
+
+    /// Pairs a discovered nearby device by persisting its `SyncInfo` (matching Kotlin
+    /// `NearbyDeviceActions.pairNearbyDevice`).
+    pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let Some(discovery) = &self.discovery else {
+            return Err(UiError::InvalidInput(
+                "mDNS discovery is unavailable".into(),
+            ));
+        };
+        let discovered = discovery.current_nearby_devices();
+        let Some(sync_info) = discovered.get(app_instance_id) else {
+            return Err(UiError::InvalidInput(format!(
+                "nearby device not found: {app_instance_id}"
+            )));
+        };
+        self.sync_manager.to_verify(app_instance_id);
+        self.sync_manager.update_sync_info(sync_info);
+        Ok(())
+    }
+
+    /// Blocks a discovered nearby device by adding it to `config.blacklist` and emitting
+    /// the localized info toast (matching Kotlin `NearbyDeviceActions.blockNearbyDevice`).
+    pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        let Some(discovery) = &self.discovery else {
+            return Err(UiError::InvalidInput(
+                "mDNS discovery is unavailable".into(),
+            ));
+        };
+        let discovered = discovery.current_nearby_devices();
+        let Some(sync_info) = discovered.get(app_instance_id) else {
+            return Err(UiError::InvalidInput(format!(
+                "nearby device not found: {app_instance_id}"
+            )));
+        };
+
+        let mut list = parse_blacklist(&self.config_manager.current().blacklist);
+        if !list
+            .iter()
+            .any(|item| item.app_info.app_instance_id == app_instance_id)
+        {
+            list.push(sync_info.clone());
+            let encoded = serde_json::to_string(&list)
+                .map_err(|e| UiError::InvalidInput(format!("failed to encode blacklist: {e}")))?;
+            self.config_manager
+                .update_fields(&[("blacklist", ConfigValue::String(encoded))])
+                .map_err(|e| UiError::InvalidInput(format!("failed to update blacklist: {e}")))?;
+        }
+
+        let blocked_label = self.localization.translate("device_blocked", &[]);
+        let blocked_desc = self.localization.translate("device_blocked_desc", &[]);
+        let title = format!("{blocked_label}: {}", sync_info.endpoint_info.device_name);
+        self.notifications.send(
+            title,
+            Some(blocked_desc),
+            NotificationMessageType::Info,
+            Some(DEVICE_BLOCKED_NOTIFICATION_DURATION_MS),
+        );
+        Ok(())
+    }
+
+    /// Manually fetches `SyncInfo` from `ip:port` and adds the device if reachable and
+    /// discoverable, emitting localized error notifications on failure (matching Kotlin
+    /// `AddDeviceDialog.kt`).
+    pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        let trimmed_ip = ip.trim();
+        if !is_valid_ipv4(trimmed_ip) || port == 0 {
+            return Err(UiError::InvalidInput(
+                "invalid IP address or port".to_owned(),
+            ));
+        }
+
+        let target = HostAndPort::new(trimmed_ip, port);
+        let api = self.sync_client_api.clone();
+        let fetched = self
+            .runtime
+            .block_on(async move { api.sync_info(&target).await });
+
+        match fetched {
+            Ok(sync_info) if !sync_info.endpoint_info.host_info_list.is_empty() => {
+                self.sync_manager
+                    .to_verify(&sync_info.app_info.app_instance_id);
+                self.sync_manager.update_sync_info(&sync_info);
+                Ok(AddDeviceOutcome::Added)
+            }
+            Ok(_) => {
+                let title = self.localization.translate("add_device_failed", &[]);
+                let message = self
+                    .localization
+                    .translate("add_device_check_discoverable", &[]);
+                self.notifications.send(
+                    title,
+                    Some(message),
+                    NotificationMessageType::Error,
+                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                );
+                Ok(AddDeviceOutcome::NotDiscoverable)
+            }
+            Err(_) => {
+                let title = self.localization.translate("add_device_failed", &[]);
+                let check_addr = self.localization.translate("add_device_check_address", &[]);
+                let check_fw = self
+                    .localization
+                    .translate("add_device_check_firewall", &[]);
+                let message = format!("1. {check_addr}\n2. {check_fw}");
+                self.notifications.send(
+                    title,
+                    Some(message),
+                    NotificationMessageType::Error,
+                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                );
+                Ok(AddDeviceOutcome::Unreachable)
+            }
+        }
+    }
+
+    pub fn update_note_name(&self, app_instance_id: &str, note_name: &str) {
+        self.sync_manager
+            .update_note_name(app_instance_id, note_name.trim().to_owned());
+    }
+
+    pub fn update_allow_send(&self, app_instance_id: &str, allow_send: bool) {
+        self.sync_manager
+            .update_allow_send(app_instance_id, allow_send);
+    }
+
+    pub fn update_allow_receive(&self, app_instance_id: &str, allow_receive: bool) {
+        self.sync_manager
+            .update_allow_receive(app_instance_id, allow_receive);
+    }
+
+    pub fn remove_device(&self, app_instance_id: &str) {
+        self.sync_manager.remove_sync_handler(app_instance_id);
+    }
+
+    pub fn to_verify_device(&self, app_instance_id: &str) {
+        self.sync_manager.to_verify(app_instance_id);
+    }
+
+    pub fn ignore_verify_device(&self, app_instance_id: &str) {
+        self.sync_manager.ignore_verify(app_instance_id);
+    }
+
+    // MARK: - Pairing v3 UI Controller (`DefaultPairingV3UiController`)
+
+    async fn resolve_pairing_target(
+        &self,
+        peer_app_instance_id: &str,
+    ) -> Option<(String, HostAndPort)> {
+        let handler = self.sync_manager.get_sync_handler(peer_app_instance_id)?;
+        let host = handler.get_connect_host_address().await?;
+        let runtime_info = handler.current_sync_runtime_info();
+        let port = u16::try_from(runtime_info.port).ok().filter(|p| *p > 0)?;
+        let display_name = runtime_info
+            .note_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&runtime_info.device_name)
+            .to_owned();
+        Some((display_name, HostAndPort::new(host, port)))
+    }
+
+    pub fn pairing_v3_start(&self, peer_app_instance_id: &str) -> PairingV3UiResult {
+        let peer_id = peer_app_instance_id.to_owned();
+        self.runtime.block_on(async move {
+            let Some((display_name, target)) = self.resolve_pairing_target(&peer_id).await else {
+                return PairingV3UiResult::Error {
+                    reason: PairingV3UiError::NetworkFailure,
+                    recovery: PairingV3Recovery::RetryStart,
+                };
+            };
+
+            if let Err(err) = self.sync_client_api.show_pairing_code(&target).await {
+                let not_accepting = [
+                    StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code(),
+                    StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code(),
+                ];
+                let reason = if err
+                    .error_code()
+                    .is_some_and(|code| not_accepting.contains(&code))
+                {
+                    PairingV3UiError::NotAccepting
+                } else {
+                    PairingV3UiError::NetworkFailure
+                };
+                return PairingV3UiResult::Error {
+                    reason,
+                    recovery: PairingV3Recovery::RetryStart,
+                };
+            }
+
+            let res = self
+                .pairing_service
+                .start_pairing(&peer_id, &display_name, &target)
+                .await;
+            map_start_result(res)
+        })
+    }
+
+    pub fn pairing_v3_submit_pin(&self, session_id: &str, pin: &str) -> PairingV3UiResult {
+        let session_id = session_id.to_owned();
+        let pin = pin.to_owned();
+        self.runtime.block_on(async move {
+            let Some(session) = self.pairing_service.session_store().get(&session_id) else {
+                return PairingV3UiResult::Error {
+                    reason: PairingV3UiError::Failed,
+                    recovery: PairingV3Recovery::None,
+                };
+            };
+            let Some((_, target)) = self
+                .resolve_pairing_target(&session.peer_app_instance_id)
+                .await
+            else {
+                return PairingV3UiResult::Error {
+                    reason: PairingV3UiError::NetworkFailure,
+                    recovery: PairingV3Recovery::RefreshOffer,
+                };
+            };
+            let res = self
+                .pairing_service
+                .submit_pin(&session_id, &pin, &target)
+                .await;
+            let mapped = map_pin_result(res);
+            if matches!(mapped, PairingV3UiResult::Paired) {
+                let peer_id = session.peer_app_instance_id.clone();
+                self.sync_manager.ignore_verify(&peer_id);
+                let sync_manager = self.sync_manager.clone();
+                tokio::spawn(async move {
+                    sync_manager.refresh(&[peer_id]).await;
+                });
+            }
+            mapped
+        })
+    }
+
+    pub fn pairing_v3_recover(&self, session_id: &str) -> PairingV3UiResult {
+        let session_id = session_id.to_owned();
+        self.runtime.block_on(async move {
+            let Some(session) = self.pairing_service.session_store().get(&session_id) else {
+                return PairingV3UiResult::Error {
+                    reason: PairingV3UiError::Failed,
+                    recovery: PairingV3Recovery::None,
+                };
+            };
+            let Some((_, target)) = self
+                .resolve_pairing_target(&session.peer_app_instance_id)
+                .await
+            else {
+                return PairingV3UiResult::Error {
+                    reason: PairingV3UiError::NetworkFailure,
+                    recovery: PairingV3Recovery::RefreshOffer,
+                };
+            };
+            if session.state == AppPairingSessionState::Committing {
+                let res = self
+                    .pairing_service
+                    .retry_commit(&session_id, &target)
+                    .await;
+                let mapped = map_pin_result(res);
+                if matches!(mapped, PairingV3UiResult::Paired) {
+                    let peer_id = session.peer_app_instance_id.clone();
+                    self.sync_manager.ignore_verify(&peer_id);
+                    let sync_manager = self.sync_manager.clone();
+                    tokio::spawn(async move {
+                        sync_manager.refresh(&[peer_id]).await;
+                    });
+                }
+                mapped
+            } else {
+                let res = self
+                    .pairing_service
+                    .refresh_offer(&session_id, &target)
+                    .await;
+                map_refresh_result(&session_id, res)
+            }
+        })
+    }
+
+    pub fn pairing_v3_restart(
+        &self,
+        session_id: &str,
+        peer_app_instance_id: &str,
+    ) -> PairingV3UiResult {
+        self.pairing_v3_cancel(session_id);
+        self.pairing_v3_start(peer_app_instance_id)
+    }
+
+    pub fn pairing_v3_cancel(&self, session_id: &str) -> bool {
+        let session_id = session_id.to_owned();
+        self.runtime.block_on(async move {
+            let target = match self.pairing_service.session_store().get(&session_id) {
+                Some(session) => self
+                    .resolve_pairing_target(&session.peer_app_instance_id)
+                    .await
+                    .map(|(_, target)| target),
+                None => None,
+            };
+            self.pairing_service
+                .cancel_session(&session_id, target.as_ref())
+                .await
+        })
+    }
+
+    pub fn pairing_v3_dismiss(&self, session_id: &str) -> bool {
+        self.pairing_service.dismiss_session(session_id)
+    }
+}
+
+fn map_start_result(result: PairingV3StartResult) -> PairingV3UiResult {
+    match result {
+        PairingV3StartResult::Started {
+            session_id,
+            token_generation,
+            pin_expires_at,
+            peer_key_fingerprint_display,
+        } => PairingV3UiResult::SessionReady {
+            session_id,
+            token_generation,
+            pin_expires_at,
+            peer_key_fingerprint_display,
+        },
+        PairingV3StartResult::Refused(code) => PairingV3UiResult::Error {
+            reason: map_error_code(code),
+            recovery: start_recovery(code),
+        },
+        PairingV3StartResult::NetworkError(_) => PairingV3UiResult::Error {
+            reason: PairingV3UiError::NetworkFailure,
+            recovery: PairingV3Recovery::RetryStart,
+        },
+    }
+}
+
+fn map_pin_result(result: PairingV3PinResult) -> PairingV3UiResult {
+    match result {
+        PairingV3PinResult::Paired { .. } => PairingV3UiResult::Paired,
+        PairingV3PinResult::Refused(code) => PairingV3UiResult::Error {
+            reason: map_error_code(code),
+            recovery: pin_recovery(code),
+        },
+        PairingV3PinResult::NetworkError { commit_pending, .. } => PairingV3UiResult::Error {
+            reason: PairingV3UiError::NetworkFailure,
+            recovery: if commit_pending {
+                PairingV3Recovery::RetryCommit
+            } else {
+                PairingV3Recovery::Restart
+            },
+        },
+    }
+}
+
+fn map_refresh_result(session_id: &str, result: PairingV3RefreshResult) -> PairingV3UiResult {
+    match result {
+        PairingV3RefreshResult::Refreshed {
+            token_generation,
+            pin_expires_at,
+        } => PairingV3UiResult::SessionReady {
+            session_id: session_id.to_owned(),
+            token_generation,
+            pin_expires_at,
+            peer_key_fingerprint_display: String::new(),
+        },
+        PairingV3RefreshResult::Refused(code) => PairingV3UiResult::Error {
+            reason: map_error_code(code),
+            recovery: pin_recovery(code),
+        },
+        PairingV3RefreshResult::NetworkError(_) => PairingV3UiResult::Error {
+            reason: PairingV3UiError::NetworkFailure,
+            recovery: PairingV3Recovery::RefreshOffer,
+        },
+    }
+}
+
+fn map_error_code(code: PairingV3ErrorCode) -> PairingV3UiError {
+    match code {
+        PairingV3ErrorCode::PairingPinExpired => PairingV3UiError::PinExpired,
+        PairingV3ErrorCode::PairingProofInvalid => PairingV3UiError::IncorrectPin,
+        PairingV3ErrorCode::PairingRejected => PairingV3UiError::Rejected,
+        PairingV3ErrorCode::PairingCancelled => PairingV3UiError::Cancelled,
+        PairingV3ErrorCode::PairingSessionExpired
+        | PairingV3ErrorCode::PairingSessionConsumed
+        | PairingV3ErrorCode::PairingSessionNotFound => PairingV3UiError::SessionExpired,
+        PairingV3ErrorCode::PairingRateLimited => PairingV3UiError::RateLimited,
+        PairingV3ErrorCode::PairingCapacityExceeded => PairingV3UiError::CapacityExceeded,
+        PairingV3ErrorCode::PairingDisabled => PairingV3UiError::NotAccepting,
+        PairingV3ErrorCode::PairingVersionUnsupported
+        | PairingV3ErrorCode::PairingCiphersuiteUnsupported => PairingV3UiError::Unsupported,
+        PairingV3ErrorCode::PairingIdentityInvalid
+        | PairingV3ErrorCode::PairingTranscriptMismatch => PairingV3UiError::IdentityInvalid,
+        PairingV3ErrorCode::PairingInvalidState => PairingV3UiError::Failed,
+    }
+}
+
+fn start_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
+    match code {
+        PairingV3ErrorCode::PairingCapacityExceeded
+        | PairingV3ErrorCode::PairingRateLimited
+        | PairingV3ErrorCode::PairingDisabled => PairingV3Recovery::RetryStart,
+        _ => PairingV3Recovery::None,
+    }
+}
+
+fn pin_recovery(code: PairingV3ErrorCode) -> PairingV3Recovery {
+    match code {
+        PairingV3ErrorCode::PairingPinExpired
+        | PairingV3ErrorCode::PairingProofInvalid
+        | PairingV3ErrorCode::PairingRateLimited => PairingV3Recovery::RefreshOffer,
+        _ => PairingV3Recovery::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crosspaste_core::dto::sync::{EndpointInfo, HostInfo};
+
+    fn make_paired(id: &str, state: DeviceConnectState) -> PairedDeviceViewModel {
+        PairedDeviceViewModel {
+            app_instance_id: id.into(),
+            device_id: format!("dev-{id}"),
+            device_name: format!("Device {id}"),
+            note_name: None,
+            display_name: format!("Device {id}"),
+            user_name: "user".into(),
+            app_version: "3.0.0".into(),
+            platform_kind: DevicePlatformKind::Macos,
+            platform_display_name: "macOS".into(),
+            platform_version: "15.0".into(),
+            arch: "aarch64".into(),
+            connect_host_address: Some("192.168.1.2".into()),
+            port: 13129,
+            connect_state: state,
+            allow_send: true,
+            allow_receive: true,
+            version_relation: DeviceVersionRelation::EqualTo,
+        }
+    }
+
+    fn make_sync_info(id: &str, name: &str) -> SyncInfo {
+        SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "dev".into(),
+                user_name: "user".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{id}"),
+                device_name: name.into(),
+                platform: Platform {
+                    name: Platform::WINDOWS.into(),
+                    arch: "x86_64".into(),
+                    bit_mode: 64,
+                    version: "11".into(),
+                },
+                host_info_list: vec![HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "192.168.1.10".into(),
+                    last_seen: 0,
+                }],
+                port: 13129,
+            },
+        }
+    }
+
+    #[test]
+    fn sticky_groups_keep_connecting_devices_in_previous_bucket() {
+        let mut groups = StickyDeviceGroups::default();
+
+        // Initial: a is connected, b is disconnected, c is connecting (defaults to offline)
+        let (online, offline) = groups.partition(vec![
+            make_paired("a", DeviceConnectState::Connected),
+            make_paired("b", DeviceConnectState::Disconnected),
+            make_paired("c", DeviceConnectState::Connecting),
+        ]);
+        assert_eq!(
+            online
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        assert_eq!(
+            offline
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b", "c"]
+        );
+
+        // Next tick: a and b both enter CONNECTING; a stays online, b stays offline
+        let (online, offline) = groups.partition(vec![
+            make_paired("a", DeviceConnectState::Connecting),
+            make_paired("b", DeviceConnectState::Connecting),
+        ]);
+        assert_eq!(
+            online
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+        assert_eq!(
+            offline
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+    }
+
+    #[test]
+    fn filter_nearby_excludes_self_paired_and_blacklisted() {
+        let mut discovered = BTreeMap::new();
+        discovered.insert("self-id".into(), make_sync_info("self-id", "Self"));
+        discovered.insert("paired-id".into(), make_sync_info("paired-id", "Paired"));
+        discovered.insert("blocked-id".into(), make_sync_info("blocked-id", "Blocked"));
+        discovered.insert("z-peer".into(), make_sync_info("z-peer", "Z Peer"));
+        discovered.insert("a-peer".into(), make_sync_info("a-peer", "A Peer"));
+
+        let paired: HashSet<String> = ["paired-id".into()].into_iter().collect();
+        let blocked: HashSet<String> = ["blocked-id".into()].into_iter().collect();
+
+        let visible = filter_nearby_devices(&discovered, &paired, &blocked, "self-id");
+        assert_eq!(
+            visible
+                .iter()
+                .map(|d| d.app_instance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a-peer", "z-peer"]
+        );
+    }
+
+    #[test]
+    fn ip_and_port_validation_match_kotlin_rules() {
+        assert!(is_valid_ipv4("192.168.0.10"));
+        assert!(!is_valid_ipv4("999.168.0.10"));
+        assert!(!is_valid_ipv4("not-an-ip"));
+        assert!(is_valid_port("13129"));
+        assert!(is_valid_port("65535"));
+        assert!(!is_valid_port("0"));
+        assert!(!is_valid_port("65536"));
+        assert!(!is_valid_port("abc"));
+    }
+}

@@ -1,0 +1,360 @@
+import CrossPasteFFI
+import Foundation
+import SwiftUI
+
+/// Thread-safe bridge from Rust's background `DevicesListener` callback onto `@MainActor`.
+final class DevicesListenerBridge: DevicesListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isActive = true
+    private let onDeliver: @MainActor (DevicesSnapshot) -> Void
+
+    init(onDeliver: @escaping @MainActor (DevicesSnapshot) -> Void) {
+        self.onDeliver = onDeliver
+    }
+
+    func invalidate() {
+        lock.lock()
+        isActive = false
+        lock.unlock()
+    }
+
+    func onDevicesChanged(snapshot: DevicesSnapshot) {
+        let active: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            return isActive
+        }()
+        guard active else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stillActive: Bool = {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.isActive
+            }()
+            guard stillActive else { return }
+            self.onDeliver(snapshot)
+        }
+    }
+}
+
+/// Shared observable devices & Pairing v3 store backed by Rust `AppHost`.
+@MainActor
+public final class DevicesStore: ObservableObject {
+    @Published public private(set) var snapshot: DevicesSnapshot
+    @Published public private(set) var isAttached: Bool = false
+
+    private var host: AppHostProtocol?
+    private var subscription: DevicesSubscriptionHandle?
+    private var listenerBridge: DevicesListenerBridge?
+    private var appliedRevision: UInt64 = 0
+
+    public init(initialSnapshot: DevicesSnapshot = DevicesStore.defaultSnapshot()) {
+        self.snapshot = initialSnapshot
+    }
+
+    public nonisolated static func defaultSnapshot() -> DevicesSnapshot {
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersion
+        let versionStr = "\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)"
+        return DevicesSnapshot(
+            revision: 0,
+            localDevice: LocalDeviceViewModel(
+                appInstanceId: "",
+                deviceName: Host.current().localizedName ?? "Mac",
+                userName: NSUserName(),
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0",
+                deviceId: "",
+                platformKind: .macos,
+                platformDisplayName: "macOS",
+                platformVersion: versionStr,
+                arch: "aarch64",
+                port: 0
+            ),
+            onlineDevices: [],
+            offlineDevices: [],
+            nearbyDevices: [],
+            searchingNearby: false,
+            unverifiedDevice: nil,
+            pairingSessions: []
+        )
+    }
+
+    public func attach(host: AppHostProtocol) {
+        detach()
+        self.host = host
+        self.isAttached = true
+        self.appliedRevision = 0
+
+        if let initial = try? host.currentDevices() {
+            applySnapshot(initial)
+        }
+
+        let bridge = DevicesListenerBridge { [weak self] next in
+            self?.applySnapshot(next)
+        }
+        self.listenerBridge = bridge
+        do {
+            self.subscription = try host.subscribeDevices(listener: bridge)
+        } catch {
+            // Keep current snapshot if live subscription fails.
+        }
+    }
+
+    public func detach() {
+        listenerBridge?.invalidate()
+        listenerBridge = nil
+        subscription?.cancel()
+        subscription = nil
+        host = nil
+        isAttached = false
+    }
+
+    private func applySnapshot(_ next: DevicesSnapshot) {
+        guard next.revision >= appliedRevision else { return }
+        appliedRevision = next.revision
+        snapshot = next
+    }
+
+    public func pairedDevice(for appInstanceId: String) -> PairedDeviceViewModel? {
+        if let online = snapshot.onlineDevices.first(where: { $0.appInstanceId == appInstanceId }) {
+            return online
+        }
+        return snapshot.offlineDevices.first(where: { $0.appInstanceId == appInstanceId })
+    }
+
+    public func nearbyDevice(for appInstanceId: String) -> NearbyDeviceViewModel? {
+        snapshot.nearbyDevices.first(where: { $0.appInstanceId == appInstanceId })
+    }
+
+    public func latestInitiatorSession(for appInstanceId: String) -> PairingSessionViewModel? {
+        snapshot.pairingSessions
+            .filter { $0.role == .initiator && $0.peerAppInstanceId == appInstanceId }
+            .max(by: { $0.createdAt < $1.createdAt })
+    }
+
+    public func latestActiveInitiatorSession(for appInstanceId: String) -> PairingSessionViewModel? {
+        snapshot.pairingSessions
+            .filter {
+                $0.role == .initiator
+                    && $0.peerAppInstanceId == appInstanceId
+                    && !$0.state.isTerminal
+            }
+            .max(by: { $0.createdAt < $1.createdAt })
+    }
+
+    // MARK: - Device Actions
+
+    public func refreshAllDevices() {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.refreshAllDevices()
+        }
+    }
+
+    public func refreshDevice(appInstanceId: String) async {
+        guard let host else { return }
+        await Task.detached(priority: .userInitiated) {
+            try? host.refreshDevice(appInstanceId: appInstanceId)
+        }.value
+    }
+
+    public func refreshNearbyDevices() {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.refreshNearbyDevices()
+        }
+    }
+
+    public func pairNearbyDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.pairNearbyDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    public func blockNearbyDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.blockNearbyDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    public func addDeviceManually(ip: String, port: UInt16) async -> AddDeviceOutcome? {
+        guard let host else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            try? host.addDeviceManually(ip: ip, port: port)
+        }.value
+    }
+
+    public func updateNoteName(appInstanceId: String, noteName: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.updateDeviceNoteName(appInstanceId: appInstanceId, noteName: noteName)
+        }
+    }
+
+    public func updateAllowSend(appInstanceId: String, allowSend: Bool) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.updateDeviceAllowSend(appInstanceId: appInstanceId, allowSend: allowSend)
+        }
+    }
+
+    public func updateAllowReceive(appInstanceId: String, allowReceive: Bool) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.updateDeviceAllowReceive(appInstanceId: appInstanceId, allowReceive: allowReceive)
+        }
+    }
+
+    public func removeDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.removeDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    public func toVerifyDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.toVerifyDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    public func ignoreVerifyDevice(appInstanceId: String) {
+        guard let host else { return }
+        Task.detached(priority: .userInitiated) {
+            try? host.ignoreVerifyDevice(appInstanceId: appInstanceId)
+        }
+    }
+
+    // MARK: - Pairing v3 Actions
+
+    public func pairingV3Start(peerAppInstanceId: String) async -> PairingV3UiResult {
+        guard let host else {
+            return .error(reason: .failed, recovery: .none)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Start(peerAppInstanceId: peerAppInstanceId))
+                ?? .error(reason: .failed, recovery: .none)
+        }.value
+    }
+
+    public func pairingV3SubmitPin(sessionId: String, pin: String) async -> PairingV3UiResult {
+        guard let host else {
+            return .error(reason: .failed, recovery: .none)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3SubmitPin(sessionId: sessionId, pin: pin))
+                ?? .error(reason: .failed, recovery: .none)
+        }.value
+    }
+
+    public func pairingV3Recover(sessionId: String) async -> PairingV3UiResult {
+        guard let host else {
+            return .error(reason: .failed, recovery: .none)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Recover(sessionId: sessionId))
+                ?? .error(reason: .failed, recovery: .none)
+        }.value
+    }
+
+    public func pairingV3Restart(sessionId: String, peerAppInstanceId: String) async -> PairingV3UiResult {
+        guard let host else {
+            return .error(reason: .failed, recovery: .none)
+        }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Restart(sessionId: sessionId, peerAppInstanceId: peerAppInstanceId))
+                ?? .error(reason: .failed, recovery: .none)
+        }.value
+    }
+
+    public func pairingV3Cancel(sessionId: String) async -> Bool {
+        guard let host else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Cancel(sessionId: sessionId)) ?? false
+        }.value
+    }
+
+    public func pairingV3CancelDetached(sessionId: String) {
+        guard let host else { return }
+        Task.detached(priority: .utility) {
+            _ = try? host.pairingV3Cancel(sessionId: sessionId)
+        }
+    }
+
+    public func pairingV3Dismiss(sessionId: String) async -> Bool {
+        guard let host else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Dismiss(sessionId: sessionId)) ?? false
+        }.value
+    }
+}
+
+public extension PairingSessionState {
+    var isTerminal: Bool {
+        switch self {
+        case .trusted, .rejected, .cancelled, .expired, .failed:
+            return true
+        case .intentReceived, .pinAvailable, .pakeNegotiating, .peerConfirmed, .committing:
+            return false
+        }
+    }
+
+    var copyKey: String {
+        switch self {
+        case .intentReceived, .pinAvailable:
+            return "pairing_v3_waiting"
+        case .pakeNegotiating:
+            return "pairing_v3_negotiating"
+        case .peerConfirmed, .committing:
+            return "pairing_v3_confirming"
+        case .trusted:
+            return "pairing_v3_trusted"
+        case .rejected:
+            return "pairing_v3_rejected"
+        case .cancelled:
+            return "pairing_v3_cancelled"
+        case .expired:
+            return "pairing_v3_session_expired"
+        case .failed:
+            return "pairing_v3_failed"
+        }
+    }
+}
+
+public extension PairingV3UiError {
+    var copyKey: String {
+        switch self {
+        case .pinExpired: return "pairing_v3_pin_expired"
+        case .incorrectPin: return "pairing_v3_incorrect_pin"
+        case .networkFailure: return "pairing_v3_network_failure"
+        case .notAccepting: return "pairing_v3_not_accepting"
+        case .rejected: return "pairing_v3_rejected"
+        case .cancelled: return "pairing_v3_cancelled"
+        case .sessionExpired: return "pairing_v3_session_expired"
+        case .rateLimited: return "pairing_v3_rate_limited"
+        case .capacityExceeded: return "pairing_v3_capacity_exceeded"
+        case .unsupported: return "pairing_v3_unsupported"
+        case .identityInvalid: return "pairing_v3_identity_invalid"
+        case .failed: return "pairing_v3_failed"
+        }
+    }
+}
+
+public extension DevicePlatformKind {
+    var icon: CrossPasteIcon {
+        switch self {
+        case .windows: return .deviceWindows
+        case .macos: return .deviceMacos
+        case .linux: return .deviceLinux
+        case .iphone: return .deviceIphone
+        case .ipad: return .deviceIpad
+        case .android: return .deviceAndroid
+        case .harmony: return .deviceHarmony
+        case .chromeExtension: return .chromeExtension
+        case .unknown: return .devices
+        }
+    }
+}

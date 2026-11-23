@@ -914,6 +914,508 @@ impl SettingsSubscriptionHandle {
     }
 }
 
+// MARK: - Notifications FFI
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NotificationMessageType {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl From<ui::NotificationMessageType> for NotificationMessageType {
+    fn from(kind: ui::NotificationMessageType) -> Self {
+        match kind {
+            ui::NotificationMessageType::Info => Self::Info,
+            ui::NotificationMessageType::Success => Self::Success,
+            ui::NotificationMessageType::Warning => Self::Warning,
+            ui::NotificationMessageType::Error => Self::Error,
+        }
+    }
+}
+
+impl From<NotificationMessageType> for ui::NotificationMessageType {
+    fn from(kind: NotificationMessageType) -> Self {
+        match kind {
+            NotificationMessageType::Info => Self::Info,
+            NotificationMessageType::Success => Self::Success,
+            NotificationMessageType::Warning => Self::Warning,
+            NotificationMessageType::Error => Self::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UiNotification {
+    pub id: u64,
+    pub title: String,
+    pub message: Option<String>,
+    pub message_type: NotificationMessageType,
+    pub duration_ms: Option<u64>,
+}
+
+impl From<ui::UiNotification> for UiNotification {
+    fn from(n: ui::UiNotification) -> Self {
+        Self {
+            id: n.id,
+            title: n.title,
+            message: n.message,
+            message_type: n.message_type.into(),
+            duration_ms: n.duration_ms,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait NotificationListener: Send + Sync {
+    fn on_notification(&self, notification: UiNotification);
+}
+
+struct NotificationListenerBridge {
+    foreign: Arc<dyn NotificationListener>,
+}
+
+impl ui::NotificationListener for NotificationListenerBridge {
+    fn on_notification(&self, notification: ui::UiNotification) {
+        self.foreign.on_notification(notification.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct NotificationSubscriptionHandle {
+    inner: ui::NotificationSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl NotificationSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+// MARK: - Devices & Pairing v3 FFI
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DevicePlatformKind {
+    Windows,
+    Macos,
+    Linux,
+    Iphone,
+    Ipad,
+    Android,
+    Harmony,
+    ChromeExtension,
+    Unknown,
+}
+
+impl From<ui::DevicePlatformKind> for DevicePlatformKind {
+    fn from(kind: ui::DevicePlatformKind) -> Self {
+        match kind {
+            ui::DevicePlatformKind::Windows => Self::Windows,
+            ui::DevicePlatformKind::Macos => Self::Macos,
+            ui::DevicePlatformKind::Linux => Self::Linux,
+            ui::DevicePlatformKind::Iphone => Self::Iphone,
+            ui::DevicePlatformKind::Ipad => Self::Ipad,
+            ui::DevicePlatformKind::Android => Self::Android,
+            ui::DevicePlatformKind::Harmony => Self::Harmony,
+            ui::DevicePlatformKind::ChromeExtension => Self::ChromeExtension,
+            ui::DevicePlatformKind::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceConnectState {
+    Connecting,
+    Connected,
+    Disconnected,
+    Unmatched,
+    Unverified,
+    Incompatible,
+}
+
+impl From<ui::DeviceConnectState> for DeviceConnectState {
+    fn from(state: ui::DeviceConnectState) -> Self {
+        match state {
+            ui::DeviceConnectState::Connecting => Self::Connecting,
+            ui::DeviceConnectState::Connected => Self::Connected,
+            ui::DeviceConnectState::Disconnected => Self::Disconnected,
+            ui::DeviceConnectState::Unmatched => Self::Unmatched,
+            ui::DeviceConnectState::Unverified => Self::Unverified,
+            ui::DeviceConnectState::Incompatible => Self::Incompatible,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DeviceVersionRelation {
+    EqualTo,
+    LowerThan,
+    HigherThan,
+}
+
+impl From<ui::DeviceVersionRelation> for DeviceVersionRelation {
+    fn from(rel: ui::DeviceVersionRelation) -> Self {
+        match rel {
+            ui::DeviceVersionRelation::EqualTo => Self::EqualTo,
+            ui::DeviceVersionRelation::LowerThan => Self::LowerThan,
+            ui::DeviceVersionRelation::HigherThan => Self::HigherThan,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingRole {
+    Initiator,
+    Acceptor,
+}
+
+impl From<ui::PairingRole> for PairingRole {
+    fn from(role: ui::PairingRole) -> Self {
+        match role {
+            ui::PairingRole::Initiator => Self::Initiator,
+            ui::PairingRole::Acceptor => Self::Acceptor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingSessionState {
+    IntentReceived,
+    PinAvailable,
+    PakeNegotiating,
+    PeerConfirmed,
+    Committing,
+    Trusted,
+    Rejected,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+impl From<ui::PairingSessionState> for PairingSessionState {
+    fn from(state: ui::PairingSessionState) -> Self {
+        match state {
+            ui::PairingSessionState::IntentReceived => Self::IntentReceived,
+            ui::PairingSessionState::PinAvailable => Self::PinAvailable,
+            ui::PairingSessionState::PakeNegotiating => Self::PakeNegotiating,
+            ui::PairingSessionState::PeerConfirmed => Self::PeerConfirmed,
+            ui::PairingSessionState::Committing => Self::Committing,
+            ui::PairingSessionState::Trusted => Self::Trusted,
+            ui::PairingSessionState::Rejected => Self::Rejected,
+            ui::PairingSessionState::Cancelled => Self::Cancelled,
+            ui::PairingSessionState::Expired => Self::Expired,
+            ui::PairingSessionState::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct LocalDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub device_id: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub port: u16,
+}
+
+impl From<ui::LocalDeviceViewModel> for LocalDeviceViewModel {
+    fn from(d: ui::LocalDeviceViewModel) -> Self {
+        Self {
+            app_instance_id: d.app_instance_id,
+            device_name: d.device_name,
+            user_name: d.user_name,
+            app_version: d.app_version,
+            device_id: d.device_id,
+            platform_kind: d.platform_kind.into(),
+            platform_display_name: d.platform_display_name,
+            platform_version: d.platform_version,
+            arch: d.arch,
+            port: d.port,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairedDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub note_name: Option<String>,
+    pub display_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub connect_host_address: Option<String>,
+    pub port: u16,
+    pub connect_state: DeviceConnectState,
+    pub allow_send: bool,
+    pub allow_receive: bool,
+    pub version_relation: DeviceVersionRelation,
+}
+
+impl From<ui::PairedDeviceViewModel> for PairedDeviceViewModel {
+    fn from(d: ui::PairedDeviceViewModel) -> Self {
+        Self {
+            app_instance_id: d.app_instance_id,
+            device_id: d.device_id,
+            device_name: d.device_name,
+            note_name: d.note_name,
+            display_name: d.display_name,
+            user_name: d.user_name,
+            app_version: d.app_version,
+            platform_kind: d.platform_kind.into(),
+            platform_display_name: d.platform_display_name,
+            platform_version: d.platform_version,
+            arch: d.arch,
+            connect_host_address: d.connect_host_address,
+            port: d.port,
+            connect_state: d.connect_state.into(),
+            allow_send: d.allow_send,
+            allow_receive: d.allow_receive,
+            version_relation: d.version_relation.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NearbyDeviceViewModel {
+    pub app_instance_id: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub user_name: String,
+    pub app_version: String,
+    pub platform_kind: DevicePlatformKind,
+    pub platform_display_name: String,
+    pub platform_version: String,
+    pub arch: String,
+    pub host_addresses: Vec<String>,
+    pub port: u16,
+}
+
+impl From<ui::NearbyDeviceViewModel> for NearbyDeviceViewModel {
+    fn from(d: ui::NearbyDeviceViewModel) -> Self {
+        Self {
+            app_instance_id: d.app_instance_id,
+            device_id: d.device_id,
+            device_name: d.device_name,
+            user_name: d.user_name,
+            app_version: d.app_version,
+            platform_kind: d.platform_kind.into(),
+            platform_display_name: d.platform_display_name,
+            platform_version: d.platform_version,
+            arch: d.arch,
+            host_addresses: d.host_addresses,
+            port: d.port,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairingSessionViewModel {
+    pub session_id: String,
+    pub role: PairingRole,
+    pub peer_display_name: String,
+    pub peer_app_instance_id: String,
+    pub peer_key_fingerprint_display: String,
+    pub pin: Option<String>,
+    pub pin_expires_at: i64,
+    pub token_generation: i64,
+    pub state: PairingSessionState,
+    pub created_at: i64,
+}
+
+impl From<ui::PairingSessionViewModel> for PairingSessionViewModel {
+    fn from(s: ui::PairingSessionViewModel) -> Self {
+        Self {
+            session_id: s.session_id,
+            role: s.role.into(),
+            peer_display_name: s.peer_display_name,
+            peer_app_instance_id: s.peer_app_instance_id,
+            peer_key_fingerprint_display: s.peer_key_fingerprint_display,
+            pin: s.pin,
+            pin_expires_at: s.pin_expires_at,
+            token_generation: s.token_generation,
+            state: s.state.into(),
+            created_at: s.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DevicesSnapshot {
+    pub revision: u64,
+    pub local_device: LocalDeviceViewModel,
+    pub online_devices: Vec<PairedDeviceViewModel>,
+    pub offline_devices: Vec<PairedDeviceViewModel>,
+    pub nearby_devices: Vec<NearbyDeviceViewModel>,
+    pub searching_nearby: bool,
+    pub unverified_device: Option<PairedDeviceViewModel>,
+    pub pairing_sessions: Vec<PairingSessionViewModel>,
+}
+
+impl From<ui::DevicesSnapshot> for DevicesSnapshot {
+    fn from(s: ui::DevicesSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            local_device: s.local_device.into(),
+            online_devices: s.online_devices.into_iter().map(Into::into).collect(),
+            offline_devices: s.offline_devices.into_iter().map(Into::into).collect(),
+            nearby_devices: s.nearby_devices.into_iter().map(Into::into).collect(),
+            searching_nearby: s.searching_nearby,
+            unverified_device: s.unverified_device.map(Into::into),
+            pairing_sessions: s.pairing_sessions.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AddDeviceOutcome {
+    Added,
+    NotDiscoverable,
+    Unreachable,
+}
+
+impl From<ui::AddDeviceOutcome> for AddDeviceOutcome {
+    fn from(outcome: ui::AddDeviceOutcome) -> Self {
+        match outcome {
+            ui::AddDeviceOutcome::Added => Self::Added,
+            ui::AddDeviceOutcome::NotDiscoverable => Self::NotDiscoverable,
+            ui::AddDeviceOutcome::Unreachable => Self::Unreachable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingV3UiError {
+    PinExpired,
+    IncorrectPin,
+    NetworkFailure,
+    NotAccepting,
+    Rejected,
+    Cancelled,
+    SessionExpired,
+    RateLimited,
+    CapacityExceeded,
+    Unsupported,
+    IdentityInvalid,
+    Failed,
+}
+
+impl From<ui::PairingV3UiError> for PairingV3UiError {
+    fn from(err: ui::PairingV3UiError) -> Self {
+        match err {
+            ui::PairingV3UiError::PinExpired => Self::PinExpired,
+            ui::PairingV3UiError::IncorrectPin => Self::IncorrectPin,
+            ui::PairingV3UiError::NetworkFailure => Self::NetworkFailure,
+            ui::PairingV3UiError::NotAccepting => Self::NotAccepting,
+            ui::PairingV3UiError::Rejected => Self::Rejected,
+            ui::PairingV3UiError::Cancelled => Self::Cancelled,
+            ui::PairingV3UiError::SessionExpired => Self::SessionExpired,
+            ui::PairingV3UiError::RateLimited => Self::RateLimited,
+            ui::PairingV3UiError::CapacityExceeded => Self::CapacityExceeded,
+            ui::PairingV3UiError::Unsupported => Self::Unsupported,
+            ui::PairingV3UiError::IdentityInvalid => Self::IdentityInvalid,
+            ui::PairingV3UiError::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingV3Recovery {
+    None,
+    RetryStart,
+    RefreshOffer,
+    RetryCommit,
+    Restart,
+}
+
+impl From<ui::PairingV3Recovery> for PairingV3Recovery {
+    fn from(r: ui::PairingV3Recovery) -> Self {
+        match r {
+            ui::PairingV3Recovery::None => Self::None,
+            ui::PairingV3Recovery::RetryStart => Self::RetryStart,
+            ui::PairingV3Recovery::RefreshOffer => Self::RefreshOffer,
+            ui::PairingV3Recovery::RetryCommit => Self::RetryCommit,
+            ui::PairingV3Recovery::Restart => Self::Restart,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PairingV3UiResult {
+    SessionReady {
+        session_id: String,
+        token_generation: i64,
+        pin_expires_at: i64,
+        peer_key_fingerprint_display: String,
+    },
+    Paired,
+    Error {
+        reason: PairingV3UiError,
+        recovery: PairingV3Recovery,
+    },
+}
+
+impl From<ui::PairingV3UiResult> for PairingV3UiResult {
+    fn from(r: ui::PairingV3UiResult) -> Self {
+        match r {
+            ui::PairingV3UiResult::SessionReady {
+                session_id,
+                token_generation,
+                pin_expires_at,
+                peer_key_fingerprint_display,
+            } => Self::SessionReady {
+                session_id,
+                token_generation,
+                pin_expires_at,
+                peer_key_fingerprint_display,
+            },
+            ui::PairingV3UiResult::Paired => Self::Paired,
+            ui::PairingV3UiResult::Error { reason, recovery } => Self::Error {
+                reason: reason.into(),
+                recovery: recovery.into(),
+            },
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait DevicesListener: Send + Sync {
+    fn on_devices_changed(&self, snapshot: DevicesSnapshot);
+}
+
+struct DevicesListenerBridge {
+    foreign: Arc<dyn DevicesListener>,
+}
+
+impl ui::DevicesListener for DevicesListenerBridge {
+    fn on_devices_changed(&self, snapshot: ui::DevicesSnapshot) {
+        self.foreign.on_devices_changed(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct DevicesSubscriptionHandle {
+    inner: ui::DevicesSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl DevicesSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct AppHost {
     inner: ui::AppHost,
@@ -957,6 +1459,151 @@ impl AppHost {
         let bridge = Arc::new(SettingsListenerBridge { foreign: listener });
         let handle = self.inner.subscribe_settings(bridge)?;
         Ok(Arc::new(SettingsSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn subscribe_notifications(
+        &self,
+        listener: Arc<dyn NotificationListener>,
+    ) -> Result<Arc<NotificationSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(NotificationListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_notifications(bridge)?;
+        Ok(Arc::new(NotificationSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn send_notification(
+        &self,
+        title: String,
+        message: Option<String>,
+        message_type: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self
+            .inner
+            .send_notification(title, message, message_type.into(), duration_ms)?)
+    }
+
+    pub fn current_devices(&self) -> Result<DevicesSnapshot, CrossPasteError> {
+        Ok(self.inner.current_devices()?.into())
+    }
+
+    pub fn subscribe_devices(
+        &self,
+        listener: Arc<dyn DevicesListener>,
+    ) -> Result<Arc<DevicesSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(DevicesListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_devices(bridge)?;
+        Ok(Arc::new(DevicesSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn refresh_all_devices(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.refresh_all_devices()?)
+    }
+
+    pub fn refresh_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.refresh_device(&app_instance_id)?)
+    }
+
+    pub fn refresh_nearby_devices(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.refresh_nearby_devices()?)
+    }
+
+    pub fn pair_nearby_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pair_nearby_device(&app_instance_id)?)
+    }
+
+    pub fn block_nearby_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.block_nearby_device(&app_instance_id)?)
+    }
+
+    pub fn add_device_manually(
+        &self,
+        ip: String,
+        port: u16,
+    ) -> Result<AddDeviceOutcome, CrossPasteError> {
+        Ok(self.inner.add_device_manually(&ip, port)?.into())
+    }
+
+    pub fn update_device_note_name(
+        &self,
+        app_instance_id: String,
+        note_name: String,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self
+            .inner
+            .update_device_note_name(&app_instance_id, &note_name)?)
+    }
+
+    pub fn update_device_allow_send(
+        &self,
+        app_instance_id: String,
+        allow_send: bool,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self
+            .inner
+            .update_device_allow_send(&app_instance_id, allow_send)?)
+    }
+
+    pub fn update_device_allow_receive(
+        &self,
+        app_instance_id: String,
+        allow_receive: bool,
+    ) -> Result<(), CrossPasteError> {
+        Ok(self
+            .inner
+            .update_device_allow_receive(&app_instance_id, allow_receive)?)
+    }
+
+    pub fn remove_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.remove_device(&app_instance_id)?)
+    }
+
+    pub fn to_verify_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.to_verify_device(&app_instance_id)?)
+    }
+
+    pub fn ignore_verify_device(&self, app_instance_id: String) -> Result<(), CrossPasteError> {
+        Ok(self.inner.ignore_verify_device(&app_instance_id)?)
+    }
+
+    pub fn pairing_v3_start(
+        &self,
+        peer_app_instance_id: String,
+    ) -> Result<PairingV3UiResult, CrossPasteError> {
+        Ok(self.inner.pairing_v3_start(&peer_app_instance_id)?.into())
+    }
+
+    pub fn pairing_v3_submit_pin(
+        &self,
+        session_id: String,
+        pin: String,
+    ) -> Result<PairingV3UiResult, CrossPasteError> {
+        Ok(self.inner.pairing_v3_submit_pin(&session_id, &pin)?.into())
+    }
+
+    pub fn pairing_v3_recover(
+        &self,
+        session_id: String,
+    ) -> Result<PairingV3UiResult, CrossPasteError> {
+        Ok(self.inner.pairing_v3_recover(&session_id)?.into())
+    }
+
+    pub fn pairing_v3_restart(
+        &self,
+        session_id: String,
+        peer_app_instance_id: String,
+    ) -> Result<PairingV3UiResult, CrossPasteError> {
+        Ok(self
+            .inner
+            .pairing_v3_restart(&session_id, &peer_app_instance_id)?
+            .into())
+    }
+
+    pub fn pairing_v3_cancel(&self, session_id: String) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.pairing_v3_cancel(&session_id)?)
+    }
+
+    pub fn pairing_v3_dismiss(&self, session_id: String) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.pairing_v3_dismiss(&session_id)?)
     }
 
     pub fn is_running(&self) -> bool {

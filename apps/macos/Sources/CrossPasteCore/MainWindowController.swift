@@ -59,34 +59,60 @@ public enum MainWindowMetrics {
 }
 
 /// Routes rendered in the `440 pt` Main Window content pane, mirroring `DesktopRoute.kt`.
-public enum MainWindowRoute: String, CaseIterable, Equatable, Hashable, Sendable {
+public enum MainWindowRoute: Equatable, Hashable, Sendable {
     // Primary sidebar group
-    case devices = "devices"
-    case pairingCode = "pairing_code"
-    case settings = "settings"
-    case `extension` = "extension"
+    case devices
+    case pairingCode
+    case settings
+    case `extension`
 
     // Secondary sidebar group
-    case importData = "import"
-    case exportData = "export"
-    case shortcutKeys = "shortcut_keys"
-    case share = "share"
-    case about = "about"
-    case changeLog = "change_log"
+    case importData
+    case exportData
+    case shortcutKeys
+    case share
+    case about
+    case changeLog
+
+    // Devices sub-pages
+    case deviceDetail(String)
+    case nearbyDeviceDetail(String)
 
     // Settings sub-pages
-    case appearanceSettings = "appearance_settings"
-    case pasteboardSettings = "pasteboard_settings"
-    case sourceControl = "source_control_settings"
-    case networkSettings = "network_settings"
-    case storageSettings = "storage_settings"
+    case appearanceSettings
+    case pasteboardSettings
+    case sourceControl
+    case networkSettings
+    case storageSettings
 
     /// Localization key for the route title shown in the `64 pt` top decoration bar.
-    public var titleKey: String { rawValue }
+    public var titleKey: String {
+        switch self {
+        case .devices: return "devices"
+        case .pairingCode: return "pairing_code"
+        case .settings: return "settings"
+        case .extension: return "extension"
+        case .importData: return "import"
+        case .exportData: return "export"
+        case .shortcutKeys: return "shortcut_keys"
+        case .share: return "share"
+        case .about: return "about"
+        case .changeLog: return "change_log"
+        case .deviceDetail: return "device_detail"
+        case .nearbyDeviceDetail: return "nearby_device_detail"
+        case .appearanceSettings: return "appearance_settings"
+        case .pasteboardSettings: return "pasteboard_settings"
+        case .sourceControl: return "source_control_settings"
+        case .networkSettings: return "network_settings"
+        case .storageSettings: return "storage_settings"
+        }
+    }
 
     /// Root sidebar destination highlighted for this route (matching Kotlin `getRootRouteName`).
     public var sidebarRoot: MainWindowRoute {
         switch self {
+        case .deviceDetail, .nearbyDeviceDetail:
+            return .devices
         case .appearanceSettings, .pasteboardSettings, .sourceControl, .networkSettings, .storageSettings:
             return .settings
         default:
@@ -137,6 +163,8 @@ public final class MainWindowRouter: ObservableObject {
 public final class MainWindowController: NSObject, NSWindowDelegate {
     private let localeStore: LocaleStore
     private let settingsStore: SettingsStore
+    private let devicesStore: DevicesStore
+    private let notificationStore: NotificationStore
     public let router: MainWindowRouter
 
     private var window: NSWindow?
@@ -152,11 +180,15 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
+        devicesStore: DevicesStore? = nil,
+        notificationStore: NotificationStore? = nil,
         router: MainWindowRouter? = nil
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
-        self.router = router ?? MainWindowRouter(initialRoute: .settings)
+        self.devicesStore = devicesStore ?? DevicesStore()
+        self.notificationStore = notificationStore ?? NotificationStore()
+        self.router = router ?? MainWindowRouter(initialRoute: .devices)
         super.init()
     }
 
@@ -280,6 +312,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         MainWindowView(
             localeStore: localeStore,
             settingsStore: settingsStore,
+            devicesStore: devicesStore,
+            notificationStore: notificationStore,
             router: router,
             alwaysOnTop: alwaysOnTop,
             onToggleAlwaysOnTop: { [weak self] in

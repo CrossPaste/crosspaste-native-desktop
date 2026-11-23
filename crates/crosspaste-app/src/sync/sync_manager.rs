@@ -30,6 +30,7 @@ pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     real_time_sync_runtime_infos: watch::Sender<Vec<SyncRuntimeInfo>>,
+    ignore_verify_set: watch::Sender<HashSet<String>>,
     internal_sync_handlers: Mutex<HashMap<String, Arc<SyncHandler>>>,
     event_sender: EventSender,
     /// Taken by `start`, which runs the event loop on it.
@@ -58,6 +59,7 @@ impl SyncManager {
             sync_resolver,
             sync_runtime_info_dao,
             real_time_sync_runtime_infos: watch::Sender::new(Vec::new()),
+            ignore_verify_set: watch::Sender::new(HashSet::new()),
             internal_sync_handlers: Mutex::default(),
             event_sender,
             event_receiver: Mutex::new(Some(event_receiver)),
@@ -286,6 +288,69 @@ impl SyncManager {
     /// The known devices, as last read.
     pub fn subscribe_real_time_sync_runtime_infos(&self) -> watch::Receiver<Vec<SyncRuntimeInfo>> {
         self.real_time_sync_runtime_infos.subscribe()
+    }
+
+    pub fn current_real_time_sync_runtime_infos(&self) -> Vec<SyncRuntimeInfo> {
+        self.real_time_sync_runtime_infos.borrow().clone()
+    }
+
+    /// Suppresses the automatic verification dialog for `app_instance_id` (Kotlin `ignoreVerify`).
+    pub fn ignore_verify(&self, app_instance_id: &str) {
+        self.ignore_verify_set.send_modify(|set| {
+            set.insert(app_instance_id.to_owned());
+        });
+    }
+
+    /// Re-enables the verification dialog for `app_instance_id` (Kotlin `toVerify`).
+    pub fn to_verify(&self, app_instance_id: &str) {
+        self.ignore_verify_set.send_modify(|set| {
+            set.remove(app_instance_id);
+        });
+    }
+
+    pub fn subscribe_ignore_verify(&self) -> watch::Receiver<HashSet<String>> {
+        self.ignore_verify_set.subscribe()
+    }
+
+    pub fn current_ignore_verify(&self) -> HashSet<String> {
+        self.ignore_verify_set.borrow().clone()
+    }
+
+    /// Records a discovered or manually added peer's `SyncInfo` (Kotlin `updateSyncInfo`).
+    pub fn update_sync_info(&self, sync_info: &SyncInfo) {
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        let removing = lock(&self.removing_devices);
+        if removing.contains(app_instance_id) {
+            tracing::info!("Drop SyncInfo write for {app_instance_id}: removal in progress");
+            return;
+        }
+        if let Err(e) = self
+            .sync_runtime_info_dao
+            .insert_or_update_sync_info(sync_info, None)
+        {
+            tracing::error!(
+                "failed to save the sync info of {}: {e}",
+                sync_info.app_info.app_instance_id
+            );
+        }
+    }
+
+    /// Forces an immediate sync resolve for `ids` (or all known handlers when `ids` is empty)
+    /// and waits for all resolves to finish (Kotlin `SyncManager.refresh`).
+    pub async fn refresh(&self, ids: &[String]) {
+        let handlers: Vec<Arc<SyncHandler>> = if ids.is_empty() {
+            self.get_sync_handlers().into_values().collect()
+        } else {
+            let map = self.get_sync_handlers();
+            ids.iter().filter_map(|id| map.get(id).cloned()).collect()
+        };
+        let mut set = JoinSet::new();
+        for handler in handlers {
+            set.spawn(async move {
+                handler.refresh_resolve().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
     }
 
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
