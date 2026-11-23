@@ -16,6 +16,7 @@ mod image_size;
 mod model;
 mod relative_time;
 pub mod settings;
+pub mod theme;
 
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use error::UiError;
@@ -38,4 +39,9 @@ pub use relative_time::{
 pub use settings::{
     PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,
     SettingsSubscriptionHandle, ThemeMode,
+};
+pub use theme::{
+    AppUiColors, ArgbColor, BrandGradient, IconColorPair, IconColorSet, PasteTypeColorSet,
+    PasteTypeIconColorSet, SemanticColorGroup, ThemeColorScheme, ThemePalette, resolve_is_dark,
+    resolve_theme_palette, theme_palette, with_alpha,
 };

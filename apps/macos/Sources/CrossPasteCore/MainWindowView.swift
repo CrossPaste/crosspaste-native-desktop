@@ -9,11 +9,29 @@ public struct MainWindowView: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var router: MainWindowRouter
 
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var isBackHeaderHovered = false
+
     public let alwaysOnTop: Bool
     public let onToggleAlwaysOnTop: () -> Void
     public let onPreviewSearchWindowHeight: (CGFloat) -> Void
     public let onEndSearchWindowHeightPreview: () -> Void
     public let onQuit: () -> Void
+
+    private var theme: CrossPasteTheme {
+        CrossPasteTheme.resolve(
+            themeMode: settingsStore.snapshot.themeMode,
+            systemColorScheme: systemColorScheme
+        )
+    }
+
+    private var preferredScheme: ColorScheme? {
+        switch settingsStore.snapshot.themeMode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
 
     public init(
         localeStore: LocaleStore,
@@ -36,23 +54,26 @@ public struct MainWindowView: View {
     }
 
     public var body: some View {
+        let activeTheme = theme
         HStack(spacing: 0) {
             sidebarColumn
                 .frame(width: MainWindowMetrics.sidebarWidth)
                 .frame(maxHeight: .infinity)
-                .background(Color(nsColor: .windowBackgroundColor))
+                .background(activeTheme.sidebarBackground)
 
             Rectangle()
-                .fill(Color(nsColor: .separatorColor))
+                .fill(activeTheme.outlineVariant)
                 .frame(width: MainWindowMetrics.dividerWidth)
                 .frame(maxHeight: .infinity)
 
             contentColumn
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(nsColor: .controlBackgroundColor))
+                .background(activeTheme.contentBackground)
         }
         .ignoresSafeArea(.container, edges: .top)
+        .environment(\.crossPasteTheme, activeTheme)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+        .preferredColorScheme(preferredScheme)
     }
 
     // MARK: - Sidebar (`MainMenuView.kt`, 160 pt)
@@ -78,7 +99,9 @@ public struct MainWindowView: View {
 
                     // Bottom secondary group (height 34, icon 16, font 13)
                     VStack(spacing: 2) {
-                        Divider()
+                        Rectangle()
+                            .fill(theme.outlineVariant)
+                            .frame(height: 1)
                             .padding(.horizontal, 4)
                             .padding(.bottom, 4)
 
@@ -106,7 +129,7 @@ public struct MainWindowView: View {
                             icon: .exitToApp,
                             selected: false,
                             compact: true,
-                            tintColor: Color(nsColor: .systemRed)
+                            tintColor: theme.error
                         ) {
                             onQuit()
                         }
@@ -140,23 +163,23 @@ public struct MainWindowView: View {
             if let errorMessage = settingsStore.lastErrorMessage {
                 HStack(spacing: 8) {
                     CrossPasteIconView(.warningFilled, size: 15)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(theme.onErrorContainer)
                     Text(errorMessage)
                         .font(.system(size: 12))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(theme.onErrorContainer)
                         .lineLimit(2)
                     Spacer()
                     Button {
                         settingsStore.lastErrorMessage = nil
                     } label: {
                         CrossPasteIconView(.close, size: 14)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.onErrorContainer)
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color(nsColor: .systemRed).opacity(0.12))
+                .background(theme.errorContainer)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
@@ -170,37 +193,41 @@ public struct MainWindowView: View {
 
     private var topDecorationBar: some View {
         HStack(spacing: 8) {
-            Button {
-                if router.canNavigateBack {
+            if router.canNavigateBack {
+                Button {
                     router.navigateBack()
+                } label: {
+                    topHeaderTitleContent(showBackIcon: true)
+                        .padding(.leading, isBackHeaderHovered ? 8 : 0)
+                        .padding(.trailing, 16)
+                        .frame(height: 48)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(isBackHeaderHovered ? theme.onSurface.opacity(0.16) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    if router.canNavigateBack {
-                        CrossPasteIconView(.chevronLeft, size: 22)
-                            .foregroundStyle(.primary)
+                .buttonStyle(.plain)
+                .onHover { hovered in
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        isBackHeaderHovered = hovered
                     }
-                    Text(localeStore.t(router.currentRoute.titleKey))
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
                 }
-                .padding(.vertical, 6)
-                .padding(.trailing, 8)
-                .contentShape(Rectangle())
+            } else {
+                topHeaderTitleContent(showBackIcon: false)
+                    .padding(.trailing, 16)
+                    .frame(height: 48)
             }
-            .buttonStyle(.plain)
-            .disabled(!router.canNavigateBack)
 
             Spacer()
 
             Button(action: onToggleAlwaysOnTop) {
-                CrossPasteIconView(alwaysOnTop ? .pushPinFilled : .pushPin, size: 18)
-                    .foregroundStyle(alwaysOnTop ? Color.accentColor : Color.secondary)
-                    .frame(width: 30, height: 30)
+                CrossPasteIconView(alwaysOnTop ? .pushPinFilled : .pushPin, size: 20)
+                    .foregroundStyle(alwaysOnTop ? theme.primary : theme.onSurface)
+                    .frame(width: 32, height: 32)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(alwaysOnTop ? Color.accentColor.opacity(0.14) : Color.clear)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(alwaysOnTop ? theme.primaryContainer : Color.clear)
                     )
             }
             .buttonStyle(.plain)
@@ -208,6 +235,20 @@ public struct MainWindowView: View {
         }
         .padding(.horizontal, 16)
         .frame(height: MainWindowMetrics.windowDecorationHeight)
+    }
+
+    private func topHeaderTitleContent(showBackIcon: Bool) -> some View {
+        HStack(spacing: 4) {
+            if showBackIcon {
+                CrossPasteIconView(.chevronLeft, size: 24)
+                    .foregroundStyle(theme.onSurface)
+            }
+            Text(localeStore.t(router.currentRoute.titleKey))
+                .font(.system(size: 24, weight: .regular))
+                .foregroundStyle(theme.onSurface)
+                .lineLimit(1)
+        }
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
@@ -299,6 +340,7 @@ private struct SidebarActionRow: View {
     let tintColor: Color?
     let action: () -> Void
 
+    @Environment(\.crossPasteTheme) private var theme
     @State private var isHovered = false
 
     private var rowHeight: CGFloat { compact ? 34 : 36 }
@@ -307,15 +349,15 @@ private struct SidebarActionRow: View {
 
     private var foregroundColor: Color {
         if let tintColor { return tintColor }
-        return selected ? Color.accentColor : Color.primary.opacity(0.82)
+        return selected ? theme.onPrimaryContainer : theme.onSurfaceVariant
     }
 
     private var backgroundColor: Color {
         if selected {
-            return Color.accentColor.opacity(0.16)
+            return theme.primaryContainer
         }
         if isHovered {
-            return Color.primary.opacity(0.06)
+            return theme.onSurface.opacity(0.06)
         }
         return Color.clear
     }
