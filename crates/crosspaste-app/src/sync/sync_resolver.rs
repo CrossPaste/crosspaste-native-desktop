@@ -63,6 +63,12 @@ impl SyncResolver {
         self.secure_store.exist_crypt_public_key(app_instance_id)
     }
 
+    /// Acquires the per-peer mutex that serializes resolve passes and endpoint writes
+    /// for `app_instance_id`.
+    pub async fn lock_device(&self, app_instance_id: &str) -> tokio::sync::MutexGuard<'_, ()> {
+        self.device_mutex.lock(app_instance_id).await
+    }
+
     /// Kotlin wires these through its DI module; every one is a separate service.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

@@ -848,8 +848,11 @@ impl DevicesService {
                 "nearby device not found: {app_instance_id}"
             )));
         };
+        let outcome = self
+            .runtime
+            .block_on(self.sync_manager.upsert_unpaired_sync_info(sync_info));
         if matches!(
-            self.sync_manager.upsert_unpaired_sync_info(sync_info),
+            outcome,
             UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified
         ) {
             self.sync_manager.to_verify(app_instance_id);
@@ -962,7 +965,10 @@ impl DevicesService {
                 if peer_id == self.app_info.app_instance_id {
                     return Ok(AddDeviceOutcome::Added);
                 }
-                match self.sync_manager.upsert_unpaired_sync_info(&sync_info) {
+                let outcome = self
+                    .runtime
+                    .block_on(self.sync_manager.upsert_unpaired_sync_info(&sync_info));
+                match outcome {
                     UpsertUnpairedOutcome::Inserted | UpsertUnpairedOutcome::UpdatedUnverified => {
                         self.sync_manager.to_verify(&peer_id);
                     }
