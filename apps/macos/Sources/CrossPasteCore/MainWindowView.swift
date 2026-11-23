@@ -82,7 +82,7 @@ public struct MainWindowView: View {
 
     private var sidebarColumn: some View {
         GeometryReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
+            MainWindowScrollView {
                 VStack(spacing: 0) {
                     // Reserve top space for macOS traffic lights (64 pt windowDecorationHeight).
                     Color.clear

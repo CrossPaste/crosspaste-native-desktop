@@ -331,7 +331,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         timestampsMs.map { _ in RelativeTime(value: nil, unit: .now, label: "just now") }
     }
 
-    func appVersion() -> String { "0.1.0" }
+    func appVersion() -> String { "3.0.0" }
 
     func currentSettings() throws -> SettingsSnapshot {
         MainActor.assumeIsolated { SettingsStore.defaultSnapshot() }
@@ -4764,5 +4764,106 @@ final class CrossPasteTests: XCTestCase {
 
         controller.hideHeightPreview(restoringHeight: 332)
         XCTAssertEqual(historyStore.searchWindowHeight, 332)
+    }
+
+    func testVerticalScrollbarMetricsCalculatesThumbHeightOffsetAndReverseMapping() {
+        let nonScrollable = VerticalScrollbarMetrics(
+            contentOffsetY: 0,
+            viewportHeight: 636,
+            contentHeight: 560,
+            trackHeight: 628
+        )
+        XCTAssertFalse(nonScrollable.isScrollable)
+        XCTAssertEqual(nonScrollable.thumbHeight, 0)
+        XCTAssertEqual(nonScrollable.thumbOffsetY, 0)
+
+        let atStart = VerticalScrollbarMetrics(
+            contentOffsetY: 0,
+            viewportHeight: 500,
+            contentHeight: 1000,
+            trackHeight: 400
+        )
+        XCTAssertTrue(atStart.isScrollable)
+        XCTAssertEqual(atStart.maxScrollOffset, 500, accuracy: 0.01)
+        XCTAssertEqual(atStart.thumbHeight, 200, accuracy: 0.01)
+        XCTAssertEqual(atStart.thumbOffsetY, 0, accuracy: 0.01)
+
+        let atMid = VerticalScrollbarMetrics(
+            contentOffsetY: 250,
+            viewportHeight: 500,
+            contentHeight: 1000,
+            trackHeight: 400
+        )
+        XCTAssertEqual(atMid.thumbOffsetY, 100, accuracy: 0.01)
+
+        let atEnd = VerticalScrollbarMetrics(
+            contentOffsetY: 500,
+            viewportHeight: 500,
+            contentHeight: 1000,
+            trackHeight: 400
+        )
+        XCTAssertEqual(atEnd.thumbOffsetY, 200, accuracy: 0.01)
+
+        let clamped = VerticalScrollbarMetrics(
+            contentOffsetY: 0,
+            viewportHeight: 200,
+            contentHeight: 20000,
+            trackHeight: 400
+        )
+        XCTAssertEqual(clamped.thumbHeight, VerticalScrollbarMetrics.minThumbHeight, accuracy: 0.01)
+
+        XCTAssertEqual(
+            VerticalScrollbarMetrics.contentOffsetY(
+                forThumbOffsetY: 100,
+                thumbHeight: 200,
+                trackHeight: 400,
+                maxScrollOffset: 500
+            ),
+            250,
+            accuracy: 0.01
+        )
+    }
+
+    @MainActor
+    func testVerticalScrollControllerStaysHiddenAtRestAndRevealsOnlyOnScroll() async throws {
+        let controller = VerticalScrollController(hideDelayNanoseconds: 40_000_000)
+
+        // Overflowing initial layout must NOT show the scrollbar by default.
+        controller.updateMetrics(contentOffsetY: 0, viewportHeight: 500, contentHeight: 1200)
+        XCTAssertTrue(controller.isScrollable)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Hovering at rest must NOT reveal the scrollbar.
+        controller.setHovered(true)
+        XCTAssertFalse(controller.isScrollbarVisible)
+        controller.setHovered(false)
+
+        // Scrolling reveals the scrollbar and auto-hides after delay.
+        controller.updateMetrics(contentOffsetY: 120, viewportHeight: 500, contentHeight: 1200)
+        XCTAssertTrue(controller.isScrollbarVisible)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Attaching a fresh NSScrollView suppresses native scrollers and stays hidden at rest.
+        let scrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 500))
+        scrollView.hasVerticalScroller = true
+        scrollView.documentView = NSView(frame: NSRect(x: 0, y: 0, width: 440, height: 1200))
+        controller.attach(scrollView: scrollView)
+        XCTAssertFalse(scrollView.hasVerticalScroller)
+        XCTAssertFalse(scrollView.hasHorizontalScroller)
+        XCTAssertFalse(controller.isScrollbarVisible)
+
+        // Live scroll reveals the scrollbar.
+        controller.handleLiveScroll()
+        XCTAssertTrue(controller.isScrollbarVisible)
+
+        // Non-scrollable content immediately hides it.
+        controller.updateMetrics(contentOffsetY: 0, viewportHeight: 636, contentHeight: 560)
+        XCTAssertFalse(controller.isScrollbarVisible)
+    }
+
+    func testBrandGithubIconRendersAndFakeHostVersionIs3_0_0() {
+        XCTAssertEqual(FakeAppHost().appVersion(), "3.0.0")
+        XCTAssertNotNil(CrossPasteIcon.brandGithub.nsImage(size: 18))
     }
 }

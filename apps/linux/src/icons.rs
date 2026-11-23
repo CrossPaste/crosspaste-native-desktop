@@ -21,6 +21,7 @@ pub enum CrossPasteIcon {
     Backspace,
     Block,
     BrandFacebook,
+    BrandGithub,
     BrandLinkedin,
     BrandReddit,
     BrandTelegram,
@@ -154,6 +155,7 @@ impl CrossPasteIcon {
         Self::Backspace,
         Self::Block,
         Self::BrandFacebook,
+        Self::BrandGithub,
         Self::BrandLinkedin,
         Self::BrandReddit,
         Self::BrandTelegram,
@@ -286,6 +288,7 @@ impl CrossPasteIcon {
             Self::Backspace => "backspace",
             Self::Block => "block",
             Self::BrandFacebook => "brand_facebook",
+            Self::BrandGithub => "brand_github",
             Self::BrandLinkedin => "brand_linkedin",
             Self::BrandReddit => "brand_reddit",
             Self::BrandTelegram => "brand_telegram",
@@ -419,6 +422,7 @@ impl CrossPasteIcon {
             Self::Backspace => "cp-backspace-symbolic",
             Self::Block => "cp-block-symbolic",
             Self::BrandFacebook => "cp-brand-facebook",
+            Self::BrandGithub => "cp-brand-github-symbolic",
             Self::BrandLinkedin => "cp-brand-linkedin",
             Self::BrandReddit => "cp-brand-reddit",
             Self::BrandTelegram => "cp-brand-telegram",
@@ -552,6 +556,7 @@ impl CrossPasteIcon {
             Self::Backspace => true,
             Self::Block => true,
             Self::BrandFacebook => false,
+            Self::BrandGithub => true,
             Self::BrandLinkedin => false,
             Self::BrandReddit => false,
             Self::BrandTelegram => false,
@@ -717,6 +722,9 @@ impl CrossPasteIcon {
             Self::BrandFacebook => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-brand-facebook.svg")
             }
+            Self::BrandGithub => include_bytes!(
+                "../data/icons/hicolor/scalable/actions/cp-brand-github-symbolic.svg"
+            ),
             Self::BrandLinkedin => {
                 include_bytes!("../data/icons/hicolor/scalable/actions/cp-brand-linkedin.svg")
             }

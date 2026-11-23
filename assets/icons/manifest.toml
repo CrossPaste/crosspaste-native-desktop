@@ -757,6 +757,11 @@ source = "custom"
 file = "custom/facebook.svg"
 mode = "multicolor"
 
+[icons.brand_github]
+source = "custom"
+file = "custom/github.svg"
+mode = "monochrome"
+
 [icons.brand_linkedin]
 source = "custom"
 file = "custom/linkedin.svg"
