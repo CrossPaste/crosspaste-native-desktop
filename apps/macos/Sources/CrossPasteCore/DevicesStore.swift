@@ -120,7 +120,12 @@ public final class DevicesStore: ObservableObject {
     private var hasObservedInitialSnapshot = false
     private var knownVisibleAcceptorSessionIds: Set<String> = []
     private var dismissingSessionIds: Set<String> = []
-    private var localPairingAcceptanceActive = false
+    /// Desired local acceptance state driven by visible UI (`PairingCodePageView` + Main Window).
+    /// Preserved across `detach()` / `attach(host:)` so a page opened during startup activates as
+    /// soon as the host finishes attaching.
+    private var desiredLocalPairingAcceptanceActive = false
+    /// Whether the currently attached `host` has an active local acceptance open + renewal loop.
+    private var appliedLocalPairingAcceptanceActive = false
     private var localPairingRenewTask: Task<Void, Never>?
     private var acceptanceWindowQueueTask: Task<Void, Never>?
 
@@ -181,6 +186,8 @@ public final class DevicesStore: ObservableObject {
         } catch {
             // Keep current snapshot if live subscription fails.
         }
+
+        syncLocalPairingAcceptanceWithHost()
     }
 
     public func detach() {
@@ -190,7 +197,7 @@ public final class DevicesStore: ObservableObject {
         subscription = nil
         localPairingRenewTask?.cancel()
         localPairingRenewTask = nil
-        localPairingAcceptanceActive = false
+        appliedLocalPairingAcceptanceActive = false
         acceptanceWindowQueueTask = nil
         host = nil
         isAttached = false
@@ -439,20 +446,33 @@ public final class DevicesStore: ObservableObject {
     /// Idempotently activates or deactivates the local Pairing v3 acceptance window and its
     /// periodic renewal loop. All host calls (`open`, `renew`, `close`) are serialized in FIFO
     /// submission order so a delayed `close` from a previous visit can never overwrite a newer
-    /// `open`.
+    /// `open`. If called before `attach(host:)`, the desired state is retained and applied as soon
+    /// as the host attaches.
     public func setLocalPairingAcceptanceActive(_ active: Bool) {
-        guard active != localPairingAcceptanceActive else { return }
-        localPairingAcceptanceActive = active
+        desiredLocalPairingAcceptanceActive = active
+        syncLocalPairingAcceptanceWithHost()
+    }
+
+    private func syncLocalPairingAcceptanceWithHost() {
+        guard host != nil else {
+            localPairingRenewTask?.cancel()
+            localPairingRenewTask = nil
+            appliedLocalPairingAcceptanceActive = false
+            return
+        }
+        let target = desiredLocalPairingAcceptanceActive
+        guard target != appliedLocalPairingAcceptanceActive else { return }
+        appliedLocalPairingAcceptanceActive = target
         localPairingRenewTask?.cancel()
         localPairingRenewTask = nil
 
-        if active {
+        if target {
             openPairingAcceptanceWindow()
             let intervalNanos = PairingTokenCardLogic.acceptanceWindowRenewIntervalSeconds * 1_000_000_000
             localPairingRenewTask = Task { @MainActor [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: intervalNanos)
-                    guard !Task.isCancelled, let self, self.localPairingAcceptanceActive else { break }
+                    guard !Task.isCancelled, let self, self.appliedLocalPairingAcceptanceActive else { break }
                     self.renewPairingAcceptanceWindow()
                 }
             }

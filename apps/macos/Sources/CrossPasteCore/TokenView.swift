@@ -375,6 +375,7 @@ public struct PairingCodePageView: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var devicesStore: DevicesStore
     public var isWindowVisible: Bool
+    public var allowLocalPairingAcceptance: Bool
 
     @Environment(\.crossPasteTheme) private var theme
 
@@ -382,12 +383,18 @@ public struct PairingCodePageView: View {
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
         devicesStore: DevicesStore,
-        isWindowVisible: Bool = true
+        isWindowVisible: Bool = true,
+        allowLocalPairingAcceptance: Bool = true
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
         self.devicesStore = devicesStore
         self.isWindowVisible = isWindowVisible
+        self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
+    }
+
+    private var shouldActivateLocalAcceptance: Bool {
+        isWindowVisible && allowLocalPairingAcceptance
     }
 
     public var body: some View {
@@ -513,13 +520,14 @@ public struct PairingCodePageView: View {
             .padding(.bottom, CrossPasteUISize.medium)
         }
         // Mirrors Kotlin `PairingV3AcceptanceWindowEffect`:
-        // Local open only while the page and host window are visible (clears lock + resets
-        // failure budget), renew every half-window via `DevicesStore`, and close on hide/leave.
+        // Local open only while the page and host window are visible from a local user gesture
+        // (clears lock + resets failure budget), renew every half-window via `DevicesStore`,
+        // and close on hide/leave.
         .onAppear {
-            devicesStore.setLocalPairingAcceptanceActive(isWindowVisible)
+            devicesStore.setLocalPairingAcceptanceActive(shouldActivateLocalAcceptance)
         }
-        .onChange(of: isWindowVisible) { _, visible in
-            devicesStore.setLocalPairingAcceptanceActive(visible)
+        .onChange(of: shouldActivateLocalAcceptance) { _, active in
+            devicesStore.setLocalPairingAcceptanceActive(active)
         }
         .onDisappear {
             devicesStore.setLocalPairingAcceptanceActive(false)

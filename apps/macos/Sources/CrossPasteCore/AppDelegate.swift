@@ -107,7 +107,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         self.devicesStore.onRequestShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
-            self?.mainWindowController.show()
+            self?.mainWindowController.show(trigger: .system)
         }
         self.panelController.onOpenSettings = { [weak self] in
             self?.mainWindowController.show(route: .settings)

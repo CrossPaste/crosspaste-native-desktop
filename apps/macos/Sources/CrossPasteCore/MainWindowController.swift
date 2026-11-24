@@ -157,6 +157,14 @@ public final class MainWindowRouter: ObservableObject {
     }
 }
 
+/// Origin of a Main Window presentation, mirroring Kotlin `WindowTrigger`.
+public enum MainWindowTrigger: Equatable, Sendable {
+    /// Explicitly opened by a local user gesture (tray, menu, settings button).
+    case user
+    /// Brought forward by a remote/system event (e.g. incoming `/sync/showPairingCode`).
+    case system
+}
+
 /// Manages the centered `600 × 700` Main Window (`CrossPaste`), its macOS Dock icon policy,
 /// always-on-top state, and live search-window height preview callbacks.
 @MainActor
@@ -173,6 +181,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private var lastFrame: NSRect?
     private var alwaysOnTop = false
     private var isWindowVisible = false
+    private var allowLocalPairingAcceptance = false
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
     public var onEndSearchWindowHeightPreview: (() -> Void)?
@@ -197,12 +206,24 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         window?.isVisible ?? false
     }
 
-    public func show(route: MainWindowRoute? = nil) {
+    public func show(route: MainWindowRoute? = nil, trigger: MainWindowTrigger = .user) {
+        let wasVisible = isVisible
         if let route {
             router.navigateAndClearStack(to: route)
         }
 
         isWindowVisible = true
+        switch trigger {
+        case .user:
+            allowLocalPairingAcceptance = true
+        case .system:
+            // A remote/system wake must not promote a previously hidden Pairing Code screen into
+            // a local user gesture (`WindowOpenSource::Local`), which would reset the proof-failure
+            // budget and start indefinite renewal. Preserve an already-open local window if visible.
+            if !wasVisible {
+                allowLocalPairingAcceptance = false
+            }
+        }
         let win = ensureWindow()
         let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -221,7 +242,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         win.level = alwaysOnTop ? .floating : .normal
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
-        devicesStore.setLocalPairingAcceptanceActive(router.currentRoute == .pairingCode)
+        devicesStore.setLocalPairingAcceptanceActive(
+            isWindowVisible && allowLocalPairingAcceptance && router.currentRoute == .pairingCode
+        )
     }
 
     public func hide() {
@@ -229,6 +252,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         lastFrame = window.frame
         onEndSearchWindowHeightPreview?()
         isWindowVisible = false
+        allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
         window.orderOut(nil)
         rebuildRootView()
@@ -269,6 +293,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         isWindowVisible = false
+        allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
@@ -330,6 +355,12 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             router: router,
             alwaysOnTop: alwaysOnTop,
             isWindowVisible: isWindowVisible,
+            allowLocalPairingAcceptance: allowLocalPairingAcceptance,
+            onUserNavigation: { [weak self] in
+                guard let self, self.isWindowVisible, !self.allowLocalPairingAcceptance else { return }
+                self.allowLocalPairingAcceptance = true
+                self.rebuildRootView()
+            },
             onToggleAlwaysOnTop: { [weak self] in
                 self?.toggleAlwaysOnTop()
             },

@@ -5618,4 +5618,115 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
     }
+
+    @MainActor
+    func testRemoteWakeDoesNotOpenLocalPairingAcceptanceUntilUserReenters() async {
+        let host = FakeAppHost()
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: nil)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.onRequestShowMainWindow = { [weak controller] in
+            controller?.show(trigger: .system)
+        }
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        // User visits Pairing Code page and then closes the Main Window.
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.performClose(nil)
+        XCTAssertFalse(controller.isVisible)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Remote `/sync/showPairingCode` wakes the Main Window via `.system`.
+        let incoming = makeTestPairingSession(id: "remote-1", role: .acceptor, state: .pinAvailable, pin: "998877")
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: nil,
+                pairingSessions: [incoming],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(controller.isVisible)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        // Remote wake must NOT call `pairingV3OpenAcceptanceWindow` (`WindowOpenSource::Local`).
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Leaving and re-entering `.pairingCode` as a local navigation restores local acceptance.
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.router.navigateAndClearStack(to: .pairingCode)
+        mainWindow?.layoutIfNeeded()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
+    }
+
+    @MainActor
+    func testVisiblePairingCodePageActivatesAcceptanceWindowAfterLateHostAttach() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        // Open Pairing Code page before the Rust host finishes attaching (startup race).
+        controller.show(route: .pairingCode)
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.layoutIfNeeded()
+        XCTAssertTrue(host.acceptanceWindowEvents.isEmpty)
+
+        // Once the host attaches, the already-visible Pairing Code page must open immediately.
+        devicesStore.attach(host: host)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Hiding closes the window that was activated on late attach.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+    }
 }
