@@ -164,20 +164,28 @@ public struct CrossPasteDialogTextField<Trailing: View>: View {
         self.trailing = trailing
     }
 
+    private var isFloating: Bool {
+        isFocused || !text.isEmpty
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.small2X, style: .continuous)
 
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(theme.font(size: 12, weight: .medium))
-                .foregroundStyle(isFocused ? theme.primary : theme.onSurfaceVariant)
+        HStack(spacing: CrossPasteUISize.tiny) {
+            ZStack(alignment: .leading) {
+                Text(label)
+                    .font(theme.font(size: isFloating ? 11 : 14, weight: isFloating ? .medium : .regular))
+                    .foregroundStyle(isFocused ? theme.primary : theme.onSurfaceVariant)
+                    .lineLimit(1)
+                    .offset(y: isFloating ? -11 : 0)
+                    .allowsHitTesting(false)
 
-            HStack(spacing: CrossPasteUISize.tiny) {
                 TextField(
                     "",
                     text: $text,
-                    prompt: Text(placeholder)
-                        .foregroundStyle(theme.onSurfaceVariant.opacity(0.5))
+                    prompt: isFloating
+                        ? Text(placeholder).foregroundStyle(theme.onSurfaceVariant.opacity(0.5))
+                        : nil
                 )
                 .textFieldStyle(.plain)
                 .focusEffectDisabled()
@@ -189,30 +197,33 @@ public struct CrossPasteDialogTextField<Trailing: View>: View {
                 .foregroundStyle(theme.onSurface)
                 .focused($isFocused)
                 .disabled(isDisabled)
+                .offset(y: 8)
                 .onSubmit {
                     onSubmit?()
                 }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
 
-                trailing()
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 44)
-            .background(theme.surfaceContainer)
-            .clipShape(shape)
-            .overlay(
-                shape.stroke(
-                    isFocused ? theme.primary : theme.outlineVariant,
-                    lineWidth: isFocused ? 1.5 : 1
-                )
-            )
-            .contentShape(shape)
-            .onTapGesture {
-                if !isDisabled {
-                    isFocused = true
-                }
-            }
-            .animation(.easeInOut(duration: 0.14), value: isFocused)
+            trailing()
         }
+        .padding(.horizontal, 14)
+        .frame(height: 54)
+        .background(theme.surfaceContainer)
+        .clipShape(shape)
+        .overlay(
+            shape.stroke(
+                isFocused ? theme.primary : theme.outlineVariant,
+                lineWidth: isFocused ? 1.5 : 1
+            )
+        )
+        .contentShape(shape)
+        .onTapGesture {
+            if !isDisabled {
+                isFocused = true
+            }
+        }
+        .animation(.spring(response: 0.22, dampingFraction: 0.86), value: isFloating)
+        .animation(.easeInOut(duration: 0.14), value: isFocused)
     }
 }
 
@@ -345,7 +356,7 @@ private struct PortStepperChevronButton: View {
                 .foregroundStyle(
                     isEnabled ? theme.onSurfaceVariant : theme.onSurface.opacity(0.25)
                 )
-                .frame(width: 24, height: 16)
+                .frame(width: 24, height: 18)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(isHovered && isEnabled ? theme.onSurface.opacity(0.08) : Color.clear)
