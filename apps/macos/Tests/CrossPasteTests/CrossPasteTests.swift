@@ -5826,4 +5826,68 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
     }
+
+    @MainActor
+    func testMultiTokenCardOverlayDoesNotInterceptClickBelowCards() async {
+        let host = FakeAppHost()
+        let expiresAt = Int64(Date().timeIntervalSince1970 * 1000.0) + 25_000
+        let first = makeTestPairingSession(id: "multi-1", role: .acceptor, state: .pinAvailable, pin: "123456", expiresAt: expiresAt)
+        let second = makeTestPairingSession(id: "multi-2", role: .acceptor, state: .pinAvailable, pin: "654321", expiresAt: expiresAt)
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(
+            revision: 1,
+            unverifiedDevice: nil,
+            pairingSessions: [first, second]
+        )
+
+        let store = DevicesStore()
+        store.attach(host: host)
+        let localeStore = LocaleStore()
+
+        let tapped = LockedBox(false)
+        let rootView = ZStack {
+            VStack {
+                Spacer()
+                Button("Bottom Target") {
+                    tapped.withLock { $0 = true }
+                }
+                .frame(width: 240, height: 48)
+                .padding(.bottom, 24)
+            }
+            .frame(width: 600, height: 700)
+
+            TokenPopupOverlay(localeStore: localeStore, devicesStore: store)
+        }
+        .frame(width: 600, height: 700)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(rootView: rootView)
+        hostingView.frame = NSRect(x: 0, y: 0, width: 600, height: 700)
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            store.detach()
+        }
+
+        // Allow SwiftUI's preference pass to measure the 2-card content height and shrink the viewport.
+        for _ in 0..<6 {
+            window.layoutIfNeeded()
+            hostingView.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // Click the bottom button centered horizontally inside the scroll viewport width (y=48 in AppKit coords).
+        clickWindowPoint(CGPoint(x: 300, y: 48), in: window)
+        for _ in 0..<20 {
+            if tapped.withLock({ $0 }) { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(tapped.withLock { $0 }, "Click below two visible token cards must reach underlying controls")
+    }
 }
