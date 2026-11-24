@@ -103,26 +103,37 @@ impl SyncEvent {
 /// How the resolver reports back to the handler that asked.
 ///
 /// Kotlin's `onComplete` runs in the resolver's `finally`; here it is a oneshot sender that
-/// completes when the callback is dropped, which is when the resolver is done with the event
-/// (however it ended).
+/// carries the resulting `connect_state` when the resolver finishes a pass, or drops without
+/// sending when the event is skipped (deleted device), fails with an error, or is cancelled.
 #[derive(Debug)]
 pub struct ResolveCallback {
     version_relation: Arc<watch::Sender<VersionRelation>>,
     /// Set for the polling callback only: a manual resolve never moves the backoff.
     poll_failure: Option<Arc<SyncPollingManager>>,
-    _on_complete: Option<oneshot::Sender<()>>,
+    on_complete: std::sync::Mutex<Option<oneshot::Sender<i32>>>,
 }
 
 impl ResolveCallback {
     pub fn new(
         version_relation: Arc<watch::Sender<VersionRelation>>,
         poll_failure: Option<Arc<SyncPollingManager>>,
-        on_complete: Option<oneshot::Sender<()>>,
+        on_complete: Option<oneshot::Sender<i32>>,
     ) -> Self {
         Self {
             version_relation,
             poll_failure,
-            _on_complete: on_complete,
+            on_complete: std::sync::Mutex::new(on_complete),
+        }
+    }
+
+    pub fn complete(&self, final_state: i32) {
+        if let Some(tx) = self
+            .on_complete
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(final_state);
         }
     }
 

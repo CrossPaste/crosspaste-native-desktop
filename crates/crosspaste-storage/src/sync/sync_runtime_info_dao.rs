@@ -330,6 +330,106 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         Ok(())
     }
 
+    /// Atomically inserts a new unpaired peer or updates an existing unpaired peer's endpoint
+    /// in place within a single transaction, clearing cached `connectHostAddress` /
+    /// `connectNetworkPrefixLength` while preserving local user settings (`noteName`,
+    /// `allowSend`, `allowReceive`).
+    ///
+    /// Returns `Ok(true)` if an existing row was updated in place, `Ok(false)` if a new row
+    /// was inserted.
+    pub fn replace_unpaired_sync_info(&self, sync_info: &SyncInfo) -> Result<bool> {
+        let mut conn = self.database.connection();
+        let tx = immediate(&mut conn)?;
+        let now = now_epoch_millis();
+        let app_info = &sync_info.app_info;
+        let endpoint_info = &sync_info.endpoint_info;
+        let platform = &endpoint_info.platform;
+        let host_info_list = HostInfo::merge_recent(
+            &[],
+            &endpoint_info.host_info_list,
+            now,
+            HostInfo::MAX_RECENT,
+        );
+
+        let updated = tx.execute(
+            "UPDATE SyncRuntimeInfoEntity SET
+  appVersion = ?1,
+  userName = ?2,
+  deviceId = ?3,
+  deviceName = ?4,
+  platformName = ?5,
+  platformArch = ?6,
+  platformBitMode = ?7,
+  platformVersion = ?8,
+  hostInfo = ?9,
+  port = CASE WHEN ?10 != 0 THEN ?10 ELSE port END,
+  connectNetworkPrefixLength = NULL,
+  connectHostAddress = NULL,
+  connectState = ?11,
+  modifyTime = ?12
+WHERE appInstanceId = ?13",
+            params![
+                app_info.app_version,
+                app_info.user_name,
+                endpoint_info.device_id,
+                endpoint_info.device_name,
+                platform.name,
+                platform.arch,
+                platform.bit_mode,
+                platform.version,
+                host_info_json(&host_info_list),
+                endpoint_info.port,
+                sync_state::DISCONNECTED,
+                now,
+                app_info.app_instance_id,
+            ],
+        )?;
+
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO SyncRuntimeInfoEntity(
+  appInstanceId,
+  appVersion,
+  userName,
+  deviceId,
+  deviceName,
+  platformName,
+  platformArch,
+  platformBitMode,
+  platformVersion,
+  hostInfo,
+  port,
+  connectNetworkPrefixLength,
+  connectHostAddress,
+  connectState,
+  createTime,
+  modifyTime
+)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
+                params![
+                    app_info.app_instance_id,
+                    app_info.app_version,
+                    app_info.user_name,
+                    endpoint_info.device_id,
+                    endpoint_info.device_name,
+                    platform.name,
+                    platform.arch,
+                    platform.bit_mode,
+                    platform.version,
+                    host_info_json(&host_info_list),
+                    endpoint_info.port,
+                    sync_state::DISCONNECTED,
+                    now,
+                    now,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        self.notify_changed();
+        Ok(updated > 0)
+    }
+
     /// Kotlin `SyncRuntimeInfo.mapper`, over the columns of `SELECT *` in table order. The
     /// integer columns narrow as Kotlin's `toInt`/`toShort` do.
     fn mapper(&self, row: &Row) -> Result<SyncRuntimeInfo> {

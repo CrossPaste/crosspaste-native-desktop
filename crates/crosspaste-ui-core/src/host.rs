@@ -11,6 +11,10 @@ use crosspaste_storage::paste::files::clear_paste_data;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
+use crate::devices::{
+    AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
+    PairingV3UiResult,
+};
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::i18n::{
@@ -20,6 +24,10 @@ use crate::i18n::{
 use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
     PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+use crate::notifications::{
+    NotificationListener, NotificationMessageType, NotificationService,
+    NotificationSubscriptionHandle,
 };
 use crate::relative_time::RelativeTime;
 use crate::settings::{
@@ -38,7 +46,9 @@ pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
     localization: Arc<LocalizationService>,
+    notifications: Arc<NotificationService>,
     settings: Arc<SettingsService>,
+    devices: Arc<DevicesService>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
@@ -75,6 +85,7 @@ impl AppHost {
             initial_language.as_deref(),
             runtime.clone(),
         ));
+        let notifications = Arc::new(NotificationService::new(runtime.clone()));
         let settings = Arc::new(SettingsService::new(
             app.config_manager().clone(),
             app.effective_storage_root().to_path_buf(),
@@ -82,6 +93,19 @@ impl AppHost {
             apply_launch_at_login,
             runtime.clone(),
         ));
+        let devices = DevicesService::new(
+            app.app_info().clone(),
+            env!("CARGO_PKG_VERSION"),
+            app.server_port_receiver(),
+            app.sync_manager().clone(),
+            app.discovery().cloned(),
+            app.config_manager().clone(),
+            app.sync_client_api.clone(),
+            app.pairing_protocol_v3_service.clone(),
+            localization.clone(),
+            notifications.clone(),
+            runtime.clone(),
+        );
         let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
         let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
 
@@ -120,7 +144,9 @@ impl AppHost {
             sync_status,
             app_instance_id,
             localization,
+            notifications,
             settings,
+            devices,
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
@@ -170,6 +196,223 @@ impl AppHost {
             return Err(UiError::HostStopped);
         }
         Ok(self.settings.subscribe(listener))
+    }
+
+    // MARK: - Notifications
+
+    /// Subscribes to live UI notifications (toasts / status notices).
+    pub fn subscribe_notifications(
+        &self,
+        listener: Arc<dyn NotificationListener>,
+    ) -> Result<NotificationSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.notifications.subscribe(listener))
+    }
+
+    /// Emits a localized notification through the shared notification bus.
+    pub fn send_notification(
+        &self,
+        title: String,
+        message: Option<String>,
+        message_type: NotificationMessageType,
+        duration_ms: Option<u64>,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.notifications
+            .send(title, message, message_type, duration_ms);
+        Ok(())
+    }
+
+    // MARK: - Devices & Pairing v3
+
+    /// Returns the current revisioned Devices page snapshot.
+    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.current_snapshot())
+    }
+
+    /// Subscribes to live, watch-coalesced Devices page snapshots.
+    pub fn subscribe_devices(
+        &self,
+        listener: Arc<dyn DevicesListener>,
+    ) -> Result<DevicesSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.subscribe(listener))
+    }
+
+    pub fn refresh_all_devices(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_all_devices();
+        Ok(())
+    }
+
+    pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_device(app_instance_id)
+    }
+
+    pub fn refresh_nearby_devices(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.refresh_nearby_devices();
+        Ok(())
+    }
+
+    pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pair_nearby_device(app_instance_id)
+    }
+
+    pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.block_nearby_device(app_instance_id)
+    }
+
+    pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.unblock_device(app_instance_id)
+    }
+
+    pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.add_device_manually(ip, port)
+    }
+
+    pub fn update_device_note_name(
+        &self,
+        app_instance_id: &str,
+        note_name: &str,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.update_note_name(app_instance_id, note_name);
+        Ok(())
+    }
+
+    pub fn update_device_allow_send(
+        &self,
+        app_instance_id: &str,
+        allow_send: bool,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.update_allow_send(app_instance_id, allow_send);
+        Ok(())
+    }
+
+    pub fn update_device_allow_receive(
+        &self,
+        app_instance_id: &str,
+        allow_receive: bool,
+    ) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices
+            .update_allow_receive(app_instance_id, allow_receive);
+        Ok(())
+    }
+
+    pub fn remove_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.remove_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn to_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.to_verify_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn ignore_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.ignore_verify_device(app_instance_id);
+        Ok(())
+    }
+
+    pub fn pairing_v3_start(
+        &self,
+        peer_app_instance_id: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_start(peer_app_instance_id))
+    }
+
+    pub fn pairing_v3_submit_pin(
+        &self,
+        session_id: &str,
+        pin: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_submit_pin(session_id, pin))
+    }
+
+    pub fn pairing_v3_recover(&self, session_id: &str) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_recover(session_id))
+    }
+
+    pub fn pairing_v3_restart(
+        &self,
+        session_id: &str,
+        peer_app_instance_id: &str,
+    ) -> Result<PairingV3UiResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self
+            .devices
+            .pairing_v3_restart(session_id, peer_app_instance_id))
+    }
+
+    pub fn pairing_v3_cancel(&self, session_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_cancel(session_id))
+    }
+
+    pub fn pairing_v3_dismiss(&self, session_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_dismiss(session_id))
     }
 
     /// Returns distinct non-deleted source app names recorded on this device.
@@ -709,6 +952,7 @@ impl AppHost {
         for handle in handles {
             handle.abort();
         }
+        self.devices.stop();
         self.localization.shutdown();
         if let Some(history) = self
             .history
@@ -1233,6 +1477,128 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "claimed cut must never be restored to LOADED by late cancel_cut"
+        );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn current_devices_is_populated_before_subscribe_and_refresh_failure_notifies() {
+        struct CollectingNotifications(Mutex<Vec<crate::notifications::UiNotification>>);
+        impl NotificationListener for CollectingNotifications {
+            fn on_notification(&self, notification: crate::notifications::UiNotification) {
+                self.0.lock().unwrap().push(notification);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        // Before any `subscribe_devices` listener attaches, `current_devices()` must already
+        // hold the initial computed snapshot (`revision >= 1`).
+        let snapshot = host.current_devices().unwrap();
+        assert!(
+            snapshot.revision >= 1,
+            "expected initial computed snapshot revision >= 1, got {}",
+            snapshot.revision
+        );
+        assert!(snapshot.blocked_devices.is_empty());
+
+        // `unblock_device` on a non-existent id returns false cleanly.
+        assert!(!host.unblock_device("missing-device").unwrap());
+
+        // Refreshing a missing/unreachable device must emit the localized failure toast.
+        let collector = Arc::new(CollectingNotifications(Mutex::new(Vec::new())));
+        let _sub = host.subscribe_notifications(collector.clone()).unwrap();
+        let err = host.refresh_device("missing-peer");
+        assert!(matches!(err, Err(UiError::SyncFailed(_))));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if !collector.0.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = collector.0.lock().unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].message_type, NotificationMessageType::Error);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn concurrent_unblock_device_preserves_both_removals() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+
+        let make_info = |id: &str| SyncInfo {
+            app_info: AppInfo {
+                app_instance_id: id.into(),
+                app_version: "3.0.0".into(),
+                app_revision: "dev".into(),
+                user_name: "user".into(),
+                pairing_version: Some(3),
+            },
+            endpoint_info: EndpointInfo {
+                device_id: format!("dev-{id}"),
+                device_name: format!("Device {id}"),
+                platform: Platform {
+                    name: Platform::WINDOWS.into(),
+                    arch: "x86_64".into(),
+                    bit_mode: 64,
+                    version: "11".into(),
+                },
+                host_info_list: vec![HostInfo {
+                    network_prefix_length: 24,
+                    host_address: "192.168.1.10".into(),
+                    last_seen: 0,
+                }],
+                port: 13129,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(start_test_host(dir.path(), 0));
+        let encoded =
+            serde_json::to_string(&vec![make_info("peer-a"), make_info("peer-b")]).unwrap();
+        {
+            let guard = host.service_host.read().unwrap();
+            let config = guard.as_ref().unwrap().app().unwrap().config_manager();
+            config
+                .update_fields(&[(
+                    "blacklist",
+                    crosspaste_app::config::ConfigValue::String(encoded),
+                )])
+                .unwrap();
+        }
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let h1 = host.clone();
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            h1.unblock_device("peer-a").unwrap()
+        });
+        let h2 = host.clone();
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            h2.unblock_device("peer-b").unwrap()
+        });
+
+        assert!(t1.join().unwrap());
+        assert!(t2.join().unwrap());
+
+        let remaining = {
+            let guard = host.service_host.read().unwrap();
+            let config = guard.as_ref().unwrap().app().unwrap().config_manager();
+            crate::devices::parse_blacklist(&config.current().blacklist)
+        };
+        assert!(
+            remaining.is_empty(),
+            "concurrent unblock must not restore an already-removed entry: {remaining:?}"
         );
 
         host.shutdown();

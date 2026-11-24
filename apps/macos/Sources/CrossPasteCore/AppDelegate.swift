@@ -64,6 +64,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
     private let settingsStore: SettingsStore
+    private let devicesStore: DevicesStore
+    private let notificationStore: NotificationStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
@@ -83,11 +85,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.lifecycle = AppLifecycleController()
         self.localeStore = LocaleStore()
         self.settingsStore = SettingsStore()
+        self.devicesStore = DevicesStore()
+        self.notificationStore = NotificationStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(store: store, lifecycle: lifecycle)
         self.mainWindowController = MainWindowController(
             localeStore: localeStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore,
+            devicesStore: devicesStore,
+            notificationStore: notificationStore
         )
         super.init()
         self.localeStore.onLocaleChanged = { [weak self] _ in
@@ -130,6 +136,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         hotKeyManager?.unregister()
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
+        notificationStore.detach()
+        devicesStore.detach()
         settingsStore.detach()
         localeStore.detach()
         lifecycle.shutdownSynchronously()
@@ -141,6 +149,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if let host = lifecycle.activeHost {
                 localeStore.attach(host: host)
                 settingsStore.attach(host: host)
+                notificationStore.attach(host: host)
+                devicesStore.attach(host: host)
             }
             store.updateSyncStatus(syncStatus)
             updateSyncMenuLabel(syncStatus)

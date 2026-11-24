@@ -92,6 +92,8 @@ pub fn open_with_logging(bootstrap: Bootstrap) -> Option<AppModule> {
 pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
     pub sync_client_api: Arc<SyncClientApi>,
+    app_info: crosspaste_core::app_info::AppInfo,
+    server_port_receiver: tokio::sync::watch::Receiver<u16>,
     database: Arc<Database>,
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
@@ -101,7 +103,7 @@ pub struct AppModule {
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
-    discovery: Option<MdnsDiscovery>,
+    discovery: Option<Arc<MdnsDiscovery>>,
     paste_pull_trigger: PastePullTrigger,
     paste_pull_service: Arc<PastePullService>,
     push_sessions: Arc<PushSessionManager>,
@@ -196,7 +198,7 @@ impl AppModule {
         // paste server; here the server publishes it on this channel once it listens.
         let (server_port, server_port_receiver) = tokio::sync::watch::channel(0);
         let endpoint_info_factory =
-            EndpointInfoFactory::new(server_port_receiver, platform().clone());
+            EndpointInfoFactory::new(server_port_receiver.clone(), platform().clone());
 
         // Security module
         let secure_store = Arc::new(SecureStore::new(
@@ -215,11 +217,11 @@ impl AppModule {
             endpoint_info_factory,
         ));
         let discovery = bootstrap.config.enable_discovery.then(|| {
-            MdnsDiscovery::new(
+            Arc::new(MdnsDiscovery::new(
                 app_info.app_instance_id.clone(),
                 network_interface_service.clone(),
                 sync_info_factory.clone(),
-            )
+            ))
         });
 
         // Network module: client
@@ -358,7 +360,7 @@ impl AppModule {
             .with_file_pull(paste_pull_service.clone()),
         );
         let sync_routing = Arc::new(SyncRouting {
-            app_info,
+            app_info: app_info.clone(),
             network_interface_service,
             secure_store: secure_store.clone(),
             sync_info_factory,
@@ -384,6 +386,8 @@ impl AppModule {
         Ok(Self {
             pairing_protocol_v3_service,
             sync_client_api,
+            app_info,
+            server_port_receiver,
             database,
             sync_manager,
             paste_dao,
@@ -443,6 +447,18 @@ impl AppModule {
                 crate::config::ConfigValue::String(legacy_code.to_owned()),
             )])
             .map(|_| ())
+    }
+
+    pub fn app_info(&self) -> &crosspaste_core::app_info::AppInfo {
+        &self.app_info
+    }
+
+    pub fn server_port_receiver(&self) -> tokio::sync::watch::Receiver<u16> {
+        self.server_port_receiver.clone()
+    }
+
+    pub fn discovery(&self) -> Option<&Arc<MdnsDiscovery>> {
+        self.discovery.as_ref()
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {

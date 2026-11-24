@@ -1570,6 +1570,7 @@ private struct SourceCandidateRow: View {
 struct NetworkSettingsView: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var settingsStore: SettingsStore
+    @ObservedObject var devicesStore: DevicesStore
 
     @Environment(\.crossPasteTheme) private var theme
 
@@ -1683,6 +1684,35 @@ struct NetworkSettingsView: View {
                             unitSuffix: " MB"
                         ) { v in
                             settingsStore.update(SettingsPatch(maxSyncFileSizeMib: Int64(v)))
+                        }
+                    }
+                }
+
+                SettingSectionHeader(
+                    title: localeStore.t("blacklist"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                if devicesStore.snapshot.blockedDevices.isEmpty {
+                    SettingSectionCard {
+                        HStack {
+                            Text(localeStore.t("no_blocked_devices"))
+                                .font(theme.font(size: 13, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                            Spacer()
+                        }
+                        .padding(.horizontal, CrossPasteUISize.medium)
+                        .padding(.vertical, 12)
+                    }
+                } else {
+                    VStack(spacing: CrossPasteUISize.tiny) {
+                        ForEach(devicesStore.snapshot.blockedDevices, id: \.appInstanceId) { blocked in
+                            BlockedDeviceRowCard(
+                                localeStore: localeStore,
+                                device: blocked
+                            ) {
+                                devicesStore.unblockDevice(appInstanceId: blocked.appInstanceId)
+                            }
                         }
                     }
                 }
