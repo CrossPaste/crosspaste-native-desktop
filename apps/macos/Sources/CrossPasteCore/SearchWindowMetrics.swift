@@ -136,16 +136,52 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         }
     }
 
+    /// Exact Kotlin `PasteTypeExt.kt` / `SearchTrailingIcon.kt` Material Symbols icon mapping.
+    public static func icon(for kind: PasteKind?) -> CrossPasteIcon {
+        guard let kind else { return .category }
+        switch kind {
+        case .text, .unknown: return .title
+        case .image: return .image
+        case .file: return .docs
+        case .url: return .link
+        case .color: return .palette
+        case .html: return .code
+        case .rtf: return .article
+        }
+    }
+
     /// Ordered paste type choices matching Kotlin `PasteSelectionViewModel.pasteTypeChoices`.
     public static let filterTypeChoices: [PasteKind?] = [
         nil, .text, .html, .rtf, .url, .image, .file, .color,
     ]
 
-    /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button.
-    public static let tagChipHeight: CGFloat = 28
+    /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button,
+    /// matching Kotlin `AppUISize.xxLarge` (`32 dp`).
+    public static let tagChipHeight: CGFloat = 32
 
-    /// Minimum width for the pill-shaped `+` add-tag button so it stays wider than tall (`Capsule`).
-    public static let tagAddChipMinWidth: CGFloat = 40
+    /// Minimum width for the pill-shaped `+` add-tag button so it stays wider than tall (`Capsule`),
+    /// matching Kotlin `AssistChip` (`height = 32 dp`, horizontal label padding + `16 dp` icon).
+    public static let tagAddChipMinWidth: CGFloat = 44
+
+    /// Computes symmetric left/right column widths and centered search field width for a given
+    /// search window width. Wide displays match Kotlin's `600...800 pt` centered search field;
+    /// narrow displays shrink the search field first so the left quick-paste hints and right tag
+    /// bar (including existing tags and the `+` button) never collapse to zero width.
+    public static func topBarColumnWidths(forWindowWidth totalWidth: CGFloat) -> (sideWidth: CGFloat, searchWidth: CGFloat) {
+        let width = max(0, totalWidth)
+        let searchWidth: CGFloat
+        if width >= 1800 {
+            searchWidth = min(800, width - 1200)
+        } else if width >= 1200 {
+            searchWidth = 600
+        } else {
+            let targetSide = max(160, min(300, width * 0.275))
+            searchWidth = max(240, min(600, width - targetSide * 2))
+        }
+        let clampedSearch = min(width, searchWidth)
+        let sideWidth = max(0, (width - clampedSearch) / 2.0)
+        return (sideWidth, clampedSearch)
+    }
 
     /// Default name prefilled for an inline new tag chip, matching Kotlin `copywriter.getText("unnamed")`.
     public static let defaultNewTagName: String = "Unnamed"
@@ -168,5 +204,198 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         let count = Int64(defaultTagColors.count)
         let index = Int(((nextOrder % count) + count) % count)
         return defaultTagColors[index]
+    }
+}
+
+/// Visual interaction edge state for a tag chip, matching Kotlin `TagChipEdge` (`EditableTagChip.kt`).
+public enum TagChipEdge: Equatable, Sendable {
+    case rest
+    case hovered
+    case selected
+
+    public var borderWidth: CGFloat {
+        switch self {
+        case .rest: return 1.0
+        case .hovered: return 1.5
+        case .selected: return 2.0
+        }
+    }
+
+    public var lipDepth: CGFloat {
+        switch self {
+        case .rest: return 0
+        case .hovered, .selected: return 1.0
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `TagChipPalette` / `rememberTagChipPalette` (`EditableTagChip.kt`).
+///
+/// Tag chip fills are flattened onto the opaque app surface rather than left translucent so they
+/// remain crisp, legible pastel pills over the acrylic/Liquid Glass search window backdrop.
+public struct TagChipPalette: Equatable, Sendable {
+    public let accentArgb: UInt32
+    public let contentArgb: UInt32
+    public let containerArgb: UInt32
+    public let selectedContainerArgb: UInt32
+    public let restBorderArgb: UInt32
+    public let closeIconArgb: UInt32
+
+    public var accent: Color { Color(argb: accentArgb) }
+    public var content: Color { Color(argb: contentArgb) }
+    public var container: Color { Color(argb: containerArgb) }
+    public var selectedContainer: Color { Color(argb: selectedContainerArgb) }
+    public var restBorder: Color { Color(argb: restBorderArgb) }
+    public var closeIcon: Color { Color(argb: closeIconArgb) }
+
+    public func borderColor(for edge: TagChipEdge) -> Color {
+        edge == .rest ? restBorder : accent
+    }
+
+    public static func resolve(
+        tagColor: Int64,
+        theme: CrossPasteTheme
+    ) -> TagChipPalette {
+        resolve(
+            tagColor: tagColor,
+            isDark: theme.isDark,
+            surfaceArgb: theme.palette.scheme.surface
+        )
+    }
+
+    public static func resolve(
+        tagColor: Int64,
+        isDark: Bool,
+        surfaceArgb: UInt32
+    ) -> TagChipPalette {
+        let accentBits = UInt32(bitPattern: Int32(truncatingIfNeeded: tagColor))
+        let contentBits = isDark
+            ? lerpArgb(accentBits, 0xFFFF_FFFF, fraction: 0.35)
+            : lerpArgb(accentBits, 0xFF00_0000, fraction: 0.50)
+        let containerBits = compositeOver(
+            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.22 : 0.16),
+            backgroundArgb: surfaceArgb
+        )
+        let selectedContainerBits = compositeOver(
+            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.36 : 0.28),
+            backgroundArgb: surfaceArgb
+        )
+        let restBorderBits = withAlpha(accentBits, alpha: isDark ? 0.45 : 0.40)
+        let closeIconBits = withAlpha(contentBits, alpha: 0.75)
+
+        return TagChipPalette(
+            accentArgb: accentBits,
+            contentArgb: contentBits,
+            containerArgb: containerBits,
+            selectedContainerArgb: selectedContainerBits,
+            restBorderArgb: restBorderBits,
+            closeIconArgb: closeIconBits
+        )
+    }
+
+    public static func withAlpha(_ argb: UInt32, alpha: Double) -> UInt32 {
+        let clamped = min(max(alpha, 0), 1)
+        let a = UInt32((clamped * 255.0).rounded())
+        return (a << 24) | (argb & 0x00FF_FFFF)
+    }
+
+    /// Interpolates two sRGB ARGB colors in the Oklab color space, matching Jetpack Compose's
+    /// `androidx.compose.ui.graphics.lerp(start, stop, fraction)`.
+    public static func lerpArgb(_ start: UInt32, _ stop: UInt32, fraction: Double) -> UInt32 {
+        let t = min(max(fraction, 0), 1)
+        let sa = Double((start >> 24) & 0xFF) / 255.0
+        let sr = Double((start >> 16) & 0xFF) / 255.0
+        let sg = Double((start >> 8) & 0xFF) / 255.0
+        let sb = Double(start & 0xFF) / 255.0
+
+        let ea = Double((stop >> 24) & 0xFF) / 255.0
+        let er = Double((stop >> 16) & 0xFF) / 255.0
+        let eg = Double((stop >> 8) & 0xFF) / 255.0
+        let eb = Double(stop & 0xFF) / 255.0
+
+        let startLab = srgbToOklab(r: sr, g: sg, b: sb)
+        let stopLab = srgbToOklab(r: er, g: eg, b: eb)
+
+        let l = startLab.l + (stopLab.l - startLab.l) * t
+        let a = startLab.a + (stopLab.a - startLab.a) * t
+        let b = startLab.b + (stopLab.b - startLab.b) * t
+        let alpha = sa + (ea - sa) * t
+
+        let rgb = oklabToSrgb(l: l, a: a, b: b)
+
+        let outA = UInt32((min(max(alpha, 0), 1) * 255.0).rounded())
+        let outR = UInt32((min(max(rgb.r, 0), 1) * 255.0).rounded())
+        let outG = UInt32((min(max(rgb.g, 0), 1) * 255.0).rounded())
+        let outB = UInt32((min(max(rgb.b, 0), 1) * 255.0).rounded())
+        return (outA << 24) | (outR << 16) | (outG << 8) | outB
+    }
+
+    private static func srgbToLinear(_ channel: Double) -> Double {
+        channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
+    }
+
+    private static func linearToSrgb(_ channel: Double) -> Double {
+        let clamped = min(max(channel, 0), 1)
+        return clamped <= 0.0031308
+            ? (12.92 * clamped)
+            : (1.055 * pow(clamped, 1.0 / 2.4) - 0.055)
+    }
+
+    private static func srgbToOklab(r: Double, g: Double, b: Double) -> (l: Double, a: Double, b: Double) {
+        let lr = srgbToLinear(r)
+        let lg = srgbToLinear(g)
+        let lb = srgbToLinear(b)
+
+        let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
+        let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
+        let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
+
+        let lCube = cbrt(l)
+        let mCube = cbrt(m)
+        let sCube = cbrt(s)
+
+        let okL = 0.2104542553 * lCube + 0.7936177850 * mCube - 0.0040720468 * sCube
+        let okA = 1.9779984951 * lCube - 2.4285922050 * mCube + 0.4505937099 * sCube
+        let okB = 0.0259040371 * lCube + 0.7827717662 * mCube - 0.8086757660 * sCube
+        return (okL, okA, okB)
+    }
+
+    private static func oklabToSrgb(l: Double, a: Double, b: Double) -> (r: Double, g: Double, b: Double) {
+        let lCube = l + 0.3963377774 * a + 0.2158037573 * b
+        let mCube = l - 0.1055613458 * a - 0.0638541728 * b
+        let sCube = l - 0.0894841775 * a - 1.2914855480 * b
+
+        let lLin = lCube * lCube * lCube
+        let mLin = mCube * mCube * mCube
+        let sLin = sCube * sCube * sCube
+
+        let lr = +4.0767416621 * lLin - 3.3077115913 * mLin + 0.2309699292 * sLin
+        let lg = -1.2684380046 * lLin + 2.6097574011 * mLin - 0.3413193965 * sLin
+        let lb = -0.0041960863 * lLin - 0.7034186147 * mLin + 1.7076147010 * sLin
+        return (linearToSrgb(lr), linearToSrgb(lg), linearToSrgb(lb))
+    }
+
+    public static func compositeOver(foregroundArgb: UInt32, backgroundArgb: UInt32) -> UInt32 {
+        let fa = Double((foregroundArgb >> 24) & 0xFF) / 255.0
+        let fr = Double((foregroundArgb >> 16) & 0xFF) / 255.0
+        let fg = Double((foregroundArgb >> 8) & 0xFF) / 255.0
+        let fb = Double(foregroundArgb & 0xFF) / 255.0
+
+        let ba = Double((backgroundArgb >> 24) & 0xFF) / 255.0
+        let br = Double((backgroundArgb >> 16) & 0xFF) / 255.0
+        let bg = Double((backgroundArgb >> 8) & 0xFF) / 255.0
+        let bb = Double(backgroundArgb & 0xFF) / 255.0
+
+        let outA = fa + ba * (1.0 - fa)
+        guard outA > 0 else { return 0 }
+        let outR = (fr * fa + br * ba * (1.0 - fa)) / outA
+        let outG = (fg * fa + bg * ba * (1.0 - fa)) / outA
+        let outB = (fb * fa + bb * ba * (1.0 - fa)) / outA
+
+        let a = UInt32((min(max(outA, 0), 1) * 255.0).rounded())
+        let r = UInt32((min(max(outR, 0), 1) * 255.0).rounded())
+        let g = UInt32((min(max(outG, 0), 1) * 255.0).rounded())
+        let b = UInt32((min(max(outB, 0), 1) * 255.0).rounded())
+        return (a << 24) | (r << 16) | (g << 8) | b
     }
 }
