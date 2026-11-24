@@ -1496,29 +1496,17 @@ private struct SourceExclusionPickerSheet: View {
 
             HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
-                Button(localeStore.t("cancel")) {
-                    onDismiss()
-                }
-                .buttonStyle(.plain)
-                .font(theme.font(size: 13, weight: .medium))
-                .foregroundStyle(theme.onSurfaceVariant)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
+                CrossPasteDialogButton(
+                    title: localeStore.t("cancel"),
+                    type: .text,
+                    action: onDismiss
+                )
 
-                Button {
-                    onBrowse()
-                } label: {
-                    Text(localeStore.t("source_exclusion_browse"))
-                        .font(theme.font(size: 13, weight: .medium))
-                        .foregroundStyle(theme.onSecondaryContainer)
-                        .padding(.horizontal, 14)
-                        .frame(height: 30)
-                        .background(
-                            Capsule()
-                                .fill(theme.secondaryContainer)
-                        )
-                }
-                .buttonStyle(.plain)
+                CrossPasteDialogButton(
+                    title: localeStore.t("source_exclusion_browse"),
+                    type: .tonal,
+                    action: onBrowse
+                )
             }
         }
         .padding(20)
