@@ -887,18 +887,19 @@ private struct MyDeviceMenuButton: View {
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var isHovered = false
+    @State private var anchorView: NSView?
 
     var body: some View {
-        Menu {
-            Button(action: onEditNickname) {
-                Label(localeStore.t("add_nickname"), systemImage: "pencil")
-            }
-
-            Divider()
-
-            Button(role: .destructive, action: onRemoveDevice) {
-                Label(localeStore.t("remove_device"), systemImage: "delete.left")
-            }
+        Button {
+            DeviceOverflowMenuPresenter.present(
+                from: anchorView,
+                editNicknameTitle: localeStore.t("add_nickname"),
+                removeDeviceTitle: localeStore.t("remove_device"),
+                errorColor: NSColor(argb: theme.palette.scheme.error),
+                isRTL: localeStore.swiftUILayoutDirection == .rightToLeft,
+                onEditNickname: onEditNickname,
+                onRemoveDevice: onRemoveDevice
+            )
         } label: {
             CrossPasteIconView(.moreVert, size: CrossPasteUISize.large2X)
                 .foregroundStyle(theme.onSurfaceVariant)
@@ -909,10 +910,137 @@ private struct MyDeviceMenuButton: View {
                 )
                 .contentShape(Circle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .fixedSize()
+        .buttonStyle(.plain)
         .onHover { isHovered = $0 }
+        .background(
+            DeviceMenuAnchorRepresentable { view in
+                if anchorView !== view {
+                    anchorView = view
+                }
+            }
+        )
+    }
+}
+
+/// Captures the backing `NSView` for the overflow button so native `NSMenu.popUp` can anchor to it.
+private struct DeviceMenuAnchorRepresentable: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
+        }
+    }
+}
+
+/// Builds and presents the native macOS `NSMenu` for paired-device overflow actions, with native
+/// vibrancy material, SF Symbols, and explicit destructive red styling for "Remove Device".
+@MainActor
+public enum DeviceOverflowMenuPresenter {
+    private final class MenuTarget: NSObject {
+        let onEditNickname: () -> Void
+        let onRemoveDevice: () -> Void
+
+        init(onEditNickname: @escaping () -> Void, onRemoveDevice: @escaping () -> Void) {
+            self.onEditNickname = onEditNickname
+            self.onRemoveDevice = onRemoveDevice
+        }
+
+        @objc func handleEditNickname(_ sender: NSMenuItem) {
+            onEditNickname()
+        }
+
+        @objc func handleRemoveDevice(_ sender: NSMenuItem) {
+            onRemoveDevice()
+        }
+    }
+
+    public static func buildMenu(
+        editNicknameTitle: String,
+        removeDeviceTitle: String,
+        errorColor: NSColor,
+        onEditNickname: @escaping () -> Void,
+        onRemoveDevice: @escaping () -> Void
+    ) -> (menu: NSMenu, target: AnyObject) {
+        let target = MenuTarget(
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        )
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let editItem = NSMenuItem(
+            title: editNicknameTitle,
+            action: #selector(MenuTarget.handleEditNickname(_:)),
+            keyEquivalent: ""
+        )
+        editItem.target = target
+        editItem.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
+        menu.addItem(editItem)
+
+        menu.addItem(.separator())
+
+        let removeItem = NSMenuItem(
+            title: removeDeviceTitle,
+            action: #selector(MenuTarget.handleRemoveDevice(_:)),
+            keyEquivalent: ""
+        )
+        removeItem.target = target
+        removeItem.attributedTitle = NSAttributedString(
+            string: removeDeviceTitle,
+            attributes: [
+                .foregroundColor: errorColor,
+                .font: NSFont.menuFont(ofSize: 0),
+            ]
+        )
+        if let symbol = NSImage(systemSymbolName: "delete.left", accessibilityDescription: nil) {
+            let colored = symbol.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(paletteColors: [errorColor])
+            ) ?? symbol
+            colored.isTemplate = false
+            removeItem.image = colored
+        }
+        menu.addItem(removeItem)
+
+        return (menu, target)
+    }
+
+    public static func present(
+        from anchorView: NSView?,
+        editNicknameTitle: String,
+        removeDeviceTitle: String,
+        errorColor: NSColor,
+        isRTL: Bool,
+        onEditNickname: @escaping () -> Void,
+        onRemoveDevice: @escaping () -> Void
+    ) {
+        let (menu, target) = buildMenu(
+            editNicknameTitle: editNicknameTitle,
+            removeDeviceTitle: removeDeviceTitle,
+            errorColor: errorColor,
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        )
+        withExtendedLifetime(target) {
+            if let anchorView, anchorView.window != nil {
+                menu.update()
+                let bounds = anchorView.bounds
+                let menuWidth = menu.size.width > 0 ? menu.size.width : 148
+                let x = isRTL ? bounds.minX : bounds.maxX - menuWidth
+                let y = anchorView.isFlipped ? bounds.maxY + 4 : bounds.minY - 4
+                menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchorView)
+            } else {
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            }
+        }
     }
 }
 

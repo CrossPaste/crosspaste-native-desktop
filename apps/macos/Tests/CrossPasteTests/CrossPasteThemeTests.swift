@@ -498,4 +498,36 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("70000"), "70000")
         XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("999999"), "99999")
     }
+
+    @MainActor
+    func testDeviceOverflowMenuBuildsDestructiveRedRemoveItemAndInvokesActions() throws {
+        var edited = false
+        var removed = false
+        let errorColor = NSColor(argb: CrossPasteTheme.light.palette.scheme.error)
+        let (menu, target) = DeviceOverflowMenuPresenter.buildMenu(
+            editNicknameTitle: "添加备注",
+            removeDeviceTitle: "移除设备",
+            errorColor: errorColor,
+            onEditNickname: { edited = true },
+            onRemoveDevice: { removed = true }
+        )
+
+        withExtendedLifetime(target) {
+            XCTAssertEqual(menu.items.count, 3)
+            XCTAssertEqual(menu.items[0].title, "添加备注")
+            XCTAssertTrue(menu.items[1].isSeparatorItem)
+            XCTAssertEqual(menu.items[2].title, "移除设备")
+
+            let attrTitle = menu.items[2].attributedTitle
+            XCTAssertEqual(attrTitle?.string, "移除设备")
+            let appliedColor = attrTitle?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            XCTAssertEqual(appliedColor, errorColor)
+            XCTAssertEqual(menu.items[2].image?.isTemplate, false)
+
+            menu.performActionForItem(at: 0)
+            menu.performActionForItem(at: 2)
+        }
+        XCTAssertTrue(edited)
+        XCTAssertTrue(removed)
+    }
 }
