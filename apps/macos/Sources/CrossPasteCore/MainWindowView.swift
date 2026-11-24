@@ -15,6 +15,9 @@ public struct MainWindowView: View {
     @State private var isBackHeaderHovered = false
 
     public let alwaysOnTop: Bool
+    public let isWindowVisible: Bool
+    public let allowLocalPairingAcceptance: Bool
+    public let onUserNavigation: () -> Void
     public let onToggleAlwaysOnTop: () -> Void
     public let onPreviewSearchWindowHeight: (CGFloat) -> Void
     public let onEndSearchWindowHeightPreview: () -> Void
@@ -43,6 +46,9 @@ public struct MainWindowView: View {
         notificationStore: NotificationStore,
         router: MainWindowRouter,
         alwaysOnTop: Bool,
+        isWindowVisible: Bool = true,
+        allowLocalPairingAcceptance: Bool = true,
+        onUserNavigation: @escaping () -> Void = {},
         onToggleAlwaysOnTop: @escaping () -> Void,
         onPreviewSearchWindowHeight: @escaping (CGFloat) -> Void,
         onEndSearchWindowHeightPreview: @escaping () -> Void,
@@ -54,6 +60,9 @@ public struct MainWindowView: View {
         self.notificationStore = notificationStore
         self.router = router
         self.alwaysOnTop = alwaysOnTop
+        self.isWindowVisible = isWindowVisible
+        self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
+        self.onUserNavigation = onUserNavigation
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
         self.onPreviewSearchWindowHeight = onPreviewSearchWindowHeight
         self.onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview
@@ -85,12 +94,22 @@ public struct MainWindowView: View {
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
+
+            TokenPopupOverlay(
+                localeStore: localeStore,
+                devicesStore: devicesStore
+            )
         }
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.crossPasteTheme, activeTheme)
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .preferredColorScheme(preferredScheme)
+        .onChange(of: router.currentRoute) { oldRoute, nextRoute in
+            if isWindowVisible && !allowLocalPairingAcceptance && oldRoute != nextRoute {
+                onUserNavigation()
+            }
+        }
     }
 
     // MARK: - Sidebar (`MainMenuView.kt`, 160 pt)
@@ -167,6 +186,7 @@ public struct MainWindowView: View {
             compact: compact,
             tintColor: nil
         ) {
+            onUserNavigation()
             router.navigateAndClearStack(to: route)
         }
     }
@@ -354,10 +374,12 @@ public struct MainWindowView: View {
                 appInstanceId: appInstanceId
             )
         case .pairingCode:
-            PlaceholderRouteView(
-                icon: .vpnKey,
-                title: localeStore.t("pairing_code"),
-                subtitle: "Pairing v3 PIN display and entry UI will arrive in the next milestone."
+            PairingCodePageView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: devicesStore,
+                isWindowVisible: isWindowVisible,
+                allowLocalPairingAcceptance: allowLocalPairingAcceptance
             )
         case .extension:
             PlaceholderRouteView(

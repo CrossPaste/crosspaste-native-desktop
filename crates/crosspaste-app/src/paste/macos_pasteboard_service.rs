@@ -1221,6 +1221,7 @@ mod tests {
                         crate::pairing::system_clock(),
                     ),
                 ),
+                show_pairing_code_tx: None,
             });
             let router = sync_routing(routing)
                 .route(

@@ -157,6 +157,14 @@ public final class MainWindowRouter: ObservableObject {
     }
 }
 
+/// Origin of a Main Window presentation, mirroring Kotlin `WindowTrigger`.
+public enum MainWindowTrigger: Equatable, Sendable {
+    /// Explicitly opened by a local user gesture (tray, menu, settings button).
+    case user
+    /// Brought forward by a remote/system event (e.g. incoming `/sync/showPairingCode`).
+    case system
+}
+
 /// Manages the centered `600 × 700` Main Window (`CrossPaste`), its macOS Dock icon policy,
 /// always-on-top state, and live search-window height preview callbacks.
 @MainActor
@@ -172,6 +180,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private var hasShownOnce = false
     private var lastFrame: NSRect?
     private var alwaysOnTop = false
+    private var isWindowVisible = false
+    private var allowLocalPairingAcceptance = false
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
     public var onEndSearchWindowHeightPreview: (() -> Void)?
@@ -196,11 +206,21 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         window?.isVisible ?? false
     }
 
-    public func show(route: MainWindowRoute? = nil) {
+    public func show(route: MainWindowRoute? = nil, trigger: MainWindowTrigger = .user) {
         if let route {
             router.navigateAndClearStack(to: route)
         }
 
+        isWindowVisible = true
+        switch trigger {
+        case .user:
+            allowLocalPairingAcceptance = true
+        case .system:
+            // Preserve existing local authorization (initial `false`, cleared only by explicit
+            // `hide()` / `windowWillClose(_:)`). Restoring a minimized Pairing Code window on a
+            // remote wake must not revoke local authorization and close the shared acceptance window.
+            break
+        }
         let win = ensureWindow()
         let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -219,13 +239,20 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         win.level = alwaysOnTop ? .floating : .normal
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+        devicesStore.setLocalPairingAcceptanceActive(
+            isWindowVisible && allowLocalPairingAcceptance && router.currentRoute == .pairingCode
+        )
     }
 
     public func hide() {
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible || window.isMiniaturized else { return }
         lastFrame = window.frame
         onEndSearchWindowHeightPreview?()
+        isWindowVisible = false
+        allowLocalPairingAcceptance = false
+        devicesStore.setLocalPairingAcceptanceActive(false)
         window.orderOut(nil)
+        rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
     }
 
@@ -259,6 +286,14 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         hide()
         return false
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        isWindowVisible = false
+        allowLocalPairingAcceptance = false
+        devicesStore.setLocalPairingAcceptanceActive(false)
+        rebuildRootView()
+        applyDockPolicy(mainWindowVisible: false)
     }
 
     public func windowDidMove(_ notification: Notification) {
@@ -316,6 +351,13 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             notificationStore: notificationStore,
             router: router,
             alwaysOnTop: alwaysOnTop,
+            isWindowVisible: isWindowVisible,
+            allowLocalPairingAcceptance: allowLocalPairingAcceptance,
+            onUserNavigation: { [weak self] in
+                guard let self, self.isWindowVisible, !self.allowLocalPairingAcceptance else { return }
+                self.allowLocalPairingAcceptance = true
+                self.rebuildRootView()
+            },
             onToggleAlwaysOnTop: { [weak self] in
                 self?.toggleAlwaysOnTop()
             },

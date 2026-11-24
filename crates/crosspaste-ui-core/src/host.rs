@@ -97,6 +97,7 @@ impl AppHost {
             app.app_info().clone(),
             env!("CARGO_PKG_VERSION"),
             app.server_port_receiver(),
+            app.show_pairing_code_receiver(),
             app.sync_manager().clone(),
             app.discovery().cloned(),
             app.config_manager().clone(),
@@ -408,11 +409,42 @@ impl AppHost {
         Ok(self.devices.pairing_v3_cancel(session_id))
     }
 
+    pub fn pairing_v3_reject(&self, session_id: &str) -> Result<bool, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.devices.pairing_v3_reject(session_id))
+    }
+
     pub fn pairing_v3_dismiss(&self, session_id: &str) -> Result<bool, UiError> {
         if !self.is_running() {
             return Err(UiError::HostStopped);
         }
         Ok(self.devices.pairing_v3_dismiss(session_id))
+    }
+
+    pub fn pairing_v3_open_acceptance_window(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pairing_v3_open_acceptance_window();
+        Ok(())
+    }
+
+    pub fn pairing_v3_renew_acceptance_window(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pairing_v3_renew_acceptance_window();
+        Ok(())
+    }
+
+    pub fn pairing_v3_close_acceptance_window(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pairing_v3_close_acceptance_window();
+        Ok(())
     }
 
     /// Returns distinct non-deleted source app names recorded on this device.
@@ -1600,6 +1632,96 @@ mod tests {
             remaining.is_empty(),
             "concurrent unblock must not restore an already-removed entry: {remaining:?}"
         );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn pairing_v3_acceptor_window_and_reject_flow_updates_devices_snapshot() {
+        use crosspaste_crypto::SecureKeyPair;
+        use crosspaste_crypto::pairing::{PairingV3InitiatorEngine, Spake2PakeProvider};
+
+        use crate::devices::{PairingRole, PairingSessionState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let wait_for = |predicate: &dyn Fn(&DevicesSnapshot) -> bool| -> DevicesSnapshot {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let snap = host.current_devices().unwrap();
+                if predicate(&snap) {
+                    return snap;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for devices snapshot condition; last={snap:?}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Initially the local acceptance window is closed and unlocked.
+        let initial = host.current_devices().unwrap();
+        assert_eq!(initial.acceptance_open_until, 0);
+        assert!(!initial.acceptance_locked);
+
+        // Local open opens the acceptance window and publishes `acceptance_open_until > 0`.
+        host.pairing_v3_open_acceptance_window().unwrap();
+        let opened = wait_for(&|s| s.acceptance_open_until > 0 && !s.acceptance_locked);
+        assert!(opened.acceptance_open_until > 0);
+
+        // Renew extends the open window without locking it.
+        host.pairing_v3_renew_acceptance_window().unwrap();
+
+        // Simulate an incoming mobile Pairing v3 intent against the local host.
+        let mut engine = PairingV3InitiatorEngine::new(
+            "mobile-phone".into(),
+            Arc::new(SecureKeyPair::generate()),
+            Arc::new(Spake2PakeProvider::new()),
+        );
+        let intent = engine
+            .create_intent(host.app_instance_id(), "Pixel 9")
+            .unwrap();
+        {
+            let guard = host.service_host.read().unwrap();
+            let sh = guard.as_ref().unwrap();
+            let runtime = sh.runtime_handle().unwrap();
+            let pairing = sh.app().unwrap().pairing_protocol_v3_service.clone();
+            let offer = runtime
+                .block_on(pairing.handle_intent(&intent, "mobile-phone", Some("127.0.0.1")))
+                .expect("acceptor should accept incoming intent while window is open");
+            assert_eq!(offer.initiator_app_instance_id, "mobile-phone");
+        }
+
+        // The snapshot must surface the acceptor PIN session for TokenView.
+        let with_pin = wait_for(&|s| {
+            s.pairing_sessions.iter().any(|p| {
+                p.role == PairingRole::Acceptor
+                    && p.state == PairingSessionState::PinAvailable
+                    && p.pin.as_deref().is_some_and(|pin| pin.len() == 6)
+            })
+        });
+        let session = with_pin
+            .pairing_sessions
+            .iter()
+            .find(|p| p.role == PairingRole::Acceptor)
+            .unwrap();
+        assert_eq!(session.peer_display_name, "Pixel 9");
+        assert!(!session.peer_key_fingerprint_display.is_empty());
+
+        // Rejecting the acceptor session transitions it to `Rejected`.
+        assert!(host.pairing_v3_reject(&session.session_id).unwrap());
+        wait_for(&|s| {
+            s.pairing_sessions.iter().any(|p| {
+                p.session_id == session.session_id && p.state == PairingSessionState::Rejected
+            })
+        });
+
+        // Closing the acceptance window sets `acceptance_open_until` back to 0.
+        host.pairing_v3_close_acceptance_window().unwrap();
+        let closed = wait_for(&|s| s.acceptance_open_until == 0);
+        assert_eq!(closed.acceptance_open_until, 0);
 
         host.shutdown();
     }
