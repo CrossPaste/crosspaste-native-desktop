@@ -150,14 +150,19 @@ public final class CrossPastePanel: NSPanel {
     }
 
     private func makeBackdropView(bounds: NSRect) -> NSView {
-        #if arch(arm64) && compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            let glassContainer = NSGlassEffectContainerView(frame: bounds)
+        #if arch(arm64)
+        if #available(macOS 26.0, *),
+           let glassContainerType = NSClassFromString("NSGlassEffectContainerView") as? NSView.Type,
+           let glassViewType = NSClassFromString("NSGlassEffectView") as? NSView.Type
+        {
+            let glassContainer = glassContainerType.init(frame: bounds)
             glassContainer.autoresizingMask = [.width, .height]
 
-            let glassView = NSGlassEffectView(frame: glassContainer.bounds)
+            let glassView = glassViewType.init(frame: glassContainer.bounds)
             glassView.autoresizingMask = [.width, .height]
-            glassView.cornerRadius = 0
+            if glassView.responds(to: NSSelectorFromString("setCornerRadius:")) {
+                glassView.setValue(CGFloat(0), forKey: "cornerRadius")
+            }
 
             glassContainer.addSubview(glassView)
             return glassContainer

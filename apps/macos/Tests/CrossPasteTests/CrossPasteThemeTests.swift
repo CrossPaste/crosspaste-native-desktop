@@ -658,6 +658,150 @@ final class CrossPasteThemeTests: XCTestCase {
     }
 
     @MainActor
+    func testNarrowSearchTopBarKeepsSyncUnavailableIndicatorUnclippedAt800And720Width() throws {
+        func collectScrollViews(in view: NSView) -> [NSScrollView] {
+            var result: [NSScrollView] = []
+            if let sv = view as? NSScrollView {
+                result.append(sv)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        // Light-mode warning icon color (#D97706) is unique to the sync-unavailable indicator
+        // inside the top bar, so sampling the rendered bitmap verifies true post-clip visibility.
+        let targetR = 0xD9
+        let targetG = 0x77
+        let targetB = 0x06
+
+        for width in [CGFloat(800), CGFloat(720)] {
+            let localeStore = LocaleStore(initialLocale: "de")
+            let store = HistoryStore(pageSize: 10, localeStore: localeStore)
+            store.updateThemeMode(.light)
+            store.updateSyncStatus(.unavailable(reason: "offline"))
+
+            let panel = CrossPastePanel(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: SearchWindowMetrics.defaultHeight)
+            )
+            panel.applyAcrylicBackdrop(isDark: false)
+            let hosting = NSHostingView(
+                rootView: HistoryPanelView(
+                    store: store,
+                    focusToken: 1,
+                    previousAppName: "Visual Studio Code",
+                    onSelectPaste: { _, _ in },
+                    onClose: {}
+                )
+            )
+            hosting.sizingOptions = []
+            panel.installHostedView(hosting)
+            panel.orderFrontRegardless()
+            defer { panel.orderOut(nil) }
+            panel.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+
+            let scaleX = CGFloat(bitmap.pixelsWide) / hosting.bounds.width
+            let scaleY = CGFloat(bitmap.pixelsHigh) / hosting.bounds.height
+            let layout = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: width)
+            let leftColumnMaxPx = Int((layout.sideWidth * scaleX).rounded(.up))
+            let topBarMaxPy = min(bitmap.pixelsHigh, Int((SearchWindowMetrics.topBarHeight * scaleY).rounded(.up)))
+
+            var minX = Int.max
+            var maxX = Int.min
+            var minY = Int.max
+            var maxY = Int.min
+            var opaqueCount = 0
+            // Match either the warning circle background (#FEF3C7) or icon stroke (#D97706).
+            for y in 0..<topBarMaxPy {
+                for x in 0..<min(bitmap.pixelsWide, leftColumnMaxPx) {
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.5 else { continue }
+                    opaqueCount += 1
+                    let r = Int((c.redComponent * 255).rounded())
+                    let g = Int((c.greenComponent * 255).rounded())
+                    let b = Int((c.blueComponent * 255).rounded())
+                    let isWarningIcon = abs(r - targetR) <= 35 && abs(g - targetG) <= 35 && abs(b - targetB) <= 35
+                    let isWarningContainer = abs(r - 0xFE) <= 12 && abs(g - 0xF3) <= 12 && abs(b - 0xC7) <= 12
+                    if isWarningIcon || isWarningContainer {
+                        minX = min(minX, x)
+                        maxX = max(maxX, x)
+                        minY = min(minY, y)
+                        maxY = max(maxY, y)
+                    }
+                }
+            }
+
+            guard minX <= maxX, minY <= maxY else {
+                XCTFail("Warning indicator must be visible in left column at \(width) pt (opaquePx=\(opaqueCount), size=\(bitmap.pixelsWide)x\(bitmap.pixelsHigh))")
+                continue
+            }
+            let renderedIconWidthPt = CGFloat(maxX - minX + 1) / scaleX
+            let renderedIconHeightPt = CGFloat(maxY - minY + 1) / scaleY
+            let renderedRightEdgePt = CGFloat(maxX + 1) / scaleX
+
+            XCTAssertGreaterThanOrEqual(
+                renderedIconWidthPt,
+                11,
+                "Warning indicator width must remain unclipped at \(width) pt (got \(renderedIconWidthPt))"
+            )
+            XCTAssertGreaterThanOrEqual(
+                renderedIconHeightPt,
+                8,
+                "Warning indicator height must remain unclipped at \(width) pt (got \(renderedIconHeightPt))"
+            )
+            XCTAssertLessThanOrEqual(
+                renderedRightEdgePt,
+                layout.sideWidth - 6,
+                "Warning indicator must have clear margin before left-column clip edge at \(width) pt"
+            )
+
+            let topBarScrollViews = collectScrollViews(in: hosting).filter { sv in
+                let frameInHosting = sv.convert(sv.bounds, to: hosting)
+                return hosting.isFlipped
+                    ? frameInHosting.minY < SearchWindowMetrics.topBarHeight
+                    : frameInHosting.maxY >= hosting.bounds.height - SearchWindowMetrics.topBarHeight - 2
+            }
+            let tagBarScrollView = try XCTUnwrap(topBarScrollViews.first)
+            XCTAssertGreaterThanOrEqual(
+                tagBarScrollView.contentView.bounds.width,
+                100,
+                "Tag bar viewport must remain usable at \(width) pt"
+            )
+        }
+    }
+
+    @MainActor
+    func testCrossPastePanelInstallsRuntimeBackdropWithoutSDKLockIn() {
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        panel.applyAcrylicBackdrop(isDark: false)
+        XCTAssertEqual(panel.appearance?.name, .vibrantLight)
+
+        let backdrop = panel.contentView?.subviews.first {
+            $0.identifier == NSUserInterfaceItemIdentifier("CrossPasteBackgroundLayer")
+        }
+        XCTAssertNotNil(backdrop)
+
+        #if arch(arm64)
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(NSStringFromClass(type(of: backdrop!)), "NSGlassEffectContainerView")
+            let glassView = backdrop?.subviews.first {
+                NSStringFromClass(type(of: $0)) == "NSGlassEffectView"
+            }
+            XCTAssertNotNil(glassView)
+            XCTAssertEqual(glassView?.value(forKey: "cornerRadius") as? CGFloat, 0)
+        }
+        #endif
+    }
+
+    @MainActor
     func testOpenTypeFilterMenuTracksThemeModeAndAppearanceChanges() {
         let store = HistoryStore(pageSize: 10)
         let lifecycle = AppLifecycleController()

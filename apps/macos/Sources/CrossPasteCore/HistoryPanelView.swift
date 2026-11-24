@@ -801,7 +801,7 @@ public struct HistoryPanelView: View {
             let layout = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: geo.size.width)
 
             HStack(spacing: 0) {
-                leftRegion(theme: theme)
+                leftRegion(theme: theme, availableWidth: max(0, layout.sideWidth - 32))
                     .padding(.leading, 32)
                     .frame(width: layout.sideWidth, height: SearchWindowMetrics.topBarHeight, alignment: .leading)
                     .clipped()
@@ -820,52 +820,96 @@ public struct HistoryPanelView: View {
         .zIndex(10)
     }
 
-    private func leftRegion(theme: CrossPasteTheme) -> some View {
-        HStack(spacing: 8) {
+    private func leftRegion(theme: CrossPasteTheme, availableWidth: CGFloat) -> some View {
+        let unavailableReason: String? = {
+            if case let .unavailable(reason) = store.syncStatus {
+                return reason
+            }
+            return nil
+        }()
+        let hasWarning = unavailableReason != nil
+        let showWarningLabel = availableWidth >= 340
+        let compactQuickPaste = hasWarning && availableWidth < 230
+
+        return HStack(spacing: 8) {
             if let appName = previousAppName, !appName.isEmpty {
                 Text("\(localeStore.t("paste_to")) \(appName)")
                     .font(theme.font(size: 14, weight: .bold))
                     .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .layoutPriority(0)
 
-                quickPasteView(theme: theme)
+                quickPasteView(theme: theme, compact: compactQuickPaste)
+                    .layoutPriority(1)
             }
 
             Spacer(minLength: 4)
 
-            if case let .unavailable(reason) = store.syncStatus {
+            if let reason = unavailableReason {
+                syncUnavailableIndicator(
+                    theme: theme,
+                    reason: reason,
+                    showLabel: showWarningLabel
+                )
+                .padding(.trailing, showWarningLabel ? 14 : 8)
+                .fixedSize()
+                .layoutPriority(2)
+            }
+        }
+    }
+
+    private func syncUnavailableIndicator(
+        theme: CrossPasteTheme,
+        reason: String,
+        showLabel: Bool
+    ) -> some View {
+        ZStack {
+            if showLabel {
                 HStack(spacing: 4) {
                     CrossPasteIconView(.warning, size: 14)
                         .foregroundStyle(theme.warningColor)
                     Text(localeStore.t("sync_status_disconnected"))
                         .font(theme.font(size: 11, weight: .medium))
                         .foregroundStyle(theme.warningOnContainer)
+                        .lineLimit(1)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(theme.warningContainer)
                 .clipShape(Capsule())
-                .padding(.trailing, 14)
-                .help("Sync unavailable: \(reason)")
+            } else {
+                CrossPasteIconView(.warning, size: 14)
+                    .foregroundStyle(theme.warningColor)
+                    .frame(width: 24, height: 24)
+                    .background(theme.warningContainer)
+                    .clipShape(Circle())
             }
         }
+        .help("\(localeStore.t("sync_status_disconnected")): \(reason)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isImage)
+        .accessibilityIdentifier("SyncUnavailableIndicator")
+        .accessibilityLabel(localeStore.t("sync_status_disconnected"))
+        .accessibilityValue(reason)
     }
 
     /// 1:1 port of Kotlin `QuickPasteView.kt` + `KeyboardView.kt`: clickable keycaps `↵` / `Double-click`.
-    private func quickPasteView(theme: CrossPasteTheme) -> some View {
+    private func quickPasteView(theme: CrossPasteTheme, compact: Bool = false) -> some View {
         HStack(spacing: 8) {
             QuickPasteKeycapButton(label: "↵", isMonospace: true) {
                 if let selected = store.selectedCard {
                     onSelectPaste(selected.id, .default)
                 }
             }
-            Text("/")
-                .font(theme.font(size: 14, weight: .regular))
-                .foregroundStyle(theme.onSurface)
-            QuickPasteKeycapButton(label: localeStore.t("double_click"), isMonospace: false) {
-                if let selected = store.selectedCard {
-                    onSelectPaste(selected.id, .default)
+            if !compact {
+                Text("/")
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(theme.onSurface)
+                QuickPasteKeycapButton(label: localeStore.t("double_click"), isMonospace: false) {
+                    if let selected = store.selectedCard {
+                        onSelectPaste(selected.id, .default)
+                    }
                 }
             }
         }
