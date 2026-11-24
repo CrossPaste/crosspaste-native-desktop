@@ -52,6 +52,9 @@ public struct IMESearchField: NSViewRepresentable {
     public let placeholder: String
     public let focusToken: Int
     public let isFocused: Bool
+    public let textColor: NSColor
+    public let placeholderColor: NSColor?
+    public let cursorColor: NSColor?
     public let onFocusChanged: (Bool) -> Void
     public let onCaretAtEndChanged: (Bool) -> Void
     public let onCommand: (IMEKeyCommand) -> Void
@@ -63,6 +66,9 @@ public struct IMESearchField: NSViewRepresentable {
         placeholder: String = "Search clipboard history…",
         focusToken: Int,
         isFocused: Bool = false,
+        textColor: NSColor = .labelColor,
+        placeholderColor: NSColor? = nil,
+        cursorColor: NSColor? = nil,
         onFocusChanged: @escaping (Bool) -> Void = { _ in },
         onCaretAtEndChanged: @escaping (Bool) -> Void = { _ in },
         onCommand: @escaping (IMEKeyCommand) -> Void
@@ -71,6 +77,9 @@ public struct IMESearchField: NSViewRepresentable {
         self.placeholder = placeholder
         self.focusToken = focusToken
         self.isFocused = isFocused
+        self.textColor = textColor
+        self.placeholderColor = placeholderColor
+        self.cursorColor = cursorColor
         self.onFocusChanged = onFocusChanged
         self.onCaretAtEndChanged = onCaretAtEndChanged
         self.onCommand = onCommand
@@ -86,8 +95,10 @@ public struct IMESearchField: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 15, weight: .regular)
-        field.placeholderString = placeholder
+        let font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 15, weight: .regular)
+        field.font = font
+        field.textColor = textColor
+        applyPlaceholder(to: field, font: font)
         field.usesSingleLineMode = true
         field.lineBreakMode = .byTruncatingTail
         field.delegate = context.coordinator
@@ -103,8 +114,17 @@ public struct IMESearchField: NSViewRepresentable {
             nsView.font = desiredFont
         }
 
-        if nsView.placeholderString != placeholder {
-            nsView.placeholderString = placeholder
+        if nsView.textColor != textColor {
+            nsView.textColor = textColor
+        }
+
+        applyPlaceholder(to: nsView, font: desiredFont)
+
+        if let editor = nsView.currentEditor() as? NSTextView {
+            let desiredCursor = cursorColor ?? textColor
+            if editor.insertionPointColor != desiredCursor {
+                editor.insertionPointColor = desiredCursor
+            }
         }
 
         let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
@@ -124,6 +144,7 @@ public struct IMESearchField: NSViewRepresentable {
                         window.makeFirstResponder(nsView)
                     }
                     if let editor = nsView.currentEditor() as? NSTextView {
+                        editor.insertionPointColor = cursorColor ?? textColor
                         let end = (nsView.stringValue as NSString).length
                         editor.selectedRange = NSRange(location: end, length: 0)
                         context.coordinator.reportCaretState(editor)
@@ -131,6 +152,28 @@ public struct IMESearchField: NSViewRepresentable {
                 } else if window.firstResponder === nsView.currentEditor() || window.firstResponder === nsView {
                     window.makeFirstResponder(nil)
                 }
+            }
+        }
+    }
+
+    private func applyPlaceholder(to field: NSTextField, font: NSFont) {
+        if let placeholderColor {
+            let desired = NSAttributedString(
+                string: placeholder,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: placeholderColor,
+                ]
+            )
+            if field.placeholderAttributedString != desired {
+                field.placeholderAttributedString = desired
+            }
+        } else {
+            if field.placeholderAttributedString != nil {
+                field.placeholderAttributedString = nil
+            }
+            if field.placeholderString != placeholder {
+                field.placeholderString = placeholder
             }
         }
     }
@@ -156,6 +199,7 @@ public struct IMESearchField: NSViewRepresentable {
             if let field = obj.object as? NSTextField,
                let editor = field.currentEditor() as? NSTextView
             {
+                editor.insertionPointColor = parent.cursorColor ?? parent.textColor
                 reportCaretState(editor)
             }
         }

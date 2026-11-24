@@ -530,4 +530,379 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertTrue(edited)
         XCTAssertTrue(removed)
     }
+
+    func testTagChipPaletteMatchesKotlinEditableTagChipLightAndDark() {
+        func relativeLuminance(_ argb: UInt32) -> Double {
+            func linearize(_ c: Double) -> Double {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            let r = linearize(Double((argb >> 16) & 0xFF) / 255.0)
+            let g = linearize(Double((argb >> 8) & 0xFF) / 255.0)
+            let b = linearize(Double(argb & 0xFF) / 255.0)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        func contrastRatio(_ c1: UInt32, _ c2: UInt32) -> Double {
+            let l1 = relativeLuminance(c1)
+            let l2 = relativeLuminance(c2)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
+        let orange: Int64 = 0xFFFF_9500
+        let lightOrange = TagChipPalette.resolve(tagColor: orange, theme: .light)
+        // Opaque fills flattened over light surface (#FFFFFF) so chips stay legible on glass.
+        XCTAssertEqual((lightOrange.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((lightOrange.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual(lightOrange.accentArgb, 0xFFFF_9500)
+        // Compose Desktop Oklab lerp(#FF9500, Black, 0.5) -> #633700.
+        XCTAssertEqual(lightOrange.contentArgb, 0xFF63_3700)
+        // Selected container is visibly stronger than resting container.
+        XCTAssertLessThan(lightOrange.selectedContainerArgb & 0xFF, lightOrange.containerArgb & 0xFF)
+        XCTAssertEqual((lightOrange.restBorderArgb >> 24) & 0xFF, UInt32((0.40 * 255.0).rounded()))
+        XCTAssertEqual((lightOrange.closeIconArgb >> 24) & 0xFF, UInt32((0.75 * 255.0).rounded()))
+
+        let darkOrange = TagChipPalette.resolve(tagColor: orange, theme: .dark)
+        // Opaque fills flattened over dark surface (#0A0A0A).
+        XCTAssertEqual((darkOrange.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((darkOrange.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        // Compose Desktop Oklab lerp(#FF9500, White, 0.35) -> #FFBC7D.
+        XCTAssertEqual(darkOrange.contentArgb, 0xFFFF_BC7D)
+        XCTAssertEqual((darkOrange.restBorderArgb >> 24) & 0xFF, UInt32((0.45 * 255.0).rounded()))
+
+        // Verify additional default swatches against Compose Desktop 1.12.2 Oklab lerp outputs
+        // and confirm high WCAG contrast on the selected yellow tag in light theme (~7.07:1).
+        let yellowLight = TagChipPalette.resolve(tagColor: 0xFFFF_CC00, theme: .light)
+        XCTAssertEqual(yellowLight.contentArgb, 0xFF63_4E00)
+        XCTAssertGreaterThan(contrastRatio(yellowLight.contentArgb, yellowLight.selectedContainerArgb), 6.5)
+
+        let yellowDark = TagChipPalette.resolve(tagColor: 0xFFFF_CC00, theme: .dark)
+        XCTAssertEqual(yellowDark.contentArgb, 0xFFFF_DF86)
+
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFF00_7AFF, theme: .light).contentArgb, 0xFF00_2B63)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFF00_7AFF, theme: .dark).contentArgb, 0xFF70_ACFF)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFFFF_3B30, theme: .light).contentArgb, 0xFF63_110C)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFFFF_3B30, theme: .dark).contentArgb, 0xFFFF_8D7D)
+
+        XCTAssertEqual(TagChipEdge.rest.borderWidth, 1.0)
+        XCTAssertEqual(TagChipEdge.hovered.borderWidth, 1.5)
+        XCTAssertEqual(TagChipEdge.selected.borderWidth, 2.0)
+        XCTAssertEqual(TagChipEdge.rest.lipDepth, 0.0)
+        XCTAssertEqual(TagChipEdge.hovered.lipDepth, 1.0)
+        XCTAssertEqual(TagChipEdge.selected.lipDepth, 1.0)
+    }
+
+    func testSearchTopBarColumnWidthsMatchKotlinOnWideDisplaysAndShrinkCleanlyOnNarrow() {
+        let wide2560 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 2560)
+        XCTAssertEqual(wide2560.searchWidth, 800, accuracy: 0.5)
+        XCTAssertEqual(wide2560.sideWidth, 880, accuracy: 0.5)
+
+        let standard1440 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 1440)
+        XCTAssertEqual(standard1440.searchWidth, 600, accuracy: 0.5)
+        XCTAssertEqual(standard1440.sideWidth, 420, accuracy: 0.5)
+
+        let narrow1024 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 1024)
+        XCTAssertLessThan(narrow1024.searchWidth, 600)
+        XCTAssertGreaterThanOrEqual(narrow1024.sideWidth, 260)
+        XCTAssertEqual(narrow1024.sideWidth * 2 + narrow1024.searchWidth, 1024, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testNarrowSearchTopBarPreservesTagBarViewportWithLongGermanCopy() {
+        func collectScrollViews(in view: NSView) -> [NSScrollView] {
+            var result: [NSScrollView] = []
+            if let sv = view as? NSScrollView {
+                result.append(sv)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        let localeStore = LocaleStore(initialLocale: "de")
+        let store = HistoryStore(pageSize: 10, localeStore: localeStore)
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1024, height: SearchWindowMetrics.defaultHeight)
+        )
+        let hosting = NSHostingView(
+            rootView: HistoryPanelView(
+                store: store,
+                focusToken: 1,
+                previousAppName: "Visual Studio Code",
+                onSelectPaste: { _, _ in },
+                onClose: {}
+            )
+        )
+        hosting.sizingOptions = []
+        panel.installHostedView(hosting)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        panel.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        let scrollViews = collectScrollViews(in: hosting)
+        let topBarScrollViews = scrollViews.filter { sv in
+            let frameInHosting = sv.convert(sv.bounds, to: hosting)
+            let isInTopBar = hosting.isFlipped
+                ? frameInHosting.minY < SearchWindowMetrics.topBarHeight
+                : frameInHosting.maxY >= hosting.bounds.height - SearchWindowMetrics.topBarHeight - 2
+            return isInTopBar
+        }
+        let tagBarScrollView = topBarScrollViews.first
+        XCTAssertNotNil(tagBarScrollView, "Expected tag bar NSScrollView inside top bar (found \(scrollViews.count) scroll views)")
+        XCTAssertGreaterThanOrEqual(
+            tagBarScrollView?.contentView.bounds.width ?? 0,
+            150,
+            "Tag bar scroll viewport must stay wide enough for tags and '+' on a 1024 pt German window"
+        )
+    }
+
+    @MainActor
+    func testNarrowSearchTopBarKeepsSyncUnavailableIndicatorUnclippedAt800And720Width() throws {
+        func collectScrollViews(in view: NSView) -> [NSScrollView] {
+            var result: [NSScrollView] = []
+            if let sv = view as? NSScrollView {
+                result.append(sv)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        // Light-mode warning icon color (#D97706) is unique to the sync-unavailable indicator
+        // inside the top bar, so sampling the rendered bitmap verifies true post-clip visibility.
+        let targetR = 0xD9
+        let targetG = 0x77
+        let targetB = 0x06
+
+        for width in [CGFloat(800), CGFloat(720)] {
+            let localeStore = LocaleStore(initialLocale: "de")
+            let store = HistoryStore(pageSize: 10, localeStore: localeStore)
+            store.updateThemeMode(.light)
+            store.updateSyncStatus(.unavailable(reason: "offline"))
+
+            let panel = CrossPastePanel(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: SearchWindowMetrics.defaultHeight)
+            )
+            panel.applyAcrylicBackdrop(isDark: false)
+            let hosting = NSHostingView(
+                rootView: HistoryPanelView(
+                    store: store,
+                    focusToken: 1,
+                    previousAppName: "Visual Studio Code",
+                    onSelectPaste: { _, _ in },
+                    onClose: {}
+                )
+            )
+            hosting.sizingOptions = []
+            panel.installHostedView(hosting)
+            panel.orderFrontRegardless()
+            defer { panel.orderOut(nil) }
+            panel.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            panel.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+
+            let scaleX = CGFloat(bitmap.pixelsWide) / hosting.bounds.width
+            let scaleY = CGFloat(bitmap.pixelsHigh) / hosting.bounds.height
+            let layout = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: width)
+            let leftColumnMaxPx = Int((layout.sideWidth * scaleX).rounded(.up))
+            let topBarMaxPy = min(bitmap.pixelsHigh, Int((SearchWindowMetrics.topBarHeight * scaleY).rounded(.up)))
+
+            var minX = Int.max
+            var maxX = Int.min
+            var minY = Int.max
+            var maxY = Int.min
+            var opaqueCount = 0
+            // Match either the warning circle background (#FEF3C7) or icon stroke (#D97706).
+            for y in 0..<topBarMaxPy {
+                for x in 0..<min(bitmap.pixelsWide, leftColumnMaxPx) {
+                    guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB), c.alphaComponent > 0.5 else { continue }
+                    opaqueCount += 1
+                    let r = Int((c.redComponent * 255).rounded())
+                    let g = Int((c.greenComponent * 255).rounded())
+                    let b = Int((c.blueComponent * 255).rounded())
+                    let isWarningIcon = abs(r - targetR) <= 35 && abs(g - targetG) <= 35 && abs(b - targetB) <= 35
+                    let isWarningContainer = abs(r - 0xFE) <= 12 && abs(g - 0xF3) <= 12 && abs(b - 0xC7) <= 12
+                    if isWarningIcon || isWarningContainer {
+                        minX = min(minX, x)
+                        maxX = max(maxX, x)
+                        minY = min(minY, y)
+                        maxY = max(maxY, y)
+                    }
+                }
+            }
+
+            guard minX <= maxX, minY <= maxY else {
+                XCTFail("Warning indicator must be visible in left column at \(width) pt (opaquePx=\(opaqueCount), size=\(bitmap.pixelsWide)x\(bitmap.pixelsHigh))")
+                continue
+            }
+            let renderedIconWidthPt = CGFloat(maxX - minX + 1) / scaleX
+            let renderedIconHeightPt = CGFloat(maxY - minY + 1) / scaleY
+            let renderedRightEdgePt = CGFloat(maxX + 1) / scaleX
+
+            XCTAssertGreaterThanOrEqual(
+                renderedIconWidthPt,
+                11,
+                "Warning indicator width must remain unclipped at \(width) pt (got \(renderedIconWidthPt))"
+            )
+            XCTAssertGreaterThanOrEqual(
+                renderedIconHeightPt,
+                8,
+                "Warning indicator height must remain unclipped at \(width) pt (got \(renderedIconHeightPt))"
+            )
+            XCTAssertLessThanOrEqual(
+                renderedRightEdgePt,
+                layout.sideWidth - 6,
+                "Warning indicator must have clear margin before left-column clip edge at \(width) pt"
+            )
+
+            let topBarScrollViews = collectScrollViews(in: hosting).filter { sv in
+                let frameInHosting = sv.convert(sv.bounds, to: hosting)
+                return hosting.isFlipped
+                    ? frameInHosting.minY < SearchWindowMetrics.topBarHeight
+                    : frameInHosting.maxY >= hosting.bounds.height - SearchWindowMetrics.topBarHeight - 2
+            }
+            let tagBarScrollView = try XCTUnwrap(topBarScrollViews.first)
+            XCTAssertGreaterThanOrEqual(
+                tagBarScrollView.contentView.bounds.width,
+                100,
+                "Tag bar viewport must remain usable at \(width) pt"
+            )
+        }
+    }
+
+    @MainActor
+    func testCrossPastePanelInstallsRuntimeBackdropWithoutSDKLockIn() {
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        panel.applyAcrylicBackdrop(isDark: false)
+        XCTAssertEqual(panel.appearance?.name, .vibrantLight)
+
+        let backdrop = panel.contentView?.subviews.first {
+            $0.identifier == NSUserInterfaceItemIdentifier("CrossPasteBackgroundLayer")
+        }
+        XCTAssertNotNil(backdrop)
+
+        #if arch(arm64)
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(NSStringFromClass(type(of: backdrop!)), "NSGlassEffectContainerView")
+            let glassView = backdrop?.subviews.first {
+                NSStringFromClass(type(of: $0)) == "NSGlassEffectView"
+            }
+            XCTAssertNotNil(glassView)
+            XCTAssertEqual(glassView?.value(forKey: "cornerRadius") as? CGFloat, 0)
+        }
+        #endif
+    }
+
+    @MainActor
+    func testOpenTypeFilterMenuTracksThemeModeAndAppearanceChanges() {
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        controller.updateThemeMode(.light)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+
+        let parentPanel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        parentPanel.applyAcrylicBackdrop(isDark: false)
+        let presenter = TypeFilterMenuPresenter()
+        presenter.present(
+            store: store,
+            searchFieldFrame: CGRect(x: 300, y: 12, width: 600, height: 40),
+            in: parentPanel,
+            isDark: false,
+            onSelect: { _ in },
+            onDismiss: {}
+        )
+        defer { presenter.dismiss(notify: false) }
+
+        XCTAssertTrue(presenter.isPresented)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .aqua)
+
+        presenter.updateAppearance(isDark: true)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .darkAqua)
+
+        presenter.updateAppearance(isDark: false)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .aqua)
+    }
+
+    func testSearchTopBarIconMappingAndTagChipHeightMatchKotlin() {
+        XCTAssertEqual(SearchWindowMetrics.tagChipHeight, 32)
+        XCTAssertGreaterThan(SearchWindowMetrics.tagAddChipMinWidth, SearchWindowMetrics.tagChipHeight)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: nil), .category)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .text), .title)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .unknown), .title)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .image), .image)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .file), .docs)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .url), .link)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .color), .palette)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .html), .code)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .rtf), .article)
+    }
+
+    @MainActor
+    func testSearchPanelBackdropUpdatesVibrantAppearanceWithThemeMode() {
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        controller.updateThemeMode(.light)
+        XCTAssertEqual(store.themeMode, .light)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+
+        controller.updateThemeMode(.dark)
+        XCTAssertEqual(store.themeMode, .dark)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantDark)
+
+        let lightAqua = NSAppearance(named: .aqua)
+        let darkAqua = NSAppearance(named: .darkAqua)
+        XCTAssertFalse(FloatingPanelController.resolveIsDark(themeMode: .light, systemAppearance: darkAqua))
+        XCTAssertTrue(FloatingPanelController.resolveIsDark(themeMode: .dark, systemAppearance: lightAqua))
+        XCTAssertFalse(FloatingPanelController.resolveIsDark(themeMode: .system, systemAppearance: lightAqua))
+        XCTAssertTrue(FloatingPanelController.resolveIsDark(themeMode: .system, systemAppearance: darkAqua))
+    }
+
+    @MainActor
+    func testIMESearchFieldAppliesThemedTextAndPlaceholderColors() throws {
+        func findTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            for subview in view.subviews {
+                if let found = findTextField(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let textColor = NSColor(argb: CrossPasteTheme.light.palette.scheme.onSurface)
+        let placeholderColor = textColor.withAlphaComponent(0.5)
+        let hostView = NSHostingView(
+            rootView: IMESearchField(
+                text: .constant(""),
+                placeholder: "搜索剪贴板",
+                focusToken: 0,
+                isFocused: false,
+                textColor: textColor,
+                placeholderColor: placeholderColor,
+                cursorColor: NSColor(argb: CrossPasteTheme.light.palette.scheme.primary),
+                onCommand: { _ in }
+            )
+        )
+        hostView.frame = NSRect(x: 0, y: 0, width: 320, height: 40)
+        hostView.layoutSubtreeIfNeeded()
+
+        let field = try XCTUnwrap(findTextField(in: hostView))
+        XCTAssertEqual(field.textColor, textColor)
+        let attributed = try XCTUnwrap(field.placeholderAttributedString)
+        XCTAssertEqual(attributed.string, "搜索剪贴板")
+        let appliedColor = attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(appliedColor, placeholderColor)
+    }
 }
