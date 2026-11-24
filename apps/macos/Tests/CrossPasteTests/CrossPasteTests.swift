@@ -6151,19 +6151,15 @@ final class CrossPasteTests: XCTestCase {
 
     @MainActor
     func testTagChipInteractionSingleClickDoubleClickLongPressDragAndContextMenu() async throws {
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
+        let panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 80))
         let view = TagChipInteractionNSView(frame: NSRect(x: 20, y: 20, width: 100, height: 32))
-        view.longPressTimeout = 0.04
-        view.doubleClickTimeout = 0.05
+        view.minimumPressDuration = 0.06
         view.selectedColor = 0xFFFF_9500
         view.renameTitle = "Rename"
         view.deleteTitle = "Delete"
-        window.contentView?.addSubview(view)
+        panel.contentView?.addSubview(view)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
 
         var tapCount = 0
         var doubleTapCount = 0
@@ -6182,68 +6178,107 @@ final class CrossPasteTests: XCTestCase {
         }
         view.onDragEnded = { dragEndCount += 1 }
 
-        func mouseEvent(
+        func sendMouseEvent(
             _ type: NSEvent.EventType,
             at location: NSPoint,
             clickCount: Int = 1,
+            modifierFlags: NSEvent.ModifierFlags = [],
             timestamp: TimeInterval
-        ) throws -> NSEvent {
-            try XCTUnwrap(
+        ) throws {
+            let event = try XCTUnwrap(
                 NSEvent.mouseEvent(
                     with: type,
                     location: location,
-                    modifierFlags: [],
+                    modifierFlags: modifierFlags,
                     timestamp: timestamp,
-                    windowNumber: window.windowNumber,
+                    windowNumber: panel.windowNumber,
                     context: nil,
                     eventNumber: 0,
                     clickCount: clickCount,
                     pressure: 1
                 )
             )
+            panel.sendEvent(event)
+        }
+
+        func wait(for seconds: TimeInterval) async throws {
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
 
         let inside = NSPoint(x: 60, y: 36)
         let outside = NSPoint(x: 200, y: 36)
+        let waitAfterClick = NSEvent.doubleClickInterval + 0.1
 
-        // 1) Single click triggers onTap once after doubleClickTimeout.
-        view.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: 1.0))
-        view.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: 1.01))
-        XCTAssertEqual(tapCount, 0)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        // 1) Single click triggers onTap once after AppKit's native double-click interval.
+        var t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: waitAfterClick)
         XCTAssertEqual(tapCount, 1)
         XCTAssertEqual(doubleTapCount, 0)
 
-        // 2) Double click cancels pending single click and triggers onDoubleTap only.
-        view.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: 2.0))
-        view.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: 2.01))
-        view.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside, clickCount: 2, timestamp: 2.02))
-        view.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside, clickCount: 2, timestamp: 2.03))
-        try await Task.sleep(nanoseconds: 80_000_000)
+        // 2) Double click triggers onDoubleTap without firing onTap.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 2, timestamp: t + 0.04)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 2, timestamp: t + 0.05)
+        try await wait(for: waitAfterClick)
         XCTAssertEqual(tapCount, 1)
         XCTAssertEqual(doubleTapCount, 1)
 
-        // 3) Long press (>= longPressTimeout) + drag triggers reorder and suppresses tap.
-        view.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: 3.0))
-        view.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: NSPoint(x: 66, y: 36), clickCount: 1, timestamp: 3.01))
-        try await Task.sleep(nanoseconds: 70_000_000)
-        view.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: 3.08))
-        view.mouseUp(with: try mouseEvent(.leftMouseUp, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: 3.09))
-        try await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertEqual(dragStarts, [6])
-        XCTAssertEqual(dragDeltas, [24])
+        // 3) Long press (>= minimumPressDuration) + drag triggers reorder and suppresses tap.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 66, y: 36), clickCount: 1, timestamp: t + 0.02)
+        try await wait(for: 0.1)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: t + 0.12)
+        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: t + 0.13)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(dragStarts.count, 1)
+        XCTAssertEqual(dragDeltas.reduce(0, +), 30, accuracy: 0.5)
         XCTAssertEqual(dragEndCount, 1)
         XCTAssertEqual(tapCount, 1)
         XCTAssertEqual(doubleTapCount, 1)
 
-        // 4) Press inside and release outside does not trigger tap.
-        view.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: 4.0))
-        view.mouseUp(with: try mouseEvent(.leftMouseUp, at: outside, clickCount: 1, timestamp: 4.01))
-        try await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertEqual(tapCount, 1)
+        // 4) Single click followed immediately (within double-click interval) by a long-press drag
+        // starts drag reorder and must NOT misfire double-click rename.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: 0.04)
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 2, timestamp: t + 0.05)
+        try await wait(for: 0.1)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 84, y: 36), clickCount: 2, timestamp: t + 0.16)
+        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 84, y: 36), clickCount: 2, timestamp: t + 0.17)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(dragStarts.count, 2)
+        XCTAssertEqual(dragEndCount, 2)
+        XCTAssertEqual(doubleTapCount, 1)
 
-        // 5) Right-click context menu contains Rename, color palette view, separator, and Delete.
-        let rightDown = try mouseEvent(.rightMouseDown, at: inside, clickCount: 1, timestamp: 5.0)
+        // 5) Press inside and release outside does not trigger tap or double-tap.
+        let tapsBeforeOutside = tapCount
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: outside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(tapCount, tapsBeforeOutside)
+        XCTAssertEqual(doubleTapCount, 1)
+
+        // 6) Right-click context menu contains Rename, color palette view, separator, and Delete.
+        let rightDown = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: inside,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
         let menu = try XCTUnwrap(view.menu(for: rightDown))
         XCTAssertEqual(menu.items.count, 4)
         XCTAssertEqual(menu.items[0].title, "Rename")
@@ -6270,6 +6305,7 @@ final class CrossPasteTests: XCTestCase {
         host.tagsValue = [tag]
         let store = HistoryStore()
         store.activateSubscription(host: host)
+        defer { store.deactivateSubscription() }
 
         for _ in 0..<40 {
             if store.tags.count == 1, host.activeSubscriptionHandle != nil { break }
@@ -6277,12 +6313,7 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(store.tags, [tag])
 
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
+        let panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332))
         let hostingView = NSHostingView(
             rootView: HistoryPanelView(
                 store: store,
@@ -6292,8 +6323,10 @@ final class CrossPasteTests: XCTestCase {
             )
         )
         hostingView.frame = NSRect(x: 0, y: 0, width: 1200, height: 332)
-        window.contentView = hostingView
-        window.layoutIfNeeded()
+        panel.installHostedView(hostingView)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        panel.layoutIfNeeded()
         hostingView.layoutSubtreeIfNeeded()
 
         var tagViews = findTagInteractionViews(in: hostingView)
@@ -6303,19 +6336,19 @@ final class CrossPasteTests: XCTestCase {
             tagViews = findTagInteractionViews(in: hostingView)
         }
         let chipView = try XCTUnwrap(tagViews.first)
-        chipView.doubleClickTimeout = 0.02
 
         let centerInWindow = chipView.convert(
             NSPoint(x: chipView.bounds.midX, y: chipView.bounds.midY),
             to: nil
         )
+        let now = ProcessInfo.processInfo.systemUptime
         let down = try XCTUnwrap(
             NSEvent.mouseEvent(
                 with: .leftMouseDown,
                 location: centerInWindow,
                 modifierFlags: [],
-                timestamp: 10.0,
-                windowNumber: window.windowNumber,
+                timestamp: now,
+                windowNumber: panel.windowNumber,
                 context: nil,
                 eventNumber: 0,
                 clickCount: 1,
@@ -6327,8 +6360,8 @@ final class CrossPasteTests: XCTestCase {
                 with: .leftMouseUp,
                 location: centerInWindow,
                 modifierFlags: [],
-                timestamp: 10.01,
-                windowNumber: window.windowNumber,
+                timestamp: now + 0.01,
+                windowNumber: panel.windowNumber,
                 context: nil,
                 eventNumber: 0,
                 clickCount: 1,
@@ -6336,8 +6369,9 @@ final class CrossPasteTests: XCTestCase {
             )
         )
 
-        chipView.mouseDown(with: down)
-        chipView.mouseUp(with: up)
+        panel.sendEvent(down)
+        panel.sendEvent(up)
+        try await Task.sleep(nanoseconds: UInt64((NSEvent.doubleClickInterval + 0.1) * 1_000_000_000))
 
         for _ in 0..<40 {
             if store.selectedTagId == 7, host.activeSubscriptionHandle?.queries.last?.tagId == 7 { break }
@@ -6345,8 +6379,6 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(store.selectedTagId, 7)
         XCTAssertEqual(host.activeSubscriptionHandle?.queries.last?.tagId, 7)
-
-        store.deactivateSubscription()
     }
 
     @MainActor

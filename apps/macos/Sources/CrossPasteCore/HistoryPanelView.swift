@@ -323,6 +323,7 @@ private struct TagChipPillView: View {
     let onDelete: () -> Void
     let onDragChanged: (CGFloat, Bool) -> Void
     let onDragEnded: () -> Void
+    let onDragCancelled: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var isHovered = false
@@ -390,17 +391,18 @@ private struct TagChipPillView: View {
                 onSelectColor: onSelectColor,
                 onDelete: onDelete,
                 onDragChanged: onDragChanged,
-                onDragEnded: onDragEnded
+                onDragEnded: onDragEnded,
+                onDragCancelled: onDragCancelled
             )
         }
     }
 }
 
-/// Native AppKit pointer and context-menu overlay for tag chips matching Kotlin `TagChip`
-/// (`EditableTagChip.kt`) + `detectReorderDragGestures` (`SearchTagsView.kt`) +
-/// `DesktopPasteTagMenuService`:
-/// - Single click (after 300 ms double-click disambiguation) toggles tag filtering
-/// - Double click cancels the pending single click and enters inline rename mode
+/// Native AppKit pointer and context-menu overlay for tag chips using AppKit's built-in
+/// `NSClickGestureRecognizer` (single/double click) and `NSPressGestureRecognizer` (press-and-hold
+/// drag reorder) — zero custom click/press timers:
+/// - Single click toggles tag filtering (waits on AppKit's native double-click recognizer)
+/// - Double click enters inline rename mode without toggling the filter
 /// - Press-and-hold (>= 200 ms, tolerating cursor drift) drags to reorder without triggering tap
 /// - Right-click / Ctrl-click opens the native context menu (Rename, 8-color swatches, Delete)
 private struct TagChipInteractionOverlay: NSViewRepresentable {
@@ -415,6 +417,7 @@ private struct TagChipInteractionOverlay: NSViewRepresentable {
     let onDelete: () -> Void
     let onDragChanged: (CGFloat, Bool) -> Void
     let onDragEnded: () -> Void
+    let onDragCancelled: () -> Void
 
     func makeNSView(context: Context) -> TagChipInteractionNSView {
         let view = TagChipInteractionNSView()
@@ -438,6 +441,7 @@ private struct TagChipInteractionOverlay: NSViewRepresentable {
         view.onDelete = onDelete
         view.onDragChanged = onDragChanged
         view.onDragEnded = onDragEnded
+        view.onDragCancelled = onDragCancelled
     }
 }
 
@@ -541,12 +545,10 @@ private final class TagColorSwatchButton: NSControl {
     }
 }
 
-public final class TagChipInteractionNSView: NSView {
+public final class TagChipInteractionNSView: NSView, NSGestureRecognizerDelegate {
     public var selectedColor: Int64 = 0
     public var renameTitle: String = "Rename"
     public var deleteTitle: String = "Delete"
-    public var longPressTimeout: TimeInterval = 0.2
-    public var doubleClickTimeout: TimeInterval = 0.3
     public var onTap: () -> Void = {}
     public var onDoubleTap: () -> Void = {}
     public var onHoverChanged: (Bool) -> Void = { _ in }
@@ -555,16 +557,53 @@ public final class TagChipInteractionNSView: NSView {
     public var onDelete: () -> Void = {}
     public var onDragChanged: (CGFloat, Bool) -> Void = { _, _ in }
     public var onDragEnded: () -> Void = {}
+    public var onDragCancelled: () -> Void = {}
 
+    public var minimumPressDuration: TimeInterval {
+        get { longPressRecognizer.minimumPressDuration }
+        set { longPressRecognizer.minimumPressDuration = newValue }
+    }
+
+    private let singleClickRecognizer = NSClickGestureRecognizer()
+    private let doubleClickRecognizer = NSClickGestureRecognizer()
+    private let longPressRecognizer = NSPressGestureRecognizer()
     private var trackingAreaRef: NSTrackingArea?
-    private var isMouseDown = false
-    private var didStartDrag = false
-    private var mouseDownWindowPoint: NSPoint = .zero
-    private var lastWindowPoint: NSPoint = .zero
-    private var longPressWorkItem: DispatchWorkItem?
-    private var pendingSingleClickWorkItem: DispatchWorkItem?
-    private var firstClickDownTimestamp: TimeInterval?
-    private var pendingDoubleTap = false
+    private var lastPressWindowX: CGFloat?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureGestureRecognizers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureGestureRecognizers() {
+        singleClickRecognizer.target = self
+        singleClickRecognizer.action = #selector(handleSingleClick(_:))
+        singleClickRecognizer.numberOfClicksRequired = 1
+        singleClickRecognizer.buttonMask = 0x1
+        singleClickRecognizer.delegate = self
+
+        doubleClickRecognizer.target = self
+        doubleClickRecognizer.action = #selector(handleDoubleClick(_:))
+        doubleClickRecognizer.numberOfClicksRequired = 2
+        doubleClickRecognizer.buttonMask = 0x1
+        doubleClickRecognizer.delegate = self
+
+        longPressRecognizer.target = self
+        longPressRecognizer.action = #selector(handleLongPress(_:))
+        longPressRecognizer.minimumPressDuration = 0.2
+        longPressRecognizer.allowableMovement = .greatestFiniteMagnitude
+        longPressRecognizer.buttonMask = 0x1
+        longPressRecognizer.delegate = self
+
+        addGestureRecognizer(singleClickRecognizer)
+        addGestureRecognizer(doubleClickRecognizer)
+        addGestureRecognizer(longPressRecognizer)
+    }
 
     public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
@@ -588,7 +627,10 @@ public final class TagChipInteractionNSView: NSView {
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
-            cancelAllPendingInteractions(endDragIfNeeded: true)
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragCancelled()
+            }
             onHoverChanged(false)
         }
     }
@@ -601,109 +643,66 @@ public final class TagChipInteractionNSView: NSView {
         onHoverChanged(false)
     }
 
-    public override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) {
-            cancelAllPendingInteractions(endDragIfNeeded: true)
-            super.mouseDown(with: event)
-            return
-        }
+    @objc private func handleSingleClick(_ recognizer: NSClickGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onTap()
+    }
 
-        isMouseDown = true
-        didStartDrag = false
-        mouseDownWindowPoint = event.locationInWindow
-        lastWindowPoint = event.locationInWindow
+    @objc private func handleDoubleClick(_ recognizer: NSClickGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onDoubleTap()
+    }
 
-        let isPairedDoubleClick: Bool = {
-            if pendingSingleClickWorkItem != nil {
-                return true
+    @objc private func handleLongPress(_ recognizer: NSPressGestureRecognizer) {
+        let locationX = recognizer.location(in: nil).x
+        switch recognizer.state {
+        case .began:
+            lastPressWindowX = locationX
+            onDragChanged(0, true)
+        case .changed:
+            let previousX = lastPressWindowX ?? locationX
+            lastPressWindowX = locationX
+            onDragChanged(locationX - previousX, false)
+        case .ended:
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragEnded()
             }
-            guard event.clickCount == 2, let firstDown = firstClickDownTimestamp else {
-                return false
+        case .cancelled, .failed:
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragCancelled()
             }
-            let maxInterval = max(doubleClickTimeout, NSEvent.doubleClickInterval)
-            return event.timestamp >= firstDown && event.timestamp - firstDown <= maxInterval
-        }()
-
-        if isPairedDoubleClick {
-            cancelLongPressTimer()
-            cancelPendingSingleClick()
-            firstClickDownTimestamp = nil
-            pendingDoubleTap = true
-            return
-        }
-
-        cancelLongPressTimer()
-        cancelPendingSingleClick()
-        pendingDoubleTap = false
-        firstClickDownTimestamp = event.timestamp
-
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.isMouseDown, !self.didStartDrag else { return }
-            self.longPressWorkItem = nil
-            self.cancelPendingSingleClick()
-            self.firstClickDownTimestamp = nil
-            self.pendingDoubleTap = false
-            self.didStartDrag = true
-            let initialDriftX = self.lastWindowPoint.x - self.mouseDownWindowPoint.x
-            self.onDragChanged(initialDriftX, true)
-        }
-        longPressWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + longPressTimeout, execute: work)
-    }
-
-    public override func mouseDragged(with event: NSEvent) {
-        guard isMouseDown else { return }
-        let currentPoint = event.locationInWindow
-        let deltaX = currentPoint.x - lastWindowPoint.x
-        lastWindowPoint = currentPoint
-        if didStartDrag {
-            onDragChanged(deltaX, false)
+        default:
+            break
         }
     }
 
-    public override func mouseUp(with event: NSEvent) {
-        guard isMouseDown else { return }
-        isMouseDown = false
-        cancelLongPressTimer()
+    // MARK: - NSGestureRecognizerDelegate
 
-        if didStartDrag {
-            didStartDrag = false
-            onDragEnded()
-            return
-        }
-
-        let localPoint = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(localPoint) else {
-            pendingDoubleTap = false
-            firstClickDownTimestamp = nil
-            return
-        }
-
-        if pendingDoubleTap {
-            pendingDoubleTap = false
-            firstClickDownTimestamp = nil
-            onDoubleTap()
-            return
-        }
-
-        cancelPendingSingleClick()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.pendingSingleClickWorkItem = nil
-            self.firstClickDownTimestamp = nil
-            self.onTap()
-        }
-        pendingSingleClickWorkItem = work
-        if doubleClickTimeout <= 0 {
-            work.perform()
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + doubleClickTimeout, execute: work)
-        }
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldAttemptToRecognizeWith event: NSEvent
+    ) -> Bool {
+        // Leave Control-click to AppKit's native context menu (`menu(for:)`).
+        !event.modifierFlags.contains(.control)
     }
 
-    public override func rightMouseDown(with event: NSEvent) {
-        cancelAllPendingInteractions(endDragIfNeeded: true)
-        super.rightMouseDown(with: event)
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: NSGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer
+    ) -> Bool {
+        // Only single-click defers to double-click. Keeping `longPressRecognizer` out of the
+        // failure-dependency graph allows a second press within the double-click window to begin
+        // a long-press drag independently while cancelling double-click via mutual exclusion.
+        gestureRecognizer === singleClickRecognizer && otherGestureRecognizer === doubleClickRecognizer
     }
 
     public override func menu(for event: NSEvent) -> NSMenu? {
@@ -739,30 +738,6 @@ public final class TagChipInteractionNSView: NSView {
         menu.addItem(deleteItem)
 
         return menu
-    }
-
-    private func cancelLongPressTimer() {
-        longPressWorkItem?.cancel()
-        longPressWorkItem = nil
-    }
-
-    private func cancelPendingSingleClick() {
-        pendingSingleClickWorkItem?.cancel()
-        pendingSingleClickWorkItem = nil
-    }
-
-    private func cancelAllPendingInteractions(endDragIfNeeded: Bool) {
-        cancelLongPressTimer()
-        cancelPendingSingleClick()
-        isMouseDown = false
-        pendingDoubleTap = false
-        firstClickDownTimestamp = nil
-        if endDragIfNeeded, didStartDrag {
-            didStartDrag = false
-            onDragEnded()
-        } else {
-            didStartDrag = false
-        }
     }
 
     private func makeColorPaletteView(menu: NSMenu, target: TagContextMenuTarget) -> NSView {
@@ -1227,6 +1202,9 @@ public struct HistoryPanelView: View {
                                         if let newOrder = tagDragState.finalizeDrag(persisted: store.tags) {
                                             store.reorderTags(orderedIds: newOrder)
                                         }
+                                    },
+                                    onDragCancelled: {
+                                        tagDragState.cancelDrag(persisted: store.tags)
                                     }
                                 )
                             }
