@@ -105,6 +105,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.store.updateUIFontURI(next.font)
             self?.mainWindowController.refreshDockPolicy()
         }
+        self.devicesStore.onRequestShowMainWindow = { [weak self] in
+            self?.panelController.hidePanel(restoreFocus: false)
+            self?.mainWindowController.show()
+        }
         self.panelController.onOpenSettings = { [weak self] in
             self?.mainWindowController.show(route: .settings)
         }

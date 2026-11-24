@@ -85,6 +85,11 @@ public struct MainWindowView: View {
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
+
+            TokenPopupOverlay(
+                localeStore: localeStore,
+                devicesStore: devicesStore
+            )
         }
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.crossPasteTheme, activeTheme)
@@ -354,10 +359,10 @@ public struct MainWindowView: View {
                 appInstanceId: appInstanceId
             )
         case .pairingCode:
-            PlaceholderRouteView(
-                icon: .vpnKey,
-                title: localeStore.t("pairing_code"),
-                subtitle: "Pairing v3 PIN display and entry UI will arrive in the next milestone."
+            PairingCodePageView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: devicesStore
             )
         case .extension:
             PlaceholderRouteView(

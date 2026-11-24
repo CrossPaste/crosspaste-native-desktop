@@ -1262,6 +1262,9 @@ pub struct DevicesSnapshot {
     pub searching_nearby: bool,
     pub unverified_device: Option<PairedDeviceViewModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
+    pub acceptance_open_until: i64,
+    pub acceptance_locked: bool,
+    pub show_pairing_code_seq: u64,
 }
 
 impl From<ui::DevicesSnapshot> for DevicesSnapshot {
@@ -1276,6 +1279,9 @@ impl From<ui::DevicesSnapshot> for DevicesSnapshot {
             searching_nearby: s.searching_nearby,
             unverified_device: s.unverified_device.map(Into::into),
             pairing_sessions: s.pairing_sessions.into_iter().map(Into::into).collect(),
+            acceptance_open_until: s.acceptance_open_until,
+            acceptance_locked: s.acceptance_locked,
+            show_pairing_code_seq: s.show_pairing_code_seq,
         }
     }
 }
@@ -1608,8 +1614,24 @@ impl AppHost {
         Ok(self.inner.pairing_v3_cancel(&session_id)?)
     }
 
+    pub fn pairing_v3_reject(&self, session_id: String) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.pairing_v3_reject(&session_id)?)
+    }
+
     pub fn pairing_v3_dismiss(&self, session_id: String) -> Result<bool, CrossPasteError> {
         Ok(self.inner.pairing_v3_dismiss(&session_id)?)
+    }
+
+    pub fn pairing_v3_open_acceptance_window(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pairing_v3_open_acceptance_window()?)
+    }
+
+    pub fn pairing_v3_renew_acceptance_window(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pairing_v3_renew_acceptance_window()?)
+    }
+
+    pub fn pairing_v3_close_acceptance_window(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pairing_v3_close_acceptance_window()?)
     }
 
     pub fn is_running(&self) -> bool {
