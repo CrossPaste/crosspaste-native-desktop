@@ -6012,4 +6012,63 @@ final class CrossPasteTests: XCTestCase {
 
         store.detach()
     }
+
+    @MainActor
+    func testMiniaturizingAndDeminiaturizingMainWindowPausesAndResumesPairingQr() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.qrEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true && host.qrEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop"])
+
+        // Deminiaturizing while still on `.pairingCode` resumes QR rotation.
+        mainWindow?.deminiaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == false && host.qrEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start"])
+
+        // Switching away while minimized must NOT resume QR rotation on deminiaturize.
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true && host.qrEvents.count >= 4 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start", "stop"])
+
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.deminiaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == false { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start", "stop"])
+    }
 }

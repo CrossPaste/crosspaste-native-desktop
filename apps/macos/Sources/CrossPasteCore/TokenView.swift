@@ -538,6 +538,7 @@ public struct PairingCodePageView: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var devicesStore: DevicesStore
     public var isWindowVisible: Bool
+    public var isWindowMiniaturized: Bool
     public var allowLocalPairingAcceptance: Bool
 
     @Environment(\.crossPasteTheme) private var theme
@@ -550,12 +551,14 @@ public struct PairingCodePageView: View {
         settingsStore: SettingsStore,
         devicesStore: DevicesStore,
         isWindowVisible: Bool = true,
+        isWindowMiniaturized: Bool = false,
         allowLocalPairingAcceptance: Bool = true
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
         self.devicesStore = devicesStore
         self.isWindowVisible = isWindowVisible
+        self.isWindowMiniaturized = isWindowMiniaturized
         self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
     }
 
@@ -564,7 +567,7 @@ public struct PairingCodePageView: View {
     }
 
     private var shouldActivatePairingQr: Bool {
-        isWindowVisible
+        isWindowVisible && !isWindowMiniaturized
     }
 
     private func refreshRenderedQrImage(for payload: String?) {

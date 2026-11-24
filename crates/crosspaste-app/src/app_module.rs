@@ -38,6 +38,7 @@ use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
+use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::plugin::process_plugin::process_plugins;
@@ -333,8 +334,10 @@ impl AppModule {
         let qr_token_service = Arc::new(QrTokenService::new(
             network_interface_service.clone(),
             sync_info_factory.clone(),
-            clock,
+            clock.clone(),
         ));
+        let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(clock));
+        let version_coordinator = Arc::new(PairingVersionCoordinator::new());
 
         // Network module: server
         let pull_routing = Arc::new(
@@ -380,6 +383,8 @@ impl AppModule {
             acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
             show_pairing_code_tx: Some(show_pairing_code_tx),
             qr_token_service: Some(qr_token_service.clone()),
+            qr_rate_limiter: Some(qr_rate_limiter),
+            version_coordinator: Some(version_coordinator),
             pairing_v3_service: Some(pairing_protocol_v3_service.clone()),
             nearby_devices: discovery.as_ref().map(|d| d.nearby_devices()),
         });

@@ -16,6 +16,7 @@ public struct MainWindowView: View {
 
     public let alwaysOnTop: Bool
     public let isWindowVisible: Bool
+    public let isWindowMiniaturized: Bool
     public let allowLocalPairingAcceptance: Bool
     public let onUserNavigation: () -> Void
     public let onToggleAlwaysOnTop: () -> Void
@@ -47,6 +48,7 @@ public struct MainWindowView: View {
         router: MainWindowRouter,
         alwaysOnTop: Bool,
         isWindowVisible: Bool = true,
+        isWindowMiniaturized: Bool = false,
         allowLocalPairingAcceptance: Bool = true,
         onUserNavigation: @escaping () -> Void = {},
         onToggleAlwaysOnTop: @escaping () -> Void,
@@ -61,6 +63,7 @@ public struct MainWindowView: View {
         self.router = router
         self.alwaysOnTop = alwaysOnTop
         self.isWindowVisible = isWindowVisible
+        self.isWindowMiniaturized = isWindowMiniaturized
         self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
         self.onUserNavigation = onUserNavigation
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
@@ -379,6 +382,7 @@ public struct MainWindowView: View {
                 settingsStore: settingsStore,
                 devicesStore: devicesStore,
                 isWindowVisible: isWindowVisible,
+                isWindowMiniaturized: isWindowMiniaturized,
                 allowLocalPairingAcceptance: allowLocalPairingAcceptance
             )
         case .extension:

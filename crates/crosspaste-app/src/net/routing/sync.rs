@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{HeaderMap, HeaderValue, header};
+use axum::http::{Extensions, HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use crosspaste_core::app_info::AppInfo;
@@ -41,6 +41,8 @@ use crate::pairing::acceptance_window::{
 };
 use crate::pairing::protocol_service::PairingProtocolV3Service;
 use crate::pairing::qr_token_service::QrTokenService;
+use crate::pairing::rate_limiter::{PairingAttemptSource, PairingRateLimiter};
+use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::secure::SecureStore;
 use crate::sync::sync_manager::SyncManager;
 
@@ -64,6 +66,10 @@ pub struct SyncRouting {
     pub show_pairing_code_tx: Option<tokio::sync::watch::Sender<u64>>,
     /// Active QR bearer token verifier backing `/sync/trust` while the Pairing Code page is shown.
     pub qr_token_service: Option<Arc<QrTokenService>>,
+    /// Independent sliding-window rate limiter for `/sync/trust` (separate from Pairing v3 quota).
+    pub qr_rate_limiter: Option<Arc<PairingRateLimiter>>,
+    /// Per-peer lock shared with `/sync/pairing/v3/intent` (Kotlin `PairingVersionCoordinator`).
+    pub version_coordinator: Option<Arc<PairingVersionCoordinator>>,
     /// Pairing v3 service used to reject `/sync/trust` while a v3 session is active for the peer.
     pub pairing_v3_service: Option<Arc<PairingProtocolV3Service>>,
     /// Live nearby mDNS snapshot used to register a peer's `SyncInfo` immediately after QR trust.
@@ -356,13 +362,36 @@ async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Respo
 async fn trust(
     State(routing): Routing,
     AppInstanceId(app_instance_id): AppInstanceId,
+    extensions: Extensions,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(limiter) = &routing.qr_rate_limiter {
+        let remote_address = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| peer.0.ip().to_string());
+        let source = PairingAttemptSource {
+            peer_key_fingerprint: None,
+            peer_app_instance_id: Some(app_instance_id.clone()),
+            remote_address,
+        };
+        if !limiter.try_acquire(&source) {
+            tracing::warn!("QR trust rate-limited for {app_instance_id}");
+            return fail_response(StandardErrorCode::PAIRING_RATE_LIMITED);
+        }
+    }
+
     let Some(trust_request) = receive_json::<TrustRequest>(&headers, &body) else {
         tracing::error!("Trust request body decode failed for {app_instance_id}");
         return fail_response(StandardErrorCode::TRUST_FAIL);
     };
+
+    // Serialize protocol selection per peer with `/sync/pairing/v3/intent` (Kotlin `withPeerLock`).
+    let _peer_guard = match &routing.version_coordinator {
+        Some(coordinator) => Some(coordinator.lock_peer(&app_instance_id).await),
+        None => None,
+    };
+
     if routing
         .pairing_v3_service
         .as_ref()
@@ -601,6 +630,8 @@ pub(crate) mod test_support {
             acceptance_window,
             show_pairing_code_tx: None,
             qr_token_service: None,
+            qr_rate_limiter: None,
+            version_coordinator: None,
             pairing_v3_service: None,
             nearby_devices: None,
         });
@@ -1224,6 +1255,8 @@ mod tests {
             acceptance_window: fixture.routing.acceptance_window.clone(),
             show_pairing_code_tx: None,
             qr_token_service: Some(qr_service.clone()),
+            qr_rate_limiter: None,
+            version_coordinator: None,
             pairing_v3_service: None,
             nearby_devices: None,
         });
@@ -1314,6 +1347,215 @@ mod tests {
             &resp.signature
         ));
         assert!(secure_store.exist_crypt_public_key("peer-id").unwrap());
+
+        qr_service.stop();
+    }
+
+    #[tokio::test]
+    async fn qr_trust_enforces_per_source_and_global_rate_limit_before_verification() {
+        let secure_store = Arc::new(SecureStore::in_memory());
+        let fixture = test_support::fixture("local-id", secure_store.clone());
+        let limiter = Arc::new(PairingRateLimiter::new(
+            2,
+            3,
+            60_000,
+            crate::pairing::system_clock(),
+        ));
+        let routing = Arc::new(SyncRouting {
+            app_info: fixture.routing.app_info.clone(),
+            network_interface_service: fixture.routing.network_interface_service.clone(),
+            secure_store: fixture.routing.secure_store.clone(),
+            sync_info_factory: fixture.routing.sync_info_factory.clone(),
+            sync_manager: fixture.routing.sync_manager.clone(),
+            control_challenge_store: ControlChallengeStore::default(),
+            enable_remote_show_pairing_code: true,
+            config_manager: None,
+            acceptance_window: fixture.routing.acceptance_window.clone(),
+            show_pairing_code_tx: None,
+            qr_token_service: None,
+            qr_rate_limiter: Some(limiter),
+            version_coordinator: None,
+            pairing_v3_service: None,
+            nearby_devices: None,
+        });
+
+        let make_req = |peer_id: &str, ip: [u8; 4]| {
+            let mut req = axum::http::Request::post("/sync/trust")
+                .header(HEADER_APP_INSTANCE_ID, peer_id)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((ip, 40000))));
+            req
+        };
+
+        // First two malformed attempts from peer-a / 192.168.1.10 consume its per-key quota
+        // and fail at body decode (TRUST_FAIL).
+        for _ in 0..2 {
+            let resp = sync_routing(routing.clone())
+                .oneshot(make_req("peer-a", [192, 168, 1, 10]))
+                .await
+                .unwrap();
+            assert_eq!(error_code(resp).await, StandardErrorCode::TRUST_FAIL.code());
+        }
+
+        // 3rd attempt from the same IP (even rotating peer ID) is rate-limited before decode/verify.
+        let per_ip_limited = sync_routing(routing.clone())
+            .oneshot(make_req("peer-b", [192, 168, 1, 10]))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(per_ip_limited).await,
+            StandardErrorCode::PAIRING_RATE_LIMITED.code()
+        );
+
+        // 3rd global attempt from a different IP + peer consumes the final global slot.
+        let third_global = sync_routing(routing.clone())
+            .oneshot(make_req("peer-c", [192, 168, 1, 11]))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(third_global).await,
+            StandardErrorCode::TRUST_FAIL.code()
+        );
+
+        // 4th global attempt from yet another IP + peer hits the global cap.
+        let global_limited = sync_routing(routing.clone())
+            .oneshot(make_req("peer-d", [192, 168, 1, 12]))
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(global_limited).await,
+            StandardErrorCode::PAIRING_RATE_LIMITED.code()
+        );
+    }
+
+    #[tokio::test]
+    async fn qr_trust_and_v3_intent_serialize_through_shared_version_coordinator() {
+        use crosspaste_core::dto::secure::PairingRequest;
+        use crosspaste_core::net::qr_code;
+        use crosspaste_crypto::pairing::{PairingV3InitiatorEngine, Spake2PakeProvider};
+        use crosspaste_crypto::signature::sign_pairing_request;
+
+        use crate::net::client_api::pairing_v3::PairingV3ClientApi;
+        use crate::net::paste_client::PasteClient;
+        use crate::net::routing::pairing_v3::pairing_v3_routing;
+        use crate::pairing::test_support::{Options, service as v3_service};
+
+        const LOCAL_ID: &str = "local-coord";
+        const PEER_ID: &str = "peer-coord";
+
+        let transport = Arc::new(PairingV3ClientApi::new(Arc::new(PasteClient::new(
+            LOCAL_ID.into(),
+            Arc::new(SecureStore::in_memory()),
+        ))));
+        let (pairing_v3, secure_io, key_pair) = v3_service(LOCAL_ID, Options::default(), transport);
+        let secure_store = Arc::new(SecureStore::new(key_pair, secure_io));
+        let fixture = test_support::fixture(LOCAL_ID, secure_store.clone());
+        fixture.port.send_replace(13129);
+
+        let qr_service = Arc::new(QrTokenService::new(
+            fixture.routing.network_interface_service.clone(),
+            fixture.routing.sync_info_factory.clone(),
+            crate::pairing::system_clock(),
+        ));
+        let mut qr_rx = qr_service.subscribe();
+        qr_service.start(&tokio::runtime::Handle::current());
+        let state = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let current = qr_rx.borrow_and_update().clone();
+                if current.payload.is_some() {
+                    return current;
+                }
+                qr_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("QR payload emitted");
+        let (_, live_token) = qr_code::decode(state.payload.as_deref().unwrap()).unwrap();
+
+        let coordinator = Arc::new(PairingVersionCoordinator::new());
+        let routing = Arc::new(SyncRouting {
+            app_info: fixture.routing.app_info.clone(),
+            network_interface_service: fixture.routing.network_interface_service.clone(),
+            secure_store: fixture.routing.secure_store.clone(),
+            sync_info_factory: fixture.routing.sync_info_factory.clone(),
+            sync_manager: fixture.routing.sync_manager.clone(),
+            control_challenge_store: ControlChallengeStore::default(),
+            enable_remote_show_pairing_code: true,
+            config_manager: None,
+            acceptance_window: pairing_v3.acceptance_window().clone(),
+            show_pairing_code_tx: None,
+            qr_token_service: Some(qr_service.clone()),
+            qr_rate_limiter: None,
+            version_coordinator: Some(coordinator.clone()),
+            pairing_v3_service: Some(pairing_v3.clone()),
+            nearby_devices: None,
+        });
+        let router = sync_routing(routing)
+            .merge(pairing_v3_routing(pairing_v3.clone(), coordinator.clone()));
+
+        let peer_keys = Arc::new(SecureKeyPair::generate());
+        let mut initiator = PairingV3InitiatorEngine::new(
+            PEER_ID.into(),
+            peer_keys.clone(),
+            Arc::new(Spake2PakeProvider::new()),
+        );
+        let intent = initiator.create_intent(LOCAL_ID, "Phone").unwrap();
+        let intent_body = serde_json::to_vec(&intent).unwrap();
+
+        let pairing_request = PairingRequest {
+            sign_public_key: peer_keys.sign_public_key_bytes(),
+            crypt_public_key: peer_keys.crypt_public_key_bytes(),
+            token: live_token,
+            timestamp: crosspaste_core::time::now_epoch_millis(),
+        };
+        let signature = sign_pairing_request(&peer_keys.sign.secret, &pairing_request);
+        let trust_body = serde_json::to_vec(&TrustRequest {
+            pairing_request,
+            signature,
+        })
+        .unwrap();
+
+        let mut intent_req = axum::http::Request::post("/sync/pairing/v3/intent")
+            .header(HEADER_APP_INSTANCE_ID, PEER_ID)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(intent_body))
+            .unwrap();
+        intent_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40001))));
+
+        let mut trust_req = axum::http::Request::post("/sync/trust")
+            .header(HEADER_APP_INSTANCE_ID, PEER_ID)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(trust_body))
+            .unwrap();
+        trust_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40002))));
+
+        // Hold the peer lock briefly, dispatch v3 intent first and QR trust second, then release:
+        // FIFO serialization guarantees v3 intent creates the active session before QR trust checks
+        // `has_active_session`, so QR trust is refused and never writes a key while v3 is open.
+        let held = coordinator.lock_peer(PEER_ID).await;
+        let router_v3 = router.clone();
+        let v3_task = tokio::spawn(async move { router_v3.oneshot(intent_req).await.unwrap() });
+        tokio::task::yield_now().await;
+        let qr_task = tokio::spawn(async move { router.oneshot(trust_req).await.unwrap() });
+        tokio::task::yield_now().await;
+        drop(held);
+
+        let v3_resp = v3_task.await.unwrap();
+        let qr_resp = qr_task.await.unwrap();
+        assert_eq!(v3_resp.status(), 200);
+        assert_eq!(
+            error_code(qr_resp).await,
+            StandardErrorCode::PAIRING_VERSION_UNSUPPORTED.code()
+        );
+        assert!(pairing_v3.has_active_session(PEER_ID));
+        assert!(!secure_store.exist_crypt_public_key(PEER_ID).unwrap());
 
         qr_service.stop();
     }

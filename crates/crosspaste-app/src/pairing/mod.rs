@@ -12,6 +12,7 @@ pub mod session_state;
 pub mod session_store;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod version_coordinator;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

@@ -1,10 +1,7 @@
 //! Port of Kotlin `PairingV3Routing`: the `/sync/pairing/v3/...` endpoints. A thin transport
 //! layer: every protocol and cryptographic decision lives in `PairingProtocolV3Service`; the
-//! routes decode the DTOs, extract the caller identity, and map refusals to `FailResponse`.
-//!
-//! Not ported yet: the v2 pieces (`PairingVersionCoordinator.withPeerLock` around the intent
-//! and the release of a pending v2 key exchange), which come with the v2 fallback, and the
-//! commit's `trustSyncInfo` (registering the peer for sync), which comes with sync.
+//! routes decode the DTOs, extract the caller identity, serialize protocol selection per peer
+//! via [`PairingVersionCoordinator`], and map refusals to `FailResponse`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -25,21 +22,34 @@ use crate::net::response::{
 };
 use crate::pairing::error_mapping::to_standard_error_code;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
+use crate::pairing::version_coordinator::PairingVersionCoordinator;
 
-type Service = State<Arc<PairingProtocolV3Service>>;
+#[derive(Clone)]
+struct RoutingState {
+    service: Arc<PairingProtocolV3Service>,
+    version_coordinator: Arc<PairingVersionCoordinator>,
+}
+
 type Peer = ConnectInfo<SocketAddr>;
 
-pub fn pairing_v3_routing(service: Arc<PairingProtocolV3Service>) -> Router {
+pub fn pairing_v3_routing(
+    service: Arc<PairingProtocolV3Service>,
+    version_coordinator: Arc<PairingVersionCoordinator>,
+) -> Router {
+    let state = RoutingState {
+        service,
+        version_coordinator,
+    };
     Router::new()
         .route("/sync/pairing/v3/intent", post(intent))
         .route("/sync/pairing/v3/proof", post(proof))
         .route("/sync/pairing/v3/commit", post(commit))
         .route("/sync/pairing/v3/cancel", post(cancel))
-        .with_state(service)
+        .with_state(state)
 }
 
 async fn intent(
-    State(service): Service,
+    State(state): State<RoutingState>,
     ConnectInfo(peer): Peer,
     AppInstanceId(caller): AppInstanceId,
     headers: HeaderMap,
@@ -50,15 +60,17 @@ async fn intent(
     };
     // The IP only: Kotlin uses `origin.remoteAddress`, never a reverse lookup.
     let remote_address = peer.ip().to_string();
+    let _peer_guard = state.version_coordinator.lock_peer(&caller).await;
     respond(
-        service
+        state
+            .service
             .handle_intent(&intent, &caller, Some(&remote_address))
             .await,
     )
 }
 
 async fn proof(
-    State(service): Service,
+    State(state): State<RoutingState>,
     ConnectInfo(peer): Peer,
     AppInstanceId(caller): AppInstanceId,
     headers: HeaderMap,
@@ -69,14 +81,15 @@ async fn proof(
     };
     let remote_address = peer.ip().to_string();
     respond(
-        service
+        state
+            .service
             .handle_proof(&proof, &caller, Some(&remote_address))
             .await,
     )
 }
 
 async fn commit(
-    State(service): Service,
+    State(state): State<RoutingState>,
     AppInstanceId(caller): AppInstanceId,
     headers: HeaderMap,
     body: Bytes,
@@ -84,7 +97,7 @@ async fn commit(
     let Some(commit) = receive_json::<PairingCommitV3>(&headers, &body) else {
         return refused(PairingV3ErrorCode::PairingProofInvalid);
     };
-    let result = service.handle_commit(&commit, &caller).await;
+    let result = state.service.handle_commit(&commit, &caller).await;
     if result.is_ok() {
         tracing::info!("pairing v3 commit accepted, trusting {caller}");
     }
@@ -92,7 +105,7 @@ async fn commit(
 }
 
 async fn cancel(
-    State(service): Service,
+    State(state): State<RoutingState>,
     AppInstanceId(caller): AppInstanceId,
     headers: HeaderMap,
     body: Bytes,
@@ -100,7 +113,7 @@ async fn cancel(
     let Some(cancel) = receive_json::<PairingCancelV3>(&headers, &body) else {
         return refused(PairingV3ErrorCode::PairingSessionNotFound);
     };
-    match service.handle_cancel(&cancel, &caller).await {
+    match state.service.handle_cancel(&cancel, &caller).await {
         Ok(()) => success_response(),
         Err(code) => refused(code),
     }
