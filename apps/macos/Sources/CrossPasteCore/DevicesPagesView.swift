@@ -1976,32 +1976,43 @@ struct PairingV3TrustDeviceSheet: View {
             .background(theme.surfaceContainerHigh)
             .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.small2X, style: .continuous))
 
-            // 6-digit PIN input boxes
+            // 6-digit PIN input boxes (1:1 port of Kotlin `TokenInputRow.kt`: 36×48 pt, 12 pt radius, SpaceBetween)
             if !isTerminal {
-                HStack(spacing: CrossPasteUISize.tiny) {
+                HStack(spacing: 0) {
                     ForEach(0..<6, id: \.self) { index in
                         let char = index < pinInput.count
                             ? String(pinInput[pinInput.index(pinInput.startIndex, offsetBy: index)])
                             : ""
                         let isActive = pinFieldFocused && index == min(pinInput.count, 5) && !inputLocked
+                        let boxShape = RoundedRectangle(
+                            cornerRadius: TokenViewMetrics.digitBoxCornerRadius,
+                            style: .continuous
+                        )
                         Text(char)
-                            .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.onSurface)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 46)
-                            .background(theme.surfaceContainer)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(
-                                        uiError != nil
-                                            ? theme.error
-                                            : (isActive ? theme.primary : theme.outlineVariant),
-                                        lineWidth: isActive || uiError != nil ? 2 : 1
-                                    )
+                            .font(.system(size: 28, weight: .regular, design: .monospaced))
+                            .foregroundStyle(uiError != nil ? theme.error : theme.primary)
+                            .frame(
+                                width: TokenViewMetrics.digitBoxWidth,
+                                height: TokenViewMetrics.digitBoxHeight
                             )
+                            .background(theme.surfaceContainerHighest)
+                            .clipShape(boxShape)
+                            .overlay(
+                                boxShape.stroke(
+                                    uiError != nil
+                                        ? theme.error
+                                        : (isActive ? theme.primary : theme.outlineVariant),
+                                    lineWidth: isActive || uiError != nil
+                                        ? CrossPasteUISize.tiny4X
+                                        : CrossPasteUISize.tiny5X
+                                )
+                            )
+                        if index < 5 {
+                            Spacer(minLength: 0)
+                        }
                     }
                 }
+                .opacity(inputLocked ? 0.5 : 1.0)
                 .background(alignment: .topLeading) {
                     TextField("", text: $pinInput)
                         .textFieldStyle(.plain)
