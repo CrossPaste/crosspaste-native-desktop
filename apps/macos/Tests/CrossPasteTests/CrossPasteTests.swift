@@ -100,6 +100,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     private var _rejectedPairingSessions: [String] = []
     private var _dismissedPairingSessions: [String] = []
     private var _acceptanceWindowEvents: [String] = []
+    private var _qrEvents: [String] = []
     private var _onCloseAcceptanceWindow: (@Sendable () -> Void)?
     var ignoredVerifyPeers: [String] = []
     var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
@@ -120,6 +121,12 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _acceptanceWindowEvents
+    }
+
+    var qrEvents: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _qrEvents
     }
 
     var onCloseAcceptanceWindow: (@Sendable () -> Void)? {
@@ -479,6 +486,16 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         hook?()
         lock.lock()
         _acceptanceWindowEvents.append("close")
+        lock.unlock()
+    }
+    func pairingQrStart() throws {
+        lock.lock()
+        _qrEvents.append("start")
+        lock.unlock()
+    }
+    func pairingQrStop() throws {
+        lock.lock()
+        _qrEvents.append("stop")
         lock.unlock()
     }
 
@@ -5128,7 +5145,9 @@ final class CrossPasteTests: XCTestCase {
         pairingSessions: [PairingSessionViewModel] = [],
         acceptanceOpenUntil: Int64 = 0,
         acceptanceLocked: Bool = false,
-        showPairingCodeSeq: UInt64 = 0
+        showPairingCodeSeq: UInt64 = 0,
+        qrCodePayload: String? = nil,
+        qrCodeExpiresAt: Int64 = 0
     ) -> DevicesSnapshot {
         let base = DevicesStore.defaultSnapshot()
         return DevicesSnapshot(
@@ -5143,7 +5162,9 @@ final class CrossPasteTests: XCTestCase {
             pairingSessions: pairingSessions,
             acceptanceOpenUntil: acceptanceOpenUntil,
             acceptanceLocked: acceptanceLocked,
-            showPairingCodeSeq: showPairingCodeSeq
+            showPairingCodeSeq: showPairingCodeSeq,
+            qrCodePayload: qrCodePayload,
+            qrCodeExpiresAt: qrCodeExpiresAt
         )
     }
 
@@ -5889,5 +5910,165 @@ final class CrossPasteTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
         XCTAssertTrue(tapped.withLock { $0 }, "Click below two visible token cards must reach underlying controls")
+    }
+
+    func testPairingCodeMetricsAndQRCodeRendererMatchKotlin() {
+        // Kotlin: `(maxWidth * 0.65f).coerceIn(120.dp, 320.dp)`
+        XCTAssertEqual(PairingCodeMetrics.qrDisplaySize(forAvailableWidth: 100), 120, accuracy: 0.001)
+        XCTAssertEqual(PairingCodeMetrics.qrDisplaySize(forAvailableWidth: 408), 265.2, accuracy: 0.001)
+        XCTAssertEqual(PairingCodeMetrics.qrDisplaySize(forAvailableWidth: 600), 320, accuracy: 0.001)
+
+        // Countdown helper
+        XCTAssertEqual(PairingCodeMetrics.qrSecondsRemaining(expiresAt: 0, nowEpochMillis: 10_000), 30)
+        XCTAssertEqual(PairingCodeMetrics.qrSecondsRemaining(expiresAt: 32_000, nowEpochMillis: 10_000), 22)
+        XCTAssertEqual(PairingCodeMetrics.qrSecondsRemaining(expiresAt: 10_100, nowEpochMillis: 10_000), 1)
+        XCTAssertEqual(PairingCodeMetrics.qrSecondsRemaining(expiresAt: 9_000, nowEpochMillis: 10_000), 0)
+        XCTAssertEqual(PairingCodeMetrics.qrSecondsRemaining(expiresAt: 90_000, nowEpochMillis: 10_000), 30)
+
+        // QR Renderer
+        XCTAssertNil(PairingQRCodeRenderer.render(payload: ""))
+        guard let image = PairingQRCodeRenderer.render(payload: "CrossPaste-QR-Test-Payload-123456"),
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        else {
+            XCTFail("Expected rendered 512x512 QR code CGImage")
+            return
+        }
+        XCTAssertEqual(cgImage.width, PairingCodeMetrics.qrBitmapSize)
+        XCTAssertEqual(cgImage.height, PairingCodeMetrics.qrBitmapSize)
+
+        // Verify corner quiet zone is pure white and interior contains dark QR modules.
+        let bitmap = NSBitmapImageRep(cgImage: cgImage)
+        let corner = bitmap.colorAt(x: 2, y: 2)?.usingColorSpace(.deviceRGB)
+        XCTAssertEqual(Double(corner?.redComponent ?? 0), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(corner?.greenComponent ?? 0), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(corner?.blueComponent ?? 0), 1.0, accuracy: 0.01)
+
+        var sawDarkPixel = false
+        for y in stride(from: 64, to: 448, by: 4) {
+            for x in stride(from: 64, to: 448, by: 4) {
+                if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                   c.redComponent < 0.1, c.greenComponent < 0.1, c.blueComponent < 0.1
+                {
+                    sawDarkPixel = true
+                    break
+                }
+            }
+            if sawDarkPixel { break }
+        }
+        XCTAssertTrue(sawDarkPixel, "Rendered QR bitmap must contain dark modules")
+    }
+
+    @MainActor
+    func testPairingCodePageStartsAndStopsQrRefreshAcrossVisibilityAndLateAttach() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let store = DevicesStore(
+            initialSnapshot: makeTestDevicesSnapshot(
+                revision: 1,
+                unverifiedDevice: nil,
+                qrCodePayload: "dGVzdC1xci1wYXlsb2Fk",
+                qrCodeExpiresAt: Int64((Date().timeIntervalSince1970 + 22) * 1000)
+            )
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 636),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let hostingView = NSHostingView(
+            rootView: PairingCodePageView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: store,
+                isWindowVisible: true,
+                allowLocalPairingAcceptance: true
+            )
+            .frame(width: 440, height: 636)
+        )
+        hostingView.frame = NSRect(x: 0, y: 0, width: 440, height: 636)
+        window.contentView = hostingView
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+
+        // Attach after page already appeared -> desired QR active state must be applied.
+        store.attach(host: host)
+        for _ in 0..<40 {
+            if host.qrEvents.contains("start") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start"])
+
+        window.orderOut(nil)
+        window.contentView = nil
+        for _ in 0..<40 {
+            if host.qrEvents.contains("stop") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop"])
+
+        store.detach()
+    }
+
+    @MainActor
+    func testMiniaturizingAndDeminiaturizingMainWindowPausesAndResumesPairingQr() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.qrEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true && host.qrEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop"])
+
+        // Deminiaturizing while still on `.pairingCode` resumes QR rotation.
+        mainWindow?.deminiaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == false && host.qrEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start"])
+
+        // Switching away while minimized must NOT resume QR rotation on deminiaturize.
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true && host.qrEvents.count >= 4 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start", "stop"])
+
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.deminiaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == false { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(host.qrEvents, ["start", "stop", "start", "stop"])
     }
 }

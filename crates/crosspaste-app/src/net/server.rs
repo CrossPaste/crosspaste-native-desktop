@@ -24,6 +24,7 @@ use crate::net::routing::sync::{SyncRouting, sync_routing};
 use crate::net::ws::{WsClientConnector, ws_routing};
 use crate::pairing::lock;
 use crate::pairing::protocol_service::PairingProtocolV3Service;
+use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::secure::SecureStore;
 
 /// How long `stop` waits for in-flight requests before dropping them (Ktor's default stop
@@ -40,9 +41,16 @@ pub fn server_module(
     paste: Arc<PasteRouting>,
     ws_connector: WsClientConnector,
 ) -> Router {
+    let version_coordinator = sync
+        .version_coordinator
+        .clone()
+        .unwrap_or_else(|| Arc::new(PairingVersionCoordinator::new()));
     Router::new()
         .merge(sync_routing(sync))
-        .merge(pairing_v3_routing(pairing_protocol_v3_service))
+        .merge(pairing_v3_routing(
+            pairing_protocol_v3_service,
+            version_coordinator,
+        ))
         .merge(pull_routing(pull))
         .merge(paste_routing(paste))
         .merge(ws_routing(ws_connector))

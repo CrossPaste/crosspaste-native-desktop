@@ -4,6 +4,7 @@
 pub mod acceptance_window;
 pub mod error_mapping;
 pub mod protocol_service;
+pub mod qr_token_service;
 pub mod rate_limiter;
 pub mod receipt_cache;
 pub mod session;
@@ -11,6 +12,7 @@ pub mod session_state;
 pub mod session_store;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub mod version_coordinator;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 

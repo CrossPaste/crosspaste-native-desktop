@@ -1222,6 +1222,11 @@ mod tests {
                     ),
                 ),
                 show_pairing_code_tx: None,
+                qr_token_service: None,
+                qr_rate_limiter: None,
+                version_coordinator: None,
+                pairing_v3_service: None,
+                nearby_devices: None,
             });
             let router = sync_routing(routing)
                 .route(
