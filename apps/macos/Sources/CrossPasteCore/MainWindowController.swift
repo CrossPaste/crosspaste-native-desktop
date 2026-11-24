@@ -242,6 +242,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         devicesStore.setLocalPairingAcceptanceActive(
             isWindowVisible && allowLocalPairingAcceptance && router.currentRoute == .pairingCode
         )
+        devicesStore.setPairingQrActive(isWindowVisible && router.currentRoute == .pairingCode)
     }
 
     public func hide() {
@@ -251,6 +252,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         isWindowVisible = false
         allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
+        devicesStore.setPairingQrActive(false)
         window.orderOut(nil)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
@@ -292,6 +294,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         isWindowVisible = false
         allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
+        devicesStore.setPairingQrActive(false)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
     }

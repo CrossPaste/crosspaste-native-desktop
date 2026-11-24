@@ -26,6 +26,7 @@ use crosspaste_app::pairing::acceptance_window::{
 use crosspaste_app::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
+use crosspaste_app::pairing::qr_token_service::QrTokenService;
 use crosspaste_app::pairing::session::PairingSessionUiState;
 use crosspaste_app::pairing::session_state::PairingSessionState as AppPairingSessionState;
 use crosspaste_app::platform_utils::platform;
@@ -293,6 +294,10 @@ pub struct DevicesSnapshot {
     pub acceptance_locked: bool,
     /// Monotonic counter incremented on every accepted remote `/sync/showPairingCode` request.
     pub show_pairing_code_seq: u64,
+    /// Base64-encoded Kotlin `QRCodeGenerator` payload while the Pairing Code page is active.
+    pub qr_code_payload: Option<String>,
+    /// Epoch millis when the current QR payload expires (`0` when inactive).
+    pub qr_code_expires_at: i64,
 }
 
 /// Outcome of [`DevicesService::add_device_manually`].
@@ -526,6 +531,7 @@ pub struct DevicesService {
     config_manager: Arc<ConfigManager>,
     sync_client_api: Arc<SyncClientApi>,
     pairing_service: Arc<PairingProtocolV3Service>,
+    qr_token_service: Arc<QrTokenService>,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
     runtime: Handle,
@@ -548,6 +554,7 @@ impl DevicesService {
         config_manager: Arc<ConfigManager>,
         sync_client_api: Arc<SyncClientApi>,
         pairing_service: Arc<PairingProtocolV3Service>,
+        qr_token_service: Arc<QrTokenService>,
         localization: Arc<LocalizationService>,
         notifications: Arc<NotificationService>,
         runtime: Handle,
@@ -557,6 +564,7 @@ impl DevicesService {
             Self::build_local_device(&app_info, &app_version, *server_port.borrow());
         let initial_window = *pairing_service.acceptance_window().subscribe().borrow();
         let initial_show_seq = *show_pairing_code_rx.borrow();
+        let initial_qr = qr_token_service.current_state();
         let initial_snapshot = DevicesSnapshot {
             revision: 0,
             local_device: initial_local,
@@ -570,6 +578,8 @@ impl DevicesService {
             acceptance_open_until: initial_window.open_until,
             acceptance_locked: initial_window.locked,
             show_pairing_code_seq: initial_show_seq,
+            qr_code_payload: initial_qr.payload,
+            qr_code_expires_at: initial_qr.expires_at,
         };
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let service = Arc::new(Self {
@@ -582,6 +592,7 @@ impl DevicesService {
             config_manager,
             sync_client_api,
             pairing_service,
+            qr_token_service,
             localization,
             notifications,
             runtime,
@@ -628,6 +639,7 @@ impl DevicesService {
         let mut show_pairing_code_rx = self.show_pairing_code_rx.clone();
         let mut sessions_rx = self.pairing_service.session_store().subscribe_ui_sessions();
         let mut acceptance_rx = self.pairing_service.acceptance_window().subscribe();
+        let mut qr_rx = self.qr_token_service.subscribe();
         let mut nearby_rx = self.discovery.as_ref().map(|d| d.nearby_devices());
         let mut searching_rx = self.discovery.as_ref().map(|d| d.subscribe_searching());
 
@@ -653,6 +665,9 @@ impl DevicesService {
                         if res.is_err() { break; }
                     }
                     res = acceptance_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = qr_rx.changed() => {
                         if res.is_err() { break; }
                     }
                     res = async {
@@ -687,6 +702,7 @@ impl DevicesService {
     }
 
     pub fn stop(&self) {
+        self.qr_token_service.stop();
         if let Some(task) = self
             .watcher_task
             .lock()
@@ -774,6 +790,7 @@ impl DevicesService {
             .subscribe()
             .borrow();
         let show_pairing_code_seq = *self.show_pairing_code_rx.borrow();
+        let qr_state = self.qr_token_service.current_state();
 
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let next = DevicesSnapshot {
@@ -789,6 +806,8 @@ impl DevicesService {
             acceptance_open_until: window_view.open_until,
             acceptance_locked: window_view.locked,
             show_pairing_code_seq,
+            qr_code_payload: qr_state.payload,
+            qr_code_expires_at: qr_state.expires_at,
         };
         // `send_replace` stores the latest snapshot even when no subscriber is attached yet.
         self.snapshot_tx.send_replace(next);
@@ -1262,6 +1281,16 @@ impl DevicesService {
     /// Closes the acceptance window, matching Kotlin `DefaultPairingV3UiController.closeAcceptanceWindow`.
     pub fn pairing_v3_close_acceptance_window(&self) {
         self.pairing_service.acceptance_window().close();
+    }
+
+    /// Starts live 30-second QR pairing token rotation (Kotlin `AppTokenApi.startRefresh(showToken = false)`).
+    pub fn pairing_qr_start(&self) {
+        self.qr_token_service.start(&self.runtime);
+    }
+
+    /// Stops QR pairing token rotation and invalidates the active QR token (`AppTokenApi.stopRefresh(hideToken = false)`).
+    pub fn pairing_qr_stop(&self) {
+        self.qr_token_service.stop();
     }
 }
 

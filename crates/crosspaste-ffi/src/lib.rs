@@ -1265,6 +1265,8 @@ pub struct DevicesSnapshot {
     pub acceptance_open_until: i64,
     pub acceptance_locked: bool,
     pub show_pairing_code_seq: u64,
+    pub qr_code_payload: Option<String>,
+    pub qr_code_expires_at: i64,
 }
 
 impl From<ui::DevicesSnapshot> for DevicesSnapshot {
@@ -1282,6 +1284,8 @@ impl From<ui::DevicesSnapshot> for DevicesSnapshot {
             acceptance_open_until: s.acceptance_open_until,
             acceptance_locked: s.acceptance_locked,
             show_pairing_code_seq: s.show_pairing_code_seq,
+            qr_code_payload: s.qr_code_payload,
+            qr_code_expires_at: s.qr_code_expires_at,
         }
     }
 }
@@ -1632,6 +1636,14 @@ impl AppHost {
 
     pub fn pairing_v3_close_acceptance_window(&self) -> Result<(), CrossPasteError> {
         Ok(self.inner.pairing_v3_close_acceptance_window()?)
+    }
+
+    pub fn pairing_qr_start(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pairing_qr_start()?)
+    }
+
+    pub fn pairing_qr_stop(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.pairing_qr_stop()?)
     }
 
     pub fn is_running(&self) -> bool {

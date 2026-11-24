@@ -128,6 +128,12 @@ public final class DevicesStore: ObservableObject {
     private var appliedLocalPairingAcceptanceActive = false
     private var localPairingRenewTask: Task<Void, Never>?
     private var acceptanceWindowQueueTask: Task<Void, Never>?
+    /// Desired Pairing Code QR token refresh state driven by visible `PairingCodePageView`.
+    /// Preserved across `detach()` / `attach(host:)` just like local acceptance state.
+    private var desiredPairingQrActive = false
+    /// Whether the currently attached `host` has active QR token rotation started.
+    private var appliedPairingQrActive = false
+    private var qrCommandQueueTask: Task<Void, Never>?
 
     public init(initialSnapshot: DevicesSnapshot = DevicesStore.defaultSnapshot()) {
         self.snapshot = initialSnapshot
@@ -160,7 +166,9 @@ public final class DevicesStore: ObservableObject {
             pairingSessions: [],
             acceptanceOpenUntil: 0,
             acceptanceLocked: false,
-            showPairingCodeSeq: 0
+            showPairingCodeSeq: 0,
+            qrCodePayload: nil,
+            qrCodeExpiresAt: 0
         )
     }
 
@@ -188,6 +196,7 @@ public final class DevicesStore: ObservableObject {
         }
 
         syncLocalPairingAcceptanceWithHost()
+        syncPairingQrWithHost()
     }
 
     public func detach() {
@@ -199,6 +208,8 @@ public final class DevicesStore: ObservableObject {
         localPairingRenewTask = nil
         appliedLocalPairingAcceptanceActive = false
         acceptanceWindowQueueTask = nil
+        appliedPairingQrActive = false
+        qrCommandQueueTask = nil
         host = nil
         isAttached = false
         hasObservedInitialSnapshot = false
@@ -505,6 +516,44 @@ public final class DevicesStore: ObservableObject {
         guard let activeHost = host else { return }
         let previous = acceptanceWindowQueueTask
         acceptanceWindowQueueTask = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            operation(activeHost)
+        }
+    }
+
+    /// Idempotently starts or stops the Pairing Code screen's 30-second QR bearer token rotation
+    /// (mirrors Kotlin `AppTokenApi.startRefresh(showToken = false)` / `stopRefresh(hideToken = false)`).
+    /// Serialized in FIFO order and preserved across late `attach(host:)`.
+    public func setPairingQrActive(_ active: Bool) {
+        desiredPairingQrActive = active
+        syncPairingQrWithHost()
+    }
+
+    private func syncPairingQrWithHost() {
+        guard host != nil else {
+            appliedPairingQrActive = false
+            return
+        }
+        let target = desiredPairingQrActive
+        guard target != appliedPairingQrActive else { return }
+        appliedPairingQrActive = target
+        if target {
+            enqueueQrCommand { host in
+                try? host.pairingQrStart()
+            }
+        } else {
+            enqueueQrCommand { host in
+                try? host.pairingQrStop()
+            }
+        }
+    }
+
+    private func enqueueQrCommand(
+        _ operation: @escaping @Sendable (AppHostProtocol) -> Void
+    ) {
+        guard let activeHost = host else { return }
+        let previous = qrCommandQueueTask
+        qrCommandQueueTask = Task.detached(priority: .userInitiated) {
             await previous?.value
             operation(activeHost)
         }

@@ -4,6 +4,7 @@
 pub mod acceptance_window;
 pub mod error_mapping;
 pub mod protocol_service;
+pub mod qr_token_service;
 pub mod rate_limiter;
 pub mod receipt_cache;
 pub mod session;
