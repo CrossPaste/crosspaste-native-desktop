@@ -38,6 +38,7 @@ let package = Package(
             dependencies: ["CrossPasteFFI"],
             path: "Sources/CrossPasteCore",
             resources: [
+                .copy("Resources/crosspaste_mac.png"),
                 .copy("Resources/crosspaste_mac_tray.png"),
             ],
             linkerSettings: [

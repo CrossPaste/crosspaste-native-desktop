@@ -447,7 +447,7 @@ public struct PasteCardRowView: View {
                     Text("Loading…")
                     ForEach(tags, id: \.id) { tag in
                         Button {} label: {
-                            Label(tag.name, systemImage: "tag.fill")
+                            tagMenuItemLabel(for: tag)
                         }
                         .disabled(true)
                     }
@@ -458,7 +458,7 @@ public struct PasteCardRowView: View {
                     Divider()
                     ForEach(tags, id: \.id) { tag in
                         Button {} label: {
-                            Label(tag.name, systemImage: "tag.fill")
+                            tagMenuItemLabel(for: tag)
                         }
                         .disabled(true)
                     }
@@ -470,14 +470,93 @@ public struct PasteCardRowView: View {
                                 set: { _ in onToggleTag(tag.id) }
                             )
                         ) {
-                            Label(tag.name, systemImage: "circle.fill")
-                                .tint(ColorFormatting.swiftUIColor(fromArgb: Int32(truncatingIfNeeded: tag.color)))
+                            tagMenuItemLabel(for: tag)
                         }
                     }
                 }
             }
         }
     }
+
+    @ViewBuilder
+    private func tagMenuItemLabel(for tag: PasteTagViewModel) -> some View {
+        Label {
+            Text(tag.name)
+        } icon: {
+            Image(nsImage: Self.tagMenuDotImage(forTagColor: tag.color))
+                .renderingMode(.original)
+        }
+    }
+
+    /// Renders a non-template sRGB circular dot `NSImage` for a tag's ARGB color so macOS
+    /// `NSMenuItem` preserves the tag's actual color instead of tinting an SF Symbol template black.
+    @MainActor
+    public static func tagMenuDotImage(
+        forTagColor tagColor: Int64,
+        canvasSize: CGFloat = 14,
+        dotDiameter: CGFloat = 12,
+        scale: CGFloat = 2
+    ) -> NSImage {
+        let argb = Int32(truncatingIfNeeded: tagColor)
+        let cacheKey = TagMenuDotCacheKey(
+            argb: argb,
+            canvasSize: Int((canvasSize * 10).rounded()),
+            dotDiameter: Int((dotDiameter * 10).rounded()),
+            scale: Int((scale * 10).rounded())
+        )
+        if let cached = tagMenuDotCache[cacheKey] {
+            return cached
+        }
+
+        let effectiveScale = max(scale, 1)
+        let pixelSize = max(1, Int((canvasSize * effectiveScale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let components = ColorFormatting.components(fromArgb: argb)
+        let inset = max(0, (canvasSize - dotDiameter) / 2.0)
+
+        let image: NSImage
+        if let ctx = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.scaleBy(x: effectiveScale, y: effectiveScale)
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            let fillColor = NSColor(
+                srgbRed: CGFloat(components.red),
+                green: CGFloat(components.green),
+                blue: CGFloat(components.blue),
+                alpha: CGFloat(components.alpha)
+            ).cgColor
+            ctx.setFillColor(fillColor)
+            ctx.fillEllipse(in: CGRect(x: inset, y: inset, width: dotDiameter, height: dotDiameter))
+            if let cgImage = ctx.makeImage() {
+                image = NSImage(cgImage: cgImage, size: NSSize(width: canvasSize, height: canvasSize))
+            } else {
+                image = NSImage(size: NSSize(width: canvasSize, height: canvasSize))
+            }
+        } else {
+            image = NSImage(size: NSSize(width: canvasSize, height: canvasSize))
+        }
+        image.isTemplate = false
+        tagMenuDotCache[cacheKey] = image
+        return image
+    }
+
+    private struct TagMenuDotCacheKey: Hashable {
+        let argb: Int32
+        let canvasSize: Int
+        let dotDiameter: Int
+        let scale: Int
+    }
+
+    @MainActor
+    private static var tagMenuDotCache: [TagMenuDotCacheKey: NSImage] = [:]
 
     private var syncToSubmenu: some View {
         Menu(localeStore.t("sync_to")) {

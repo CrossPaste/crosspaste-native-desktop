@@ -22,8 +22,39 @@ rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+cp "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac.png" "${APP_BUNDLE}/Contents/Resources/crosspaste_mac.png"
 cp "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac_tray.png" "${APP_BUNDLE}/Contents/Resources/crosspaste_mac_tray.png"
 cp "${MACOS_DIR}/../../assets/icons/material/LICENSE" "${APP_BUNDLE}/Contents/Resources/LICENSE-material-symbols.txt"
+
+build_app_icns() {
+    local src_png="$1"
+    local dst_icns="$2"
+    (
+        local tmp_dir
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "${tmp_dir}"' EXIT
+        local iconset="${tmp_dir}/AppIcon.iconset"
+        mkdir -p "${iconset}"
+
+        local sizes=(16 32 128 256 512)
+        for size in "${sizes[@]}"; do
+            local retina=$((size * 2))
+            sips -z "${size}" "${size}" "${src_png}" --out "${iconset}/icon_${size}x${size}.png" >/dev/null
+            sips -z "${retina}" "${retina}" "${src_png}" --out "${iconset}/icon_${size}x${size}@2x.png" >/dev/null
+        done
+
+        iconutil -c icns "${iconset}" -o "${dst_icns}"
+    )
+}
+
+echo "==> Generating macOS AppIcon.icns..."
+build_app_icns \
+    "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac.png" \
+    "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+
+# Strip any Finder metadata / extended attributes before codesign (otherwise real signing identities
+# fail with "resource fork, Finder information, or similar detritus not allowed").
+xattr -cr "${APP_BUNDLE}"
 
 # Prefer a real local signing identity (stable Designated Requirement) so macOS Keychain
 # ("Always Allow") and Accessibility permissions persist across rebuilds instead of
