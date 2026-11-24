@@ -578,6 +578,19 @@ private struct PairedDeviceRowCard: View {
                 .layoutPriority(1)
             }
         }
+        .overlay(
+            DeviceContextMenuOverlay(
+                editNicknameTitle: localeStore.t("add_nickname"),
+                removeDeviceTitle: localeStore.t("remove_device"),
+                errorColor: NSColor(argb: theme.palette.scheme.error),
+                onEditNickname: {
+                    devicesStore.activeDialog = .editNote(device)
+                },
+                onRemoveDevice: {
+                    devicesStore.activeDialog = .removeDevice(device)
+                }
+            )
+        )
         .onAppear {
             syncConnectingIndicator(rawConnecting)
         }
@@ -886,81 +899,228 @@ private struct MyDeviceMenuButton: View {
     let onRemoveDevice: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var showMenu = false
     @State private var isHovered = false
+    @State private var anchorView: NSView?
 
     var body: some View {
         Button {
-            showMenu.toggle()
+            DeviceOverflowMenuPresenter.present(
+                from: anchorView,
+                editNicknameTitle: localeStore.t("add_nickname"),
+                removeDeviceTitle: localeStore.t("remove_device"),
+                errorColor: NSColor(argb: theme.palette.scheme.error),
+                isRTL: localeStore.swiftUILayoutDirection == .rightToLeft,
+                onEditNickname: onEditNickname,
+                onRemoveDevice: onRemoveDevice
+            )
         } label: {
-            CrossPasteIconView(.moreVert, size: CrossPasteUISize.large2X)
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .frame(width: CrossPasteUISize.xxLarge, height: CrossPasteUISize.xxLarge)
                 .background(
                     Circle()
-                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                        .fill(
+                            theme.onSurface.opacity(
+                                isHovered
+                                    ? (theme.isDark ? 0.16 : 0.10)
+                                    : (theme.isDark ? 0.08 : 0.05)
+                            )
+                        )
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .popover(isPresented: $showMenu, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 2) {
-                DeviceMenuRowButton(
-                    icon: .edit,
-                    title: localeStore.t("add_nickname"),
-                    tint: theme.onSurface
-                ) {
-                    showMenu = false
-                    onEditNickname()
-                }
-
-                DeviceMenuRowButton(
-                    icon: .backspace,
-                    title: localeStore.t("remove_device"),
-                    tint: theme.error
-                ) {
-                    showMenu = false
-                    onRemoveDevice()
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .background(
+            DeviceMenuAnchorRepresentable { view in
+                if anchorView !== view {
+                    anchorView = view
                 }
             }
-            .padding(6)
-            .frame(minWidth: 148)
-            .background(theme.surfaceBright)
+        )
+    }
+}
+
+/// Transparent right-click / Control-click interceptor for paired device cards so secondary-clicking
+/// anywhere on the row opens the same native `NSMenu` without interfering with left-clicks or hovers.
+private struct DeviceContextMenuOverlay: NSViewRepresentable {
+    let editNicknameTitle: String
+    let removeDeviceTitle: String
+    let errorColor: NSColor
+    let onEditNickname: () -> Void
+    let onRemoveDevice: () -> Void
+
+    func makeNSView(context: Context) -> DeviceContextMenuNSView {
+        let view = DeviceContextMenuNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DeviceContextMenuNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DeviceContextMenuNSView) {
+        view.editNicknameTitle = editNicknameTitle
+        view.removeDeviceTitle = removeDeviceTitle
+        view.errorColor = errorColor
+        view.onEditNickname = onEditNickname
+        view.onRemoveDevice = onRemoveDevice
+    }
+}
+
+private final class DeviceContextMenuNSView: NSView {
+    var editNicknameTitle: String = ""
+    var removeDeviceTitle: String = ""
+    var errorColor: NSColor = .systemRed
+    var onEditNickname: () -> Void = {}
+    var onRemoveDevice: () -> Void = {}
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        let isContextClick = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return isContextClick ? super.hitTest(point) : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        DeviceOverflowMenuPresenter.buildMenu(
+            editNicknameTitle: editNicknameTitle,
+            removeDeviceTitle: removeDeviceTitle,
+            errorColor: errorColor,
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        ).menu
+    }
+}
+
+/// Captures the backing `NSView` for the overflow button so native `NSMenu.popUp` can anchor to it.
+private struct DeviceMenuAnchorRepresentable: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
         }
     }
 }
 
-private struct DeviceMenuRowButton: View {
-    let icon: CrossPasteIcon
-    let title: String
-    let tint: Color
-    let action: () -> Void
+/// Builds and presents the native macOS `NSMenu` for paired-device overflow actions, with native
+/// vibrancy material, SF Symbols, and explicit destructive red styling for "Remove Device".
+@MainActor
+public enum DeviceOverflowMenuPresenter {
+    private final class MenuTarget: NSObject {
+        let onEditNickname: () -> Void
+        let onRemoveDevice: () -> Void
 
-    @Environment(\.crossPasteTheme) private var theme
-    @State private var isHovered = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                CrossPasteIconView(icon, size: CrossPasteUISize.large)
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(theme.font(size: 13, weight: .regular))
-                    .foregroundStyle(tint)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: CrossPasteUISize.xxxLarge)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
-            )
-            .contentShape(Rectangle())
+        init(onEditNickname: @escaping () -> Void, onRemoveDevice: @escaping () -> Void) {
+            self.onEditNickname = onEditNickname
+            self.onRemoveDevice = onRemoveDevice
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+
+        @objc func handleEditNickname(_ sender: NSMenuItem) {
+            onEditNickname()
+        }
+
+        @objc func handleRemoveDevice(_ sender: NSMenuItem) {
+            onRemoveDevice()
+        }
+    }
+
+    public static func buildMenu(
+        editNicknameTitle: String,
+        removeDeviceTitle: String,
+        errorColor: NSColor,
+        onEditNickname: @escaping () -> Void,
+        onRemoveDevice: @escaping () -> Void
+    ) -> (menu: NSMenu, target: AnyObject) {
+        let target = MenuTarget(
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        )
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let editItem = NSMenuItem(
+            title: editNicknameTitle,
+            action: #selector(MenuTarget.handleEditNickname(_:)),
+            keyEquivalent: ""
+        )
+        editItem.target = target
+        editItem.representedObject = target
+        editItem.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
+        menu.addItem(editItem)
+
+        menu.addItem(.separator())
+
+        let removeItem = NSMenuItem(
+            title: removeDeviceTitle,
+            action: #selector(MenuTarget.handleRemoveDevice(_:)),
+            keyEquivalent: ""
+        )
+        removeItem.target = target
+        removeItem.representedObject = target
+        removeItem.attributedTitle = NSAttributedString(
+            string: removeDeviceTitle,
+            attributes: [
+                .foregroundColor: errorColor,
+                .font: NSFont.menuFont(ofSize: 0),
+            ]
+        )
+        if let symbol = NSImage(systemSymbolName: "delete.left", accessibilityDescription: nil) {
+            let colored = symbol.withSymbolConfiguration(
+                NSImage.SymbolConfiguration(paletteColors: [errorColor])
+            ) ?? symbol
+            colored.isTemplate = false
+            removeItem.image = colored
+        }
+        menu.addItem(removeItem)
+
+        return (menu, target)
+    }
+
+    public static func present(
+        from anchorView: NSView?,
+        editNicknameTitle: String,
+        removeDeviceTitle: String,
+        errorColor: NSColor,
+        isRTL: Bool,
+        onEditNickname: @escaping () -> Void,
+        onRemoveDevice: @escaping () -> Void
+    ) {
+        let (menu, target) = buildMenu(
+            editNicknameTitle: editNicknameTitle,
+            removeDeviceTitle: removeDeviceTitle,
+            errorColor: errorColor,
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        )
+        withExtendedLifetime(target) {
+            if let anchorView, anchorView.window != nil {
+                menu.update()
+                let bounds = anchorView.bounds
+                let menuWidth = menu.size.width > 0 ? menu.size.width : 148
+                let x = isRTL ? bounds.minX : bounds.maxX - menuWidth
+                let y = anchorView.isFlipped ? bounds.maxY + 4 : bounds.minY - 4
+                menu.popUp(positioning: nil, at: NSPoint(x: x, y: y), in: anchorView)
+            } else {
+                menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+            }
+        }
     }
 }
 
@@ -1483,7 +1643,7 @@ struct CurrentDeviceSheet: View {
             )
         }
         .padding(CrossPasteUISize.large2X)
-        .frame(width: 360)
+        .frame(width: 380)
         .background(theme.surface)
     }
 }
@@ -1518,66 +1678,63 @@ private struct AddDeviceSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("IP")
-                        .font(theme.font(size: 12, weight: .medium))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                    TextField("192.168.0.10", text: $ip)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: ip) { _, next in
-                            let filtered = Self.formatIpInput(next)
-                            if filtered != next {
-                                ip = filtered
-                            }
-                        }
+                CrossPasteDialogTextField(
+                    label: "IP",
+                    placeholder: "192.168.0.10",
+                    text: $ip,
+                    isMonospaced: true,
+                    isDisabled: isLoading,
+                    onSubmit: submitAddDevice
+                )
+                .onChange(of: ip) { _, next in
+                    let filtered = Self.formatIpInput(next)
+                    if filtered != next {
+                        ip = filtered
+                    }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(localeStore.t("port"))
-                        .font(theme.font(size: 12, weight: .medium))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                    TextField("13129", text: $port)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: port) { _, next in
-                            let digits = String(next.filter(\.isNumber).prefix(5))
-                            if digits != next {
-                                port = digits
-                            }
-                        }
-                }
+                CrossPasteDialogPortField(
+                    label: localeStore.t("port"),
+                    placeholder: "13129",
+                    port: $port,
+                    isDisabled: isLoading,
+                    onSubmit: submitAddDevice
+                )
             }
 
-            HStack {
+            HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
-                Button(localeStore.t("cancel"), action: onDismiss)
-                    .disabled(isLoading)
+                CrossPasteDialogButton(
+                    title: localeStore.t("cancel"),
+                    type: .text,
+                    isEnabled: !isLoading,
+                    action: onDismiss
+                )
 
-                Button {
-                    guard let portNum = Self.validPort(port), !isLoading else { return }
-                    isLoading = true
-                    Task {
-                        let outcome = await devicesStore.addDeviceManually(ip: ip, port: portNum)
-                        isLoading = false
-                        if outcome == .added {
-                            onDismiss()
-                        }
-                    }
-                } label: {
-                    if isLoading {
-                        ProgressView()
-                            .controlSize(.small)
-                            .frame(minWidth: 44)
-                    } else {
-                        Text(localeStore.t("confirm"))
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!isInputValid || isLoading)
+                CrossPasteDialogButton(
+                    title: localeStore.t("confirm"),
+                    type: .filled,
+                    isEnabled: isInputValid,
+                    isLoading: isLoading,
+                    action: submitAddDevice
+                )
             }
         }
         .padding(CrossPasteUISize.large2X)
-        .frame(width: 360)
+        .frame(width: 380)
         .background(theme.surface)
+    }
+
+    private func submitAddDevice() {
+        guard isInputValid, let portNum = Self.validPort(port), !isLoading else { return }
+        isLoading = true
+        Task {
+            let outcome = await devicesStore.addDeviceManually(ip: ip, port: portNum)
+            isLoading = false
+            if outcome == .added {
+                onDismiss()
+            }
+        }
     }
 
     private static func formatIpInput(_ raw: String) -> String {
@@ -1643,32 +1800,40 @@ private struct EditNoteSheet: View {
                 .foregroundStyle(theme.onSurfaceVariant)
                 .fixedSize(horizontal: false, vertical: true)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(localeStore.t("nickname"))
-                    .font(theme.font(size: 12, weight: .medium))
-                    .foregroundStyle(theme.onSurfaceVariant)
-                TextField(device.noteName ?? device.deviceName, text: $note)
-                    .textFieldStyle(.roundedBorder)
-            }
+            CrossPasteDialogTextField(
+                label: localeStore.t("nickname"),
+                placeholder: device.noteName ?? device.deviceName,
+                text: $note,
+                onSubmit: submitNote
+            )
 
-            HStack {
+            HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
-                Button(localeStore.t("cancel"), action: onDismiss)
-                Button(localeStore.t("confirm")) {
-                    guard isValid else { return }
-                    devicesStore.updateNoteName(
-                        appInstanceId: device.appInstanceId,
-                        noteName: note.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                    onDismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!isValid)
+                CrossPasteDialogButton(
+                    title: localeStore.t("cancel"),
+                    type: .text,
+                    action: onDismiss
+                )
+                CrossPasteDialogButton(
+                    title: localeStore.t("confirm"),
+                    type: .filled,
+                    isEnabled: isValid,
+                    action: submitNote
+                )
             }
         }
         .padding(CrossPasteUISize.large2X)
-        .frame(width: 360)
+        .frame(width: 380)
         .background(theme.surface)
+    }
+
+    private func submitNote() {
+        guard isValid else { return }
+        devicesStore.updateNoteName(
+            appInstanceId: device.appInstanceId,
+            noteName: note.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        onDismiss()
     }
 }
 
@@ -1694,25 +1859,24 @@ private struct RemoveDeviceSheet: View {
                 .foregroundStyle(theme.onSurfaceVariant)
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack {
+            HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
-                Button(localeStore.t("cancel"), action: onDismiss)
-                Button(role: .destructive) {
+                CrossPasteDialogButton(
+                    title: localeStore.t("cancel"),
+                    type: .text,
+                    action: onDismiss
+                )
+                CrossPasteDialogButton(
+                    title: localeStore.t("remove_device"),
+                    type: .error
+                ) {
                     devicesStore.removeDevice(appInstanceId: device.appInstanceId)
                     onDismiss()
-                } label: {
-                    Text(localeStore.t("remove_device"))
-                        .foregroundStyle(theme.onError)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(theme.error)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(CrossPasteUISize.large2X)
-        .frame(width: 360)
+        .frame(width: 380)
         .background(theme.surface)
     }
 }
@@ -1799,11 +1963,41 @@ struct PairingV3TrustDeviceSheet: View {
 
             // 6-digit PIN input boxes
             if !isTerminal {
-                ZStack {
+                HStack(spacing: CrossPasteUISize.tiny) {
+                    ForEach(0..<6, id: \.self) { index in
+                        let char = index < pinInput.count
+                            ? String(pinInput[pinInput.index(pinInput.startIndex, offsetBy: index)])
+                            : ""
+                        let isActive = pinFieldFocused && index == min(pinInput.count, 5) && !inputLocked
+                        Text(char)
+                            .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.onSurface)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 46)
+                            .background(theme.surfaceContainer)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(
+                                        uiError != nil
+                                            ? theme.error
+                                            : (isActive ? theme.primary : theme.outlineVariant),
+                                        lineWidth: isActive || uiError != nil ? 2 : 1
+                                    )
+                            )
+                    }
+                }
+                .background(alignment: .topLeading) {
                     TextField("", text: $pinInput)
+                        .textFieldStyle(.plain)
+                        .focusEffectDisabled()
+                        .foregroundStyle(.clear)
+                        .tint(.clear)
                         .focused($pinFieldFocused)
-                        .opacity(0.01)
                         .frame(width: 1, height: 1)
+                        .clipped()
+                        .opacity(0.001)
+                        .allowsHitTesting(false)
                         .disabled(inputLocked)
                         .onChange(of: pinInput) { _, next in
                             let filtered = String(next.filter(\.isNumber).prefix(6))
@@ -1814,36 +2008,11 @@ struct PairingV3TrustDeviceSheet: View {
                         .onSubmit {
                             if canSubmit { submitPin() }
                         }
-
-                    HStack(spacing: CrossPasteUISize.tiny) {
-                        ForEach(0..<6, id: \.self) { index in
-                            let char = index < pinInput.count
-                                ? String(pinInput[pinInput.index(pinInput.startIndex, offsetBy: index)])
-                                : ""
-                            let isActive = pinFieldFocused && index == min(pinInput.count, 5) && !inputLocked
-                            Text(char)
-                                .font(.system(size: 20, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(theme.onSurface)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 46)
-                                .background(theme.surfaceContainer)
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .stroke(
-                                            uiError != nil
-                                                ? theme.error
-                                                : (isActive ? theme.primary : theme.outlineVariant),
-                                            lineWidth: isActive || uiError != nil ? 2 : 1
-                                        )
-                                )
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        if !inputLocked {
-                            pinFieldFocused = true
-                        }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !inputLocked {
+                        pinFieldFocused = true
                     }
                 }
             }
@@ -1862,42 +2031,36 @@ struct PairingV3TrustDeviceSheet: View {
             }
 
             // Actions
-            HStack {
+            HStack(spacing: CrossPasteUISize.tiny) {
                 Spacer()
-                Button(localeStore.t(isTerminal ? "pairing_v3_dismiss" : "cancel")) {
-                    cancelPairing()
-                }
-                .disabled(isLoading)
+                CrossPasteDialogButton(
+                    title: localeStore.t(isTerminal ? "pairing_v3_dismiss" : "cancel"),
+                    type: .text,
+                    isEnabled: !isLoading,
+                    action: cancelPairing
+                )
 
                 if canRetry {
-                    Button {
-                        retryPairing()
-                    } label: {
-                        if isLoading {
-                            ProgressView().controlSize(.small).frame(minWidth: 44)
-                        } else {
-                            Text(localeStore.t("retry"))
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(isLoading)
+                    CrossPasteDialogButton(
+                        title: localeStore.t("retry"),
+                        type: .filled,
+                        isEnabled: !isLoading,
+                        isLoading: isLoading,
+                        action: retryPairing
+                    )
                 } else if showConfirm {
-                    Button {
-                        submitPin()
-                    } label: {
-                        if isLoading {
-                            ProgressView().controlSize(.small).frame(minWidth: 44)
-                        } else {
-                            Text(localeStore.t("confirm"))
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSubmit || isLoading)
+                    CrossPasteDialogButton(
+                        title: localeStore.t("confirm"),
+                        type: .filled,
+                        isEnabled: canSubmit,
+                        isLoading: isLoading,
+                        action: submitPin
+                    )
                 }
             }
         }
         .padding(CrossPasteUISize.large2X)
-        .frame(width: 360)
+        .frame(width: 380)
         .background(theme.surface)
         .onAppear {
             if session == nil || session?.state.isTerminal == true {
