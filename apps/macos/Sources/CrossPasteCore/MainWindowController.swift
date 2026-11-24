@@ -207,7 +207,6 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     public func show(route: MainWindowRoute? = nil, trigger: MainWindowTrigger = .user) {
-        let wasVisible = isVisible
         if let route {
             router.navigateAndClearStack(to: route)
         }
@@ -217,12 +216,10 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         case .user:
             allowLocalPairingAcceptance = true
         case .system:
-            // A remote/system wake must not promote a previously hidden Pairing Code screen into
-            // a local user gesture (`WindowOpenSource::Local`), which would reset the proof-failure
-            // budget and start indefinite renewal. Preserve an already-open local window if visible.
-            if !wasVisible {
-                allowLocalPairingAcceptance = false
-            }
+            // Preserve existing local authorization (initial `false`, cleared only by explicit
+            // `hide()` / `windowWillClose(_:)`). Restoring a minimized Pairing Code window on a
+            // remote wake must not revoke local authorization and close the shared acceptance window.
+            break
         }
         let win = ensureWindow()
         let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
@@ -248,7 +245,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     }
 
     public func hide() {
-        guard let window, window.isVisible else { return }
+        guard let window, window.isVisible || window.isMiniaturized else { return }
         lastFrame = window.frame
         onEndSearchWindowHeightPreview?()
         isWindowVisible = false

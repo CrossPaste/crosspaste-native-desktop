@@ -5729,4 +5729,70 @@ final class CrossPasteTests: XCTestCase {
         }
         XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
     }
+
+    @MainActor
+    func testSystemWakeFromMinimizedPairingPageKeepsAcceptanceOpen() async {
+        let host = FakeAppHost()
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: nil)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.onRequestShowMainWindow = { [weak controller] in
+            controller?.show(trigger: .system)
+        }
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true || !controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(controller.isVisible)
+
+        // Remote `/sync/showPairingCode` wakes the minimized window via `.system`.
+        let incoming = makeTestPairingSession(id: "remote-min-1", role: .acceptor, state: .pinAvailable, pin: "112233")
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: nil,
+                pairingSessions: [incoming],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(controller.isVisible)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        // Restoring from minimize must neither close the shared acceptance window nor emit a duplicate open.
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Explicit hide still closes the acceptance window cleanly.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+    }
 }
