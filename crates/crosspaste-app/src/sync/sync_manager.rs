@@ -26,10 +26,24 @@ const MAX_DISCOVERY_PROBES: usize = 4;
 /// How long shutdown waits for every peer to be told this device is leaving.
 const NOTIFY_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Outcome of inserting or replacing an unpaired device's `SyncInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsertUnpairedOutcome {
+    /// Device was not stored locally and has been inserted as `UNVERIFIED`.
+    Inserted,
+    /// Device existed locally in `UNVERIFIED` state and its endpoint was replaced with the new info.
+    UpdatedUnverified,
+    /// Device is already paired locally; its stored endpoint was intentionally left untouched.
+    AlreadyPaired,
+    /// Write was skipped (e.g. device removal in progress or database error).
+    Skipped,
+}
+
 pub struct SyncManager {
     sync_resolver: Arc<SyncResolver>,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     real_time_sync_runtime_infos: watch::Sender<Vec<SyncRuntimeInfo>>,
+    ignore_verify_set: watch::Sender<HashSet<String>>,
     internal_sync_handlers: Mutex<HashMap<String, Arc<SyncHandler>>>,
     event_sender: EventSender,
     /// Taken by `start`, which runs the event loop on it.
@@ -58,6 +72,7 @@ impl SyncManager {
             sync_resolver,
             sync_runtime_info_dao,
             real_time_sync_runtime_infos: watch::Sender::new(Vec::new()),
+            ignore_verify_set: watch::Sender::new(HashSet::new()),
             internal_sync_handlers: Mutex::default(),
             event_sender,
             event_receiver: Mutex::new(Some(event_receiver)),
@@ -288,6 +303,124 @@ impl SyncManager {
         self.real_time_sync_runtime_infos.subscribe()
     }
 
+    pub fn current_real_time_sync_runtime_infos(&self) -> Vec<SyncRuntimeInfo> {
+        self.real_time_sync_runtime_infos.borrow().clone()
+    }
+
+    /// Suppresses the automatic verification dialog for `app_instance_id` (Kotlin `ignoreVerify`).
+    pub fn ignore_verify(&self, app_instance_id: &str) {
+        self.ignore_verify_set.send_modify(|set| {
+            set.insert(app_instance_id.to_owned());
+        });
+    }
+
+    /// Re-enables the verification dialog for `app_instance_id` (Kotlin `toVerify`).
+    pub fn to_verify(&self, app_instance_id: &str) {
+        self.ignore_verify_set.send_modify(|set| {
+            set.remove(app_instance_id);
+        });
+    }
+
+    pub fn subscribe_ignore_verify(&self) -> watch::Receiver<HashSet<String>> {
+        self.ignore_verify_set.subscribe()
+    }
+
+    pub fn current_ignore_verify(&self) -> HashSet<String> {
+        self.ignore_verify_set.borrow().clone()
+    }
+
+    /// Inserts a newly discovered or manually added peer's `SyncInfo`, or replaces an
+    /// existing `UNVERIFIED` (not-yet-paired) record so a peer that changed port before
+    /// first pairing can be recovered via manual add.
+    ///
+    /// Existing paired devices (any state other than `UNVERIFIED`) are never overwritten
+    /// with unauthenticated payloads; they must update endpoints via the authenticated
+    /// `refresh_endpoint` / heartbeat paths.
+    pub async fn upsert_unpaired_sync_info(&self, sync_info: &SyncInfo) -> UpsertUnpairedOutcome {
+        let app_instance_id = &sync_info.app_info.app_instance_id;
+        // Serialize with in-flight resolver passes for this peer so a stale probe finishing
+        // against the old port cannot overwrite the newly committed endpoint.
+        let _peer_guard = self.sync_resolver.lock_device(app_instance_id).await;
+        let outcome = {
+            let removing = lock(&self.removing_devices);
+            if removing.contains(app_instance_id) {
+                tracing::info!("Drop SyncInfo upsert for {app_instance_id}: removal in progress");
+                return UpsertUnpairedOutcome::Skipped;
+            }
+            let is_paired = match self.sync_resolver.is_paired(app_instance_id) {
+                Ok(paired) => paired,
+                Err(e) => {
+                    tracing::error!("failed to check pairing key for {app_instance_id}: {e}");
+                    return UpsertUnpairedOutcome::Skipped;
+                }
+            };
+            if is_paired {
+                tracing::info!(
+                    "Skip unauthenticated SyncInfo overwrite for paired device {app_instance_id}"
+                );
+                return UpsertUnpairedOutcome::AlreadyPaired;
+            }
+            match self
+                .sync_runtime_info_dao
+                .replace_unpaired_sync_info(sync_info)
+            {
+                Ok(true) => UpsertUnpairedOutcome::UpdatedUnverified,
+                Ok(false) => UpsertUnpairedOutcome::Inserted,
+                Err(e) => {
+                    tracing::error!(
+                        "failed to upsert unpaired sync info of {app_instance_id}: {e}"
+                    );
+                    UpsertUnpairedOutcome::Skipped
+                }
+            }
+        };
+        drop(_peer_guard);
+
+        if outcome == UpsertUnpairedOutcome::UpdatedUnverified
+            && let Some(handler) = self.get_sync_handler(app_instance_id)
+        {
+            if let Ok(Some(fresh)) = self
+                .sync_runtime_info_dao
+                .get_sync_runtime_info(app_instance_id)
+            {
+                handler.update_sync_runtime_info(fresh);
+            }
+            handler.fast_reconnect();
+        }
+        outcome
+    }
+
+    /// Forces an immediate sync resolve for `ids` (or all known handlers when `ids` is empty)
+    /// and waits for all resolves to finish (Kotlin `SyncManager.refresh`).
+    pub async fn refresh(&self, ids: &[String]) {
+        let handlers: Vec<Arc<SyncHandler>> = if ids.is_empty() {
+            self.get_sync_handlers().into_values().collect()
+        } else {
+            let map = self.get_sync_handlers();
+            ids.iter().filter_map(|id| map.get(id).cloned()).collect()
+        };
+        let mut set = JoinSet::new();
+        for handler in handlers {
+            set.spawn(async move {
+                let _ = handler.refresh_resolve().await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+    }
+
+    /// Refreshes a single device and reports whether the resolve completed in a
+    /// non-disconnected state (returns `false` when the handler is missing, the resolve
+    /// was skipped/errored/cancelled, or the peer remained `DISCONNECTED`).
+    pub async fn refresh_one(&self, app_instance_id: &str) -> bool {
+        let Some(handler) = self.get_sync_handler(app_instance_id) else {
+            return false;
+        };
+        let Some(final_state) = handler.refresh_resolve().await else {
+            return false;
+        };
+        final_state != crosspaste_storage::sync::sync_state::DISCONNECTED
+    }
+
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
         lock(&self.internal_sync_handlers).clone()
     }
@@ -456,6 +589,167 @@ mod tests {
         let stored = desktop.stored("tablet");
         assert_eq!(stored.connect_host_address, None);
         assert_eq!(stored.host_info_list.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn upsert_unpaired_sync_info_replaces_unverified_but_protects_paired_endpoint() {
+        let desktop = Device::new("desktop");
+        let manager = desktop.sync_manager();
+
+        // 1. Brand new peer -> Inserted
+        let original = sync_info("phone", vec![host_at("192.168.1.20", 24)]);
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&original).await,
+            UpsertUnpairedOutcome::Inserted
+        );
+        assert_eq!(desktop.stored("phone").port, 13129);
+
+        // Customize local settings (note name, allow_send, allow_receive) and cached host
+        // before the unpaired peer changes port.
+        let mut customized = desktop.stored("phone");
+        customized.note_name = Some("Work Phone".into());
+        customized.allow_send = false;
+        customized.allow_receive = false;
+        customized.connect_host_address = Some("192.168.1.20".into());
+        customized.connect_network_prefix_length = Some(24);
+        desktop.dao.update_note_name(&customized).unwrap();
+        desktop.dao.update_allow_send(&customized).unwrap();
+        desktop.dao.update_allow_receive(&customized).unwrap();
+        desktop.dao.update_connect_info(&customized).unwrap();
+
+        // 2. Peer is still unpaired and changes port -> UpdatedUnverified replaces endpoint
+        // in place while preserving note_name, allow_send, and allow_receive.
+        let mut rotated = sync_info("phone", vec![host_at("192.168.1.25", 24)]);
+        rotated.endpoint_info.port = 14444;
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&rotated).await,
+            UpsertUnpairedOutcome::UpdatedUnverified
+        );
+        let stored = desktop.stored("phone");
+        assert_eq!(stored.port, 14444);
+        assert_eq!(stored.host_info_list.len(), 1);
+        assert_eq!(stored.host_info_list[0].host_address, "192.168.1.25");
+        assert_eq!(stored.connect_host_address, None);
+        assert_eq!(stored.connect_network_prefix_length, None);
+        assert_eq!(stored.note_name.as_deref(), Some("Work Phone"));
+        assert!(!stored.allow_send);
+        assert!(!stored.allow_receive);
+
+        // 3. Once paired (trusted key stored), an unauthenticated payload must NOT overwrite its endpoint
+        let tablet = Device::new("tablet");
+        desktop.pair(&tablet);
+        let paired_peer = sync_info("tablet", vec![host_at("192.168.1.30", 24)]);
+        manager.trust_sync_info(&paired_peer, Some("192.168.1.5"));
+        let mut spoofed = sync_info("tablet", vec![host_at("10.99.99.99", 8)]);
+        spoofed.endpoint_info.port = 55555;
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&spoofed).await,
+            UpsertUnpairedOutcome::AlreadyPaired
+        );
+        let stored_tablet = desktop.stored("tablet");
+        assert_eq!(stored_tablet.port, 13129);
+        assert_eq!(stored_tablet.host_info_list.len(), 1);
+        assert_eq!(stored_tablet.host_info_list[0].host_address, "192.168.1.30");
+    }
+
+    #[tokio::test]
+    async fn refresh_one_returns_true_for_reachable_peer_and_false_for_unreachable() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        desktop.pair(&phone);
+        let served = phone.serve().await;
+        desktop.know(
+            &phone,
+            served.port,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+        desktop.know_as(
+            "ghost",
+            1,
+            vec![host(LOOPBACK, 1)],
+            sync_state::DISCONNECTED,
+            None,
+        );
+
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| {
+            manager.get_sync_handler("phone").is_some()
+                && manager.get_sync_handler("ghost").is_some()
+        })
+        .await;
+
+        assert!(
+            manager.refresh_one("phone").await,
+            "refresh_one must return true when the peer is reachable and connects"
+        );
+        assert_eq!(desktop.state_of("phone"), sync_state::CONNECTED);
+
+        assert!(
+            !manager.refresh_one("ghost").await,
+            "refresh_one must return false when the peer remains unreachable/DISCONNECTED"
+        );
+        assert!(!manager.refresh_one("nonexistent").await);
+
+        manager.stop();
+    }
+
+    #[tokio::test]
+    async fn unverified_peer_port_change_re_probes_immediately_and_recovers_to_unverified() {
+        let desktop = Device::new("desktop");
+        let phone = Device::new("phone");
+        // Intentionally NOT paired: phone is listening on a fresh port while desktop still
+        // holds a stale UNVERIFIED record pointing at a dead port.
+        let served = phone.serve().await;
+        desktop.know(
+            &phone,
+            1,
+            vec![host(LOOPBACK, 1)],
+            sync_state::UNVERIFIED,
+            Some(LOOPBACK),
+        );
+        let mut customized = desktop.stored("phone");
+        customized.note_name = Some("New Phone".into());
+        customized.allow_send = false;
+        desktop.dao.update_note_name(&customized).unwrap();
+        desktop.dao.update_allow_send(&customized).unwrap();
+
+        let manager = desktop.sync_manager();
+        manager.start();
+        wait_until(|| manager.get_sync_handler("phone").is_some()).await;
+
+        let mut updated_info = sync_info("phone", vec![host(LOOPBACK, 1)]);
+        updated_info.endpoint_info.port = i32::from(served.port);
+        assert_eq!(
+            manager.upsert_unpaired_sync_info(&updated_info).await,
+            UpsertUnpairedOutcome::UpdatedUnverified
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let stored = desktop.stored("phone");
+            if stored.connect_state == sync_state::UNVERIFIED
+                && stored.port == i32::from(served.port)
+                && stored.connect_host_address.as_deref() == Some(LOOPBACK)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let stored = desktop.stored("phone");
+        assert_eq!(
+            stored.connect_state,
+            sync_state::UNVERIFIED,
+            "stored={stored:?}"
+        );
+        assert_eq!(stored.port, i32::from(served.port));
+        assert_eq!(stored.connect_host_address.as_deref(), Some(LOOPBACK));
+        assert_eq!(stored.note_name.as_deref(), Some("New Phone"));
+        assert!(!stored.allow_send);
+        manager.stop();
     }
 
     #[tokio::test]

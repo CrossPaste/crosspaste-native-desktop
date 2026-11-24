@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crosspaste_core::dto::sync::SyncInfo;
@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use mdns_sd::{
     DaemonEvent, IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties,
 };
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
@@ -21,6 +21,7 @@ use crate::sync::sync_manager::SyncManager;
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
 const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
 const INTERFACE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+const MANUAL_SEARCH_DURATION: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 type NearbySnapshot = BTreeMap<String, SyncInfo>;
@@ -30,7 +31,9 @@ pub struct MdnsDiscovery {
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
     nearby: watch::Sender<NearbySnapshot>,
-    task: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    searching: watch::Sender<bool>,
+    refresh_notify: Arc<Notify>,
+    task: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
 
 impl MdnsDiscovery {
@@ -44,7 +47,9 @@ impl MdnsDiscovery {
             interfaces,
             sync_info,
             nearby: watch::Sender::default(),
-            task: None,
+            searching: watch::Sender::new(false),
+            refresh_notify: Arc::new(Notify::new()),
+            task: Mutex::new(None),
         }
     }
 
@@ -53,9 +58,28 @@ impl MdnsDiscovery {
         self.nearby.subscribe()
     }
 
+    pub fn current_nearby_devices(&self) -> NearbySnapshot {
+        self.nearby.borrow().clone()
+    }
+
+    pub fn subscribe_searching(&self) -> watch::Receiver<bool> {
+        self.searching.subscribe()
+    }
+
+    pub fn is_searching(&self) -> bool {
+        *self.searching.borrow()
+    }
+
+    /// Triggers a manual mDNS re-browse without clearing already-discovered devices
+    /// (matching Kotlin `PasteBonjourService.refreshAll()`).
+    pub fn refresh_all(&self) {
+        self.refresh_notify.notify_one();
+    }
+
     /// Called after the paste server publishes its bound port.
-    pub fn start(&mut self, sync_manager: Arc<SyncManager>) {
-        if self.task.is_some() {
+    pub fn start(&self, sync_manager: Arc<SyncManager>) {
+        let mut guard = self.task.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
             return;
         }
         let (stop, stopped) = oneshot::channel();
@@ -64,28 +88,35 @@ impl MdnsDiscovery {
             self.interfaces.clone(),
             self.sync_info.clone(),
             self.nearby.clone(),
+            self.searching.clone(),
+            self.refresh_notify.clone(),
             sync_manager,
             stopped,
         ));
-        self.task = Some((stop, task));
+        *guard = Some((stop, task));
     }
 
-    pub async fn stop(&mut self) {
-        if let Some((stop, task)) = self.task.take() {
+    pub async fn stop(&self) {
+        let taken = self.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((stop, task)) = taken {
             let _ = stop.send(());
             if let Err(error) = task.await {
                 tracing::warn!(%error, "Bonjour discovery task failed");
                 self.nearby.send_replace(BTreeMap::new());
             }
+            self.searching.send_replace(false);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     local_id: String,
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
     nearby: watch::Sender<NearbySnapshot>,
+    searching: watch::Sender<bool>,
+    refresh_notify: Arc<Notify>,
     sync_manager: Arc<SyncManager>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -93,9 +124,31 @@ async fn run(
     scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut presence = Presence::new(local_id, nearby);
     let mut active: Option<ActiveDiscovery> = None;
+    let mut search_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
+            _ = refresh_notify.notified() => {
+                searching.send_replace(true);
+                search_deadline = Some(tokio::time::Instant::now() + MANUAL_SEARCH_DURATION);
+                // Re-browse on the active daemon without clearing `presence`, so devices
+                // already on screen stay visible during a manual refresh.
+                if let Some(current) = active.as_mut()
+                    && let Ok(events) = current.daemon.0.browse(SERVICE_TYPE)
+                {
+                    current.events = events;
+                }
+            }
+            _ = async {
+                if let Some(deadline) = search_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                search_deadline = None;
+                searching.send_replace(false);
+            }
             _ = scans.tick() => {
                 let mut selected = interfaces.get_current_use_network_interfaces();
                 selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
@@ -134,6 +187,7 @@ async fn run(
             }
         }
     }
+    searching.send_replace(false);
     presence.clear();
     if let Some(active) = active {
         active.stop().await;
