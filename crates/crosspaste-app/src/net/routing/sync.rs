@@ -370,9 +370,11 @@ async fn trust(
         let remote_address = extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|peer| peer.0.ip().to_string());
+        // Rate-limit unauthenticated QR requests only by connection IP and global quota so a
+        // spoofed `appInstanceId` header cannot exhaust another device's pairing budget.
         let source = PairingAttemptSource {
             peer_key_fingerprint: None,
-            peer_app_instance_id: Some(app_instance_id.clone()),
+            peer_app_instance_id: None,
             remote_address,
         };
         if !limiter.try_acquire(&source) {
@@ -1410,13 +1412,14 @@ mod tests {
             StandardErrorCode::PAIRING_RATE_LIMITED.code()
         );
 
-        // 3rd global attempt from a different IP + peer consumes the final global slot.
-        let third_global = sync_routing(routing.clone())
-            .oneshot(make_req("peer-c", [192, 168, 1, 11]))
+        // Spoofing `peer-a` from 192.168.1.10 must NOT exhaust `peer-a`'s quota from its real IP
+        // (192.168.1.11); this attempt passes rate limiting and consumes the final global slot.
+        let same_peer_different_ip = sync_routing(routing.clone())
+            .oneshot(make_req("peer-a", [192, 168, 1, 11]))
             .await
             .unwrap();
         assert_eq!(
-            error_code(third_global).await,
+            error_code(same_peer_different_ip).await,
             StandardErrorCode::TRUST_FAIL.code()
         );
 
