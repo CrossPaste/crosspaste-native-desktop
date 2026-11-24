@@ -97,12 +97,43 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var lastDevicesListener: DevicesListener?
     var startedPairingPeers: [String] = []
     var cancelledPairingSessions: [String] = []
-    var rejectedPairingSessions: [String] = []
-    var dismissedPairingSessions: [String] = []
-    var acceptanceWindowEvents: [String] = []
-    var onCloseAcceptanceWindow: (@Sendable () -> Void)?
+    private var _rejectedPairingSessions: [String] = []
+    private var _dismissedPairingSessions: [String] = []
+    private var _acceptanceWindowEvents: [String] = []
+    private var _onCloseAcceptanceWindow: (@Sendable () -> Void)?
     var ignoredVerifyPeers: [String] = []
     var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
+
+    var rejectedPairingSessions: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _rejectedPairingSessions
+    }
+
+    var dismissedPairingSessions: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _dismissedPairingSessions
+    }
+
+    var acceptanceWindowEvents: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _acceptanceWindowEvents
+    }
+
+    var onCloseAcceptanceWindow: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onCloseAcceptanceWindow
+        }
+        set {
+            lock.lock()
+            _onCloseAcceptanceWindow = newValue
+            lock.unlock()
+        }
+    }
 
     func appInstanceId() -> String { "test-instance" }
 
@@ -421,33 +452,33 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     }
     func pairingV3Reject(sessionId: String) throws -> Bool {
         lock.lock()
-        rejectedPairingSessions.append(sessionId)
+        _rejectedPairingSessions.append(sessionId)
         lock.unlock()
         return true
     }
     func pairingV3Dismiss(sessionId: String) throws -> Bool {
         lock.lock()
-        dismissedPairingSessions.append(sessionId)
+        _dismissedPairingSessions.append(sessionId)
         lock.unlock()
         return true
     }
     func pairingV3OpenAcceptanceWindow() throws {
         lock.lock()
-        acceptanceWindowEvents.append("open")
+        _acceptanceWindowEvents.append("open")
         lock.unlock()
     }
     func pairingV3RenewAcceptanceWindow() throws {
         lock.lock()
-        acceptanceWindowEvents.append("renew")
+        _acceptanceWindowEvents.append("renew")
         lock.unlock()
     }
     func pairingV3CloseAcceptanceWindow() throws {
         lock.lock()
-        let hook = onCloseAcceptanceWindow
+        let hook = _onCloseAcceptanceWindow
         lock.unlock()
         hook?()
         lock.lock()
-        acceptanceWindowEvents.append("close")
+        _acceptanceWindowEvents.append("close")
         lock.unlock()
     }
 
