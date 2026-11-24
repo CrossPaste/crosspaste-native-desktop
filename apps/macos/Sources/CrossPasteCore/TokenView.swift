@@ -27,12 +27,20 @@ public enum TokenViewMetrics {
 
 // MARK: - Token Popup Overlay (`TokenView.kt` + `PairingV3TokenCards.kt` 1:1 parity)
 
+private struct TokenCardStackHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Top-centered floating stack of incoming Pairing v3 acceptor PIN cards inside the Main Window.
 public struct TokenPopupOverlay: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var devicesStore: DevicesStore
 
     @Environment(\.crossPasteTheme) private var theme
+    @State private var measuredStackHeight: CGFloat = 0
 
     public init(localeStore: LocaleStore, devicesStore: DevicesStore) {
         self.localeStore = localeStore
@@ -80,15 +88,31 @@ public struct TokenPopupOverlay: View {
                         220,
                         proxy.size.height - topPadding - CrossPasteUISize.tiny
                     )
+                    let viewportHeight = measuredStackHeight > 0
+                        ? min(measuredStackHeight, maxStackHeight)
+                        : maxStackHeight
                     ScrollView(.vertical, showsIndicators: false) {
                         cardStack
                             .padding(shadowPad)
+                            .background(
+                                GeometryReader { contentGeo in
+                                    Color.clear.preference(
+                                        key: TokenCardStackHeightKey.self,
+                                        value: contentGeo.size.height
+                                    )
+                                }
+                            )
+                    }
+                    .onPreferenceChange(TokenCardStackHeightKey.self) { height in
+                        if abs(height - measuredStackHeight) > 0.5 {
+                            measuredStackHeight = height
+                        }
                     }
                     .frame(
                         width: TokenViewMetrics.cardWidth + shadowPad * 2,
+                        height: viewportHeight,
                         alignment: .top
                     )
-                    .frame(maxHeight: maxStackHeight, alignment: .top)
                     .padding(.top, topPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
@@ -96,6 +120,11 @@ public struct TokenPopupOverlay: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: visibleSessions.map(\.sessionId))
+        .onChange(of: visibleSessions.count) { _, count in
+            if count <= 1 {
+                measuredStackHeight = 0
+            }
+        }
         .allowsHitTesting(!visibleSessions.isEmpty)
         .zIndex(70)
     }
