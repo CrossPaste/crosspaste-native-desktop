@@ -33,10 +33,12 @@ use crate::net::telnet_helper::TelnetHelper;
 use crate::net::ws::{WsClientConnector, WsSessionManager};
 use crate::pairing::acceptance_window::PairingAcceptanceWindow;
 use crate::pairing::protocol_service::{PairingProtocolV3Service, PairingV3Timings};
+use crate::pairing::qr_token_service::QrTokenService;
 use crate::pairing::rate_limiter::PairingRateLimiter;
 use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
+use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
 use crate::paste::plugin::process_plugin::process_plugins;
@@ -91,6 +93,7 @@ pub fn open_with_logging(bootstrap: Bootstrap) -> Option<AppModule> {
 /// The services this run created.
 pub struct AppModule {
     pub pairing_protocol_v3_service: Arc<PairingProtocolV3Service>,
+    qr_token_service: Arc<QrTokenService>,
     pub sync_client_api: Arc<SyncClientApi>,
     app_info: crosspaste_core::app_info::AppInfo,
     server_port_receiver: tokio::sync::watch::Receiver<u16>,
@@ -326,8 +329,15 @@ impl AppModule {
             Arc::new(PairingAcceptanceWindow::with_defaults(clock.clone())),
             Arc::new(move || pairing_v3_enabled),
             PairingV3Timings::default(),
-            clock,
+            clock.clone(),
         ));
+        let qr_token_service = Arc::new(QrTokenService::new(
+            network_interface_service.clone(),
+            sync_info_factory.clone(),
+            clock.clone(),
+        ));
+        let qr_rate_limiter = Arc::new(PairingRateLimiter::with_defaults(clock));
+        let version_coordinator = Arc::new(PairingVersionCoordinator::new());
 
         // Network module: server
         let pull_routing = Arc::new(
@@ -372,6 +382,11 @@ impl AppModule {
             config_manager: Some(config_manager.clone()),
             acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
             show_pairing_code_tx: Some(show_pairing_code_tx),
+            qr_token_service: Some(qr_token_service.clone()),
+            qr_rate_limiter: Some(qr_rate_limiter),
+            version_coordinator: Some(version_coordinator),
+            pairing_v3_service: Some(pairing_protocol_v3_service.clone()),
+            nearby_devices: discovery.as_ref().map(|d| d.nearby_devices()),
         });
         let paste_server = PasteServer::new(
             bootstrap.config.port,
@@ -388,6 +403,7 @@ impl AppModule {
 
         Ok(Self {
             pairing_protocol_v3_service,
+            qr_token_service,
             sync_client_api,
             app_info,
             server_port_receiver,
@@ -463,6 +479,10 @@ impl AppModule {
 
     pub fn show_pairing_code_receiver(&self) -> tokio::sync::watch::Receiver<u64> {
         self.show_pairing_code_receiver.clone()
+    }
+
+    pub fn qr_token_service(&self) -> &Arc<QrTokenService> {
+        &self.qr_token_service
     }
 
     pub fn discovery(&self) -> Option<&Arc<MdnsDiscovery>> {
@@ -664,6 +684,7 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        self.qr_token_service.stop();
         self.pid_file.stop();
         self.sync_manager.notify_exit().await;
         if let Some(worker) = self.sync_worker.take() {

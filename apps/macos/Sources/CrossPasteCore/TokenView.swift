@@ -1,3 +1,6 @@
+import AppKit
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import CrossPasteFFI
 import Foundation
 import SwiftUI
@@ -410,30 +413,152 @@ private struct TokenDisplayBox: View {
     }
 }
 
-// MARK: - Pairing Code Sidebar Screen (`PairingCodeContentView.kt` parity)
+// MARK: - Pairing Code Sidebar Screen (`PairingCodeContentView.kt` 1:1 parity)
 
-/// Pairing Code screen that arms and renews the local Pairing v3 acceptance window while visible
-/// (clearing any proof-failure lock) and exposes the `allow_remote_show_pairing_code` setting.
+/// Exact sizing and countdown helpers matching Kotlin `PairingCodeContentView.kt` and `DesktopQRCodeImage.kt`.
+public enum PairingCodeMetrics {
+    /// Fixed bitmap resolution matching Kotlin `val qrBitmapSize = 512`.
+    public static let qrBitmapSize: Int = 512
+    /// ZXing `QRCodeWriter` default quiet zone (4 modules per side).
+    public static let qrQuietZoneModules: Int = 4
+    /// QR display size bounds matching Kotlin `(maxWidth * 0.65f).coerceIn(120.dp, 320.dp)`.
+    public static let qrWidthRatio: CGFloat = 0.65
+    public static let qrMinDisplaySize: CGFloat = 120
+    public static let qrMaxDisplaySize: CGFloat = 320
+    /// Default QR token lifetime in seconds matching Kotlin `AppTokenService` (`100 * 300ms = 30s`).
+    public static let qrLifetimeSeconds: Int64 = 30
+
+    public static func qrDisplaySize(forAvailableWidth availableWidth: CGFloat) -> CGFloat {
+        min(qrMaxDisplaySize, max(qrMinDisplaySize, availableWidth * qrWidthRatio))
+    }
+
+    /// Whole seconds remaining before the current QR payload expires, clamped to `0...30`.
+    /// Returns `30` while loading (`expiresAt <= 0`) so the countdown never flashes `0`.
+    public static func qrSecondsRemaining(expiresAt: Int64, nowEpochMillis: Int64) -> Int64 {
+        guard expiresAt > 0 else { return qrLifetimeSeconds }
+        let remaining = PairingTokenCardLogic.secondsUntil(
+            expiresAt: expiresAt,
+            nowEpochMillis: nowEpochMillis
+        )
+        return min(qrLifetimeSeconds, remaining)
+    }
+}
+
+/// Renders a crisp, pixel-aligned QR code bitmap matching Kotlin `DesktopQRCodeImage.kt`
+/// (512x512 RGB with ZXing's 4-module quiet zone and pure white background, no antialiasing).
+public enum PairingQRCodeRenderer {
+    private static let context = CIContext(options: [.useSoftwareRenderer: false])
+
+    public static func render(
+        payload: String,
+        pixelSize: Int = PairingCodeMetrics.qrBitmapSize
+    ) -> NSImage? {
+        guard !payload.isEmpty, pixelSize > 0, let data = payload.data(using: .utf8) else {
+            return nil
+        }
+
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = data
+        // Matches ZXing `QRCodeWriter.encode` default (`ErrorCorrectionLevel.L`).
+        filter.correctionLevel = "L"
+
+        guard let outputImage = filter.outputImage else { return nil }
+        let extent = outputImage.extent.integral
+        guard extent.width > 0, extent.height > 0,
+              let rawCGImage = context.createCGImage(outputImage, from: extent)
+        else {
+            return nil
+        }
+
+        let inputWidth = Int(extent.width)
+        let inputHeight = Int(extent.height)
+        let quietZone = PairingCodeMetrics.qrQuietZoneModules
+        let qrWidth = inputWidth + quietZone * 2
+        let qrHeight = inputHeight + quietZone * 2
+        let multiple = max(1, min(pixelSize / qrWidth, pixelSize / qrHeight))
+        let drawWidth = inputWidth * multiple
+        let drawHeight = inputHeight * multiple
+        let leftPadding = (pixelSize - drawWidth) / 2
+        let bottomPadding = (pixelSize - drawHeight) / 2
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let cgContext = CGContext(
+            data: nil,
+            width: pixelSize,
+            height: pixelSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
+        }
+
+        cgContext.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        cgContext.fill(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
+        cgContext.interpolationQuality = .none
+        cgContext.setShouldAntialias(false)
+        cgContext.draw(
+            rawCGImage,
+            in: CGRect(x: leftPadding, y: bottomPadding, width: drawWidth, height: drawHeight)
+        )
+
+        guard let finalImage = cgContext.makeImage() else { return nil }
+        return NSImage(cgImage: finalImage, size: NSSize(width: pixelSize, height: pixelSize))
+    }
+}
+
+private struct QRCodeLoadingSpinner: View {
+    let containerSize: CGFloat
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var rotationDegrees: Double = 0
+
+    var body: some View {
+        let iconSize = min(48, max(28, containerSize * 0.22))
+        CrossPasteIconView(.autorenew, size: iconSize)
+            .foregroundStyle(theme.primary)
+            .rotationEffect(.degrees(rotationDegrees))
+            .frame(width: containerSize, height: containerSize)
+            .onAppear {
+                rotationDegrees = 0
+                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
+                    rotationDegrees = 360
+                }
+            }
+    }
+}
+
+/// 1:1 macOS implementation of Kotlin `PairingCodeContentView.kt`:
+/// - Displays the live 30-second rotating QR pairing code (`QRCodeGenerator.encodeSyncInfo`)
+/// - Arms and renews the local Pairing v3 acceptance window while visible via a local gesture
+/// - Exposes the `allow_remote_show_pairing_code` switch matching `SettingListSwitchItem`.
 public struct PairingCodePageView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var devicesStore: DevicesStore
     public var isWindowVisible: Bool
+    public var isWindowMiniaturized: Bool
     public var allowLocalPairingAcceptance: Bool
 
     @Environment(\.crossPasteTheme) private var theme
+    @State private var cachedQrPayload: String?
+    @State private var cachedQrImage: NSImage?
+    @State private var isRemoteToggleHovered = false
 
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
         devicesStore: DevicesStore,
         isWindowVisible: Bool = true,
+        isWindowMiniaturized: Bool = false,
         allowLocalPairingAcceptance: Bool = true
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
         self.devicesStore = devicesStore
         self.isWindowVisible = isWindowVisible
+        self.isWindowMiniaturized = isWindowMiniaturized
         self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
     }
 
@@ -441,25 +566,44 @@ public struct PairingCodePageView: View {
         isWindowVisible && allowLocalPairingAcceptance
     }
 
-    public var body: some View {
-        let localDevice = devicesStore.snapshot.localDevice
-        let isLocked = devicesStore.snapshot.acceptanceLocked
-        let cardShape = RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
+    private var shouldActivatePairingQr: Bool {
+        isWindowVisible && !isWindowMiniaturized
+    }
 
-        MainWindowScrollView {
-            VStack(spacing: 0) {
+    private func refreshRenderedQrImage(for payload: String?) {
+        guard payload != cachedQrPayload else { return }
+        cachedQrPayload = payload
+        if let payload, !payload.isEmpty {
+            cachedQrImage = PairingQRCodeRenderer.render(payload: payload)
+        } else {
+            cachedQrImage = nil
+        }
+    }
+
+    public var body: some View {
+        let snapshot = devicesStore.snapshot
+        let isLocked = snapshot.acceptanceLocked
+        let cardShape = RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
+        let qrBoxShape = RoundedRectangle(cornerRadius: CrossPasteUISize.xLarge, style: .continuous)
+
+        GeometryReader { proxy in
+            let qrDisplaySize = PairingCodeMetrics.qrDisplaySize(forAvailableWidth: proxy.size.width)
+
+            MainWindowScrollView {
                 VStack(spacing: 0) {
+                    // Top QR scanner icon badge (`xxxxLarge` 48x48, `mediumRoundedCornerShape` 16pt)
                     ZStack {
                         RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
                             .fill(theme.primaryContainer)
                             .frame(width: CrossPasteUISize.xxxxLarge, height: CrossPasteUISize.xxxxLarge)
 
-                        CrossPasteIconView(.vpnKey, size: CrossPasteUISize.xxLarge)
+                        CrossPasteIconView(.qrCodeScanner, size: CrossPasteUISize.xxLarge)
                             .foregroundStyle(theme.onPrimaryContainer)
                     }
 
                     Spacer().frame(height: CrossPasteUISize.medium)
 
+                    // Conditional Pairing v3 acceptance-window lock banner
                     if isLocked {
                         Text(localeStore.t("pairing_v3_window_locked"))
                             .font(theme.font(size: 12, weight: .regular))
@@ -467,72 +611,102 @@ public struct PairingCodePageView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, CrossPasteUISize.medium)
                             .padding(.vertical, CrossPasteUISize.small2X)
-                            .frame(maxWidth: .infinity)
                             .background(theme.errorContainer)
                             .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous))
 
                         Spacer().frame(height: CrossPasteUISize.medium)
                     }
 
-                    Text(localeStore.t("pairing_code"))
-                        .font(theme.font(size: 22, weight: .bold))
+                    // Title (`headlineSmall` 24pt Bold)
+                    Text(localeStore.t("qr_scan_title"))
+                        .font(theme.font(size: 24, weight: .bold))
                         .foregroundStyle(theme.onSurface)
                         .multilineTextAlignment(.center)
 
                     Spacer().frame(height: CrossPasteUISize.tiny)
 
-                    Text(localeStore.t("pairing_v3_waiting"))
-                        .font(theme.font(size: 13, weight: .regular))
+                    // Subtitle (`bodySmall` 12pt)
+                    Text(localeStore.t("qr_scan_instruction"))
+                        .font(theme.font(size: 12, weight: .regular))
                         .foregroundStyle(theme.onSurfaceVariant)
                         .multilineTextAlignment(.center)
 
-                    Spacer().frame(height: CrossPasteUISize.large2X)
+                    Spacer().frame(height: CrossPasteUISize.medium)
 
-                    // Local device identity summary card so the user can recognize this machine from mobile/peer.
-                    VStack(spacing: CrossPasteUISize.tiny) {
-                        HStack(spacing: CrossPasteUISize.small2X) {
-                            CrossPasteIconView(localDevice.platformKind.icon, size: CrossPasteUISize.large2X)
-                                .foregroundStyle(theme.primary)
-                            Text(localDevice.deviceName)
-                                .font(theme.font(size: 15, weight: .semibold))
-                                .foregroundStyle(theme.onSurface)
-                                .lineLimit(1)
-                        }
-
-                        if localDevice.port > 0 {
-                            Text("\(localeStore.t("port")): \(localDevice.port)")
-                                .font(theme.font(size: 12, weight: .regular).monospacedDigit())
-                                .foregroundStyle(theme.onSurfaceVariant)
+                    // Elevated white QR card (`xLargeRoundedCornerShape` 24pt, 1pt outlineVariant border, soft shadow)
+                    ZStack {
+                        if let qrImage = cachedQrImage {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: qrDisplaySize, height: qrDisplaySize)
+                                .clipShape(
+                                    RoundedRectangle(
+                                        cornerRadius: CrossPasteUISize.small2X,
+                                        style: .continuous
+                                    )
+                                )
+                                .accessibilityLabel(localeStore.t("qr_scan_title"))
+                        } else {
+                            QRCodeLoadingSpinner(containerSize: qrDisplaySize)
                         }
                     }
-                    .padding(.horizontal, CrossPasteUISize.large2X)
-                    .padding(.vertical, CrossPasteUISize.medium)
-                    .frame(maxWidth: .infinity)
-                    .background(theme.contentBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous))
+                    .frame(width: qrDisplaySize, height: qrDisplaySize)
+                    .background(
+                        qrBoxShape
+                            .fill(Color.white)
+                            .shadow(
+                                color: Color.black.opacity(theme.isDark ? 0.35 : 0.14),
+                                radius: 6,
+                                x: 0,
+                                y: 2
+                            )
+                    )
                     .overlay(
-                        RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
-                            .stroke(theme.outlineVariant.opacity(0.6), lineWidth: 1)
+                        qrBoxShape.stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
                     )
 
                     Spacer().frame(height: CrossPasteUISize.medium)
 
+                    // Security protection row (`verified_user` 16pt + `labelSmall`)
                     HStack(spacing: CrossPasteUISize.tiny3X) {
                         CrossPasteIconView(.verifiedUser, size: CrossPasteUISize.medium)
                             .foregroundStyle(theme.successColor)
                         Text(localeStore.t("qr_security_protection"))
-                            .font(theme.font(size: 12, weight: .regular))
+                            .font(theme.font(size: 11, weight: .medium))
                             .foregroundStyle(theme.onSurfaceVariant)
                     }
 
-                    Spacer().frame(height: CrossPasteUISize.large2X)
+                    Spacer().frame(height: CrossPasteUISize.tiny)
 
-                    // `allow_remote_show_pairing_code` toggle (`PairingCodeContentView.kt` lines 237-242)
+                    // Live 30s expiry countdown (`labelSmall`, `letterSpacing = 0.5.sp`, `outline`)
+                    TimelineView(.periodic(from: .now, by: 0.25)) { timeline in
+                        let nowMillis = Int64((timeline.date.timeIntervalSince1970 * 1000.0).rounded())
+                        let secondsRemaining = PairingCodeMetrics.qrSecondsRemaining(
+                            expiresAt: devicesStore.snapshot.qrCodeExpiresAt,
+                            nowEpochMillis: nowMillis
+                        )
+                        Text(
+                            localeStore.t(
+                                "qr_expiry_info",
+                                ["seconds": String(secondsRemaining)]
+                            )
+                        )
+                        .font(theme.font(size: 11, weight: .medium).monospacedDigit())
+                        .tracking(0.5)
+                        .foregroundStyle(theme.outline)
+                    }
+
+                    Spacer().frame(height: CrossPasteUISize.medium)
+
+                    // `SettingListSwitchItem` (`allow_remote_show_pairing_code`, transparent container, minHeight 60pt)
                     HStack(spacing: CrossPasteUISize.medium) {
                         Text(localeStore.t("allow_remote_show_pairing_code"))
                             .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         Spacer(minLength: CrossPasteUISize.tiny)
                         Toggle(
                             "",
@@ -547,34 +721,54 @@ public struct PairingCodePageView: View {
                         .labelsHidden()
                     }
                     .padding(.horizontal, CrossPasteUISize.medium)
-                    .padding(.vertical, CrossPasteUISize.small2X)
-                    .background(theme.contentBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous))
+                    .padding(.vertical, 12)
+                    .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+                    .background(
+                        RoundedRectangle(cornerRadius: CrossPasteUISize.small2X, style: .continuous)
+                            .fill(isRemoteToggleHovered ? theme.onSurface.opacity(0.04) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        let next = !settingsStore.snapshot.enableRemoteShowPairingCode
+                        settingsStore.update(SettingsPatch(enableRemoteShowPairingCode: next))
+                    }
+                    .onHover { hovered in
+                        isRemoteToggleHovered = hovered
+                    }
+
+                    Spacer().frame(height: CrossPasteUISize.tiny)
                 }
                 .padding(.horizontal, CrossPasteUISize.xxLarge)
-                .padding(.vertical, CrossPasteUISize.xLarge)
-                .frame(maxWidth: .infinity)
-                .background(theme.sectionCardBackground)
-                .clipShape(cardShape)
-                .overlay(
-                    cardShape.stroke(theme.sectionCardBorder, lineWidth: 1)
-                )
+                .padding(.vertical, CrossPasteUISize.tiny)
+                .frame(width: proxy.size.width)
+                .frame(minHeight: proxy.size.height, alignment: .center)
             }
-            .padding(.horizontal, CrossPasteUISize.medium)
-            .padding(.bottom, CrossPasteUISize.medium)
         }
-        // Mirrors Kotlin `PairingV3AcceptanceWindowEffect`:
-        // Local open only while the page and host window are visible from a local user gesture
-        // (clears lock + resets failure budget), renew every half-window via `DevicesStore`,
-        // and close on hide/leave.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.sectionCardBackground)
+        .clipShape(cardShape)
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.bottom, CrossPasteUISize.medium)
+        // Mirrors Kotlin `PairingV3AcceptanceWindowEffect` + `DisposableEffect(appTokenApi.startRefresh)`:
+        // - Local Pairing v3 acceptance opens only on local user gesture and closes on hide/leave.
+        // - QR bearer token rotation starts whenever the page is visible and stops on hide/leave.
         .onAppear {
             devicesStore.setLocalPairingAcceptanceActive(shouldActivateLocalAcceptance)
+            devicesStore.setPairingQrActive(shouldActivatePairingQr)
+            refreshRenderedQrImage(for: devicesStore.snapshot.qrCodePayload)
         }
         .onChange(of: shouldActivateLocalAcceptance) { _, active in
             devicesStore.setLocalPairingAcceptanceActive(active)
         }
+        .onChange(of: shouldActivatePairingQr) { _, active in
+            devicesStore.setPairingQrActive(active)
+        }
+        .onChange(of: devicesStore.snapshot.qrCodePayload) { _, payload in
+            refreshRenderedQrImage(for: payload)
+        }
         .onDisappear {
             devicesStore.setLocalPairingAcceptanceActive(false)
+            devicesStore.setPairingQrActive(false)
         }
     }
 }

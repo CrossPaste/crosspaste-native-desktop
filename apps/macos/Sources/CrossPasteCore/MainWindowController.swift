@@ -181,6 +181,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private var lastFrame: NSRect?
     private var alwaysOnTop = false
     private var isWindowVisible = false
+    private var isWindowMiniaturized = false
     private var allowLocalPairingAcceptance = false
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
@@ -212,6 +213,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         }
 
         isWindowVisible = true
+        isWindowMiniaturized = false
         switch trigger {
         case .user:
             allowLocalPairingAcceptance = true
@@ -242,6 +244,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         devicesStore.setLocalPairingAcceptanceActive(
             isWindowVisible && allowLocalPairingAcceptance && router.currentRoute == .pairingCode
         )
+        devicesStore.setPairingQrActive(
+            isWindowVisible && !isWindowMiniaturized && router.currentRoute == .pairingCode
+        )
     }
 
     public func hide() {
@@ -249,8 +254,10 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         lastFrame = window.frame
         onEndSearchWindowHeightPreview?()
         isWindowVisible = false
+        isWindowMiniaturized = false
         allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
+        devicesStore.setPairingQrActive(false)
         window.orderOut(nil)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
@@ -290,10 +297,24 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     public func windowWillClose(_ notification: Notification) {
         isWindowVisible = false
+        isWindowMiniaturized = false
         allowLocalPairingAcceptance = false
         devicesStore.setLocalPairingAcceptanceActive(false)
+        devicesStore.setPairingQrActive(false)
         rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
+    }
+
+    public func windowDidMiniaturize(_ notification: Notification) {
+        isWindowMiniaturized = true
+        devicesStore.setPairingQrActive(false)
+        rebuildRootView()
+    }
+
+    public func windowDidDeminiaturize(_ notification: Notification) {
+        isWindowMiniaturized = false
+        devicesStore.setPairingQrActive(isWindowVisible && router.currentRoute == .pairingCode)
+        rebuildRootView()
     }
 
     public func windowDidMove(_ notification: Notification) {
@@ -352,6 +373,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             router: router,
             alwaysOnTop: alwaysOnTop,
             isWindowVisible: isWindowVisible,
+            isWindowMiniaturized: isWindowMiniaturized,
             allowLocalPairingAcceptance: allowLocalPairingAcceptance,
             onUserNavigation: { [weak self] in
                 guard let self, self.isWindowVisible, !self.allowLocalPairingAcceptance else { return }

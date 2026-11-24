@@ -2,6 +2,7 @@
 //! sync info header).
 
 pub mod fail;
+pub mod qr_code;
 pub mod sync_info_header;
 pub mod txt_record;
 pub mod uri_path;

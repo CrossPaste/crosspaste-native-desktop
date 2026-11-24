@@ -103,6 +103,7 @@ impl AppHost {
             app.config_manager().clone(),
             app.sync_client_api.clone(),
             app.pairing_protocol_v3_service.clone(),
+            app.qr_token_service().clone(),
             localization.clone(),
             notifications.clone(),
             runtime.clone(),
@@ -444,6 +445,22 @@ impl AppHost {
             return Err(UiError::HostStopped);
         }
         self.devices.pairing_v3_close_acceptance_window();
+        Ok(())
+    }
+
+    pub fn pairing_qr_start(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pairing_qr_start();
+        Ok(())
+    }
+
+    pub fn pairing_qr_stop(&self) -> Result<(), UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.devices.pairing_qr_stop();
         Ok(())
     }
 
