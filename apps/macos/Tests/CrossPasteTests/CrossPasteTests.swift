@@ -4601,10 +4601,8 @@ final class CrossPasteTests: XCTestCase {
             rootView: HistoryPanelView(
                 store: store,
                 focusToken: 1,
-                isAccessibilityTrusted: true,
                 onSelectPaste: { _, _ in },
-                onClose: {},
-                onOpenAccessibilitySettings: {}
+                onClose: {}
             )
         )
         hosting.frame = NSRect(origin: .zero, size: panel.frame.size)

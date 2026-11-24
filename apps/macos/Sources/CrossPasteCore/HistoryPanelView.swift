@@ -7,6 +7,8 @@ import SwiftUI
 /// submit, and Escape cancellation.
 private struct InlineTagTextField: NSViewRepresentable {
     @Binding var text: String
+    let textColor: NSColor
+    let cursorColor: NSColor
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
@@ -23,7 +25,7 @@ private struct InlineTagTextField: NSViewRepresentable {
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: 12, weight: .semibold)
-        field.textColor = .labelColor
+        field.textColor = textColor
         field.usesSingleLineMode = true
         field.lineBreakMode = .byClipping
         field.cell?.isScrollable = true
@@ -39,6 +41,14 @@ private struct InlineTagTextField: NSViewRepresentable {
         if nsView.font != desiredFont {
             nsView.font = desiredFont
         }
+        if nsView.textColor != textColor {
+            nsView.textColor = textColor
+        }
+        if let editor = nsView.currentEditor() as? NSTextView,
+           editor.insertionPointColor != cursorColor
+        {
+            editor.insertionPointColor = cursorColor
+        }
         let isComposing = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() ?? false
         if !isComposing && nsView.stringValue != text {
             nsView.stringValue = text
@@ -48,7 +58,8 @@ private struct InlineTagTextField: NSViewRepresentable {
             DispatchQueue.main.async {
                 guard let window = nsView.window else { return }
                 window.makeFirstResponder(nsView)
-                if let editor = nsView.currentEditor() {
+                if let editor = nsView.currentEditor() as? NSTextView {
+                    editor.insertionPointColor = cursorColor
                     editor.selectAll(nil)
                 }
             }
@@ -110,13 +121,14 @@ private struct InlineTagTextField: NSViewRepresentable {
     }
 }
 
-/// Inline editable pill chip matching Kotlin `EditableTagChip.kt` interaction while preserving the
-/// macOS translucent pill material and unified tag chip height.
+/// Inline editable pill chip matching Kotlin `EditableTagChip.kt` (opaque surface-flattened tint,
+/// emphasized accent border + 1pt bottom lip, and themed close button).
 private struct EditableTagChipView: View {
     let color: Int64
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
+    @Environment(\.crossPasteTheme) private var theme
     @State private var text: String
 
     init(
@@ -132,16 +144,17 @@ private struct EditableTagChipView: View {
     }
 
     var body: some View {
-        let dotColor = ColorFormatting.swiftUIColor(fromArgb: Int32(truncatingIfNeeded: color))
+        let palette = TagChipPalette.resolve(tagColor: color, theme: theme)
+        let contentNSColor = NSColor(argb: palette.contentArgb)
 
         HStack(spacing: 6) {
             Circle()
-                .fill(dotColor)
+                .fill(palette.accent)
                 .frame(width: 8, height: 8)
 
             ZStack(alignment: .leading) {
                 Text(text.isEmpty ? " " : text)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(theme.font(size: 12, weight: .semibold))
                     .lineLimit(1)
                     .padding(.trailing, 6)
                     .opacity(0)
@@ -149,6 +162,8 @@ private struct EditableTagChipView: View {
 
                 InlineTagTextField(
                     text: $text,
+                    textColor: contentNSColor,
+                    cursorColor: contentNSColor,
                     onSubmit: onSubmit,
                     onCancel: onCancel
                 )
@@ -159,24 +174,255 @@ private struct EditableTagChipView: View {
             Button {
                 onSubmit(text)
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                CrossPasteIconView(.close, size: 14)
+                    .foregroundStyle(palette.closeIcon)
                     .frame(width: 16, height: 16)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("Done")
         }
-        .padding(.leading, 10)
+        .padding(.leading, 12)
         .padding(.trailing, 8)
         .frame(height: SearchWindowMetrics.tagChipHeight)
-        .background(Color.accentColor.opacity(0.12))
-        .clipShape(Capsule())
+        .background {
+            ZStack {
+                Capsule()
+                    .fill(palette.accent)
+                    .offset(y: TagChipEdge.selected.lipDepth)
+                Capsule()
+                    .fill(palette.container)
+            }
+        }
         .overlay(
             Capsule()
-                .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 1.5)
+                .strokeBorder(palette.accent, lineWidth: TagChipEdge.selected.borderWidth)
         )
+    }
+}
+
+/// Clickable keyboard-cap button matching Kotlin `KeyboardView.kt` (`surfaceContainerHighest` fill,
+/// `1pt outlineVariant` border, `onSurface` bold monospaced label).
+private struct QuickPasteKeycapButton: View {
+    let label: String
+    let isMonospace: Bool
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        Button(action: action) {
+            Text(label)
+                .font(
+                    isMonospace
+                        ? .system(size: 13, weight: .bold, design: .monospaced)
+                        : theme.font(size: 13, weight: .bold)
+                )
+                .foregroundStyle(theme.onSurface)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    shape.fill(theme.surfaceContainerHighest)
+                        .overlay(
+                            shape.fill(isHovered ? theme.onSurface.opacity(0.06) : Color.clear)
+                        )
+                )
+                .clipShape(shape)
+                .overlay(
+                    shape.strokeBorder(theme.outlineVariant, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help("Paste selected item")
+    }
+}
+
+/// Top-bar icon button matching Kotlin `GeneralIconButton` (`transparent` idle container,
+/// `primary` icon tint, subtle rounded hover highlight).
+private struct TopBarIconButton: View {
+    let icon: CrossPasteIcon
+    let iconSize: CGFloat
+    let buttonSize: CGFloat
+    let helpText: String
+    let isKeyboardHighlighted: Bool
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: action) {
+            CrossPasteIconView(icon, size: iconSize)
+                .foregroundStyle(theme.primary)
+                .frame(width: buttonSize, height: buttonSize)
+                .background(
+                    shape.fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                )
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .keyboardHighlightRing(visible: isKeyboardHighlighted, outset: 0, cornerRadius: 6)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(helpText)
+    }
+}
+
+/// Trailing `+` button in the tag bar, matching Kotlin `AddTagChip` (`AssistChip` with transparent
+/// container, no border, `32pt` capsule height, and `primary` add icon).
+private struct AddTagChipButton: View {
+    let isHighlighted: Bool
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            CrossPasteIconView(.add, size: 16)
+                .foregroundStyle(theme.primary)
+                .padding(.horizontal, 12)
+                .frame(minWidth: SearchWindowMetrics.tagAddChipMinWidth)
+                .frame(height: SearchWindowMetrics.tagChipHeight)
+                .background(
+                    Capsule()
+                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .keyboardHighlightRing(visible: isHighlighted)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help("New tag")
+    }
+}
+
+/// Read-only tag pill chip matching Kotlin `TagChip` (`EditableTagChip.kt`) with opaque pastel
+/// tint, rest/hover/selected border + 1pt bottom lip, hover highlight, and drag lift styling.
+private struct TagChipPillView: View {
+    let tag: PasteTagViewModel
+    let isSelected: Bool
+    let isHighlighted: Bool
+    let isDragging: Bool
+    let dragOffsetX: CGFloat
+    let renameTitle: String
+    let deleteTitle: String
+    let onTap: () -> Void
+    let onDoubleTap: () -> Void
+    let onRename: () -> Void
+    let onSelectColor: (Int64) -> Void
+    let onDelete: () -> Void
+    let onDragChanged: (CGFloat, Bool) -> Void
+    let onDragEnded: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+    @State private var dragStartTranslationX: CGFloat = 0
+
+    var body: some View {
+        let palette = TagChipPalette.resolve(tagColor: tag.color, theme: theme)
+        let edge: TagChipEdge = isSelected ? .selected : (isHovered ? .hovered : .rest)
+        let fillColor: Color = isDragging
+            ? theme.surfaceContainerHighest
+            : (isSelected ? palette.selectedContainer : palette.container)
+
+        let reorderGesture = LongPressGesture(minimumDuration: 0.2)
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("TagBarSpace")))
+            .onChanged { value in
+                switch value {
+                case .first(true):
+                    break
+                case let .second(true, drag):
+                    if !isDragging {
+                        dragStartTranslationX = drag?.translation.width ?? 0
+                        onDragChanged(0, true)
+                    } else if let drag {
+                        let deltaX = drag.translation.width - dragStartTranslationX
+                        dragStartTranslationX = drag.translation.width
+                        onDragChanged(deltaX, false)
+                    }
+                default:
+                    break
+                }
+            }
+            .onEnded { _ in
+                if isDragging {
+                    onDragEnded()
+                }
+                dragStartTranslationX = 0
+            }
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(palette.accent)
+                .frame(width: 8, height: 8)
+            Text(tag.name)
+                .font(theme.font(size: 12, weight: .semibold))
+                .foregroundStyle(palette.content)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: SearchWindowMetrics.tagChipHeight)
+        .background {
+            ZStack {
+                if edge.lipDepth > 0 && !isDragging {
+                    Capsule()
+                        .fill(palette.accent)
+                        .offset(y: edge.lipDepth)
+                }
+                Capsule()
+                    .fill(fillColor)
+            }
+        }
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.borderColor(for: edge), lineWidth: edge.borderWidth)
+        )
+        .keyboardHighlightRing(visible: isHighlighted)
+        .scaleEffect(isDragging ? 1.05 : 1.0)
+        .shadow(color: .black.opacity(isDragging ? 0.22 : 0), radius: isDragging ? 4 : 0, y: 2)
+        .offset(x: isDragging ? dragOffsetX : 0)
+        .zIndex(isDragging ? 10 : 0)
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: TagChipFramePreferenceKey.self,
+                    value: [tag.id: geo.frame(in: .named("TagBarSpace"))]
+                )
+            }
+        )
+        .contentShape(Capsule())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .onTapGesture(count: 2) {
+            onDoubleTap()
+        }
+        .onTapGesture(count: 1) {
+            onTap()
+        }
+        .highPriorityGesture(reorderGesture)
+        .overlay {
+            TagContextMenuOverlay(
+                selectedColor: tag.color,
+                renameTitle: renameTitle,
+                deleteTitle: deleteTitle,
+                onRename: onRename,
+                onSelectColor: onSelectColor,
+                onDelete: onDelete
+            )
+        }
     }
 }
 
@@ -416,17 +662,15 @@ public struct HistoryPanelView: View {
     @ObservedObject public var store: HistoryStore
     public let focusToken: Int
     public let previousAppName: String?
-    public let isAccessibilityTrusted: Bool
     public let onSelectPaste: (Int64, PasteWriteMode) -> Void
     public let onClose: () -> Void
-    public let onOpenAccessibilitySettings: () -> Void
     public let onOpenSettings: () -> Void
     public let onOpenTypeMenu: (CGRect) -> Void
     public let onSearchFieldFrameChange: (CGRect) -> Void
 
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
-    @State private var dragStartTranslationX: CGFloat = 0
 
     @State private var visibleCardIndices: Set<Int> = []
     @ObservedObject private var localeStore: LocaleStore
@@ -435,14 +679,28 @@ public struct HistoryPanelView: View {
     @State private var searchFieldFrame: CGRect = .zero
     @StateObject private var cardStripScrollController = HorizontalScrollController()
 
+    private var activeTheme: CrossPasteTheme {
+        let isDark = CrossPasteFFI.resolveIsDark(
+            themeMode: store.themeMode,
+            isSystemDark: systemColorScheme == .dark
+        )
+        return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
+    }
+
+    private var preferredScheme: ColorScheme? {
+        switch store.themeMode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
+
     public init(
         store: HistoryStore,
         focusToken: Int,
         previousAppName: String? = nil,
-        isAccessibilityTrusted: Bool,
         onSelectPaste: @escaping (Int64, PasteWriteMode) -> Void,
         onClose: @escaping () -> Void,
-        onOpenAccessibilitySettings: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void = {},
         onOpenTypeMenu: @escaping (CGRect) -> Void = { _ in },
         onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in }
@@ -451,10 +709,8 @@ public struct HistoryPanelView: View {
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self.focusToken = focusToken
         self.previousAppName = previousAppName
-        self.isAccessibilityTrusted = isAccessibilityTrusted
         self.onSelectPaste = onSelectPaste
         self.onClose = onClose
-        self.onOpenAccessibilitySettings = onOpenAccessibilitySettings
         self.onOpenSettings = onOpenSettings
         self.onOpenTypeMenu = onOpenTypeMenu
         self.onSearchFieldFrameChange = onSearchFieldFrameChange
@@ -462,28 +718,27 @@ public struct HistoryPanelView: View {
 
     public var body: some View {
         let metrics = SearchWindowMetrics(searchWindowHeight: store.searchWindowHeight)
+        let theme = activeTheme
 
         ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-                topBar
-                horizontalCardStrip(metrics: metrics)
+                topBar(theme: theme)
+                horizontalCardStrip(metrics: metrics, theme: theme)
             }
             .frame(maxWidth: .infinity, minHeight: metrics.windowHeight, maxHeight: metrics.windowHeight)
-            .background(.ultraThinMaterial)
-            .overlay(alignment: .top) {
-                Divider()
-            }
         }
         .coordinateSpace(name: "SearchWindowSpace")
+        .environment(\.crossPasteTheme, theme)
         .environment(\.crossPasteFontFamily, store.uiFontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+        .preferredColorScheme(preferredScheme)
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
             onSearchFieldFrameChange(frame)
         }
         .overlay(alignment: .topTrailing) {
             if let banner = store.bannerMessage, !banner.isEmpty {
-                toastBanner(banner)
+                toastBanner(banner, theme: theme)
                     .padding(.top, 8)
                     .padding(.trailing, 32)
             }
@@ -541,16 +796,19 @@ public struct HistoryPanelView: View {
 
     // MARK: - Top Bar (64 pt, matching SideSearchInputView.kt)
 
-    private var topBar: some View {
-        HStack(spacing: 14) {
-            leftRegion
+    private func topBar(theme: CrossPasteTheme) -> some View {
+        let minSearchWidth = min(600, max(360, stripWidth * 0.42))
+
+        return HStack(spacing: 0) {
+            leftRegion(theme: theme)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.leading, 32)
 
-            centerSearchField
-                .frame(minWidth: 360, idealWidth: 600, maxWidth: 800)
+            centerSearchField(theme: theme)
+                .frame(minWidth: minSearchWidth, idealWidth: 600, maxWidth: 800)
+                .layoutPriority(1)
 
-            rightRegion
+            rightRegion(theme: theme)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.trailing, 32)
         }
@@ -559,49 +817,50 @@ public struct HistoryPanelView: View {
         .zIndex(10)
     }
 
-    private var leftRegion: some View {
+    private func leftRegion(theme: CrossPasteTheme) -> some View {
         HStack(spacing: 8) {
             if let appName = previousAppName, !appName.isEmpty {
                 Text("\(localeStore.t("paste_to")) \(appName)")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .font(theme.font(size: 14, weight: .bold))
+                    .foregroundStyle(theme.onSurface)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                quickPasteView
+                quickPasteView(theme: theme)
             }
 
             Spacer(minLength: 4)
 
             if case let .unavailable(reason) = store.syncStatus {
-                Label(localeStore.t("sync_status_disconnected"), systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.orange)
-                    .help("Sync unavailable: \(reason)")
-            }
-
-            if !isAccessibilityTrusted {
-                Button(localeStore.t("accessibility_permission_btn")) {
-                    onOpenAccessibilitySettings()
+                HStack(spacing: 4) {
+                    CrossPasteIconView(.warning, size: 14)
+                        .foregroundStyle(theme.warningColor)
+                    Text(localeStore.t("sync_status_disconnected"))
+                        .font(theme.font(size: 11, weight: .medium))
+                        .foregroundStyle(theme.warningOnContainer)
                 }
-                .buttonStyle(.link)
-                .font(.system(size: 11))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(theme.warningContainer)
+                .clipShape(Capsule())
+                .padding(.trailing, 14)
+                .help("Sync unavailable: \(reason)")
             }
         }
     }
 
     /// 1:1 port of Kotlin `QuickPasteView.kt` + `KeyboardView.kt`: clickable keycaps `↵` / `Double-click`.
-    private var quickPasteView: some View {
+    private func quickPasteView(theme: CrossPasteTheme) -> some View {
         HStack(spacing: 8) {
-            quickPasteKeycap("↵") {
+            QuickPasteKeycapButton(label: "↵", isMonospace: true) {
                 if let selected = store.selectedCard {
                     onSelectPaste(selected.id, .default)
                 }
             }
             Text("/")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            quickPasteKeycap(localeStore.t("double_click")) {
+                .font(theme.font(size: 14, weight: .regular))
+                .foregroundStyle(theme.onSurface)
+            QuickPasteKeycapButton(label: localeStore.t("double_click"), isMonospace: false) {
                 if let selected = store.selectedCard {
                     onSelectPaste(selected.id, .default)
                 }
@@ -610,29 +869,15 @@ public struct HistoryPanelView: View {
         .fixedSize()
     }
 
-    private func quickPasteKeycap(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
-        .help("Paste selected item")
-    }
+    private func centerSearchField(theme: CrossPasteTheme) -> some View {
+        let isFocused = store.focusedZone == .searchInput
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let onSurfaceNS = NSColor(argb: theme.palette.scheme.onSurface)
+        let primaryNS = NSColor(argb: theme.palette.scheme.primary)
 
-    private var centerSearchField: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+        return HStack(spacing: 8) {
+            CrossPasteIconView(.search, size: 20)
+                .foregroundStyle(theme.primary)
 
             IMESearchField(
                 text: Binding(
@@ -641,7 +886,10 @@ public struct HistoryPanelView: View {
                 ),
                 placeholder: localeStore.t("search_clipboard"),
                 focusToken: focusToken,
-                isFocused: store.focusedZone == .searchInput,
+                isFocused: isFocused,
+                textColor: onSurfaceNS,
+                placeholderColor: onSurfaceNS.withAlphaComponent(0.5),
+                cursorColor: primaryNS,
                 onFocusChanged: { focused in
                     if focused && store.focusedZone != .searchInput {
                         store.focusZone(.searchInput)
@@ -658,8 +906,10 @@ public struct HistoryPanelView: View {
                 Button {
                     store.clearSearch()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    CrossPasteIconView(.close, size: 16)
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .help("Clear search")
@@ -667,10 +917,16 @@ public struct HistoryPanelView: View {
 
             typeFilterTrigger
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, 12)
+        .padding(.trailing, 6)
         .frame(height: 40)
-        .background(Color.primary.opacity(0.07))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.surfaceContainerHighest)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(isFocused ? theme.primary : theme.secondary)
+                .frame(height: isFocused ? 2 : 1)
+        }
+        .clipShape(shape)
         .background(
             GeometryReader { geo in
                 Color.clear.preference(
@@ -682,37 +938,31 @@ public struct HistoryPanelView: View {
     }
 
     private var typeFilterTrigger: some View {
-        Button {
+        TopBarIconButton(
+            icon: SearchWindowMetrics.icon(for: store.selectedKind),
+            iconSize: 20,
+            buttonSize: 32,
+            helpText: store.selectedKind.map { "Filter: \(SearchWindowMetrics.defaultTypeTitle(for: $0))" } ?? "Filter by type",
+            isKeyboardHighlighted: store.focusedZone == .typeFilter && !store.isTypeMenuOpen
+        ) {
             onOpenTypeMenu(searchFieldFrame)
-        } label: {
-            Image(systemName: SearchWindowMetrics.symbolName(for: store.selectedKind))
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .keyboardHighlightRing(
-            visible: store.focusedZone == .typeFilter && !store.isTypeMenuOpen,
-            outset: 0,
-            cornerRadius: 6
-        )
-        .help(store.selectedKind.map { "Filter: \(SearchWindowMetrics.defaultTypeTitle(for: $0))" } ?? "Filter by type")
     }
 
     // MARK: - Right Region: Tag Bar + Cancel Cut Pill + Settings Button
 
-    private var rightRegion: some View {
+    private func rightRegion(theme: CrossPasteTheme) -> some View {
         HStack(spacing: 14) {
             tagBarScrollView
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if store.pendingCutPasteId != nil {
-                cancelCutPill
+                cancelCutPill(theme: theme)
             }
 
             settingsButton
         }
+        .padding(.leading, 14)
     }
 
     private var tagBarScrollView: some View {
@@ -738,9 +988,42 @@ public struct HistoryPanelView: View {
                                     }
                                 )
                             } else {
-                                tagChip(
-                                    tag,
-                                    isHighlighted: isTagBarFocused && tag.id == highlightedTagId
+                                TagChipPillView(
+                                    tag: tag,
+                                    isSelected: store.selectedTagId == tag.id,
+                                    isHighlighted: isTagBarFocused && tag.id == highlightedTagId,
+                                    isDragging: tagDragState.isDragging(tag.id),
+                                    dragOffsetX: tagDragState.dragOffsetX,
+                                    renameTitle: localeStore.t("rename"),
+                                    deleteTitle: localeStore.t("delete"),
+                                    onTap: {
+                                        store.toggleTagFilter(tag.id)
+                                        store.focusZone(.pasteList)
+                                    },
+                                    onDoubleTap: {
+                                        store.startEditingTag(tag.id)
+                                    },
+                                    onRename: {
+                                        store.startEditingTag(tag.id)
+                                    },
+                                    onSelectColor: { color in
+                                        store.updateTagColor(tagId: tag.id, color: color)
+                                    },
+                                    onDelete: {
+                                        store.deleteTag(tagId: tag.id)
+                                    },
+                                    onDragChanged: { deltaX, isStart in
+                                        if isStart {
+                                            tagDragState.startDrag(tagId: tag.id, initialDriftX: 0)
+                                        } else {
+                                            tagDragState.handleDragMove(deltaX: deltaX, framesById: tagFramesById)
+                                        }
+                                    },
+                                    onDragEnded: {
+                                        if let newOrder = tagDragState.finalizeDrag(persisted: store.tags) {
+                                            store.reorderTags(orderedIds: newOrder)
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -761,21 +1044,11 @@ public struct HistoryPanelView: View {
                         .id("tag-new-\(draft.sortOrder)")
                     }
 
-                    Button {
+                    AddTagChipButton(
+                        isHighlighted: isTagBarFocused && highlightIndex == store.tags.count
+                    ) {
                         store.startCreatingTag()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 12)
-                            .frame(minWidth: SearchWindowMetrics.tagAddChipMinWidth)
-                            .frame(height: SearchWindowMetrics.tagChipHeight)
-                            .background(Color.primary.opacity(0.06))
-                            .clipShape(Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .keyboardHighlightRing(visible: isTagBarFocused && highlightIndex == store.tags.count)
-                    .help("New tag")
                     .id("tag-add")
                 }
                 .padding(.horizontal, 4)
@@ -816,111 +1089,20 @@ public struct HistoryPanelView: View {
         }
     }
 
-    private func tagChip(_ tag: PasteTagViewModel, isHighlighted: Bool) -> some View {
-        let isSelected = store.selectedTagId == tag.id
-        let isDragging = tagDragState.isDragging(tag.id)
-        let dotColor = ColorFormatting.swiftUIColor(fromArgb: Int32(truncatingIfNeeded: tag.color))
-
-        let reorderGesture = LongPressGesture(minimumDuration: 0.2)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("TagBarSpace")))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    break
-                case let .second(true, drag):
-                    if !tagDragState.isDragging(tag.id) {
-                        dragStartTranslationX = drag?.translation.width ?? 0
-                        tagDragState.startDrag(tagId: tag.id, initialDriftX: 0)
-                    } else if let drag {
-                        let deltaX = drag.translation.width - dragStartTranslationX
-                        dragStartTranslationX = drag.translation.width
-                        tagDragState.handleDragMove(deltaX: deltaX, framesById: tagFramesById)
-                    }
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                if tagDragState.isDragging(tag.id) {
-                    if let newOrder = tagDragState.finalizeDrag(persisted: store.tags) {
-                        store.reorderTags(orderedIds: newOrder)
-                    }
-                }
-                dragStartTranslationX = 0
-            }
-
-        return HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 8, height: 8)
-            Text(tag.name)
-                .crossPasteFont(size: 12, weight: isSelected ? .semibold : .regular)
-                .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 10)
-        .frame(height: SearchWindowMetrics.tagChipHeight)
-        .background(
-            isDragging
-                ? Color(nsColor: .controlBackgroundColor)
-                : (isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
-        )
-        .clipShape(Capsule())
-        .keyboardHighlightRing(visible: isHighlighted)
-        .scaleEffect(isDragging ? 1.05 : 1.0)
-        .shadow(color: .black.opacity(isDragging ? 0.22 : 0), radius: isDragging ? 4 : 0, y: 2)
-        .offset(x: isDragging ? tagDragState.dragOffsetX : 0)
-        .zIndex(isDragging ? 10 : 0)
-        .background(
-            GeometryReader { geo in
-                Color.clear.preference(
-                    key: TagChipFramePreferenceKey.self,
-                    value: [tag.id: geo.frame(in: .named("TagBarSpace"))]
-                )
-            }
-        )
-        .contentShape(Capsule())
-        .onTapGesture(count: 2) {
-            store.startEditingTag(tag.id)
-        }
-        .onTapGesture(count: 1) {
-            store.toggleTagFilter(tag.id)
-            store.focusZone(.pasteList)
-        }
-        .highPriorityGesture(reorderGesture)
-        .overlay {
-            TagContextMenuOverlay(
-                selectedColor: tag.color,
-                renameTitle: localeStore.t("rename"),
-                deleteTitle: localeStore.t("delete"),
-                onRename: {
-                    store.startEditingTag(tag.id)
-                },
-                onSelectColor: { color in
-                    store.updateTagColor(tagId: tag.id, color: color)
-                },
-                onDelete: {
-                    store.deleteTag(tagId: tag.id)
-                }
-            )
-        }
-    }
-
     /// 1:1 port of Kotlin `SideSearchInputView.kt` Cancel Cut pill (`height = 20`, radius `4`).
-    private var cancelCutPill: some View {
+    private func cancelCutPill(theme: CrossPasteTheme) -> some View {
         Button {
             store.cancelCut()
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "arrow.uturn.backward")
-                    .font(.system(size: 11, weight: .semibold))
+                CrossPasteIconView(.undo, size: 14)
                 Text(localeStore.t("cancel_cut"))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(theme.font(size: 11, weight: .medium))
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(theme.onPrimary)
             .padding(.horizontal, 8)
             .frame(height: 20)
-            .background(Color.accentColor)
+            .background(theme.primary)
             .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -928,22 +1110,14 @@ public struct HistoryPanelView: View {
     }
 
     private var settingsButton: some View {
-        Button {
-            onOpenSettings()
-        } label: {
-            Image(systemName: "gearshape")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 28, height: 28)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .keyboardHighlightRing(
-            visible: store.focusedZone == .settings,
-            outset: 0,
-            cornerRadius: 6
+        TopBarIconButton(
+            icon: .settings,
+            iconSize: 20,
+            buttonSize: 32,
+            helpText: "Settings",
+            isKeyboardHighlighted: store.focusedZone == .settings,
+            action: onOpenSettings
         )
-        .help("Settings")
     }
 
     // MARK: - Horizontal Card Strip (matching SidePasteboardContentView.kt + ToStartView.kt)
@@ -955,12 +1129,12 @@ public struct HistoryPanelView: View {
         return firstVisible >= visibleCount * 3
     }
 
-    private func horizontalCardStrip(metrics: SearchWindowMetrics) -> some View {
+    private func horizontalCardStrip(metrics: SearchWindowMetrics, theme: CrossPasteTheme) -> some View {
         ZStack(alignment: .bottom) {
             GeometryReader { geo in
                 Group {
                     if store.items.isEmpty {
-                        emptyState
+                        emptyState(theme: theme)
                             .padding(.bottom, SearchWindowMetrics.padding)
                     } else {
                         ScrollViewReader { proxy in
@@ -1112,7 +1286,7 @@ public struct HistoryPanelView: View {
         }
         .overlay(alignment: .bottomTrailing) {
             if shouldShowToStart(metrics: metrics) {
-                toStartButton
+                toStartButton(theme: theme)
                     .padding(.trailing, 32)
                     .padding(.bottom, 32 + SearchWindowMetrics.padding)
                     .transition(.opacity)
@@ -1122,15 +1296,14 @@ public struct HistoryPanelView: View {
     }
 
     /// 1:1 port of Kotlin `ToStartView.kt`: 36×36 circular button (`alpha 0.5` idle -> `1.0` hover).
-    private var toStartButton: some View {
+    private func toStartButton(theme: CrossPasteTheme) -> some View {
         Button {
             store.scrollToStart()
         } label: {
-            Image(systemName: "arrow.left")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(Color.accentColor.opacity(isToStartHovered ? 1.0 : 0.5))
+            CrossPasteIconView(.arrowLeftAlt, size: 18)
+                .foregroundStyle(theme.primary.opacity(isToStartHovered ? 1.0 : 0.5))
                 .frame(width: 36, height: 36)
-                .background(Color(nsColor: .windowBackgroundColor).opacity(isToStartHovered ? 1.0 : 0.5))
+                .background(theme.surfaceContainerHighest.opacity(isToStartHovered ? 1.0 : 0.5))
                 .clipShape(Circle())
                 .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
         }
@@ -1141,51 +1314,52 @@ public struct HistoryPanelView: View {
         .help("Scroll to start")
     }
 
-    private var emptyState: some View {
+    private func emptyState(theme: CrossPasteTheme) -> some View {
         VStack(spacing: 8) {
-            Image(systemName: "clipboard")
-                .font(.system(size: 28))
-                .foregroundStyle(.secondary)
+            CrossPasteIconView(.contentPaste, size: 28)
+                .foregroundStyle(theme.onSurfaceVariant)
             Text(
                 store.searchText.isEmpty && store.selectedKind == nil && store.selectedTagId == nil
                     ? "No clipboard history yet"
                     : "No matching items"
             )
-            .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.secondary)
+            .font(theme.font(size: 13, weight: .medium))
+            .foregroundStyle(theme.onSurfaceVariant)
             if !store.searchText.isEmpty || store.selectedKind != nil || store.selectedTagId != nil {
                 Button("Clear filters") {
                     store.clearFilters()
                 }
                 .buttonStyle(.link)
-                .font(.system(size: 12))
+                .font(theme.font(size: 12))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func toastBanner(_ message: String) -> some View {
+    private func toastBanner(_ message: String, theme: CrossPasteTheme) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: "info.circle.fill")
-                .foregroundStyle(Color.accentColor)
-                .font(.system(size: 11))
+            CrossPasteIconView(.infoFilled, size: 14)
+                .foregroundStyle(theme.primary)
             Text(message)
-                .font(.system(size: 11))
+                .font(theme.font(size: 11, weight: .medium))
+                .foregroundStyle(theme.onSurface)
                 .lineLimit(1)
             Button {
                 store.bannerMessage = nil
             } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
+                CrossPasteIconView(.close, size: 12)
+                    .foregroundStyle(theme.onSurfaceVariant)
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.regularMaterial)
+        .background(theme.surfaceBright)
         .clipShape(Capsule())
-        .shadow(radius: 2)
+        .overlay(
+            Capsule().strokeBorder(theme.outlineVariant, lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
     }
 
     private func handleKeyCommand(_ command: IMEKeyCommand) {

@@ -136,16 +136,32 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         }
     }
 
+    /// Exact Kotlin `PasteTypeExt.kt` / `SearchTrailingIcon.kt` Material Symbols icon mapping.
+    public static func icon(for kind: PasteKind?) -> CrossPasteIcon {
+        guard let kind else { return .category }
+        switch kind {
+        case .text, .unknown: return .title
+        case .image: return .image
+        case .file: return .docs
+        case .url: return .link
+        case .color: return .palette
+        case .html: return .code
+        case .rtf: return .article
+        }
+    }
+
     /// Ordered paste type choices matching Kotlin `PasteSelectionViewModel.pasteTypeChoices`.
     public static let filterTypeChoices: [PasteKind?] = [
         nil, .text, .html, .rtf, .url, .image, .file, .color,
     ]
 
-    /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button.
-    public static let tagChipHeight: CGFloat = 28
+    /// Unified pill height for tag chips, inline editable tag chips, and the trailing `+` button,
+    /// matching Kotlin `AppUISize.xxLarge` (`32 dp`).
+    public static let tagChipHeight: CGFloat = 32
 
-    /// Minimum width for the pill-shaped `+` add-tag button so it stays wider than tall (`Capsule`).
-    public static let tagAddChipMinWidth: CGFloat = 40
+    /// Minimum width for the pill-shaped `+` add-tag button so it stays wider than tall (`Capsule`),
+    /// matching Kotlin `AssistChip` (`height = 32 dp`, horizontal label padding + `16 dp` icon).
+    public static let tagAddChipMinWidth: CGFloat = 44
 
     /// Default name prefilled for an inline new tag chip, matching Kotlin `copywriter.getText("unnamed")`.
     public static let defaultNewTagName: String = "Unnamed"
@@ -168,5 +184,141 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         let count = Int64(defaultTagColors.count)
         let index = Int(((nextOrder % count) + count) % count)
         return defaultTagColors[index]
+    }
+}
+
+/// Visual interaction edge state for a tag chip, matching Kotlin `TagChipEdge` (`EditableTagChip.kt`).
+public enum TagChipEdge: Equatable, Sendable {
+    case rest
+    case hovered
+    case selected
+
+    public var borderWidth: CGFloat {
+        switch self {
+        case .rest: return 1.0
+        case .hovered: return 1.5
+        case .selected: return 2.0
+        }
+    }
+
+    public var lipDepth: CGFloat {
+        switch self {
+        case .rest: return 0
+        case .hovered, .selected: return 1.0
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `TagChipPalette` / `rememberTagChipPalette` (`EditableTagChip.kt`).
+///
+/// Tag chip fills are flattened onto the opaque app surface rather than left translucent so they
+/// remain crisp, legible pastel pills over the acrylic/Liquid Glass search window backdrop.
+public struct TagChipPalette: Equatable, Sendable {
+    public let accentArgb: UInt32
+    public let contentArgb: UInt32
+    public let containerArgb: UInt32
+    public let selectedContainerArgb: UInt32
+    public let restBorderArgb: UInt32
+    public let closeIconArgb: UInt32
+
+    public var accent: Color { Color(argb: accentArgb) }
+    public var content: Color { Color(argb: contentArgb) }
+    public var container: Color { Color(argb: containerArgb) }
+    public var selectedContainer: Color { Color(argb: selectedContainerArgb) }
+    public var restBorder: Color { Color(argb: restBorderArgb) }
+    public var closeIcon: Color { Color(argb: closeIconArgb) }
+
+    public func borderColor(for edge: TagChipEdge) -> Color {
+        edge == .rest ? restBorder : accent
+    }
+
+    public static func resolve(
+        tagColor: Int64,
+        theme: CrossPasteTheme
+    ) -> TagChipPalette {
+        resolve(
+            tagColor: tagColor,
+            isDark: theme.isDark,
+            surfaceArgb: theme.palette.scheme.surface
+        )
+    }
+
+    public static func resolve(
+        tagColor: Int64,
+        isDark: Bool,
+        surfaceArgb: UInt32
+    ) -> TagChipPalette {
+        let accentBits = UInt32(bitPattern: Int32(truncatingIfNeeded: tagColor))
+        let contentBits = isDark
+            ? lerpArgb(accentBits, 0xFFFF_FFFF, fraction: 0.35)
+            : lerpArgb(accentBits, 0xFF00_0000, fraction: 0.50)
+        let containerBits = compositeOver(
+            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.22 : 0.16),
+            backgroundArgb: surfaceArgb
+        )
+        let selectedContainerBits = compositeOver(
+            foregroundArgb: withAlpha(accentBits, alpha: isDark ? 0.36 : 0.28),
+            backgroundArgb: surfaceArgb
+        )
+        let restBorderBits = withAlpha(accentBits, alpha: isDark ? 0.45 : 0.40)
+        let closeIconBits = withAlpha(contentBits, alpha: 0.75)
+
+        return TagChipPalette(
+            accentArgb: accentBits,
+            contentArgb: contentBits,
+            containerArgb: containerBits,
+            selectedContainerArgb: selectedContainerBits,
+            restBorderArgb: restBorderBits,
+            closeIconArgb: closeIconBits
+        )
+    }
+
+    public static func withAlpha(_ argb: UInt32, alpha: Double) -> UInt32 {
+        let clamped = min(max(alpha, 0), 1)
+        let a = UInt32((clamped * 255.0).rounded())
+        return (a << 24) | (argb & 0x00FF_FFFF)
+    }
+
+    public static func lerpArgb(_ start: UInt32, _ stop: UInt32, fraction: Double) -> UInt32 {
+        let t = min(max(fraction, 0), 1)
+        let sa = Double((start >> 24) & 0xFF)
+        let sr = Double((start >> 16) & 0xFF)
+        let sg = Double((start >> 8) & 0xFF)
+        let sb = Double(start & 0xFF)
+
+        let ea = Double((stop >> 24) & 0xFF)
+        let er = Double((stop >> 16) & 0xFF)
+        let eg = Double((stop >> 8) & 0xFF)
+        let eb = Double(stop & 0xFF)
+
+        let a = UInt32((sa + (ea - sa) * t).rounded())
+        let r = UInt32((sr + (er - sr) * t).rounded())
+        let g = UInt32((sg + (eg - sg) * t).rounded())
+        let b = UInt32((sb + (eb - sb) * t).rounded())
+        return (a << 24) | (r << 16) | (g << 8) | b
+    }
+
+    public static func compositeOver(foregroundArgb: UInt32, backgroundArgb: UInt32) -> UInt32 {
+        let fa = Double((foregroundArgb >> 24) & 0xFF) / 255.0
+        let fr = Double((foregroundArgb >> 16) & 0xFF) / 255.0
+        let fg = Double((foregroundArgb >> 8) & 0xFF) / 255.0
+        let fb = Double(foregroundArgb & 0xFF) / 255.0
+
+        let ba = Double((backgroundArgb >> 24) & 0xFF) / 255.0
+        let br = Double((backgroundArgb >> 16) & 0xFF) / 255.0
+        let bg = Double((backgroundArgb >> 8) & 0xFF) / 255.0
+        let bb = Double(backgroundArgb & 0xFF) / 255.0
+
+        let outA = fa + ba * (1.0 - fa)
+        guard outA > 0 else { return 0 }
+        let outR = (fr * fa + br * ba * (1.0 - fa)) / outA
+        let outG = (fg * fa + bg * ba * (1.0 - fa)) / outA
+        let outB = (fb * fa + bb * ba * (1.0 - fa)) / outA
+
+        let a = UInt32((min(max(outA, 0), 1) * 255.0).rounded())
+        let r = UInt32((min(max(outR, 0), 1) * 255.0).rounded())
+        let g = UInt32((min(max(outG, 0), 1) * 255.0).rounded())
+        let b = UInt32((min(max(outB, 0), 1) * 255.0).rounded())
+        return (a << 24) | (r << 16) | (g << 8) | b
     }
 }

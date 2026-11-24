@@ -249,6 +249,7 @@ public final class HistoryStore: ObservableObject {
     @Published public var showTop9Badges: Bool = false
     @Published public private(set) var searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight
     @Published public private(set) var uiFontFamily: String?
+    @Published public private(set) var themeMode: ThemeMode = .system
 
     public func updateSearchWindowHeight(_ height: CGFloat) {
         searchWindowHeight = SearchWindowMetrics.clampHeight(height)
@@ -258,6 +259,12 @@ public final class HistoryStore: ObservableObject {
         let next = CrossPasteFontResolver.familyName(fromURI: uri)
         if uiFontFamily != next {
             uiFontFamily = next
+        }
+    }
+
+    public func updateThemeMode(_ mode: ThemeMode) {
+        if themeMode != mode {
+            themeMode = mode
         }
     }
     @Published public private(set) var items: [PasteCardViewModel] = []

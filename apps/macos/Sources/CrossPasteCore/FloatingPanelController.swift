@@ -70,7 +70,17 @@ public enum PanelKeyShortcutRouter {
 /// Non-activating floating NSPanel configured at initialization with the public `.nonactivatingPanel`
 /// style mask so it can accept keyboard input and IME composition without activating the host app.
 public final class CrossPastePanel: NSPanel {
+    private static let backdropLayerIdentifier = NSUserInterfaceItemIdentifier("CrossPasteBackgroundLayer")
+
+    private let backdropContainer: NSView
+    public private(set) var appliedBackdropIsDark: Bool?
+
     public init(contentRect: NSRect) {
+        self.backdropContainer = NSView(frame: NSRect(origin: .zero, size: contentRect.size))
+        self.backdropContainer.autoresizingMask = [.width, .height]
+        self.backdropContainer.wantsLayer = true
+        self.backdropContainer.layer?.backgroundColor = NSColor.clear.cgColor
+
         super.init(
             contentRect: contentRect,
             styleMask: [.nonactivatingPanel, .borderless],
@@ -89,6 +99,7 @@ public final class CrossPastePanel: NSPanel {
         hasShadow = true
         autorecalculatesKeyViewLoop = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        contentView = backdropContainer
     }
 
     public override var canBecomeKey: Bool { true }
@@ -98,6 +109,71 @@ public final class CrossPastePanel: NSPanel {
     /// AppKit shifting it off the bottom/left screen edge.
     public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
+    }
+
+    /// Installs the SwiftUI hosting view above the native glass/blur backdrop layer.
+    public func installHostedView(_ hosting: NSView) {
+        if contentView !== backdropContainer {
+            contentView = backdropContainer
+        }
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.autoresizingMask = [.width, .height]
+        hosting.frame = backdropContainer.bounds
+        if hosting.superview !== backdropContainer {
+            backdropContainer.addSubview(hosting)
+        }
+    }
+
+    /// Applies the Kotlin-parity macOS acrylic/Liquid Glass backdrop (`MacosApi.swift`):
+    /// `.vibrantLight` / `.vibrantDark` window appearance paired with `NSGlassEffectView` on
+    /// macOS 26+ (arm64) or `NSVisualEffectView` (`.behindWindow`, `.active`) fallback.
+    public func applyAcrylicBackdrop(isDark: Bool) {
+        let hasBackdrop = backdropContainer.subviews.contains { $0.identifier == Self.backdropLayerIdentifier }
+        guard appliedBackdropIsDark != isDark || !hasBackdrop else { return }
+
+        appliedBackdropIsDark = isDark
+        appearance = nil
+        appearance = NSAppearance(named: isDark ? .vibrantDark : .vibrantLight)
+
+        backdropContainer.subviews
+            .filter { $0.identifier == Self.backdropLayerIdentifier }
+            .forEach { $0.removeFromSuperview() }
+
+        let backdropView = makeBackdropView(bounds: backdropContainer.bounds)
+        backdropView.identifier = Self.backdropLayerIdentifier
+        if let firstSubview = backdropContainer.subviews.first {
+            backdropContainer.addSubview(backdropView, positioned: .below, relativeTo: firstSubview)
+        } else {
+            backdropContainer.addSubview(backdropView)
+        }
+    }
+
+    private func makeBackdropView(bounds: NSRect) -> NSView {
+        #if arch(arm64)
+        if #available(macOS 26.0, *) {
+            let glassContainer = NSGlassEffectContainerView(frame: bounds)
+            glassContainer.autoresizingMask = [.width, .height]
+
+            let glassView = NSGlassEffectView(frame: glassContainer.bounds)
+            glassView.autoresizingMask = [.width, .height]
+            glassView.cornerRadius = 0
+
+            glassContainer.addSubview(glassView)
+            return glassContainer
+        }
+        #endif
+
+        let blurView = NSVisualEffectView(frame: bounds)
+        blurView.autoresizingMask = [.width, .height]
+        blurView.blendingMode = .behindWindow
+        blurView.state = .active
+        if let specificMaterial = NSVisualEffectView.Material(rawValue: 26) {
+            blurView.material = specificMaterial
+        } else {
+            blurView.material = .hudWindow
+        }
+        return blurView
     }
 }
 
@@ -120,6 +196,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var localKeyMonitor: Any?
     private var localFlagsMonitor: Any?
     private var localScrollMonitor: Any?
+    private var systemThemeObserver: NSObjectProtocol?
     private var focusToken: Int = 0
     private let typeFilterMenuPresenter = TypeFilterMenuPresenter()
     private var latestSearchFieldFrame: CGRect = .zero
@@ -133,8 +210,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         panel.frame
     }
 
+    public var panelAppearanceName: NSAppearance.Name? {
+        panel.appearance?.name
+    }
+
     public var isTypeFilterMenuPresented: Bool {
         typeFilterMenuPresenter.isPresented
+    }
+
+    /// Resolves whether the search panel should render in dark mode given the configured
+    /// `ThemeMode` and the host's current system appearance.
+    public static func resolveIsDark(
+        themeMode: ThemeMode,
+        systemAppearance: NSAppearance? = nil
+    ) -> Bool {
+        let effective = systemAppearance ?? NSApp?.effectiveAppearance
+        let isSystemDark = effective?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return CrossPasteFFI.resolveIsDark(themeMode: themeMode, isSystemDark: isSystemDark)
     }
 
     public init(
@@ -155,6 +247,23 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         super.init()
         self.panel.delegate = self
         rebuildContentView()
+        applyPanelBackdrop()
+        self.systemThemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.store.themeMode == .system else { return }
+                self.applyPanelBackdrop()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = systemThemeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
     }
 
     public func togglePanel() {
@@ -181,6 +290,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         focusToken &+= 1
         rebuildContentView()
+        applyPanelBackdrop()
         positionPanelAtBottomOfActiveScreen(height: store.searchWindowHeight)
 
         panel.orderFrontRegardless()
@@ -219,6 +329,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         // of the persisted height never overwrites the dragged preview height.
         store.updateSearchWindowHeight(clamped)
         rebuildContentView()
+        applyPanelBackdrop()
         positionPanelAtBottomOfActiveScreen(height: clamped)
         panel.orderFrontRegardless()
     }
@@ -240,6 +351,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if panel.isVisible {
             positionPanelAtBottomOfActiveScreen(height: clamped)
         }
+    }
+
+    public func updateThemeMode(_ mode: ThemeMode) {
+        store.updateThemeMode(mode)
+        applyPanelBackdrop()
+    }
+
+    private func applyPanelBackdrop() {
+        let isDark = Self.resolveIsDark(themeMode: store.themeMode)
+        panel.applyAcrylicBackdrop(isDark: isDark)
     }
 
     public func windowDidResignKey(_ notification: Notification) {
@@ -274,6 +395,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             searchWindowHeight: height
         )
         panel.setFrame(targetFrame, display: true)
+        if let contentView = panel.contentView {
+            contentView.frame = NSRect(origin: .zero, size: targetFrame.size)
+        }
         if let hostingView {
             hostingView.frame = NSRect(origin: .zero, size: targetFrame.size)
         }
@@ -294,15 +418,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             store: store,
             focusToken: focusToken,
             previousAppName: previousApp?.localizedName,
-            isAccessibilityTrusted: permissionChecker.isAccessibilityTrusted(),
             onSelectPaste: { [weak self] pasteId, mode in
                 self?.handlePasteSelection(pasteId: pasteId, mode: mode)
             },
             onClose: { [weak self] in
                 self?.hidePanel(restoreFocus: true)
-            },
-            onOpenAccessibilitySettings: {
-                PasteActionController.openAccessibilitySettings()
             },
             onOpenSettings: { [weak self] in
                 self?.handleOpenSettings()
@@ -322,9 +442,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             // Keep the controller in sole command of the window frame so SwiftUI intrinsic sizing
             // never shifts or resizes the bottom-docked panel.
             hosting.sizingOptions = []
-            hosting.autoresizingMask = [.width, .height]
-            hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
-            panel.contentView = hosting
+            panel.installHostedView(hosting)
             hostingView = hosting
         }
     }
@@ -343,10 +461,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         zoneBeforeTypeMenu = store.focusedZone
         store.showTop9Badges = false
         store.openTypeMenu()
+        let isDark = Self.resolveIsDark(themeMode: store.themeMode)
         typeFilterMenuPresenter.present(
             store: store,
             searchFieldFrame: frame,
             in: panel,
+            isDark: isDark,
             onSelect: { [weak self] kind in
                 self?.store.selectKind(kind)
             },

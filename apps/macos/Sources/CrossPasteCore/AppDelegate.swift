@@ -103,6 +103,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.settingsStore.onSettingsChanged = { [weak self] next in
             self?.panelController.updateConfiguredHeight(CGFloat(next.searchWindowHeight))
             self?.store.updateUIFontURI(next.font)
+            self?.store.updateThemeMode(next.themeMode)
+            self?.panelController.updateThemeMode(next.themeMode)
             self?.mainWindowController.refreshDockPolicy()
         }
         self.devicesStore.onRequestShowMainWindow = { [weak self] in
@@ -156,6 +158,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 notificationStore.attach(host: host)
                 devicesStore.attach(host: host)
             }
+            store.updateThemeMode(settingsStore.snapshot.themeMode)
+            panelController.updateThemeMode(settingsStore.snapshot.themeMode)
             store.updateSyncStatus(syncStatus)
             updateSyncMenuLabel(syncStatus)
             refreshLocalizedMenuTitles()

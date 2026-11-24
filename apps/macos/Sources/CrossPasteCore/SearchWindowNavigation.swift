@@ -247,6 +247,8 @@ public struct KeyboardHighlightRingModifier: ViewModifier {
     public let outset: CGFloat
     public let cornerRadius: CGFloat?
 
+    @Environment(\.crossPasteTheme) private var theme
+
     public init(visible: Bool, outset: CGFloat = 2, cornerRadius: CGFloat? = nil) {
         self.visible = visible
         self.outset = outset
@@ -261,7 +263,7 @@ public struct KeyboardHighlightRingModifier: ViewModifier {
                     let inset = outset + (outset > 0 ? stroke / 2 : -stroke / 2)
                     let radius = (cornerRadius ?? (geo.size.height / 2)) + inset
                     RoundedRectangle(cornerRadius: max(0, radius), style: .continuous)
-                        .stroke(Color.accentColor, lineWidth: stroke)
+                        .stroke(theme.primary, lineWidth: stroke)
                         .frame(
                             width: geo.size.width + inset * 2,
                             height: geo.size.height + inset * 2

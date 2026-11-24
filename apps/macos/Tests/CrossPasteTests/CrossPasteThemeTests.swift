@@ -530,4 +530,114 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertTrue(edited)
         XCTAssertTrue(removed)
     }
+
+    func testTagChipPaletteMatchesKotlinEditableTagChipLightAndDark() {
+        let orange: Int64 = 0xFFFF_9500
+        let lightPalette = TagChipPalette.resolve(tagColor: orange, theme: .light)
+
+        // Opaque fills flattened over light surface (#FFFFFF) so chips stay legible on glass.
+        XCTAssertEqual((lightPalette.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((lightPalette.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual(lightPalette.accentArgb, 0xFFFF_9500)
+        // Light content: lerp(#FF9500, #000000, 0.5) -> #804B00 (rounded per channel).
+        XCTAssertEqual(lightPalette.contentArgb, 0xFF80_4B00)
+        // Light container: #FF9500 at 16% (alpha 0x29 = 41/255) composited over #FFFFFF.
+        let lightR = (lightPalette.containerArgb >> 16) & 0xFF
+        let lightG = (lightPalette.containerArgb >> 8) & 0xFF
+        let lightB = lightPalette.containerArgb & 0xFF
+        XCTAssertEqual(lightR, 0xFF)
+        XCTAssertGreaterThan(lightG, 0xE0)
+        XCTAssertGreaterThan(lightB, 0xCF)
+        // Selected container is visibly stronger than resting container.
+        XCTAssertLessThan(lightPalette.selectedContainerArgb & 0xFF, lightB)
+        XCTAssertEqual((lightPalette.restBorderArgb >> 24) & 0xFF, UInt32((0.40 * 255.0).rounded()))
+        XCTAssertEqual((lightPalette.closeIconArgb >> 24) & 0xFF, UInt32((0.75 * 255.0).rounded()))
+
+        let darkPalette = TagChipPalette.resolve(tagColor: orange, theme: .dark)
+        // Opaque fills flattened over dark surface (#0A0A0A).
+        XCTAssertEqual((darkPalette.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((darkPalette.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        // Dark content: lerp(#FF9500, #FFFFFF, 0.35) -> lighter orange for dark-pill readability.
+        let darkContentB = darkPalette.contentArgb & 0xFF
+        XCTAssertGreaterThan(darkContentB, 0x50)
+        XCTAssertEqual((darkPalette.restBorderArgb >> 24) & 0xFF, UInt32((0.45 * 255.0).rounded()))
+
+        XCTAssertEqual(TagChipEdge.rest.borderWidth, 1.0)
+        XCTAssertEqual(TagChipEdge.hovered.borderWidth, 1.5)
+        XCTAssertEqual(TagChipEdge.selected.borderWidth, 2.0)
+        XCTAssertEqual(TagChipEdge.rest.lipDepth, 0.0)
+        XCTAssertEqual(TagChipEdge.hovered.lipDepth, 1.0)
+        XCTAssertEqual(TagChipEdge.selected.lipDepth, 1.0)
+    }
+
+    func testSearchTopBarIconMappingAndTagChipHeightMatchKotlin() {
+        XCTAssertEqual(SearchWindowMetrics.tagChipHeight, 32)
+        XCTAssertGreaterThan(SearchWindowMetrics.tagAddChipMinWidth, SearchWindowMetrics.tagChipHeight)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: nil), .category)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .text), .title)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .unknown), .title)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .image), .image)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .file), .docs)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .url), .link)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .color), .palette)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .html), .code)
+        XCTAssertEqual(SearchWindowMetrics.icon(for: .rtf), .article)
+    }
+
+    @MainActor
+    func testSearchPanelBackdropUpdatesVibrantAppearanceWithThemeMode() {
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        controller.updateThemeMode(.light)
+        XCTAssertEqual(store.themeMode, .light)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+
+        controller.updateThemeMode(.dark)
+        XCTAssertEqual(store.themeMode, .dark)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantDark)
+
+        let lightAqua = NSAppearance(named: .aqua)
+        let darkAqua = NSAppearance(named: .darkAqua)
+        XCTAssertFalse(FloatingPanelController.resolveIsDark(themeMode: .light, systemAppearance: darkAqua))
+        XCTAssertTrue(FloatingPanelController.resolveIsDark(themeMode: .dark, systemAppearance: lightAqua))
+        XCTAssertFalse(FloatingPanelController.resolveIsDark(themeMode: .system, systemAppearance: lightAqua))
+        XCTAssertTrue(FloatingPanelController.resolveIsDark(themeMode: .system, systemAppearance: darkAqua))
+    }
+
+    @MainActor
+    func testIMESearchFieldAppliesThemedTextAndPlaceholderColors() throws {
+        func findTextField(in view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField { return field }
+            for subview in view.subviews {
+                if let found = findTextField(in: subview) { return found }
+            }
+            return nil
+        }
+
+        let textColor = NSColor(argb: CrossPasteTheme.light.palette.scheme.onSurface)
+        let placeholderColor = textColor.withAlphaComponent(0.5)
+        let hostView = NSHostingView(
+            rootView: IMESearchField(
+                text: .constant(""),
+                placeholder: "搜索剪贴板",
+                focusToken: 0,
+                isFocused: false,
+                textColor: textColor,
+                placeholderColor: placeholderColor,
+                cursorColor: NSColor(argb: CrossPasteTheme.light.palette.scheme.primary),
+                onCommand: { _ in }
+            )
+        )
+        hostView.frame = NSRect(x: 0, y: 0, width: 320, height: 40)
+        hostView.layoutSubtreeIfNeeded()
+
+        let field = try XCTUnwrap(findTextField(in: hostView))
+        XCTAssertEqual(field.textColor, textColor)
+        let attributed = try XCTUnwrap(field.placeholderAttributedString)
+        XCTAssertEqual(attributed.string, "搜索剪贴板")
+        let appliedColor = attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+        XCTAssertEqual(appliedColor, placeholderColor)
+    }
 }
