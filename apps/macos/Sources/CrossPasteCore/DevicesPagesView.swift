@@ -1174,23 +1174,35 @@ private struct SearchingNearbyDevicesCard: View {
     @ObservedObject var localeStore: LocaleStore
     @Environment(\.crossPasteTheme) private var theme
     @State private var pulsing = false
+    @State private var ringRotation: Double = 0
 
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
+                // Soft radar pulse halo matching Kotlin `SearchingNearbyDevices.kt`
                 Circle()
                     .fill(theme.primary)
-                    .frame(width: 64, height: 64)
-                    .scaleEffect(pulsing ? 1.2 : 0.8)
-                    .opacity(pulsing ? 0.2 : 0.7)
+                    .frame(width: 56, height: 56)
+                    .scaleEffect(pulsing ? 1.18 : 0.84)
+                    .opacity(pulsing ? 0.04 : 0.18)
 
-                ProgressView()
-                    .controlSize(.large)
-                    .scaleEffect(1.35)
+                // Smooth outer circular track + rotating arc (mirrors Kotlin `CircularProgressIndicator`)
+                Circle()
+                    .stroke(theme.surfaceVariant, lineWidth: 3)
+                    .frame(width: 72, height: 72)
 
-                CrossPasteIconView(.wifiFind, size: 32)
+                Circle()
+                    .trim(from: 0, to: 0.28)
+                    .stroke(
+                        theme.primary,
+                        style: StrokeStyle(lineWidth: 3, lineCap: .round)
+                    )
+                    .frame(width: 72, height: 72)
+                    .rotationEffect(.degrees(ringRotation))
+
+                CrossPasteIconView(.wifiFind, size: 30)
                     .foregroundStyle(theme.primary)
-                    .opacity(pulsing ? 0.8 : 0.35)
+                    .opacity(pulsing ? 1.0 : 0.65)
             }
             .frame(width: 80, height: 80)
 
@@ -1214,6 +1226,9 @@ private struct SearchingNearbyDevicesCard: View {
         .onAppear {
             withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) {
                 pulsing = true
+            }
+            withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) {
+                ringRotation = 360
             }
         }
     }
