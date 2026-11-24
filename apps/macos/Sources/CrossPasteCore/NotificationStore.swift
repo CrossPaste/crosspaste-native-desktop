@@ -142,7 +142,9 @@ public struct NotificationToastOverlay: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        .padding(.top, CrossPasteUISize.medium)
+        // Offset below the 28pt macOS fullSizeContentView titlebar drag strip so clicks on toast
+        // controls (especially the top-trailing close button) are never intercepted by AppKit.
+        .padding(.top, 36)
         .padding(.horizontal, CrossPasteUISize.medium)
         .frame(maxWidth: 380)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -154,7 +156,7 @@ public struct NotificationToastOverlay: View {
         return HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
             CrossPasteIconView(style.icon, size: 18)
                 .foregroundStyle(style.iconColor)
-                .padding(.top, 1)
+                .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(toast.title)
@@ -168,17 +170,15 @@ public struct NotificationToastOverlay: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            .padding(.top, 1)
 
             Spacer(minLength: 4)
 
-            Button {
+            ToastCloseButton {
                 notificationStore.dismiss(id: toast.id)
-            } label: {
-                CrossPasteIconView(.close, size: 14)
-                    .foregroundStyle(theme.onSurfaceVariant)
-                    .frame(width: 20, height: 20)
             }
-            .buttonStyle(.plain)
+            .padding(.top, -4)
+            .padding(.trailing, -4)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -201,6 +201,32 @@ public struct NotificationToastOverlay: View {
             return (.warningFilled, theme.warningColor, theme.warningContainer)
         case .error:
             return (.errorFilled, theme.error, theme.errorContainer)
+        }
+    }
+}
+
+private struct ToastCloseButton: View {
+    let action: () -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            CrossPasteIconView(.close, size: 14)
+                .foregroundStyle(isHovered ? theme.onSurface : theme.onSurfaceVariant)
+                .frame(width: 28, height: 28)
+                .background(
+                    Circle()
+                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
         }
     }
 }
