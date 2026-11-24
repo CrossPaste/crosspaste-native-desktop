@@ -46,6 +46,60 @@ public enum DevicesDialog: Equatable {
     case removeDevice(PairedDeviceViewModel)
 }
 
+/// Pure 1:1 helper logic ported from Kotlin `PairingV3TokenCards.kt`.
+public enum PairingTokenCardLogic {
+    /// Default PIN lifetime in seconds (Kotlin `PairingV3.DEFAULT_PIN_LIFETIME = 30.seconds`).
+    public static let defaultPinLifetimeSeconds: Double = 30.0
+
+    /// Default acceptance window renewal interval in seconds
+    /// (Kotlin `PairingAcceptanceWindow.DEFAULT_WINDOW_DURATION / 2 = 2.5 minutes`).
+    public static let acceptanceWindowRenewIntervalSeconds: UInt64 = 150
+
+    public static func acceptorSessions(
+        from sessions: [PairingSessionViewModel]
+    ) -> [PairingSessionViewModel] {
+        sessions.filter { $0.role == .acceptor }
+    }
+
+    /// `TRUSTED` (connected) and `CANCELLED` (peer abandoned the handshake) auto-close their own card.
+    public static func isSelfDismissing(_ state: PairingSessionState) -> Bool {
+        state == .trusted || state == .cancelled
+    }
+
+    /// Sessions that need a visible token card on the acceptor side.
+    /// Self-dismissing states auto-close; `REJECTED` is hidden without being dismissed so the
+    /// initiator's next request still receives `PAIRING_REJECTED`.
+    public static func visibleTokenCardSessions(
+        from sessions: [PairingSessionViewModel]
+    ) -> [PairingSessionViewModel] {
+        acceptorSessions(from: sessions).filter {
+            !isSelfDismissing($0.state) && $0.state != .rejected
+        }
+    }
+
+    public static func selfDismissingSessionIds(
+        from sessions: [PairingSessionViewModel]
+    ) -> [String] {
+        acceptorSessions(from: sessions)
+            .filter { isSelfDismissing($0.state) }
+            .map(\.sessionId)
+    }
+
+    /// Rounded-up whole seconds remaining before `expiresAt` (epoch millis), clamped at `0`.
+    public static func secondsUntil(expiresAt: Int64, nowEpochMillis: Int64) -> Int64 {
+        max(0, Int64(ceil(Double(expiresAt - nowEpochMillis) / 1000.0)))
+    }
+
+    /// Draining progress bar fraction in `[0, 1]`.
+    public static func pinProgress(
+        secondsRemaining: Int64,
+        lifetimeSeconds: Double = defaultPinLifetimeSeconds
+    ) -> Double {
+        guard lifetimeSeconds > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(secondsRemaining) / lifetimeSeconds))
+    }
+}
+
 /// Shared observable devices & Pairing v3 store backed by Rust `AppHost`.
 @MainActor
 public final class DevicesStore: ObservableObject {
@@ -53,13 +107,31 @@ public final class DevicesStore: ObservableObject {
     @Published public private(set) var isAttached: Bool = false
     @Published public var activeDialog: DevicesDialog?
 
+    /// Invoked when a remote device requests `/sync/showPairingCode` or starts a new incoming
+    /// acceptor pairing session so the host app can bring the Main Window forward (mirrors
+    /// Kotlin `DesktopAppTokenService.preShowPairingCode`).
+    public var onRequestShowMainWindow: (() -> Void)?
+
     private var host: AppHostProtocol?
     private var subscription: DevicesSubscriptionHandle?
     private var listenerBridge: DevicesListenerBridge?
     private var appliedRevision: UInt64 = 0
+    private var lastShowPairingCodeSeq: UInt64 = 0
+    private var hasObservedInitialSnapshot = false
+    private var knownVisibleAcceptorSessionIds: Set<String> = []
+    private var dismissingSessionIds: Set<String> = []
+    /// Desired local acceptance state driven by visible UI (`PairingCodePageView` + Main Window).
+    /// Preserved across `detach()` / `attach(host:)` so a page opened during startup activates as
+    /// soon as the host finishes attaching.
+    private var desiredLocalPairingAcceptanceActive = false
+    /// Whether the currently attached `host` has an active local acceptance open + renewal loop.
+    private var appliedLocalPairingAcceptanceActive = false
+    private var localPairingRenewTask: Task<Void, Never>?
+    private var acceptanceWindowQueueTask: Task<Void, Never>?
 
     public init(initialSnapshot: DevicesSnapshot = DevicesStore.defaultSnapshot()) {
         self.snapshot = initialSnapshot
+        self.lastShowPairingCodeSeq = initialSnapshot.showPairingCodeSeq
     }
 
     public nonisolated static func defaultSnapshot() -> DevicesSnapshot {
@@ -85,7 +157,10 @@ public final class DevicesStore: ObservableObject {
             blockedDevices: [],
             searchingNearby: false,
             unverifiedDevice: nil,
-            pairingSessions: []
+            pairingSessions: [],
+            acceptanceOpenUntil: 0,
+            acceptanceLocked: false,
+            showPairingCodeSeq: 0
         )
     }
 
@@ -94,6 +169,9 @@ public final class DevicesStore: ObservableObject {
         self.host = host
         self.isAttached = true
         self.appliedRevision = 0
+        self.hasObservedInitialSnapshot = false
+        self.knownVisibleAcceptorSessionIds = []
+        self.dismissingSessionIds = []
 
         if let initial = try? host.currentDevices() {
             applySnapshot(initial)
@@ -108,6 +186,8 @@ public final class DevicesStore: ObservableObject {
         } catch {
             // Keep current snapshot if live subscription fails.
         }
+
+        syncLocalPairingAcceptanceWithHost()
     }
 
     public func detach() {
@@ -115,14 +195,62 @@ public final class DevicesStore: ObservableObject {
         listenerBridge = nil
         subscription?.cancel()
         subscription = nil
+        localPairingRenewTask?.cancel()
+        localPairingRenewTask = nil
+        appliedLocalPairingAcceptanceActive = false
+        acceptanceWindowQueueTask = nil
         host = nil
         isAttached = false
+        hasObservedInitialSnapshot = false
+        knownVisibleAcceptorSessionIds = []
+        dismissingSessionIds = []
     }
 
     private func applySnapshot(_ next: DevicesSnapshot) {
         guard next.revision >= appliedRevision else { return }
         appliedRevision = next.revision
         snapshot = next
+
+        let visibleAcceptorIds = Set(
+            PairingTokenCardLogic.visibleTokenCardSessions(from: next.pairingSessions).map(\.sessionId)
+        )
+        let currentSessionIds = Set(next.pairingSessions.map(\.sessionId))
+        dismissingSessionIds.formIntersection(currentSessionIds)
+
+        var shouldBringMainWindowForward = false
+        if !hasObservedInitialSnapshot {
+            hasObservedInitialSnapshot = true
+            lastShowPairingCodeSeq = next.showPairingCodeSeq
+            if !visibleAcceptorIds.isEmpty {
+                shouldBringMainWindowForward = true
+            }
+        } else {
+            if next.showPairingCodeSeq != lastShowPairingCodeSeq {
+                lastShowPairingCodeSeq = next.showPairingCodeSeq
+                shouldBringMainWindowForward = true
+            }
+            if !visibleAcceptorIds.subtracting(knownVisibleAcceptorSessionIds).isEmpty {
+                shouldBringMainWindowForward = true
+            }
+        }
+        knownVisibleAcceptorSessionIds = visibleAcceptorIds
+
+        if shouldBringMainWindowForward {
+            onRequestShowMainWindow?()
+        }
+
+        // Mirrors Kotlin `PairingV3SelfDismissEffect`: auto-dismiss `TRUSTED` and `CANCELLED`
+        // acceptor sessions even when the main window or token popup is not mounted.
+        let toDismiss = PairingTokenCardLogic.selfDismissingSessionIds(from: next.pairingSessions)
+            .filter { !dismissingSessionIds.contains($0) }
+        if !toDismiss.isEmpty, let activeHost = host {
+            for sessionId in toDismiss {
+                dismissingSessionIds.insert(sessionId)
+                Task.detached(priority: .utility) {
+                    _ = try? activeHost.pairingV3Dismiss(sessionId: sessionId)
+                }
+            }
+        }
     }
 
     public func pairedDevice(for appInstanceId: String) -> PairedDeviceViewModel? {
@@ -301,11 +429,85 @@ public final class DevicesStore: ObservableObject {
         }
     }
 
+    public func pairingV3Reject(sessionId: String) async -> Bool {
+        guard let host else { return false }
+        return await Task.detached(priority: .userInitiated) {
+            (try? host.pairingV3Reject(sessionId: sessionId)) ?? false
+        }.value
+    }
+
     public func pairingV3Dismiss(sessionId: String) async -> Bool {
         guard let host else { return false }
         return await Task.detached(priority: .userInitiated) {
             (try? host.pairingV3Dismiss(sessionId: sessionId)) ?? false
         }.value
+    }
+
+    /// Idempotently activates or deactivates the local Pairing v3 acceptance window and its
+    /// periodic renewal loop. All host calls (`open`, `renew`, `close`) are serialized in FIFO
+    /// submission order so a delayed `close` from a previous visit can never overwrite a newer
+    /// `open`. If called before `attach(host:)`, the desired state is retained and applied as soon
+    /// as the host attaches.
+    public func setLocalPairingAcceptanceActive(_ active: Bool) {
+        desiredLocalPairingAcceptanceActive = active
+        syncLocalPairingAcceptanceWithHost()
+    }
+
+    private func syncLocalPairingAcceptanceWithHost() {
+        guard host != nil else {
+            localPairingRenewTask?.cancel()
+            localPairingRenewTask = nil
+            appliedLocalPairingAcceptanceActive = false
+            return
+        }
+        let target = desiredLocalPairingAcceptanceActive
+        guard target != appliedLocalPairingAcceptanceActive else { return }
+        appliedLocalPairingAcceptanceActive = target
+        localPairingRenewTask?.cancel()
+        localPairingRenewTask = nil
+
+        if target {
+            openPairingAcceptanceWindow()
+            let intervalNanos = PairingTokenCardLogic.acceptanceWindowRenewIntervalSeconds * 1_000_000_000
+            localPairingRenewTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: intervalNanos)
+                    guard !Task.isCancelled, let self, self.appliedLocalPairingAcceptanceActive else { break }
+                    self.renewPairingAcceptanceWindow()
+                }
+            }
+        } else {
+            closePairingAcceptanceWindow()
+        }
+    }
+
+    public func openPairingAcceptanceWindow() {
+        enqueueAcceptanceWindowCommand { host in
+            try? host.pairingV3OpenAcceptanceWindow()
+        }
+    }
+
+    public func renewPairingAcceptanceWindow() {
+        enqueueAcceptanceWindowCommand { host in
+            try? host.pairingV3RenewAcceptanceWindow()
+        }
+    }
+
+    public func closePairingAcceptanceWindow() {
+        enqueueAcceptanceWindowCommand { host in
+            try? host.pairingV3CloseAcceptanceWindow()
+        }
+    }
+
+    private func enqueueAcceptanceWindowCommand(
+        _ operation: @escaping @Sendable (AppHostProtocol) -> Void
+    ) {
+        guard let activeHost = host else { return }
+        let previous = acceptanceWindowQueueTask
+        acceptanceWindowQueueTask = Task.detached(priority: .userInitiated) {
+            await previous?.value
+            operation(activeHost)
+        }
     }
 }
 

@@ -51,6 +51,9 @@ pub struct SyncRouting {
     /// The pairing v3 service's window. Kotlin passes `openPairingV3AcceptanceWindow`, a
     /// lambda that opens it with `WindowOpenSource.REMOTE`.
     pub acceptance_window: Arc<PairingAcceptanceWindow>,
+    /// Incremented whenever a remote `/sync/showPairingCode` request succeeds, signaling
+    /// the GUI shell to bring the main window forward (Kotlin `DesktopAppTokenService.preShowPairingCode`).
+    pub show_pairing_code_tx: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl SyncRouting {
@@ -324,6 +327,9 @@ async fn show_pairing_code(State(routing): Routing, headers: HeaderMap) -> Respo
         tracing::info!("show pairing code rejected (window locked) from {host}");
         return fail_response(StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED);
     }
+    if let Some(tx) = &routing.show_pairing_code_tx {
+        tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
     tracing::info!("show pairing code requested from {host}");
     success_response()
 }
@@ -480,6 +486,7 @@ pub(crate) mod test_support {
             enable_remote_show_pairing_code,
             config_manager: None,
             acceptance_window,
+            show_pairing_code_tx: None,
         });
         Fixture {
             routing,
@@ -1004,6 +1011,61 @@ mod tests {
         );
         assert!(window.is_locked());
         assert!(!window.is_open());
+    }
+
+    #[tokio::test]
+    async fn show_pairing_code_signals_ui_only_when_accepted() {
+        let window = acceptance_window();
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let make_routing = |enabled: bool| {
+            let mut fixture = super::test_support::fixture_with_pairing(
+                SERVER_ID,
+                Arc::new(SecureStore::in_memory()),
+                true,
+                enabled,
+                window.clone(),
+            );
+            Arc::get_mut(&mut fixture.routing)
+                .unwrap()
+                .show_pairing_code_tx = Some(tx.clone());
+            fixture.routing
+        };
+        let req = || {
+            axum::http::Request::get("/sync/showPairingCode")
+                .header(header::HOST, "192.168.1.5:13129")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let disabled = sync_routing(make_routing(false))
+            .oneshot(req())
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(disabled).await,
+            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_DISABLED.code()
+        );
+        assert_eq!(*rx.borrow(), 0);
+
+        let accepted = sync_routing(make_routing(true))
+            .oneshot(req())
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), 200);
+        assert_eq!(*rx.borrow(), 1);
+
+        while !window.is_locked() {
+            window.try_begin_proof_attempt().unwrap().record_failure();
+        }
+        let locked = sync_routing(make_routing(true))
+            .oneshot(req())
+            .await
+            .unwrap();
+        assert_eq!(
+            error_code(locked).await,
+            StandardErrorCode::REMOTE_SHOW_PAIRING_CODE_LOCKED.code()
+        );
+        assert_eq!(*rx.borrow(), 1);
     }
 
     #[test]

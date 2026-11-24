@@ -97,8 +97,43 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var lastDevicesListener: DevicesListener?
     var startedPairingPeers: [String] = []
     var cancelledPairingSessions: [String] = []
+    private var _rejectedPairingSessions: [String] = []
+    private var _dismissedPairingSessions: [String] = []
+    private var _acceptanceWindowEvents: [String] = []
+    private var _onCloseAcceptanceWindow: (@Sendable () -> Void)?
     var ignoredVerifyPeers: [String] = []
     var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
+
+    var rejectedPairingSessions: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _rejectedPairingSessions
+    }
+
+    var dismissedPairingSessions: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _dismissedPairingSessions
+    }
+
+    var acceptanceWindowEvents: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _acceptanceWindowEvents
+    }
+
+    var onCloseAcceptanceWindow: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onCloseAcceptanceWindow
+        }
+        set {
+            lock.lock()
+            _onCloseAcceptanceWindow = newValue
+            lock.unlock()
+        }
+    }
 
     func appInstanceId() -> String { "test-instance" }
 
@@ -415,7 +450,37 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         lock.unlock()
         return true
     }
-    func pairingV3Dismiss(sessionId: String) throws -> Bool { true }
+    func pairingV3Reject(sessionId: String) throws -> Bool {
+        lock.lock()
+        _rejectedPairingSessions.append(sessionId)
+        lock.unlock()
+        return true
+    }
+    func pairingV3Dismiss(sessionId: String) throws -> Bool {
+        lock.lock()
+        _dismissedPairingSessions.append(sessionId)
+        lock.unlock()
+        return true
+    }
+    func pairingV3OpenAcceptanceWindow() throws {
+        lock.lock()
+        _acceptanceWindowEvents.append("open")
+        lock.unlock()
+    }
+    func pairingV3RenewAcceptanceWindow() throws {
+        lock.lock()
+        _acceptanceWindowEvents.append("renew")
+        lock.unlock()
+    }
+    func pairingV3CloseAcceptanceWindow() throws {
+        lock.lock()
+        let hook = _onCloseAcceptanceWindow
+        lock.unlock()
+        hook?()
+        lock.lock()
+        _acceptanceWindowEvents.append("close")
+        lock.unlock()
+    }
 
     func distinctPasteSources() throws -> [String] { [] }
 
@@ -5060,7 +5125,10 @@ final class CrossPasteTests: XCTestCase {
     private func makeTestDevicesSnapshot(
         revision: UInt64,
         unverifiedDevice: PairedDeviceViewModel?,
-        pairingSessions: [PairingSessionViewModel] = []
+        pairingSessions: [PairingSessionViewModel] = [],
+        acceptanceOpenUntil: Int64 = 0,
+        acceptanceLocked: Bool = false,
+        showPairingCodeSeq: UInt64 = 0
     ) -> DevicesSnapshot {
         let base = DevicesStore.defaultSnapshot()
         return DevicesSnapshot(
@@ -5072,7 +5140,10 @@ final class CrossPasteTests: XCTestCase {
             blockedDevices: [],
             searchingNearby: false,
             unverifiedDevice: unverifiedDevice,
-            pairingSessions: pairingSessions
+            pairingSessions: pairingSessions,
+            acceptanceOpenUntil: acceptanceOpenUntil,
+            acceptanceLocked: acceptanceLocked,
+            showPairingCodeSeq: showPairingCodeSeq
         )
     }
 
@@ -5244,5 +5315,515 @@ final class CrossPasteTests: XCTestCase {
 
         window.contentView = nil
         store.detach()
+    }
+
+    private func makeTestPairingSession(
+        id: String,
+        role: PairingRole,
+        state: PairingSessionState,
+        pin: String? = "482910",
+        generation: Int64 = 1,
+        expiresAt: Int64 = 9_999_999_999_000
+    ) -> PairingSessionViewModel {
+        PairingSessionViewModel(
+            sessionId: id,
+            role: role,
+            peerDisplayName: "Pixel 9",
+            peerAppInstanceId: "peer-\(id)",
+            peerKeyFingerprintDisplay: "AB12-CD34",
+            pin: pin,
+            pinExpiresAt: expiresAt,
+            tokenGeneration: generation,
+            state: state,
+            createdAt: 100
+        )
+    }
+
+    func testPairingTokenCardLogicFiltersSessionsAndComputesCountdown() {
+        let sessions = [
+            makeTestPairingSession(id: "init-1", role: .initiator, state: .pinAvailable),
+            makeTestPairingSession(id: "acc-pin", role: .acceptor, state: .pinAvailable),
+            makeTestPairingSession(id: "acc-expired", role: .acceptor, state: .expired, pin: nil),
+            makeTestPairingSession(id: "acc-failed", role: .acceptor, state: .failed, pin: nil),
+            makeTestPairingSession(id: "acc-rejected", role: .acceptor, state: .rejected, pin: nil),
+            makeTestPairingSession(id: "acc-trusted", role: .acceptor, state: .trusted, pin: nil),
+            makeTestPairingSession(id: "acc-cancelled", role: .acceptor, state: .cancelled, pin: nil),
+        ]
+
+        // Visible cards keep active, expired, and failed acceptor sessions; hide initiator,
+        // rejected, trusted, and cancelled.
+        let visibleIds = PairingTokenCardLogic.visibleTokenCardSessions(from: sessions).map(\.sessionId)
+        XCTAssertEqual(visibleIds, ["acc-pin", "acc-expired", "acc-failed"])
+
+        // Only trusted and cancelled auto-dismiss (rejected stays in the store for the peer).
+        let selfDismissIds = PairingTokenCardLogic.selfDismissingSessionIds(from: sessions)
+        XCTAssertEqual(selfDismissIds, ["acc-trusted", "acc-cancelled"])
+
+        // Countdown rounds up so a still-valid PIN never renders 0 seconds, and clamps at 0.
+        XCTAssertEqual(PairingTokenCardLogic.secondsUntil(expiresAt: 10_001, nowEpochMillis: 10_000), 1)
+        XCTAssertEqual(PairingTokenCardLogic.secondsUntil(expiresAt: 40_000, nowEpochMillis: 10_000), 30)
+        XCTAssertEqual(PairingTokenCardLogic.secondsUntil(expiresAt: 9_500, nowEpochMillis: 10_000), 0)
+        XCTAssertEqual(PairingTokenCardLogic.pinProgress(secondsRemaining: 15), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(PairingTokenCardLogic.pinProgress(secondsRemaining: 45), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(PairingTokenCardLogic.pinProgress(secondsRemaining: 0), 0.0, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testDevicesStoreWakesMainWindowAndAutoDismissesAcceptorSessions() async {
+        let host = FakeAppHost()
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: nil)
+
+        let store = DevicesStore()
+        var wakeCount = 0
+        store.onRequestShowMainWindow = {
+            wakeCount += 1
+        }
+        store.attach(host: host)
+        XCTAssertEqual(wakeCount, 0)
+
+        // Remote `/sync/showPairingCode` bumps `showPairingCodeSeq` -> brings Main Window forward.
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: nil,
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if wakeCount >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(wakeCount, 1)
+
+        // Incoming acceptor session appears -> wakes once.
+        let pinGen1 = makeTestPairingSession(id: "s1", role: .acceptor, state: .pinAvailable, pin: "111222", generation: 1)
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 3,
+                unverifiedDevice: nil,
+                pairingSessions: [pinGen1],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if wakeCount >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(wakeCount, 2)
+
+        // Rotating the PIN generation for the same session must NOT steal focus again.
+        let pinGen2 = makeTestPairingSession(id: "s1", role: .acceptor, state: .pinAvailable, pin: "333444", generation: 2)
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 4,
+                unverifiedDevice: nil,
+                pairingSessions: [pinGen2],
+                showPairingCodeSeq: 1
+            )
+        )
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(wakeCount, 2)
+
+        // Transitioning to TRUSTED auto-dismisses `s1`; REJECTED (`s2`) must NOT be dismissed.
+        let trusted = makeTestPairingSession(id: "s1", role: .acceptor, state: .trusted, pin: nil)
+        let rejected = makeTestPairingSession(id: "s2", role: .acceptor, state: .rejected, pin: nil)
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 5,
+                unverifiedDevice: nil,
+                pairingSessions: [trusted, rejected],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if host.dismissedPairingSessions.contains("s1") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.dismissedPairingSessions, ["s1"])
+        XCTAssertFalse(host.dismissedPairingSessions.contains("s2"))
+
+        // Explicit reject forwards to the host.
+        let didReject = await store.pairingV3Reject(sessionId: "s3")
+        XCTAssertTrue(didReject)
+        XCTAssertEqual(host.rejectedPairingSessions, ["s3"])
+
+        store.detach()
+    }
+
+    @MainActor
+    func testTokenPopupOverlayRendersAcceptorCardAndPairingCodePageManagesWindow() async {
+        let host = FakeAppHost()
+        let activeAcceptor = makeTestPairingSession(
+            id: "acc-1",
+            role: .acceptor,
+            state: .pinAvailable,
+            pin: "654321",
+            expiresAt: Int64(Date().timeIntervalSince1970 * 1000.0) + 25_000
+        )
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(
+            revision: 1,
+            unverifiedDevice: nil,
+            pairingSessions: [activeAcceptor]
+        )
+
+        let store = DevicesStore()
+        store.attach(host: host)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+
+        // Verify TokenPopupOverlay mounts and lays out cleanly at Kotlin's 320pt width.
+        let overlayWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 700),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let overlayHost = NSHostingView(
+            rootView: TokenPopupOverlay(localeStore: localeStore, devicesStore: store)
+                .frame(width: 600, height: 700)
+        )
+        overlayHost.frame = NSRect(x: 0, y: 0, width: 600, height: 700)
+        overlayWindow.contentView = overlayHost
+        overlayWindow.orderFrontRegardless()
+        overlayWindow.layoutIfNeeded()
+        overlayHost.layoutSubtreeIfNeeded()
+        XCTAssertEqual(TokenViewMetrics.cardWidth, 320)
+        overlayWindow.orderOut(nil)
+        overlayWindow.contentView = nil
+
+        // Verify PairingCodePageView opens the local acceptance window on appear and closes on disappear.
+        let pageWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 636),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let pageHost = NSHostingView(
+            rootView: PairingCodePageView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: store
+            )
+            .frame(width: 440, height: 636)
+        )
+        pageHost.frame = NSRect(x: 0, y: 0, width: 440, height: 636)
+        pageWindow.contentView = pageHost
+        pageWindow.orderFrontRegardless()
+        pageWindow.layoutIfNeeded()
+        pageHost.layoutSubtreeIfNeeded()
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.contains("open") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        pageWindow.orderOut(nil)
+        pageWindow.contentView = nil
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.contains("close") { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        store.detach()
+    }
+
+    @MainActor
+    func testMainWindowCloseClosesPairingAcceptanceWindowAndReopenRestoresIt() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        devicesStore.attach(host: host)
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        XCTAssertTrue(controller.isVisible)
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Trigger the real AppKit close button path (`performClose` -> `windowShouldClose` -> `hide`).
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.performClose(nil)
+        XCTAssertFalse(controller.isVisible)
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Re-showing the Main Window while still on `.pairingCode` re-opens the acceptance window.
+        controller.show()
+        XCTAssertTrue(controller.isVisible)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
+
+        // Hiding again closes cleanly.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 4 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open", "close"])
+    }
+
+    @MainActor
+    func testPairingRouteRapidReentrySerializesCloseBeforeReopen() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        devicesStore.attach(host: host)
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.layoutIfNeeded()
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Delay the upcoming `close` from leaving `.pairingCode` while we immediately re-enter.
+        let closeEntered = LockedBox(false)
+        let allowCloseFinish = DispatchSemaphore(value: 0)
+        host.onCloseAcceptanceWindow = {
+            let alreadyEntered = closeEntered.withLock { flag -> Bool in
+                let prev = flag
+                flag = true
+                return prev
+            }
+            if !alreadyEntered {
+                _ = allowCloseFinish.wait(timeout: .now() + 5)
+            }
+        }
+
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.layoutIfNeeded()
+        for _ in 0..<80 {
+            if closeEntered.withLock({ $0 }) { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(closeEntered.withLock { $0 })
+
+        // Re-enter `.pairingCode` before the previous `close` finishes.
+        controller.router.navigateAndClearStack(to: .pairingCode)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // While `close` is still in flight, the new `open` must wait rather than run out of order.
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        allowCloseFinish.signal()
+        for _ in 0..<80 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
+    }
+
+    @MainActor
+    func testRemoteWakeDoesNotOpenLocalPairingAcceptanceUntilUserReenters() async {
+        let host = FakeAppHost()
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: nil)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.onRequestShowMainWindow = { [weak controller] in
+            controller?.show(trigger: .system)
+        }
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        // User visits Pairing Code page and then closes the Main Window.
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.performClose(nil)
+        XCTAssertFalse(controller.isVisible)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Remote `/sync/showPairingCode` wakes the Main Window via `.system`.
+        let incoming = makeTestPairingSession(id: "remote-1", role: .acceptor, state: .pinAvailable, pin: "998877")
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: nil,
+                pairingSessions: [incoming],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(controller.isVisible)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        // Remote wake must NOT call `pairingV3OpenAcceptanceWindow` (`WindowOpenSource::Local`).
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Leaving and re-entering `.pairingCode` as a local navigation restores local acceptance.
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        controller.router.navigateAndClearStack(to: .pairingCode)
+        mainWindow?.layoutIfNeeded()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
+    }
+
+    @MainActor
+    func testVisiblePairingCodePageActivatesAcceptanceWindowAfterLateHostAttach() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        // Open Pairing Code page before the Rust host finishes attaching (startup race).
+        controller.show(route: .pairingCode)
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.layoutIfNeeded()
+        XCTAssertTrue(host.acceptanceWindowEvents.isEmpty)
+
+        // Once the host attaches, the already-visible Pairing Code page must open immediately.
+        devicesStore.attach(host: host)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Hiding closes the window that was activated on late attach.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+    }
+
+    @MainActor
+    func testSystemWakeFromMinimizedPairingPageKeepsAcceptanceOpen() async {
+        let host = FakeAppHost()
+        host.currentDevicesSnapshot = makeTestDevicesSnapshot(revision: 1, unverifiedDevice: nil)
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        devicesStore.onRequestShowMainWindow = { [weak controller] in
+            controller?.show(trigger: .system)
+        }
+        devicesStore.attach(host: host)
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.miniaturize(nil)
+        for _ in 0..<40 {
+            if mainWindow?.isMiniaturized == true || !controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertFalse(controller.isVisible)
+
+        // Remote `/sync/showPairingCode` wakes the minimized window via `.system`.
+        let incoming = makeTestPairingSession(id: "remote-min-1", role: .acceptor, state: .pinAvailable, pin: "112233")
+        host.lastDevicesListener?.onDevicesChanged(
+            snapshot: makeTestDevicesSnapshot(
+                revision: 2,
+                unverifiedDevice: nil,
+                pairingSessions: [incoming],
+                showPairingCodeSeq: 1
+            )
+        )
+        for _ in 0..<40 {
+            if controller.isVisible { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(controller.isVisible)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        // Restoring from minimize must neither close the shared acceptance window nor emit a duplicate open.
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Explicit hide still closes the acceptance window cleanly.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
     }
 }

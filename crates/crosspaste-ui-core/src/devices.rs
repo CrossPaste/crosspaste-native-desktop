@@ -20,6 +20,9 @@ use crosspaste_app::net::HostAndPort;
 use crosspaste_app::net::client_api::sync::SyncClientApi;
 use crosspaste_app::net::mdns::MdnsDiscovery;
 use crosspaste_app::net::sync_api::VersionRelation;
+use crosspaste_app::pairing::acceptance_window::{
+    DEFAULT_WINDOW_DURATION_MILLIS, WindowOpenSource,
+};
 use crosspaste_app::pairing::protocol_service::{
     PairingProtocolV3Service, PairingV3PinResult, PairingV3RefreshResult, PairingV3StartResult,
 };
@@ -284,6 +287,12 @@ pub struct DevicesSnapshot {
     pub searching_nearby: bool,
     pub unverified_device: Option<PairedDeviceViewModel>,
     pub pairing_sessions: Vec<PairingSessionViewModel>,
+    /// Epoch millis until which the local Pairing v3 acceptance window is open (`0` when closed).
+    pub acceptance_open_until: i64,
+    /// True once the acceptance window locked itself after spending its proof-failure budget.
+    pub acceptance_locked: bool,
+    /// Monotonic counter incremented on every accepted remote `/sync/showPairingCode` request.
+    pub show_pairing_code_seq: u64,
 }
 
 /// Outcome of [`DevicesService::add_device_manually`].
@@ -511,6 +520,7 @@ pub struct DevicesService {
     app_info: AppInfo,
     app_version: String,
     server_port: watch::Receiver<u16>,
+    show_pairing_code_rx: watch::Receiver<u64>,
     sync_manager: Arc<SyncManager>,
     discovery: Option<Arc<MdnsDiscovery>>,
     config_manager: Arc<ConfigManager>,
@@ -532,6 +542,7 @@ impl DevicesService {
         app_info: AppInfo,
         app_version: impl Into<String>,
         server_port: watch::Receiver<u16>,
+        show_pairing_code_rx: watch::Receiver<u64>,
         sync_manager: Arc<SyncManager>,
         discovery: Option<Arc<MdnsDiscovery>>,
         config_manager: Arc<ConfigManager>,
@@ -544,6 +555,8 @@ impl DevicesService {
         let app_version = app_version.into();
         let initial_local =
             Self::build_local_device(&app_info, &app_version, *server_port.borrow());
+        let initial_window = *pairing_service.acceptance_window().subscribe().borrow();
+        let initial_show_seq = *show_pairing_code_rx.borrow();
         let initial_snapshot = DevicesSnapshot {
             revision: 0,
             local_device: initial_local,
@@ -554,12 +567,16 @@ impl DevicesService {
             searching_nearby: discovery.as_ref().is_some_and(|d| d.is_searching()),
             unverified_device: None,
             pairing_sessions: Vec::new(),
+            acceptance_open_until: initial_window.open_until,
+            acceptance_locked: initial_window.locked,
+            show_pairing_code_seq: initial_show_seq,
         };
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         let service = Arc::new(Self {
             app_info,
             app_version,
             server_port,
+            show_pairing_code_rx,
             sync_manager,
             discovery,
             config_manager,
@@ -608,7 +625,9 @@ impl DevicesService {
         let mut ignore_verify_rx = self.sync_manager.subscribe_ignore_verify();
         let mut config_rx = self.config_manager.subscribe();
         let mut port_rx = self.server_port.clone();
+        let mut show_pairing_code_rx = self.show_pairing_code_rx.clone();
         let mut sessions_rx = self.pairing_service.session_store().subscribe_ui_sessions();
+        let mut acceptance_rx = self.pairing_service.acceptance_window().subscribe();
         let mut nearby_rx = self.discovery.as_ref().map(|d| d.nearby_devices());
         let mut searching_rx = self.discovery.as_ref().map(|d| d.subscribe_searching());
 
@@ -627,7 +646,13 @@ impl DevicesService {
                     res = port_rx.changed() => {
                         if res.is_err() { break; }
                     }
+                    res = show_pairing_code_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
                     res = sessions_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    res = acceptance_rx.changed() => {
                         if res.is_err() { break; }
                     }
                     res = async {
@@ -743,6 +768,12 @@ impl DevicesService {
             .iter()
             .map(PairingSessionViewModel::from)
             .collect();
+        let window_view = *self
+            .pairing_service
+            .acceptance_window()
+            .subscribe()
+            .borrow();
+        let show_pairing_code_seq = *self.show_pairing_code_rx.borrow();
 
         let revision = self.revision.fetch_add(1, Ordering::SeqCst) + 1;
         let next = DevicesSnapshot {
@@ -755,6 +786,9 @@ impl DevicesService {
             searching_nearby,
             unverified_device,
             pairing_sessions,
+            acceptance_open_until: window_view.open_until,
+            acceptance_locked: window_view.locked,
+            show_pairing_code_seq,
         };
         // `send_replace` stores the latest snapshot even when no subscriber is attached yet.
         self.snapshot_tx.send_replace(next);
@@ -1199,8 +1233,35 @@ impl DevicesService {
         })
     }
 
+    pub fn pairing_v3_reject(&self, session_id: &str) -> bool {
+        let session_id = session_id.to_owned();
+        self.runtime
+            .block_on(async move { self.pairing_service.reject_session(&session_id).await })
+    }
+
     pub fn pairing_v3_dismiss(&self, session_id: &str) -> bool {
         self.pairing_service.dismiss_session(session_id)
+    }
+
+    /// Opens the local Pairing v3 acceptance window (resets proof-failure budget and clears lock),
+    /// matching Kotlin `DefaultPairingV3UiController.openAcceptanceWindow`.
+    pub fn pairing_v3_open_acceptance_window(&self) {
+        self.pairing_service
+            .acceptance_window()
+            .open(WindowOpenSource::Local, DEFAULT_WINDOW_DURATION_MILLIS);
+    }
+
+    /// Renews the acceptance window without resetting the proof-failure budget,
+    /// matching Kotlin `DefaultPairingV3UiController.renewAcceptanceWindow`.
+    pub fn pairing_v3_renew_acceptance_window(&self) {
+        self.pairing_service
+            .acceptance_window()
+            .extend(DEFAULT_WINDOW_DURATION_MILLIS);
+    }
+
+    /// Closes the acceptance window, matching Kotlin `DefaultPairingV3UiController.closeAcceptanceWindow`.
+    pub fn pairing_v3_close_acceptance_window(&self) {
+        self.pairing_service.acceptance_window().close();
     }
 }
 

@@ -94,6 +94,7 @@ pub struct AppModule {
     pub sync_client_api: Arc<SyncClientApi>,
     app_info: crosspaste_core::app_info::AppInfo,
     server_port_receiver: tokio::sync::watch::Receiver<u16>,
+    show_pairing_code_receiver: tokio::sync::watch::Receiver<u64>,
     database: Arc<Database>,
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
@@ -359,6 +360,7 @@ impl AppModule {
             .with_paste_sync(paste_sync.clone())
             .with_file_pull(paste_pull_service.clone()),
         );
+        let (show_pairing_code_tx, show_pairing_code_receiver) = tokio::sync::watch::channel(0u64);
         let sync_routing = Arc::new(SyncRouting {
             app_info: app_info.clone(),
             network_interface_service,
@@ -369,6 +371,7 @@ impl AppModule {
             enable_remote_show_pairing_code: bootstrap.config.enable_remote_show_pairing_code,
             config_manager: Some(config_manager.clone()),
             acceptance_window: pairing_protocol_v3_service.acceptance_window().clone(),
+            show_pairing_code_tx: Some(show_pairing_code_tx),
         });
         let paste_server = PasteServer::new(
             bootstrap.config.port,
@@ -388,6 +391,7 @@ impl AppModule {
             sync_client_api,
             app_info,
             server_port_receiver,
+            show_pairing_code_receiver,
             database,
             sync_manager,
             paste_dao,
@@ -455,6 +459,10 @@ impl AppModule {
 
     pub fn server_port_receiver(&self) -> tokio::sync::watch::Receiver<u16> {
         self.server_port_receiver.clone()
+    }
+
+    pub fn show_pairing_code_receiver(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.show_pairing_code_receiver.clone()
     }
 
     pub fn discovery(&self) -> Option<&Arc<MdnsDiscovery>> {
