@@ -21,6 +21,8 @@ public enum TokenViewMetrics {
     /// Top inset below the macOS 28pt `fullSizeContentView` titlebar drag strip so the card's
     /// top-trailing close button is never intercepted by AppKit window dragging.
     public static let topTitlebarOffset: CGFloat = 36
+    /// Padding around scrollable multi-card stacks so drop shadows fade completely without clipping.
+    public static let shadowBleedingPadding: CGFloat = 28
 }
 
 // MARK: - Token Popup Overlay (`TokenView.kt` + `PairingV3TokenCards.kt` 1:1 parity)
@@ -41,42 +43,53 @@ public struct TokenPopupOverlay: View {
         PairingTokenCardLogic.visibleTokenCardSessions(from: devicesStore.snapshot.pairingSessions)
     }
 
+    private var cardStack: some View {
+        VStack(spacing: CrossPasteUISize.tiny) {
+            ForEach(visibleSessions, id: \.sessionId) { session in
+                PairingV3SessionTokenCard(
+                    localeStore: localeStore,
+                    session: session
+                ) {
+                    Task {
+                        if session.state.isTerminal {
+                            _ = await devicesStore.pairingV3Dismiss(sessionId: session.sessionId)
+                        } else {
+                            _ = await devicesStore.pairingV3Reject(sessionId: session.sessionId)
+                        }
+                    }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+
     public var body: some View {
         Group {
-            if !visibleSessions.isEmpty {
+            if visibleSessions.count == 1 {
+                // Single card (common case): render directly without a ScrollView so drop shadows
+                // feather naturally with zero rectangular viewport clipping.
+                cardStack
+                    .padding(.top, TokenViewMetrics.topTitlebarOffset + CrossPasteUISize.tiny)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .transition(.opacity)
+            } else if visibleSessions.count > 1 {
                 GeometryReader { proxy in
+                    let shadowPad = TokenViewMetrics.shadowBleedingPadding
+                    let topPadding = max(0, TokenViewMetrics.topTitlebarOffset + CrossPasteUISize.tiny - shadowPad)
                     let maxStackHeight = max(
-                        180,
-                        proxy.size.height - TokenViewMetrics.topTitlebarOffset - CrossPasteUISize.small2X
+                        220,
+                        proxy.size.height - topPadding - CrossPasteUISize.tiny
                     )
                     ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: CrossPasteUISize.tiny) {
-                            ForEach(visibleSessions, id: \.sessionId) { session in
-                                PairingV3SessionTokenCard(
-                                    localeStore: localeStore,
-                                    session: session
-                                ) {
-                                    Task {
-                                        if session.state.isTerminal {
-                                            _ = await devicesStore.pairingV3Dismiss(sessionId: session.sessionId)
-                                        } else {
-                                            _ = await devicesStore.pairingV3Reject(sessionId: session.sessionId)
-                                        }
-                                    }
-                                }
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                        }
-                        .padding(.vertical, CrossPasteUISize.tiny)
-                        .padding(.horizontal, CrossPasteUISize.small2X)
+                        cardStack
+                            .padding(shadowPad)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                     .frame(
-                        width: TokenViewMetrics.cardWidth + CrossPasteUISize.small2X * 2,
+                        width: TokenViewMetrics.cardWidth + shadowPad * 2,
                         alignment: .top
                     )
                     .frame(maxHeight: maxStackHeight, alignment: .top)
-                    .padding(.top, TokenViewMetrics.topTitlebarOffset)
+                    .padding(.top, topPadding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
                 .transition(.opacity)
@@ -275,19 +288,21 @@ public struct TokenPopupCard: View {
         }
         .padding(.bottom, CrossPasteUISize.small2X)
         .frame(width: TokenViewMetrics.cardWidth)
-        .background(theme.surfaceContainer)
-        .clipShape(shape)
+        .background(
+            shape
+                .fill(theme.surfaceContainer)
+                .shadow(
+                    color: Color.black.opacity(theme.isDark ? 0.45 : 0.14),
+                    radius: 12,
+                    x: 0,
+                    y: 4
+                )
+        )
         .overlay(
             shape.stroke(
                 theme.outlineVariant.opacity(theme.isDark ? 0.55 : 0.35),
                 lineWidth: 1
             )
-        )
-        .shadow(
-            color: Color.black.opacity(theme.isDark ? 0.5 : 0.16),
-            radius: 14,
-            x: 0,
-            y: 6
         )
     }
 }
