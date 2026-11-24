@@ -578,6 +578,19 @@ private struct PairedDeviceRowCard: View {
                 .layoutPriority(1)
             }
         }
+        .overlay(
+            DeviceContextMenuOverlay(
+                editNicknameTitle: localeStore.t("add_nickname"),
+                removeDeviceTitle: localeStore.t("remove_device"),
+                errorColor: NSColor(argb: theme.palette.scheme.error),
+                onEditNickname: {
+                    devicesStore.activeDialog = .editNote(device)
+                },
+                onRemoveDevice: {
+                    devicesStore.activeDialog = .removeDevice(device)
+                }
+            )
+        )
         .onAppear {
             syncConnectingIndicator(rawConnecting)
         }
@@ -901,17 +914,28 @@ private struct MyDeviceMenuButton: View {
                 onRemoveDevice: onRemoveDevice
             )
         } label: {
-            CrossPasteIconView(.moreVert, size: CrossPasteUISize.large2X)
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(theme.onSurfaceVariant)
                 .frame(width: CrossPasteUISize.xxLarge, height: CrossPasteUISize.xxLarge)
                 .background(
                     Circle()
-                        .fill(isHovered ? theme.onSurface.opacity(0.08) : Color.clear)
+                        .fill(
+                            theme.onSurface.opacity(
+                                isHovered
+                                    ? (theme.isDark ? 0.16 : 0.10)
+                                    : (theme.isDark ? 0.08 : 0.05)
+                            )
+                        )
                 )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
         .background(
             DeviceMenuAnchorRepresentable { view in
                 if anchorView !== view {
@@ -919,6 +943,60 @@ private struct MyDeviceMenuButton: View {
                 }
             }
         )
+    }
+}
+
+/// Transparent right-click / Control-click interceptor for paired device cards so secondary-clicking
+/// anywhere on the row opens the same native `NSMenu` without interfering with left-clicks or hovers.
+private struct DeviceContextMenuOverlay: NSViewRepresentable {
+    let editNicknameTitle: String
+    let removeDeviceTitle: String
+    let errorColor: NSColor
+    let onEditNickname: () -> Void
+    let onRemoveDevice: () -> Void
+
+    func makeNSView(context: Context) -> DeviceContextMenuNSView {
+        let view = DeviceContextMenuNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: DeviceContextMenuNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: DeviceContextMenuNSView) {
+        view.editNicknameTitle = editNicknameTitle
+        view.removeDeviceTitle = removeDeviceTitle
+        view.errorColor = errorColor
+        view.onEditNickname = onEditNickname
+        view.onRemoveDevice = onRemoveDevice
+    }
+}
+
+private final class DeviceContextMenuNSView: NSView {
+    var editNicknameTitle: String = ""
+    var removeDeviceTitle: String = ""
+    var errorColor: NSColor = .systemRed
+    var onEditNickname: () -> Void = {}
+    var onRemoveDevice: () -> Void = {}
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let event = NSApp.currentEvent else { return nil }
+        let isContextClick = event.type == .rightMouseDown
+            || event.type == .rightMouseUp
+            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
+        return isContextClick ? super.hitTest(point) : nil
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        DeviceOverflowMenuPresenter.buildMenu(
+            editNicknameTitle: editNicknameTitle,
+            removeDeviceTitle: removeDeviceTitle,
+            errorColor: errorColor,
+            onEditNickname: onEditNickname,
+            onRemoveDevice: onRemoveDevice
+        ).menu
     }
 }
 
@@ -983,6 +1061,7 @@ public enum DeviceOverflowMenuPresenter {
             keyEquivalent: ""
         )
         editItem.target = target
+        editItem.representedObject = target
         editItem.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
         menu.addItem(editItem)
 
@@ -994,6 +1073,7 @@ public enum DeviceOverflowMenuPresenter {
             keyEquivalent: ""
         )
         removeItem.target = target
+        removeItem.representedObject = target
         removeItem.attributedTitle = NSAttributedString(
             string: removeDeviceTitle,
             attributes: [
