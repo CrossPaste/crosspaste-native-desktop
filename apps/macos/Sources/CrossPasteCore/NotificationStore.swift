@@ -153,10 +153,11 @@ public struct NotificationToastOverlay: View {
 
     private func toastCard(_ toast: UiNotification) -> some View {
         let style = styleFor(toast.messageType)
-        return HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
+        let hasMessage = toast.message.map { !$0.isEmpty } ?? false
+        return HStack(alignment: hasMessage ? .top : .center, spacing: CrossPasteUISize.small2X) {
             CrossPasteIconView(style.icon, size: 18)
                 .foregroundStyle(style.iconColor)
-                .padding(.top, 2)
+                .padding(.top, hasMessage ? 2 : 0)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(toast.title)
@@ -170,14 +171,15 @@ public struct NotificationToastOverlay: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.top, 1)
+            .padding(.top, hasMessage ? 1 : 0)
 
             Spacer(minLength: 4)
 
             ToastCloseButton {
                 notificationStore.dismiss(id: toast.id)
             }
-            .padding(.top, -4)
+            .padding(.top, hasMessage ? -4 : 0)
+            .padding(.vertical, hasMessage ? 0 : -2)
             .padding(.trailing, -4)
         }
         .padding(.horizontal, 14)
