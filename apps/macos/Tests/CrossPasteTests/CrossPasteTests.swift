@@ -3536,6 +3536,77 @@ final class CrossPasteTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenTypeFilterMenuUpdatesAppearanceOnThemeModeAndSystemNotification() async throws {
+        let host = FakeAppHost()
+        let lifecycle = AppLifecycleController { host }
+        let startExp = expectation(description: "lifecycle started")
+        lifecycle.start { _ in startExp.fulfill() }
+        await fulfillment(of: [startExp], timeout: 2.0)
+
+        let previousAppAppearance = NSApp.appearance
+        defer { NSApp.appearance = previousAppAppearance }
+
+        let store = HistoryStore()
+        let controller = FloatingPanelController(
+            store: store,
+            lifecycle: lifecycle,
+            permissionChecker: FakePermissionChecker(trusted: true)
+        )
+        controller.updateThemeMode(.light)
+        controller.showPanel()
+        defer { controller.hidePanel(restoreFocus: false) }
+        try await Task.sleep(for: .milliseconds(40))
+
+        store.focusZone(.typeFilter)
+        guard let panelWindow = NSApp.windows.first(where: { $0 is CrossPastePanel && $0.isVisible }) else {
+            XCTFail("Expected visible CrossPastePanel")
+            return
+        }
+        panelWindow.makeKey()
+        try await Task.sleep(for: .milliseconds(30))
+
+        guard let openEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panelWindow.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ) else {
+            XCTFail("Failed to construct Return key event")
+            return
+        }
+        NSApp.sendEvent(openEvent)
+        XCTAssertTrue(controller.isTypeFilterMenuPresented)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+        XCTAssertEqual(controller.typeFilterMenuAppearanceName, .aqua)
+
+        // Switching explicit ThemeMode updates both the parent panel and open menu panel.
+        controller.updateThemeMode(.dark)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantDark)
+        XCTAssertEqual(controller.typeFilterMenuAppearanceName, .darkAqua)
+
+        // Under `.system`, a macOS appearance change notification updates both panels together.
+        NSApp.appearance = NSAppearance(named: .aqua)
+        controller.updateThemeMode(.system)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+        XCTAssertEqual(controller.typeFilterMenuAppearanceName, .aqua)
+
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        DistributedNotificationCenter.default().post(
+            name: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil
+        )
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantDark)
+        XCTAssertEqual(controller.typeFilterMenuAppearanceName, .darkAqua)
+    }
+
+    @MainActor
     func testFloatingPanelControllerShowPanelKeepsInitialFocusOnPasteList() throws {
         let host = FakeAppHost()
         let lifecycle = AppLifecycleController { host }

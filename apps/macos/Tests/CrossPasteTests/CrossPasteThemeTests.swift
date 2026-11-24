@@ -532,35 +532,56 @@ final class CrossPasteThemeTests: XCTestCase {
     }
 
     func testTagChipPaletteMatchesKotlinEditableTagChipLightAndDark() {
+        func relativeLuminance(_ argb: UInt32) -> Double {
+            func linearize(_ c: Double) -> Double {
+                c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            let r = linearize(Double((argb >> 16) & 0xFF) / 255.0)
+            let g = linearize(Double((argb >> 8) & 0xFF) / 255.0)
+            let b = linearize(Double(argb & 0xFF) / 255.0)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        func contrastRatio(_ c1: UInt32, _ c2: UInt32) -> Double {
+            let l1 = relativeLuminance(c1)
+            let l2 = relativeLuminance(c2)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
         let orange: Int64 = 0xFFFF_9500
-        let lightPalette = TagChipPalette.resolve(tagColor: orange, theme: .light)
-
+        let lightOrange = TagChipPalette.resolve(tagColor: orange, theme: .light)
         // Opaque fills flattened over light surface (#FFFFFF) so chips stay legible on glass.
-        XCTAssertEqual((lightPalette.containerArgb >> 24) & 0xFF, 0xFF)
-        XCTAssertEqual((lightPalette.selectedContainerArgb >> 24) & 0xFF, 0xFF)
-        XCTAssertEqual(lightPalette.accentArgb, 0xFFFF_9500)
-        // Light content: lerp(#FF9500, #000000, 0.5) -> #804B00 (rounded per channel).
-        XCTAssertEqual(lightPalette.contentArgb, 0xFF80_4B00)
-        // Light container: #FF9500 at 16% (alpha 0x29 = 41/255) composited over #FFFFFF.
-        let lightR = (lightPalette.containerArgb >> 16) & 0xFF
-        let lightG = (lightPalette.containerArgb >> 8) & 0xFF
-        let lightB = lightPalette.containerArgb & 0xFF
-        XCTAssertEqual(lightR, 0xFF)
-        XCTAssertGreaterThan(lightG, 0xE0)
-        XCTAssertGreaterThan(lightB, 0xCF)
+        XCTAssertEqual((lightOrange.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((lightOrange.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual(lightOrange.accentArgb, 0xFFFF_9500)
+        // Compose Desktop Oklab lerp(#FF9500, Black, 0.5) -> #633700.
+        XCTAssertEqual(lightOrange.contentArgb, 0xFF63_3700)
         // Selected container is visibly stronger than resting container.
-        XCTAssertLessThan(lightPalette.selectedContainerArgb & 0xFF, lightB)
-        XCTAssertEqual((lightPalette.restBorderArgb >> 24) & 0xFF, UInt32((0.40 * 255.0).rounded()))
-        XCTAssertEqual((lightPalette.closeIconArgb >> 24) & 0xFF, UInt32((0.75 * 255.0).rounded()))
+        XCTAssertLessThan(lightOrange.selectedContainerArgb & 0xFF, lightOrange.containerArgb & 0xFF)
+        XCTAssertEqual((lightOrange.restBorderArgb >> 24) & 0xFF, UInt32((0.40 * 255.0).rounded()))
+        XCTAssertEqual((lightOrange.closeIconArgb >> 24) & 0xFF, UInt32((0.75 * 255.0).rounded()))
 
-        let darkPalette = TagChipPalette.resolve(tagColor: orange, theme: .dark)
+        let darkOrange = TagChipPalette.resolve(tagColor: orange, theme: .dark)
         // Opaque fills flattened over dark surface (#0A0A0A).
-        XCTAssertEqual((darkPalette.containerArgb >> 24) & 0xFF, 0xFF)
-        XCTAssertEqual((darkPalette.selectedContainerArgb >> 24) & 0xFF, 0xFF)
-        // Dark content: lerp(#FF9500, #FFFFFF, 0.35) -> lighter orange for dark-pill readability.
-        let darkContentB = darkPalette.contentArgb & 0xFF
-        XCTAssertGreaterThan(darkContentB, 0x50)
-        XCTAssertEqual((darkPalette.restBorderArgb >> 24) & 0xFF, UInt32((0.45 * 255.0).rounded()))
+        XCTAssertEqual((darkOrange.containerArgb >> 24) & 0xFF, 0xFF)
+        XCTAssertEqual((darkOrange.selectedContainerArgb >> 24) & 0xFF, 0xFF)
+        // Compose Desktop Oklab lerp(#FF9500, White, 0.35) -> #FFBC7D.
+        XCTAssertEqual(darkOrange.contentArgb, 0xFFFF_BC7D)
+        XCTAssertEqual((darkOrange.restBorderArgb >> 24) & 0xFF, UInt32((0.45 * 255.0).rounded()))
+
+        // Verify additional default swatches against Compose Desktop 1.12.2 Oklab lerp outputs
+        // and confirm high WCAG contrast on the selected yellow tag in light theme (~7.07:1).
+        let yellowLight = TagChipPalette.resolve(tagColor: 0xFFFF_CC00, theme: .light)
+        XCTAssertEqual(yellowLight.contentArgb, 0xFF63_4E00)
+        XCTAssertGreaterThan(contrastRatio(yellowLight.contentArgb, yellowLight.selectedContainerArgb), 6.5)
+
+        let yellowDark = TagChipPalette.resolve(tagColor: 0xFFFF_CC00, theme: .dark)
+        XCTAssertEqual(yellowDark.contentArgb, 0xFFFF_DF86)
+
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFF00_7AFF, theme: .light).contentArgb, 0xFF00_2B63)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFF00_7AFF, theme: .dark).contentArgb, 0xFF70_ACFF)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFFFF_3B30, theme: .light).contentArgb, 0xFF63_110C)
+        XCTAssertEqual(TagChipPalette.resolve(tagColor: 0xFFFF_3B30, theme: .dark).contentArgb, 0xFFFF_8D7D)
 
         XCTAssertEqual(TagChipEdge.rest.borderWidth, 1.0)
         XCTAssertEqual(TagChipEdge.hovered.borderWidth, 1.5)
@@ -568,6 +589,106 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertEqual(TagChipEdge.rest.lipDepth, 0.0)
         XCTAssertEqual(TagChipEdge.hovered.lipDepth, 1.0)
         XCTAssertEqual(TagChipEdge.selected.lipDepth, 1.0)
+    }
+
+    func testSearchTopBarColumnWidthsMatchKotlinOnWideDisplaysAndShrinkCleanlyOnNarrow() {
+        let wide2560 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 2560)
+        XCTAssertEqual(wide2560.searchWidth, 800, accuracy: 0.5)
+        XCTAssertEqual(wide2560.sideWidth, 880, accuracy: 0.5)
+
+        let standard1440 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 1440)
+        XCTAssertEqual(standard1440.searchWidth, 600, accuracy: 0.5)
+        XCTAssertEqual(standard1440.sideWidth, 420, accuracy: 0.5)
+
+        let narrow1024 = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: 1024)
+        XCTAssertLessThan(narrow1024.searchWidth, 600)
+        XCTAssertGreaterThanOrEqual(narrow1024.sideWidth, 260)
+        XCTAssertEqual(narrow1024.sideWidth * 2 + narrow1024.searchWidth, 1024, accuracy: 0.5)
+    }
+
+    @MainActor
+    func testNarrowSearchTopBarPreservesTagBarViewportWithLongGermanCopy() {
+        func collectScrollViews(in view: NSView) -> [NSScrollView] {
+            var result: [NSScrollView] = []
+            if let sv = view as? NSScrollView {
+                result.append(sv)
+            }
+            for subview in view.subviews {
+                result.append(contentsOf: collectScrollViews(in: subview))
+            }
+            return result
+        }
+
+        let localeStore = LocaleStore(initialLocale: "de")
+        let store = HistoryStore(pageSize: 10, localeStore: localeStore)
+        let panel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1024, height: SearchWindowMetrics.defaultHeight)
+        )
+        let hosting = NSHostingView(
+            rootView: HistoryPanelView(
+                store: store,
+                focusToken: 1,
+                previousAppName: "Visual Studio Code",
+                onSelectPaste: { _, _ in },
+                onClose: {}
+            )
+        )
+        hosting.sizingOptions = []
+        panel.installHostedView(hosting)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        panel.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+
+        let scrollViews = collectScrollViews(in: hosting)
+        let topBarScrollViews = scrollViews.filter { sv in
+            let frameInHosting = sv.convert(sv.bounds, to: hosting)
+            let isInTopBar = hosting.isFlipped
+                ? frameInHosting.minY < SearchWindowMetrics.topBarHeight
+                : frameInHosting.maxY >= hosting.bounds.height - SearchWindowMetrics.topBarHeight - 2
+            return isInTopBar
+        }
+        let tagBarScrollView = topBarScrollViews.first
+        XCTAssertNotNil(tagBarScrollView, "Expected tag bar NSScrollView inside top bar (found \(scrollViews.count) scroll views)")
+        XCTAssertGreaterThanOrEqual(
+            tagBarScrollView?.contentView.bounds.width ?? 0,
+            150,
+            "Tag bar scroll viewport must stay wide enough for tags and '+' on a 1024 pt German window"
+        )
+    }
+
+    @MainActor
+    func testOpenTypeFilterMenuTracksThemeModeAndAppearanceChanges() {
+        let store = HistoryStore(pageSize: 10)
+        let lifecycle = AppLifecycleController()
+        let controller = FloatingPanelController(store: store, lifecycle: lifecycle)
+
+        controller.updateThemeMode(.light)
+        XCTAssertEqual(controller.panelAppearanceName, .vibrantLight)
+
+        let parentPanel = CrossPastePanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1200, height: SearchWindowMetrics.defaultHeight)
+        )
+        parentPanel.applyAcrylicBackdrop(isDark: false)
+        let presenter = TypeFilterMenuPresenter()
+        presenter.present(
+            store: store,
+            searchFieldFrame: CGRect(x: 300, y: 12, width: 600, height: 40),
+            in: parentPanel,
+            isDark: false,
+            onSelect: { _ in },
+            onDismiss: {}
+        )
+        defer { presenter.dismiss(notify: false) }
+
+        XCTAssertTrue(presenter.isPresented)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .aqua)
+
+        presenter.updateAppearance(isDark: true)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .darkAqua)
+
+        presenter.updateAppearance(isDark: false)
+        XCTAssertEqual(presenter.presentedPanelAppearanceName, .aqua)
     }
 
     func testSearchTopBarIconMappingAndTagChipHeightMatchKotlin() {

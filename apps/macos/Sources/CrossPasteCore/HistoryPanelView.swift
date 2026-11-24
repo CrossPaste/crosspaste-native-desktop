@@ -797,20 +797,23 @@ public struct HistoryPanelView: View {
     // MARK: - Top Bar (64 pt, matching SideSearchInputView.kt)
 
     private func topBar(theme: CrossPasteTheme) -> some View {
-        let minSearchWidth = min(600, max(360, stripWidth * 0.42))
+        GeometryReader { geo in
+            let layout = SearchWindowMetrics.topBarColumnWidths(forWindowWidth: geo.size.width)
 
-        return HStack(spacing: 0) {
-            leftRegion(theme: theme)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 32)
+            HStack(spacing: 0) {
+                leftRegion(theme: theme)
+                    .padding(.leading, 32)
+                    .frame(width: layout.sideWidth, height: SearchWindowMetrics.topBarHeight, alignment: .leading)
+                    .clipped()
 
-            centerSearchField(theme: theme)
-                .frame(minWidth: minSearchWidth, idealWidth: 600, maxWidth: 800)
-                .layoutPriority(1)
+                centerSearchField(theme: theme)
+                    .frame(width: layout.searchWidth, height: SearchWindowMetrics.topBarHeight)
 
-            rightRegion(theme: theme)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 32)
+                rightRegion(theme: theme)
+                    .padding(.trailing, 32)
+                    .frame(width: layout.sideWidth, height: SearchWindowMetrics.topBarHeight, alignment: .leading)
+            }
+            .frame(width: geo.size.width, height: SearchWindowMetrics.topBarHeight)
         }
         .frame(maxWidth: .infinity)
         .frame(height: SearchWindowMetrics.topBarHeight)

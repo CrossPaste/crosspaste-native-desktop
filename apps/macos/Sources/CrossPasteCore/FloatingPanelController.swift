@@ -150,7 +150,7 @@ public final class CrossPastePanel: NSPanel {
     }
 
     private func makeBackdropView(bounds: NSRect) -> NSView {
-        #if arch(arm64)
+        #if arch(arm64) && compiler(>=6.2)
         if #available(macOS 26.0, *) {
             let glassContainer = NSGlassEffectContainerView(frame: bounds)
             glassContainer.autoresizingMask = [.width, .height]
@@ -212,6 +212,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     public var panelAppearanceName: NSAppearance.Name? {
         panel.appearance?.name
+    }
+
+    public var typeFilterMenuAppearanceName: NSAppearance.Name? {
+        typeFilterMenuPresenter.presentedPanelAppearanceName
     }
 
     public var isTypeFilterMenuPresented: Bool {
@@ -361,6 +365,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private func applyPanelBackdrop() {
         let isDark = Self.resolveIsDark(themeMode: store.themeMode)
         panel.applyAcrylicBackdrop(isDark: isDark)
+        typeFilterMenuPresenter.updateAppearance(isDark: isDark)
     }
 
     public func windowDidResignKey(_ notification: Notification) {

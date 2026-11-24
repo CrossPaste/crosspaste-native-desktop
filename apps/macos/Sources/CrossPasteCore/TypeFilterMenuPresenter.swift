@@ -33,7 +33,23 @@ public struct TypeFilterMenuContentView: View {
     @ObservedObject private var localeStore: LocaleStore
     public let onSelect: (PasteKind?) -> Void
 
-    @Environment(\.crossPasteTheme) private var theme
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    private var activeTheme: CrossPasteTheme {
+        let isDark = CrossPasteFFI.resolveIsDark(
+            themeMode: store.themeMode,
+            isSystemDark: systemColorScheme == .dark
+        )
+        return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
+    }
+
+    private var preferredScheme: ColorScheme? {
+        switch store.themeMode {
+        case .light: return .light
+        case .dark: return .dark
+        case .system: return nil
+        }
+    }
 
     public init(store: HistoryStore, onSelect: @escaping (PasteKind?) -> Void) {
         self.store = store
@@ -42,11 +58,12 @@ public struct TypeFilterMenuContentView: View {
     }
 
     public var body: some View {
+        let theme = activeTheme
         let shape = RoundedRectangle(cornerRadius: TypeFilterMenuPresenter.cornerRadius, style: .continuous)
 
         VStack(alignment: .leading, spacing: TypeFilterMenuPresenter.rowSpacing) {
             ForEach(Array(SearchWindowMetrics.filterTypeChoices.enumerated()), id: \.offset) { index, choice in
-                menuRow(index: index, choice: choice)
+                menuRow(index: index, choice: choice, theme: theme)
             }
         }
         .padding(.horizontal, TypeFilterMenuPresenter.horizontalPadding)
@@ -62,16 +79,19 @@ public struct TypeFilterMenuContentView: View {
                 .strokeBorder(theme.outlineVariant, lineWidth: 1)
                 .allowsHitTesting(false)
         )
+        .environment(\.crossPasteTheme, theme)
+        .environment(\.crossPasteFontFamily, store.uiFontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+        .preferredColorScheme(preferredScheme)
     }
 
-    private func iconTint(for choice: PasteKind?) -> Color {
+    private func iconTint(for choice: PasteKind?, theme: CrossPasteTheme) -> Color {
         guard let choice else { return theme.onSurfaceVariant }
         let colors = SearchWindowMetrics.defaultTypeIconColors(for: choice, isDark: theme.isDark)
         return ColorFormatting.swiftUIColor(fromArgb: colors.foregroundArgb)
     }
 
-    private func menuRow(index: Int, choice: PasteKind?) -> some View {
+    private func menuRow(index: Int, choice: PasteKind?, theme: CrossPasteTheme) -> some View {
         let title = choice.map { localeStore.pasteKindTitle(for: $0) } ?? localeStore.t("all")
         let isSelected = store.selectedKind == choice
         let isHighlighted = store.highlightedTypeIndex == index
@@ -81,7 +101,7 @@ public struct TypeFilterMenuContentView: View {
 
         return HStack(spacing: 10) {
             CrossPasteIconView(SearchWindowMetrics.icon(for: choice), size: 18)
-                .foregroundStyle(iconTint(for: choice))
+                .foregroundStyle(iconTint(for: choice, theme: theme))
 
             Text(title)
                 .font(theme.font(size: 13, weight: isSelected ? .semibold : .medium))
@@ -140,7 +160,21 @@ public final class TypeFilterMenuPresenter {
         menuPanel?.frame
     }
 
+    public var presentedPanelAppearanceName: NSAppearance.Name? {
+        menuPanel?.appearance?.name
+    }
+
     public init() {}
+
+    /// Synchronizes the open dropdown panel's appearance with the parent search window whenever
+    /// the user changes theme mode or macOS switches light/dark appearance while the menu is open.
+    public func updateAppearance(isDark: Bool) {
+        guard let panel = menuPanel else { return }
+        let targetName: NSAppearance.Name = isDark ? .darkAqua : .aqua
+        if panel.appearance?.name != targetName {
+            panel.appearance = NSAppearance(named: targetName)
+        }
+    }
 
     public nonisolated static func menuSize(
         itemCount: Int = SearchWindowMetrics.filterTypeChoices.count
@@ -223,7 +257,6 @@ public final class TypeFilterMenuPresenter {
             themeMode: store.themeMode,
             systemAppearance: parentWindow.effectiveAppearance
         )
-        let theme = CrossPasteTheme.resolve(isDark: resolvedIsDark, fontFamily: store.uiFontFamily)
 
         let panel = TypeFilterMenuPanel(contentRect: targetFrame)
         panel.level = NSWindow.Level(rawValue: parentWindow.level.rawValue + 1)
@@ -234,9 +267,6 @@ public final class TypeFilterMenuPresenter {
             onSelect(kind)
             onDismiss()
         }
-        .environment(\.crossPasteTheme, theme)
-        .environment(\.crossPasteFontFamily, store.uiFontFamily)
-        .preferredColorScheme(resolvedIsDark ? .dark : .light)
 
         let hosting = NSHostingView(rootView: rootView)
         hosting.frame = NSRect(origin: .zero, size: targetFrame.size)
