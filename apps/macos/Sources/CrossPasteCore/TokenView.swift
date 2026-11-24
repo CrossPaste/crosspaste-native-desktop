@@ -374,17 +374,20 @@ public struct PairingCodePageView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var devicesStore: DevicesStore
+    public var isWindowVisible: Bool
 
     @Environment(\.crossPasteTheme) private var theme
 
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
-        devicesStore: DevicesStore
+        devicesStore: DevicesStore,
+        isWindowVisible: Bool = true
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
         self.devicesStore = devicesStore
+        self.isWindowVisible = isWindowVisible
     }
 
     public var body: some View {
@@ -510,19 +513,16 @@ public struct PairingCodePageView: View {
             .padding(.bottom, CrossPasteUISize.medium)
         }
         // Mirrors Kotlin `PairingV3AcceptanceWindowEffect`:
-        // Local open on appear (clears lock + resets failure budget), renew every half-window
-        // without refilling the guess budget, and close on disappear.
-        .task {
-            devicesStore.openPairingAcceptanceWindow()
-            let intervalNanos = PairingTokenCardLogic.acceptanceWindowRenewIntervalSeconds * 1_000_000_000
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: intervalNanos)
-                guard !Task.isCancelled else { break }
-                devicesStore.renewPairingAcceptanceWindow()
-            }
+        // Local open only while the page and host window are visible (clears lock + resets
+        // failure budget), renew every half-window via `DevicesStore`, and close on hide/leave.
+        .onAppear {
+            devicesStore.setLocalPairingAcceptanceActive(isWindowVisible)
+        }
+        .onChange(of: isWindowVisible) { _, visible in
+            devicesStore.setLocalPairingAcceptanceActive(visible)
         }
         .onDisappear {
-            devicesStore.closePairingAcceptanceWindow()
+            devicesStore.setLocalPairingAcceptanceActive(false)
         }
     }
 }

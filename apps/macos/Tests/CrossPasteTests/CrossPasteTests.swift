@@ -100,6 +100,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     var rejectedPairingSessions: [String] = []
     var dismissedPairingSessions: [String] = []
     var acceptanceWindowEvents: [String] = []
+    var onCloseAcceptanceWindow: (@Sendable () -> Void)?
     var ignoredVerifyPeers: [String] = []
     var pairingStartHandler: (@Sendable (String) -> PairingV3UiResult)?
 
@@ -441,6 +442,10 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         lock.unlock()
     }
     func pairingV3CloseAcceptanceWindow() throws {
+        lock.lock()
+        let hook = onCloseAcceptanceWindow
+        lock.unlock()
+        hook?()
         lock.lock()
         acceptanceWindowEvents.append("close")
         lock.unlock()
@@ -5491,5 +5496,126 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
 
         store.detach()
+    }
+
+    @MainActor
+    func testMainWindowCloseClosesPairingAcceptanceWindowAndReopenRestoresIt() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        devicesStore.attach(host: host)
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        XCTAssertTrue(controller.isVisible)
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Trigger the real AppKit close button path (`performClose` -> `windowShouldClose` -> `hide`).
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        XCTAssertNotNil(mainWindow)
+        mainWindow?.performClose(nil)
+        XCTAssertFalse(controller.isVisible)
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 2 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close"])
+
+        // Re-showing the Main Window while still on `.pairingCode` re-opens the acceptance window.
+        controller.show()
+        XCTAssertTrue(controller.isVisible)
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
+
+        // Hiding again closes cleanly.
+        controller.hide()
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 4 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open", "close"])
+    }
+
+    @MainActor
+    func testPairingRouteRapidReentrySerializesCloseBeforeReopen() async {
+        let host = FakeAppHost()
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let devicesStore = DevicesStore()
+        devicesStore.attach(host: host)
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            devicesStore: devicesStore
+        )
+        defer {
+            controller.hide()
+            devicesStore.detach()
+        }
+
+        controller.show(route: .pairingCode)
+        let mainWindow = NSApp.windows.first { $0.delegate === controller }
+        mainWindow?.layoutIfNeeded()
+
+        for _ in 0..<40 {
+            if host.acceptanceWindowEvents.count >= 1 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        // Delay the upcoming `close` from leaving `.pairingCode` while we immediately re-enter.
+        let closeEntered = LockedBox(false)
+        let allowCloseFinish = DispatchSemaphore(value: 0)
+        host.onCloseAcceptanceWindow = {
+            let alreadyEntered = closeEntered.withLock { flag -> Bool in
+                let prev = flag
+                flag = true
+                return prev
+            }
+            if !alreadyEntered {
+                _ = allowCloseFinish.wait(timeout: .now() + 5)
+            }
+        }
+
+        controller.router.navigateAndClearStack(to: .devices)
+        mainWindow?.layoutIfNeeded()
+        for _ in 0..<80 {
+            if closeEntered.withLock({ $0 }) { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(closeEntered.withLock { $0 })
+
+        // Re-enter `.pairingCode` before the previous `close` finishes.
+        controller.router.navigateAndClearStack(to: .pairingCode)
+        mainWindow?.layoutIfNeeded()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // While `close` is still in flight, the new `open` must wait rather than run out of order.
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open"])
+
+        allowCloseFinish.signal()
+        for _ in 0..<80 {
+            if host.acceptanceWindowEvents.count >= 3 { break }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(host.acceptanceWindowEvents, ["open", "close", "open"])
     }
 }

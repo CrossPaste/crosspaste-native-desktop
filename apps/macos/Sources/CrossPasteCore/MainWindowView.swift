@@ -15,6 +15,7 @@ public struct MainWindowView: View {
     @State private var isBackHeaderHovered = false
 
     public let alwaysOnTop: Bool
+    public let isWindowVisible: Bool
     public let onToggleAlwaysOnTop: () -> Void
     public let onPreviewSearchWindowHeight: (CGFloat) -> Void
     public let onEndSearchWindowHeightPreview: () -> Void
@@ -43,6 +44,7 @@ public struct MainWindowView: View {
         notificationStore: NotificationStore,
         router: MainWindowRouter,
         alwaysOnTop: Bool,
+        isWindowVisible: Bool = true,
         onToggleAlwaysOnTop: @escaping () -> Void,
         onPreviewSearchWindowHeight: @escaping (CGFloat) -> Void,
         onEndSearchWindowHeightPreview: @escaping () -> Void,
@@ -54,6 +56,7 @@ public struct MainWindowView: View {
         self.notificationStore = notificationStore
         self.router = router
         self.alwaysOnTop = alwaysOnTop
+        self.isWindowVisible = isWindowVisible
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
         self.onPreviewSearchWindowHeight = onPreviewSearchWindowHeight
         self.onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview
@@ -362,7 +365,8 @@ public struct MainWindowView: View {
             PairingCodePageView(
                 localeStore: localeStore,
                 settingsStore: settingsStore,
-                devicesStore: devicesStore
+                devicesStore: devicesStore,
+                isWindowVisible: isWindowVisible
             )
         case .extension:
             PlaceholderRouteView(

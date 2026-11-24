@@ -172,6 +172,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private var hasShownOnce = false
     private var lastFrame: NSRect?
     private var alwaysOnTop = false
+    private var isWindowVisible = false
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
     public var onEndSearchWindowHeightPreview: (() -> Void)?
@@ -201,6 +202,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             router.navigateAndClearStack(to: route)
         }
 
+        isWindowVisible = true
         let win = ensureWindow()
         let usableFrame = (win.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -219,13 +221,17 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         win.level = alwaysOnTop ? .floating : .normal
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+        devicesStore.setLocalPairingAcceptanceActive(router.currentRoute == .pairingCode)
     }
 
     public func hide() {
         guard let window, window.isVisible else { return }
         lastFrame = window.frame
         onEndSearchWindowHeightPreview?()
+        isWindowVisible = false
+        devicesStore.setLocalPairingAcceptanceActive(false)
         window.orderOut(nil)
+        rebuildRootView()
         applyDockPolicy(mainWindowVisible: false)
     }
 
@@ -259,6 +265,13 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
         hide()
         return false
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        isWindowVisible = false
+        devicesStore.setLocalPairingAcceptanceActive(false)
+        rebuildRootView()
+        applyDockPolicy(mainWindowVisible: false)
     }
 
     public func windowDidMove(_ notification: Notification) {
@@ -316,6 +329,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             notificationStore: notificationStore,
             router: router,
             alwaysOnTop: alwaysOnTop,
+            isWindowVisible: isWindowVisible,
             onToggleAlwaysOnTop: { [weak self] in
                 self?.toggleAlwaysOnTop()
             },
