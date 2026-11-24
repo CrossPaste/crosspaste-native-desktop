@@ -490,13 +490,12 @@ final class CrossPasteThemeTests: XCTestCase {
         XCTAssertEqual(field.font, NSFont.systemFont(ofSize: 15, weight: .regular))
     }
 
-    func testDialogPortFieldSanitizesDigitsAndClampsUpperBound() {
-        let range = 1...65535
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("", range: range), "")
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("abc", range: range), "")
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("13a12b9", range: range), "13129")
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("65535", range: range), "65535")
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("70000", range: range), "65535")
-        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("999999", range: range), "65535")
+    func testDialogPortFieldSanitizesDigitsWithoutRewritingOutOfRangePorts() {
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput(""), "")
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("abc"), "")
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("13a12b9"), "13129")
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("65535"), "65535")
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("70000"), "70000")
+        XCTAssertEqual(CrossPasteDialogPortField.sanitizePortInput("999999"), "99999")
     }
 }

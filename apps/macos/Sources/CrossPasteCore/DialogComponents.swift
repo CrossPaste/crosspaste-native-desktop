@@ -292,7 +292,7 @@ public struct CrossPasteDialogPortField: View {
             .padding(.trailing, -4)
         }
         .onChange(of: port) { _, next in
-            let filtered = Self.sanitizePortInput(next, range: range)
+            let filtered = Self.sanitizePortInput(next)
             if filtered != next {
                 port = filtered
             }
@@ -323,14 +323,10 @@ public struct CrossPasteDialogPortField: View {
         port = String(next)
     }
 
-    public static func sanitizePortInput(_ raw: String, range: ClosedRange<Int>) -> String {
-        let digits = String(raw.filter(\.isNumber).prefix(5))
-        guard !digits.isEmpty else { return "" }
-        guard let value = Int(digits) else { return "" }
-        if value > range.upperBound {
-            return String(range.upperBound)
-        }
-        return digits
+    /// Filters non-digit characters and limits length to 5 digits without rewriting out-of-range
+    /// numbers into a different valid port; callers validate the numeric value before submitting.
+    public static func sanitizePortInput(_ raw: String) -> String {
+        String(raw.filter(\.isNumber).prefix(5))
     }
 }
 
