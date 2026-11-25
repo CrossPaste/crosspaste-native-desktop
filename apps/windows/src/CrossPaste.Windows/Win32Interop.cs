@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CrossPaste.Core;
@@ -7,7 +8,8 @@ namespace CrossPaste.Windows;
 
 /// <summary>
 /// Source-generated, NativeAOT-compatible Win32 interop for global hotkey registration,
-/// floating panel focus tracking/restoration, Ctrl+V paste injection, and the system tray icon.
+/// active monitor bounds/DPI, Win11 blur backdrop, floating panel focus tracking/restoration,
+/// Ctrl+V paste injection, and the system tray icon.
 /// </summary>
 internal static unsafe partial class Win32Interop
 {
@@ -31,6 +33,14 @@ internal static unsafe partial class Win32Interop
 
     public const int SwHide = 0;
     public const int SwShow = 5;
+
+    private const uint MonitorDefaultToNearest = 2;
+    private const int MdtEffectiveDpi = 0;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+
+    private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaSystemBackdropType = 38;
+    private const int DwmsbtTransientWindow = 3;
 
     private const uint InputKeyboard = 1;
     private const uint KeyeventfKeyup = 0x0002;
@@ -61,6 +71,9 @@ internal static unsafe partial class Win32Interop
     private static readonly ConcurrentDictionary<nint, Func<uint, nuint, nint, bool>> SubclassHandlers = new();
     private const nuint SubclassId = 0x4350_0001;
     private static nint _ownedTrayIcon;
+
+    public static bool SupportsWindows11Blur =>
+        OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22621);
 
     [LibraryImport("user32.dll")]
     public static partial uint GetDpiForWindow(nint hWnd);
@@ -177,6 +190,155 @@ internal static unsafe partial class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetCursorPos(out Point lpPoint);
 
+    [LibraryImport("user32.dll")]
+    private static partial nint MonitorFromPoint(Point pt, uint dwFlags);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetMonitorInfo(nint hMonitor, ref MonitorInfo lpmi);
+
+    [LibraryImport("shcore.dll")]
+    private static partial int GetDpiForMonitor(nint hMonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(nint hWnd, int dwAttribute, void* pvAttribute, int cbAttribute);
+
+    [LibraryImport("user32.dll")]
+    private static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseHandle(nint hObject);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryFullProcessImageName(nint hProcess, uint dwFlags, char* lpExeName, ref uint lpdwSize);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")]
+    private static partial int GetWindowText(nint hWnd, char* lpString, int nMaxCount);
+
+    public static (PixelRect MonitorBounds, double DpiScale) GetActiveDisplayMetrics(nint fallbackHwnd)
+    {
+        if (!GetCursorPos(out var pt))
+        {
+            pt = default;
+        }
+
+        var monitor = MonitorFromPoint(pt, MonitorDefaultToNearest);
+        if (monitor != 0)
+        {
+            var info = new MonitorInfo { cbSize = (uint)sizeof(MonitorInfo) };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                var bounds = new PixelRect(
+                    X: info.rcMonitor.Left,
+                    Y: info.rcMonitor.Top,
+                    Width: info.rcMonitor.Right - info.rcMonitor.Left,
+                    Height: info.rcMonitor.Bottom - info.rcMonitor.Top);
+
+                double scale = 1.0;
+                if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
+                {
+                    scale = dpiX / 96.0;
+                }
+                else
+                {
+                    var winDpi = GetDpiForWindow(fallbackHwnd);
+                    if (winDpi > 0)
+                    {
+                        scale = winDpi / 96.0;
+                    }
+                }
+
+                return (bounds, scale);
+            }
+        }
+
+        var fallbackDpi = GetDpiForWindow(fallbackHwnd);
+        var fallbackScale = fallbackDpi > 0 ? fallbackDpi / 96.0 : 1.0;
+        return (new PixelRect(0, 0, 1920, 1080), fallbackScale);
+    }
+
+    public static void ApplyWindowsBlurBackdrop(nint hWnd, bool isDark)
+    {
+        var darkValue = isDark ? 1 : 0;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaUseImmersiveDarkMode, &darkValue, sizeof(int));
+
+        if (SupportsWindows11Blur)
+        {
+            var backdrop = DwmsbtTransientWindow;
+            _ = DwmSetWindowAttribute(hWnd, DwmwaSystemBackdropType, &backdrop, sizeof(int));
+        }
+    }
+
+    public static string? GetWindowAppName(nint hWnd)
+    {
+        if (hWnd == 0 || !IsWindow(hWnd))
+        {
+            return null;
+        }
+
+        _ = GetWindowThreadProcessId(hWnd, out var pid);
+        if (pid != 0)
+        {
+            var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+            if (process != 0)
+            {
+                try
+                {
+                    var buffer = stackalloc char[512];
+                    uint size = 512;
+                    if (QueryFullProcessImageName(process, 0, buffer, ref size) && size > 0)
+                    {
+                        var path = new string(buffer, 0, (int)size);
+                        var name = Path.GetFileNameWithoutExtension(path);
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            return name;
+                        }
+                    }
+                }
+                finally
+                {
+                    CloseHandle(process);
+                }
+            }
+        }
+
+        var titleBuf = stackalloc char[256];
+        var len = GetWindowText(hWnd, titleBuf, 256);
+        if (len > 0)
+        {
+            var title = new string(titleBuf, 0, len).Trim();
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                return title;
+            }
+        }
+
+        return null;
+    }
+
+    public static void OpenShellTarget(string target)
+    {
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        try
+        {
+            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+        }
+        catch
+        {
+            // Ignore shell launch errors for invalid/missing targets.
+        }
+    }
+
     public static void ApplyToolWindowStyle(nint hWnd)
     {
         var exStyle = GetWindowLongPtr(hWnd, GwlExStyle);
@@ -242,7 +404,13 @@ internal static unsafe partial class Win32Interop
         DestroyOwnedTrayIcon();
     }
 
-    public static uint ShowTrayContextMenu(nint hWnd, string syncStatusLabel, uint openCmdId, uint quitCmdId)
+    public static uint ShowTrayContextMenu(
+        nint hWnd,
+        string openLabel,
+        string syncStatusLabel,
+        string quitLabel,
+        uint openCmdId,
+        uint quitCmdId)
     {
         var menu = CreatePopupMenu();
         if (menu == 0)
@@ -252,10 +420,10 @@ internal static unsafe partial class Win32Interop
 
         try
         {
-            AppendMenu(menu, MfString, openCmdId, "Open CrossPaste (Alt+Shift+V)");
+            AppendMenu(menu, MfString, openCmdId, openLabel);
             AppendMenu(menu, MfString | MfGrayed, 0, syncStatusLabel);
             AppendMenu(menu, MfSeparator, 0, null);
-            AppendMenu(menu, MfString, quitCmdId, "Quit CrossPaste");
+            AppendMenu(menu, MfString, quitCmdId, quitLabel);
 
             GetCursorPos(out var pt);
             SetForegroundWindow(hWnd);
@@ -351,6 +519,24 @@ internal static unsafe partial class Win32Interop
     {
         public int X;
         public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo
+    {
+        public uint cbSize;
+        public Rect rcMonitor;
+        public Rect rcWork;
+        public uint dwFlags;
     }
 
     [StructLayout(LayoutKind.Sequential)]

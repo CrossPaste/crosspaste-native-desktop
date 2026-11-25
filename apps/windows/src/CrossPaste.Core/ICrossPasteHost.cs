@@ -8,12 +8,44 @@ namespace CrossPaste.Core;
 public interface ICrossPasteHost : IDisposable
 {
     string AppInstanceId();
+    string AppVersion();
     SyncStatus SyncStatus();
     bool IsRunning();
+    uint SearchWindowHeight();
+
     HistorySnapshot QueryHistoryPage(HistoryQuery query);
     ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener);
+    RelativeTime[] FormatRelativeTimes(long[] timestampsMs);
+    PasteDetailViewModel GetPasteDetail(long pasteId);
+    void UpdatePasteTitle(long pasteId, string title);
+    void DeletePaste(long pasteId);
+
     PasteWriteOutcome CopyPaste(long pasteId, PasteWriteMode mode, bool updateCreateTime);
     PasteWriteOutcome PasteSelected(long pasteId, PasteWriteMode mode);
+    PasteWriteOutcome CutPaste(long pasteId, long undoDelayMs);
+    void CancelCut(long pasteId);
+
+    PasteTagViewModel[] ListTags();
+    PasteTagViewModel CreateTag(string name, long color);
+    void RenameTag(long tagId, string name);
+    void UpdateTagColor(long tagId, long color);
+    void DeleteTag(long tagId);
+    void ReorderTags(long[] orderedIds);
+    long[] GetPasteTags(long pasteId);
+    long[] TogglePasteTag(long pasteId, long tagId);
+
+    ConnectedDeviceViewModel[] ListConnectedDevices();
+    void SyncPasteToDevice(long pasteId, string targetAppInstanceId);
+
+    LocaleSnapshot CurrentLocale();
+    LocaleSnapshot SetLocale(string locale);
+    LocaleInfo[] SupportedLocales();
+    string Translate(string key, TextArg[] args);
+    ILocaleSubscriptionHandle SubscribeLocale(LocaleListener listener);
+
+    SettingsSnapshot CurrentSettings();
+    ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener);
+
     void Shutdown();
 }
 
@@ -32,18 +64,57 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public static ICrossPasteHost Start() => new FfiCrossPasteHost(AppHost.Start());
 
     public string AppInstanceId() => _inner.AppInstanceId();
+    public string AppVersion() => _inner.AppVersion();
     public SyncStatus SyncStatus() => _inner.SyncStatus();
     public bool IsRunning() => _inner.IsRunning();
+    public uint SearchWindowHeight() => _inner.SearchWindowHeight();
+
     public HistorySnapshot QueryHistoryPage(HistoryQuery query) => _inner.QueryHistoryPage(query);
 
     public ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener)
         => _inner.SubscribeHistory(initialQuery, listener);
+
+    public RelativeTime[] FormatRelativeTimes(long[] timestampsMs) => _inner.FormatRelativeTimes(timestampsMs);
+    public PasteDetailViewModel GetPasteDetail(long pasteId) => _inner.GetPasteDetail(pasteId);
+    public void UpdatePasteTitle(long pasteId, string title) => _inner.UpdatePasteTitle(pasteId, title);
+    public void DeletePaste(long pasteId) => _inner.DeletePaste(pasteId);
 
     public PasteWriteOutcome CopyPaste(long pasteId, PasteWriteMode mode, bool updateCreateTime)
         => _inner.CopyPaste(pasteId, mode, updateCreateTime);
 
     public PasteWriteOutcome PasteSelected(long pasteId, PasteWriteMode mode)
         => _inner.PasteSelected(pasteId, mode);
+
+    public PasteWriteOutcome CutPaste(long pasteId, long undoDelayMs)
+        => _inner.CutPaste(pasteId, undoDelayMs);
+
+    public void CancelCut(long pasteId) => _inner.CancelCut(pasteId);
+
+    public PasteTagViewModel[] ListTags() => _inner.ListTags();
+    public PasteTagViewModel CreateTag(string name, long color) => _inner.CreateTag(name, color);
+    public void RenameTag(long tagId, string name) => _inner.RenameTag(tagId, name);
+    public void UpdateTagColor(long tagId, long color) => _inner.UpdateTagColor(tagId, color);
+    public void DeleteTag(long tagId) => _inner.DeleteTag(tagId);
+    public void ReorderTags(long[] orderedIds) => _inner.ReorderTags(orderedIds);
+    public long[] GetPasteTags(long pasteId) => _inner.GetPasteTags(pasteId);
+    public long[] TogglePasteTag(long pasteId, long tagId) => _inner.TogglePasteTag(pasteId, tagId);
+
+    public ConnectedDeviceViewModel[] ListConnectedDevices() => _inner.ListConnectedDevices();
+    public void SyncPasteToDevice(long pasteId, string targetAppInstanceId)
+        => _inner.SyncPasteToDevice(pasteId, targetAppInstanceId);
+
+    public LocaleSnapshot CurrentLocale() => _inner.CurrentLocale();
+    public LocaleSnapshot SetLocale(string locale) => _inner.SetLocale(locale);
+    public LocaleInfo[] SupportedLocales() => _inner.SupportedLocales();
+    public string Translate(string key, TextArg[] args) => _inner.Translate(key, args);
+
+    public ILocaleSubscriptionHandle SubscribeLocale(LocaleListener listener)
+        => _inner.SubscribeLocale(listener);
+
+    public SettingsSnapshot CurrentSettings() => _inner.CurrentSettings();
+
+    public ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener)
+        => _inner.SubscribeSettings(listener);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
@@ -65,10 +136,16 @@ public static class FfiErrorFormatter
             => $"Database error: {db.message}",
         CrossPasteException.PasteNotFound nf
             => $"Paste item {nf.pasteId} was not found.",
+        CrossPasteException.TagNotFound tnf
+            => $"Tag {tnf.tagId} was not found.",
+        CrossPasteException.InvalidInput inv
+            => inv.message,
         CrossPasteException.PasteboardUnavailable
             => "System clipboard backend is not yet available on this platform.",
         CrossPasteException.ClipboardWriteFailed wf
             => $"Failed to write to clipboard: {wf.message}",
+        CrossPasteException.SyncFailed sync
+            => $"Sync failed: {sync.message}",
         _ => error.Message
     };
 }

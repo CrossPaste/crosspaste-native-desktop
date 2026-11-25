@@ -101,5 +101,6 @@ Focus zones in `Tab` order (`Shift+Tab` reverses; entering Tag Bar from right la
 - [x] **macOS**: `QuickPasteView` clickable keycaps, Settings button in top bar, `ToStartView` (>3 screens), `Tab` 5-zone focus navigation + `KeyboardHighlightRing`, tag long-press drag reorder, `Cancel Cut` pill
 - [x] **macOS**: Fluent 10-locale i18n strings & RTL layout direction (`LocaleStore`)
 - [x] **macOS**: Settings button navigation to Main Window (`MainWindowController`)
-- [ ] **Windows**: Migrate WinUI 3 prototype from vertical list to 1:1 bottom-docked horizontal search window
+- [x] **Windows**: Bottom-docked full-width WinUI 3 Search Window (`250..420`, default `332`), `64` 3-section top bar (`Paste to <app>` + `QuickPasteView` keycaps, centered search field, type filter popup, pastel tag bar with inline create/rename/color/delete, `Cancel Cut` pill, Settings trigger), horizontal square card strip, vertical wheel → horizontal scroll, auto-pagination, `ToStartView`, 5-zone `Tab` focus navigation, `Ctrl+1..9` quick paste, Fluent i18n + RTL, Windows 11 DWM blur backdrop
+- [ ] **Windows**: Tag long-press drag reorder, Settings button navigation to `600×700` Main Window (Milestone 2)
 - [ ] **Linux**: Migrate GTK4 prototype from vertical list to 1:1 bottom-docked horizontal search window (with normal-window fallback on compositors without bottom-edge positioning)
