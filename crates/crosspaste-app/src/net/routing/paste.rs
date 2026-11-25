@@ -29,6 +29,7 @@ pub struct PasteRouting {
     pub(super) push_sessions: Arc<PushSessionManager>,
     pub(super) paste_dao: Arc<SqlPasteDao>,
     max_non_file_bytes: i64,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     paste_sync: Option<Arc<PasteSyncService>>,
     pub(super) file_pull: Option<Arc<PastePullService>>,
 }
@@ -47,9 +48,26 @@ impl PasteRouting {
             paste_dao,
             push_sessions,
             max_non_file_bytes: non_file_limit_bytes(max_non_file_paste_size),
+            config_manager: None,
             paste_sync: None,
             file_pull: None,
         }
+    }
+
+    pub fn with_config_manager(
+        mut self,
+        config_manager: Arc<crate::config::ConfigManager>,
+    ) -> Self {
+        self.config_manager = Some(config_manager);
+        self
+    }
+
+    fn live_max_non_file_bytes(&self) -> i64 {
+        self.config_manager
+            .as_ref()
+            .map_or(self.max_non_file_bytes, |m| {
+                non_file_limit_bytes(m.current().max_non_file_paste_size)
+            })
     }
     pub fn with_paste_sync(mut self, paste_sync: Arc<PasteSyncService>) -> Self {
         self.paste_sync = Some(paste_sync);
@@ -127,9 +145,13 @@ async fn sync_paste(
         sync.receive_live(paste, seen.into_iter().flat_map(|value| value.split(',')))
             .await
     } else {
-        store_live(routing.paste_dao.clone(), paste, routing.max_non_file_bytes)
-            .await
-            .map(drop)
+        store_live(
+            routing.paste_dao.clone(),
+            paste,
+            routing.live_max_non_file_bytes(),
+        )
+        .await
+        .map(drop)
     };
     match result {
         Ok(_) => success_response(),

@@ -8,7 +8,6 @@ use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteItem, PasteType, reader};
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::PasteSearch;
-use crosspaste_storage::paste::files::clear_paste_data;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
@@ -40,6 +39,10 @@ use crate::shortcuts::{
     ShortcutAction, ShortcutKeyViewModel, ShortcutPasteKind, ShortcutUpdateResult,
     ShortcutsListener, ShortcutsService, ShortcutsSnapshot, ShortcutsSubscriptionHandle,
 };
+use crate::storage::{
+    ExportRequest, ExportResult, ImportResult, StorageStatisticsViewModel,
+    StorageTransferCoordinator, TransferProgressListener,
+};
 
 /// Long-lived in-process GUI application host.
 ///
@@ -57,6 +60,12 @@ pub struct AppHost {
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
     devices: Arc<DevicesService>,
+    storage_transfer: Arc<StorageTransferCoordinator>,
+    /// Coordinates long-running storage operations (import, export, clear-untagged) against
+    /// storage directory migration: transfers hold a read guard so migration waits for any
+    /// in-flight writes to finish before shutting down SQLite and blocks new transfers while
+    /// migration runs. Always acquired *before* `service_host` to maintain strict lock order.
+    storage_lifecycle_lock: RwLock<()>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
@@ -121,6 +130,10 @@ impl AppHost {
             runtime.clone(),
         );
         let history = Arc::new(HistoryService::new(paste_dao.clone(), runtime.clone()));
+        let storage_transfer = Arc::new(StorageTransferCoordinator::new(
+            localization.clone(),
+            notifications.clone(),
+        ));
         let pending_cut_tasks = Arc::new(Mutex::new(HashMap::new()));
 
         // Resume any pending delayed-delete tasks left in PREPARING/EXECUTING across restarts.
@@ -162,6 +175,8 @@ impl AppHost {
             settings,
             shortcuts,
             devices,
+            storage_transfer,
+            storage_lifecycle_lock: RwLock::new(()),
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
@@ -760,8 +775,17 @@ impl AppHost {
     /// Marks the paste deleted (matching Kotlin `DesktopPasteMenuService.deletePasteData`),
     /// removing it from history and triggering live subscription updates.
     pub fn delete_paste(&self, paste_id: i64) -> Result<(), UiError> {
-        let (paste_dao, _) = self.daos()?;
+        let (paste_dao, drain_notifier) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            (app.paste_dao().clone(), app.clean_delete_drain_notifier())
+        };
         paste_dao.mark_delete_paste_data(paste_id)?;
+        drain_notifier.notify_one();
         Ok(())
     }
 
@@ -934,8 +958,7 @@ impl AppHost {
                         .claim_delayed_delete_task(task_id, paste_id)
                         .unwrap_or(false);
                 if owns_cleanup {
-                    if let Ok(Some(paste)) = paste_dao.get_delete_paste_data(paste_id) {
-                        clear_paste_data(&paste, paste_dao.user_data_path_provider());
+                    if let Ok(Some(_)) = paste_dao.get_delete_paste_data(paste_id) {
                         let _ = paste_dao.delete_paste_data(paste_id);
                     }
                     let _ = task_dao.success_task(task_id, None);
@@ -1193,9 +1216,167 @@ impl AppHost {
         Ok((app.paste_dao().clone(), app.paste_tag_dao().clone()))
     }
 
-    /// Cancels all remaining history subscriptions, stops application services, closes SQLite,
-    /// and releases `app.lock`. Safe to call more than once.
-    pub fn shutdown(&self) {
+    // MARK: - Storage Management, Migration, Export & Import
+
+    /// Returns aggregate counts and byte sizes across active pastes (`tagged_only = false` for
+    /// all items, `true` for tagged items only).
+    pub fn get_storage_statistics(
+        &self,
+        tagged_only: bool,
+    ) -> Result<StorageStatisticsViewModel, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        let filter = if tagged_only { Some(true) } else { None };
+        let info = paste_dao.get_paste_resource_info(filter)?;
+        Ok(StorageStatisticsViewModel::from(info))
+    }
+
+    /// Marks every untagged paste as deleted and immediately reclaims its managed files and
+    /// SQLite row (Kotlin `StorageStatisticsView` "Clear now"). Returns the number of items queued.
+    pub fn clear_untagged_pastes(&self) -> Result<u64, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (paste_dao, task_dao, drain_notifier) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            (
+                app.paste_dao().clone(),
+                Arc::new(SqlTaskDao::new(app.database().clone())),
+                app.clean_delete_drain_notifier(),
+            )
+        };
+        let queued = paste_dao.mark_all_delete_except_tagged()?;
+        let _ = crosspaste_app::clean::drain_delete_paste_tasks(&paste_dao, &task_dao);
+        drain_notifier.notify_one();
+        Ok(queued.len() as u64)
+    }
+
+    /// Validates a user-selected folder for received large files against the current managed
+    /// storage root. Returns the i18n error key on rejection, or `None` when usable.
+    pub fn validate_large_file_destination(&self, path: String) -> Result<Option<String>, UiError> {
+        let storage_root = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            app.effective_storage_root().to_path_buf()
+        };
+        Ok(
+            crosspaste_app::storage_migration::validate_large_file_destination(
+                std::path::Path::new(&path),
+                &storage_root,
+            )
+            .map(str::to_owned),
+        )
+    }
+
+    /// Validates a user-selected directory for storage migration. Returns the i18n error key (or
+    /// message when disabled in debug builds) on rejection, or `None` when usable.
+    pub fn check_storage_migration_path(&self, path: String) -> Result<Option<String>, UiError> {
+        let (storage_root, allowed) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            (
+                app.effective_storage_root().to_path_buf(),
+                host.is_storage_migration_allowed(),
+            )
+        };
+        if !allowed {
+            return Ok(Some(
+                crosspaste_app::storage_migration::DEBUG_MIGRATION_DISABLED_MESSAGE.to_owned(),
+            ));
+        }
+        Ok(crosspaste_app::storage_migration::check_migration_path(
+            std::path::Path::new(&path),
+            &storage_root,
+        )
+        .map(str::to_owned))
+    }
+
+    /// Stops all services, closes SQLite, migrates managed storage into `target_path` while still
+    /// holding `app.lock`, updates `appConfig.json`, removes origin storage directories, and
+    /// releases `app.lock` so the shell can relaunch the application cleanly.
+    ///
+    /// Waits for any in-flight import, export, or untagged-cleanup operation to finish first and
+    /// blocks new transfers while migration runs.
+    pub fn migrate_storage_and_shutdown(&self, target_path: String) -> Result<(), UiError> {
+        if let Some(error_key) = self.check_storage_migration_path(target_path.clone())? {
+            return Err(UiError::InvalidInput(error_key));
+        }
+        let _migration_guard = self
+            .storage_lifecycle_lock
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error_key) = self.check_storage_migration_path(target_path.clone())? {
+            return Err(UiError::InvalidInput(error_key));
+        }
+        self.stop_presentation_services();
+        let Some(mut host) = self
+            .service_host
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return Err(UiError::HostStopped);
+        };
+        host.shutdown_and_migrate(std::path::PathBuf::from(target_path))
+            .map_err(UiError::InvalidInput)
+    }
+
+    /// Exports clipboard history matching `request` into a Kotlin-compatible `.data` archive.
+    pub fn export_pastes(
+        &self,
+        request: ExportRequest,
+        listener: Option<Arc<dyn TransferProgressListener>>,
+    ) -> Result<ExportResult, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (paste_dao, _) = self.daos()?;
+        self.storage_transfer
+            .run_export(&paste_dao, request, listener)
+    }
+
+    /// Imports clipboard history from a Kotlin-compatible `.data` archive into managed storage.
+    pub fn import_pastes(
+        &self,
+        archive_path: String,
+        listener: Option<Arc<dyn TransferProgressListener>>,
+    ) -> Result<ImportResult, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (paste_dao, drain_notifier) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            (app.paste_dao().clone(), app.clean_delete_drain_notifier())
+        };
+        let result = self
+            .storage_transfer
+            .run_import(&paste_dao, &archive_path, listener);
+        // Reclaim any rows that failed mid-import and were marked deleted.
+        drain_notifier.notify_one();
+        result
+    }
+
+    fn stop_presentation_services(&self) {
         let handles: Vec<tokio::task::AbortHandle> = self
             .pending_cut_tasks
             .lock()
@@ -1216,6 +1397,12 @@ impl AppHost {
         {
             history.shutdown();
         }
+    }
+
+    /// Cancels all remaining history subscriptions, stops application services, closes SQLite,
+    /// and releases `app.lock`. Safe to call more than once.
+    pub fn shutdown(&self) {
+        self.stop_presentation_services();
         if let Some(mut host) = self
             .service_host
             .write()
@@ -1338,6 +1525,7 @@ mod tests {
             ServiceHostOptions {
                 apply_launch_at_login: false,
                 pasteboard: Some(pasteboard),
+                allow_storage_migration: !cfg!(debug_assertions),
             },
         )
         .expect("test AppHost should start")
@@ -1570,6 +1758,7 @@ mod tests {
             ServiceHostOptions {
                 apply_launch_at_login: false,
                 pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
+                allow_storage_migration: !cfg!(debug_assertions),
             },
         )
         .unwrap();
@@ -2179,5 +2368,179 @@ mod tests {
             ]
         );
         reloaded.shutdown();
+    }
+
+    #[test]
+    fn concurrent_import_and_migration_preserves_all_reported_imported_records() {
+        use std::sync::{Barrier, Condvar};
+
+        let dir = tempfile::tempdir().unwrap();
+        let export_src_dir = dir.path().join("src");
+        let user_dir = dir.path().join("app");
+        let target_dir = dir.path().join("migrated");
+        std::fs::create_dir_all(&export_src_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        // Build a 2-record `.data` archive from a temporary host.
+        let archive_path = {
+            let src_host = start_test_host(&export_src_dir, 0);
+            {
+                let guard = src_host.service_host.read().unwrap();
+                let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+                for (i, text) in ["first-record", "second-record"].into_iter().enumerate() {
+                    let paste = PasteData {
+                        app_instance_id: "ui-core-test".into(),
+                        paste_type: PasteType::TEXT.code,
+                        create_time: 10_000 + i as i64 * 1_000,
+                        paste_appear_item: Some(PasteItem::Text(create::text(
+                            Vec::new(),
+                            text.into(),
+                            None,
+                        ))),
+                        size: text.len() as i64,
+                        hash: format!("h-{i}"),
+                        paste_state: paste_state::LOADED,
+                        ..Default::default()
+                    };
+                    dao.create_paste_data(&paste, Some(paste_state::LOADED))
+                        .unwrap();
+                }
+            }
+            let out_dir = dir.path().join("export-out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            let ExportResult::Success { file_name, .. } = src_host
+                .export_pastes(
+                    ExportRequest {
+                        kinds: vec![crate::model::PasteKind::Text],
+                        only_tagged: false,
+                        max_file_size_mib: None,
+                        export_dir: out_dir.to_string_lossy().into_owned(),
+                    },
+                    None,
+                )
+                .unwrap()
+            else {
+                panic!("expected export success");
+            };
+            src_host.shutdown();
+            out_dir.join(file_name)
+        };
+
+        let single_for_migration = {
+            let mut app_lock = AppLock::new(&user_dir);
+            let state = app_lock.acquire_lock();
+            assert!(state.acquired_lock);
+            let data_dir = user_dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let bootstrap = Bootstrap {
+                user_dir: user_dir.clone(),
+                data_dir,
+                app_instance_id: "ui-core-test".into(),
+                secure_key_pair: SecureKeyPair::generate(),
+                config: AppConfig {
+                    port: 0,
+                    enable_discovery: false,
+                    enable_pasteboard_listening: false,
+                    enable_auto_start_up: false,
+                    ..AppConfig::default()
+                },
+            };
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
+        };
+        let host = Arc::new(
+            AppHost::start_with_single_instance(
+                single_for_migration,
+                ServiceHostOptions {
+                    apply_launch_at_login: false,
+                    pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
+                    allow_storage_migration: true,
+                },
+            )
+            .expect("host with migration enabled should start"),
+        );
+
+        struct MidImportGate {
+            mid_reached: Barrier,
+            resume: (Mutex<bool>, Condvar),
+            paused_once: std::sync::atomic::AtomicBool,
+        }
+
+        impl TransferProgressListener for MidImportGate {
+            fn on_progress(&self, progress: f32) {
+                if progress > 0.0
+                    && progress < 1.0
+                    && !self
+                        .paused_once
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    self.mid_reached.wait();
+                    let (lock, cvar) = &self.resume;
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        ready = cvar.wait(ready).unwrap();
+                    }
+                }
+            }
+        }
+
+        let gate = Arc::new(MidImportGate {
+            mid_reached: Barrier::new(2),
+            resume: (Mutex::new(false), Condvar::new()),
+            paused_once: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let import_host = host.clone();
+        let import_gate = gate.clone();
+        let archive_str = archive_path.to_string_lossy().into_owned();
+        let import_thread =
+            std::thread::spawn(move || import_host.import_pastes(archive_str, Some(import_gate)));
+
+        // Wait until the first record is imported and the import is paused mid-flight.
+        gate.mid_reached.wait();
+
+        let migrate_host = host.clone();
+        let target_str = target_dir.to_string_lossy().into_owned();
+        let migrate_thread =
+            std::thread::spawn(move || migrate_host.migrate_storage_and_shutdown(target_str));
+
+        // Give migration a moment to hit `storage_lifecycle_lock.write()` and block on import.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !migrate_thread.is_finished(),
+            "migration must wait for in-flight import before shutting down SQLite"
+        );
+
+        // Release the import so it imports record 2/2, then migration proceeds.
+        {
+            let (lock, cvar) = &gate.resume;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+
+        let import_result = import_thread.join().unwrap().unwrap();
+        assert_eq!(
+            import_result,
+            ImportResult::Completed {
+                success_count: 2,
+                total_count: 2,
+            }
+        );
+        migrate_thread.join().unwrap().unwrap();
+
+        // Target database MUST contain both imported records.
+        let migrated_db = crosspaste_storage::Database::open(
+            &target_dir.join("data").join(crosspaste_storage::DB_NAME),
+        )
+        .unwrap();
+        let count: i64 = migrated_db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteDataEntity WHERE pasteState = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }

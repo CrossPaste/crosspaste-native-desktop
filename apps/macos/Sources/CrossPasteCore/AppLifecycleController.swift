@@ -75,6 +75,16 @@ public final class AppLifecycleController: @unchecked Sendable {
         }
     }
 
+    /// Replaces a stopped host (for example, after a post-shutdown storage migration failure where
+    /// the origin store was rolled back intact and `app.lock` was released) with a fresh host.
+    public func restart(completion: @escaping @MainActor (HostLifecycleState) -> Void) {
+        lock.lock()
+        didShutdown = false
+        host = nil
+        lock.unlock()
+        start(completion: completion)
+    }
+
     /// Synchronously shuts down the host on the dedicated lifecycle queue so `app.lock` is released
     /// before the process exits. Safe to call multiple times.
     public func shutdownSynchronously() {

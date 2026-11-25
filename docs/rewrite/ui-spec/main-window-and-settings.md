@@ -63,9 +63,9 @@ Vertically scrollable `Column` with `Arrangement.SpaceBetween` (bottom group pin
 ## Parity Checklist
 
 - [x] **Shared (`crosspaste-app` / `crosspaste-ui-core` / `crosspaste-ffi`)**: Abstracted `ConfigStore` / `ConfigManager`, typed `SettingsSnapshot` / `SettingsPatch` / `SettingsListener` API, Fluent 10-locale catalog
-- [ ] **Shared (`crosspaste-ui-core` / `crosspaste-ffi`)**: Devices & Pairing v3 snapshots/commands, Storage migration & Import/Export commands
-- [x] **macOS**: `600×700` Main Window shell + `160` sidebar + `64` decoration bar + Dock icon policy + Settings (General, Appearance with live Search Window height preview, Pasteboard, Network, Storage) + Shortcuts + About
-- [ ] **macOS**: Devices/Pairing v3 screens, Extensions, Import/Export, Changelog
+- [x] **Shared (`crosspaste-ui-core` / `crosspaste-ffi`)**: Devices & Pairing v3 snapshots/commands, Storage statistics & automatic cleanup (`CleanScheduler`), Storage migration & large-file destination validation, Kotlin-compatible Import/Export commands
+- [x] **macOS**: `600×700` Main Window shell + `160` sidebar + `64` decoration bar + Dock icon policy + Settings (General, Appearance with live Search Window height preview, Pasteboard, Network, Storage with statistics/clear/migration/size limits/auto-cleanup) + Devices/Pairing v3 screens + Import/Export (with `.data` drag-and-drop) + Shortcuts + About
+- [ ] **macOS**: Extensions, Changelog
 - [x] **Windows**: `600×700` Main Window shell + `160` sidebar + `64` decoration bar + Settings (General, Appearance with live non-activating Search Window height preview, Pasteboard/Recording + Source Control, Network, Storage) + About + Share
 - [ ] **Windows**: Devices/Pairing v3 screens, Shortcuts UI, Extensions, Import/Export, Changelog
 - [ ] **Linux**: `600×700` Main Window shell + sidebar + Devices/Pairing + Settings + Shortcuts

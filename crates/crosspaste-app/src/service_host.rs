@@ -122,6 +122,12 @@ pub struct ServiceHostOptions {
     /// Tests can pass an isolated or mock [`crosspaste_platform::pasteboard::Pasteboard`] so test
     /// runs never overwrite the host user's clipboard.
     pub pasteboard: Option<std::sync::Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+    /// Whether runtime storage directory migration is permitted.
+    ///
+    /// Defaults to `false` in debug builds (because `paths::storage_root` pins debug builds to
+    /// `.dev-data` and ignores `storagePath`), and `true` in release builds. Tests may override
+    /// this explicitly to exercise migration flows.
+    pub allow_storage_migration: bool,
 }
 
 impl ServiceHostOptions {
@@ -129,6 +135,7 @@ impl ServiceHostOptions {
         Self {
             apply_launch_at_login: mode == LaunchMode::Gui,
             pasteboard: None,
+            allow_storage_migration: !cfg!(debug_assertions),
         }
     }
 }
@@ -144,6 +151,7 @@ pub struct ServiceHost {
     app_instance_id: String,
     first_launch: bool,
     apply_launch_at_login: bool,
+    allow_storage_migration: bool,
     sync_state: SyncStartupState,
     // Ordered teardown in `shutdown_with_hook` / `Drop`:
     // 1. `app.shutdown().await` on `runtime`
@@ -246,6 +254,7 @@ impl ServiceHost {
             app_instance_id,
             first_launch,
             apply_launch_at_login: options.apply_launch_at_login,
+            allow_storage_migration: options.allow_storage_migration,
             sync_state,
             app: Some(app),
             runtime: Some(runtime),
@@ -277,6 +286,10 @@ impl ServiceHost {
         self.apply_launch_at_login
     }
 
+    pub fn is_storage_migration_allowed(&self) -> bool {
+        self.allow_storage_migration
+    }
+
     pub fn sync_state(&self) -> &SyncStartupState {
         &self.sync_state
     }
@@ -296,6 +309,43 @@ impl ServiceHost {
     /// Runs a future to completion on the host's Tokio runtime. Returns `None` after shutdown.
     pub fn block_on<F: Future>(&self, future: F) -> Option<F::Output> {
         self.runtime.as_ref().map(|rt| rt.block_on(future))
+    }
+
+    /// Stops all services, drops [`AppModule`], shuts down the Tokio runtime (closing SQLite),
+    /// migrates managed storage into `target_path` while still holding `app.lock`, and finally
+    /// releases `app.lock`.
+    ///
+    /// Returns an error if the host is already stopped or migration fails (leaving the origin
+    /// store and config untouched so the caller can exit or recover safely).
+    pub fn shutdown_and_migrate(&mut self, target_path: PathBuf) -> Result<(), String> {
+        if !self.allow_storage_migration {
+            return Err(crate::storage_migration::DEBUG_MIGRATION_DISABLED_MESSAGE.into());
+        }
+        let Some(mut app) = self.app.take() else {
+            return Err("service host is already stopped".into());
+        };
+        let current_storage_root = app.effective_storage_root().to_path_buf();
+        let config_manager = app.config_manager().clone();
+
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.block_on(app.shutdown());
+        }
+        drop(app);
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        }
+
+        // Run migration while `app.lock` is still held and SQLite is completely closed.
+        let migration_result = crate::storage_migration::migrate_storage(
+            &current_storage_root,
+            &target_path,
+            &config_manager,
+        );
+
+        if let Some(mut app_lock) = self.app_lock.take() {
+            app_lock.release_lock();
+        }
+        migration_result
     }
 
     /// Stops all services, drops [`AppModule`], shuts down the Tokio runtime (draining any
@@ -398,6 +448,7 @@ mod tests {
             ServiceHostOptions {
                 apply_launch_at_login: false,
                 pasteboard: None,
+                allow_storage_migration: !cfg!(debug_assertions),
             },
         )
     }
@@ -657,5 +708,38 @@ mod tests {
                 ShutdownPhase::LockReleased,
             ]
         );
+    }
+
+    #[test]
+    fn debug_build_rejects_storage_migration_without_stopping_host() {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let single = single_instance_for(dir.path(), test_config(0));
+
+        let mut host = start_test_host(LaunchMode::Gui, single).unwrap();
+        assert!(!host.is_storage_migration_allowed());
+
+        let err = host.shutdown_and_migrate(target.clone()).unwrap_err();
+        assert_eq!(
+            err,
+            crate::storage_migration::DEBUG_MIGRATION_DISABLED_MESSAGE
+        );
+        assert!(
+            host.is_running(),
+            "host must remain running after debug rejection"
+        );
+        assert!(
+            host.data_dir().join(DB_NAME).exists(),
+            "origin database must stay untouched"
+        );
+        assert!(
+            !target.join("data").exists(),
+            "target directory must remain untouched"
+        );
+        host.shutdown();
     }
 }

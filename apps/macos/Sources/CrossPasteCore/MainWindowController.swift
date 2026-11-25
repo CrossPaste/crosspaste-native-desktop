@@ -173,6 +173,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let settingsStore: SettingsStore
     private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
+    private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     public let router: MainWindowRouter
 
@@ -194,6 +195,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         settingsStore: SettingsStore,
         shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore? = nil,
+        storageStore: StorageStore? = nil,
         notificationStore: NotificationStore? = nil,
         router: MainWindowRouter? = nil
     ) {
@@ -201,6 +203,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.settingsStore = settingsStore
         self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore ?? DevicesStore()
+        self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore ?? NotificationStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
         super.init()
@@ -385,6 +388,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             settingsStore: settingsStore,
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
+            storageStore: storageStore,
             notificationStore: notificationStore,
             router: router,
             alwaysOnTop: alwaysOnTop,

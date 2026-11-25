@@ -87,6 +87,7 @@ pub struct SettingsSnapshot {
     pub max_non_file_paste_size_mib: i64,
     pub max_backup_file_size_mib: i64,
     pub large_file_destination_path: String,
+    pub resolved_large_file_destination_path: String,
     pub port: u16,
     pub enable_discovery: bool,
     pub enable_encrypt_sync: bool,
@@ -288,17 +289,17 @@ impl SettingsService {
             updates.push(("sourceExclusionPatterns", ConfigValue::String(encoded)));
         }
         if let Some(v) = patch.max_non_file_paste_size_mib {
-            if v < 1 {
+            if !(1..=64).contains(&v) {
                 return Err(UiError::InvalidInput(
-                    "max_non_file_paste_size_mib must be at least 1".into(),
+                    "max_non_file_paste_size_mib must be between 1 and 64".into(),
                 ));
             }
             updates.push(("maxNonFilePasteSize", ConfigValue::Int(v)));
         }
         if let Some(v) = patch.max_backup_file_size_mib {
-            if v < 1 {
+            if v < 0 {
                 return Err(UiError::InvalidInput(
-                    "max_backup_file_size_mib must be at least 1".into(),
+                    "max_backup_file_size_mib must be at least 0".into(),
                 ));
             }
             updates.push(("maxBackupFileSize", ConfigValue::Int(v)));
@@ -368,24 +369,32 @@ impl SettingsService {
             updates.push(("enableExpirationCleanup", ConfigValue::Bool(v)));
         }
         if let Some(v) = patch.image_clean_time_index {
-            updates.push(("imageCleanTimeIndex", ConfigValue::Int(i64::from(v))));
+            let clamped = v.clamp(
+                0,
+                (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+            );
+            updates.push(("imageCleanTimeIndex", ConfigValue::Int(i64::from(clamped))));
         }
         if let Some(v) = patch.file_clean_time_index {
-            updates.push(("fileCleanTimeIndex", ConfigValue::Int(i64::from(v))));
+            let clamped = v.clamp(
+                0,
+                (crosspaste_app::clean::CLEAN_TIME_OPTIONS.len() - 1) as i32,
+            );
+            updates.push(("fileCleanTimeIndex", ConfigValue::Int(i64::from(clamped))));
         }
         if let Some(v) = patch.enable_threshold_cleanup {
             updates.push(("enableThresholdCleanup", ConfigValue::Bool(v)));
         }
         if let Some(v) = patch.max_storage_mib {
-            if v < 1 {
+            if v < 256 {
                 return Err(UiError::InvalidInput(
-                    "max_storage_mib must be at least 1".into(),
+                    "max_storage_mib must be at least 256".into(),
                 ));
             }
             updates.push(("maxStorage", ConfigValue::Int(v)));
         }
         if let Some(v) = patch.cleanup_percentage {
-            let clamped = v.clamp(1, 100);
+            let clamped = v.clamp(10, 50);
             updates.push(("cleanupPercentage", ConfigValue::Int(i64::from(clamped))));
         }
         if let Some(v) = patch.show_tutorial {
@@ -509,6 +518,10 @@ fn snapshot_from_config(
         max_non_file_paste_size_mib: cfg.max_non_file_paste_size,
         max_backup_file_size_mib: cfg.max_backup_file_size,
         large_file_destination_path: cfg.large_file_destination_path.clone(),
+        resolved_large_file_destination_path:
+            crosspaste_app::storage_migration::resolve_large_file_destination(cfg)
+                .to_string_lossy()
+                .into_owned(),
         port,
         enable_discovery: cfg.enable_discovery,
         enable_encrypt_sync: cfg.enable_encrypt_sync,

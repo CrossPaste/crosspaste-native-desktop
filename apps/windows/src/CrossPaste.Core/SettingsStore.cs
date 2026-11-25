@@ -69,6 +69,7 @@ public sealed class SettingsStore : IDisposable
         MaxNonFilePasteSizeMib: 8,
         MaxBackupFileSizeMib: 32,
         LargeFileDestinationPath: string.Empty,
+        ResolvedLargeFileDestinationPath: string.Empty,
         Port: 13129,
         EnableDiscovery: true,
         EnableEncryptSync: false,
@@ -422,6 +423,7 @@ public sealed class SettingsStore : IDisposable
             && a.MaxNonFilePasteSizeMib == b.MaxNonFilePasteSizeMib
             && a.MaxBackupFileSizeMib == b.MaxBackupFileSizeMib
             && string.Equals(a.LargeFileDestinationPath, b.LargeFileDestinationPath, StringComparison.Ordinal)
+            && string.Equals(a.ResolvedLargeFileDestinationPath, b.ResolvedLargeFileDestinationPath, StringComparison.Ordinal)
             && a.Port == b.Port
             && a.EnableDiscovery == b.EnableDiscovery
             && a.EnableEncryptSync == b.EnableEncryptSync

@@ -13,6 +13,7 @@
 //! `getNoDeletePasteDataFlow`) are plain queries until the UI needs change notifications.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crosspaste_core::app_info::AppInfo;
@@ -25,13 +26,14 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_iter};
 
 use super::files::{
-    FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data,
-    file_receive_directories,
+    FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data_except,
+    extract_managed_owner_paste_dir, file_receive_directories, get_file_paths,
+    managed_reference_file_paths, rewrite_managed_base_paths_in_paste,
 };
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
-use crate::path::UserDataPathProvider;
+use crate::path::{UserDataPathProvider, delete_path_under_except};
 use crate::task::TaskBuilder;
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -131,6 +133,65 @@ fn into_page(mut rows: Vec<PasteData>, limit: i64) -> PastePage {
     PastePage {
         items: rows,
         next_cursor,
+    }
+}
+
+/// Kotlin `PasteResourceInfo`: aggregate item counts and byte sizes across active pastes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PasteResourceInfo {
+    pub paste_count: i64,
+    pub paste_size: i64,
+    pub text_count: i64,
+    pub text_size: i64,
+    pub color_count: i64,
+    pub color_size: i64,
+    pub url_count: i64,
+    pub url_size: i64,
+    pub html_count: i64,
+    pub html_size: i64,
+    pub rtf_count: i64,
+    pub rtf_size: i64,
+    pub image_count: i64,
+    pub image_size: i64,
+    pub file_count: i64,
+    pub file_size: i64,
+}
+
+impl PasteResourceInfo {
+    fn add_item(&mut self, item: &PasteItem) {
+        let size = item.size();
+        self.paste_count += 1;
+        self.paste_size += size;
+        match item {
+            PasteItem::Text(_) => {
+                self.text_count += 1;
+                self.text_size += size;
+            }
+            PasteItem::Color(_) => {
+                self.color_count += 1;
+                self.color_size += size;
+            }
+            PasteItem::Url(_) => {
+                self.url_count += 1;
+                self.url_size += size;
+            }
+            PasteItem::Html(_) => {
+                self.html_count += 1;
+                self.html_size += size;
+            }
+            PasteItem::Rtf(_) => {
+                self.rtf_count += 1;
+                self.rtf_size += size;
+            }
+            PasteItem::Images(_) => {
+                self.image_count += 1;
+                self.image_size += size;
+            }
+            PasteItem::Files(_) => {
+                self.file_count += 1;
+                self.file_size += size;
+            }
+        }
     }
 }
 
@@ -843,6 +904,71 @@ LIMIT :limit",
         }
     }
 
+    /// The `(createTime, id)` boundary at which the oldest untagged loaded rows add up to
+    /// `target_size`, or `None` when they never do. Pair with [`Self::mark_delete_up_to_boundary`]
+    /// so the row that crosses `target_size` is included in deletion.
+    pub fn find_clean_boundary_by_cumulative_size(
+        &self,
+        target_size: i64,
+    ) -> Result<Option<PasteCursor>> {
+        const BATCH_SIZE: i64 = 500;
+        let conn = self.database.connection();
+        let mut statement = conn.prepare(
+            "SELECT id, createTime, size FROM PasteDataEntity
+WHERE pasteState = 1
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+  AND (createTime > :afterTime OR (createTime = :afterTime AND id > :afterId))
+ORDER BY createTime ASC, id ASC
+LIMIT :limit",
+        )?;
+        let mut cumulative_size = 0;
+        let (mut after_time, mut after_id) = (-1_i64, -1_i64);
+        loop {
+            let batch: Vec<(i64, i64, i64)> = statement
+                .query_map(
+                    rusqlite::named_params! {
+                        ":afterTime": after_time,
+                        ":afterId": after_id,
+                        ":limit": BATCH_SIZE,
+                    },
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?
+                .collect::<Result<_>>()?;
+            let Some(&(last_id, last_time, _)) = batch.last() else {
+                return Ok(None);
+            };
+            for (id, create_time, size) in batch {
+                cumulative_size += size;
+                if cumulative_size >= target_size {
+                    return Ok(Some(PasteCursor::new(create_time, id)));
+                }
+            }
+            (after_time, after_id) = (last_time, last_id);
+        }
+    }
+
+    /// Marks deleted, in batches, every untagged loaded row at or before `boundary` in
+    /// `(createTime ASC, id ASC)` order. Used by threshold cleanup so the boundary row that
+    /// reached the target clean size is included. Returns the queued delete tasks.
+    pub fn mark_delete_up_to_boundary(&self, boundary: PasteCursor) -> Result<Vec<i64>> {
+        self.batch_mark_delete(
+            "SELECT id
+FROM PasteDataEntity
+WHERE (createTime < ?1 OR (createTime = ?1 AND id <= ?2))
+  AND pasteState = 1
+  AND NOT EXISTS (
+      SELECT 1 FROM PasteTagEntity
+      WHERE PasteTagEntity.pasteId = PasteDataEntity.id
+  )
+ORDER BY createTime ASC, id ASC
+LIMIT ?3",
+            params![boundary.created_at_ms, boundary.id, MARK_DELETE_BATCH_NUM],
+        )
+    }
+
     /// Kotlin `updateCreateTime`: moves the row to now, so it lists first.
     pub fn update_create_time(&self, id: i64) -> Result<()> {
         self.database.connection().execute(
@@ -1101,11 +1227,47 @@ WHERE id = :id",
 
     /// Kotlin `deletePasteData`: removes a row already marked deleted, with its files in
     /// managed storage and its tag links. A row not marked deleted is left alone.
+    ///
+    /// Managed files still referenced via `basePath` by another active (`pasteState != -1`) row
+    /// are preserved until the last active reference is deleted, at which point orphaned managed
+    /// files whose original owner row is already gone are reclaimed.
     pub fn delete_paste_data(&self, id: i64) -> Result<()> {
         let Some(paste_data) = self.get_delete_paste_data(id)? else {
             return Ok(());
         };
-        clear_paste_data(&paste_data, &self.user_data_path_provider);
+        let protected_paths = {
+            let conn = self.database.connection();
+            active_managed_reference_paths(&conn, id, &self.user_data_path_provider)?
+        };
+        clear_paste_data_except(&paste_data, &self.user_data_path_provider, &protected_paths);
+
+        // If this row was a reference copy pointing into managed storage and its original owner
+        // row is already gone with no other active references left, reclaim those orphaned files.
+        let managed_refs = managed_reference_file_paths(&paste_data, &self.user_data_path_provider);
+        if !managed_refs.is_empty() {
+            let conn = self.database.connection();
+            for (root_type, ref_path) in managed_refs {
+                let root = self.user_data_path_provider.resolve(root_type);
+                let Some((owner_id, owner_dir)) = extract_managed_owner_paste_dir(&ref_path, &root)
+                else {
+                    continue;
+                };
+                if owner_id == id {
+                    continue;
+                }
+                let owner_active: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM PasteDataEntity WHERE id = ?1 AND pasteState != -1)",
+                    [owner_id],
+                    |row| row.get(0),
+                )?;
+                if owner_active {
+                    continue;
+                }
+                delete_path_under_except(&ref_path, &root, &protected_paths);
+                remove_empty_dirs_up_to(ref_path.parent(), &owner_dir);
+            }
+        }
+
         let mut conn = self.database.connection();
         let tx = immediate(&mut conn)?;
         tx.execute("DELETE FROM PasteTagEntity WHERE pasteId IN (?1)", [id])?;
@@ -1237,6 +1399,94 @@ LIMIT :number"
             .map(|(name, value)| (name.as_str(), value as &dyn rusqlite::ToSql))
             .collect();
         self.query_paste_data(&sql, named.as_slice())
+    }
+
+    /// Kotlin `getPasteResourceInfo`: counts and sums item sizes across active (`pasteState != -1`)
+    /// rows, optionally filtered to tagged (`Some(true)`) or untagged (`Some(false)`) rows.
+    pub fn get_paste_resource_info(&self, tagged: Option<bool>) -> Result<PasteResourceInfo> {
+        const BATCH_SIZE: i64 = 500;
+        let tag_clause = match tagged {
+            None => "",
+            Some(true) => {
+                " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+            }
+            Some(false) => {
+                " AND NOT EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+            }
+        };
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity\nWHERE id > ?1 AND pasteState != -1{tag_clause}\nORDER BY id ASC\nLIMIT ?2"
+        );
+        let mut info = PasteResourceInfo::default();
+        let mut after_id = -1i64;
+        loop {
+            let batch = self.query_paste_data(&sql, params![after_id, BATCH_SIZE])?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after_id = last.id;
+            for paste in &batch {
+                for item in paste.appear_items() {
+                    info.add_item(item);
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    /// Kotlin `getExportNum`: counts active rows matching `types` and optional `only_tagged`.
+    pub fn get_export_count(&self, types: &[i32], only_tagged: bool) -> Result<i64> {
+        if types.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = in_list(1, types.len());
+        let tag_clause = if only_tagged {
+            " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM PasteDataEntity\nWHERE pasteState != -1 AND pasteType IN {placeholders}{tag_clause}"
+        );
+        let params: Vec<Value> = types
+            .iter()
+            .map(|&t| Value::Integer(i64::from(t)))
+            .collect();
+        let conn = self.database.connection();
+        conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))
+    }
+
+    /// Kotlin `getExportPasteData`: reads a batch of active rows after `after_id` matching
+    /// `types` and optional `only_tagged`, ordered by `id ASC`.
+    pub fn get_export_paste_batch(
+        &self,
+        after_id: i64,
+        limit: i64,
+        types: &[i32],
+        only_tagged: bool,
+    ) -> Result<Vec<PasteData>> {
+        if types.is_empty() || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = in_list(2, types.len());
+        let limit_param = 2 + types.len();
+        let tag_clause = if only_tagged {
+            " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity\nWHERE id > ?1 AND pasteState != -1 AND pasteType IN {placeholders}{tag_clause}\nORDER BY id ASC\nLIMIT ?{limit_param}"
+        );
+        let mut params = Vec::with_capacity(types.len() + 2);
+        params.push(Value::Integer(after_id));
+        params.extend(types.iter().map(|&t| Value::Integer(i64::from(t))));
+        params.push(Value::Integer(limit));
+        let conn = self.database.connection();
+        let mut statement = conn.prepare(&sql)?;
+        statement
+            .query_map(rusqlite::params_from_iter(params), paste_data_from_row)?
+            .collect()
     }
 
     /// Rows not marked deleted that were copied from the app `source`.
@@ -1523,6 +1773,130 @@ fn paste_data_from_row(row: &Row) -> Result<PasteData> {
         paste_state: row.get(11)?,
         remote: row.get(12)?,
     })
+}
+
+/// Shared SQL prefilter matching rows whose `pasteAppearItem` or `pasteCollection` mentions
+/// `basePath`. Using `%basePath%` (without literal quotes) matches both raw JSON in
+/// `pasteAppearItem` (`"basePath"`) and JSON-escaped string elements in `pasteCollection`
+/// (`\"basePath\"`); callers always perform exact JSON decoding afterwards.
+const BASE_PATH_JSON_FILTER: &str =
+    "(pasteAppearItem LIKE '%basePath%' OR pasteCollection LIKE '%basePath%')";
+
+/// Collects every resolved managed-storage file path referenced via explicit `basePath` by any
+/// active (`pasteState != -1`) row other than `excluding_paste_id`.
+fn active_managed_reference_paths(
+    conn: &Connection,
+    excluding_paste_id: i64,
+    provider: &UserDataPathProvider,
+) -> Result<Vec<PathBuf>> {
+    let sql = format!(
+        "SELECT pasteAppearItem, pasteCollection
+FROM PasteDataEntity
+WHERE id != ?1
+  AND pasteState != -1
+  AND {BASE_PATH_JSON_FILTER}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([excluding_paste_id], |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut protected = Vec::new();
+    for row in rows {
+        let (appear_json, collection_json) = row?;
+        let appear_item = appear_json.as_deref().and_then(PasteItem::from_stored_json);
+        let collection = PasteCollection::from_stored_json_tolerant(&collection_json);
+        for item in appear_item.iter().chain(&collection.paste_items) {
+            if let PasteItem::Files(files) | PasteItem::Images(files) = item
+                && files.base_path.is_some()
+            {
+                for path in get_file_paths(item, provider) {
+                    if provider.contains(&path) {
+                        protected.push(path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(protected)
+}
+
+/// Removes empty directories walking upward from `start` up to and including `stop_at`.
+/// Stops immediately as soon as any directory is non-empty or outside `stop_at`.
+fn remove_empty_dirs_up_to(start: Option<&Path>, stop_at: &Path) {
+    let mut current = start;
+    while let Some(dir) = current {
+        if !dir.starts_with(stop_at) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        if dir == stop_at {
+            break;
+        }
+        current = dir.parent();
+    }
+}
+
+/// Rewrites absolute `basePath` references pointing inside any migrated `(origin_dir, target_dir)`
+/// mapping in an offline SQLite database copy (`crosspaste.db`) during storage directory
+/// migration, preserving all unmigrated and external `basePath` values untouched. Returns the
+/// number of updated rows.
+pub fn rewrite_managed_base_paths(
+    db_path: &Path,
+    migrated_dirs: &[(PathBuf, PathBuf)],
+) -> Result<usize> {
+    if migrated_dirs.is_empty() {
+        return Ok(0);
+    }
+    let mut conn = Connection::open(db_path)?;
+    conn.pragma_update(None, "busy_timeout", 10_000)?;
+    let dir_mappings: Vec<(PathBuf, Option<PathBuf>, PathBuf)> = migrated_dirs
+        .iter()
+        .map(|(from_dir, to_dir)| {
+            (
+                from_dir.clone(),
+                std::fs::canonicalize(from_dir).ok(),
+                to_dir.clone(),
+            )
+        })
+        .collect();
+
+    let tx = immediate(&mut conn)?;
+    let candidates: Vec<(i64, Option<String>, String)> = {
+        let sql = format!(
+            "SELECT id, pasteAppearItem, pasteCollection
+FROM PasteDataEntity
+WHERE {BASE_PATH_JSON_FILTER}"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_>>()?
+    };
+
+    let mut updated = 0usize;
+    {
+        let mut update_stmt = tx.prepare(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = ?1,
+    pasteCollection = ?2
+WHERE id = ?3",
+        )?;
+        for (id, appear_json, collection_json) in candidates {
+            if let Some((new_appear, new_collection)) = rewrite_managed_base_paths_in_paste(
+                appear_json.as_deref(),
+                &collection_json,
+                &dir_mappings,
+            ) {
+                update_stmt.execute(params![new_appear, new_collection, id])?;
+                updated += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    // Fold any replayed `-wal` frames into the migrated database file before closing.
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(updated)
 }
 
 #[cfg(test)]

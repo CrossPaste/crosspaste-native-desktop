@@ -12,6 +12,7 @@
 //! [`PasteCollector`]: paste_collector::PasteCollector
 //! [`PasteReleaseService`]: paste_release_service::PasteReleaseService
 
+pub mod export_import;
 pub mod image_handler;
 pub mod macos_pasteboard_service;
 pub mod paste_collector;

@@ -11,7 +11,7 @@ use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
 use crate::path::{
     AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
-    stored_path_segments,
+    delete_path_under_except, is_inside, stored_path_segments,
 };
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
@@ -232,6 +232,77 @@ fn receive_directories(
     directories
 }
 
+/// Validates untrusted import archive paths (`UserDataPathProvider.validateImportPaths`):
+/// `app_instance_id`, every file/directory name in `file_info_tree_map`, and every basename
+/// in `relative_path_list` must be safe managed-storage components.
+pub fn validate_import_paths(paste: &PasteData) -> Result<(), String> {
+    if !safe_storage_component(&paste.app_instance_id) {
+        return Err(format!(
+            "invalid app_instance_id: {}",
+            paste.app_instance_id
+        ));
+    }
+    for item in paste.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        validate_file_info_tree_map(&files.file_info_tree_map)?;
+        for relative_path in &files.relative_path_list {
+            let name = relative_path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if !safe_storage_component(name) {
+                return Err(format!("invalid import file name: {relative_path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_file_info_tree_map<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a crosspaste_core::paste::FileInfoTree)>,
+) -> Result<(), String> {
+    let mut stack: Vec<&crosspaste_core::paste::FileInfoTree> = Vec::new();
+    for (name, tree) in entries {
+        if !safe_storage_component(name) {
+            return Err(format!("invalid file tree component: {name}"));
+        }
+        stack.push(tree);
+    }
+    while let Some(tree) = stack.pop() {
+        if let crosspaste_core::paste::FileInfoTree::Dir { tree: children, .. } = tree {
+            for (name, child) in children {
+                if !safe_storage_component(name) {
+                    return Err(format!("invalid file tree component: {name}"));
+                }
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rebinds all `Files`/`Images` items of an imported paste into managed storage for the newly
+/// assigned local paste id (matching Kotlin `PasteItem.bindItem(coordinate)`).
+pub fn bind_import_paths(paste: &mut PasteData) {
+    let coordinate = paste.paste_coordinate();
+    for item in paste
+        .paste_appear_item
+        .iter_mut()
+        .chain(&mut paste.paste_collection.paste_items)
+    {
+        if let PasteItem::Files(files) | PasteItem::Images(files) = item {
+            files.base_path = None;
+            for path in &mut files.relative_path_list {
+                let name = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                *path = create_paste_relative_path(&coordinate, &name).replace('\\', "/");
+            }
+        }
+    }
+}
+
 /// Kotlin `validateStorageComponent` for names placed under managed storage.
 pub fn safe_storage_component(value: &str) -> bool {
     let safe = !value.is_empty()
@@ -274,30 +345,200 @@ pub fn safe_storage_component(value: &str) -> bool {
 /// `docs/rewrite/divergences/data-and-storage.md`).
 /// Failures are ignored, as in Kotlin.
 pub fn clear_paste_data(paste_data: &PasteData, provider: &UserDataPathProvider) {
+    clear_paste_data_except(paste_data, provider, &[]);
+}
+
+/// Like [`clear_paste_data`], but leaves intact any managed file or paste directory overlapping
+/// `protected_paths` (for example, managed files still referenced by another active paste).
+pub fn clear_paste_data_except(
+    paste_data: &PasteData,
+    provider: &UserDataPathProvider,
+    protected_paths: &[PathBuf],
+) {
     if let Some(item @ PasteItem::Url(_)) = &paste_data.paste_appear_item {
         clear_rendering_files(item, &paste_data.paste_coordinate(), provider);
     }
     if let Some(item) = &paste_data.paste_appear_item {
-        clear_paste_item(item, true, provider);
+        clear_paste_item_except(item, true, provider, protected_paths);
     }
     for item in &paste_data.paste_collection.paste_items {
-        clear_paste_item(item, true, provider);
+        clear_paste_item_except(item, true, provider, protected_paths);
     }
-    provider.delete_paste_directories(paste_data);
+    provider.delete_paste_directories_except(paste_data, protected_paths);
 }
 
 /// Kotlin `PasteItem.clear`: deletes the files of a files or images item kept in managed
 /// storage. Leaves the directory they sit in, which sibling items may share.
 pub fn clear_paste_item(item: &PasteItem, clear_resource: bool, provider: &UserDataPathProvider) {
+    clear_paste_item_except(item, clear_resource, provider, &[]);
+}
+
+fn clear_paste_item_except(
+    item: &PasteItem,
+    clear_resource: bool,
+    provider: &UserDataPathProvider,
+    protected_paths: &[PathBuf],
+) {
     if let PasteItem::Files(files) | PasteItem::Images(files) = item
         && clear_resource
         && files.base_path.is_none()
     {
         let root = provider.resolve(app_file_type(item));
         for path in get_file_paths(item, provider) {
-            delete_file_under(&path, &root);
+            delete_path_under_except(&path, &root, protected_paths);
         }
     }
+}
+
+/// Returns `(root_type, resolved_path)` for every file/image entry of `paste_data` that uses an
+/// explicit `basePath` pointing inside CrossPaste's managed `files/` or `images/` roots.
+pub(crate) fn managed_reference_file_paths(
+    paste_data: &PasteData,
+    provider: &UserDataPathProvider,
+) -> Vec<(AppFileType, PathBuf)> {
+    let files_root = provider.resolve(AppFileType::File);
+    let images_root = provider.resolve(AppFileType::Image);
+    let mut result = Vec::new();
+    for item in paste_data.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        if files.base_path.is_none() {
+            continue;
+        }
+        for path in get_file_paths(item, provider) {
+            if is_inside(&path, &files_root) && !is_inside(&files_root, &path) {
+                result.push((AppFileType::File, path));
+            } else if is_inside(&path, &images_root) && !is_inside(&images_root, &path) {
+                result.push((AppFileType::Image, path));
+            }
+        }
+    }
+    result
+}
+
+/// Given a managed path under `root` laid out as `<root>/<appInstanceId>/<yyyy-MM-dd>/<id>/...`,
+/// returns `(owner_paste_id, owner_paste_dir)` if it matches the per-paste directory convention.
+pub(crate) fn extract_managed_owner_paste_dir(path: &Path, root: &Path) -> Option<(i64, PathBuf)> {
+    let rel_buf = match path.strip_prefix(root) {
+        Ok(rel) => rel.to_path_buf(),
+        Err(_) => {
+            let canon_root = fs::canonicalize(root).ok()?;
+            let canon_path = fs::canonicalize(path).ok()?;
+            canon_path.strip_prefix(&canon_root).ok()?.to_path_buf()
+        }
+    };
+    let mut components = rel_buf.components();
+    let peer = components.next()?.as_os_str();
+    let date = components.next()?.as_os_str();
+    let id_os = components.next()?.as_os_str();
+    // Require at least one file/folder component inside `<peer>/<date>/<id>`.
+    components.next()?;
+    let date_str = date.to_str()?;
+    if date_str.len() != 10 || !date_str.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return None;
+    }
+    let owner_id = id_os.to_str()?.parse::<i64>().ok()?;
+    if owner_id <= 0 {
+        return None;
+    }
+    let owner_dir = root.join(peer).join(date).join(id_os);
+    Some((owner_id, owner_dir))
+}
+
+/// Rewrites absolute `basePath` values pointing inside any migrated `(from_dir, canonical_from, to_dir)`
+/// mapping within a stored paste row's `pasteAppearItem` and `pasteCollection` JSON, leaving
+/// unmigrated and external paths untouched.
+///
+/// `pasteCollection` elements are processed individually so undecodable or unknown future items
+/// remain verbatim instead of clearing the collection. Returns `Some((new_appear_json,
+/// new_collection_json))` only when at least one `basePath` changed.
+pub(crate) fn rewrite_managed_base_paths_in_paste(
+    appear_json: Option<&str>,
+    collection_json: &str,
+    dir_mappings: &[(PathBuf, Option<PathBuf>, PathBuf)],
+) -> Option<(Option<String>, String)> {
+    let mut appear_changed = false;
+    let mut appear_item = appear_json.and_then(PasteItem::from_stored_json);
+    if let Some(ref mut item) = appear_item {
+        appear_changed = rewrite_item_base_path(item, dir_mappings);
+    }
+
+    let mut collection_changed = false;
+    let new_collection = match serde_json::from_str::<Vec<serde_json::Value>>(collection_json) {
+        Ok(mut elements) => {
+            for elem in &mut elements {
+                let Some(raw) = elem.as_str() else {
+                    continue;
+                };
+                let Some(mut item) = PasteItem::from_stored_json(raw) else {
+                    continue;
+                };
+                if rewrite_item_base_path(&mut item, dir_mappings) {
+                    *elem = serde_json::Value::String(item.to_stored_json());
+                    collection_changed = true;
+                }
+            }
+            if collection_changed {
+                serde_json::Value::Array(elements).to_string()
+            } else {
+                collection_json.to_owned()
+            }
+        }
+        Err(_) => collection_json.to_owned(),
+    };
+
+    if !appear_changed && !collection_changed {
+        return None;
+    }
+
+    let new_appear = if appear_changed {
+        appear_item.as_ref().map(PasteItem::to_stored_json)
+    } else {
+        appear_json.map(str::to_owned)
+    };
+    Some((new_appear, new_collection))
+}
+
+fn rewrite_item_base_path(
+    item: &mut PasteItem,
+    dir_mappings: &[(PathBuf, Option<PathBuf>, PathBuf)],
+) -> bool {
+    let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+        return false;
+    };
+    let Some(base_str) = files.base_path.as_deref() else {
+        return false;
+    };
+    let base = Path::new(base_str);
+    if !base.is_absolute() {
+        return false;
+    }
+    let canonical_base = fs::canonicalize(base).ok();
+    let rewritten = dir_mappings
+        .iter()
+        .find_map(|(from_dir, canonical_from, to_dir)| {
+            if let Ok(rel) = base.strip_prefix(from_dir) {
+                return Some(to_dir.join(rel));
+            }
+            let canon_from = canonical_from.as_deref()?;
+            if let Ok(rel) = base.strip_prefix(canon_from) {
+                return Some(to_dir.join(rel));
+            }
+            canonical_base
+                .as_deref()?
+                .strip_prefix(canon_from)
+                .ok()
+                .map(|rel| to_dir.join(rel))
+        });
+    if let Some(new_base) = rewritten {
+        let new_str = new_base.to_string_lossy().into_owned();
+        if new_str != base_str {
+            files.base_path = Some(new_str);
+            return true;
+        }
+    }
+    false
 }
 
 /// Kotlin `UrlPasteItem.clearRenderingFiles`, for a URL `item`: deletes the generated preview image, under its
