@@ -25,6 +25,7 @@ internal sealed record PasteCardCallbacks(
     Func<long, string, Task<bool>> OnCommitTitleAsync,
     Func<long, Task<IReadOnlySet<long>>> OnLoadPasteTagsAsync,
     Func<long, long, Task> OnTogglePasteTagAsync,
+    Func<Task<IReadOnlyList<ConnectedDeviceViewModel>>> OnLoadConnectedDevicesAsync,
     Func<long, string, Task> OnSyncToDeviceAsync);
 
 /// <summary>
@@ -416,11 +417,17 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         _callbacks.OnSelect(_card.Id);
-        var linkedTags = await _callbacks.OnLoadPasteTagsAsync(_card.Id);
-        RebuildContextMenu(flyout, linkedTags);
+        var tagsTask = _callbacks.OnLoadPasteTagsAsync(_card.Id);
+        var devicesTask = _callbacks.OnLoadConnectedDevicesAsync();
+        await Task.WhenAll(tagsTask, devicesTask);
+        _connectedDevices = devicesTask.Result;
+        RebuildContextMenu(flyout, tagsTask.Result, _connectedDevices);
     }
 
-    private void RebuildContextMenu(MenuFlyout flyout, IReadOnlySet<long> linkedTags)
+    private void RebuildContextMenu(
+        MenuFlyout flyout,
+        IReadOnlySet<long> linkedTags,
+        IReadOnlyList<ConnectedDeviceViewModel> connectedDevices)
     {
         flyout.Items.Clear();
 
@@ -468,13 +475,13 @@ internal sealed partial class PasteCardControl : UserControl
 
             // 3. Sync to submenu
             var syncSub = new MenuFlyoutSubItem { Text = _localeStore.T("sync_to") };
-            if (_connectedDevices.Count == 0)
+            if (connectedDevices.Count == 0)
             {
                 syncSub.Items.Add(new MenuFlyoutItem { Text = _localeStore.T("no_connected_devices"), IsEnabled = false });
             }
             else
             {
-                foreach (var device in _connectedDevices)
+                foreach (var device in connectedDevices)
                 {
                     var capturedDeviceId = device.AppInstanceId;
                     var devItem = new MenuFlyoutItem { Text = device.DisplayName };

@@ -708,11 +708,10 @@ public sealed class HistoryStore : IDisposable
         var host = _host;
         var draft = _draftNewTag;
         var trimmed = (name ?? string.Empty).Trim();
-        _draftNewTag = null;
+        DraftNewTag = null;
 
         if (host is null || draft is null || string.IsNullOrEmpty(trimmed))
         {
-            NotifyChanged();
             return false;
         }
 
@@ -734,11 +733,10 @@ public sealed class HistoryStore : IDisposable
     {
         var host = _host;
         var trimmed = (newName ?? string.Empty).Trim();
-        _editingTagId = null;
+        EditingTagId = null;
 
         if (host is null || string.IsNullOrEmpty(trimmed))
         {
-            NotifyChanged();
             return false;
         }
 
@@ -865,6 +863,31 @@ public sealed class HistoryStore : IDisposable
         }
     }
 
+    public async Task<IReadOnlyList<ConnectedDeviceViewModel>> LoadConnectedDevicesAsync()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return Array.Empty<ConnectedDeviceViewModel>();
+        }
+
+        var epoch = _subscriptionEpoch;
+        try
+        {
+            var devices = await Task.Run(() => host.ListConnectedDevices());
+            var nextList = devices.ToList();
+            if (epoch == _subscriptionEpoch)
+            {
+                _connectedDevices = nextList;
+            }
+            return nextList;
+        }
+        catch
+        {
+            return _connectedDevices;
+        }
+    }
+
     public Task RefreshConnectedDevicesAsync()
     {
         var host = _host;
@@ -885,7 +908,13 @@ public sealed class HistoryStore : IDisposable
                     {
                         return;
                     }
+                    var changed = _connectedDevices.Count != devices.Length
+                        || !_connectedDevices.SequenceEqual(devices);
                     _connectedDevices = devices.ToList();
+                    if (changed)
+                    {
+                        NotifyChanged();
+                    }
                 });
             }
             catch

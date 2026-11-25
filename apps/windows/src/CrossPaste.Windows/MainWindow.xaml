@@ -9,6 +9,7 @@
     <Grid
         x:Name="RootGrid"
         PreviewKeyDown="RootGrid_PreviewKeyDown"
+        KeyDown="RootGrid_KeyDown"
         PreviewKeyUp="RootGrid_PreviewKeyUp"
         SizeChanged="RootGrid_SizeChanged">
         <Grid.RowDefinitions>
@@ -203,6 +204,7 @@
         <Grid Grid.Row="1" Padding="0,0,0,16">
             <ScrollViewer
                 x:Name="CardStripScrollViewer"
+                IsTabStop="True"
                 HorizontalScrollMode="Enabled"
                 HorizontalScrollBarVisibility="Auto"
                 VerticalScrollMode="Disabled"

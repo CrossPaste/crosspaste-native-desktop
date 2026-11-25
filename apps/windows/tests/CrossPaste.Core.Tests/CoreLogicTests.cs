@@ -445,6 +445,12 @@ public sealed class CoreLogicTests
         // RTL flips Left/Right for card selection
         Assert.Equal(SearchWindowKeyAction.SelectNext,
             SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.PasteList, IsRightToLeft: true), new SearchKeyStroke(SearchKeyCode.Left)));
+
+        // Modified arrows in Bubble phase must not hijack text selection/word navigation
+        Assert.Null(
+            SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.SearchInput), new SearchKeyStroke(SearchKeyCode.Left, IsShiftPressed: true)));
+        Assert.Null(
+            SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.SearchInput), new SearchKeyStroke(SearchKeyCode.Right, IsCtrlPressed: true)));
     }
 
     [Fact]
@@ -539,6 +545,99 @@ public sealed class CoreLogicTests
         await store.CancelCutAsync();
         Assert.Null(store.PendingCutPasteId);
         Assert.Contains(42L, host.CancelledCutIds);
+    }
+
+    [Fact]
+    public async Task HistoryStore_RenameTagWithUnchangedNameNotifiesToExitEditMode()
+    {
+        var host = new FakeHost();
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance);
+        store.Attach(host);
+
+        store.BeginDraftNewTag("Work");
+        await store.CommitDraftNewTagAsync("Work");
+        var tagId = store.Tags[0].Id;
+
+        store.EditingTagId = tagId;
+        Assert.True(store.IsEditingTag);
+
+        var notifications = 0;
+        store.StateChanged += () => notifications++;
+
+        // Confirming with the exact same name must still notify so the inline TextBox exits.
+        var renamed = await store.RenameTagAsync(tagId, "Work");
+        Assert.True(renamed);
+        Assert.False(store.IsEditingTag);
+        Assert.Null(store.EditingTagId);
+        Assert.True(notifications >= 1);
+    }
+
+    [Fact]
+    public async Task HistoryStore_LoadConnectedDevicesAsyncReturnsFreshList()
+    {
+        var host = new FakeHost();
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance);
+        store.Attach(host);
+
+        Assert.Empty(await store.LoadConnectedDevicesAsync());
+
+        host.ConnectedDevices.Add(new ConnectedDeviceViewModel("peer-1", "MacBook Pro"));
+        var refreshed = await store.LoadConnectedDevicesAsync();
+        Assert.Single(refreshed);
+        Assert.Equal("MacBook Pro", refreshed[0].DisplayName);
+        Assert.Single(store.ConnectedDevices);
+    }
+
+    [Fact]
+    public void OpenTargetResolver_RevealsExecutablesAndOpensOnlyPreviewableMediaOrHttpUrls()
+    {
+        var exeCard = MakeCard(1, 100, "setup.exe") with
+        {
+            Kind = PasteKind.File,
+            PrimaryFilePath = @"C:\Downloads\setup.exe",
+        };
+        var exeTarget = OpenTargetResolver.Resolve(exeCard, fileExists: _ => true, directoryExists: _ => false);
+        Assert.Equal(OpenTargetKind.RevealFileInExplorer, exeTarget.Kind);
+
+        var scriptCard = MakeCard(2, 100, "run.ps1") with
+        {
+            Kind = PasteKind.File,
+            PrimaryFilePath = @"C:\Scripts\run.ps1",
+        };
+        var scriptTarget = OpenTargetResolver.Resolve(scriptCard, fileExists: _ => true, directoryExists: _ => false);
+        Assert.Equal(OpenTargetKind.RevealFileInExplorer, scriptTarget.Kind);
+
+        var pngCard = MakeCard(3, 100, "photo.png") with
+        {
+            Kind = PasteKind.File,
+            PrimaryFilePath = @"C:\Pictures\photo.png",
+        };
+        var pngTarget = OpenTargetResolver.Resolve(pngCard, fileExists: _ => true, directoryExists: _ => false);
+        Assert.Equal(OpenTargetKind.OpenFileDirect, pngTarget.Kind);
+
+        var mp4Card = MakeCard(4, 100, "clip.mp4") with
+        {
+            Kind = PasteKind.File,
+            PrimaryFilePath = @"C:\Videos\clip.mp4",
+        };
+        var mp4Target = OpenTargetResolver.Resolve(mp4Card, fileExists: _ => true, directoryExists: _ => false);
+        Assert.Equal(OpenTargetKind.OpenFileDirect, mp4Target.Kind);
+
+        var urlCard = MakeCard(5, 100, "https://crosspaste.com") with
+        {
+            Kind = PasteKind.Url,
+            UrlRaw = "https://crosspaste.com",
+        };
+        var urlTarget = OpenTargetResolver.Resolve(urlCard);
+        Assert.Equal(OpenTargetKind.OpenUrl, urlTarget.Kind);
+
+        var badUrlCard = MakeCard(6, 100, "file:///C:/Windows/notepad.exe") with
+        {
+            Kind = PasteKind.Url,
+            UrlRaw = "file:///C:/Windows/notepad.exe",
+        };
+        var badUrlTarget = OpenTargetResolver.Resolve(badUrlCard);
+        Assert.Equal(OpenTargetKind.None, badUrlTarget.Kind);
     }
 
     [Fact]

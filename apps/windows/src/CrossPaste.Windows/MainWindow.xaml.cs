@@ -48,6 +48,10 @@ public sealed partial class MainWindow : Window
     private bool _isQuitting;
     private bool _suppressSearchTextChanged;
     private bool _renderedLoadingMore;
+    private long? _lastScrolledSelectedPasteId;
+    private ulong _lastScrolledGeneration;
+    private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
+    private ThemeMode _appliedThemeMode = ThemeMode.System;
     private string _syncStatusMenuLabel = "Sync: starting...";
     private string _trayTooltip = "CrossPaste";
     private string _registeredHotKeyLabel = "Alt+Shift+V";
@@ -69,6 +73,10 @@ public sealed partial class MainWindow : Window
             OnSelect: pasteId => _historyStore.SelectById(pasteId),
             OnDoubleTap: pasteId =>
             {
+                if (!_historyStore.HasCurrentGenerationResults)
+                {
+                    return;
+                }
                 _historyStore.SelectById(pasteId);
                 TriggerPaste(pasteId, PasteWriteMode.Default);
             },
@@ -81,6 +89,7 @@ public sealed partial class MainWindow : Window
             OnCommitTitleAsync: (pasteId, newTitle) => _historyStore.UpdatePasteTitleAsync(pasteId, newTitle),
             OnLoadPasteTagsAsync: pasteId => _historyStore.LoadPasteTagsAsync(pasteId),
             OnTogglePasteTagAsync: (pasteId, tagId) => _historyStore.TogglePasteTagAsync(pasteId, tagId),
+            OnLoadConnectedDevicesAsync: () => _historyStore.LoadConnectedDevicesAsync(),
             OnSyncToDeviceAsync: (pasteId, deviceId) => HandleSyncToDeviceAsync(pasteId, deviceId));
 
         _palette = ResolveCurrentPalette();
@@ -119,8 +128,6 @@ public sealed partial class MainWindow : Window
             _previousForegroundAppName = Win32Interop.GetWindowAppName(currentForeground);
         }
 
-        PositionBottomDockedOnActiveMonitor();
-
         if (_lifecycle.ActiveHost is ICrossPasteHost host)
         {
             if (!_historyStore.IsAttached)
@@ -128,6 +135,14 @@ public sealed partial class MainWindow : Window
                 _historyStore.Attach(host);
             }
             _historyStore.ResetForWindowOpen();
+        }
+
+        // Apply saved height and theme after HistoryStore.Attach loads initial settings.
+        PositionBottomDockedOnActiveMonitor();
+        if (Math.Abs(_appliedWindowHeight - _historyStore.SearchWindowHeight) > 0.01
+            || _appliedThemeMode != _historyStore.ThemeMode)
+        {
+            ApplyThemeAndLocaleVisuals();
         }
 
         _suppressSearchTextChanged = true;
@@ -140,6 +155,8 @@ public sealed partial class MainWindow : Window
             _suppressSearchTextChanged = false;
         }
 
+        _lastScrolledSelectedPasteId = null;
+        _lastScrolledGeneration = 0;
         UpdateTargetAppBanner();
         CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
 
@@ -255,6 +272,8 @@ public sealed partial class MainWindow : Window
     private void ApplyThemeAndLocaleVisuals()
     {
         _palette = ResolveCurrentPalette();
+        _appliedWindowHeight = _historyStore.SearchWindowHeight;
+        _appliedThemeMode = _historyStore.ThemeMode;
         var isDark = _palette.IsDark;
 
         RootGrid.RequestedTheme = _historyStore.ThemeMode switch
@@ -448,6 +467,7 @@ public sealed partial class MainWindow : Window
                     if (_isPanelVisible)
                     {
                         _historyStore.Attach(host);
+                        PositionBottomDockedOnActiveMonitor();
                     }
                 }
                 ApplyThemeAndLocaleVisuals();
@@ -669,7 +689,12 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        EnsureSelectedCardVisible(metrics);
+        if (selectedId != _lastScrolledSelectedPasteId || _historyStore.DisplayedGeneration != _lastScrolledGeneration)
+        {
+            _lastScrolledSelectedPasteId = selectedId;
+            _lastScrolledGeneration = _historyStore.DisplayedGeneration;
+            EnsureSelectedCardVisible(metrics);
+        }
     }
 
     private void EnsureSelectedCardVisible(SearchWindowMetrics metrics)
@@ -1176,9 +1201,36 @@ public sealed partial class MainWindow : Window
             IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
             IsRightToLeft: _localeStore.IsRightToLeft);
 
-        var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, keyState, stroke)
-            ?? SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
+        var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, keyState, stroke);
+        if (action is SearchWindowKeyAction resolved)
+        {
+            HandleKeyAction(resolved);
+            e.Handled = true;
+        }
+    }
 
+    private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Handled || _historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
+        {
+            return;
+        }
+
+        var keyCode = MapKeyCode(e.Key);
+        var stroke = new SearchKeyStroke(
+            Key: keyCode,
+            IsCtrlPressed: IsModifierPressed(VirtualKey.Control),
+            IsShiftPressed: IsModifierPressed(VirtualKey.Shift),
+            IsAltPressed: IsModifierPressed(VirtualKey.Menu));
+
+        var keyState = new SearchKeyState(
+            Zone: _historyStore.FocusedZone,
+            IsSearchCaretAtEnd: _historyStore.IsSearchCaretAtEnd,
+            IsSearchEmpty: string.IsNullOrEmpty(SearchBox.Text),
+            IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
+            IsRightToLeft: _localeStore.IsRightToLeft);
+
+        var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
         if (action is SearchWindowKeyAction resolved)
         {
             HandleKeyAction(resolved);
@@ -1219,24 +1271,29 @@ public sealed partial class MainWindow : Window
 
             case SearchWindowKeyAction.FocusTypeFilter:
                 _historyStore.FocusedZone = SearchFocusZone.TypeFilter;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusTagBar:
                 _historyStore.HighlightedTagIndex = 0;
                 _historyStore.FocusedZone = SearchFocusZone.TagBar;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusTagBarEnd:
                 _historyStore.HighlightedTagIndex = _historyStore.Tags.Count;
                 _historyStore.FocusedZone = SearchFocusZone.TagBar;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusSettings:
                 _historyStore.FocusedZone = SearchFocusZone.Settings;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusPasteList:
                 _historyStore.FocusedZone = SearchFocusZone.PasteList;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.OpenTypeMenu:
@@ -1405,13 +1462,17 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var target = card.Kind == PasteKind.Url
-            ? (card.UrlRaw ?? card.Preview)
-            : (card.PrimaryFilePath ?? string.Empty);
-
-        if (!string.IsNullOrWhiteSpace(target))
+        var resolved = OpenTargetResolver.Resolve(card);
+        switch (resolved.Kind)
         {
-            Win32Interop.OpenShellTarget(target);
+            case OpenTargetKind.OpenUrl:
+            case OpenTargetKind.OpenFileDirect:
+                Win32Interop.OpenShellTarget(resolved.Target);
+                break;
+
+            case OpenTargetKind.RevealFileInExplorer:
+                Win32Interop.RevealFileInExplorer(resolved.Target);
+                break;
         }
     }
 

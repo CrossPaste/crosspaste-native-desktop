@@ -208,12 +208,16 @@ public static class SearchWindowKeyRouter
         var key = LogicalKey(stroke.Key, state.IsRightToLeft);
         return key switch
         {
-            SearchKeyCode.Enter => SearchWindowKeyAction.Paste,
-            SearchKeyCode.Up => SearchWindowKeyAction.FocusSearchInput,
-            SearchKeyCode.Left => SearchWindowKeyAction.SelectPrev,
-            SearchKeyCode.Right => SearchWindowKeyAction.SelectNext,
-            SearchKeyCode.LetterN => stroke.IsCtrlPressed ? SearchWindowKeyAction.SelectNext : null,
-            SearchKeyCode.LetterP => stroke.IsCtrlPressed ? SearchWindowKeyAction.SelectPrev : null,
+            SearchKeyCode.Enter => stroke.HasNoModifier ? SearchWindowKeyAction.Paste : null,
+            SearchKeyCode.Up => stroke.HasNoModifier ? SearchWindowKeyAction.FocusSearchInput : null,
+            SearchKeyCode.Left => stroke.HasNoModifier ? SearchWindowKeyAction.SelectPrev : null,
+            SearchKeyCode.Right => stroke.HasNoModifier ? SearchWindowKeyAction.SelectNext : null,
+            SearchKeyCode.LetterN => stroke.IsCtrlPressed && !stroke.IsShiftPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
+                ? SearchWindowKeyAction.SelectNext
+                : null,
+            SearchKeyCode.LetterP => stroke.IsCtrlPressed && !stroke.IsShiftPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
+                ? SearchWindowKeyAction.SelectPrev
+                : null,
             _ => null,
         };
     }

@@ -220,6 +220,15 @@ internal static unsafe partial class Win32Interop
     [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")]
     private static partial int GetWindowText(nint hWnd, char* lpString, int nMaxCount);
 
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SHParseDisplayName(string pszName, nint pbc, out nint ppidl, uint sfgaoIn, out uint psfgaoOut);
+
+    [LibraryImport("shell32.dll")]
+    private static partial int SHOpenFolderAndSelectItems(nint pidlFolder, uint cidl, nint apidl, uint dwFlags);
+
+    [LibraryImport("ole32.dll")]
+    private static partial void CoTaskMemFree(nint pv);
+
     public static (PixelRect MonitorBounds, double DpiScale) GetActiveDisplayMetrics(nint fallbackHwnd)
     {
         if (!GetCursorPos(out var pt))
@@ -336,6 +345,38 @@ internal static unsafe partial class Win32Interop
         catch
         {
             // Ignore shell launch errors for invalid/missing targets.
+        }
+    }
+
+    /// <summary>
+    /// Opens Windows Explorer with <paramref name="fullPath"/> selected without executing it.
+    /// </summary>
+    public static void RevealFileInExplorer(string fullPath)
+    {
+        if (string.IsNullOrWhiteSpace(fullPath))
+        {
+            return;
+        }
+
+        nint pidl = 0;
+        try
+        {
+            var normalized = Path.GetFullPath(fullPath);
+            if (SHParseDisplayName(normalized, 0, out pidl, 0, out _) == 0 && pidl != 0)
+            {
+                _ = SHOpenFolderAndSelectItems(pidl, 0, 0, 0);
+            }
+        }
+        catch
+        {
+            // Ignore invalid or inaccessible paths.
+        }
+        finally
+        {
+            if (pidl != 0)
+            {
+                CoTaskMemFree(pidl);
+            }
         }
     }
 
