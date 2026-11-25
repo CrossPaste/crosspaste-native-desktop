@@ -12,9 +12,12 @@ publish = false
 
 [workspace.dependencies]
 base64 = "0.22"
+ego-tree = "0.11"
 fluent-bundle = "0.15"
 fluent-syntax = "0.11"
+html5ever = "0.40"
 indexmap = { version = "2", features = ["serde"] }
+scraper = "0.29"
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` is required for wire compatibility: `extraInfo` keys must keep their
 # original order, as Kotlin's JsonObject does. Do not remove it.

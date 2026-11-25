@@ -15,6 +15,7 @@ use crate::devices::{
     AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
     PairingV3UiResult,
 };
+use crate::editor::{self, PasteEditOutcome, PasteEditSession};
 use crate::error::UiError;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::i18n::{
@@ -30,6 +31,7 @@ use crate::notifications::{
     NotificationSubscriptionHandle,
 };
 use crate::relative_time::RelativeTime;
+use crate::rich_text::RichTextDocument;
 use crate::settings::{
     SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot, SettingsSubscriptionHandle,
 };
@@ -629,6 +631,40 @@ impl AppHost {
         Err(UiError::Database(format!(
             "concurrent update prevented saving title for paste {paste_id}"
         )))
+    }
+
+    /// Loads a `LOADED` text or HTML paste into a [`PasteEditSession`] for the Bubble Editor.
+    pub fn load_paste_for_edit(&self, paste_id: i64) -> Result<PasteEditSession, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        editor::load_paste_for_edit(&paste_dao, paste_id)
+    }
+
+    /// Saves edited plain-text content for a `Text` paste with optimistic concurrency.
+    pub fn update_paste_text_content(
+        &self,
+        paste_id: i64,
+        text: String,
+        original_content_hash: String,
+    ) -> Result<PasteEditOutcome, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        editor::update_paste_text_content(&paste_dao, paste_id, text, &original_content_hash)
+    }
+
+    /// Saves edited rich-text content for an `Html` paste by serializing `document` to clean HTML
+    /// and committing with optimistic concurrency via `SqlPasteDao::update_paste_content`.
+    pub fn update_paste_rich_text_content(
+        &self,
+        paste_id: i64,
+        document: RichTextDocument,
+        original_content_hash: String,
+    ) -> Result<PasteEditOutcome, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        editor::update_paste_rich_text_content(
+            &paste_dao,
+            paste_id,
+            &document,
+            &original_content_hash,
+        )
     }
 
     /// Copies the paste to the system clipboard (`local_only = true`) and marks it for delayed

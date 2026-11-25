@@ -81,6 +81,6 @@ Order of items by paste state/type:
 ## Parity Checklist
 
 - [x] **macOS**: Bottom-docked `252×252` square card (`10` radius, `3` selection border), `60` colored header (`lightSideBarColors`/`darkSideBarColors`), relative time, async thumbnail/icon cache, Top-9 `#1..#9` badge, basic previews for all 7 types, on-demand detail sheet (`⌘Y`), context menu (Paste / Copy / Quick Preview / Tags with checkmark / Delete)
-- [x] **macOS**: Dynamic source-icon header color extraction (`DesktopIconColorExtractor`), inline title rename (`TitleEditCommitter`), rich HTML/RTF preview rendering, URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, `Cut` with 60s undo, native Vision OCR (`Extract Text`), `Sync to` submenu, card Drag & Drop to external apps
-- [ ] **macOS**: Plugin contributed menu items & Bubble Editor integration (pending plugin runtime / Bubble Editor)
+- [x] **macOS**: Dynamic source-icon header color extraction (`DesktopIconColorExtractor`), inline title rename (`TitleEditCommitter`), rich HTML/RTF preview rendering, URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, `Cut` with 60s undo, native Vision OCR (`Extract Text`), `Sync to` submenu, card Drag & Drop to external apps, Bubble Editor (`Edit` for Text/HTML)
+- [ ] **macOS**: Plugin contributed menu items (pending plugin runtime)
 - [ ] **Windows / Linux**: Port full square card spec in WinUI 3 / GTK4
