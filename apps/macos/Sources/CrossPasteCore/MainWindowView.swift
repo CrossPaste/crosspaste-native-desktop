@@ -7,6 +7,7 @@ import SwiftUI
 public struct MainWindowView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
+    @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var devicesStore: DevicesStore
     @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var router: MainWindowRouter
@@ -43,6 +44,7 @@ public struct MainWindowView: View {
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
+        shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore,
         notificationStore: NotificationStore,
         router: MainWindowRouter,
@@ -58,6 +60,7 @@ public struct MainWindowView: View {
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
+        self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore
         self.notificationStore = notificationStore
         self.router = router
@@ -94,6 +97,12 @@ public struct MainWindowView: View {
             DevicesModalOverlay(
                 localeStore: localeStore,
                 devicesStore: devicesStore
+            )
+
+            ShortcutsModalOverlay(
+                localeStore: localeStore,
+                shortcutsStore: shortcutsStore,
+                notificationStore: notificationStore
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
@@ -349,7 +358,10 @@ public struct MainWindowView: View {
                 settingsStore: settingsStore
             )
         case .shortcutKeys:
-            ShortcutKeysView(localeStore: localeStore)
+            ShortcutKeysView(
+                localeStore: localeStore,
+                shortcutsStore: shortcutsStore
+            )
         case .about:
             AboutSettingsView(
                 localeStore: localeStore,

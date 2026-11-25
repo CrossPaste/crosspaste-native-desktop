@@ -113,6 +113,7 @@ quick_preview = پیش‌نمایش سریع
 quit = خروج
 search_window_height = ارتفاع پنجره
 shortcut_already_assigned = این میانبر قبلاً به «{ $action }» اختصاص داده شده است
+shortcut_invalid_combination = یک کلید ترکیبی را با یک کلید معمولی ترکیب کنید یا از کلیدهای تابعی (F1–F20) استفاده کنید.
 shortcut_keys = میان‌برها
 shortcut_reserved_for_paste = Cmd+V برای جای‌گذاری سیستم رزرو شده است و نمی‌توان آن را به عملیات دیگری اختصاص داد.
 shortcut_setting_desc = ترکیب کلید مورد نظر خود را فشار دهید. برای پاک کردن میان‌بر، بدون فشردن هیچ کلیدی روی «تأیید» کلیک کنید.

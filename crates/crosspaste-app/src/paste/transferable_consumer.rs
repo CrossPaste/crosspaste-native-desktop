@@ -43,11 +43,14 @@ impl TransferableConsumer {
     }
 
     /// Records the contents as a paste. Blocks on the database and on HTML parsing.
+    ///
+    /// Returns `Ok(Some(paste_id))` when the paste was released as `LOADED`, or `Ok(None)` when
+    /// nothing was captured or the row was discarded.
     pub fn consume(
         &self,
         contents: &PasteboardContents,
         source_context: PasteSourceContext,
-    ) -> Result<(), crosspaste_storage::Error> {
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
         let representations = &contents.representations;
         let mut collector = PasteCollector::new(
             representations.len(),
@@ -67,7 +70,7 @@ impl TransferableConsumer {
         }
 
         let Some(id) = collector.create_pre_paste_data()? else {
-            return Ok(());
+            return Ok(None);
         };
         let context = LoadContext {
             paste_id: id,
@@ -89,8 +92,7 @@ impl TransferableConsumer {
                 Err(error) => collector.collect_error(id, index, &error),
             }
         }
-        collector.complete_collect(id);
-        Ok(())
+        Ok(collector.complete_collect(id))
     }
 }
 

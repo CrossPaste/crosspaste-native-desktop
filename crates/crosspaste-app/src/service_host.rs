@@ -109,7 +109,7 @@ impl From<BootstrapError> for ServiceHostError {
 }
 
 /// Options controlling host-level OS side effects during startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ServiceHostOptions {
     /// Whether startup should synchronize the OS launch-at-login registration (for example,
     /// macOS `~/Library/LaunchAgents`) with `appConfig.json`.
@@ -118,12 +118,17 @@ pub struct ServiceHostOptions {
     /// Tests can disable this explicitly so `--release` test runs never touch the host user's
     /// login items.
     pub apply_launch_at_login: bool,
+    /// Optional clipboard backend override. When `None`, uses the platform system clipboard.
+    /// Tests can pass an isolated or mock [`crosspaste_platform::pasteboard::Pasteboard`] so test
+    /// runs never overwrite the host user's clipboard.
+    pub pasteboard: Option<std::sync::Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
 }
 
 impl ServiceHostOptions {
     pub fn for_mode(mode: LaunchMode) -> Self {
         Self {
             apply_launch_at_login: mode == LaunchMode::Gui,
+            pasteboard: None,
         }
     }
 }
@@ -204,7 +209,8 @@ impl ServiceHost {
             }
         };
 
-        let mut app = match AppModule::new(bootstrap) {
+        let pasteboard = options.pasteboard.or_else(crate::paste::system_pasteboard);
+        let mut app = match AppModule::new_with_pasteboard(bootstrap, pasteboard) {
             Ok(app) => app,
             Err(source) => {
                 runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
@@ -391,6 +397,7 @@ mod tests {
             single,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                pasteboard: None,
             },
         )
     }

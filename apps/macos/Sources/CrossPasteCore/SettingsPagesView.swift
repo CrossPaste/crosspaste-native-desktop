@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Shared Setting Building Blocks (Kotlin `Settings.kt`, `Settings.desktop.kt`, `SectionHeader.kt` parity)
 
-private struct SettingSectionHeader: View {
+struct SettingSectionHeader: View {
     let title: String
     var topPadding: CGFloat = 0
 
@@ -24,7 +24,7 @@ private struct SettingSectionHeader: View {
     }
 }
 
-private struct SettingSectionCard<Content: View>: View {
+struct SettingSectionCard<Content: View>: View {
     @ViewBuilder let content: Content
 
     @Environment(\.crossPasteTheme) private var theme
@@ -45,7 +45,7 @@ private struct SettingSectionCard<Content: View>: View {
     }
 }
 
-private struct SettingRowDivider: View {
+struct SettingRowDivider: View {
     var leadingInset: CGFloat = CrossPasteUISize.settingDividerLeadingInset
 
     @Environment(\.crossPasteTheme) private var theme
@@ -1742,115 +1742,6 @@ struct StorageSettingsView: View {
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
         }
-    }
-}
-
-// MARK: - Shortcuts (`ShortcutKeysContentView.kt`)
-
-struct ShortcutKeysView: View {
-    @ObservedObject var localeStore: LocaleStore
-    @Environment(\.crossPasteTheme) private var theme
-    @State private var isTrusted: Bool = AXIsProcessTrusted()
-
-    var body: some View {
-        MainWindowScrollView {
-            VStack(spacing: CrossPasteUISize.tiny) {
-                if !isTrusted {
-                    HStack(spacing: 10) {
-                        CrossPasteIconView(.accessibility, size: 20)
-                            .foregroundStyle(theme.warningColor)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(localeStore.t("accessibility_permission_btn"))
-                                .font(theme.font(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.warningOnContainer)
-                            Text("Grant Accessibility permission for automatic paste and global shortcuts.")
-                                .font(theme.font(size: 11.5))
-                                .foregroundStyle(theme.warningOnContainer.opacity(0.85))
-                        }
-                        Spacer()
-                        Button(localeStore.t("open_settings")) {
-                            PasteActionController.openAccessibilitySettings()
-                        }
-                        .controlSize(.small)
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(
-                            cornerRadius: CrossPasteUISize.small2X,
-                            style: .continuous
-                        )
-                        .fill(theme.warningContainer)
-                    )
-                }
-
-                SettingSectionHeader(title: localeStore.t("paste_action"))
-                SettingSectionCard {
-                    shortcutRow("paste_plain_text", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("paste_primary_type", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("paste_local_last", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("paste_remote_last", shortcut: nil)
-                }
-
-                SettingSectionHeader(
-                    title: localeStore.t("toggle_window"),
-                    topPadding: CrossPasteUISize.medium
-                )
-                SettingSectionCard {
-                    shortcutRow("show_main", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("show_search", shortcut: GlobalHotKeyManager.defaultDisplayString)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("show_paste_panel", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("hide_window", shortcut: nil)
-                }
-
-                SettingSectionHeader(
-                    title: localeStore.t("quick_action"),
-                    topPadding: CrossPasteUISize.medium
-                )
-                SettingSectionCard {
-                    shortcutRow("toggle_pasteboard_monitoring", shortcut: nil)
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    shortcutRow("toggle_encrypt", shortcut: nil)
-                }
-            }
-            .padding(.horizontal, CrossPasteUISize.medium)
-            .padding(.bottom, CrossPasteUISize.medium)
-        }
-        .onAppear {
-            isTrusted = AXIsProcessTrusted()
-        }
-    }
-
-    private func shortcutRow(_ key: String, shortcut: String?) -> some View {
-        HStack {
-            Text(localeStore.t(key))
-                .font(theme.font(size: 14, weight: .regular))
-                .foregroundStyle(theme.onSurface)
-            Spacer()
-            if let shortcut {
-                Text(shortcut)
-                    .font(.system(size: 12, weight: .medium).monospaced())
-                    .foregroundStyle(theme.onSurface)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(theme.surfaceContainerHighest)
-                    )
-            } else {
-                Text(localeStore.t("unassigned"))
-                    .font(theme.font(size: 12))
-                    .foregroundStyle(theme.onSurfaceVariant)
-            }
-        }
-        .padding(.horizontal, CrossPasteUISize.medium)
-        .padding(.vertical, 8)
-        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
     }
 }
 

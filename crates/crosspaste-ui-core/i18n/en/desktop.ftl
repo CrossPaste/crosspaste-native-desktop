@@ -113,6 +113,7 @@ quick_preview = Quick preview
 quit = Quit
 search_window_height = Window height
 shortcut_already_assigned = This shortcut is already assigned to "{ $action }"
+shortcut_invalid_combination = Include a modifier key with a regular key, or use a function key (F1–F20).
 shortcut_keys = Shortcuts
 shortcut_reserved_for_paste = Cmd+V is reserved for the system paste action and can't be assigned to another action.
 shortcut_setting_desc = Press the key combination you want to use. Click Confirm without pressing anything to clear the shortcut.

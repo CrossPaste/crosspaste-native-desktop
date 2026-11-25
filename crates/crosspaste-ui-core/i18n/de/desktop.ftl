@@ -113,6 +113,7 @@ quick_preview = Schnellvorschau
 quit = Beenden
 search_window_height = Fensterhöhe
 shortcut_already_assigned = Dieses Tastenkürzel ist bereits „{ $action }“ zugewiesen
+shortcut_invalid_combination = Verwenden Sie eine Sondertaste mit einer normalen Taste oder eine Funktionstaste (F1–F20).
 shortcut_keys = Tastenkürzel
 shortcut_reserved_for_paste = Cmd+V ist für das Einfügen des Systems reserviert und kann keiner anderen Aktion zugewiesen werden.
 shortcut_setting_desc = Drücken Sie die gewünschte Tastenkombination. Klicken Sie ohne Eingabe auf „Bestätigen“, um das Tastenkürzel zu entfernen.

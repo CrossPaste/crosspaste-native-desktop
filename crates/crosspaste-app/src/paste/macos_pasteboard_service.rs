@@ -76,6 +76,11 @@ pub struct MacosPasteboardService {
     /// The change count of our last clipboard write while we still own the clipboard (`None` once
     /// another app writes to the clipboard).
     owner_change_count: Mutex<Option<i64>>,
+    /// `(change_count, paste_id)` for the paste currently represented on the system clipboard,
+    /// updated on local capture release and on CrossPaste clipboard writes (matching Kotlin
+    /// `CurrentPaste`, additionally bound to the clipboard's `change_count` so external copies,
+    /// pre-launch content, or excluded/concealed copies never resolve to a stale history row).
+    current_paste: Arc<Mutex<Option<(i64, i64)>>>,
     /// Conflated one-slot queue for incoming remote pastes (Kotlin `Channel.CONFLATED`).
     remote_write_slot: Mutex<Option<PasteData>>,
     remote_write_notify: Notify,
@@ -168,6 +173,7 @@ impl MacosPasteboardService {
             config,
             write_lock: tokio::sync::Mutex::new(()),
             owner_change_count: Mutex::new(None),
+            current_paste: Arc::new(Mutex::new(None)),
             remote_write_slot: Mutex::new(None),
             remote_write_notify: Notify::new(),
             sync_manager: OnceLock::new(),
@@ -296,10 +302,39 @@ impl MacosPasteboardService {
         self.owner_change_count.lock().unwrap().is_some()
     }
 
+    /// Returns the `paste_id` matching the live system clipboard's `change_count`, or `None` if
+    /// the current clipboard content was not captured or written by CrossPaste (e.g. pre-launch
+    /// content, excluded/concealed source, or a brand-new external copy not yet captured).
+    pub async fn current_paste_id(&self) -> Option<i64> {
+        let recorded = *self
+            .current_paste
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (recorded_change_count, paste_id) = recorded?;
+        let live_change_count = blocking(&self.pasteboard, |p| p.change_count()).await;
+        if live_change_count == recorded_change_count {
+            Some(paste_id)
+        } else {
+            None
+        }
+    }
+
     /// Writes a single [`PasteItem`] to the clipboard (Kotlin `tryWritePasteboard(pasteItem)`).
     /// Returns `true` when the clipboard was updated.
-    #[allow(dead_code)] // Used by the UI (single-item copy / context menu) once wired.
+    #[allow(dead_code)] // Retained for callers that write standalone items without a paste ID.
     pub async fn try_write_pasteboard_item(&self, item: &PasteItem, local_only: bool) -> bool {
+        self.try_write_pasteboard_item_with_id(None, item, local_only)
+            .await
+    }
+
+    /// Writes a single [`PasteItem`] associated with `paste_id` to the clipboard and records
+    /// `paste_id` as the active clipboard entry on success.
+    pub async fn try_write_pasteboard_item_with_id(
+        &self,
+        paste_id: Option<i64>,
+        item: &PasteItem,
+        local_only: bool,
+    ) -> bool {
         let producer = self.producer.clone();
         let item = item.clone();
         let write =
@@ -313,7 +348,7 @@ impl MacosPasteboardService {
                     return false;
                 }
             };
-        self.write_prepared(write).await
+        self.write_prepared(write, paste_id).await
     }
 
     /// Writes a [`PasteData`] to the clipboard (Kotlin `tryWritePasteboard(pasteData)`). When
@@ -325,6 +360,7 @@ impl MacosPasteboardService {
         local_only: bool,
         scope: Option<PasteWriteScope>,
     ) -> bool {
+        let paste_id = paste.id;
         let producer = self.producer.clone();
         let paste = paste.clone();
         let scope = scope.unwrap_or_else(|| self.default_write_scope());
@@ -340,10 +376,10 @@ impl MacosPasteboardService {
                 return false;
             }
         };
-        self.write_prepared(write).await
+        self.write_prepared(write, Some(paste_id)).await
     }
 
-    async fn write_prepared(&self, write: PasteboardWrite) -> bool {
+    async fn write_prepared(&self, write: PasteboardWrite, paste_id: Option<i64>) -> bool {
         let _guard = self.write_lock.lock().await;
         let written = blocking(&self.pasteboard, move |p| {
             p.write(&write.contents, write.local_only)
@@ -352,6 +388,11 @@ impl MacosPasteboardService {
         match written {
             Some(new_change_count) => {
                 *self.owner_change_count.lock().unwrap() = Some(new_change_count);
+                *self
+                    .current_paste
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    paste_id.map(|id| (new_change_count, id));
                 true
             }
             None => {
@@ -455,6 +496,13 @@ impl MacosPasteboardService {
                     true
                 } else {
                     *owner = None;
+                    let mut current = self
+                        .current_paste
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if current.is_some_and(|(count, _)| count != change.change_count) {
+                        *current = None;
+                    }
                     false
                 }
             };
@@ -511,14 +559,27 @@ impl MacosPasteboardService {
         // every Apple device; only push it to non-Apple peers (Kotlin `nonAppleSyncTargets`).
         let target_app_instance_ids = remote.then(|| self.non_apple_sync_targets());
         let consumer = self.consumer.clone();
+        let pasteboard = self.pasteboard.clone();
+        let current_paste = self.current_paste.clone();
         let context = PasteSourceContext {
             source,
             remote: false,
             target_app_instance_ids,
         };
         Some(tokio::task::spawn_blocking(move || {
-            if let Err(e) = consumer.consume(&contents, context) {
-                error!("Failed to consume pasteboard contents: {e}");
+            match consumer.consume(&contents, context) {
+                Ok(Some(released_id)) => {
+                    if pasteboard.change_count() == expected_change_count {
+                        *current_paste
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some((expected_change_count, released_id));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    error!("Failed to consume pasteboard contents: {e}");
+                }
             }
         }))
     }
@@ -1619,5 +1680,111 @@ mod tests {
         f.pasteboard.copy("after-pattern-exclude");
         assert!(!poll(&f, false).await);
         assert_eq!(texts(&f), ["before-exclude"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn current_paste_id_tracks_live_clipboard_and_clears_on_external_or_skipped_copy() {
+        let f = fixture(RECORD_PRE_LAUNCH, r#"["1Password"]"#);
+
+        // Pre-launch clipboard content is ignored and must not populate current_paste_id.
+        f.pasteboard.copy("pre-launch");
+        assert!(!poll(&f, true).await);
+        assert_eq!(f.service.current_paste_id().await, None);
+
+        // Captured normal copy binds current_paste_id to the released paste at this change_count.
+        f.pasteboard.copy("captured-first");
+        assert!(poll(&f, false).await);
+        let first_id = f.dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
+
+        // Even BEFORE the next poll runs, a brand-new external copy invalidates current_paste_id.
+        f.pasteboard.state.lock().unwrap().app = Some("1Password".into());
+        f.pasteboard.copy("secret-external");
+        assert_eq!(f.service.current_paste_id().await, None);
+
+        // Excluded copy skipped by poll keeps current_paste_id cleared.
+        assert!(!poll(&f, false).await);
+        assert_eq!(f.service.current_paste_id().await, None);
+
+        // Writing a stored paste via CrossPaste re-binds current_paste_id to that paste.
+        let first_paste = f.dao.get_loaded_paste_data(first_id).unwrap().unwrap();
+        assert!(
+            f.service
+                .try_write_pasteboard(&first_paste, true, None)
+                .await
+        );
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn duplicate_image_copy_keeps_current_paste_id_bound_to_kept_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "test-instance".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: Arc::new(crate::paste::image_handler::tests::Recorder::default()),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            "test-instance".into(),
+            dao.clone(),
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let pasteboard = Arc::new(FakePasteboard::default());
+        let service = Arc::new(MacosPasteboardService::new(
+            pasteboard.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            RECORD_PRE_LAUNCH,
+        ));
+        let f = Fixture {
+            pasteboard,
+            dao,
+            service,
+        };
+        let png = b"duplicate-png-bytes".to_vec();
+
+        // First copy of the PNG creates and binds record 1.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.change_count += 1;
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Image(png.clone())],
+            });
+        }
+        assert!(poll(&f, false).await);
+        let first_id = f.dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
+
+        // Second copy of the exact same PNG within the dedup window discards the duplicate row
+        // while keeping the active clipboard bound to the retained record.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.change_count += 1;
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Image(png)],
+            });
+        }
+        assert!(poll(&f, false).await);
+        assert_eq!(f.dao.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
     }
 }

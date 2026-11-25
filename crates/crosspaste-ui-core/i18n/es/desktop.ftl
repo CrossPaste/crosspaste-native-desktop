@@ -113,6 +113,7 @@ quick_preview = Vista rápida
 quit = Salir
 search_window_height = Altura de la ventana
 shortcut_already_assigned = Este atajo ya está asignado a «{ $action }»
+shortcut_invalid_combination = Combina una tecla modificadora con una tecla normal o usa una tecla de función (F1–F20).
 shortcut_keys = Atajos de teclado
 shortcut_reserved_for_paste = Cmd+V está reservado para la acción de pegado del sistema y no se puede asignar a otra acción.
 shortcut_setting_desc = Pulsa la combinación de teclas que quieras usar. Haz clic en Confirmar sin pulsar nada para borrar el atajo.

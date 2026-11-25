@@ -113,6 +113,7 @@ quick_preview = Pré-visualização rápida
 quit = Sair
 search_window_height = Altura da janela
 shortcut_already_assigned = Este atalho já está atribuído a "{ $action }"
+shortcut_invalid_combination = Combine uma tecla modificadora com uma tecla comum ou use uma tecla de função (F1–F20).
 shortcut_keys = Atalhos
 shortcut_reserved_for_paste = Cmd+V é reservado para a ação de colar do sistema e não pode ser atribuído a outra ação.
 shortcut_setting_desc = Pressione a combinação de teclas que deseja usar. Clique em Confirmar sem pressionar nada para limpar o atalho.

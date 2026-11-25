@@ -113,6 +113,7 @@ quick_preview = Aperçu rapide
 quit = Quitter
 search_window_height = Hauteur de la fenêtre
 shortcut_already_assigned = Ce raccourci est déjà attribué à « { $action } »
+shortcut_invalid_combination = Associez une touche de modification à une touche classique ou utilisez une touche de fonction (F1–F20).
 shortcut_keys = Raccourcis clavier
 shortcut_reserved_for_paste = Cmd+V est réservé à l'action Coller du système et ne peut pas être attribué à une autre action.
 shortcut_setting_desc = Appuyez sur la combinaison de touches que vous souhaitez utiliser. Cliquez sur Confirmer sans rien saisir pour effacer le raccourci.
