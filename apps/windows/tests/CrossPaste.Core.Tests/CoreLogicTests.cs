@@ -330,6 +330,12 @@ internal sealed class FakeHost : ICrossPasteHost
             CleanupPercentage = patch.CleanupPercentage ?? current.CleanupPercentage,
             ShowTutorial = patch.ShowTutorial ?? current.ShowTutorial,
             LastSeenChangelogVersion = patch.LastSeenChangelogVersion ?? current.LastSeenChangelogVersion,
+            OcrLanguage = patch.OcrLanguage ?? current.OcrLanguage,
+            UseManualProxy = patch.UseManualProxy ?? current.UseManualProxy,
+            ProxyType = patch.ProxyType ?? current.ProxyType,
+            ProxyHost = patch.ProxyHost ?? current.ProxyHost,
+            ProxyPort = patch.ProxyPort ?? current.ProxyPort,
+            ShowInstallCliPrompt = patch.ShowInstallCliPrompt ?? current.ShowInstallCliPrompt,
         };
         StoredSettings = next;
         return next;

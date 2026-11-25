@@ -192,8 +192,10 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 public enum ImageOCRService {
     public static func recognizeText(
         atPath path: String,
+        ocrLanguageConfig: String = "",
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
+        let preferredLanguages = OCRLanguageCatalog.visionRecognitionLanguages(for: ocrLanguageConfig)
         DispatchQueue.global(qos: .userInitiated).async {
             let url = URL(fileURLWithPath: path)
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -212,6 +214,12 @@ public enum ImageOCRService {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
+            if preferredLanguages.isEmpty {
+                request.automaticallyDetectsLanguage = true
+            } else {
+                request.automaticallyDetectsLanguage = false
+                request.recognitionLanguages = preferredLanguages
+            }
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
                 try handler.perform([request])

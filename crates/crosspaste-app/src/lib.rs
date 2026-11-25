@@ -18,7 +18,7 @@ pub mod pair_command;
 pub mod pairing;
 pub mod paste;
 pub mod paths;
-mod persist;
+pub mod persist;
 pub mod pid_file;
 pub mod pin_display;
 pub mod platform_utils;

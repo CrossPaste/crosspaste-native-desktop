@@ -85,6 +85,15 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
     case networkSettings
     case storageSettings
 
+    // Extension sub-pages
+    case ocrSettings
+    case cliTool
+    case mcpSettings
+    case plugins
+
+    // Header overlay route
+    case notificationCenter
+
     /// Localization key for the route title shown in the `64 pt` top decoration bar.
     public var titleKey: String {
         switch self {
@@ -105,6 +114,11 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
         case .sourceControl: return "source_control_settings"
         case .networkSettings: return "network_settings"
         case .storageSettings: return "storage_settings"
+        case .ocrSettings: return "ocr_settings"
+        case .cliTool: return "command_line"
+        case .mcpSettings: return "mcp_settings"
+        case .plugins: return "plugins"
+        case .notificationCenter: return "notification_center"
         }
     }
 
@@ -115,6 +129,8 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
             return .devices
         case .appearanceSettings, .pasteboardSettings, .sourceControl, .networkSettings, .storageSettings:
             return .settings
+        case .ocrSettings, .cliTool, .mcpSettings, .plugins:
+            return .extension
         default:
             return self
         }
@@ -139,7 +155,10 @@ public final class MainWindowRouter: ObservableObject {
     }
 
     public var sidebarRoot: MainWindowRoute {
-        currentRoute.sidebarRoot
+        if currentRoute == .notificationCenter, stack.count >= 2 {
+            return stack[stack.count - 2].sidebarRoot
+        }
+        return currentRoute.sidebarRoot
     }
 
     public func navigate(to route: MainWindowRoute) {
@@ -175,6 +194,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let devicesStore: DevicesStore
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
+    private let updateStore: UpdateCheckStore
     public let router: MainWindowRouter
 
     private var window: NSWindow?
@@ -197,6 +217,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         devicesStore: DevicesStore? = nil,
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore? = nil,
+        updateStore: UpdateCheckStore? = nil,
         router: MainWindowRouter? = nil
     ) {
         self.localeStore = localeStore
@@ -205,6 +226,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.devicesStore = devicesStore ?? DevicesStore()
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore ?? NotificationStore()
+        self.updateStore = updateStore ?? UpdateCheckStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
         super.init()
     }
@@ -390,6 +412,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             devicesStore: devicesStore,
             storageStore: storageStore,
             notificationStore: notificationStore,
+            updateStore: updateStore,
             router: router,
             alwaysOnTop: alwaysOnTop,
             isWindowVisible: isWindowVisible,

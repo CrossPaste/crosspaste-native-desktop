@@ -360,6 +360,22 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
         throw NSError(domain: "StorageProbeHost", code: 0)
     }
+    func loadSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func currentSavedNotifications() -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func saveNotification(titleKey: String, messageKey: String?, messageType: NotificationMessageType, onceKey: String?, messageArgs: [String]) throws -> Bool { false }
+    func clearSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 2, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func subscribeSavedNotifications(listener: NotificationCenterListener) throws -> NotificationCenterSubscriptionHandle {
+        throw NSError(domain: "StorageProbeHost", code: 0)
+    }
+    func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func loadChangelogEntries() -> [ChangelogEntry] { [] }
+    func pluginsDirectory() throws -> String { "/tmp/plugins" }
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "StorageProbeHost", code: 0)
     }

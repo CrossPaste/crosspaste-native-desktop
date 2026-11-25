@@ -12,6 +12,7 @@ public struct MainWindowView: View {
     @ObservedObject public var devicesStore: DevicesStore
     @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var notificationStore: NotificationStore
+    @ObservedObject public var updateStore: UpdateCheckStore
     @ObservedObject public var router: MainWindowRouter
 
     @Environment(\.colorScheme) private var systemColorScheme
@@ -50,6 +51,7 @@ public struct MainWindowView: View {
         devicesStore: DevicesStore,
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore,
+        updateStore: UpdateCheckStore? = nil,
         router: MainWindowRouter,
         alwaysOnTop: Bool,
         isWindowVisible: Bool = true,
@@ -67,6 +69,7 @@ public struct MainWindowView: View {
         self.devicesStore = devicesStore
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore
+        self.updateStore = updateStore ?? UpdateCheckStore()
         self.router = router
         self.alwaysOnTop = alwaysOnTop
         self.isWindowVisible = isWindowVisible
@@ -113,6 +116,11 @@ public struct MainWindowView: View {
                 localeStore: localeStore,
                 storageStore: storageStore,
                 notificationStore: notificationStore
+            )
+
+            UpdateAvailableModalOverlay(
+                localeStore: localeStore,
+                updateStore: updateStore
             )
 
             NotificationToastOverlay(notificationStore: notificationStore)
@@ -171,7 +179,12 @@ public struct MainWindowView: View {
                         sidebarButton(route: .shortcutKeys, icon: .keyboard, compact: true)
                         sidebarButton(route: .share, icon: .share, compact: true)
                         sidebarButton(route: .about, icon: .info, compact: true)
-                        sidebarButton(route: .changeLog, icon: .autoAwesome, compact: true)
+                        sidebarButton(
+                            route: .changeLog,
+                            icon: .autoAwesome,
+                            compact: true,
+                            showBadge: settingsStore.snapshot.showChangelogBadge
+                        )
 
                         SidebarActionRow(
                             title: localeStore.t("check_for_updates"),
@@ -180,9 +193,12 @@ public struct MainWindowView: View {
                             compact: true,
                             tintColor: nil
                         ) {
-                            if let url = URL(string: "https://github.com/CrossPaste/crosspaste-desktop/releases") {
-                                NSWorkspace.shared.open(url)
-                            }
+                            updateStore.checkForUpdates(
+                                settings: settingsStore.snapshot,
+                                localeStore: localeStore,
+                                notificationStore: notificationStore,
+                                userInitiated: true
+                            )
                         }
 
                         SidebarActionRow(
@@ -203,13 +219,19 @@ public struct MainWindowView: View {
         }
     }
 
-    private func sidebarButton(route: MainWindowRoute, icon: CrossPasteIcon, compact: Bool) -> some View {
+    private func sidebarButton(
+        route: MainWindowRoute,
+        icon: CrossPasteIcon,
+        compact: Bool,
+        showBadge: Bool = false
+    ) -> some View {
         SidebarActionRow(
             title: localeStore.t(route.titleKey),
             icon: icon,
             selected: router.sidebarRoot == route,
             compact: compact,
-            tintColor: nil
+            tintColor: nil,
+            showBadge: showBadge
         ) {
             onUserNavigation()
             router.navigateAndClearStack(to: route)
@@ -283,15 +305,21 @@ public struct MainWindowView: View {
 
             Spacer()
 
-            // Notification center bell button (mirrors Kotlin `MainWindow.kt`, badge ready for NotificationCenter)
+            // Notification center bell button (mirrors Kotlin `MainWindow.kt`)
+            let notificationCenterOpen = router.currentRoute == .notificationCenter
             Button {
-                // Notification Center view will be wired here in a follow-up milestone.
+                onUserNavigation()
+                router.navigate(to: .notificationCenter)
             } label: {
                 ZStack(alignment: .topTrailing) {
                     CrossPasteIconView(.notifications, size: 20)
-                        .foregroundStyle(theme.onSurface)
+                        .foregroundStyle(
+                            notificationCenterOpen
+                                ? theme.onSurfaceVariant.opacity(0.45)
+                                : theme.onSurface
+                        )
                         .frame(width: 32, height: 32)
-                    if notificationStore.hasSavedNotifications {
+                    if notificationStore.hasSavedNotifications && !notificationCenterOpen {
                         Circle()
                             .fill(theme.primary)
                             .frame(width: 7, height: 7)
@@ -300,6 +328,7 @@ public struct MainWindowView: View {
                 }
             }
             .buttonStyle(.plain)
+            .disabled(notificationCenterOpen)
             .help(localeStore.t("notification_center"))
 
             Button(action: onToggleAlwaysOnTop) {
@@ -413,10 +442,33 @@ public struct MainWindowView: View {
                 allowLocalPairingAcceptance: allowLocalPairingAcceptance
             )
         case .extension:
-            PlaceholderRouteView(
-                icon: .extension,
-                title: localeStore.t("extension"),
-                subtitle: "Extensions, CLI tool, and proxy settings will arrive in an upcoming release."
+            ExtensionHubView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                notificationStore: notificationStore,
+                router: router
+            )
+        case .ocrSettings:
+            OCRSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
+        case .cliTool:
+            CliToolView(
+                localeStore: localeStore,
+                notificationStore: notificationStore
+            )
+        case .mcpSettings:
+            McpExtensionView(localeStore: localeStore)
+        case .plugins:
+            PluginsExtensionView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
+        case .notificationCenter:
+            NotificationCenterView(
+                localeStore: localeStore,
+                notificationStore: notificationStore
             )
         case .importData:
             ImportRouteView(
@@ -434,10 +486,10 @@ public struct MainWindowView: View {
         case .share:
             ShareRouteView(localeStore: localeStore)
         case .changeLog:
-            PlaceholderRouteView(
-                icon: .autoAwesome,
-                title: localeStore.t("change_log"),
-                subtitle: "v\(settingsStore.snapshot.appVersion)"
+            ChangeLogView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                updateStore: updateStore
             )
         }
     }
@@ -473,6 +525,7 @@ private struct SidebarActionRow: View {
     let selected: Bool
     let compact: Bool
     let tintColor: Color?
+    var showBadge: Bool = false
     let action: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -500,8 +553,16 @@ private struct SidebarActionRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                CrossPasteIconView(icon, size: iconSize)
-                    .foregroundStyle(foregroundColor)
+                ZStack(alignment: .topTrailing) {
+                    CrossPasteIconView(icon, size: iconSize)
+                        .foregroundStyle(foregroundColor)
+                    if showBadge {
+                        Circle()
+                            .fill(theme.error)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 2, y: -2)
+                    }
+                }
 
                 Text(title)
                     .font(theme.font(size: fontSize, weight: selected ? .medium : .regular))

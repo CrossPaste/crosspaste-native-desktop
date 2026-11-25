@@ -8,6 +8,8 @@
 //!   subscriptions with generation-guarded out-of-order slow-query discarding.
 //! - [`AppHost::copy_paste`] and [`AppHost::paste_selected`]: clipboard write / paste commands.
 
+pub mod changelog;
+pub mod cli_tool;
 pub mod devices;
 pub mod editor;
 mod error;
@@ -16,6 +18,7 @@ mod host;
 pub mod i18n;
 mod image_size;
 mod model;
+pub mod notification_center;
 pub mod notifications;
 mod relative_time;
 pub mod rich_text;
@@ -23,7 +26,16 @@ pub mod settings;
 pub mod shortcuts;
 pub mod storage;
 pub mod theme;
+pub mod updates;
 
+pub use changelog::{
+    ChangelogEntry, is_newer_version, load_changelog_entries, parse_changelog,
+    should_show_changelog_badge,
+};
+pub use cli_tool::{
+    CliInstallResult, CliSymlinkState, CliToolStatus, DEFAULT_MACOS_LINK_PATH, ShellAvailability,
+    inspect_cli_tool, install_cli_tool, probe_shell_availability,
+};
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use devices::{
     AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,
@@ -47,6 +59,11 @@ pub use model::{
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteCardViewModel, PasteDetailViewModel,
     PasteKind, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+pub use notification_center::{
+    NOTIFICATION_CENTER_FILE_NAME, NotificationCenterListener, NotificationCenterService,
+    NotificationCenterSnapshot, NotificationCenterSubscriptionHandle, SavedNotificationRecord,
+    SavedNotificationType, SavedNotificationViewModel,
 };
 pub use notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
@@ -76,4 +93,9 @@ pub use theme::{
     AppUiColors, ArgbColor, BrandGradient, IconColorPair, IconColorSet, PasteTypeColorSet,
     PasteTypeIconColorSet, SemanticColorGroup, ThemeColorScheme, ThemePalette, resolve_is_dark,
     resolve_theme_palette, theme_palette, with_alpha,
+};
+pub use updates::{
+    RELEASES_PAGE_URL, ReleaseMetadata, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL,
+    UpdateCheckEvaluation, UpdateEndpoints, evaluate_release_metadata, is_valid_proxy_port,
+    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
 };

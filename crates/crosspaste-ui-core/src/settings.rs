@@ -8,9 +8,11 @@ use crosspaste_app::paste::source_exclusion::DesktopSourceExclusionService;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
+use crate::changelog::should_show_changelog_badge;
 use crate::error::UiError;
 use crate::i18n::I18nCatalog;
 use crate::model::{MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT};
+use crate::updates::{is_valid_proxy_port, normalize_proxy_type};
 
 /// UI theme selection mapped to Kotlin `isFollowSystemTheme` + `isDarkTheme`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +117,13 @@ pub struct SettingsSnapshot {
     pub cleanup_percentage: i32,
     pub show_tutorial: bool,
     pub last_seen_changelog_version: String,
+    pub show_changelog_badge: bool,
+    pub ocr_language: String,
+    pub use_manual_proxy: bool,
+    pub proxy_type: String,
+    pub proxy_host: String,
+    pub proxy_port: String,
+    pub show_install_cli_prompt: bool,
 }
 
 /// Partial settings update applied through [`SettingsService::update`].
@@ -161,6 +170,12 @@ pub struct SettingsPatch {
     pub cleanup_percentage: Option<i32>,
     pub show_tutorial: Option<bool>,
     pub last_seen_changelog_version: Option<String>,
+    pub ocr_language: Option<String>,
+    pub use_manual_proxy: Option<bool>,
+    pub proxy_type: Option<String>,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<String>,
+    pub show_install_cli_prompt: Option<bool>,
 }
 
 /// Callback receiving coalesced [`SettingsSnapshot`] updates.
@@ -403,6 +418,33 @@ impl SettingsService {
         if let Some(v) = patch.last_seen_changelog_version {
             updates.push(("lastSeenChangelogVersion", ConfigValue::String(v)));
         }
+        if let Some(v) = patch.ocr_language {
+            updates.push(("ocrLanguage", ConfigValue::String(v)));
+        }
+        if let Some(v) = patch.use_manual_proxy {
+            updates.push(("useManualProxy", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.proxy_type {
+            updates.push((
+                "proxyType",
+                ConfigValue::String(normalize_proxy_type(&v).to_owned()),
+            ));
+        }
+        if let Some(v) = patch.proxy_host {
+            updates.push(("proxyHost", ConfigValue::String(v.trim().to_owned())));
+        }
+        if let Some(v) = patch.proxy_port {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !is_valid_proxy_port(trimmed) {
+                return Err(UiError::InvalidInput(
+                    "proxy_port must be between 1 and 65535".into(),
+                ));
+            }
+            updates.push(("proxyPort", ConfigValue::String(trimmed.to_owned())));
+        }
+        if let Some(v) = patch.show_install_cli_prompt {
+            updates.push(("showInstallCliPrompt", ConfigValue::Bool(v)));
+        }
 
         if updates.is_empty() {
             return Ok(self.current_snapshot());
@@ -549,6 +591,16 @@ fn snapshot_from_config(
         cleanup_percentage: cfg.cleanup_percentage,
         show_tutorial: cfg.show_tutorial,
         last_seen_changelog_version: cfg.last_seen_changelog_version.clone(),
+        show_changelog_badge: should_show_changelog_badge(
+            &cfg.last_seen_changelog_version,
+            app_version,
+        ),
+        ocr_language: cfg.ocr_language.clone(),
+        use_manual_proxy: cfg.use_manual_proxy,
+        proxy_type: normalize_proxy_type(&cfg.proxy_type).to_owned(),
+        proxy_host: cfg.proxy_host.clone(),
+        proxy_port: cfg.proxy_port.clone(),
+        show_install_cli_prompt: cfg.show_install_cli_prompt,
     }
 }
 

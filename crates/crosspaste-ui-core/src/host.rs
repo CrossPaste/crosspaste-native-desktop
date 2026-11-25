@@ -11,6 +11,7 @@ use crosspaste_storage::paste::PasteSearch;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
+use crate::changelog::{ChangelogEntry, load_changelog_entries};
 use crate::devices::{
     AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
     PairingV3UiResult,
@@ -25,6 +26,10 @@ use crate::i18n::{
 use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
     PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+use crate::notification_center::{
+    NotificationCenterListener, NotificationCenterService, NotificationCenterSnapshot,
+    NotificationCenterSubscriptionHandle,
 };
 use crate::notifications::{
     NotificationListener, NotificationMessageType, NotificationService,
@@ -55,8 +60,11 @@ use crate::storage::{
 pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
+    user_dir: std::path::PathBuf,
+    first_launch: bool,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
+    notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
     devices: Arc<DevicesService>,
@@ -92,6 +100,8 @@ impl AppHost {
     fn from_service_host(service_host: ServiceHost) -> Result<Self, UiError> {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
+        let user_dir = service_host.user_dir().to_path_buf();
+        let first_launch = service_host.first_launch();
         let apply_launch_at_login = service_host.apply_launch_at_login();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
@@ -103,6 +113,11 @@ impl AppHost {
             runtime.clone(),
         ));
         let notifications = Arc::new(NotificationService::new(runtime.clone()));
+        let notification_center = Arc::new(NotificationCenterService::for_user_dir(
+            &user_dir,
+            localization.clone(),
+            runtime.clone(),
+        ));
         let settings = Arc::new(SettingsService::new(
             app.config_manager().clone(),
             app.effective_storage_root().to_path_buf(),
@@ -170,8 +185,11 @@ impl AppHost {
         Ok(Self {
             sync_status,
             app_instance_id,
+            user_dir,
+            first_launch,
             localization,
             notifications,
+            notification_center,
             settings,
             shortcuts,
             devices,
@@ -1374,6 +1392,74 @@ impl AppHost {
         // Reclaim any rows that failed mid-import and were marked deleted.
         drain_notifier.notify_one();
         result
+    }
+
+    /// Loads saved notifications from `notifications.json` (quarantining corrupt files).
+    pub fn load_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
+        self.notification_center.load()
+    }
+
+    /// Returns the latest in-memory Notification Center snapshot localized in the current locale.
+    pub fn current_saved_notifications(&self) -> NotificationCenterSnapshot {
+        self.notification_center.current_snapshot()
+    }
+
+    /// Saves a persistent notice to the Notification Center. Returns `false` if `once_key` was
+    /// already delivered previously.
+    pub fn save_notification(
+        &self,
+        title_key: String,
+        message_key: Option<String>,
+        message_type: NotificationMessageType,
+        once_key: Option<String>,
+        message_args: Vec<String>,
+    ) -> Result<bool, UiError> {
+        self.notification_center
+            .save(title_key, message_key, message_type, once_key, message_args)
+    }
+
+    /// Clears all saved notifications while retaining `deliveredOnceKeys`.
+    pub fn clear_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
+        self.notification_center.clear_all()
+    }
+
+    /// Subscribes `listener` to Notification Center updates.
+    pub fn subscribe_saved_notifications(
+        &self,
+        listener: Arc<dyn NotificationCenterListener>,
+    ) -> Result<NotificationCenterSubscriptionHandle, UiError> {
+        Ok(self.notification_center.subscribe(listener))
+    }
+
+    /// Seeds `lastSeenChangelogVersion` once when blank, matching Kotlin `MainMenuView.kt`:
+    /// fresh installs seed `currentVersion` (no badge), while upgrades from older builds seed
+    /// `"0.0.0"` so the unread changelog badge is shown.
+    pub fn seed_changelog_version_if_needed(&self) -> Result<SettingsSnapshot, UiError> {
+        let current = self.settings.current_snapshot();
+        if !current.last_seen_changelog_version.trim().is_empty() {
+            return Ok(current);
+        }
+        let seed = if self.first_launch {
+            self.settings.app_version().to_owned()
+        } else {
+            "0.0.0".to_owned()
+        };
+        self.settings.update(SettingsPatch {
+            last_seen_changelog_version: Some(seed),
+            ..Default::default()
+        })
+    }
+
+    /// Loads bundled product changelog entries localized for the active UI language.
+    pub fn load_changelog_entries(&self) -> Vec<ChangelogEntry> {
+        load_changelog_entries(&self.localization.current_locale().locale)
+    }
+
+    /// Returns the user plugins folder path (`<user_dir>/plugins`), creating it if needed.
+    pub fn plugins_directory(&self) -> Result<String, UiError> {
+        let dir = self.user_dir.join("plugins");
+        let _ = std::fs::create_dir_all(&dir);
+        Ok(dir.to_string_lossy().into_owned())
     }
 
     fn stop_presentation_services(&self) {
