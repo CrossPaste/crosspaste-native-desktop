@@ -208,7 +208,9 @@ public static class SearchWindowKeyRouter
         var key = LogicalKey(stroke.Key, state.IsRightToLeft);
         return key switch
         {
-            SearchKeyCode.Enter => stroke.HasNoModifier ? SearchWindowKeyAction.Paste : null,
+            SearchKeyCode.Enter => !stroke.IsCtrlPressed && !stroke.IsAltPressed && !stroke.IsMetaPressed
+                ? SearchWindowKeyAction.Paste
+                : null,
             SearchKeyCode.Up => stroke.HasNoModifier ? SearchWindowKeyAction.FocusSearchInput : null,
             SearchKeyCode.Left => stroke.HasNoModifier ? SearchWindowKeyAction.SelectPrev : null,
             SearchKeyCode.Right => stroke.HasNoModifier ? SearchWindowKeyAction.SelectNext : null,

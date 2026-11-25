@@ -451,6 +451,12 @@ public sealed class CoreLogicTests
             SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.SearchInput), new SearchKeyStroke(SearchKeyCode.Left, IsShiftPressed: true)));
         Assert.Null(
             SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.SearchInput), new SearchKeyStroke(SearchKeyCode.Right, IsCtrlPressed: true)));
+
+        // Shift+Enter must still trigger default paste in both SearchInput and PasteList
+        Assert.Equal(SearchWindowKeyAction.Paste,
+            SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.SearchInput), new SearchKeyStroke(SearchKeyCode.Enter, IsShiftPressed: true)));
+        Assert.Equal(SearchWindowKeyAction.Paste,
+            SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, new SearchKeyState(SearchFocusZone.PasteList), new SearchKeyStroke(SearchKeyCode.Enter, IsShiftPressed: true)));
     }
 
     [Fact]
@@ -630,6 +636,20 @@ public sealed class CoreLogicTests
         };
         var urlTarget = OpenTargetResolver.Resolve(urlCard);
         Assert.Equal(OpenTargetKind.OpenUrl, urlTarget.Kind);
+
+        var mailtoCard = MakeCard(7, 100, "mailto:support@crosspaste.com") with
+        {
+            Kind = PasteKind.Url,
+            UrlRaw = "mailto:support@crosspaste.com",
+        };
+        Assert.Equal(OpenTargetKind.OpenUrl, OpenTargetResolver.Resolve(mailtoCard).Kind);
+
+        var ftpCard = MakeCard(8, 100, "ftp://files.example.com/pub") with
+        {
+            Kind = PasteKind.Url,
+            UrlRaw = "ftp://files.example.com/pub",
+        };
+        Assert.Equal(OpenTargetKind.OpenUrl, OpenTargetResolver.Resolve(ftpCard).Kind);
 
         var badUrlCard = MakeCard(6, 100, "file:///C:/Windows/notepad.exe") with
         {

@@ -21,6 +21,14 @@ public readonly record struct ResolvedOpenTarget(OpenTargetKind Kind, string Tar
 /// </summary>
 public static class OpenTargetResolver
 {
+    private static readonly HashSet<string> AllowedUrlSchemes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        Uri.UriSchemeHttp,
+        Uri.UriSchemeHttps,
+        Uri.UriSchemeMailto,
+        Uri.UriSchemeFtp,
+    };
+
     private static readonly HashSet<string> PreviewableImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif",
@@ -47,7 +55,7 @@ public static class OpenTargetResolver
         {
             var raw = (card.UrlRaw ?? card.Preview ?? string.Empty).Trim();
             if (Uri.TryCreate(raw, UriKind.Absolute, out var uri)
-                && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
+                && AllowedUrlSchemes.Contains(uri.Scheme))
             {
                 return new ResolvedOpenTarget(OpenTargetKind.OpenUrl, uri.AbsoluteUri);
             }

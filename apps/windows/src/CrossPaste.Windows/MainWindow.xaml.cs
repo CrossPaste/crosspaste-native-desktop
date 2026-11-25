@@ -1202,6 +1202,12 @@ public sealed partial class MainWindow : Window
             IsRightToLeft: _localeStore.IsRightToLeft);
 
         var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, keyState, stroke);
+        // When the card strip ScrollViewer owns focus, handle list navigation/paste in Preview
+        // so ScrollViewer.OnKeyDown cannot swallow Left/Right/Up before RootGrid_KeyDown runs.
+        if (action is null && keyState.Zone == SearchFocusZone.PasteList)
+        {
+            action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
+        }
         if (action is SearchWindowKeyAction resolved)
         {
             HandleKeyAction(resolved);
