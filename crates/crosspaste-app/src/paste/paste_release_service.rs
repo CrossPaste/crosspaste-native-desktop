@@ -72,9 +72,10 @@ impl PasteReleaseService {
         id: i64,
         items: Vec<PasteItem>,
         target_app_instance_ids: Option<HashSet<String>>,
-    ) -> Result<(), crosspaste_storage::Error> {
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
         let Some(paste_data) = self.dao.get_loading_paste_data(id)? else {
-            return self.discard_collected_items_of_deleted_row(id, &items);
+            self.discard_collected_items_of_deleted_row(id, &items)?;
+            return Ok(None);
         };
         let coordinate = paste_data.paste_coordinate();
         let source = paste_data.source.as_deref();
@@ -84,7 +85,7 @@ impl PasteReleaseService {
         }
         if items.is_empty() {
             self.dao.mark_delete_paste_data(id)?;
-            return Ok(());
+            return Ok(None);
         }
 
         let size = items.iter().map(PasteItem::size).sum();
@@ -124,7 +125,7 @@ impl PasteReleaseService {
                     size,
                     &hash,
                 )?;
-                return Ok(());
+                return Ok(Some(kept));
             }
             self.persist_loaded(&paste_data, &first, &collection, size)?
         } else {
@@ -155,8 +156,9 @@ impl PasteReleaseService {
                 None => self.dao.mark_delete_same_hash(id, paste_type.code, &hash)?,
             };
             debug!("Released paste {id}; retired the same content in tasks {retired:?}");
+            return Ok(Some(id));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn persist_loaded(

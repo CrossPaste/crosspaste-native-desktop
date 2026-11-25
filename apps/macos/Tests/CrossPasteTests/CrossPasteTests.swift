@@ -412,6 +412,26 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         MainActor.assumeIsolated { SettingsStore.defaultSnapshot() }
     }
 
+    func shortcutKeyCatalog() -> [ShortcutKeyViewModel] {
+        CrossPasteFFI.shortcutKeyCatalog()
+    }
+
+    func currentShortcuts() throws -> ShortcutsSnapshot {
+        CrossPasteFFI.defaultShortcutsSnapshot()
+    }
+
+    func updateShortcut(action: ShortcutAction, keyCodes: [Int32]) throws -> ShortcutUpdateResult {
+        .updated(snapshot: CrossPasteFFI.defaultShortcutsSnapshot())
+    }
+
+    func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? {
+        nil
+    }
+
     func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot {
         MainActor.assumeIsolated {
             let store = SettingsStore(allowOfflineMutations: true)

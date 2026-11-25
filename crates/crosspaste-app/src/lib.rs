@@ -25,6 +25,7 @@ mod secure;
 mod secure_store;
 pub mod send_command;
 pub mod service_host;
+pub mod shortcut_keys;
 mod striped_mutex;
 pub mod sync;
 pub mod terminal_text;

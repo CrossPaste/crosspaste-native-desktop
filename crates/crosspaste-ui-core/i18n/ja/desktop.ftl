@@ -113,6 +113,7 @@ quick_preview = クイックプレビュー
 quit = 終了
 search_window_height = ウインドウの高さ
 shortcut_already_assigned = このショートカットはすでに「{ $action }」に割り当てられています
+shortcut_invalid_combination = 修飾キーと通常キーを組み合わせるか、ファンクションキー（F1–F20）を使用してください。
 shortcut_keys = ショートカット
 shortcut_reserved_for_paste = Cmd+V はシステムのペースト操作に予約されているため、他の操作には割り当てられません。
 shortcut_setting_desc = 使用するキーの組み合わせを押してください。何も押さずに「確認」をクリックすると、ショートカットをクリアします。

@@ -113,6 +113,7 @@ quick_preview = 快速預覽
 quit = 結束
 search_window_height = 視窗高度
 shortcut_already_assigned = 此快捷鍵已指派給「{ $action }」
+shortcut_invalid_combination = 請使用修飾鍵搭配一般按鍵，或使用功能鍵（F1–F20）。
 shortcut_keys = 快捷鍵
 shortcut_reserved_for_paste = Cmd+V 是系統貼上的保留快捷鍵，不能指派給其他動作。
 shortcut_setting_desc = 按下要使用的組合鍵。不按任何鍵直接點「確認」可清除目前的快捷鍵。

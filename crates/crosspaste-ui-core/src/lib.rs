@@ -20,6 +20,7 @@ pub mod notifications;
 mod relative_time;
 pub mod rich_text;
 pub mod settings;
+pub mod shortcuts;
 pub mod theme;
 
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
@@ -60,6 +61,11 @@ pub use rich_text::{
 pub use settings::{
     PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,
     SettingsSubscriptionHandle, ThemeMode,
+};
+pub use shortcuts::{
+    ShortcutAction, ShortcutBindingViewModel, ShortcutKeyViewModel, ShortcutPasteKind,
+    ShortcutUpdateResult, ShortcutsListener, ShortcutsService, ShortcutsSnapshot,
+    ShortcutsSubscriptionHandle, current_platform_key_catalog, default_shortcuts_snapshot,
 };
 pub use theme::{
     AppUiColors, ArgbColor, BrandGradient, IconColorPair, IconColorSet, PasteTypeColorSet,

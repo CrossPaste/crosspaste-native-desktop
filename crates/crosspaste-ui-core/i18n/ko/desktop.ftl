@@ -113,6 +113,7 @@ quick_preview = 빠른 미리보기
 quit = 종료
 search_window_height = 창 높이
 shortcut_already_assigned = 이 단축키는 이미 "{ $action }"에 할당되어 있습니다
+shortcut_invalid_combination = 보조 키와 일반 키를 조합하거나 기능 키(F1–F20)를 사용하세요.
 shortcut_keys = 단축키
 shortcut_reserved_for_paste = Cmd+V는 시스템 붙여넣기 동작에 예약되어 있어 다른 동작에 지정할 수 없습니다.
 shortcut_setting_desc = 사용할 키 조합을 누르세요. 아무 키도 누르지 않고 확인을 클릭하면 단축키가 해제됩니다.
