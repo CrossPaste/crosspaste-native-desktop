@@ -469,6 +469,28 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         throw CrossPasteError.HostStopped
     }
 
+    func loadSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+
+    func currentSavedNotifications() -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+
+    func saveNotification(titleKey: String, messageKey: String?, messageType: NotificationMessageType, onceKey: String?, messageArgs: [String]) throws -> Bool { false }
+
+    func clearSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 2, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+
+    func subscribeSavedNotifications(listener: NotificationCenterListener) throws -> NotificationCenterSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func loadChangelogEntries() -> [ChangelogEntry] { [] }
+    func pluginsDirectory() throws -> String { "/tmp/plugins" }
+
     func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
 
     func currentDevices() throws -> DevicesSnapshot {

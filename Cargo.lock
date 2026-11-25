@@ -672,12 +672,14 @@ dependencies = [
  "html5ever",
  "indexmap",
  "scraper",
+ "serde",
  "serde_json",
  "sys-locale",
  "tempfile",
  "tokio",
  "tracing",
  "unic-langid",
+ "uuid",
 ]
 
 [[package]]

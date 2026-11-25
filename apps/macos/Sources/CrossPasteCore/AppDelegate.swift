@@ -108,6 +108,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let devicesStore: DevicesStore
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
+    private let updateStore: UpdateCheckStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
@@ -136,6 +137,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.devicesStore = DevicesStore()
         self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
+        self.updateStore = UpdateCheckStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(
             store: store,
@@ -148,7 +150,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
             storageStore: storageStore,
-            notificationStore: notificationStore
+            notificationStore: notificationStore,
+            updateStore: updateStore
         )
         self.pastePanelController = PastePanelWindowController(
             lifecycle: lifecycle,
@@ -160,12 +163,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.localeStore.onLocaleChanged = { [weak self] _ in
             self?.refreshLocalizedMenuTitles()
             self?.store.refreshRelativeTimes()
+            self?.notificationStore.refreshSavedNotificationsLocalizationAndTimes()
         }
         self.settingsStore.onSettingsChanged = { [weak self] next in
             self?.panelController.updateConfiguredHeight(CGFloat(next.searchWindowHeight))
             self?.store.updateUIFontURI(next.font)
             self?.panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: next.font))
             self?.store.updateThemeMode(next.themeMode)
+            self?.store.updateOCRLanguageConfig(next.ocrLanguage)
             self?.panelController.updateThemeMode(next.themeMode)
             self?.mainWindowController.refreshDockPolicy()
             self?.pastePanelController.applySettings(
@@ -174,6 +179,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 themeMode: next.themeMode,
                 fontURI: next.font
             )
+        }
+        self.updateStore.onRequestShowMainWindowForUpdate = { [weak self] in
+            guard let self else { return }
+            self.panelController.hidePanel(restoreFocus: false)
+            if !self.mainWindowController.isVisible {
+                self.mainWindowController.show()
+            }
+        }
+        self.updateStore.onUserCheckUpToDate = { [weak self] message in
+            guard let self, !self.mainWindowController.isVisible else { return }
+            self.fallbackHUD.show(message: message)
         }
         self.devicesStore.onRequestShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
@@ -301,7 +317,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             catalog: shortcutsStore.keyCatalog
         )
         let currentSettings = settingsStore.snapshot
+        settingsStore.seedChangelogVersionIfNeeded()
         store.updateThemeMode(currentSettings.themeMode)
+        store.updateOCRLanguageConfig(currentSettings.ocrLanguage)
         panelController.updateThemeMode(currentSettings.themeMode)
         store.updateUIFontURI(currentSettings.font)
         panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
@@ -744,9 +762,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func openCheckForUpdates() {
-        if let url = URL(string: CrossPasteWebURLBuilder.releasesURL) {
-            NSWorkspace.shared.open(url)
-        }
+        updateStore.checkForUpdates(
+            settings: settingsStore.snapshot,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            userInitiated: true
+        )
     }
 
     @objc private func openFaq() {

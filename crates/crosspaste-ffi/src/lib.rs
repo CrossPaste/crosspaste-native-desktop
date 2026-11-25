@@ -698,6 +698,13 @@ pub struct SettingsSnapshot {
     pub cleanup_percentage: i32,
     pub show_tutorial: bool,
     pub last_seen_changelog_version: String,
+    pub show_changelog_badge: bool,
+    pub ocr_language: String,
+    pub use_manual_proxy: bool,
+    pub proxy_type: String,
+    pub proxy_host: String,
+    pub proxy_port: String,
+    pub show_install_cli_prompt: bool,
 }
 
 impl From<ui::SettingsSnapshot> for SettingsSnapshot {
@@ -751,6 +758,13 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             cleanup_percentage: s.cleanup_percentage,
             show_tutorial: s.show_tutorial,
             last_seen_changelog_version: s.last_seen_changelog_version,
+            show_changelog_badge: s.show_changelog_badge,
+            ocr_language: s.ocr_language,
+            use_manual_proxy: s.use_manual_proxy,
+            proxy_type: s.proxy_type,
+            proxy_host: s.proxy_host,
+            proxy_port: s.proxy_port,
+            show_install_cli_prompt: s.show_install_cli_prompt,
         }
     }
 }
@@ -839,6 +853,18 @@ pub struct SettingsPatch {
     pub show_tutorial: Option<bool>,
     #[uniffi(default = None)]
     pub last_seen_changelog_version: Option<String>,
+    #[uniffi(default = None)]
+    pub ocr_language: Option<String>,
+    #[uniffi(default = None)]
+    pub use_manual_proxy: Option<bool>,
+    #[uniffi(default = None)]
+    pub proxy_type: Option<String>,
+    #[uniffi(default = None)]
+    pub proxy_host: Option<String>,
+    #[uniffi(default = None)]
+    pub proxy_port: Option<String>,
+    #[uniffi(default = None)]
+    pub show_install_cli_prompt: Option<bool>,
 }
 
 impl From<SettingsPatch> for ui::SettingsPatch {
@@ -885,6 +911,12 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             cleanup_percentage: p.cleanup_percentage,
             show_tutorial: p.show_tutorial,
             last_seen_changelog_version: p.last_seen_changelog_version,
+            ocr_language: p.ocr_language,
+            use_manual_proxy: p.use_manual_proxy,
+            proxy_type: p.proxy_type,
+            proxy_host: p.proxy_host,
+            proxy_port: p.proxy_port,
+            show_install_cli_prompt: p.show_install_cli_prompt,
         }
     }
 }
@@ -1950,9 +1982,316 @@ impl AppHost {
         Ok(self.inner.import_pastes(archive_path, bridge)?.into())
     }
 
+    pub fn load_saved_notifications(&self) -> Result<NotificationCenterSnapshot, CrossPasteError> {
+        Ok(self.inner.load_saved_notifications()?.into())
+    }
+
+    pub fn current_saved_notifications(&self) -> NotificationCenterSnapshot {
+        self.inner.current_saved_notifications().into()
+    }
+
+    pub fn save_notification(
+        &self,
+        title_key: String,
+        message_key: Option<String>,
+        message_type: NotificationMessageType,
+        once_key: Option<String>,
+        message_args: Vec<String>,
+    ) -> Result<bool, CrossPasteError> {
+        Ok(self.inner.save_notification(
+            title_key,
+            message_key,
+            message_type.into(),
+            once_key,
+            message_args,
+        )?)
+    }
+
+    pub fn clear_saved_notifications(&self) -> Result<NotificationCenterSnapshot, CrossPasteError> {
+        Ok(self.inner.clear_saved_notifications()?.into())
+    }
+
+    pub fn subscribe_saved_notifications(
+        &self,
+        listener: Arc<dyn NotificationCenterListener>,
+    ) -> Result<Arc<NotificationCenterSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(NotificationCenterListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_saved_notifications(bridge)?;
+        Ok(Arc::new(NotificationCenterSubscriptionHandle {
+            inner: handle,
+        }))
+    }
+
+    pub fn seed_changelog_version_if_needed(&self) -> Result<SettingsSnapshot, CrossPasteError> {
+        Ok(self.inner.seed_changelog_version_if_needed()?.into())
+    }
+
+    pub fn load_changelog_entries(&self) -> Vec<ChangelogEntry> {
+        self.inner
+            .load_changelog_entries()
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn plugins_directory(&self) -> Result<String, CrossPasteError> {
+        Ok(self.inner.plugins_directory()?)
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown();
     }
+}
+
+// MARK: - Notification Center, Changelog, Updates & CLI Tool FFI
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SavedNotificationViewModel {
+    pub id: String,
+    pub title_key: String,
+    pub title: String,
+    pub message: Option<String>,
+    pub message_type: NotificationMessageType,
+    pub created_at_ms: i64,
+    pub relative_time: String,
+}
+
+impl From<ui::SavedNotificationViewModel> for SavedNotificationViewModel {
+    fn from(n: ui::SavedNotificationViewModel) -> Self {
+        Self {
+            id: n.id,
+            title_key: n.title_key,
+            title: n.title,
+            message: n.message,
+            message_type: n.message_type.into(),
+            created_at_ms: n.created_at_ms,
+            relative_time: n.relative_time,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NotificationCenterSnapshot {
+    pub revision: u64,
+    pub loaded: bool,
+    pub entries: Vec<SavedNotificationViewModel>,
+    pub has_saved_notifications: bool,
+}
+
+impl From<ui::NotificationCenterSnapshot> for NotificationCenterSnapshot {
+    fn from(s: ui::NotificationCenterSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            loaded: s.loaded,
+            entries: s.entries.into_iter().map(Into::into).collect(),
+            has_saved_notifications: s.has_saved_notifications,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait NotificationCenterListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: NotificationCenterSnapshot);
+}
+
+struct NotificationCenterListenerBridge {
+    foreign: Arc<dyn NotificationCenterListener>,
+}
+
+impl ui::NotificationCenterListener for NotificationCenterListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::NotificationCenterSnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct NotificationCenterSubscriptionHandle {
+    inner: ui::NotificationCenterSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl NotificationCenterSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ChangelogEntry {
+    pub version: String,
+    pub date: String,
+    pub body: Vec<String>,
+}
+
+impl From<ui::ChangelogEntry> for ChangelogEntry {
+    fn from(e: ui::ChangelogEntry) -> Self {
+        Self {
+            version: e.version,
+            date: e.date,
+            body: e.body,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UpdateEndpoints {
+    pub metadata_properties_url: String,
+    pub version_api_url: String,
+    pub releases_url: String,
+}
+
+impl From<ui::UpdateEndpoints> for UpdateEndpoints {
+    fn from(e: ui::UpdateEndpoints) -> Self {
+        Self {
+            metadata_properties_url: e.metadata_properties_url,
+            version_api_url: e.version_api_url,
+            releases_url: e.releases_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct UpdateCheckEvaluation {
+    pub has_update: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub latest_tag: String,
+    pub release_url: String,
+}
+
+impl From<ui::UpdateCheckEvaluation> for UpdateCheckEvaluation {
+    fn from(e: ui::UpdateCheckEvaluation) -> Self {
+        Self {
+            has_update: e.has_update,
+            current_version: e.current_version,
+            latest_version: e.latest_version,
+            latest_tag: e.latest_tag,
+            release_url: e.release_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CliSymlinkState {
+    Probing,
+    BinaryMissing,
+    ExternallyManaged,
+    Translocated,
+    Installed,
+    NotInstalled,
+    NeedsRepair,
+    Conflict,
+}
+
+impl From<ui::CliSymlinkState> for CliSymlinkState {
+    fn from(s: ui::CliSymlinkState) -> Self {
+        match s {
+            ui::CliSymlinkState::Probing => Self::Probing,
+            ui::CliSymlinkState::BinaryMissing => Self::BinaryMissing,
+            ui::CliSymlinkState::ExternallyManaged => Self::ExternallyManaged,
+            ui::CliSymlinkState::Translocated => Self::Translocated,
+            ui::CliSymlinkState::Installed => Self::Installed,
+            ui::CliSymlinkState::NotInstalled => Self::NotInstalled,
+            ui::CliSymlinkState::NeedsRepair => Self::NeedsRepair,
+            ui::CliSymlinkState::Conflict => Self::Conflict,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum CliInstallResult {
+    Success,
+    Cancelled,
+    Failure,
+}
+
+impl From<ui::CliInstallResult> for CliInstallResult {
+    fn from(r: ui::CliInstallResult) -> Self {
+        match r {
+            ui::CliInstallResult::Success => Self::Success,
+            ui::CliInstallResult::Cancelled => Self::Cancelled,
+            ui::CliInstallResult::Failure => Self::Failure,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ShellAvailability {
+    pub shell: String,
+    pub resolved_path: Option<String>,
+    pub available: bool,
+}
+
+impl From<ui::ShellAvailability> for ShellAvailability {
+    fn from(s: ui::ShellAvailability) -> Self {
+        Self {
+            shell: s.shell,
+            resolved_path: s.resolved_path,
+            available: s.available,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CliToolStatus {
+    pub state: CliSymlinkState,
+    pub command_name: String,
+    pub binary_path: Option<String>,
+    pub link_path: String,
+    pub shells: Vec<ShellAvailability>,
+}
+
+impl From<ui::CliToolStatus> for CliToolStatus {
+    fn from(s: ui::CliToolStatus) -> Self {
+        Self {
+            state: s.state.into(),
+            command_name: s.command_name,
+            binary_path: s.binary_path,
+            link_path: s.link_path,
+            shells: s.shells.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn load_changelog_entries_for_locale(locale: String) -> Vec<ChangelogEntry> {
+    ui::load_changelog_entries(&locale)
+        .into_iter()
+        .map(Into::into)
+        .collect()
+}
+
+#[uniffi::export]
+pub fn update_endpoints() -> UpdateEndpoints {
+    ui::UpdateEndpoints::default().into()
+}
+
+#[uniffi::export]
+pub fn evaluate_update_metadata_properties(
+    current_version: String,
+    body: String,
+) -> Option<UpdateCheckEvaluation> {
+    ui::parse_metadata_properties(&body)
+        .map(|meta| ui::evaluate_release_metadata(&current_version, &meta).into())
+}
+
+#[uniffi::export]
+pub fn evaluate_update_version_json(
+    current_version: String,
+    body: String,
+) -> Option<UpdateCheckEvaluation> {
+    ui::parse_desktop_version_json(&body)
+        .map(|meta| ui::evaluate_release_metadata(&current_version, &meta).into())
+}
+
+#[uniffi::export]
+pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
+    ui::inspect_cli_tool(probe_shells).into()
+}
+
+#[uniffi::export]
+pub fn install_cli_tool() -> CliInstallResult {
+    ui::install_cli_tool().into()
 }
 
 // MARK: - Storage Management, Migration, Export & Import

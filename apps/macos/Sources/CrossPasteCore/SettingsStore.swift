@@ -118,7 +118,14 @@ public final class SettingsStore: ObservableObject {
             maxStorageMib: 2048,
             cleanupPercentage: 20,
             showTutorial: true,
-            lastSeenChangelogVersion: ""
+            lastSeenChangelogVersion: "",
+            showChangelogBadge: false,
+            ocrLanguage: "",
+            useManualProxy: false,
+            proxyType: "HTTP",
+            proxyHost: "127.0.0.1",
+            proxyPort: "7890",
+            showInstallCliPrompt: true
         )
     }
 
@@ -184,6 +191,17 @@ public final class SettingsStore: ObservableObject {
 
     public func resolveSourceIconPath(for source: String) -> String? {
         (try? host?.resolveSourceIconPath(source: source)) ?? nil
+    }
+
+    public func seedChangelogVersionIfNeeded() {
+        guard let host else { return }
+        if let updated = try? host.seedChangelogVersionIfNeeded() {
+            applySnapshot(updated, enforceMonotonicRevision: true)
+        }
+    }
+
+    public func pluginsDirectory() -> String? {
+        try? host?.pluginsDirectory()
     }
 
     public func addSourceExclusion(_ source: String) {
@@ -313,7 +331,25 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.maxStorageMib { next.maxStorageMib = v }
         if let v = patch.cleanupPercentage { next.cleanupPercentage = v }
         if let v = patch.showTutorial { next.showTutorial = v }
-        if let v = patch.lastSeenChangelogVersion { next.lastSeenChangelogVersion = v }
+        if let v = patch.lastSeenChangelogVersion {
+            next.lastSeenChangelogVersion = v
+            next.showChangelogBadge = !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && v != next.appVersion
+        }
+        if let v = patch.ocrLanguage { next.ocrLanguage = v }
+        if let v = patch.useManualProxy { next.useManualProxy = v }
+        if let v = patch.proxyType {
+            next.proxyType = v.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "SOCKS"
+                ? "SOCKS"
+                : "HTTP"
+        }
+        if let v = patch.proxyHost {
+            next.proxyHost = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let v = patch.proxyPort {
+            next.proxyPort = v.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let v = patch.showInstallCliPrompt { next.showInstallCliPrompt = v }
         applySnapshot(next)
     }
 }

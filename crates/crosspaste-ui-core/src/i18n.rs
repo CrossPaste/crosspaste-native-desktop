@@ -251,6 +251,32 @@ impl I18nCatalog {
         format!("[{key}]")
     }
 
+    /// Formats `key` in `locale` using ordered positional arguments (for Kotlin-persisted
+    /// notifications whose `messageArgs` are stored as an ordered array).
+    pub fn translate_positional(
+        &self,
+        locale: &str,
+        key: &str,
+        positional_args: &[String],
+    ) -> String {
+        if positional_args.is_empty() {
+            return self.translate(locale, key, &[]);
+        }
+        let canonical = resolve_supported_locale(locale).unwrap_or(DEFAULT_LOCALE);
+        if let Some(bundle) = self.bundles.get(canonical)
+            && let Some(text) = format_positional_in_bundle(bundle, key, positional_args)
+        {
+            return text;
+        }
+        if canonical != DEFAULT_LOCALE
+            && let Some(en_bundle) = self.bundles.get(DEFAULT_LOCALE)
+            && let Some(text) = format_positional_in_bundle(en_bundle, key, positional_args)
+        {
+            return text;
+        }
+        format!("[{key}]")
+    }
+
     /// Formats a relative-time timestamp in `locale` using Kotlin `DateUtils.getRelativeTime`
     /// thresholds and the Fluent catalog's `just_now` / `relative_*_ago` messages.
     pub fn format_relative_time(
@@ -300,6 +326,65 @@ impl I18nCatalog {
             (_, None) => self.translate(locale, "relative_now", &[]),
         };
         RelativeTime { value, unit, label }
+    }
+}
+
+fn format_positional_in_bundle(
+    bundle: &FluentBundle<FluentResource>,
+    key: &str,
+    positional_args: &[String],
+) -> Option<String> {
+    let message = bundle.get_message(key)?;
+    let pattern = message.value()?;
+    let mut var_names: Vec<&str> = Vec::new();
+    for element in &pattern.elements {
+        if let fluent_syntax::ast::PatternElement::Placeable { expression } = element {
+            collect_variable_names(expression, &mut var_names);
+        }
+    }
+    let mut fluent_args = FluentArgs::with_capacity(positional_args.len());
+    for (idx, value) in positional_args.iter().enumerate() {
+        if let Some(name) = var_names.get(idx) {
+            fluent_args.set(*name, FluentValue::from(value.as_str()));
+        }
+    }
+    let mut errors = Vec::new();
+    let formatted = bundle.format_pattern(pattern, Some(&fluent_args), &mut errors);
+    if !errors.is_empty() {
+        tracing::warn!(key, ?errors, "Fluent positional formatting errors");
+    }
+    Some(formatted.into_owned())
+}
+
+fn collect_variable_names<'a>(
+    expr: &'a fluent_syntax::ast::Expression<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    use fluent_syntax::ast::{Expression, InlineExpression};
+    match expr {
+        Expression::Select { selector, variants } => {
+            if let InlineExpression::VariableReference { id } = selector
+                && !out.contains(&id.name)
+            {
+                out.push(id.name);
+            }
+            for variant in variants {
+                for el in &variant.value.elements {
+                    if let fluent_syntax::ast::PatternElement::Placeable { expression } = el {
+                        collect_variable_names(expression, out);
+                    }
+                }
+            }
+        }
+        Expression::Inline(InlineExpression::VariableReference { id }) => {
+            if !out.contains(&id.name) {
+                out.push(id.name);
+            }
+        }
+        Expression::Inline(InlineExpression::Placeable { expression }) => {
+            collect_variable_names(expression, out);
+        }
+        _ => {}
     }
 }
 
