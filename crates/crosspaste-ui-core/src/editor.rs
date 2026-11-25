@@ -1,0 +1,468 @@
+//! Guarded paste content editing, ported 1:1 from Kotlin `PasteContentEditor.kt`.
+//!
+//! Content edits keep every stored clipboard flavor consistent:
+//! - The appear item is rebuilt with the new content while preserving `identifiers` and `extraInfo`
+//!   (such as user-edited title and HTML background color).
+//! - Plain-text companions in `paste_collection` are re-derived via [`reader::get_text`] (and
+//!   dropped when the new content has no plain-text representation).
+//! - Other text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped rather than left stale.
+//! - Non-text companions (`Files`, `Images`) are preserved.
+//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content`) keyed by
+//!   `(paste_id, original_content_hash)` and the full stored snapshot, surfacing concurrent edits
+//!   or deletions as [`PasteEditOutcome::Conflict`].
+
+use crosspaste_core::paste::{
+    PasteCollection, PasteData, PasteItem, create, reader, search_content::create_search_content,
+};
+use crosspaste_storage::paste::SqlPasteDao;
+
+use crate::error::UiError;
+use crate::model::PasteKind;
+use crate::rich_text::{RichTextDocument, parse_html_to_rich_text, rich_text_to_html};
+
+/// Outcome of a guarded paste content edit, matching Kotlin `PasteContentEditor.EditOutcome`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PasteEditOutcome {
+    /// Content was saved atomically and all companion flavors + search text were updated.
+    Updated,
+    /// The row changed concurrently, was deleted, or is not in `LOADED` state.
+    Conflict,
+    /// The paste's type has no editable representation supported by this command.
+    NotEditable,
+    /// The edited content is invalid for this paste type.
+    InvalidContent { reason: String },
+}
+
+/// Snapshot loaded when opening the Bubble Editor for a `Text` or `Html` paste.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteEditSession {
+    pub paste_id: i64,
+    pub kind: PasteKind,
+    /// Original row content hash passed back to the save command for optimistic concurrency.
+    pub original_content_hash: String,
+    /// Populated when `kind == PasteKind::Text`.
+    pub text: Option<String>,
+    /// Populated when `kind == PasteKind::Html`.
+    pub rich_document: Option<RichTextDocument>,
+    /// Stored HTML background color ARGB (`0xAARRGGBB`), or `None` when transparent/unset.
+    pub html_background_argb: Option<i32>,
+}
+
+/// Loads a `LOADED` text or HTML paste into a [`PasteEditSession`] for the Bubble Editor.
+pub fn load_paste_for_edit(
+    paste_dao: &SqlPasteDao,
+    paste_id: i64,
+) -> Result<PasteEditSession, UiError> {
+    let paste = paste_dao
+        .get_loaded_paste_data(paste_id)?
+        .ok_or(UiError::PasteNotFound { paste_id })?;
+    let Some(appear) = paste.paste_appear_item.as_ref() else {
+        return Err(UiError::InvalidInput(format!(
+            "paste {paste_id} has no editable content"
+        )));
+    };
+
+    match appear {
+        PasteItem::Text(text_item) => Ok(PasteEditSession {
+            paste_id: paste.id,
+            kind: PasteKind::Text,
+            original_content_hash: paste.hash,
+            text: Some(text_item.text.clone()),
+            rich_document: None,
+            html_background_argb: None,
+        }),
+        PasteItem::Html(html_item) => {
+            let bg = html_item.background_color();
+            Ok(PasteEditSession {
+                paste_id: paste.id,
+                kind: PasteKind::Html,
+                original_content_hash: paste.hash,
+                text: None,
+                rich_document: Some(parse_html_to_rich_text(&html_item.html)),
+                html_background_argb: (bg != 0).then_some(bg),
+            })
+        }
+        _ => Err(UiError::InvalidInput(format!(
+            "paste {paste_id} is not editable in the bubble editor"
+        ))),
+    }
+}
+
+/// Saves edited plain-text content for a `Text` paste using optimistic concurrency.
+pub fn update_paste_text_content(
+    paste_dao: &SqlPasteDao,
+    paste_id: i64,
+    new_text: String,
+    original_content_hash: &str,
+) -> Result<PasteEditOutcome, UiError> {
+    if new_text.is_empty() {
+        return Ok(PasteEditOutcome::InvalidContent {
+            reason: "text content cannot be empty".into(),
+        });
+    }
+    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+        return Ok(PasteEditOutcome::Conflict);
+    };
+    if paste.hash != original_content_hash {
+        return Ok(PasteEditOutcome::Conflict);
+    }
+    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+    let PasteItem::Text(text_item) = main_item else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+
+    let new_main = PasteItem::Text(create::text(
+        text_item.identifiers.clone(),
+        new_text,
+        text_item.extra_info.clone(),
+    ));
+    apply_edit(
+        paste_dao,
+        &paste,
+        main_item,
+        new_main,
+        original_content_hash,
+    )
+}
+
+/// Saves edited rich-text content for an `Html` paste by serializing `document` to clean HTML,
+/// rebuilding derived plain-text companions + FTS search text, and committing with CAS.
+pub fn update_paste_rich_text_content(
+    paste_dao: &SqlPasteDao,
+    paste_id: i64,
+    document: &RichTextDocument,
+    original_content_hash: &str,
+) -> Result<PasteEditOutcome, UiError> {
+    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+        return Ok(PasteEditOutcome::Conflict);
+    };
+    if paste.hash != original_content_hash {
+        return Ok(PasteEditOutcome::Conflict);
+    }
+    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+    let PasteItem::Html(html_item) = main_item else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+
+    let new_html = rich_text_to_html(document);
+    let new_main = PasteItem::Html(create::html(
+        html_item.identifiers.clone(),
+        new_html,
+        html_item.extra_info.clone(),
+    ));
+    apply_edit(
+        paste_dao,
+        &paste,
+        main_item,
+        new_main,
+        original_content_hash,
+    )
+}
+
+fn apply_edit(
+    paste_dao: &SqlPasteDao,
+    paste: &PasteData,
+    main_item: &PasteItem,
+    new_main: PasteItem,
+    original_content_hash: &str,
+) -> Result<PasteEditOutcome, UiError> {
+    let old_companions = &paste.paste_collection.paste_items;
+    let derived_text = reader::get_text(&new_main);
+
+    let new_companions: Vec<PasteItem> = old_companions
+        .iter()
+        .filter_map(|item| match item {
+            // Re-derive the plain-text companion so pasting into plain-text targets never pastes
+            // stale text. Drop it if the rich content has no plain-text representation.
+            PasteItem::Text(text_item) => (!derived_text.is_empty()).then(|| {
+                PasteItem::Text(create::text(
+                    text_item.identifiers.clone(),
+                    derived_text.clone(),
+                    text_item.extra_info.clone(),
+                ))
+            }),
+            // Drop underivable text-like flavors rather than leaving stale copies.
+            PasteItem::Html(_) | PasteItem::Rtf(_) | PasteItem::Url(_) | PasteItem::Color(_) => {
+                None
+            }
+            // Keep non-text companions untouched.
+            PasteItem::Files(_) | PasteItem::Images(_) => Some(item.clone()),
+        })
+        .collect();
+
+    let old_companions_size: i64 = old_companions.iter().map(PasteItem::size).sum();
+    let new_companions_size: i64 = new_companions.iter().map(PasteItem::size).sum();
+    let added_size =
+        (new_main.size() - main_item.size()) + (new_companions_size - old_companions_size);
+
+    let mut search_parts: Vec<String> = Vec::new();
+    if let Some(title) = new_main.user_edit_name() {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            search_parts.push(trimmed.to_owned());
+        }
+    }
+    if let Some(body) = reader::get_search_content(&new_main) {
+        search_parts.push(body);
+    }
+    let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
+    let search_content = create_search_content(paste.source.as_deref(), search_refs);
+
+    let applied = paste_dao.update_paste_content(
+        paste,
+        &new_main,
+        &PasteCollection {
+            paste_items: new_companions,
+        },
+        &search_content,
+        added_size,
+        original_content_hash,
+    )?;
+
+    if applied {
+        Ok(PasteEditOutcome::Updated)
+    } else {
+        Ok(PasteEditOutcome::Conflict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crosspaste_core::app_info::AppInfo;
+    use crosspaste_core::paste::{PasteData, PasteType, paste_state, properties};
+    use crosspaste_storage::database::Database;
+    use crosspaste_storage::path::UserDataPathProvider;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::rich_text::{RichTextParagraph, RichTextRun, RichTextStyle};
+
+    struct TestDb {
+        _dir: tempfile::TempDir,
+        dao: SqlPasteDao,
+    }
+
+    fn fixture() -> TestDb {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(&dir.path().join("crosspaste.db")).unwrap());
+        let paths = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "dev".into(),
+            user_name: "tester".into(),
+            pairing_version: Some(3),
+        };
+        let dao = SqlPasteDao::new(app_info, db, paths);
+        TestDb { _dir: dir, dao }
+    }
+
+    fn insert_paste(
+        dao: &SqlPasteDao,
+        appear: PasteItem,
+        companions: Vec<PasteItem>,
+        paste_type: PasteType,
+    ) -> PasteData {
+        let size = appear.size() + companions.iter().map(PasteItem::size).sum::<i64>();
+        let hash = appear.hash().to_owned();
+        let id = dao
+            .create_paste_data(
+                &PasteData {
+                    id: 0,
+                    app_instance_id: "test-instance".into(),
+                    paste_appear_item: Some(appear),
+                    paste_collection: PasteCollection {
+                        paste_items: companions,
+                    },
+                    paste_search_content: None,
+                    paste_type: paste_type.code,
+                    size,
+                    hash,
+                    source: Some("Notes".into()),
+                    create_time: 1_700_000_000_000,
+                    remote: false,
+                    favorite: false,
+                    paste_state: paste_state::LOADED,
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+        dao.get_no_delete_paste_data(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn html_edit_rederives_plain_text_companion_drops_stale_flavors_and_keeps_metadata() {
+        let f = fixture();
+        let extra = json!({
+            properties::BACKGROUND: 0xFF11_2233_u32 as i32,
+            properties::NAME: "My Snippet",
+        })
+        .as_object()
+        .cloned();
+        let html = PasteItem::Html(create::html(
+            vec!["text/html".into()],
+            "<p>old words</p>".into(),
+            extra,
+        ));
+        let paste = insert_paste(
+            &f.dao,
+            html,
+            vec![
+                PasteItem::Text(create::text(
+                    vec!["Unicode String".into()],
+                    "old words".into(),
+                    None,
+                )),
+                PasteItem::Url(create::url(
+                    vec!["application/x-java-url".into()],
+                    "https://old.example.com",
+                    None,
+                )),
+                PasteItem::Rtf(create::rtf(
+                    vec!["text/rtf".into()],
+                    r"{\rtf1 old}".into(),
+                    None,
+                )),
+            ],
+            PasteType::HTML,
+        );
+
+        let session = load_paste_for_edit(&f.dao, paste.id).unwrap();
+        assert_eq!(session.kind, PasteKind::Html);
+        assert_eq!(session.original_content_hash, paste.hash);
+        assert_eq!(session.html_background_argb, Some(0xFF11_2233_u32 as i32));
+
+        let edited = RichTextDocument {
+            paragraphs: vec![RichTextParagraph::new(vec![RichTextRun::new(
+                "new words",
+                RichTextStyle {
+                    bold: true,
+                    ..Default::default()
+                },
+            )])],
+        };
+        let outcome = update_paste_rich_text_content(
+            &f.dao,
+            paste.id,
+            &edited,
+            &session.original_content_hash,
+        )
+        .unwrap();
+        assert_eq!(outcome, PasteEditOutcome::Updated);
+
+        let stored = f.dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        let Some(PasteItem::Html(stored_html)) = stored.paste_appear_item.as_ref() else {
+            panic!("expected HtmlPasteItem");
+        };
+        assert_eq!(stored_html.html, "<p><b>new words</b></p>");
+        assert_eq!(stored_html.background_color(), 0xFF11_2233_u32 as i32);
+        assert_eq!(
+            stored
+                .paste_appear_item
+                .as_ref()
+                .and_then(PasteItem::user_edit_name),
+            Some("My Snippet".to_owned())
+        );
+
+        let companions = &stored.paste_collection.paste_items;
+        assert_eq!(companions.len(), 1);
+        match &companions[0] {
+            PasteItem::Text(t) => assert_eq!(t.text, "new words"),
+            other => panic!("expected re-derived TextPasteItem, got {other:?}"),
+        }
+
+        // Verify FTS search index updated to match the edited words and kept custom title.
+        let found = f
+            .dao
+            .search_paste_data_page(
+                &crosspaste_storage::paste::PasteSearch {
+                    search_terms: vec!["new".into()],
+                    local: None,
+                    paste_type_list: vec![],
+                    include_unknown_paste_type: false,
+                    sort: true,
+                    tag: None,
+                    limit: 50,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].id, paste.id);
+    }
+
+    #[test]
+    fn text_edit_rejects_stale_hash_and_preserves_row() {
+        let f = fixture();
+        let paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "first".into(),
+                None,
+            )),
+            vec![],
+            PasteType::TEXT,
+        );
+
+        let first_edit =
+            update_paste_text_content(&f.dao, paste.id, "second".into(), &paste.hash).unwrap();
+        assert_eq!(first_edit, PasteEditOutcome::Updated);
+
+        let stale_edit =
+            update_paste_text_content(&f.dao, paste.id, "third".into(), &paste.hash).unwrap();
+        assert_eq!(stale_edit, PasteEditOutcome::Conflict);
+
+        let stored = f.dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        let Some(PasteItem::Text(t)) = stored.paste_appear_item.as_ref() else {
+            panic!("expected TextPasteItem");
+        };
+        assert_eq!(t.text, "second");
+    }
+
+    #[test]
+    fn closing_without_saving_leaves_row_untouched() {
+        let f = fixture();
+        let original_html = "<p style=\"text-indent: 2em;\">untouched</p>";
+        let paste = insert_paste(
+            &f.dao,
+            PasteItem::Html(create::html(
+                vec!["text/html".into()],
+                original_html.into(),
+                None,
+            )),
+            vec![],
+            PasteType::HTML,
+        );
+
+        let _session = load_paste_for_edit(&f.dao, paste.id).unwrap();
+        let stored = f.dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        assert_eq!(stored.hash, paste.hash);
+        let Some(PasteItem::Html(h)) = stored.paste_appear_item.as_ref() else {
+            panic!("expected HtmlPasteItem");
+        };
+        assert_eq!(h.html, original_html);
+    }
+
+    #[test]
+    fn text_edit_rejects_empty_text() {
+        let f = fixture();
+        let paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(vec![], "hello".into(), None)),
+            vec![],
+            PasteType::TEXT,
+        );
+
+        let outcome =
+            update_paste_text_content(&f.dao, paste.id, String::new(), &paste.hash).unwrap();
+        assert!(matches!(outcome, PasteEditOutcome::InvalidContent { .. }));
+    }
+}

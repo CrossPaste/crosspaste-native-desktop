@@ -9,6 +9,7 @@
 //! - [`AppHost::copy_paste`] and [`AppHost::paste_selected`]: clipboard write / paste commands.
 
 pub mod devices;
+pub mod editor;
 mod error;
 mod history;
 mod host;
@@ -17,6 +18,7 @@ mod image_size;
 mod model;
 pub mod notifications;
 mod relative_time;
+pub mod rich_text;
 pub mod settings;
 pub mod theme;
 
@@ -29,6 +31,7 @@ pub use devices::{
     PairingV3UiResult, StickyDeviceGroups, filter_nearby_devices, is_valid_ipv4, is_valid_port,
     parse_blacklist,
 };
+pub use editor::{PasteEditOutcome, PasteEditSession};
 pub use error::UiError;
 pub use history::{HistoryListener, SubscriptionHandle};
 pub use host::AppHost;
@@ -49,6 +52,10 @@ pub use notifications::{
 };
 pub use relative_time::{
     RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,
+};
+pub use rich_text::{
+    RichTextDocument, RichTextParagraph, RichTextRun, RichTextStyle, parse_html_to_rich_text,
+    rich_text_to_html, rich_text_to_plain_text,
 };
 pub use settings::{
     PastePanelButtonSize, SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot,

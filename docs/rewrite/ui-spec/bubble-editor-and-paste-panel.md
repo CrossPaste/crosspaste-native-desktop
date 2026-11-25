@@ -65,6 +65,8 @@ Secondary floating windows and system tray integration in Kotlin Desktop.
 
 ## Parity Checklist
 
-- [ ] **macOS**: Bubble Editor (`NSTextView` + `RichTextDocument`), Floating Paste Panel & Button, full Tray menu parity, Notification toasts
+- [x] **Shared (`crosspaste-ui-core` / `crosspaste-ffi`)**: WebView-free `RichTextDocument` HTML converter (`parse_html_to_rich_text` / `rich_text_to_html` / `normalize_rich_text_document`) and CAS-guarded `PasteContentEditor` commands (`load_paste_for_edit` / `update_paste_text_content` / `update_paste_rich_text_content`)
+- [x] **macOS**: Bubble Editor (`480×360` + `24×12` bottom tail, modal barrier & attention flash, native `NSTextView` plain-text and `RichTextDocument` HTML editors, floating toolbar + Save FAB, Search Window notification toasts)
+- [ ] **macOS**: Floating Paste Panel & Button, full Tray menu parity
 - [ ] **Windows**: Bubble Editor (`RichEditBox` + `RichTextDocument`), Floating Paste Panel & Button, full Tray menu parity, Notification toasts
 - [ ] **Linux**: Bubble Editor (`GtkTextView` + `RichTextDocument`), Floating Paste Panel & Button, full Tray menu parity, Notification toasts

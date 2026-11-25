@@ -129,10 +129,12 @@ public final class NotificationStore: ObservableObject {
 /// Lightweight overlay rendering live `NotificationStore` toasts (mirrors Kotlin `NotificationHost.kt`).
 public struct NotificationToastOverlay: View {
     @ObservedObject public var notificationStore: NotificationStore
+    public let topPadding: CGFloat
     @Environment(\.crossPasteTheme) private var theme
 
-    public init(notificationStore: NotificationStore) {
+    public init(notificationStore: NotificationStore, topPadding: CGFloat = 36) {
         self.notificationStore = notificationStore
+        self.topPadding = topPadding
     }
 
     public var body: some View {
@@ -142,9 +144,9 @@ public struct NotificationToastOverlay: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
-        // Offset below the 28pt macOS fullSizeContentView titlebar drag strip so clicks on toast
-        // controls (especially the top-trailing close button) are never intercepted by AppKit.
-        .padding(.top, 36)
+        // Default 36pt offsets below the 28pt macOS fullSizeContentView titlebar drag strip;
+        // borderless overlays like Search Window pass a smaller top inset.
+        .padding(.top, topPadding)
         .padding(.horizontal, CrossPasteUISize.medium)
         .frame(maxWidth: 380)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

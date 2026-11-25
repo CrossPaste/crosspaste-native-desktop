@@ -13,6 +13,8 @@ crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
 crosspaste-storage = { path = "../crosspaste-storage" }
 fluent-bundle = { workspace = true }
+html5ever = { workspace = true }
+scraper = { workspace = true }
 serde_json = { workspace = true }
 sys-locale = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
