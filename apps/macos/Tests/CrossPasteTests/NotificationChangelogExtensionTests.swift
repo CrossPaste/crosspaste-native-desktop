@@ -109,6 +109,15 @@ final class NotificationChangelogExtensionTests: XCTestCase {
 
         let vision = OCRLanguageCatalog.visionRecognitionLanguages(for: "chi_sim+eng+jpn")
         XCTAssertEqual(vision, ["zh-Hans", "en-US", "ja-JP"])
+
+        // Apple Vision does not support Persian (fa-IR): migrated `fas` configs must be flagged
+        // as unavailable and filtered out so Vision falls back to automatic detection when empty.
+        let persianOnly = OCRLanguageCatalog.visionRecognitionLanguages(for: "fas")
+        XCTAssertTrue(persianOnly.isEmpty)
+        let mixedWithPersian = OCRLanguageCatalog.visionRecognitionLanguages(for: "fas+eng+chi_sim")
+        XCTAssertEqual(mixedWithPersian, ["en-US", "zh-Hans"])
+        let unsupported = OCRLanguageCatalog.unsupportedLoadedOptions(for: "fas+eng")
+        XCTAssertEqual(unsupported.map(\.id), ["fas"])
     }
 
     // MARK: - NotificationStore Saved Notifications State

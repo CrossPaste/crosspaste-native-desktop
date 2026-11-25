@@ -1,6 +1,7 @@
 import AppKit
 import CrossPasteFFI
 import SwiftUI
+import Vision
 
 // MARK: - OCR Language Catalog (Kotlin `DesktopOCRModule` <-> macOS Apple Vision)
 
@@ -51,6 +52,26 @@ public enum OCRLanguageCatalog {
         codes.filter { !$0.isEmpty }.joined(separator: "+")
     }
 
+    private static let cachedSupportedVisionCodes: Set<String> = {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        return Set((try? request.supportedRecognitionLanguages()) ?? [])
+    }()
+
+    /// Returns the BCP-47 language codes supported by macOS Apple Vision's accurate text recognizer.
+    public static func supportedVisionLanguages() -> Set<String> {
+        cachedSupportedVisionCodes
+    }
+
+    /// Returns whether `option` is supported by the active Apple Vision recognizer.
+    public static func isSupported(
+        _ option: OCRLanguageOption,
+        supportedVisionCodes: Set<String>? = nil
+    ) -> Bool {
+        let supported = supportedVisionCodes ?? cachedSupportedVisionCodes
+        return supported.contains { $0.caseInsensitiveCompare(option.visionCode) == .orderedSame }
+    }
+
     /// Resolves loaded `OCRLanguageOption` entries in user-configured priority order.
     public static func loadedOptions(for raw: String) -> [OCRLanguageOption] {
         splitConfig(raw).compactMap { code in
@@ -58,9 +79,24 @@ public enum OCRLanguageCatalog {
         }
     }
 
-    /// Maps Kotlin `ocrLanguage` config to Apple Vision `VNRecognizeTextRequest.recognitionLanguages`.
-    public static func visionRecognitionLanguages(for raw: String) -> [String] {
-        loadedOptions(for: raw).map(\.visionCode)
+    /// Returns any loaded options (e.g. migrated from Kotlin Tesseract config) not supported by Vision.
+    public static func unsupportedLoadedOptions(
+        for raw: String,
+        supportedVisionCodes: Set<String>? = nil
+    ) -> [OCRLanguageOption] {
+        loadedOptions(for: raw).filter { !isSupported($0, supportedVisionCodes: supportedVisionCodes) }
+    }
+
+    /// Maps Kotlin `ocrLanguage` config to Apple Vision `VNRecognizeTextRequest.recognitionLanguages`,
+    /// omitting languages not supported by Vision so callers cleanly fall back to auto-detection
+    /// when no supported preferred languages remain.
+    public static func visionRecognitionLanguages(
+        for raw: String,
+        supportedVisionCodes: Set<String>? = nil
+    ) -> [String] {
+        loadedOptions(for: raw)
+            .filter { isSupported($0, supportedVisionCodes: supportedVisionCodes) }
+            .map(\.visionCode)
     }
 }
 
@@ -384,8 +420,25 @@ public struct OCRSettingsView: View {
         self.settingsStore = settingsStore
     }
 
+    private var supportedVisionCodes: Set<String> {
+        OCRLanguageCatalog.supportedVisionLanguages()
+    }
+
     private var loadedLanguages: [OCRLanguageOption] {
         OCRLanguageCatalog.loadedOptions(for: settingsStore.snapshot.ocrLanguage)
+    }
+
+    private var unsupportedLoadedLanguages: [OCRLanguageOption] {
+        OCRLanguageCatalog.unsupportedLoadedOptions(
+            for: settingsStore.snapshot.ocrLanguage,
+            supportedVisionCodes: supportedVisionCodes
+        )
+    }
+
+    private var hasAnySupportedLoadedLanguage: Bool {
+        loadedLanguages.contains {
+            OCRLanguageCatalog.isSupported($0, supportedVisionCodes: supportedVisionCodes)
+        }
     }
 
     private var notLoadedLanguages: [OCRLanguageOption] {
@@ -396,7 +449,15 @@ public struct OCRSettingsView: View {
     public var body: some View {
         MainWindowScrollView {
             VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
-                if loadedLanguages.isEmpty {
+                if !unsupportedLoadedLanguages.isEmpty {
+                    let names = unsupportedLoadedLanguages.map(\.displayName).joined(separator: ", ")
+                    infoBanner(
+                        title: "\(names): \(localeStore.t("unavailable"))",
+                        isWarning: true
+                    )
+                }
+
+                if !hasAnySupportedLoadedLanguage {
                     infoBanner(
                         title: localeStore.t("ocr_no_language_loaded"),
                         isWarning: true
@@ -406,7 +467,9 @@ public struct OCRSettingsView: View {
                         title: localeStore.t("ocr_language_module_order_notice"),
                         isWarning: false
                     )
+                }
 
+                if !loadedLanguages.isEmpty {
                     SettingSectionHeader(
                         title: localeStore.t("language_module_loaded"),
                         topPadding: CrossPasteUISize.medium
@@ -417,7 +480,15 @@ public struct OCRSettingsView: View {
                             if index > 0 {
                                 SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                             }
-                            loadedLanguageRow(index: index, lang: lang, total: loadedLanguages.count)
+                            loadedLanguageRow(
+                                index: index,
+                                lang: lang,
+                                total: loadedLanguages.count,
+                                supported: OCRLanguageCatalog.isSupported(
+                                    lang,
+                                    supportedVisionCodes: supportedVisionCodes
+                                )
+                            )
                         }
                     }
                 }
@@ -433,7 +504,13 @@ public struct OCRSettingsView: View {
                             if index > 0 {
                                 SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                             }
-                            availableLanguageRow(lang)
+                            availableLanguageRow(
+                                lang,
+                                supported: OCRLanguageCatalog.isSupported(
+                                    lang,
+                                    supportedVisionCodes: supportedVisionCodes
+                                )
+                            )
                         }
                     }
                 }
@@ -443,7 +520,12 @@ public struct OCRSettingsView: View {
         }
     }
 
-    private func loadedLanguageRow(index: Int, lang: OCRLanguageOption, total: Int) -> some View {
+    private func loadedLanguageRow(
+        index: Int,
+        lang: OCRLanguageOption,
+        total: Int,
+        supported: Bool
+    ) -> some View {
         HStack(spacing: CrossPasteUISize.small2X) {
             Text("\(index + 1)")
                 .font(theme.font(size: 13, weight: .medium))
@@ -452,7 +534,19 @@ public struct OCRSettingsView: View {
 
             Text(lang.displayName)
                 .font(theme.font(size: 14, weight: .medium))
-                .foregroundStyle(theme.onSurface)
+                .foregroundStyle(supported ? theme.onSurface : theme.onSurfaceVariant)
+
+            if !supported {
+                Text(localeStore.t("unavailable"))
+                    .font(theme.font(size: 11, weight: .medium))
+                    .foregroundStyle(theme.warningColor)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.warningContainer)
+                    )
+            }
 
             Spacer(minLength: CrossPasteUISize.tiny)
 
@@ -493,20 +587,26 @@ public struct OCRSettingsView: View {
         .frame(minHeight: 48)
     }
 
-    private func availableLanguageRow(_ lang: OCRLanguageOption) -> some View {
+    private func availableLanguageRow(_ lang: OCRLanguageOption, supported: Bool) -> some View {
         HStack(spacing: CrossPasteUISize.small2X) {
             Text(lang.displayName)
                 .font(theme.font(size: 14, weight: .medium))
-                .foregroundStyle(theme.onSurface)
+                .foregroundStyle(supported ? theme.onSurface : theme.onSurfaceVariant.opacity(0.6))
 
             Spacer(minLength: CrossPasteUISize.tiny)
 
-            ocrActionPill(
-                title: localeStore.t("load"),
-                background: theme.primaryContainer,
-                foreground: theme.onPrimaryContainer
-            ) {
-                addLanguage(lang.id)
+            if supported {
+                ocrActionPill(
+                    title: localeStore.t("load"),
+                    background: theme.primaryContainer,
+                    foreground: theme.onPrimaryContainer
+                ) {
+                    addLanguage(lang.id)
+                }
+            } else {
+                Text(localeStore.t("unavailable"))
+                    .font(theme.font(size: 12, weight: .regular))
+                    .foregroundStyle(theme.onSurfaceVariant.opacity(0.7))
             }
         }
         .padding(.horizontal, CrossPasteUISize.medium)

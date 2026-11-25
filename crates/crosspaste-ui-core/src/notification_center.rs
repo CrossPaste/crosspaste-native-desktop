@@ -22,10 +22,57 @@ use uuid::Uuid;
 
 use crate::error::UiError;
 use crate::i18n::{I18nCatalog, LocalizationService};
-use crate::notifications::NotificationMessageType;
+use crate::notifications::{
+    DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
+};
 
 pub const NOTIFICATION_CENTER_FILE_NAME: &str = "notifications.json";
 const MAX_ENTRIES: usize = 100;
+
+/// Kotlin `UniversalClipboardHint` localization & deduplication keys.
+pub const UNIVERSAL_CLIPBOARD_HINT_TITLE_KEY: &str = "universal_clipboard_hint_title";
+pub const UNIVERSAL_CLIPBOARD_HINT_MESSAGE_KEY: &str = "universal_clipboard_hint_message";
+pub const UNIVERSAL_CLIPBOARD_HINT_ONCE_KEY: &str = "universal_clipboard_hint";
+
+/// Handles a macOS Universal Clipboard event matching Kotlin `UniversalClipboardHint`:
+/// when at least one paired Apple device exists, persists the one-time notice in the
+/// Notification Center and emits a localized toast if this is the first delivery.
+pub fn handle_universal_clipboard_hint(
+    notification_center: &NotificationCenterService,
+    notifications: &NotificationService,
+    localization: &LocalizationService,
+    has_apple_peer: bool,
+) -> bool {
+    if !has_apple_peer {
+        return false;
+    }
+    let saved = match notification_center.save(
+        UNIVERSAL_CLIPBOARD_HINT_TITLE_KEY,
+        Some(UNIVERSAL_CLIPBOARD_HINT_MESSAGE_KEY.to_owned()),
+        NotificationMessageType::Info,
+        Some(UNIVERSAL_CLIPBOARD_HINT_ONCE_KEY.to_owned()),
+        Vec::new(),
+    ) {
+        Ok(saved) => saved,
+        Err(err) => {
+            tracing::warn!(%err, "Failed to persist Universal Clipboard hint");
+            return false;
+        }
+    };
+    if !saved {
+        return false;
+    }
+
+    let title = localization.translate(UNIVERSAL_CLIPBOARD_HINT_TITLE_KEY, &[]);
+    let message = localization.translate(UNIVERSAL_CLIPBOARD_HINT_MESSAGE_KEY, &[]);
+    notifications.send(
+        title,
+        Some(message),
+        NotificationMessageType::Info,
+        Some(DEFAULT_NOTIFICATION_DURATION_MS),
+    );
+    true
+}
 
 /// Kotlin-compatible `MessageType` serialization (`Error`, `Info`, `Success`, `Warning`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

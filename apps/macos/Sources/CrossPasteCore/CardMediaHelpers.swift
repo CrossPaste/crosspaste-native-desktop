@@ -195,7 +195,6 @@ public enum ImageOCRService {
         ocrLanguageConfig: String = "",
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
-        let preferredLanguages = OCRLanguageCatalog.visionRecognitionLanguages(for: ocrLanguageConfig)
         DispatchQueue.global(qos: .userInitiated).async {
             let url = URL(fileURLWithPath: path)
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -214,6 +213,11 @@ public enum ImageOCRService {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
+            let supportedCodes = Set((try? request.supportedRecognitionLanguages()) ?? [])
+            let preferredLanguages = OCRLanguageCatalog.visionRecognitionLanguages(
+                for: ocrLanguageConfig,
+                supportedVisionCodes: supportedCodes
+            )
             if preferredLanguages.isEmpty {
                 request.automaticallyDetectsLanguage = true
             } else {

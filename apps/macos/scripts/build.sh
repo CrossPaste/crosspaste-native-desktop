@@ -12,6 +12,15 @@ fi
 
 "${SCRIPT_DIR}/gen-bindings.sh" "${PROFILE}"
 
+REPO_ROOT="$(cd "${MACOS_DIR}/../.." && pwd)"
+echo "==> Building Rust CLI binary (${PROFILE})..."
+if [[ "${PROFILE}" == "release" ]]; then
+    (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste --release)
+else
+    (cd "${REPO_ROOT}" && cargo build -p crosspaste-app --bin crosspaste)
+fi
+CLI_BIN_PATH="${REPO_ROOT}/target/${PROFILE}/crosspaste"
+
 echo "==> Building SwiftPM package (${PROFILE})..."
 (cd "${MACOS_DIR}" && swift build -c "${PROFILE}")
 
@@ -19,8 +28,10 @@ BIN_PATH="$(cd "${MACOS_DIR}" && swift build -c "${PROFILE}" --show-bin-path)/Cr
 APP_BUNDLE="${MACOS_DIR}/.build/${PROFILE}/CrossPaste.app"
 
 rm -rf "${APP_BUNDLE}"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources/bin"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/CrossPaste"
+cp "${CLI_BIN_PATH}" "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
+chmod +x "${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 cp "${MACOS_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac.png" "${APP_BUNDLE}/Contents/Resources/crosspaste_mac.png"
 cp "${MACOS_DIR}/../../assets/icons/app/crosspaste_mac_tray.png" "${APP_BUNDLE}/Contents/Resources/crosspaste_mac_tray.png"
@@ -81,17 +92,20 @@ resolve_codesign_identity() {
 }
 
 SIGN_IDENTITY="$(resolve_codesign_identity)"
+CLI_BUNDLE_BIN="${APP_BUNDLE}/Contents/Resources/bin/crosspaste-cli"
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
     echo "==> Ad-hoc signing app bundle (Keychain/Accessibility may re-prompt after rebuilds; install an Apple Development cert or set CROSSPASTE_CODESIGN_IDENTITY for persistent trust)..."
+    codesign --force --sign - "${CLI_BUNDLE_BIN}" >/dev/null 2>&1 || true
     codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
 else
     echo "==> Signing app bundle with identity ${SIGN_IDENTITY}..."
-    if ! codesign --force --timestamp=none --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"; then
+    if ! (codesign --force --timestamp=none --sign "${SIGN_IDENTITY}" "${CLI_BUNDLE_BIN}" && codesign --force --timestamp=none --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"); then
         if [[ -n "${CROSSPASTE_CODESIGN_IDENTITY:-}" ]]; then
             echo "error: failed to sign with CROSSPASTE_CODESIGN_IDENTITY=${SIGN_IDENTITY}" >&2
             exit 1
         fi
         echo "warning: signing with ${SIGN_IDENTITY} failed; falling back to ad-hoc signing" >&2
+        codesign --force --sign - "${CLI_BUNDLE_BIN}" >/dev/null 2>&1 || true
         codesign --force --sign - "${APP_BUNDLE}" >/dev/null 2>&1 || true
     fi
 fi

@@ -9,16 +9,20 @@
 //!   output marker so user shell banners never confuse resolution.
 
 use std::fs;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MACOS_LINK_PATH: &str = "/usr/local/bin/crosspaste";
 pub const UNIX_COMMAND_NAME: &str = "crosspaste";
 pub const WINDOWS_COMMAND_NAME: &str = "crosspaste-cli";
 const RESOLVED_MARKER: &str = "__CROSSPASTE_RESOLVED__";
+#[cfg(unix)]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(unix)]
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
 /// Installation state matching Kotlin `CliSymlinkState`.
@@ -95,6 +99,40 @@ pub fn resolve_default_cli_binary() -> Option<PathBuf> {
     resolve_cli_binary_from_exe(current_exe.as_deref())
 }
 
+/// Returns `true` when `a` and `b` refer to the exact same underlying file on disk.
+///
+/// On case-insensitive macOS APFS/HFS+ volumes, `Contents/MacOS/crosspaste` and
+/// `Contents/MacOS/CrossPaste` compare unequal as path strings while sharing the same
+/// `(dev, ino)` — comparing file identity prevents treating the GUI binary as the CLI.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    false
+}
+
+fn is_usable_cli_candidate(candidate: &Path, current_exe: Option<&Path>) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    if let Some(exe) = current_exe
+        && is_same_file(candidate, exe)
+    {
+        return false;
+    }
+    true
+}
+
 fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
     let cli_names: &[&str] = if cfg!(windows) {
         &["crosspaste-cli.exe", "crosspaste.exe"]
@@ -104,18 +142,18 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
 
     if let Some(exe) = current_exe {
         if let Some(macos_dir) = exe.parent() {
-            // Packaged macOS bundle: Contents/Resources/bin/crosspaste-cli or Contents/MacOS/crosspaste
+            // Packaged macOS bundle: Contents/Resources/bin/crosspaste-cli (matches Kotlin layout)
             if let Some(contents_dir) = macos_dir.parent() {
                 for name in cli_names {
                     let bundled = contents_dir.join("Resources").join("bin").join(name);
-                    if bundled.is_file() {
+                    if is_usable_cli_candidate(&bundled, Some(exe)) {
                         return Some(bundled);
                     }
                 }
             }
             for name in cli_names {
                 let sibling = macos_dir.join(name);
-                if sibling.is_file() && sibling != exe {
+                if is_usable_cli_candidate(&sibling, Some(exe)) {
                     return Some(sibling);
                 }
             }
@@ -128,7 +166,7 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
             for profile in ["debug", "release"] {
                 for name in cli_names {
                     let candidate = dir.join("target").join(profile).join(name);
-                    if candidate.is_file() {
+                    if is_usable_cli_candidate(&candidate, Some(exe)) {
                         return Some(candidate);
                     }
                 }
@@ -142,7 +180,7 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
         for profile in ["debug", "release"] {
             for name in cli_names {
                 let candidate = cwd.join("target").join(profile).join(name);
-                if candidate.is_file() {
+                if is_usable_cli_candidate(&candidate, current_exe) {
                     return Some(candidate);
                 }
             }
@@ -538,6 +576,36 @@ mod tests {
         assert_eq!(
             compute_macos_symlink_state(Some(&bin), &link),
             CliSymlinkState::Translocated
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cli_binary_excludes_same_inode_gui_and_prefers_bundled_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents = dir.path().join("CrossPaste.app").join("Contents");
+        let macos_dir = contents.join("MacOS");
+        let res_bin_dir = contents.join("Resources").join("bin");
+        fs::create_dir_all(&macos_dir).unwrap();
+
+        let gui_exe = macos_dir.join("CrossPaste");
+        fs::write(&gui_exe, b"gui-binary").unwrap();
+        // On case-insensitive volumes `crosspaste` already points to `CrossPaste`; on
+        // case-sensitive volumes a hardlink reproduces the identical-inode hazard.
+        let lower_sibling = macos_dir.join("crosspaste");
+        if !lower_sibling.exists() {
+            fs::hard_link(&gui_exe, &lower_sibling).unwrap();
+        }
+        assert!(is_same_file(&gui_exe, &lower_sibling));
+        assert!(!is_usable_cli_candidate(&lower_sibling, Some(&gui_exe)));
+
+        // Once the bundled CLI exists at Contents/Resources/bin/crosspaste-cli, it is chosen.
+        fs::create_dir_all(&res_bin_dir).unwrap();
+        let bundled_cli = res_bin_dir.join("crosspaste-cli");
+        fs::write(&bundled_cli, b"cli-binary").unwrap();
+        assert_eq!(
+            resolve_cli_binary_from_exe(Some(&gui_exe)).as_deref(),
+            Some(bundled_cli.as_path())
         );
     }
 }
