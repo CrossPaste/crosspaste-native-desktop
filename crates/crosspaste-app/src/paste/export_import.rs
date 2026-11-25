@@ -292,6 +292,11 @@ fn export_single_paste<W: Write + io::Seek>(
     Ok(1)
 }
 
+/// Files at or above this uncompressed size (4 GiB minus a 16 MiB deflate-expansion margin) use
+/// ZIP64 headers (`large_file(true)`) so entries near or exceeding the 4 GiB ZIP32 limit never
+/// abort the entire export archive.
+const ZIP64_LARGE_FILE_THRESHOLD: u64 = u32::MAX as u64 - 16 * 1024 * 1024;
+
 fn add_path_to_zip<W: Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     entry_name: &str,
@@ -310,6 +315,22 @@ fn add_dir_entries_to_zip<W: Write + io::Seek>(
     root: &Path,
     current: &Path,
 ) -> io::Result<()> {
+    let dir_entry = if current == root {
+        format!("{}/", entry_prefix.trim_end_matches('/'))
+    } else {
+        let rel = current
+            .strip_prefix(root)
+            .map_err(io::Error::other)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        format!("{}/{}/", entry_prefix.trim_end_matches('/'), rel)
+    };
+    zip.add_directory(
+        dir_entry,
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+    )
+    .map_err(io::Error::other)?;
+
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let child = entry.path();
@@ -333,10 +354,14 @@ fn add_file_to_zip<W: Write + io::Seek>(
     entry_name: &str,
     file_path: &Path,
 ) -> io::Result<()> {
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let file = File::open(file_path)?;
+    let file_len = file.metadata()?.len();
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(file_len >= ZIP64_LARGE_FILE_THRESHOLD);
     zip.start_file(entry_name, options)
         .map_err(io::Error::other)?;
-    let mut reader = BufReader::new(File::open(file_path)?);
+    let mut reader = BufReader::new(file);
     io::copy(&mut reader, zip)?;
     Ok(())
 }
@@ -929,6 +954,154 @@ mod tests {
                 .resolve(AppFileType::File)
                 .join("remote-app")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn export_and_import_preserves_empty_directory_and_empty_subdirectory() {
+        let src = Fixture::new();
+        let dst = Fixture::new();
+
+        let empty_dir = src
+            .provider
+            .resolve(AppFileType::File)
+            .join("local-app/2026-01-01/1/empty_dir");
+        let mixed_dir = src
+            .provider
+            .resolve(AppFileType::File)
+            .join("local-app/2026-01-01/1/mixed_dir");
+        fs::create_dir_all(&empty_dir).unwrap();
+        fs::create_dir_all(mixed_dir.join("nested_empty")).unwrap();
+        fs::write(mixed_dir.join("note.txt"), b"hello").unwrap();
+
+        let paste = PasteData {
+            app_instance_id: "local-app".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                None,
+                vec![
+                    "local-app/2026-01-01/1/empty_dir".into(),
+                    "local-app/2026-01-01/1/mixed_dir".into(),
+                ],
+                IndexMap::from([
+                    (
+                        "empty_dir".into(),
+                        FileInfoTree::Dir {
+                            size: 0,
+                            hash: "h-empty".into(),
+                            tree: IndexMap::new(),
+                        },
+                    ),
+                    (
+                        "mixed_dir".into(),
+                        FileInfoTree::Dir {
+                            size: 5,
+                            hash: "h-mixed".into(),
+                            tree: IndexMap::from([
+                                (
+                                    "nested_empty".into(),
+                                    FileInfoTree::Dir {
+                                        size: 0,
+                                        hash: "h-nested".into(),
+                                        tree: IndexMap::new(),
+                                    },
+                                ),
+                                (
+                                    "note.txt".into(),
+                                    FileInfoTree::File {
+                                        size: 5,
+                                        hash: "h-note".into(),
+                                    },
+                                ),
+                            ]),
+                        },
+                    ),
+                ]),
+                None,
+            ))),
+            size: 5,
+            hash: "h-empty-dirs".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        src.dao
+            .create_paste_data(&paste, Some(paste_state::LOADED))
+            .unwrap();
+
+        let export_dir = src.dir.path().join("out");
+        fs::create_dir_all(&export_dir).unwrap();
+        let export_outcome = export_pastes(
+            &src.dao,
+            &PasteExportRequest {
+                types: vec![PasteType::FILE.code],
+                only_tagged: false,
+                max_file_size_bytes: None,
+                export_dir: export_dir.clone(),
+            },
+            |_| {},
+        );
+        let PasteExportOutcome::Success {
+            file_name,
+            exported_count,
+        } = export_outcome
+        else {
+            panic!("expected Success, got {export_outcome:?}");
+        };
+        assert_eq!(exported_count, 1);
+
+        let import_outcome = import_pastes(&dst.dao, &export_dir.join(&file_name), |_| {});
+        assert_eq!(
+            import_outcome,
+            PasteImportOutcome::Completed {
+                success_count: 1,
+                total_count: 1,
+            }
+        );
+
+        let imported = dst.dao.get_paste_data_list(10).unwrap();
+        assert_eq!(imported.len(), 1);
+        let paths = get_file_paths(
+            imported[0].paste_appear_item.as_ref().unwrap(),
+            &dst.provider,
+        );
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].is_dir(), "empty top-level dir must be restored");
+        assert!(paths[1].is_dir(), "mixed dir must be restored");
+        assert!(
+            paths[1].join("nested_empty").is_dir(),
+            "empty subdirectory must be restored"
+        );
+        assert_eq!(fs::read(paths[1].join("note.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn add_file_to_zip_enables_zip64_for_4gib_sparse_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_file = dir.path().join("big.bin");
+        let normal_file = dir.path().join("small.txt");
+        {
+            let f = File::create(&big_file).unwrap();
+            f.set_len(4 * 1024 * 1024 * 1024).unwrap();
+        }
+        fs::write(&normal_file, b"hello").unwrap();
+
+        let archive_path = dir.path().join("zip64.data");
+        {
+            let mut zip = ZipWriter::new(BufWriter::new(File::create(&archive_path).unwrap()));
+            add_file_to_zip(&mut zip, "small.txt", &normal_file).unwrap();
+            add_file_to_zip(&mut zip, "big.bin", &big_file).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive =
+            ZipArchive::new(BufReader::new(File::open(&archive_path).unwrap())).unwrap();
+        assert_eq!(archive.len(), 2);
+        assert_eq!(archive.by_name("small.txt").unwrap().size(), 5);
+        assert_eq!(
+            archive.by_name("big.bin").unwrap().size(),
+            4 * 1024 * 1024 * 1024
         );
     }
 }

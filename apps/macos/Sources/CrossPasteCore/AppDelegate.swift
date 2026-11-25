@@ -197,6 +197,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.storageStore.onRequestRelaunchAfterMigration = { [weak self] in
             self?.relaunchApplicationAfterMigration()
         }
+        self.storageStore.onRecoverAfterMigrationFailure = { [weak self] errorMessage in
+            self?.recoverFromMigrationFailure(errorMessage: errorMessage)
+        }
         self.pastePanelController.onShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
             self?.mainWindowController.show()
@@ -258,34 +261,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func handleStartupState(_ state: HostLifecycleState) {
         switch state {
         case let .running(syncStatus, _):
-            if let host = lifecycle.activeHost {
-                localeStore.attach(host: host)
-                settingsStore.attach(host: host)
-                shortcutsStore.attach(host: host)
-                notificationStore.attach(host: host)
-                devicesStore.attach(host: host)
-                storageStore.attach(
-                    host: host,
-                    defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
-                )
-            }
-            hotKeyManager?.apply(
-                snapshot: shortcutsStore.snapshot,
-                catalog: shortcutsStore.keyCatalog
-            )
-            let currentSettings = settingsStore.snapshot
-            store.updateThemeMode(currentSettings.themeMode)
-            panelController.updateThemeMode(currentSettings.themeMode)
-            store.updateUIFontURI(currentSettings.font)
-            panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
-            store.updateSyncStatus(syncStatus)
-            pastePanelController.applySettings(
-                showButton: currentSettings.showPastePanelButton,
-                buttonSize: currentSettings.pastePanelButtonSize,
-                themeMode: currentSettings.themeMode,
-                fontURI: currentSettings.font
-            )
-            refreshLocalizedMenuTitles()
+            attachStoresToActiveHost(syncStatus: syncStatus)
             if !launchOptions.startMinimized {
                 panelController.showPanel()
             }
@@ -305,6 +281,63 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         case .idle, .starting, .stopped:
             break
+        }
+    }
+
+    private func attachStoresToActiveHost(syncStatus: SyncStatus) {
+        if let host = lifecycle.activeHost {
+            localeStore.attach(host: host)
+            settingsStore.attach(host: host)
+            shortcutsStore.attach(host: host)
+            notificationStore.attach(host: host)
+            devicesStore.attach(host: host)
+            storageStore.attach(
+                host: host,
+                defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
+            )
+        }
+        hotKeyManager?.apply(
+            snapshot: shortcutsStore.snapshot,
+            catalog: shortcutsStore.keyCatalog
+        )
+        let currentSettings = settingsStore.snapshot
+        store.updateThemeMode(currentSettings.themeMode)
+        panelController.updateThemeMode(currentSettings.themeMode)
+        store.updateUIFontURI(currentSettings.font)
+        panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
+        store.updateSyncStatus(syncStatus)
+        pastePanelController.applySettings(
+            showButton: currentSettings.showPastePanelButton,
+            buttonSize: currentSettings.pastePanelButtonSize,
+            themeMode: currentSettings.themeMode,
+            fontURI: currentSettings.font
+        )
+        refreshLocalizedMenuTitles()
+    }
+
+    private func recoverFromMigrationFailure(errorMessage: String) {
+        panelController.hidePanel(restoreFocus: false)
+        notificationStore.detach()
+        storageStore.detach()
+        devicesStore.detach()
+        shortcutsStore.detach()
+        settingsStore.detach()
+        localeStore.detach()
+
+        lifecycle.restart { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case let .running(syncStatus, _):
+                self.attachStoresToActiveHost(syncStatus: syncStatus)
+                self.storageStore.refreshStatistics()
+                self.notificationStore.pushLocal(
+                    title: errorMessage,
+                    messageType: .error,
+                    durationMs: nil
+                )
+            default:
+                self.handleStartupState(state)
+            }
         }
     }
 

@@ -74,6 +74,10 @@ public final class StorageStore: ObservableObject {
     private var hasSyncedDefaultExportLimit = false
 
     public var onRequestRelaunchAfterMigration: (() -> Void)?
+    /// Invoked when storage migration failed *after* shutting down the underlying `AppHost`
+    /// (leaving the origin store untouched and `app.lock` released), so the app delegate can
+    /// restart a live `AppHost` and re-attach all stores before showing the failure toast.
+    public var onRecoverAfterMigrationFailure: ((String) -> Void)?
 
     public init() {}
 
@@ -208,7 +212,7 @@ public final class StorageStore: ObservableObject {
             do {
                 if let errorKey = try host.checkStorageMigrationPath(path: selectedPath) {
                     notificationStore.pushLocal(
-                        title: localeStore.t(errorKey),
+                        title: Self.translateOrRaw(errorKey, localeStore: localeStore),
                         messageType: .error,
                         durationMs: nil
                     )
@@ -251,6 +255,12 @@ public final class StorageStore: ObservableObject {
 
         Task.detached(priority: .userInitiated) {
             let result = Result { try host.migrateStorageAndShutdown(targetPath: targetPath) }
+            let hostStoppedAfterFailure: Bool = {
+                if case .failure = result {
+                    return !host.isRunning()
+                }
+                return false
+            }()
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.migrationProgressTask?.cancel()
@@ -272,16 +282,19 @@ public final class StorageStore: ObservableObject {
                     self.pendingMigrationPath = nil
                     let message: String
                     if case let CrossPasteError.InvalidInput(key) = error {
-                        let translated = localeStore.t(key)
-                        message = translated == key ? key : translated
+                        message = Self.translateOrRaw(key, localeStore: localeStore)
                     } else {
                         message = Self.describeError(error)
                     }
-                    notificationStore.pushLocal(
-                        title: message,
-                        messageType: .error,
-                        durationMs: nil
-                    )
+                    if hostStoppedAfterFailure, let recover = self.onRecoverAfterMigrationFailure {
+                        recover(message)
+                    } else {
+                        notificationStore.pushLocal(
+                            title: message,
+                            messageType: .error,
+                            durationMs: nil
+                        )
+                    }
                 }
             }
         }
@@ -413,6 +426,14 @@ public final class StorageStore: ObservableObject {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
         return CrossPasteFFI.formatStorageBytes(bytes: bytes)
+    }
+
+    private static func translateOrRaw(_ keyOrMessage: String, localeStore: LocaleStore) -> String {
+        let translated = localeStore.t(keyOrMessage)
+        if translated == keyOrMessage || translated == "[\(keyOrMessage)]" {
+            return keyOrMessage
+        }
+        return translated
     }
 
     private static func describeError(_ error: Error) -> String {

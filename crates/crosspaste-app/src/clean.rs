@@ -9,7 +9,6 @@ use std::time::Duration;
 use crosspaste_core::paste::PasteType;
 use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SqlPasteDao;
-use crosspaste_storage::paste::files::clear_paste_data;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_type};
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -171,12 +170,10 @@ pub fn run_paste_cleanup(
             let pct = i64::from(config.cleanup_percentage.clamp(1, 100));
             let clean_size = untagged_size.saturating_mul(pct) / 100;
             if clean_size > 0
-                && let Some(cutoff_time) =
-                    paste_dao.find_clean_time_by_cumulative_size(clean_size)?
+                && let Some(boundary) =
+                    paste_dao.find_clean_boundary_by_cumulative_size(clean_size)?
             {
-                queued += paste_dao
-                    .mark_delete_by_clean_time(cutoff_time, None)?
-                    .len();
+                queued += paste_dao.mark_delete_up_to_boundary(boundary)?.len();
             }
         }
     }
@@ -210,8 +207,7 @@ pub fn drain_delete_paste_tasks(
             let _ = task_dao.executing_task(task.task_id);
             if let Some(paste_id) = task.paste_data_id {
                 match paste_dao.get_delete_paste_data(paste_id) {
-                    Ok(Some(paste)) => {
-                        clear_paste_data(&paste, paste_dao.user_data_path_provider());
+                    Ok(Some(_)) => {
                         if let Err(err) = paste_dao.delete_paste_data(paste_id) {
                             warn!(task_id = task.task_id, paste_id, %err, "Failed to delete paste row during cleanup");
                             let _ = task_dao.failure_task(task.task_id, false, None);
@@ -633,5 +629,125 @@ mod tests {
         run_task_cleanup(&f.task_dao, now_epoch_millis()).unwrap();
         let kept = f.task_dao.get_task(recent_fail).unwrap().unwrap();
         assert_eq!(kept.status, task_status::FAILURE);
+    }
+
+    #[test]
+    fn threshold_cleanup_deletes_single_oldest_row_exceeding_target_size() {
+        let now = 1_700_000_000_000i64;
+        let mb = 1024 * 1024;
+        let f = Fixture::new(AppConfig {
+            enable_expiration_cleanup: false,
+            enable_threshold_cleanup: true,
+            max_storage: 256, // 256 MiB
+            cleanup_percentage: 20,
+            ..AppConfig::default()
+        });
+        // A single 300 MiB untagged row exceeds max_storage (256 MiB) and alone exceeds the
+        // 20% target clean_size (60 MiB). Threshold cleanup must include this boundary row.
+        let huge = f.insert_item(PasteType::FILE, 300 * mb, now - 10_000);
+
+        let queued = run_paste_cleanup(&f.paste_dao, &f.config_manager, now).unwrap();
+        assert_eq!(queued, 1);
+        assert!(
+            f.paste_dao
+                .get_no_delete_paste_data(huge)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn drain_preserves_managed_files_referenced_by_tagged_paste_and_reclaims_when_last_ref_deleted()
+    {
+        let now = 1_700_000_000_000i64;
+        let f = Fixture::new(AppConfig::default());
+
+        // Row 1 (untagged) owns managed file `files/local/2026-01-01/1/doc.bin`.
+        let owner_id = f.insert_item(PasteType::FILE, 1024, now - 5_000);
+        let owner_dir = f
+            .provider
+            .resolve(AppFileType::File)
+            .join(format!("local/2026-01-01/{owner_id}"));
+        let managed_file = owner_dir.join("doc.bin");
+        fs::create_dir_all(&owner_dir).unwrap();
+        fs::write(&managed_file, b"important-file").unwrap();
+
+        // Update owner row's relative path to match its assigned id.
+        let mut owner = f
+            .paste_dao
+            .get_no_delete_paste_data(owner_id)
+            .unwrap()
+            .unwrap();
+        owner.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![format!("local/2026-01-01/{owner_id}/doc.bin")],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&owner).unwrap();
+
+        // Row 2 (tagged) references Row 1's managed file via absolute `basePath`, matching
+        // `DesktopFilesTypePlugin` when re-copying a file from CrossPaste's managed storage.
+        let ref_paste = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(owner_dir.to_string_lossy().into_owned()),
+                vec!["doc.bin".into()],
+                IndexMap::new(),
+                None,
+            ))),
+            size: 1024,
+            hash: "h-ref-tagged".into(),
+            create_time: now - 1_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let tagged_ref_id = f
+            .paste_dao
+            .create_paste_data(&ref_paste, Some(paste_state::LOADED))
+            .unwrap();
+        let tag_id = f.tag_dao.create_paste_tag("keep", 0x00FF00).unwrap();
+        f.tag_dao
+            .switch_pin_paste_tag(tagged_ref_id, tag_id)
+            .unwrap();
+
+        // Clearing untagged pastes removes Row 1, but MUST keep `doc.bin` on disk for tagged Row 2.
+        let queued = f.paste_dao.mark_all_delete_except_tagged().unwrap();
+        assert_eq!(queued.len(), 1);
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 1);
+        assert!(
+            f.paste_dao
+                .get_delete_paste_data(owner_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            f.paste_dao
+                .get_no_delete_paste_data(tagged_ref_id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            managed_file.exists(),
+            "managed file still referenced by tagged paste must NOT be deleted"
+        );
+
+        // Once the last referencing row (Row 2) is deleted, the orphaned managed file and empty
+        // owner directory must be reclaimed.
+        f.paste_dao.mark_delete_paste_data(tagged_ref_id).unwrap();
+        let reclaimed_ref = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed_ref, 1);
+        assert!(
+            !managed_file.exists(),
+            "orphaned managed file must be reclaimed after last reference is deleted"
+        );
+        assert!(
+            !owner_dir.exists(),
+            "empty owner directory must be removed once orphaned file is reclaimed"
+        );
     }
 }

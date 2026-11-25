@@ -90,6 +90,43 @@ final class StorageAndTransferTests: XCTestCase {
     }
 
     @MainActor
+    func testStorageMigrationFailureDistinguishesPreShutdownAndPostShutdownRecovery() async throws {
+        // 1. Pre-shutdown error: host stays running -> no recovery callback, direct error toast.
+        let preShutdownProbe = StorageProbeHost()
+        preShutdownProbe.migrationError = CrossPasteError.InvalidInput(message: "directory_not_empty")
+        preShutdownProbe.stopsHostOnMigrationFailure = false
+
+        let store = StorageStore()
+        let localeStore = LocaleStore()
+        let notificationStore = NotificationStore()
+        store.attach(host: preShutdownProbe)
+
+        var recoveredMessages: [String] = []
+        store.onRecoverAfterMigrationFailure = { msg in
+            recoveredMessages.append(msg)
+        }
+        store.pendingMigrationPath = "/tmp/non-empty"
+        store.confirmMigration(localeStore: localeStore, notificationStore: notificationStore)
+
+        try await waitUntil { !store.isMigrating && store.pendingMigrationPath == nil }
+        XCTAssertTrue(recoveredMessages.isEmpty)
+        XCTAssertEqual(notificationStore.activeToasts.last?.messageType, .error)
+
+        // 2. Post-shutdown I/O error: host stopped -> invokes recovery callback with error message.
+        let postShutdownProbe = StorageProbeHost()
+        postShutdownProbe.migrationError = CrossPasteError.InvalidInput(message: "No space left on device")
+        postShutdownProbe.stopsHostOnMigrationFailure = true
+
+        store.attach(host: postShutdownProbe)
+        store.pendingMigrationPath = "/tmp/full-disk"
+        store.confirmMigration(localeStore: localeStore, notificationStore: notificationStore)
+
+        try await waitUntil { !store.isMigrating && recoveredMessages.count == 1 }
+        XCTAssertEqual(recoveredMessages.first, "No space left on device")
+        XCTAssertNil(store.pendingMigrationPath)
+    }
+
+    @MainActor
     func testStorageExportImportViewsInstantiateAndLayout() {
         let localeStore = LocaleStore()
         let settingsStore = SettingsStore(allowOfflineMutations: true)
@@ -156,6 +193,9 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     private(set) var clearUntaggedCalls = 0
     private(set) var lastExportRequest: ExportRequest?
     private(set) var migratedTargetPath: String?
+    var migrationError: Error?
+    var stopsHostOnMigrationFailure = false
+    private var running = true
 
     func getStorageStatistics(taggedOnly: Bool) throws -> StorageStatisticsViewModel {
         if taggedOnly {
@@ -195,7 +235,14 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     func migrateStorageAndShutdown(targetPath: String) throws {
         lock.lock()
         migratedTargetPath = targetPath
+        let err = migrationError
+        if err != nil && stopsHostOnMigrationFailure {
+            running = false
+        }
         lock.unlock()
+        if let err {
+            throw err
+        }
     }
 
     func exportPastes(request: ExportRequest, listener: TransferProgressListener?) throws -> ExportResult {
@@ -251,7 +298,11 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
     func ignoreVerifyDevice(appInstanceId: String) throws {}
-    func isRunning() -> Bool { true }
+    func isRunning() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return running
+    }
     func listConnectedDevices() throws -> [ConnectedDeviceViewModel] { [] }
     func listTags() throws -> [PasteTagViewModel] { [] }
     func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {

@@ -8,11 +8,19 @@ use std::path::{Path, PathBuf};
 
 use crosspaste_core::file_utils::copy_path;
 use crosspaste_storage::DB_NAME;
+use crosspaste_storage::paste::rewrite_managed_base_paths;
 use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
 use tracing::{error, info, warn};
 
 use crate::config::{AppConfig, ConfigManager, ConfigValue};
 use crate::paths;
+
+/// Human-readable message returned when storage migration is attempted in a debug build.
+///
+/// Debug builds always pin storage to `.dev-data` (ignoring custom `storagePath` in
+/// `appConfig.json`), so allowing migration in debug builds would move `.dev-data` away and
+/// relaunch into an empty database.
+pub const DEBUG_MIGRATION_DISABLED_MESSAGE: &str = "Storage migration is disabled in debug builds";
 
 /// Every managed storage subdirectory copied during a storage migration (matching Kotlin
 /// `DesktopMigration.types`).
@@ -134,12 +142,15 @@ pub fn migrate_storage(
         .map(|&ty| (ty, origin_provider.resolve(ty)))
         .collect();
 
+    let mut created_target_paths: Vec<PathBuf> = Vec::new();
     let copy_result: io::Result<()> = (|| {
         info!(from = %current_storage_root.display(), to = %target_path.display(), "Migrating storage data");
+        let target_data_dir = target_provider.resolve(AppFileType::Data);
+        let target_db = target_data_dir.join(DB_NAME);
         if origin_db.exists() {
-            let target_data_dir = target_provider.resolve(AppFileType::Data);
+            created_target_paths.push(target_data_dir.clone());
             fs::create_dir_all(&target_data_dir)?;
-            copy_path(&origin_db, &target_data_dir.join(DB_NAME))?;
+            copy_path(&origin_db, &target_db)?;
             if origin_wal.exists() {
                 copy_path(&origin_wal, &target_data_dir.join(format!("{DB_NAME}-wal")))?;
             }
@@ -150,7 +161,24 @@ pub fn migrate_storage(
                 continue;
             }
             let target_dir = target_provider.resolve(*ty);
+            created_target_paths.push(target_dir.clone());
             copy_path(origin_dir, &target_dir)?;
+        }
+
+        // Rebind absolute `basePath` values pointing inside `current_storage_root` in the copied
+        // target database before switching `appConfig.json` and deleting origin directories.
+        if target_db.exists() {
+            let rewritten =
+                rewrite_managed_base_paths(&target_db, current_storage_root, target_path)
+                    .map_err(io::Error::other)?;
+            if rewritten > 0 {
+                info!(
+                    rewritten,
+                    from = %current_storage_root.display(),
+                    to = %target_path.display(),
+                    "Rebound managed basePath references in migrated database"
+                );
+            }
         }
 
         config_manager.update_fields(&[
@@ -164,10 +192,10 @@ pub fn migrate_storage(
     })();
 
     if let Err(err) = copy_result {
-        error!(%err, "Storage migration failed; rolling back target directory");
-        if let Ok(entries) = fs::read_dir(target_path) {
-            for entry in entries.flatten() {
-                delete_quietly(&entry.path());
+        error!(%err, "Storage migration failed; rolling back created migration paths");
+        for path in created_target_paths.iter().rev() {
+            if path.exists() {
+                delete_quietly(path);
             }
         }
         return Err(err.to_string());
@@ -303,7 +331,16 @@ mod tests {
         fs::create_dir_all(origin.join("images/peer")).unwrap();
         fs::create_dir_all(&target).unwrap();
 
-        fs::write(origin.join("data").join(DB_NAME), b"sqlite-bytes").unwrap();
+        {
+            let db =
+                crosspaste_storage::Database::open(&origin.join("data").join(DB_NAME)).unwrap();
+            db.connection()
+                .execute(
+                    "INSERT INTO TagEntity(name, color, sortOrder) VALUES ('keep', 1, 0)",
+                    [],
+                )
+                .unwrap();
+        }
         fs::write(origin.join("images/peer/a.png"), b"png-bytes").unwrap();
         // Non-storage file in origin (e.g. .metadata) must remain untouched.
         fs::write(origin.join(".metadata"), b"keep-me").unwrap();
@@ -311,10 +348,13 @@ mod tests {
         let config_manager = ConfigManager::for_user_dir(&user_dir, AppConfig::default());
         migrate_storage(&origin, &target, &config_manager).unwrap();
 
-        assert_eq!(
-            fs::read(target.join("data").join(DB_NAME)).unwrap(),
-            b"sqlite-bytes"
-        );
+        let migrated_db =
+            crosspaste_storage::Database::open(&target.join("data").join(DB_NAME)).unwrap();
+        let tag: String = migrated_db
+            .connection()
+            .query_row("SELECT name FROM TagEntity", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tag, "keep");
         assert_eq!(
             fs::read(target.join("images/peer/a.png")).unwrap(),
             b"png-bytes"
@@ -326,5 +366,159 @@ mod tests {
         let updated = config_manager.current();
         assert!(!updated.use_default_storage_path);
         assert_eq!(updated.storage_path, target.to_string_lossy());
+    }
+
+    #[test]
+    fn migrate_storage_rollback_preserves_preexisting_hidden_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Make `user_dir` a regular file so writing `appConfig.json` fails after copying data.
+        let blocked_user_dir = dir.path().join("blocked-user-dir");
+        fs::write(&blocked_user_dir, b"not-a-dir").unwrap();
+
+        let origin = dir.path().join("origin");
+        let target = dir.path().join("target");
+        fs::create_dir_all(origin.join("data")).unwrap();
+        fs::create_dir_all(origin.join("images/peer")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        crosspaste_storage::Database::open(&origin.join("data").join(DB_NAME)).unwrap();
+        fs::write(origin.join("images/peer/a.png"), b"png-bytes").unwrap();
+        fs::write(target.join(".existing"), b"user-hidden").unwrap();
+        fs::write(target.join(".DS_Store"), b"finder-meta").unwrap();
+
+        let config_manager = ConfigManager::for_user_dir(&blocked_user_dir, AppConfig::default());
+        let err = migrate_storage(&origin, &target, &config_manager).unwrap_err();
+        assert!(!err.is_empty());
+
+        // Pre-existing hidden files in target must survive rollback, while copied dirs are removed.
+        assert_eq!(fs::read(target.join(".existing")).unwrap(), b"user-hidden");
+        assert_eq!(fs::read(target.join(".DS_Store")).unwrap(), b"finder-meta");
+        assert!(!target.join("data").exists());
+        assert!(!target.join("images").exists());
+        // Origin must remain untouched.
+        assert!(origin.join("data").join(DB_NAME).exists());
+        assert!(origin.join("images/peer/a.png").exists());
+    }
+
+    #[test]
+    fn migrate_storage_rewrites_managed_base_paths_and_keeps_external_paths() {
+        use std::sync::Arc;
+
+        use crosspaste_core::paste::{
+            PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+        };
+        use crosspaste_storage::paste::SqlPasteDao;
+        use crosspaste_storage::paste::files::get_file_paths;
+        use indexmap::IndexMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let origin = dir.path().join("origin");
+        let target = dir.path().join("target");
+        let external = dir.path().join("external");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(origin.join("data")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&external).unwrap();
+
+        let managed_file_dir = origin.join("files/local/2026-01-01/1");
+        fs::create_dir_all(&managed_file_dir).unwrap();
+        fs::write(managed_file_dir.join("doc.pdf"), b"pdf-body").unwrap();
+        fs::write(external.join("outside.txt"), b"ext-body").unwrap();
+
+        let (managed_ref_id, external_ref_id) = {
+            let db = Arc::new(
+                crosspaste_storage::Database::open(&origin.join("data").join(DB_NAME)).unwrap(),
+            );
+            let provider = Arc::new(UserDataPathProvider::new(origin.clone()));
+            let dao = SqlPasteDao::new(
+                crate::app_info_factory::create_app_info("local".into()),
+                db,
+                provider,
+            );
+
+            let managed_ref_item = PasteItem::Files(create::files(
+                Vec::new(),
+                Some(managed_file_dir.to_string_lossy().into_owned()),
+                vec!["doc.pdf".into()],
+                IndexMap::new(),
+                None,
+            ));
+            let managed_ref = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(managed_ref_item.clone()),
+                paste_collection: PasteCollection {
+                    paste_items: vec![managed_ref_item],
+                },
+                size: 8,
+                hash: "h-managed-ref".into(),
+                create_time: 1000,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            };
+            let id1 = dao
+                .create_paste_data(&managed_ref, Some(paste_state::LOADED))
+                .unwrap();
+
+            let external_ref_item = PasteItem::Files(create::files(
+                Vec::new(),
+                Some(external.to_string_lossy().into_owned()),
+                vec!["outside.txt".into()],
+                IndexMap::new(),
+                None,
+            ));
+            let external_ref = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(external_ref_item),
+                size: 8,
+                hash: "h-external-ref".into(),
+                create_time: 2000,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            };
+            let id2 = dao
+                .create_paste_data(&external_ref, Some(paste_state::LOADED))
+                .unwrap();
+            (id1, id2)
+        };
+
+        let config_manager = ConfigManager::for_user_dir(&user_dir, AppConfig::default());
+        migrate_storage(&origin, &target, &config_manager).unwrap();
+
+        let target_db = Arc::new(
+            crosspaste_storage::Database::open(&target.join("data").join(DB_NAME)).unwrap(),
+        );
+        let target_provider = Arc::new(UserDataPathProvider::new(target.clone()));
+        let target_dao = SqlPasteDao::new(
+            crate::app_info_factory::create_app_info("local".into()),
+            target_db,
+            target_provider.clone(),
+        );
+
+        let migrated_managed = target_dao
+            .get_no_delete_paste_data(managed_ref_id)
+            .unwrap()
+            .unwrap();
+        let resolved_managed = get_file_paths(
+            migrated_managed.paste_appear_item.as_ref().unwrap(),
+            &target_provider,
+        );
+        assert_eq!(
+            resolved_managed,
+            vec![target.join("files/local/2026-01-01/1/doc.pdf")]
+        );
+        assert!(resolved_managed[0].exists());
+
+        let migrated_external = target_dao
+            .get_no_delete_paste_data(external_ref_id)
+            .unwrap()
+            .unwrap();
+        let resolved_external = get_file_paths(
+            migrated_external.paste_appear_item.as_ref().unwrap(),
+            &target_provider,
+        );
+        assert_eq!(resolved_external, vec![external.join("outside.txt")]);
     }
 }

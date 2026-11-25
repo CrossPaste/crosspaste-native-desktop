@@ -93,6 +93,16 @@ impl UserDataPathProvider {
     /// Only for deleting a whole paste: a plugin dropping one item must not take the directory
     /// its sibling items live in.
     pub fn delete_paste_directories(&self, paste_data: &PasteData) {
+        self.delete_paste_directories_except(paste_data, &[]);
+    }
+
+    /// Like [`Self::delete_paste_directories`], but leaves intact any directory that contains one
+    /// of `protected_paths` (for example, managed files still referenced by another active paste).
+    pub fn delete_paste_directories_except(
+        &self,
+        paste_data: &PasteData,
+        protected_paths: &[PathBuf],
+    ) {
         if paste_data.id <= 0 {
             return;
         }
@@ -136,6 +146,12 @@ impl UserDataPathProvider {
                 }
                 let target_dir = root.join(paste_dir);
                 if !target_dir.exists() {
+                    continue;
+                }
+                if protected_paths
+                    .iter()
+                    .any(|protected| is_inside(protected, &target_dir))
+                {
                     continue;
                 }
                 if is_inside(&target_dir, &root)
@@ -192,7 +208,7 @@ pub(crate) fn delete_file_under(path: &Path, root: &Path) {
 
 /// Kotlin `isInside`: whether `child` is `parent` or under it, comparing canonical paths (or
 /// the paths themselves when they cannot be canonicalized), case-insensitively.
-fn is_inside(child: &Path, parent: &Path) -> bool {
+pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
     let canonical_child = with_trailing_separator(child).to_lowercase();
     let canonical_parent = with_trailing_separator(parent).to_lowercase();
     canonical_child.starts_with(&canonical_parent)
