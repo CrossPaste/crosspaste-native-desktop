@@ -177,6 +177,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn read_image_png_decodes_webp_with_and_without_alpha_via_fallback_encoder() {
+        #[derive(Default)]
+        struct CapturingFallbackWriter(Mutex<Vec<RgbaImage>>);
+
+        impl ImageWriter for CapturingFallbackWriter {
+            fn write_image(&self, _: &[u8], _: &str, _: &Path) -> bool {
+                false
+            }
+
+            fn decode_rgba(&self, _: &[u8]) -> Option<RgbaImage> {
+                None
+            }
+
+            fn encode_png(&self, _: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+
+            fn encode_rgba_png(&self, image: &RgbaImage) -> Option<Vec<u8>> {
+                self.0.lock().unwrap().push(image.clone());
+                Some(format!("png:{}x{}", image.width, image.height).into_bytes())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Arc::new(CapturingFallbackWriter::default());
+        let handler = DesktopImageHandler::new(writer.clone());
+
+        let alpha_path = dir.path().join("alpha.webp");
+        let alpha_source = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                255, 0, 0, 255, // red
+                0, 255, 0, 128, // semi-transparent green
+                0, 0, 255, 0, // transparent blue
+                255, 255, 255, 255, // white
+            ],
+        };
+        std::fs::write(&alpha_path, encode_webp(&alpha_source).unwrap()).unwrap();
+        assert_eq!(
+            handler.read_image_png(&alpha_path).as_deref(),
+            Some(&b"png:2x2"[..])
+        );
+
+        let opaque_path = dir.path().join("opaque.webp");
+        let opaque_source = RgbaImage {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 0, 0, 255, 255],
+        };
+        std::fs::write(&opaque_path, encode_webp(&opaque_source).unwrap()).unwrap();
+        assert_eq!(
+            handler.read_image_png(&opaque_path).as_deref(),
+            Some(&b"png:2x1"[..])
+        );
+
+        let captured = writer.0.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            (
+                captured[0].width,
+                captured[0].height,
+                captured[0].pixels.len()
+            ),
+            (2, 2, 16)
+        );
+        assert_eq!(
+            (
+                captured[1].width,
+                captured[1].height,
+                captured[1].pixels.len()
+            ),
+            (2, 1, 8)
+        );
+        assert_eq!(captured[1].pixels[3], 255);
+        assert_eq!(captured[1].pixels[7], 255);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
     fn read_image_png_falls_back_to_bundled_libwebp_when_platform_lacks_webp_decoder() {
         struct NoWebpPlatformWriter(Arc<dyn ImageWriter>);
 
