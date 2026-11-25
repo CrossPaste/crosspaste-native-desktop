@@ -323,10 +323,10 @@ private struct TagChipPillView: View {
     let onDelete: () -> Void
     let onDragChanged: (CGFloat, Bool) -> Void
     let onDragEnded: () -> Void
+    let onDragCancelled: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var isHovered = false
-    @State private var dragStartTranslationX: CGFloat = 0
 
     var body: some View {
         let palette = TagChipPalette.resolve(tagColor: tag.color, theme: theme)
@@ -334,32 +334,6 @@ private struct TagChipPillView: View {
         let fillColor: Color = isDragging
             ? theme.surfaceContainerHighest
             : (isSelected ? palette.selectedContainer : palette.container)
-
-        let reorderGesture = LongPressGesture(minimumDuration: 0.2)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("TagBarSpace")))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    break
-                case let .second(true, drag):
-                    if !isDragging {
-                        dragStartTranslationX = drag?.translation.width ?? 0
-                        onDragChanged(0, true)
-                    } else if let drag {
-                        let deltaX = drag.translation.width - dragStartTranslationX
-                        dragStartTranslationX = drag.translation.width
-                        onDragChanged(deltaX, false)
-                    }
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                if isDragging {
-                    onDragEnded()
-                }
-                dragStartTranslationX = 0
-            }
 
         HStack(spacing: 6) {
             Circle()
@@ -401,59 +375,73 @@ private struct TagChipPillView: View {
             }
         )
         .contentShape(Capsule())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                isHovered = hovering
-            }
-        }
-        .onTapGesture(count: 2) {
-            onDoubleTap()
-        }
-        .onTapGesture(count: 1) {
-            onTap()
-        }
-        .highPriorityGesture(reorderGesture)
         .overlay {
-            TagContextMenuOverlay(
+            TagChipInteractionOverlay(
                 selectedColor: tag.color,
                 renameTitle: renameTitle,
                 deleteTitle: deleteTitle,
+                onTap: onTap,
+                onDoubleTap: onDoubleTap,
+                onHoverChanged: { hovering in
+                    withAnimation(.easeInOut(duration: 0.12)) {
+                        isHovered = hovering
+                    }
+                },
                 onRename: onRename,
                 onSelectColor: onSelectColor,
-                onDelete: onDelete
+                onDelete: onDelete,
+                onDragChanged: onDragChanged,
+                onDragEnded: onDragEnded,
+                onDragCancelled: onDragCancelled
             )
         }
     }
 }
 
-/// Native macOS context menu overlay for tag chips that only intercepts right-click / Ctrl+click,
-/// matching Kotlin `DesktopPasteTagMenuService` (Rename, horizontal 8-swatch color palette,
-/// separator, Delete) while leaving left-click, double-click, and long-press drag untouched.
-private struct TagContextMenuOverlay: NSViewRepresentable {
+/// Native AppKit pointer and context-menu overlay for tag chips using AppKit's built-in
+/// `NSClickGestureRecognizer` (single/double click) and `NSPressGestureRecognizer` (press-and-hold
+/// drag reorder) — zero custom click/press timers:
+/// - Single click toggles tag filtering (waits on AppKit's native double-click recognizer)
+/// - Double click enters inline rename mode without toggling the filter
+/// - Press-and-hold (>= 200 ms, tolerating cursor drift) drags to reorder without triggering tap
+/// - Right-click / Ctrl-click opens the native context menu (Rename, 8-color swatches, Delete)
+private struct TagChipInteractionOverlay: NSViewRepresentable {
     let selectedColor: Int64
     let renameTitle: String
     let deleteTitle: String
+    let onTap: () -> Void
+    let onDoubleTap: () -> Void
+    let onHoverChanged: (Bool) -> Void
     let onRename: () -> Void
     let onSelectColor: (Int64) -> Void
     let onDelete: () -> Void
+    let onDragChanged: (CGFloat, Bool) -> Void
+    let onDragEnded: () -> Void
+    let onDragCancelled: () -> Void
 
-    func makeNSView(context: Context) -> TagContextMenuNSView {
-        let view = TagContextMenuNSView()
+    func makeNSView(context: Context) -> TagChipInteractionNSView {
+        let view = TagChipInteractionNSView()
         update(view)
         return view
     }
 
-    func updateNSView(_ nsView: TagContextMenuNSView, context: Context) {
+    func updateNSView(_ nsView: TagChipInteractionNSView, context: Context) {
         update(nsView)
     }
 
-    private func update(_ view: TagContextMenuNSView) {
+    private func update(_ view: TagChipInteractionNSView) {
         view.selectedColor = selectedColor
         view.renameTitle = renameTitle
         view.deleteTitle = deleteTitle
+        view.onTap = onTap
+        view.onDoubleTap = onDoubleTap
+        view.onHoverChanged = onHoverChanged
         view.onRename = onRename
         view.onSelectColor = onSelectColor
         view.onDelete = onDelete
+        view.onDragChanged = onDragChanged
+        view.onDragEnded = onDragEnded
+        view.onDragCancelled = onDragCancelled
     }
 }
 
@@ -557,23 +545,191 @@ private final class TagColorSwatchButton: NSControl {
     }
 }
 
-private final class TagContextMenuNSView: NSView {
-    var selectedColor: Int64 = 0
-    var renameTitle: String = "Rename"
-    var deleteTitle: String = "Delete"
-    var onRename: () -> Void = {}
-    var onSelectColor: (Int64) -> Void = { _ in }
-    var onDelete: () -> Void = {}
+/// `NSPressGestureRecognizer` subclass that tracks the latest window X coordinate during the
+/// pre-recognition press wait so `.began` can apply the accumulated pointer drift immediately
+/// instead of snapping on the next `mouseDragged` event.
+private final class TrackingPressGestureRecognizer: NSPressGestureRecognizer {
+    private(set) var latestWindowX: CGFloat?
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let event = NSApp.currentEvent else { return nil }
-        let isContextClick = event.type == .rightMouseDown
-            || event.type == .rightMouseUp
-            || (event.type == .leftMouseDown && event.modifierFlags.contains(.control))
-        return isContextClick ? super.hitTest(point) : nil
+    override func mouseDown(with event: NSEvent) {
+        latestWindowX = event.locationInWindow.x
+        super.mouseDown(with: event)
     }
 
-    override func menu(for event: NSEvent) -> NSMenu? {
+    override func mouseDragged(with event: NSEvent) {
+        latestWindowX = event.locationInWindow.x
+        super.mouseDragged(with: event)
+    }
+
+    override func reset() {
+        latestWindowX = nil
+        super.reset()
+    }
+}
+
+public final class TagChipInteractionNSView: NSView, NSGestureRecognizerDelegate {
+    public var selectedColor: Int64 = 0
+    public var renameTitle: String = "Rename"
+    public var deleteTitle: String = "Delete"
+    public var onTap: () -> Void = {}
+    public var onDoubleTap: () -> Void = {}
+    public var onHoverChanged: (Bool) -> Void = { _ in }
+    public var onRename: () -> Void = {}
+    public var onSelectColor: (Int64) -> Void = { _ in }
+    public var onDelete: () -> Void = {}
+    public var onDragChanged: (CGFloat, Bool) -> Void = { _, _ in }
+    public var onDragEnded: () -> Void = {}
+    public var onDragCancelled: () -> Void = {}
+
+    public var minimumPressDuration: TimeInterval {
+        get { longPressRecognizer.minimumPressDuration }
+        set { longPressRecognizer.minimumPressDuration = newValue }
+    }
+
+    private let singleClickRecognizer = NSClickGestureRecognizer()
+    private let doubleClickRecognizer = NSClickGestureRecognizer()
+    private let longPressRecognizer = TrackingPressGestureRecognizer()
+    private var trackingAreaRef: NSTrackingArea?
+    private var lastPressWindowX: CGFloat?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureGestureRecognizers()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureGestureRecognizers() {
+        singleClickRecognizer.target = self
+        singleClickRecognizer.action = #selector(handleSingleClick(_:))
+        singleClickRecognizer.numberOfClicksRequired = 1
+        singleClickRecognizer.buttonMask = 0x1
+        singleClickRecognizer.delegate = self
+
+        doubleClickRecognizer.target = self
+        doubleClickRecognizer.action = #selector(handleDoubleClick(_:))
+        doubleClickRecognizer.numberOfClicksRequired = 2
+        doubleClickRecognizer.buttonMask = 0x1
+        doubleClickRecognizer.delegate = self
+
+        longPressRecognizer.target = self
+        longPressRecognizer.action = #selector(handleLongPress(_:))
+        longPressRecognizer.minimumPressDuration = 0.2
+        longPressRecognizer.allowableMovement = .greatestFiniteMagnitude
+        longPressRecognizer.buttonMask = 0x1
+        longPressRecognizer.delegate = self
+
+        addGestureRecognizer(singleClickRecognizer)
+        addGestureRecognizer(doubleClickRecognizer)
+        addGestureRecognizer(longPressRecognizer)
+    }
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragCancelled()
+            }
+            onHoverChanged(false)
+        }
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        onHoverChanged(true)
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        onHoverChanged(false)
+    }
+
+    @objc private func handleSingleClick(_ recognizer: NSClickGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onTap()
+    }
+
+    @objc private func handleDoubleClick(_ recognizer: NSClickGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        onDoubleTap()
+    }
+
+    @objc private func handleLongPress(_ recognizer: TrackingPressGestureRecognizer) {
+        let pressLocationX = recognizer.location(in: nil).x
+        switch recognizer.state {
+        case .began:
+            let currentX = recognizer.latestWindowX ?? pressLocationX
+            lastPressWindowX = currentX
+            onDragChanged(currentX - pressLocationX, true)
+        case .changed:
+            let currentX = recognizer.latestWindowX ?? pressLocationX
+            let previousX = lastPressWindowX ?? currentX
+            lastPressWindowX = currentX
+            onDragChanged(currentX - previousX, false)
+        case .ended:
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragEnded()
+            }
+        case .cancelled, .failed:
+            if lastPressWindowX != nil {
+                lastPressWindowX = nil
+                onDragCancelled()
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - NSGestureRecognizerDelegate
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldAttemptToRecognizeWith event: NSEvent
+    ) -> Bool {
+        // Leave Control-click to AppKit's native context menu (`menu(for:)`).
+        !event.modifierFlags.contains(.control)
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: NSGestureRecognizer
+    ) -> Bool {
+        false
+    }
+
+    public func gestureRecognizer(
+        _ gestureRecognizer: NSGestureRecognizer,
+        shouldRequireFailureOf otherGestureRecognizer: NSGestureRecognizer
+    ) -> Bool {
+        // Only single-click defers to double-click. Keeping `longPressRecognizer` out of the
+        // failure-dependency graph allows a second press within the double-click window to begin
+        // a long-press drag independently while cancelling double-click via mutual exclusion.
+        gestureRecognizer === singleClickRecognizer && otherGestureRecognizer === doubleClickRecognizer
+    }
+
+    public override func menu(for event: NSEvent) -> NSMenu? {
         let menu = NSMenu()
         let target = TagContextMenuTarget(
             onRename: onRename,
@@ -1061,7 +1217,7 @@ public struct HistoryPanelView: View {
                                     },
                                     onDragChanged: { deltaX, isStart in
                                         if isStart {
-                                            tagDragState.startDrag(tagId: tag.id, initialDriftX: 0)
+                                            tagDragState.startDrag(tagId: tag.id, initialDriftX: deltaX)
                                         } else {
                                             tagDragState.handleDragMove(deltaX: deltaX, framesById: tagFramesById)
                                         }
@@ -1070,6 +1226,9 @@ public struct HistoryPanelView: View {
                                         if let newOrder = tagDragState.finalizeDrag(persisted: store.tags) {
                                             store.reorderTags(orderedIds: newOrder)
                                         }
+                                    },
+                                    onDragCancelled: {
+                                        tagDragState.cancelDrag(persisted: store.tags)
                                     }
                                 )
                             }

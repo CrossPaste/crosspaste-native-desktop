@@ -6140,4 +6140,377 @@ final class CrossPasteTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 100_000_000)
         XCTAssertEqual(host.qrEvents, ["start", "stop", "start", "stop"])
     }
+
+    func testAppIconLoaderLoadsFullColorMacAppIcon() throws {
+        let icon = try XCTUnwrap(AppIconLoader.loadAppIcon())
+        XCTAssertTrue(icon.isValid)
+        XCTAssertFalse(icon.isTemplate)
+        XCTAssertGreaterThan(icon.size.width, 0)
+        XCTAssertGreaterThan(icon.size.height, 0)
+    }
+
+    @MainActor
+    func testTagChipInteractionSingleClickDoubleClickLongPressDragAndContextMenu() async throws {
+        let panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 240, height: 80))
+        let view = TagChipInteractionNSView(frame: NSRect(x: 20, y: 20, width: 100, height: 32))
+        view.minimumPressDuration = 0.06
+        view.selectedColor = 0xFFFF_9500
+        view.renameTitle = "Rename"
+        view.deleteTitle = "Delete"
+        panel.contentView?.addSubview(view)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+
+        var tapCount = 0
+        var doubleTapCount = 0
+        var dragStarts: [CGFloat] = []
+        var dragDeltas: [CGFloat] = []
+        var dragEndCount = 0
+
+        view.onTap = { tapCount += 1 }
+        view.onDoubleTap = { doubleTapCount += 1 }
+        view.onDragChanged = { delta, isStart in
+            if isStart {
+                dragStarts.append(delta)
+            } else {
+                dragDeltas.append(delta)
+            }
+        }
+        view.onDragEnded = { dragEndCount += 1 }
+
+        func sendMouseEvent(
+            _ type: NSEvent.EventType,
+            at location: NSPoint,
+            clickCount: Int = 1,
+            modifierFlags: NSEvent.ModifierFlags = [],
+            timestamp: TimeInterval
+        ) throws {
+            let event = try XCTUnwrap(
+                NSEvent.mouseEvent(
+                    with: type,
+                    location: location,
+                    modifierFlags: modifierFlags,
+                    timestamp: timestamp,
+                    windowNumber: panel.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: clickCount,
+                    pressure: 1
+                )
+            )
+            panel.sendEvent(event)
+        }
+
+        func wait(for seconds: TimeInterval) async throws {
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+
+        let inside = NSPoint(x: 60, y: 36)
+        let outside = NSPoint(x: 200, y: 36)
+        let waitAfterClick = NSEvent.doubleClickInterval + 0.1
+
+        // 1) Single click triggers onTap once after AppKit's native double-click interval.
+        var t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(tapCount, 1)
+        XCTAssertEqual(doubleTapCount, 0)
+
+        // 2) Double click triggers onDoubleTap without firing onTap.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 2, timestamp: t + 0.04)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 2, timestamp: t + 0.05)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(tapCount, 1)
+        XCTAssertEqual(doubleTapCount, 1)
+
+        // 3) Long press (>= minimumPressDuration) with movement during the wait applies the
+        // accumulated drift immediately on `.began` and reports only the incremental delta next.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 135, y: 36), clickCount: 1, timestamp: t + 0.02)
+        try await wait(for: 0.1)
+        XCTAssertEqual(dragStarts.count, 1)
+        XCTAssertEqual(dragStarts[0], 75, accuracy: 0.5)
+        XCTAssertTrue(dragDeltas.isEmpty)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 136, y: 36), clickCount: 1, timestamp: t + 0.12)
+        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 136, y: 36), clickCount: 1, timestamp: t + 0.13)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(dragDeltas.count, 1)
+        XCTAssertEqual(dragDeltas[0], 1, accuracy: 0.5)
+        XCTAssertEqual(dragEndCount, 1)
+        XCTAssertEqual(tapCount, 1)
+        XCTAssertEqual(doubleTapCount, 1)
+
+        // 4) Single click followed immediately (within double-click interval) by a long-press drag
+        // starts drag reorder and must NOT misfire double-click rename.
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: inside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: 0.04)
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 2, timestamp: t + 0.05)
+        try await wait(for: 0.1)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 84, y: 36), clickCount: 2, timestamp: t + 0.16)
+        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 84, y: 36), clickCount: 2, timestamp: t + 0.17)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(dragStarts.count, 2)
+        XCTAssertEqual(dragEndCount, 2)
+        XCTAssertEqual(doubleTapCount, 1)
+
+        // 5) Press inside and release outside does not trigger tap or double-tap.
+        let tapsBeforeOutside = tapCount
+        t = ProcessInfo.processInfo.systemUptime
+        try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
+        try sendMouseEvent(.leftMouseUp, at: outside, clickCount: 1, timestamp: t + 0.01)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(tapCount, tapsBeforeOutside)
+        XCTAssertEqual(doubleTapCount, 1)
+
+        // 6) Right-click context menu contains Rename, color palette view, separator, and Delete.
+        let rightDown = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: inside,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        let menu = try XCTUnwrap(view.menu(for: rightDown))
+        XCTAssertEqual(menu.items.count, 4)
+        XCTAssertEqual(menu.items[0].title, "Rename")
+        XCTAssertNotNil(menu.items[1].view)
+        XCTAssertTrue(menu.items[2].isSeparatorItem)
+        XCTAssertEqual(menu.items[3].title, "Delete")
+    }
+
+    @MainActor
+    func testHistoryPanelTagChipClickFiltersHistoryByTag() async throws {
+        func findTagInteractionViews(in view: NSView) -> [TagChipInteractionNSView] {
+            var found: [TagChipInteractionNSView] = []
+            if let tagView = view as? TagChipInteractionNSView {
+                found.append(tagView)
+            }
+            for subview in view.subviews {
+                found.append(contentsOf: findTagInteractionViews(in: subview))
+            }
+            return found
+        }
+
+        let host = FakeAppHost()
+        let tag = PasteTagViewModel(id: 7, name: "Work", color: 0xFFFF_9500, sortOrder: 1)
+        host.tagsValue = [tag]
+        let store = HistoryStore()
+        store.activateSubscription(host: host)
+        defer { store.deactivateSubscription() }
+
+        for _ in 0..<40 {
+            if store.tags.count == 1, host.activeSubscriptionHandle != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(store.tags, [tag])
+
+        let panel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332))
+        let hostingView = NSHostingView(
+            rootView: HistoryPanelView(
+                store: store,
+                focusToken: 1,
+                onSelectPaste: { _, _ in },
+                onClose: {}
+            )
+        )
+        hostingView.frame = NSRect(x: 0, y: 0, width: 1200, height: 332)
+        panel.installHostedView(hostingView)
+        panel.orderFrontRegardless()
+        defer { panel.orderOut(nil) }
+        panel.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+
+        var tagViews = findTagInteractionViews(in: hostingView)
+        for _ in 0..<20 where tagViews.isEmpty {
+            try await Task.sleep(nanoseconds: 25_000_000)
+            hostingView.layoutSubtreeIfNeeded()
+            tagViews = findTagInteractionViews(in: hostingView)
+        }
+        let chipView = try XCTUnwrap(tagViews.first)
+
+        let centerInWindow = chipView.convert(
+            NSPoint(x: chipView.bounds.midX, y: chipView.bounds.midY),
+            to: nil
+        )
+        let now = ProcessInfo.processInfo.systemUptime
+        let down = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: centerInWindow,
+                modifierFlags: [],
+                timestamp: now,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        let up = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: centerInWindow,
+                modifierFlags: [],
+                timestamp: now + 0.01,
+                windowNumber: panel.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+
+        panel.sendEvent(down)
+        panel.sendEvent(up)
+        try await Task.sleep(nanoseconds: UInt64((NSEvent.doubleClickInterval + 0.1) * 1_000_000_000))
+
+        for _ in 0..<40 {
+            if store.selectedTagId == 7, host.activeSubscriptionHandle?.queries.last?.tagId == 7 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(store.selectedTagId, 7)
+        XCTAssertEqual(host.activeSubscriptionHandle?.queries.last?.tagId, 7)
+    }
+
+    @MainActor
+    func testPasteCardContextMenuTagSubmenuRendersColoredNonTemplateDots() throws {
+        let orangeColor: Int64 = 0xFFFF_9500
+        let blueColor: Int64 = 0xFF00_7AFF
+        let dot = PasteCardRowView.tagMenuDotImage(forTagColor: orangeColor)
+        XCTAssertFalse(dot.isTemplate)
+        XCTAssertEqual(dot.size, NSSize(width: 14, height: 14))
+
+        func centerRGB(of image: NSImage) throws -> (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) {
+            let cgImage = try XCTUnwrap(image.cgImage(forProposedRect: nil, context: nil, hints: nil))
+            let width = cgImage.width
+            let height = cgImage.height
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let srgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            let ctx = try XCTUnwrap(
+                CGContext(
+                    data: &pixels,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: srgb,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )
+            )
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let offset = ((height / 2) * width + (width / 2)) * 4
+            return (
+                CGFloat(pixels[offset]) / 255.0,
+                CGFloat(pixels[offset + 1]) / 255.0,
+                CGFloat(pixels[offset + 2]) / 255.0,
+                CGFloat(pixels[offset + 3]) / 255.0
+            )
+        }
+
+        let dotRGB = try centerRGB(of: dot)
+        XCTAssertEqual(dotRGB.r, 1.0, accuracy: 0.02)
+        XCTAssertEqual(dotRGB.g, 0x95 / 255.0, accuracy: 0.02)
+        XCTAssertEqual(dotRGB.b, 0.0, accuracy: 0.02)
+        XCTAssertEqual(dotRGB.a, 1.0, accuracy: 0.02)
+
+        let card = makeCard(id: 42, preview: "Hello")
+        let tags = [
+            PasteTagViewModel(id: 1, name: "OrangeTag", color: orangeColor, sortOrder: 1),
+            PasteTagViewModel(id: 2, name: "BlueTag", color: blueColor, sortOrder: 2),
+        ]
+        let localeStore = LocaleStore()
+        let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
+
+        let hostingView = NSHostingView(
+            rootView: PasteCardRowView(
+                card: card,
+                index: 0,
+                metrics: metrics,
+                isSelected: true,
+                showTop9: false,
+                relativeTime: "Just now",
+                tags: tags,
+                pasteTagsState: .loaded([1]),
+                localeStore: localeStore,
+                onSelect: {},
+                onDoubleTap: {},
+                onCopy: {},
+                onPaste: { _ in },
+                onOpenDetail: {},
+                onToggleTag: { _ in },
+                onDelete: {}
+            )
+        )
+        let frame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
+        hostingView.frame = frame
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = hostingView
+        window.layoutIfNeeded()
+        hostingView.layoutSubtreeIfNeeded()
+
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        let rightDown = try XCTUnwrap(
+            NSEvent.mouseEvent(
+                with: .rightMouseDown,
+                location: center,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )
+        )
+        let hitView = try XCTUnwrap(hostingView.hitTest(center))
+        var cursor: NSView? = hitView
+        var resolvedMenu: NSMenu?
+        while let current = cursor {
+            if let menu = current.menu(for: rightDown) {
+                resolvedMenu = menu
+                break
+            }
+            cursor = current.superview
+        }
+        let contextMenu = try XCTUnwrap(resolvedMenu)
+        let tagsMenuItem = try XCTUnwrap(
+            contextMenu.items.first { $0.title == localeStore.t("tags") && $0.submenu != nil }
+        )
+        let submenu = try XCTUnwrap(tagsMenuItem.submenu)
+        submenu.delegate?.menuNeedsUpdate?(submenu)
+
+        XCTAssertEqual(submenu.items.count, 2)
+        let orangeItem = submenu.items[0]
+        XCTAssertEqual(orangeItem.title, "OrangeTag")
+        XCTAssertEqual(orangeItem.state, .on)
+        let orangeImage = try XCTUnwrap(orangeItem.image)
+        XCTAssertFalse(orangeImage.isTemplate)
+        let orangeRGB = try centerRGB(of: orangeImage)
+        XCTAssertEqual(orangeRGB.r, 1.0, accuracy: 0.03)
+        XCTAssertEqual(orangeRGB.g, 0x95 / 255.0, accuracy: 0.03)
+        XCTAssertEqual(orangeRGB.b, 0.0, accuracy: 0.03)
+
+        let blueItem = submenu.items[1]
+        XCTAssertEqual(blueItem.title, "BlueTag")
+        XCTAssertEqual(blueItem.state, .off)
+        let blueImage = try XCTUnwrap(blueItem.image)
+        XCTAssertFalse(blueImage.isTemplate)
+        let blueRGB = try centerRGB(of: blueImage)
+        XCTAssertEqual(blueRGB.r, 0.0, accuracy: 0.03)
+        XCTAssertEqual(blueRGB.g, 0x7A / 255.0, accuracy: 0.03)
+        XCTAssertEqual(blueRGB.b, 1.0, accuracy: 0.03)
+    }
 }

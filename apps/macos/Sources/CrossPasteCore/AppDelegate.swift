@@ -27,6 +27,45 @@ public enum StatusBarClickRouter {
     }
 }
 
+/// Loads the CrossPaste full-color macOS application icon (`AppIcon.icns` from the `.app` bundle
+/// or `crosspaste_mac.png` from the app / SwiftPM resource bundle) for the Dock, app switcher,
+/// and system dialogs.
+public enum AppIconLoader {
+    public static func loadAppIcon() -> NSImage? {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = makeAppIconImage(from: url)
+        {
+            return image
+        }
+        if let url = Bundle.main.url(forResource: "crosspaste_mac", withExtension: "png"),
+           let image = makeAppIconImage(from: url)
+        {
+            return image
+        }
+        if let url = Bundle.module.url(forResource: "crosspaste_mac", withExtension: "png"),
+           let image = makeAppIconImage(from: url)
+        {
+            return image
+        }
+        return nil
+    }
+
+    @MainActor
+    public static func applyApplicationIcon(to app: NSApplication? = nil) {
+        guard let targetApp = app ?? NSApp, let icon = loadAppIcon() else { return }
+        targetApp.applicationIconImage = icon
+    }
+
+    private static func makeAppIconImage(from url: URL) -> NSImage? {
+        guard let image = NSImage(contentsOf: url), image.isValid else {
+            return nil
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = "CrossPaste"
+        return image
+    }
+}
+
 /// Loads the CrossPaste monochrome menu bar template icon from the app or SwiftPM resource bundle.
 public enum TrayIconLoader {
     public static let iconPointSize = NSSize(width: 18, height: 18)
@@ -129,6 +168,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        AppIconLoader.applyApplicationIcon()
         setupSignalHandlers()
         setupStatusBarItem()
         setupHotKey()

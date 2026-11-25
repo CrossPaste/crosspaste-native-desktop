@@ -8,6 +8,8 @@
     <string>CrossPaste</string>
     <key>CFBundleExecutable</key>
     <string>CrossPaste</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.crosspaste.desktop.native</string>
     <key>CFBundleInfoDictionaryVersion</key>
