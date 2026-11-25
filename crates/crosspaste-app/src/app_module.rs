@@ -129,6 +129,15 @@ pub struct AppModule {
 impl AppModule {
     /// Fails only when the database cannot be opened, created, or migrated.
     pub fn new(bootstrap: Bootstrap) -> Result<Self, crosspaste_storage::Error> {
+        Self::new_with_pasteboard(bootstrap, system_pasteboard())
+    }
+
+    /// Like [`Self::new`], with an explicit clipboard backend (used by tests to inject an
+    /// isolated pasteboard instead of mutating the host OS clipboard).
+    pub fn new_with_pasteboard(
+        bootstrap: Bootstrap,
+        pasteboard: Option<Arc<dyn crosspaste_platform::pasteboard::Pasteboard>>,
+    ) -> Result<Self, crosspaste_storage::Error> {
         let clock = system_clock();
         let app_info = create_app_info(bootstrap.app_instance_id);
 
@@ -177,7 +186,7 @@ impl AppModule {
             plugins.clone(),
         ));
         let transferable_producer = Arc::new(TransferableProducer::new(plugins));
-        let pasteboard_service = system_pasteboard().map(|pasteboard| {
+        let pasteboard_service = pasteboard.map(|pasteboard| {
             Arc::new(
                 MacosPasteboardService::new(
                     pasteboard,

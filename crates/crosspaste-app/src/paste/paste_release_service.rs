@@ -125,7 +125,7 @@ impl PasteReleaseService {
                     size,
                     &hash,
                 )?;
-                return Ok(None);
+                return Ok(Some(kept));
             }
             self.persist_loaded(&paste_data, &first, &collection, size)?
         } else {

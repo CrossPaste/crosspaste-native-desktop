@@ -1715,4 +1715,76 @@ mod tests {
         );
         assert_eq!(f.service.current_paste_id().await, Some(first_id));
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn duplicate_image_copy_keeps_current_paste_id_bound_to_kept_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "test-instance".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: Arc::new(crate::paste::image_handler::tests::Recorder::default()),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            "test-instance".into(),
+            dao.clone(),
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let pasteboard = Arc::new(FakePasteboard::default());
+        let service = Arc::new(MacosPasteboardService::new(
+            pasteboard.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            RECORD_PRE_LAUNCH,
+        ));
+        let f = Fixture {
+            pasteboard,
+            dao,
+            service,
+        };
+        let png = b"duplicate-png-bytes".to_vec();
+
+        // First copy of the PNG creates and binds record 1.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.change_count += 1;
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Image(png.clone())],
+            });
+        }
+        assert!(poll(&f, false).await);
+        let first_id = f.dao.get_latest_loaded_paste_data().unwrap().unwrap().id;
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
+
+        // Second copy of the exact same PNG within the dedup window discards the duplicate row
+        // while keeping the active clipboard bound to the retained record.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.change_count += 1;
+            state.contents = Some(PasteboardContents {
+                representations: vec![Representation::Image(png)],
+            });
+        }
+        assert!(poll(&f, false).await);
+        assert_eq!(f.dao.get_paste_data_list(10).unwrap().len(), 1);
+        assert_eq!(f.service.current_paste_id().await, Some(first_id));
+    }
 }

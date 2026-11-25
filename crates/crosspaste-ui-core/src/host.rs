@@ -1251,11 +1251,58 @@ mod tests {
     use crosspaste_app::app_lock::AppLock;
     use crosspaste_app::bootstrap::Bootstrap;
     use crosspaste_app::config::AppConfig;
-    use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state};
+    use crosspaste_core::paste::{
+        PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+    };
     use crosspaste_crypto::SecureKeyPair;
+    use crosspaste_platform::pasteboard::{
+        ActiveApp, Pasteboard, PasteboardChange, PasteboardContents, RemoteSource, Representation,
+    };
 
     use super::*;
     use crate::model::MIN_SEARCH_WINDOW_HEIGHT;
+
+    #[derive(Default)]
+    struct IsolatedTestPasteboard {
+        state: Mutex<(i64, Option<PasteboardContents>)>,
+    }
+
+    impl IsolatedTestPasteboard {
+        fn last_written(&self) -> Option<PasteboardContents> {
+            self.state.lock().unwrap().1.clone()
+        }
+    }
+
+    impl Pasteboard for IsolatedTestPasteboard {
+        fn change_count(&self) -> i64 {
+            self.state.lock().unwrap().0
+        }
+
+        fn change(&self, known: i64) -> PasteboardChange {
+            let count = self.change_count();
+            PasteboardChange {
+                change_count: count,
+                remote: RemoteSource::Local,
+                from_crosspaste: count != known,
+                concealed: false,
+            }
+        }
+
+        fn read(&self) -> Option<PasteboardContents> {
+            self.state.lock().unwrap().1.clone()
+        }
+
+        fn active_app(&self) -> Option<ActiveApp> {
+            None
+        }
+
+        fn write(&self, contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            state.1 = Some(contents.clone());
+            Some(state.0)
+        }
+    }
 
     fn single_instance_for(dir: &Path, port: i32) -> SingleInstanceBootstrap {
         let mut app_lock = AppLock::new(dir);
@@ -1278,10 +1325,19 @@ mod tests {
     }
 
     fn start_test_host(dir: &Path, port: i32) -> AppHost {
+        start_test_host_with_pasteboard(dir, port, Arc::new(IsolatedTestPasteboard::default()))
+    }
+
+    fn start_test_host_with_pasteboard(
+        dir: &Path,
+        port: i32,
+        pasteboard: Arc<dyn Pasteboard>,
+    ) -> AppHost {
         AppHost::start_with_single_instance(
             single_instance_for(dir, port),
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                pasteboard: Some(pasteboard),
             },
         )
         .expect("test AppHost should start")
@@ -1513,6 +1569,7 @@ mod tests {
             single,
             ServiceHostOptions {
                 apply_launch_at_login: false,
+                pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
             },
         )
         .unwrap();
@@ -1951,7 +2008,8 @@ mod tests {
     #[test]
     fn app_host_persists_shortcuts_validates_conflicts_and_handles_empty_paste_actions() {
         let dir = tempfile::tempdir().unwrap();
-        let host = start_test_host(dir.path(), 0);
+        let pasteboard = Arc::new(IsolatedTestPasteboard::default());
+        let host = start_test_host_with_pasteboard(dir.path(), 0, pasteboard.clone());
 
         assert_eq!(host.shortcut_key_catalog().len(), 81);
         let initial = host.current_shortcuts().unwrap();
@@ -2041,18 +2099,62 @@ mod tests {
             None
         );
 
-        // On macOS, writing the URL-only paste marks it as the active clipboard paste, and
-        // PlainText must still return Ok(None) rather than writing a native URL representation.
-        #[cfg(target_os = "macos")]
-        {
-            host.copy_paste(url_only_id, PasteWriteMode::Default, false)
-                .unwrap();
-            assert_eq!(
-                host.prepare_shortcut_paste(ShortcutPasteKind::PlainText)
-                    .unwrap(),
-                None
-            );
-        }
+        // Writing the URL-only paste marks it as the active clipboard paste on the isolated
+        // pasteboard, and PlainText must still return Ok(None) rather than writing a native URL
+        // representation.
+        host.copy_paste(url_only_id, PasteWriteMode::Default, false)
+            .unwrap();
+        let after_url_copy = pasteboard.last_written().unwrap();
+        assert!(
+            after_url_copy
+                .representations
+                .iter()
+                .any(|r| matches!(r, Representation::Url(_)))
+        );
+        let count_before_plain = pasteboard.change_count();
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+                .unwrap(),
+            None
+        );
+        assert_eq!(pasteboard.change_count(), count_before_plain);
+
+        // For an HTML paste with a plain-text companion item, PlainText writes ONLY text.
+        let html_id = {
+            let guard = host.service_host.read().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let html_paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::HTML.code,
+                create_time: 30_000,
+                paste_appear_item: Some(PasteItem::Html(create::html(
+                    Vec::new(),
+                    "<b>bold</b>".into(),
+                    None,
+                ))),
+                paste_collection: PasteCollection {
+                    paste_items: vec![PasteItem::Text(create::text(
+                        Vec::new(),
+                        "bold".into(),
+                        None,
+                    ))],
+                },
+                ..Default::default()
+            };
+            dao.create_paste_data(&html_paste, Some(paste_state::LOADED))
+                .unwrap()
+        };
+        host.copy_paste(html_id, PasteWriteMode::Default, false)
+            .unwrap();
+        let plain_outcome = host
+            .prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+            .unwrap()
+            .expect("PlainText should write companion PasteItem::Text");
+        assert_eq!(plain_outcome.paste_id, html_id);
+        assert_eq!(
+            pasteboard.last_written().unwrap().representations,
+            vec![Representation::Text("bold".into())]
+        );
 
         host.shutdown();
 
