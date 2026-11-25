@@ -401,25 +401,42 @@ public struct SetShortcutKeysDialogView: View {
         }
     }
 
-    private func confirmSelection() {
+    /// Validates `capturedKeys` against macOS runtime dispatch rules and persists via
+    /// `shortcutsStore`, returning `true` only when the dialog should dismiss.
+    @MainActor
+    public static func submitCapturedKeys(
+        action: ShortcutAction,
+        capturedKeys: [ShortcutKeyViewModel],
+        localeStore: LocaleStore,
+        shortcutsStore: ShortcutsStore,
+        notificationStore: NotificationStore
+    ) -> Bool {
+        guard MacShortcutKeyMapper.isSupportedBinding(action: action, keys: capturedKeys) else {
+            notificationStore.pushLocal(
+                title: localeStore.t("shortcut_invalid_combination"),
+                messageType: .error
+            )
+            return false
+        }
+
         let codes = capturedKeys.map(\.code)
         guard let result = shortcutsStore.updateShortcut(action: action, keyCodes: codes) else {
             if let message = shortcutsStore.lastErrorMessage {
                 notificationStore.pushLocal(title: message, messageType: .error)
             }
-            return
+            return false
         }
 
         switch result {
         case .updated:
-            capturedKeys = []
-            onDismiss()
+            return true
 
         case .reservedForPaste:
             notificationStore.pushLocal(
                 title: localeStore.t("shortcut_reserved_for_paste"),
                 messageType: .error
             )
+            return false
 
         case let .alreadyAssigned(conflictingAction):
             let conflictingTitle = localeStore.t(conflictingAction.localizationKey)
@@ -427,6 +444,21 @@ public struct SetShortcutKeysDialogView: View {
                 title: localeStore.t("shortcut_already_assigned", ["action": conflictingTitle]),
                 messageType: .error
             )
+            return false
+        }
+    }
+
+    private func confirmSelection() {
+        let saved = Self.submitCapturedKeys(
+            action: action,
+            capturedKeys: capturedKeys,
+            localeStore: localeStore,
+            shortcutsStore: shortcutsStore,
+            notificationStore: notificationStore
+        )
+        if saved {
+            capturedKeys = []
+            onDismiss()
         }
     }
 

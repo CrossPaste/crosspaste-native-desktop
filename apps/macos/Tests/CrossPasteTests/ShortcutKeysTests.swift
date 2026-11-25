@@ -217,6 +217,78 @@ final class ShortcutKeysTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSubmitCapturedKeysRejectsNonTriggerableMacBindingsAndKeepsOldBinding() {
+        let localeStore = LocaleStore()
+        let shortcutsStore = ShortcutsStore(allowOfflineMutations: true)
+        let notificationStore = NotificationStore()
+
+        let originalSearch = shortcutsStore.keys(for: .showSearch)
+        XCTAssertFalse(originalSearch.isEmpty)
+
+        // Bare letter 'A' cannot be registered globally via Carbon -> must be rejected.
+        let bareA = MacShortcutKeyMapper.normalize(codes: [30], catalog: catalog)
+        XCTAssertFalse(MacShortcutKeyMapper.isSupportedBinding(action: .showSearch, keys: bareA))
+        let savedBareA = SetShortcutKeysDialogView.submitCapturedKeys(
+            action: .showSearch,
+            capturedKeys: bareA,
+            localeStore: localeStore,
+            shortcutsStore: shortcutsStore,
+            notificationStore: notificationStore
+        )
+        XCTAssertFalse(savedBareA)
+        XCTAssertEqual(shortcutsStore.keys(for: .showSearch), originalSearch)
+        XCTAssertEqual(notificationStore.activeToasts.first?.messageType, .error)
+        XCTAssertEqual(
+            notificationStore.activeToasts.first?.title,
+            localeStore.t("shortcut_invalid_combination")
+        )
+
+        // Modifier-only Shift cannot trigger either ShowSearch or HideWindow -> must be rejected.
+        let onlyShift = MacShortcutKeyMapper.normalize(codes: [MacShortcutKeyMapper.vcShift], catalog: catalog)
+        XCTAssertFalse(MacShortcutKeyMapper.isSupportedBinding(action: .showSearch, keys: onlyShift))
+        XCTAssertFalse(MacShortcutKeyMapper.isSupportedBinding(action: .hideWindow, keys: onlyShift))
+        let savedShift = SetShortcutKeysDialogView.submitCapturedKeys(
+            action: .showSearch,
+            capturedKeys: onlyShift,
+            localeStore: localeStore,
+            shortcutsStore: shortcutsStore,
+            notificationStore: notificationStore
+        )
+        XCTAssertFalse(savedShift)
+        XCTAssertEqual(shortcutsStore.keys(for: .showSearch), originalSearch)
+
+        // Bare Esc is supported for HideWindow, bare F8 and modified Shift+Cmd+T are supported globally.
+        let bareEsc = MacShortcutKeyMapper.normalize(codes: [MacShortcutKeyMapper.vcEscape], catalog: catalog)
+        XCTAssertTrue(MacShortcutKeyMapper.isSupportedBinding(action: .hideWindow, keys: bareEsc))
+        let bareF8 = MacShortcutKeyMapper.normalize(codes: [66], catalog: catalog)
+        XCTAssertTrue(MacShortcutKeyMapper.isSupportedBinding(action: .showSearch, keys: bareF8))
+
+        let shiftCmdT = MacShortcutKeyMapper.normalize(codes: [42, 3675, 20], catalog: catalog)
+        XCTAssertTrue(
+            SetShortcutKeysDialogView.submitCapturedKeys(
+                action: .pastePlainText,
+                capturedKeys: shiftCmdT,
+                localeStore: localeStore,
+                shortcutsStore: shortcutsStore,
+                notificationStore: notificationStore
+            )
+        )
+        XCTAssertEqual(shortcutsStore.keys(for: .pastePlainText).map(\.label), ["⇧", "⌘", "T"])
+
+        // Empty capture clears the binding.
+        XCTAssertTrue(
+            SetShortcutKeysDialogView.submitCapturedKeys(
+                action: .pastePlainText,
+                capturedKeys: [],
+                localeStore: localeStore,
+                shortcutsStore: shortcutsStore,
+                notificationStore: notificationStore
+            )
+        )
+        XCTAssertTrue(shortcutsStore.keys(for: .pastePlainText).isEmpty)
+    }
+
     // MARK: - GlobalHotKeyManager
 
     func testGlobalHotKeyManagerAppliesSnapshotAndSuspendsDuringEdit() {

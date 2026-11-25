@@ -113,21 +113,28 @@ impl<'a> PasteCollector<'a> {
 
     /// Releases the collected items, or deletes the row when nothing was collected, every
     /// collected representation failed, or the release failed.
-    pub fn complete_collect(&self, id: i64) {
+    ///
+    /// Returns `Some(id)` when the paste was released as `LOADED`, or `None` when it was deleted
+    /// or discarded as a duplicate.
+    pub fn complete_collect(&self, id: i64) -> Option<i64> {
         let mut active =
             (0..self.pre_collectors.len()).filter(|&i| !self.pre_collectors[i].is_empty());
         let none_active = active.clone().next().is_none();
         if none_active || active.all(|i| self.update_errors[i]) {
             self.mark_delete_paste_data(id);
-            return;
+            return None;
         }
-        if let Err(e) = self.release_service.release_local_paste_data(
+        match self.release_service.release_local_paste_data(
             id,
             self.items(),
             self.source_context.target_app_instance_ids.clone(),
         ) {
-            error!("Failed to complete paste {id}: {e}");
-            self.mark_delete_paste_data(id);
+            Ok(released_id) => released_id,
+            Err(e) => {
+                error!("Failed to complete paste {id}: {e}");
+                self.mark_delete_paste_data(id);
+                None
+            }
         }
     }
 

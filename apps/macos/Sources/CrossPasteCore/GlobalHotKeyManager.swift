@@ -152,6 +152,31 @@ public enum MacShortcutKeyMapper {
         return CarbonHotKeySpec(keyCode: triggerKey.rawCode, modifiers: carbonModifiers)
     }
 
+    /// Whether `keys` can actually be dispatched at runtime on macOS for `action`.
+    ///
+    /// - Empty is always supported (unassigns/clears the action).
+    /// - `hideWindow` is observed via `.keyDown` monitors, so it requires exactly one non-modifier
+    ///   key (with or without modifiers, e.g. `Esc` or `⇧⌘H`).
+    /// - All other editable global actions use Carbon `RegisterEventHotKey`, so they must yield a
+    ///   valid `CarbonHotKeySpec` (one non-modifier key with at least one modifier, or `F1..F20`).
+    public static func isSupportedBinding(
+        action: ShortcutAction,
+        keys: [ShortcutKeyViewModel]
+    ) -> Bool {
+        if keys.isEmpty {
+            return true
+        }
+        if action == .hideWindow {
+            return keys.filter { !$0.isModifier }.count == 1
+        }
+        let probe = ShortcutBindingViewModel(
+            action: action,
+            keys: keys,
+            hasReservedPasteConflict: false
+        )
+        return carbonSpec(for: probe) != nil
+    }
+
     /// Checks whether a local/passive AppKit `.keyDown` event exactly matches `binding`.
     public static func matchesEvent(
         binding: ShortcutBindingViewModel,

@@ -58,10 +58,6 @@ pub struct AppHost {
     shortcuts: Arc<ShortcutsService>,
     devices: Arc<DevicesService>,
     history: Mutex<Option<Arc<HistoryService>>>,
-    /// Tracks `(paste_id, latest_db_create_time_at_selection)` when the user explicitly writes a
-    /// paste to the clipboard, so `paste_plain_text` / `paste_primary_type` follow the active
-    /// clipboard item while automatically deferring to any newly captured paste.
-    current_paste_selection: Mutex<Option<(i64, i64)>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
 }
@@ -167,7 +163,6 @@ impl AppHost {
             shortcuts,
             devices,
             history: Mutex::new(Some(history)),
-            current_paste_selection: Mutex::new(None),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
         })
@@ -609,7 +604,6 @@ impl AppHost {
         if update_create_time {
             paste_dao.update_create_time(paste_id)?;
         }
-        self.record_current_paste_selection(&paste_dao, paste_id);
 
         Ok(PasteWriteOutcome {
             paste_id,
@@ -624,8 +618,9 @@ impl AppHost {
     /// updates its `create_time`, and returns `Ok(Some(outcome))` so the native shell can wait
     /// for shortcut modifiers to release and simulate the configured paste keystroke.
     ///
-    /// Returns `Ok(None)` when there is no matching paste (or no plain-text representation for
-    /// `PlainText`).
+    /// Returns `Ok(None)` when there is no matching paste (including when the live system
+    /// clipboard does not correspond to a captured/written paste for `PlainText`/`PrimaryType`,
+    /// or when the current paste has no `PasteItem::Text` for `PlainText`).
     pub fn prepare_shortcut_paste(
         &self,
         kind: ShortcutPasteKind,
@@ -645,9 +640,35 @@ impl AppHost {
             )
         };
 
+        let pasteboard = match pasteboard {
+            Some(pb) => pb,
+            None => {
+                return match kind {
+                    ShortcutPasteKind::PlainText | ShortcutPasteKind::PrimaryType => Ok(None),
+                    ShortcutPasteKind::LocalLast | ShortcutPasteKind::RemoteLast => {
+                        let local = matches!(kind, ShortcutPasteKind::LocalLast);
+                        let has_target = !paste_dao
+                            .search_paste_data(&PasteSearch {
+                                local: Some(local),
+                                ..PasteSearch::new(Vec::new(), 1)
+                            })?
+                            .is_empty();
+                        if has_target {
+                            Err(UiError::PasteboardUnavailable)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                };
+            }
+        };
+
         let target = match kind {
             ShortcutPasteKind::PlainText | ShortcutPasteKind::PrimaryType => {
-                self.resolve_current_paste(&paste_dao)?
+                match runtime.block_on(pasteboard.current_paste_id()) {
+                    Some(id) => paste_dao.get_no_delete_paste_data(id)?,
+                    None => None,
+                }
             }
             ShortcutPasteKind::LocalLast => paste_dao
                 .search_paste_data(&PasteSearch {
@@ -668,22 +689,20 @@ impl AppHost {
         let Some(paste) = target else {
             return Ok(None);
         };
-        let pasteboard = pasteboard.ok_or(UiError::PasteboardUnavailable)?;
 
         let written = match kind {
             ShortcutPasteKind::PlainText => {
-                let plain_item = paste
+                let Some(item) = paste
                     .appear_items()
                     .find(|item| matches!(item, PasteItem::Text(_)))
-                    .or_else(|| {
-                        paste
-                            .appear_items()
-                            .find(|item| matches!(item, PasteItem::Url(_) | PasteItem::Color(_)))
-                    });
-                let Some(item) = plain_item else {
+                else {
                     return Ok(None);
                 };
-                runtime.block_on(pasteboard.try_write_pasteboard_item(item, true))
+                runtime.block_on(pasteboard.try_write_pasteboard_item_with_id(
+                    Some(paste.id),
+                    item,
+                    true,
+                ))
             }
             ShortcutPasteKind::PrimaryType => runtime.block_on(pasteboard.try_write_pasteboard(
                 &paste,
@@ -703,52 +722,12 @@ impl AppHost {
         }
 
         paste_dao.update_create_time(paste.id)?;
-        self.record_current_paste_selection(&paste_dao, paste.id);
 
         Ok(Some(PasteWriteOutcome {
             paste_id: paste.id,
             written_to_clipboard: true,
             ready_to_paste: true,
         }))
-    }
-
-    fn record_current_paste_selection(
-        &self,
-        paste_dao: &crosspaste_storage::paste::SqlPasteDao,
-        paste_id: i64,
-    ) {
-        let latest_create_time = paste_dao
-            .get_latest_loaded_paste_data()
-            .ok()
-            .flatten()
-            .map_or(0, |p| p.create_time);
-        *self
-            .current_paste_selection
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((paste_id, latest_create_time));
-    }
-
-    fn resolve_current_paste(
-        &self,
-        paste_dao: &crosspaste_storage::paste::SqlPasteDao,
-    ) -> Result<Option<crosspaste_core::paste::PasteData>, UiError> {
-        let latest = paste_dao.get_latest_loaded_paste_data()?;
-        let selected = *self
-            .current_paste_selection
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((selected_id, seen_latest_create_time)) = selected {
-            let newer_arrived = latest
-                .as_ref()
-                .is_some_and(|p| p.id != selected_id && p.create_time > seen_latest_create_time);
-            if !newer_arrived
-                && let Some(paste) = paste_dao.get_no_delete_paste_data(selected_id)?
-            {
-                return Ok(Some(paste));
-            }
-        }
-        Ok(latest)
     }
 
     /// Prepares the selected paste for immediate pasting from the history panel: writes it to the
@@ -2013,6 +1992,67 @@ mod tests {
                 .unwrap(),
             None
         );
+
+        // Even when history contains a text paste, PlainText / PrimaryType must NOT fall back to
+        // stale DB history when the live clipboard has no tracked capture/write (P1 #1).
+        let (stale_text_id, url_only_id) = {
+            let guard = host.service_host.read().unwrap();
+            let dao = guard.as_ref().unwrap().app().unwrap().paste_dao();
+            let text_paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 10_000,
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    "stale history text".into(),
+                    None,
+                ))),
+                ..Default::default()
+            };
+            let text_id = dao
+                .create_paste_data(&text_paste, Some(paste_state::LOADED))
+                .unwrap();
+
+            let url_paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::URL.code,
+                create_time: 20_000,
+                paste_appear_item: Some(PasteItem::Url(create::url(
+                    Vec::new(),
+                    "https://example.com",
+                    None,
+                ))),
+                ..Default::default()
+            };
+            let url_id = dao
+                .create_paste_data(&url_paste, Some(paste_state::LOADED))
+                .unwrap();
+            (text_id, url_id)
+        };
+        assert_ne!(stale_text_id, url_only_id);
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::PrimaryType)
+                .unwrap(),
+            None
+        );
+
+        // On macOS, writing the URL-only paste marks it as the active clipboard paste, and
+        // PlainText must still return Ok(None) rather than writing a native URL representation.
+        #[cfg(target_os = "macos")]
+        {
+            host.copy_paste(url_only_id, PasteWriteMode::Default, false)
+                .unwrap();
+            assert_eq!(
+                host.prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+                    .unwrap(),
+                None
+            );
+        }
 
         host.shutdown();
 

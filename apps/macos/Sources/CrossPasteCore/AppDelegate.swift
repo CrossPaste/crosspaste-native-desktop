@@ -111,6 +111,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
     private let pastePanelController: PastePanelWindowController
+    private let fallbackHUD: FallbackHUD
     private let pasteKeystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher()
     private let shortcutPasteQueue = DispatchQueue(
         label: "com.crosspaste.macos.shortcut-paste",
@@ -151,6 +152,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             localeStore: localeStore,
             notificationStore: notificationStore
         )
+        self.fallbackHUD = FallbackHUD()
         super.init()
         self.localeStore.onLocaleChanged = { [weak self] _ in
             self?.refreshLocalizedMenuTitles()
@@ -625,13 +627,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                     defer { self.isShortcutPasteInFlight = false }
                     guard outcome.readyToPaste, isTrusted else {
                         let shortcut = self.shortcutsStore.pasteShortcutDisplayString
-                        self.notificationStore.pushLocal(
-                            title: self.localeStore.t(
-                                "paste_manually_required",
-                                ["shortcut": shortcut]
-                            ),
-                            messageType: .info
+                        let message = self.localeStore.t(
+                            "paste_manually_required",
+                            ["shortcut": shortcut]
                         )
+                        self.fallbackHUD.show(message: message)
                         return
                     }
 
@@ -645,10 +645,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.isShortcutPasteInFlight = false
-                    self.notificationStore.pushLocal(
-                        title: self.localeStore.t("copy_failed"),
-                        messageType: .error
-                    )
+                    let message = self.localeStore.t("copy_failed")
+                    self.fallbackHUD.show(message: message)
                 }
             }
         }
