@@ -1,0 +1,360 @@
+import CrossPasteFFI
+import Foundation
+
+/// Outcome of clicking a row in the Floating Paste Panel.
+public enum PastePanelPasteOutcome: Equatable, Sendable {
+    case ignoredBusy
+    case pastedAutomatically(pasteId: Int64)
+    case copiedManualPasteRequired(pasteId: Int64)
+    case failed(message: String)
+}
+
+/// Main-actor view model for the Floating Paste Panel (`CrossPaste Paste Panel`), porting Kotlin
+/// `PastePanelViewModel.kt` 1:1:
+/// - Unfiltered newest-first clipboard history with live updates and cursor pagination (`PAGE_SIZE = 50`).
+/// - Highlights the last pasted item by stable `pasteId` so newly captured items never shift it.
+/// - Resets highlight and loaded page count every time the panel opens (`onShown`).
+/// - Guards against double-click duplicate pastes with a `500 ms` repeat-press lock (`REPEAT_PRESS_GUARD`).
+/// - Writes the clipboard with `local_only = true` and `update_create_time = false` (via `pasteSelected`)
+///   so history order stays stable while walking through items.
+@MainActor
+public final class PastePanelStore: ObservableObject {
+    @Published public private(set) var items: [PasteCardViewModel] = []
+    @Published public private(set) var highlightedPasteId: Int64?
+    @Published public private(set) var hasMore: Bool = false
+    @Published public private(set) var isLoadingMore: Bool = false
+    @Published public private(set) var themeMode: ThemeMode = .system
+    @Published public private(set) var uiFontFamily: String?
+
+    public let localeStore: LocaleStore
+    private let notificationStore: NotificationStore?
+    private let permissionChecker: AccessibilityPermissionChecking
+    private let keystrokeDispatcher: PasteKeystrokeDispatching
+    private let pageSize: UInt32
+    private let repeatPressGuardNanoseconds: UInt64
+
+    private let workQueue = DispatchQueue(label: "com.crosspaste.macos.paste-panel", qos: .userInitiated)
+    private var host: AppHostProtocol?
+    private var subscriptionHandle: SubscriptionHandleProtocol?
+    private var listenerBridge: HistoryListenerBridge?
+    private var subscriptionEpoch: UInt64 = 0
+    private var isSubscribed: Bool = false
+    private var lastAppliedRevision: UInt64 = 0
+    private var firstPageItems: [PasteCardViewModel] = []
+    private var extraPageItems: [PasteCardViewModel] = []
+    private var nextCursor: HistoryCursor?
+    private var isPasteInFlight: Bool = false
+
+    public init(
+        localeStore: LocaleStore,
+        notificationStore: NotificationStore? = nil,
+        permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
+        keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
+        pageSize: UInt32 = PastePanelMetrics.pageSize,
+        repeatPressGuardNanoseconds: UInt64 = PastePanelMetrics.repeatPressGuardNanoseconds
+    ) {
+        self.localeStore = localeStore
+        self.notificationStore = notificationStore
+        self.permissionChecker = permissionChecker
+        self.keystrokeDispatcher = keystrokeDispatcher
+        self.pageSize = max(1, pageSize)
+        self.repeatPressGuardNanoseconds = repeatPressGuardNanoseconds
+    }
+
+    public var highlightedIndex: Int {
+        guard let highlightedPasteId else { return -1 }
+        return items.firstIndex(where: { $0.id == highlightedPasteId }) ?? -1
+    }
+
+    public func updateThemeMode(_ mode: ThemeMode) {
+        if themeMode != mode {
+            themeMode = mode
+        }
+    }
+
+    public func updateUIFontFamily(_ family: String?) {
+        if uiFontFamily != family {
+            uiFontFamily = family
+        }
+    }
+
+    /// Mirrors Kotlin `PastePanelViewModel.onShown()`: every open starts fresh with nothing
+    /// highlighted and the first page subscribed.
+    public func onShown(host: AppHostProtocol) {
+        onHidden()
+
+        self.host = host
+        self.highlightedPasteId = nil
+        self.isSubscribed = true
+        self.lastAppliedRevision = 0
+        self.firstPageItems = []
+        self.extraPageItems = []
+        self.nextCursor = nil
+        self.hasMore = false
+        self.isLoadingMore = false
+
+        let epoch = subscriptionEpoch
+        let query = makeQuery(after: nil)
+        let bridge = HistoryListenerBridge { [weak self] snapshot in
+            self?.applySnapshot(snapshot)
+        }
+        self.listenerBridge = bridge
+
+        workQueue.async { [weak self] in
+            do {
+                let handle = try host.subscribeHistory(initialQuery: query, listener: bridge)
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        handle.cancel()
+                        return
+                    }
+                    guard self.isSubscribed, self.subscriptionEpoch == epoch, self.listenerBridge === bridge else {
+                        handle.cancel()
+                        return
+                    }
+                    self.subscriptionHandle = handle
+                }
+            } catch {
+                // Keep store idle if host is shutting down.
+            }
+        }
+    }
+
+    public func onHidden() {
+        subscriptionEpoch &+= 1
+        isSubscribed = false
+        isLoadingMore = false
+        listenerBridge?.invalidate()
+        listenerBridge = nil
+        let oldHandle = subscriptionHandle
+        subscriptionHandle = nil
+        host = nil
+        if let oldHandle {
+            workQueue.async {
+                oldHandle.cancel()
+            }
+        }
+    }
+
+    /// Loads the next page of history items when the tail comes into view.
+    public func loadMore() {
+        guard isSubscribed, !isLoadingMore, hasMore, let cursor = nextCursor, let host else {
+            return
+        }
+        isLoadingMore = true
+        let epoch = subscriptionEpoch
+        let query = makeQuery(after: cursor)
+
+        workQueue.async { [weak self] in
+            let page = try? host.queryHistoryPage(query: query)
+            Task { @MainActor [weak self] in
+                guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
+                self.isLoadingMore = false
+                guard let page else { return }
+                self.extraPageItems.append(contentsOf: page.items)
+                self.nextCursor = page.nextCursor
+                self.hasMore = page.hasMore && page.nextCursor != nil
+                self.rebuildVisibleItems()
+            }
+        }
+    }
+
+    /// Writes `item` to the clipboard (preserving history order) and pastes into the currently
+    /// focused app without activating CrossPaste. Double-clicks arriving within
+    /// `repeatPressGuardNanoseconds` are dropped.
+    public func paste(
+        item: PasteCardViewModel,
+        onComplete: (@MainActor (PastePanelPasteOutcome) -> Void)? = nil
+    ) {
+        guard !isPasteInFlight else {
+            onComplete?(.ignoredBusy)
+            return
+        }
+        guard let host else {
+            onComplete?(.failed(message: "Service unavailable."))
+            return
+        }
+
+        isPasteInFlight = true
+        let pasteId = item.id
+        let pasteEpoch = subscriptionEpoch
+        let guardNs = repeatPressGuardNanoseconds
+        let checker = permissionChecker
+        let dispatcher = keystrokeDispatcher
+
+        workQueue.async { [weak self] in
+            do {
+                let outcome = try host.pasteSelected(pasteId: pasteId, mode: .default)
+                let canAutoPaste = outcome.writtenToClipboard
+                    && outcome.readyToPaste
+                    && checker.isAccessibilityTrusted()
+
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard outcome.writtenToClipboard else {
+                        self.isPasteInFlight = false
+                        onComplete?(.failed(message: "Failed to write item to clipboard."))
+                        return
+                    }
+
+                    let result: PastePanelPasteOutcome
+                    if canAutoPaste {
+                        dispatcher.sendCommandV()
+                        result = .pastedAutomatically(pasteId: pasteId)
+                    } else {
+                        self.notifyManualPasteRequired()
+                        result = .copiedManualPasteRequired(pasteId: pasteId)
+                    }
+
+                    if self.subscriptionEpoch == pasteEpoch {
+                        self.highlightedPasteId = pasteId
+                    }
+                    onComplete?(result)
+
+                    if guardNs > 0 {
+                        try? await Task.sleep(nanoseconds: guardNs)
+                    }
+                    self.isPasteInFlight = false
+                }
+            } catch let error as CrossPasteError {
+                Task { @MainActor [weak self] in
+                    self?.isPasteInFlight = false
+                    onComplete?(.failed(message: AppLifecycleController.describe(error)))
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.isPasteInFlight = false
+                    onComplete?(.failed(message: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    /// Direct snapshot injection helper for deterministic unit testing.
+    public func applySnapshotForTesting(_ snapshot: HistorySnapshot) {
+        isSubscribed = true
+        applySnapshot(snapshot)
+    }
+
+    /// Direct host injection helper for unit tests that exercise `paste(item:)` without starting
+    /// a live subscription stream.
+    public func attachHostForTesting(_ host: AppHostProtocol) {
+        self.host = host
+    }
+
+    private func makeQuery(after cursor: HistoryCursor?) -> HistoryQuery {
+        HistoryQuery(
+            generation: 1,
+            searchText: "",
+            kindFilter: [],
+            localOnly: nil,
+            tagId: nil,
+            limit: pageSize,
+            after: cursor
+        )
+    }
+
+    private func applySnapshot(_ snapshot: HistorySnapshot) {
+        guard isSubscribed else { return }
+        if snapshot.revision < lastAppliedRevision {
+            return
+        }
+        lastAppliedRevision = snapshot.revision
+        firstPageItems = snapshot.items
+
+        if extraPageItems.isEmpty {
+            nextCursor = snapshot.nextCursor
+            hasMore = snapshot.hasMore && snapshot.nextCursor != nil
+            rebuildVisibleItems()
+            return
+        }
+
+        // Preserve any already-paged tail items if the user scrolled past page 1 while new items
+        // arrived; refresh the tail synchronously off the main actor when a cursor exists.
+        guard let cursor = snapshot.nextCursor, snapshot.hasMore, let host else {
+            extraPageItems = []
+            nextCursor = snapshot.nextCursor
+            hasMore = snapshot.hasMore && snapshot.nextCursor != nil
+            rebuildVisibleItems()
+            return
+        }
+
+        let targetExtraCount = extraPageItems.count
+        let epoch = subscriptionEpoch
+        let expectedRevision = snapshot.revision
+        let pageLimit = pageSize
+
+        workQueue.async { [weak self] in
+            var collected: [PasteCardViewModel] = []
+            var currentCursor: HistoryCursor? = cursor
+            var more = true
+
+            while collected.count < targetExtraCount, let activeCursor = currentCursor {
+                let remaining = targetExtraCount - collected.count
+                let limit = min(pageLimit, UInt32(max(1, remaining)))
+                let query = HistoryQuery(
+                    generation: 1,
+                    searchText: "",
+                    kindFilter: [],
+                    localOnly: nil,
+                    tagId: nil,
+                    limit: limit,
+                    after: activeCursor
+                )
+                guard let page = try? host.queryHistoryPage(query: query) else {
+                    break
+                }
+                collected.append(contentsOf: page.items)
+                currentCursor = page.nextCursor
+                more = page.hasMore && page.nextCursor != nil
+                if page.items.isEmpty || !more {
+                    break
+                }
+            }
+
+            let finalCollected = collected
+            let finalCursor = currentCursor
+            let finalMore = more
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.isSubscribed,
+                      self.subscriptionEpoch == epoch,
+                      self.lastAppliedRevision == expectedRevision
+                else {
+                    return
+                }
+                self.extraPageItems = finalCollected
+                self.nextCursor = finalCursor
+                self.hasMore = finalMore && finalCursor != nil
+                self.rebuildVisibleItems()
+            }
+        }
+    }
+
+    private func rebuildVisibleItems() {
+        var seen = Set<Int64>()
+        var merged: [PasteCardViewModel] = []
+        merged.reserveCapacity(firstPageItems.count + extraPageItems.count)
+        for item in firstPageItems {
+            if seen.insert(item.id).inserted {
+                merged.append(item)
+            }
+        }
+        for item in extraPageItems {
+            if seen.insert(item.id).inserted {
+                merged.append(item)
+            }
+        }
+        items = merged
+    }
+
+    private func notifyManualPasteRequired() {
+        guard let notificationStore else { return }
+        notificationStore.pushLocal(
+            title: localeStore.t("copy_successful"),
+            message: localeStore.t("paste_manually_required", ["shortcut": "⌘V"]),
+            messageType: .info,
+            durationMs: 3_000
+        )
+    }
+}

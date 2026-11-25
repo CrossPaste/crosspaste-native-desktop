@@ -1,0 +1,688 @@
+import AppKit
+@testable import CrossPasteCore
+import CrossPasteFFI
+import XCTest
+
+final class PastePanelAndTrayTests: XCTestCase {
+    // MARK: - Placement & Geometry (1:1 with Kotlin PastePanelPlacementTest.kt)
+
+    // In Kotlin's top-down coordinates: screen = (0, 25) .. (1440, 900), height = 875.
+    // Equivalent AppKit bottom-left Y-up usableFrame on a 1440×900 display (25 pt menu bar at top):
+    // origin = (0, 0), size = (1440, 875), so minY = 0 (bottom), maxY = 875 (below menu bar).
+    private let screen = NSRect(x: 0, y: 0, width: 1440, height: 875)
+    private let panel = NSSize(width: 300, height: 420)
+
+    /// Helper converting Kotlin top-down `(x, topY)` on a 900 pt display into an AppKit `NSRect`.
+    private func buttonAtTopDown(x: CGFloat, topY: CGFloat, size: CGFloat = 48) -> NSRect {
+        let appKitMinY = 900 - topY - size
+        return NSRect(x: x, y: appKitMinY, width: size, height: size)
+    }
+
+    func testPanelOpensToLeftOfButtonTopAligned() {
+        let btn = buttonAtTopDown(x: 1376, topY: 200)
+        let result = PastePanelMetrics.panelFrameBeside(
+            buttonFrame: btn,
+            usableFrame: screen,
+            panelSize: panel,
+            gap: PastePanelMetrics.panelGap
+        )
+        XCTAssertEqual(result.minX, 1376 - 16 - 300)
+        // Top-aligned: panel.maxY == btn.maxY == 900 - 200 == 700.
+        XCTAssertEqual(result.maxY, btn.maxY)
+        XCTAssertEqual(result.size, panel)
+    }
+
+    func testPanelOpensToRightWhenLeftWouldLeaveScreen() {
+        let btn = buttonAtTopDown(x: 100, topY: 200)
+        let result = PastePanelMetrics.panelFrameBeside(
+            buttonFrame: btn,
+            usableFrame: screen,
+            panelSize: panel,
+            gap: PastePanelMetrics.panelGap
+        )
+        XCTAssertEqual(result.minX, 148 + 16)
+        XCTAssertEqual(result.maxY, btn.maxY)
+    }
+
+    func testPanelIsPushedUpNearBottomEdge() {
+        // topY = 800 on 900 pt display -> only 100 pt below button top; panel height 420 must clamp to minY = 0.
+        let btn = buttonAtTopDown(x: 1376, topY: 800)
+        let result = PastePanelMetrics.panelFrameBeside(
+            buttonFrame: btn,
+            usableFrame: screen,
+            panelSize: panel,
+            gap: PastePanelMetrics.panelGap
+        )
+        XCTAssertEqual(result.minY, 0)
+        // In top-down coords, top = 900 - 420 = 480 (exact Kotlin PastePanelPlacementTest assertion).
+        XCTAssertEqual(900 - result.maxY, 480)
+    }
+
+    func testPanelIsPushedDownBelowMenuBarNearTopEdge() {
+        // topY = 0 (above menu bar); usable maxY = 875 (below 25 pt menu bar).
+        let btn = buttonAtTopDown(x: 1376, topY: 0)
+        let result = PastePanelMetrics.panelFrameBeside(
+            buttonFrame: btn,
+            usableFrame: screen,
+            panelSize: panel,
+            gap: PastePanelMetrics.panelGap
+        )
+        XCTAssertEqual(result.maxY, 875)
+        // In top-down coords, top = 900 - 875 = 25 (exact Kotlin PastePanelPlacementTest assertion).
+        XCTAssertEqual(900 - result.maxY, 25)
+    }
+
+    func testDefaultButtonFrameDocksRightEdgeVerticallyCentered() {
+        let normal = PastePanelMetrics.defaultButtonFrame(
+            in: screen,
+            size: PastePanelMetrics.buttonSize(for: .normal)
+        )
+        XCTAssertEqual(normal.width, 48)
+        XCTAssertEqual(normal.height, 48)
+        XCTAssertEqual(normal.minX, 1440 - 48 - 16)
+        XCTAssertEqual(normal.minY, floor((875 - 48) / 2.0))
+
+        let small = PastePanelMetrics.defaultButtonFrame(
+            in: screen,
+            size: PastePanelMetrics.buttonSize(for: .small)
+        )
+        XCTAssertEqual(small.width, 36)
+        XCTAssertEqual(small.height, 36)
+        XCTAssertEqual(small.minX, 1440 - 36 - 16)
+    }
+
+    func testResizeButtonPreservesTopLeftCorner() {
+        let original = NSRect(x: 1376, y: 400, width: 48, height: 48)
+        let shrunk = PastePanelMetrics.resizedButtonFrame(from: original, newSize: 36)
+        XCTAssertEqual(shrunk.minX, original.minX)
+        XCTAssertEqual(shrunk.maxY, original.maxY)
+        XCTAssertEqual(shrunk.width, 36)
+        XCTAssertEqual(shrunk.height, 36)
+
+        let restored = PastePanelMetrics.resizedButtonFrame(from: shrunk, newSize: 48)
+        XCTAssertEqual(restored, original)
+    }
+
+    func testIsFrameOnAnyDisplayDetectsUnpluggedMonitor() {
+        let primary = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let external = NSRect(x: 1440, y: 0, width: 1920, height: 1080)
+        let onExternal = NSRect(x: 3300, y: 500, width: 48, height: 48)
+
+        XCTAssertTrue(PastePanelMetrics.isFrameOnAnyDisplay(onExternal, displayFrames: [primary, external]))
+        XCTAssertFalse(PastePanelMetrics.isFrameOnAnyDisplay(onExternal, displayFrames: [primary]))
+    }
+
+    // MARK: - Fullscreen Probe & Coordinate Conversion
+
+    func testAppKitToCoreGraphicsRectConversion() {
+        let primaryHeight: CGFloat = 900
+        // Top-right button 25 pt below top edge in AppKit: maxY = 875, minY = 827.
+        let appKitRect = NSRect(x: 1376, y: 827, width: 48, height: 48)
+        let cg = PastePanelMetrics.cgRect(fromAppKitRect: appKitRect, primaryScreenHeight: primaryHeight)
+        XCTAssertEqual(cg, CGRect(x: 1376, y: 25, width: 48, height: 48))
+
+        // Bottom-left corner in AppKit (minY = 0, height = 48) -> CG y = 852.
+        let bottomRect = NSRect(x: 0, y: 0, width: 48, height: 48)
+        let cgBottom = PastePanelMetrics.cgRect(fromAppKitRect: bottomRect, primaryScreenHeight: primaryHeight)
+        XCTAssertEqual(cgBottom, CGRect(x: 0, y: 852, width: 48, height: 48))
+    }
+
+    func testHasFullscreenWindowPredicate() {
+        let displayBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let ownPid: Int32 = 100
+
+        // Own window filling display does NOT count as fullscreen suppression.
+        XCTAssertFalse(
+            PastePanelMetrics.hasFullscreenWindow(
+                windowEntries: [.init(layer: 0, ownerPid: ownPid, bounds: displayBounds)],
+                displayBounds: displayBounds,
+                ownPid: ownPid
+            )
+        )
+
+        // Non-zero layer (e.g., overlay / wallpaper) does NOT count.
+        XCTAssertFalse(
+            PastePanelMetrics.hasFullscreenWindow(
+                windowEntries: [.init(layer: 25, ownerPid: 200, bounds: displayBounds)],
+                displayBounds: displayBounds,
+                ownPid: ownPid
+            )
+        )
+
+        // Partial window (below menu bar) does NOT count.
+        XCTAssertFalse(
+            PastePanelMetrics.hasFullscreenWindow(
+                windowEntries: [.init(layer: 0, ownerPid: 200, bounds: CGRect(x: 0, y: 25, width: 1440, height: 875))],
+                displayBounds: displayBounds,
+                ownPid: ownPid
+            )
+        )
+
+        // Another app's layer-0 window matching exact display bounds DOES count.
+        XCTAssertTrue(
+            PastePanelMetrics.hasFullscreenWindow(
+                windowEntries: [
+                    .init(layer: 3, ownerPid: 200, bounds: CGRect(x: 0, y: 0, width: 1440, height: 40)),
+                    .init(layer: 0, ownerPid: 200, bounds: displayBounds),
+                ],
+                displayBounds: displayBounds,
+                ownPid: ownPid
+            )
+        )
+    }
+
+    // MARK: - Row Formatting
+
+    func testRowTitleFormattingMatchesKotlinPriorityAndWhitespaceCollapse() {
+        let editedCard = makeCard(id: 1, kind: .text, preview: "body text", title: "My Snippet")
+        XCTAssertEqual(
+            PastePanelRowFormatter.rowTitle(for: editedCard, localizedTypeName: "Text"),
+            "My Snippet"
+        )
+
+        let multilineCard = makeCard(id: 2, kind: .text, preview: "  hello\n\t  world\r\nfoo  ", title: nil)
+        XCTAssertEqual(
+            PastePanelRowFormatter.rowTitle(for: multilineCard, localizedTypeName: "Text"),
+            "hello world foo"
+        )
+
+        let loadingCard = makeCard(id: 3, kind: .image, preview: "ignored", title: nil, isLoading: true)
+        XCTAssertEqual(
+            PastePanelRowFormatter.rowTitle(for: loadingCard, localizedTypeName: "Image"),
+            "Image"
+        )
+
+        let blankPreviewCard = makeCard(id: 4, kind: .html, preview: "   \n\t  ", title: nil)
+        XCTAssertEqual(
+            PastePanelRowFormatter.rowTitle(for: blankPreviewCard, localizedTypeName: "HTML"),
+            "HTML"
+        )
+    }
+
+    // MARK: - Non-Activating Panels
+
+    @MainActor
+    func testFloatingButtonAndListPanelsAreStrictlyNonActivating() {
+        let buttonPanel = PastePanelButtonPanel(contentRect: NSRect(x: 0, y: 0, width: 48, height: 48))
+        XCTAssertFalse(buttonPanel.canBecomeKey)
+        XCTAssertFalse(buttonPanel.canBecomeMain)
+        XCTAssertTrue(buttonPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertEqual(buttonPanel.title, PastePanelMetrics.buttonWindowTitle)
+        XCTAssertEqual(
+            buttonPanel.level.rawValue,
+            Int(CGWindowLevelForKey(.popUpMenuWindow))
+        )
+
+        let listPanel = PastePanelListPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 420))
+        XCTAssertFalse(listPanel.canBecomeKey)
+        XCTAssertFalse(listPanel.canBecomeMain)
+        XCTAssertTrue(listPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertEqual(listPanel.title, PastePanelMetrics.panelWindowTitle)
+        XCTAssertEqual(
+            listPanel.level.rawValue,
+            Int(CGWindowLevelForKey(.popUpMenuWindow))
+        )
+    }
+
+    // MARK: - PastePanelStore (1:1 with Kotlin PastePanelViewModelTest.kt)
+
+    @MainActor
+    func testPastePanelStoreAutoPastesHighlightsAndGuardsDoubleClick() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let notificationStore = NotificationStore()
+        let keystrokeSpy = RecordingPasteKeystrokeDispatcher()
+        let host = PastePanelProbeHost()
+        let store = PastePanelStore(
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: keystrokeSpy,
+            repeatPressGuardNanoseconds: 250_000_000
+        )
+        store.attachHostForTesting(host)
+
+        let item1 = makeCard(id: 101, kind: .text, preview: "First")
+        let item2 = makeCard(id: 102, kind: .text, preview: "Second")
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 1, queryGeneration: 1, items: [item1, item2], nextCursor: nil, hasMore: false)
+        )
+
+        let firstDone = expectation(description: "first paste completes")
+        var firstOutcome: PastePanelPasteOutcome?
+        store.paste(item: item2) { outcome in
+            firstOutcome = outcome
+            firstDone.fulfill()
+        }
+
+        // Immediate second click (double click) must be dropped by repeat-press guard.
+        var secondOutcome: PastePanelPasteOutcome?
+        store.paste(item: item2) { outcome in
+            secondOutcome = outcome
+        }
+        XCTAssertEqual(secondOutcome, .ignoredBusy)
+
+        await fulfillment(of: [firstDone], timeout: 2.0)
+        XCTAssertEqual(firstOutcome, .pastedAutomatically(pasteId: 102))
+        XCTAssertEqual(store.highlightedPasteId, 102)
+        XCTAssertEqual(store.highlightedIndex, 1)
+        XCTAssertEqual(keystrokeSpy.commandVCount, 1)
+        XCTAssertEqual(host.pastedIds, [102])
+        XCTAssertTrue(notificationStore.activeToasts.isEmpty)
+
+        // When a new item arrives at index 0, highlight stays on pasteId 102 (now index 2).
+        let item3 = makeCard(id: 103, kind: .text, preview: "Newest")
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 2, queryGeneration: 1, items: [item3, item1, item2], nextCursor: nil, hasMore: false)
+        )
+        XCTAssertEqual(store.highlightedPasteId, 102)
+        XCTAssertEqual(store.highlightedIndex, 2)
+    }
+
+    @MainActor
+    func testPastePanelStoreShowsManualPasteToastWithoutAccessibility() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let notificationStore = NotificationStore()
+        let keystrokeSpy = RecordingPasteKeystrokeDispatcher()
+        let host = PastePanelProbeHost()
+        let store = PastePanelStore(
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            permissionChecker: StaticAccessibilityChecker(trusted: false),
+            keystrokeDispatcher: keystrokeSpy,
+            repeatPressGuardNanoseconds: 0
+        )
+        store.attachHostForTesting(host)
+
+        let item = makeCard(id: 201, kind: .text, preview: "Manual fallback")
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 1, queryGeneration: 1, items: [item], nextCursor: nil, hasMore: false)
+        )
+
+        let done = expectation(description: "manual fallback paste completes")
+        var outcome: PastePanelPasteOutcome?
+        store.paste(item: item) { result in
+            outcome = result
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 2.0)
+
+        XCTAssertEqual(outcome, .copiedManualPasteRequired(pasteId: 201))
+        XCTAssertEqual(keystrokeSpy.commandVCount, 0)
+        XCTAssertEqual(store.highlightedPasteId, 201)
+        XCTAssertEqual(notificationStore.activeToasts.count, 1)
+        XCTAssertEqual(notificationStore.activeToasts.first?.title, localeStore.t("copy_successful"))
+        XCTAssertTrue(notificationStore.activeToasts.first?.message?.contains("⌘V") == true)
+    }
+
+    @MainActor
+    func testPastePanelStorePaginationAppendsAndDeduplicates() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let item1 = makeCard(id: 1, kind: .text, preview: "One")
+        let item2 = makeCard(id: 2, kind: .text, preview: "Two")
+        let item3 = makeCard(id: 3, kind: .text, preview: "Three")
+        let cursor1 = HistoryCursor(createdAtMs: 1_000, id: 2)
+        let host = PastePanelProbeHost(
+            nextPage: HistorySnapshot(
+                revision: 1,
+                queryGeneration: 1,
+                items: [item2, item3], // item2 intentionally overlaps to verify deduplication
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+        let store = PastePanelStore(localeStore: localeStore, pageSize: 2, repeatPressGuardNanoseconds: 0)
+        store.attachHostForTesting(host)
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 1, queryGeneration: 1, items: [item1, item2], nextCursor: cursor1, hasMore: true)
+        )
+        XCTAssertTrue(store.hasMore)
+        XCTAssertEqual(store.items.map(\.id), [1, 2])
+
+        store.loadMore()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(store.items.map(\.id), [1, 2, 3])
+        XCTAssertFalse(store.hasMore)
+    }
+
+    // MARK: - Context Menu & Tray Menu Parity
+
+    @MainActor
+    func testFloatingButtonContextMenuMatchesKotlinOrderAndLocalizes() {
+        XCTAssertEqual(
+            PastePanelButtonMenuEntry.orderedEntries,
+            [
+                .showMain,
+                .settings,
+                .shortcutKeys,
+                .separator,
+                .hidePastePanelButton,
+                .separator,
+                .quit,
+            ]
+        )
+
+        let localeStore = LocaleStore(initialLocale: "en")
+        for entry in PastePanelButtonMenuEntry.orderedEntries {
+            if let key = entry.localizationKey {
+                let translated = localeStore.t(key)
+                XCTAssertFalse(translated.isEmpty)
+                XCTAssertNotEqual(translated, key, "Missing localization for \(key)")
+            }
+        }
+    }
+
+    @MainActor
+    func testMacOSTrayMenuMatchesKotlinOrderRoutesAndLocalizes() {
+        XCTAssertEqual(
+            TrayMenuEntry.macOSOrderedEntries,
+            [
+                .devices,
+                .settings,
+                .extension,
+                .shortcutKeys,
+                .about,
+                .checkForUpdates,
+                .faq,
+                .separator,
+                .quit,
+            ]
+        )
+
+        XCTAssertEqual(TrayMenuEntry.devices.mainWindowRoute, .devices)
+        XCTAssertEqual(TrayMenuEntry.settings.mainWindowRoute, .settings)
+        XCTAssertEqual(TrayMenuEntry.extension.mainWindowRoute, .extension)
+        XCTAssertEqual(TrayMenuEntry.shortcutKeys.mainWindowRoute, .shortcutKeys)
+        XCTAssertEqual(TrayMenuEntry.about.mainWindowRoute, .about)
+        XCTAssertNil(TrayMenuEntry.checkForUpdates.mainWindowRoute)
+        XCTAssertNil(TrayMenuEntry.faq.mainWindowRoute)
+        XCTAssertNil(TrayMenuEntry.quit.mainWindowRoute)
+
+        let localeStore = LocaleStore(initialLocale: "zh")
+        for entry in TrayMenuEntry.macOSOrderedEntries {
+            if let key = entry.localizationKey {
+                let translated = localeStore.t(key)
+                XCTAssertFalse(translated.isEmpty)
+                XCTAssertNotEqual(translated, key, "Missing localization for \(key)")
+            }
+        }
+    }
+
+    func testCrossPasteWebURLBuilderResolvesLocalePaths() {
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "zh")?.absoluteString,
+            "https://crosspaste.com/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "en")?.absoluteString,
+            "https://crosspaste.com/en/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "zh-Hant")?.absoluteString,
+            "https://crosspaste.com/en/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "fa")?.absoluteString,
+            "https://crosspaste.com/en/FAQ"
+        )
+    }
+
+    @MainActor
+    func testFullscreenSuppressionIgnoredWhileDisabledAndTracksStateWhenEnabled() {
+        let controller = PastePanelWindowController(
+            lifecycle: AppLifecycleController(),
+            localeStore: LocaleStore(initialLocale: "en"),
+            notificationStore: NotificationStore(),
+            fullscreenPollIntervalNanoseconds: 0,
+            fullscreenProbe: { _, _ in false }
+        )
+        defer { controller.shutdown() }
+
+        // While disabled, suppression updates must not poison state for future enables.
+        controller.setSuppressedForFullscreen(true)
+        XCTAssertFalse(controller.isSuppressedForFullscreen)
+
+        controller.applySettings(
+            showButton: true,
+            buttonSize: .normal,
+            themeMode: .system,
+            fontURI: ""
+        )
+        XCTAssertFalse(controller.isSuppressedForFullscreen)
+        XCTAssertEqual(controller.buttonFrame.size, NSSize(width: 48, height: 48))
+
+        controller.setSuppressedForFullscreen(true)
+        XCTAssertTrue(controller.isSuppressedForFullscreen)
+        XCTAssertFalse(controller.isButtonVisible)
+
+        controller.setSuppressedForFullscreen(false)
+        XCTAssertFalse(controller.isSuppressedForFullscreen)
+
+        // Resizing while enabled anchors top-left corner and updates size to 36×36.
+        let beforeTopY = controller.buttonFrame.maxY
+        let beforeMinX = controller.buttonFrame.minX
+        controller.applySettings(
+            showButton: true,
+            buttonSize: .small,
+            themeMode: .dark,
+            fontURI: ""
+        )
+        XCTAssertEqual(controller.buttonFrame.size, NSSize(width: 36, height: 36))
+        XCTAssertEqual(controller.buttonFrame.minX, beforeMinX, accuracy: 0.5)
+        XCTAssertEqual(controller.buttonFrame.maxY, beforeTopY, accuracy: 0.5)
+
+        // Disabling resets suppression cleanly.
+        controller.setSuppressedForFullscreen(true)
+        controller.applySettings(
+            showButton: false,
+            buttonSize: .small,
+            themeMode: .dark,
+            fontURI: ""
+        )
+        XCTAssertFalse(controller.isSuppressedForFullscreen)
+        XCTAssertFalse(controller.isButtonVisible)
+    }
+
+    // MARK: - Helpers
+
+    private func makeCard(
+        id: Int64,
+        kind: PasteKind,
+        preview: String,
+        title: String? = nil,
+        isLoading: Bool = false
+    ) -> PasteCardViewModel {
+        PasteCardViewModel(
+            id: id,
+            createdAtMs: 1_700_000_000_000 + id,
+            kind: kind,
+            preview: preview,
+            title: title,
+            sourceApp: nil,
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: UInt32(preview.count),
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: Int64(preview.utf8.count),
+            favorite: false,
+            isRemote: false,
+            isLoading: isLoading
+        )
+    }
+}
+
+private struct StaticAccessibilityChecker: AccessibilityPermissionChecking {
+    let trusted: Bool
+    func isAccessibilityTrusted() -> Bool { trusted }
+}
+
+private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _count = 0
+
+    var commandVCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _count
+    }
+
+    func sendCommandV() {
+        lock.lock()
+        _count += 1
+        lock.unlock()
+    }
+}
+
+private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _pastedIds: [Int64] = []
+    private let nextPage: HistorySnapshot?
+
+    init(nextPage: HistorySnapshot? = nil) {
+        self.nextPage = nextPage
+    }
+
+    var pastedIds: [Int64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pastedIds
+    }
+
+    func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
+        lock.lock()
+        _pastedIds.append(pasteId)
+        lock.unlock()
+        return PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+
+    func queryHistoryPage(query: HistoryQuery) throws -> HistorySnapshot {
+        nextPage ?? HistorySnapshot(
+            revision: 1,
+            queryGeneration: query.generation,
+            items: [],
+            nextCursor: nil,
+            hasMore: false
+        )
+    }
+
+    func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func appInstanceId() -> String { "probe" }
+    func appVersion() -> String { "3.0.0" }
+    func blockNearbyDevice(appInstanceId: String) throws {}
+    func cancelCut(pasteId: Int64) throws {}
+    func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        PasteTagViewModel(id: 1, name: name, color: color, sortOrder: 1)
+    }
+    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(
+            locale: "en",
+            legacyCode: "en",
+            displayName: "English",
+            layoutDirection: .leftToRight,
+            revision: 1
+        )
+    }
+    func currentSettings() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func cutPaste(pasteId: Int64, undoDelayMs: Int64) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func deletePaste(pasteId: Int64) throws {}
+    func deleteTag(tagId: Int64) throws {}
+    func distinctPasteSources() throws -> [String] { [] }
+    func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] { [] }
+    func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+    }
+    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+    func ignoreVerifyDevice(appInstanceId: String) throws {}
+    func isRunning() -> Bool { true }
+    func listConnectedDevices() throws -> [ConnectedDeviceViewModel] { [] }
+    func listTags() throws -> [PasteTagViewModel] { [] }
+    func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
+        throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+    }
+    func pairNearbyDevice(appInstanceId: String) throws {}
+    func pairingQrStart() throws {}
+    func pairingQrStop() throws {}
+    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
+    func pairingV3CloseAcceptanceWindow() throws {}
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+    func pairingV3OpenAcceptanceWindow() throws {}
+    func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func pairingV3Reject(sessionId: String) throws -> Bool { false }
+    func pairingV3RenewAcceptanceWindow() throws {}
+    func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func refreshAllDevices() throws {}
+    func refreshDevice(appInstanceId: String) throws {}
+    func refreshNearbyDevices() throws {}
+    func removeDevice(appInstanceId: String) throws {}
+    func renameTag(tagId: Int64, name: String) throws {}
+    func reorderTags(orderedIds: [Int64]) throws {}
+    func resolveSourceIconPath(source: String) throws -> String? { nil }
+    func searchWindowHeight() -> UInt32 { 332 }
+    func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
+    func setLocale(locale: String) throws -> LocaleSnapshot { currentLocale() }
+    func shutdown() {}
+    func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func supportedLocales() -> [LocaleInfo] { [] }
+    func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
+    func syncStatus() -> SyncStatus { .running(port: 12345) }
+    func toVerifyDevice(appInstanceId: String) throws {}
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [] }
+    func translate(key: String, args: [TextArg]) -> String { key }
+    func unblockDevice(appInstanceId: String) throws -> Bool { false }
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
+    func updatePasteRichTextContent(pasteId: Int64, document: RichTextDocument, originalContentHash: String) throws -> PasteEditOutcome {
+        .updated
+    }
+    func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome {
+        .updated
+    }
+    func updatePasteTitle(pasteId: Int64, title: String) throws {}
+    func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func updateTagColor(tagId: Int64, color: Int64) throws {}
+}
