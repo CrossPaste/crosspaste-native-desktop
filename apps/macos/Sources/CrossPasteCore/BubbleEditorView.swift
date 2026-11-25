@@ -64,7 +64,7 @@ public struct BubbleEditorRootView: View {
 
         ZStack {
             shape
-                .fill(activeTheme.surface)
+                .fill(activeTheme.contentBackground)
 
             Group {
                 if state.isLoading {
@@ -217,8 +217,12 @@ private struct PasteTextBubbleEditorView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(theme.surfaceContainerHigh)
+            .background(theme.sectionCardBackground)
             .clipShape(RoundedRectangle(cornerRadius: BubbleWindowMetrics.editorCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: BubbleWindowMetrics.editorCornerRadius, style: .continuous)
+                    .strokeBorder(theme.sectionCardBorder, lineWidth: 1)
+            )
             .padding(.horizontal, BubbleWindowMetrics.editorHorizontalPadding)
             .padding(.top, BubbleWindowMetrics.editorTopPadding)
             .padding(.bottom, BubbleWindowMetrics.editorBottomPadding)
@@ -254,9 +258,9 @@ private struct PasteTextBubbleEditorView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(theme.surfaceContainerHigh)
+            .background(theme.isDark ? theme.surfaceContainerHighest : theme.sectionCardBackground)
             .clipShape(Capsule())
-            .overlay(Capsule().strokeBorder(theme.outlineVariant.opacity(0.6), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(theme.outlineVariant.opacity(0.75), lineWidth: 1))
             .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.12), radius: 6, y: 2)
 
             BubbleEditSaveFAB(
@@ -265,6 +269,20 @@ private struct PasteTextBubbleEditorView: View {
                 action: triggerSave
             )
         }
+    }
+}
+
+// MARK: - Direct Action Bridge for Rich Text Toolbar Commands
+
+/// Reference-type bridge allowing toolbar buttons to invoke formatting toggles directly on the
+/// active `NSTextView` outside of SwiftUI's `updateNSView` pass so `@State` updates (such as
+/// enabling the Save button) always propagate immediately.
+@MainActor
+final class RichTextEditorCommandBridge {
+    var onToggleFormat: ((RichTextFormatToggle) -> Void)?
+
+    func toggle(_ format: RichTextFormatToggle) {
+        onToggleFormat?(format)
     }
 }
 
@@ -281,9 +299,8 @@ private struct PasteHtmlBubbleEditorView: View {
     @State private var savedDocument: RichTextDocument
     @State private var currentDocument: RichTextDocument
     @State private var history: EditHistoryStack<RichTextDocument>
-    @State private var formattingState = RichTextFormattingState()
     @State private var externalSyncVersion: Int = 0
-    @State private var pendingFormatToggle: (id: Int, toggle: RichTextFormatToggle)?
+    @State private var commandBridge = RichTextEditorCommandBridge()
     @State private var debounceTask: Task<Void, Never>?
 
     init(
@@ -347,11 +364,6 @@ private struct PasteHtmlBubbleEditorView: View {
         externalSyncVersion &+= 1
     }
 
-    private func requestFormatToggle(_ toggle: RichTextFormatToggle) {
-        let nextId = (pendingFormatToggle?.id ?? 0) &+ 1
-        pendingFormatToggle = (nextId, toggle)
-    }
-
     private func triggerSave() {
         guard hasChanges, !isSaving else { return }
         debounceTask?.cancel()
@@ -378,7 +390,7 @@ private struct PasteHtmlBubbleEditorView: View {
             RichBubbleTextView(
                 document: currentDocument,
                 externalSyncVersion: externalSyncVersion,
-                pendingFormatToggle: pendingFormatToggle,
+                commandBridge: commandBridge,
                 baseFont: baseFont,
                 defaultTextColor: defaultTextNSColor,
                 insertionPointColor: defaultTextNSColor,
@@ -393,11 +405,6 @@ private struct PasteHtmlBubbleEditorView: View {
                         scheduleHistoryPush(updated)
                     }
                 },
-                onFormattingStateChanged: { nextState in
-                    if formattingState != nextState {
-                        formattingState = nextState
-                    }
-                },
                 onUndo: performUndo,
                 onRedo: performRedo,
                 onSaveShortcut: triggerSave,
@@ -410,7 +417,7 @@ private struct PasteHtmlBubbleEditorView: View {
             .clipShape(RoundedRectangle(cornerRadius: BubbleWindowMetrics.editorCornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: BubbleWindowMetrics.editorCornerRadius, style: .continuous)
-                    .strokeBorder(theme.outlineVariant.opacity(0.45), lineWidth: 0.5)
+                    .strokeBorder(theme.sectionCardBorder, lineWidth: 1)
             )
             .padding(.horizontal, BubbleWindowMetrics.editorHorizontalPadding)
             .padding(.top, BubbleWindowMetrics.editorTopPadding)
@@ -432,34 +439,30 @@ private struct PasteHtmlBubbleEditorView: View {
                 BubbleToolbarIconButton(
                     icon: .formatBold,
                     help: "Bold (⌘B)",
-                    isEnabled: true,
-                    isActive: formattingState.bold
+                    isEnabled: true
                 ) {
-                    requestFormatToggle(.bold)
+                    commandBridge.toggle(.bold)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatItalic,
                     help: "Italic (⌘I)",
-                    isEnabled: true,
-                    isActive: formattingState.italic
+                    isEnabled: true
                 ) {
-                    requestFormatToggle(.italic)
+                    commandBridge.toggle(.italic)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatUnderlined,
                     help: "Underline (⌘U)",
-                    isEnabled: true,
-                    isActive: formattingState.underline
+                    isEnabled: true
                 ) {
-                    requestFormatToggle(.underline)
+                    commandBridge.toggle(.underline)
                 }
                 BubbleToolbarIconButton(
                     icon: .formatStrikethrough,
                     help: "Strikethrough",
-                    isEnabled: true,
-                    isActive: formattingState.strikethrough
+                    isEnabled: true
                 ) {
-                    requestFormatToggle(.strikethrough)
+                    commandBridge.toggle(.strikethrough)
                 }
                 BubbleToolbarIconButton(
                     icon: .undo,
@@ -482,9 +485,9 @@ private struct PasteHtmlBubbleEditorView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
-            .background(theme.surfaceContainerHigh)
+            .background(theme.isDark ? theme.surfaceContainerHighest : theme.sectionCardBackground)
             .clipShape(Capsule())
-            .overlay(Capsule().strokeBorder(theme.outlineVariant.opacity(0.6), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(theme.outlineVariant.opacity(0.75), lineWidth: 1))
             .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.12), radius: 6, y: 2)
 
             BubbleEditSaveFAB(
@@ -502,7 +505,6 @@ private struct BubbleToolbarIconButton: View {
     let icon: CrossPasteIcon
     let help: String
     let isEnabled: Bool
-    var isActive: Bool = false
     let action: () -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -527,23 +529,11 @@ private struct BubbleToolbarIconButton: View {
     }
 
     private var foregroundColor: Color {
-        if !isEnabled {
-            return theme.onSurfaceVariant.opacity(0.35)
-        }
-        if isActive {
-            return theme.onPrimaryContainer
-        }
-        return theme.onSurface
+        isEnabled ? theme.onSurface : theme.onSurfaceVariant.opacity(0.35)
     }
 
     private var backgroundColor: Color {
-        if isActive && isEnabled {
-            return theme.primaryContainer
-        }
-        if isHovered && isEnabled {
-            return theme.onSurface.opacity(0.08)
-        }
-        return Color.clear
+        (isHovered && isEnabled) ? theme.onSurface.opacity(0.08) : Color.clear
     }
 }
 
@@ -769,12 +759,11 @@ private struct PlainBubbleTextView: NSViewRepresentable {
 private struct RichBubbleTextView: NSViewRepresentable {
     let document: RichTextDocument
     let externalSyncVersion: Int
-    let pendingFormatToggle: (id: Int, toggle: RichTextFormatToggle)?
+    let commandBridge: RichTextEditorCommandBridge
     let baseFont: NSFont
     let defaultTextColor: NSColor
     let insertionPointColor: NSColor
     let onDocumentEdited: (RichTextDocument, Bool) -> Void
-    let onFormattingStateChanged: (RichTextFormattingState) -> Void
     let onUndo: () -> Void
     let onRedo: () -> Void
     let onSaveShortcut: () -> Void
@@ -867,12 +856,6 @@ private struct RichBubbleTextView: NSViewRepresentable {
             let clampedLoc = min(previousSelection.location, maxLoc)
             textView.setSelectedRange(NSRange(location: clampedLoc, length: 0))
             context.coordinator.isApplyingProgrammaticUpdate = false
-            context.coordinator.publishFormattingState(for: textView)
-        }
-
-        if let pending = pendingFormatToggle, pending.id != context.coordinator.lastHandledToggleId {
-            context.coordinator.lastHandledToggleId = pending.id
-            context.coordinator.applyToggle(pending.toggle, in: textView)
         }
 
         if !context.coordinator.didAutoFocus {
@@ -880,7 +863,6 @@ private struct RichBubbleTextView: NSViewRepresentable {
             DispatchQueue.main.async {
                 guard let window = textView.window else { return }
                 window.makeFirstResponder(textView)
-                context.coordinator.publishFormattingState(for: textView)
             }
         }
     }
@@ -899,13 +881,16 @@ private struct RichBubbleTextView: NSViewRepresentable {
             guard let coordinator, let textView else { return }
             coordinator.applyToggle(toggle, in: textView)
         }
+        commandBridge.onToggleFormat = { [weak coordinator, weak textView] toggle in
+            guard let coordinator, let textView else { return }
+            coordinator.applyToggle(toggle, in: textView)
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: RichBubbleTextView
         weak var textView: BubbleEditorNSTextView?
         var lastSyncedVersion: Int = 0
-        var lastHandledToggleId: Int = 0
         var lastThemeSignature: String = ""
         var isApplyingProgrammaticUpdate = false
         var didAutoFocus = false
@@ -923,7 +908,6 @@ private struct RichBubbleTextView: NSViewRepresentable {
                 baseFont: parent.baseFont
             )
             isApplyingProgrammaticUpdate = false
-            publishFormattingState(for: textView)
             if mutated, let storage = textView.textStorage {
                 let doc = RichTextAttributedAdapter.fromAttributedString(
                     storage,
@@ -931,12 +915,6 @@ private struct RichBubbleTextView: NSViewRepresentable {
                 )
                 parent.onDocumentEdited(doc, true)
             }
-        }
-
-        @MainActor
-        func publishFormattingState(for textView: NSTextView) {
-            let state = RichTextAttributedAdapter.activeFormattingState(for: textView)
-            parent.onFormattingStateChanged(state)
         }
 
         func textDidChange(_ notification: Notification) {
@@ -954,16 +932,6 @@ private struct RichBubbleTextView: NSViewRepresentable {
                 defaultTextColor: parent.defaultTextColor
             )
             parent.onDocumentEdited(doc, false)
-            Task { @MainActor in
-                self.publishFormattingState(for: textView)
-            }
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else { return }
-            Task { @MainActor in
-                self.publishFormattingState(for: textView)
-            }
         }
     }
 }

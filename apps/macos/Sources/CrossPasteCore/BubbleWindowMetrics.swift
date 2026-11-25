@@ -240,8 +240,11 @@ public enum BubbleColorAccessibility {
         return luminance < 0.5
     }
 
-    /// Resolves the HTML editor's effective background and default ink color 1:1 with Kotlin
-    /// `PasteHtmlEditContentView.kt` lines 104-126.
+    /// Resolves the HTML editor's effective background and default ink color.
+    ///
+    /// When the paste has no explicit HTML background (nil or transparent), uses
+    /// `sectionCardBackground` (`#FFFFFF` in Light / `#1F1F1F` in Dark) so the editor region is
+    /// clearly distinguished from the bubble window shell (`contentBackground`).
     public static func resolveHtmlEditorColors(
         htmlBackgroundArgb: Int32?,
         theme: CrossPasteTheme
@@ -250,7 +253,7 @@ public enum BubbleColorAccessibility {
         if let raw = htmlBackgroundArgb, ((UInt32(bitPattern: raw) >> 24) & 0xFF) > 0 {
             finalBg = UInt32(bitPattern: raw)
         } else {
-            finalBg = theme.palette.scheme.background
+            finalBg = theme.palette.ui.sectionCardBackground
         }
 
         let isBgDark = isDarkColor(argb: finalBg)

@@ -128,13 +128,23 @@ final class BubbleEditorTests: XCTestCase {
         XCTAssertEqual(darkBgInLight.backgroundArgb, 0xFF1E_1E1E)
         XCTAssertEqual(darkBgInLight.defaultTextArgb, lightTheme.palette.scheme.background)
 
-        // Transparent / nil background falls back to theme background and onBackground ink.
+        // Transparent / nil background falls back to sectionCardBackground so the editor area
+        // contrasts clearly with the bubble window shell (`contentBackground`).
         let transparentInDark = BubbleColorAccessibility.resolveHtmlEditorColors(
             htmlBackgroundArgb: 0,
             theme: darkTheme
         )
-        XCTAssertEqual(transparentInDark.backgroundArgb, darkTheme.palette.scheme.background)
+        XCTAssertEqual(transparentInDark.backgroundArgb, darkTheme.palette.ui.sectionCardBackground)
+        XCTAssertNotEqual(transparentInDark.backgroundArgb, darkTheme.palette.ui.contentBackground)
         XCTAssertEqual(transparentInDark.defaultTextArgb, darkTheme.palette.scheme.onBackground)
+
+        let transparentInLight = BubbleColorAccessibility.resolveHtmlEditorColors(
+            htmlBackgroundArgb: nil,
+            theme: lightTheme
+        )
+        XCTAssertEqual(transparentInLight.backgroundArgb, lightTheme.palette.ui.sectionCardBackground)
+        XCTAssertNotEqual(transparentInLight.backgroundArgb, lightTheme.palette.ui.contentBackground)
+        XCTAssertEqual(transparentInLight.defaultTextArgb, lightTheme.palette.scheme.onBackground)
     }
 
     // MARK: - Native NSAttributedString <-> RichTextDocument Adapter (No WebKit)
