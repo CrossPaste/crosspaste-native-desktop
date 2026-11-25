@@ -493,6 +493,107 @@ final class PastePanelAndTrayTests: XCTestCase {
         XCTAssertFalse(store.hasMore)
     }
 
+    @MainActor
+    func testPastePanelStoreLiveCapturesKeepLoadedWindowBounded() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let pageSize = 5
+        // Seed 20 items (ids 20 down to 1), newest first.
+        let lock = NSLock()
+        var allItems = (1...20).reversed().map { id in
+            makeCard(id: Int64(id), kind: .text, preview: "Item \(id)")
+        }
+        var pageQueryCount = 0
+
+        let host = PastePanelProbeHost(onQueryPage: { query in
+            lock.lock()
+            pageQueryCount += 1
+            let snapshotItems = allItems
+            lock.unlock()
+
+            let filtered: [PasteCardViewModel]
+            if let after = query.after {
+                filtered = snapshotItems.filter { item in
+                    item.createdAtMs < after.createdAtMs
+                        || (item.createdAtMs == after.createdAtMs && item.id < after.id)
+                }
+            } else {
+                filtered = snapshotItems
+            }
+
+            let limit = Int(query.limit)
+            let page = Array(filtered.prefix(limit))
+            let hasMore = filtered.count > page.count
+            let nextCursor = hasMore ? page.last.map { HistoryCursor(createdAtMs: $0.createdAtMs, id: $0.id) } : nil
+            return HistorySnapshot(
+                revision: 1,
+                queryGeneration: query.generation,
+                items: page,
+                nextCursor: nextCursor,
+                hasMore: hasMore
+            )
+        })
+
+        let store = PastePanelStore(
+            localeStore: localeStore,
+            pageSize: UInt32(pageSize),
+            repeatPressGuardNanoseconds: 0
+        )
+        store.attachHostForTesting(host)
+
+        func makeFirstPageSnapshot(revision: UInt64) -> HistorySnapshot {
+            let current = lock.withLock { allItems }
+            let first = Array(current.prefix(pageSize))
+            let hasMore = current.count > first.count
+            let cursor = hasMore ? first.last.map { HistoryCursor(createdAtMs: $0.createdAtMs, id: $0.id) } : nil
+            return HistorySnapshot(
+                revision: revision,
+                queryGeneration: 1,
+                items: first,
+                nextCursor: cursor,
+                hasMore: hasMore
+            )
+        }
+
+        store.applySnapshotForTesting(makeFirstPageSnapshot(revision: 1))
+        XCTAssertEqual(store.items.count, pageSize)
+
+        // User scrolls once to load page 2 -> window size is now 10 (`pageSize * 2`).
+        store.loadMore()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.items.count, pageSize * 2)
+        XCTAssertEqual(store.items.map(\.id), Array((11...20).reversed()).map(Int64.init))
+
+        // Reset counter and inject 15 live single-item captures without any further scrolling.
+        lock.withLock {
+            pageQueryCount = 0
+        }
+
+        for offset in 1...15 {
+            let newId = Int64(20 + offset)
+            let newItem = makeCard(id: newId, kind: .text, preview: "Item \(newId)")
+            lock.withLock {
+                allItems.insert(newItem, at: 0)
+            }
+
+            store.applySnapshotForTesting(makeFirstPageSnapshot(revision: UInt64(1 + offset)))
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // Window must remain strictly bounded at 10 items (ids 35..26), with exactly 1 tail query
+        // per refresh rather than growing linearly with each capture.
+        XCTAssertEqual(store.items.count, pageSize * 2)
+        XCTAssertEqual(store.items.map(\.id), Array((26...35).reversed()).map(Int64.init))
+        XCTAssertTrue(store.hasMore)
+
+        let queriesFor15Refreshes = lock.withLock { pageQueryCount }
+        XCTAssertEqual(queriesFor15Refreshes, 15)
+
+        // Explicit `loadMore()` still seamlessly fetches the next contiguous page (ids 25..21).
+        store.loadMore()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.items.map(\.id), Array((21...35).reversed()).map(Int64.init))
+    }
+
     // MARK: - Context Menu & Tray Menu Parity
 
     @MainActor

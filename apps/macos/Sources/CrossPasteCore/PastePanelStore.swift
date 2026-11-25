@@ -47,6 +47,9 @@ public final class PastePanelStore: ObservableObject {
     private var lastAppliedRevision: UInt64 = 0
     private var firstPageItems: [PasteCardViewModel] = []
     private var extraPageItems: [PasteCardViewModel] = []
+    /// Upper bound on rows retained beyond page 1; advances only on explicit `loadMore()` calls
+    /// so continuous live captures while the panel stays open never expand the loaded window.
+    private var loadedExtraLimit: Int = 0
     private var nextCursor: HistoryCursor?
     private var isRefreshingTail: Bool = false
     private var pendingLoadMore: Bool = false
@@ -96,6 +99,7 @@ public final class PastePanelStore: ObservableObject {
         self.lastAppliedRevision = 0
         self.firstPageItems = []
         self.extraPageItems = []
+        self.loadedExtraLimit = 0
         self.nextCursor = nil
         self.hasMore = false
         self.isLoadingMore = false
@@ -135,6 +139,7 @@ public final class PastePanelStore: ObservableObject {
         isLoadingMore = false
         isRefreshingTail = false
         pendingLoadMore = false
+        loadedExtraLimit = 0
         listenerBridge?.invalidate()
         listenerBridge = nil
         let oldHandle = subscriptionHandle
@@ -197,7 +202,10 @@ public final class PastePanelStore: ObservableObject {
 
         isLoadingMore = false
         guard let page else { return }
-        extraPageItems.append(contentsOf: page.items)
+        if !page.items.isEmpty {
+            loadedExtraLimit += Int(pageSize)
+            extraPageItems.append(contentsOf: page.items)
+        }
         nextCursor = page.nextCursor
         hasMore = page.hasMore && page.nextCursor != nil
         rebuildVisibleItems()
@@ -313,9 +321,10 @@ public final class PastePanelStore: ObservableObject {
             isLoadingMore = false
         }
 
-        if extraPageItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+        if loadedExtraLimit == 0 || extraPageItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
             isRefreshingTail = false
             extraPageItems = []
+            loadedExtraLimit = 0
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore && snapshot.nextCursor != nil
             rebuildVisibleItems()
@@ -331,6 +340,7 @@ public final class PastePanelStore: ObservableObject {
         guard let boundary = snapshot.items.last else {
             isRefreshingTail = false
             extraPageItems = []
+            loadedExtraLimit = 0
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore && snapshot.nextCursor != nil
             rebuildVisibleItems()
@@ -338,15 +348,21 @@ public final class PastePanelStore: ObservableObject {
         }
 
         // Preserve previously loaded rows strictly older than the refreshed first page's tail in
-        // `(createdAtMs, id)` keyset order so items pushed off page 1 never leave a gap.
+        // `(createdAtMs, id)` keyset order, capped to `loadedExtraLimit` so live captures never
+        // expand the loaded window without explicit user pagination.
         var seenIds = Set(snapshot.items.map(\.id))
-        let contiguousTail = items.filter { candidate in
-            Self.isStrictlyOlder(candidate, than: boundary) && seenIds.insert(candidate.id).inserted
-        }
+        let contiguousTail = Array(
+            items
+                .filter { candidate in
+                    Self.isStrictlyOlder(candidate, than: boundary) && seenIds.insert(candidate.id).inserted
+                }
+                .prefix(loadedExtraLimit)
+        )
 
         if contiguousTail.isEmpty {
             isRefreshingTail = false
             extraPageItems = []
+            loadedExtraLimit = 0
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore && snapshot.nextCursor != nil
             rebuildVisibleItems()
@@ -373,7 +389,7 @@ public final class PastePanelStore: ObservableObject {
         extraPageItems = contiguousTail
         rebuildVisibleItems()
 
-        let targetExtraCount = contiguousTail.count
+        let targetExtraCount = loadedExtraLimit
         let epoch = subscriptionEpoch
         let expectedRevision = snapshot.revision
         let pageLimit = pageSize
@@ -424,11 +440,12 @@ public final class PastePanelStore: ObservableObject {
                 }
                 self.isRefreshingTail = false
                 if finalSucceeded {
-                    self.extraPageItems = finalCollected
+                    self.extraPageItems = Array(finalCollected.prefix(self.loadedExtraLimit))
                     self.nextCursor = finalCursor
                     self.hasMore = finalMore && finalCursor != nil
                 } else {
                     self.extraPageItems = []
+                    self.loadedExtraLimit = 0
                     self.nextCursor = fallbackCursor
                     self.hasMore = fallbackHasMore
                 }
