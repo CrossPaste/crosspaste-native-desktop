@@ -397,16 +397,14 @@ final class BubbleEditorTests: XCTestCase {
             themeMode: .light,
             fontFamily: nil
         )
-        // Wait for session B to finish loading.
+        XCTAssertTrue(controller.isVisible)
+
+        // Release A's stale save; serial ioQueue runs B's load next while generation guard drops A's callback.
+        allowSaveFinish.signal()
         for _ in 0..<40 where controller.state.session?.pasteId != 2 {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertTrue(controller.isVisible)
-        XCTAssertEqual(controller.state.session?.pasteId, 2)
-
-        // Release A's stale save and give the MainActor time to drain callbacks.
-        allowSaveFinish.signal()
-        try? await Task.sleep(nanoseconds: 150_000_000)
+        try? await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertFalse(sessionACompletionCalled)
         XCTAssertTrue(editOutcomes.isEmpty)
@@ -415,17 +413,141 @@ final class BubbleEditorTests: XCTestCase {
 
         controller.hide(restoreSearchFocus: false)
     }
+
+    @MainActor
+    func testReopeningSameItemBeforeSaveCompletesReadsCommittedVersionAndCanSave() async {
+        let localeStore = LocaleStore()
+        let controller = BubbleWindowController(localeStore: localeStore)
+        let searchPanel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332))
+
+        final class ProbeStorage: @unchecked Sendable {
+            let lock = NSLock()
+            var text = "v1"
+            var hash = "hash-v1"
+            var pausedFirstSave = false
+        }
+        let storage = ProbeStorage()
+        let firstSaveEntered = DispatchSemaphore(value: 0)
+        let allowFirstSaveCommit = DispatchSemaphore(value: 0)
+
+        let host = StaleSaveProbeHost(
+            onLoad: { pasteId in
+                storage.lock.lock()
+                let text = storage.text
+                let hash = storage.hash
+                storage.lock.unlock()
+                return PasteEditSession(
+                    pasteId: pasteId,
+                    kind: .text,
+                    originalContentHash: hash,
+                    text: text,
+                    richDocument: nil,
+                    htmlBackgroundArgb: nil
+                )
+            },
+            onSaveTextWithHash: { _, newText, originalHash in
+                var shouldPause = false
+                storage.lock.lock()
+                if !storage.pausedFirstSave {
+                    storage.pausedFirstSave = true
+                    shouldPause = true
+                }
+                storage.lock.unlock()
+
+                if shouldPause {
+                    firstSaveEntered.signal()
+                    allowFirstSaveCommit.wait()
+                }
+
+                storage.lock.lock()
+                defer { storage.lock.unlock() }
+                guard storage.hash == originalHash else {
+                    return .conflict
+                }
+                storage.text = newText
+                storage.hash = "hash-\(newText)"
+                return .updated
+            }
+        )
+
+        controller.show(
+            pasteId: 1,
+            itemCenterX: 300,
+            searchPanel: searchPanel,
+            host: host,
+            themeMode: .light,
+            fontFamily: nil
+        )
+        for _ in 0..<40 where controller.state.session?.originalContentHash != "hash-v1" {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.state.session?.text, "v1")
+
+        // Start saving v2, then immediately close and reopen the same pasteId before v2 commits.
+        controller.saveText(pasteId: 1, text: "v2", originalHash: "hash-v1") { _ in }
+        XCTAssertEqual(firstSaveEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        controller.hide(restoreSearchFocus: false)
+        controller.show(
+            pasteId: 1,
+            itemCenterX: 300,
+            searchPanel: searchPanel,
+            host: host,
+            themeMode: .light,
+            fontFamily: nil
+        )
+
+        // Release v2 commit; serial ioQueue must load the committed v2 snapshot for the reopened session.
+        allowFirstSaveCommit.signal()
+        for _ in 0..<40 where controller.state.session == nil {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.state.session?.text, "v2")
+        XCTAssertEqual(controller.state.session?.originalContentHash, "hash-v2")
+
+        // Saving v3 from the reopened session succeeds instead of hitting a stale-hash conflict.
+        let secondSaveDone = expectation(description: "reopened session save succeeds")
+        var secondSaveResult = false
+        controller.saveText(
+            pasteId: 1,
+            text: "v3",
+            originalHash: controller.state.session?.originalContentHash ?? ""
+        ) { saved in
+            secondSaveResult = saved
+            secondSaveDone.fulfill()
+        }
+        await fulfillment(of: [secondSaveDone], timeout: 2.0)
+        XCTAssertTrue(secondSaveResult)
+
+        controller.hide(restoreSearchFocus: false)
+    }
 }
 
 private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
-    let onSaveText: @Sendable (Int64) -> PasteEditOutcome
+    let onLoad: (@Sendable (Int64) -> PasteEditSession)?
+    let onSaveTextWithHash: @Sendable (Int64, String, String) -> PasteEditOutcome
 
-    init(onSaveText: @escaping @Sendable (Int64) -> PasteEditOutcome) {
-        self.onSaveText = onSaveText
+    init(
+        onLoad: (@Sendable (Int64) -> PasteEditSession)? = nil,
+        onSaveText: @escaping @Sendable (Int64) -> PasteEditOutcome
+    ) {
+        self.onLoad = onLoad
+        self.onSaveTextWithHash = { pasteId, _, _ in onSaveText(pasteId) }
+    }
+
+    init(
+        onLoad: (@Sendable (Int64) -> PasteEditSession)? = nil,
+        onSaveTextWithHash: @escaping @Sendable (Int64, String, String) -> PasteEditOutcome
+    ) {
+        self.onLoad = onLoad
+        self.onSaveTextWithHash = onSaveTextWithHash
     }
 
     func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
-        PasteEditSession(
+        if let onLoad {
+            return onLoad(pasteId)
+        }
+        return PasteEditSession(
             pasteId: pasteId,
             kind: .text,
             originalContentHash: "hash-\(pasteId)",
@@ -440,7 +562,7 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
         text: String,
         originalContentHash: String
     ) throws -> PasteEditOutcome {
-        onSaveText(pasteId)
+        onSaveTextWithHash(pasteId, text, originalContentHash)
     }
 
     func updatePasteRichTextContent(

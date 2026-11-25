@@ -65,11 +65,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
     private var hostingView: NSHostingView<BubbleEditorRootView>?
     private weak var searchPanel: NSPanel?
     private var activeHost: AppHostProtocol?
-    private let ioQueue = DispatchQueue(
-        label: "com.crosspaste.macos.bubble-editor",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
+    private let ioQueue = DispatchQueue(label: "com.crosspaste.macos.bubble-editor", qos: .userInitiated)
     private var loadGeneration: UInt64 = 0
     private var attentionTask: Task<Void, Never>?
     private var gracePeriodTask: Task<Void, Never>?
