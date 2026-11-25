@@ -117,6 +117,39 @@ impl SqlTaskDao {
         Ok(())
     }
 
+    /// Returns `PREPARING` or interrupted `EXECUTING` `DELETE_PASTE_TASK` rows in FIFO order so
+    /// the background cleanup worker can reclaim deleted paste files and rows.
+    pub fn get_pending_delete_paste_tasks(&self, limit: i64) -> Result<Vec<PasteTask>> {
+        let conn = self.database.connection();
+        let mut stmt = conn.prepare(
+            "SELECT taskId, pasteDataId, taskType, status, createTime, modifyTime, extraInfo
+FROM PasteTaskEntity
+WHERE taskType = ?1 AND status IN (?2, ?3)
+ORDER BY taskId ASC
+LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                super::task_type::DELETE_PASTE_TASK,
+                task_status::PREPARING,
+                task_status::EXECUTING,
+                limit,
+            ],
+            |row| {
+                Ok(PasteTask {
+                    task_id: row.get(0)?,
+                    paste_data_id: row.get(1)?,
+                    task_type: row.get(2)?,
+                    status: row.get(3)?,
+                    create_time: row.get(4)?,
+                    modify_time: row.get(5)?,
+                    extra_info: row.get(6)?,
+                })
+            },
+        )?;
+        rows.collect()
+    }
+
     /// Returns all `PREPARING` or interrupted `EXECUTING` `DELAYED_DELETE_PASTE_TASK` rows so
     /// pending cuts can be resumed after an app restart.
     pub fn get_preparing_delayed_delete_tasks(&self) -> Result<Vec<PasteTask>> {

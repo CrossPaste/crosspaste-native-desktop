@@ -232,6 +232,77 @@ fn receive_directories(
     directories
 }
 
+/// Validates untrusted import archive paths (`UserDataPathProvider.validateImportPaths`):
+/// `app_instance_id`, every file/directory name in `file_info_tree_map`, and every basename
+/// in `relative_path_list` must be safe managed-storage components.
+pub fn validate_import_paths(paste: &PasteData) -> Result<(), String> {
+    if !safe_storage_component(&paste.app_instance_id) {
+        return Err(format!(
+            "invalid app_instance_id: {}",
+            paste.app_instance_id
+        ));
+    }
+    for item in paste.appear_items() {
+        let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
+            continue;
+        };
+        validate_file_info_tree_map(&files.file_info_tree_map)?;
+        for relative_path in &files.relative_path_list {
+            let name = relative_path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if !safe_storage_component(name) {
+                return Err(format!("invalid import file name: {relative_path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_file_info_tree_map<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a crosspaste_core::paste::FileInfoTree)>,
+) -> Result<(), String> {
+    let mut stack: Vec<&crosspaste_core::paste::FileInfoTree> = Vec::new();
+    for (name, tree) in entries {
+        if !safe_storage_component(name) {
+            return Err(format!("invalid file tree component: {name}"));
+        }
+        stack.push(tree);
+    }
+    while let Some(tree) = stack.pop() {
+        if let crosspaste_core::paste::FileInfoTree::Dir { tree: children, .. } = tree {
+            for (name, child) in children {
+                if !safe_storage_component(name) {
+                    return Err(format!("invalid file tree component: {name}"));
+                }
+                stack.push(child);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rebinds all `Files`/`Images` items of an imported paste into managed storage for the newly
+/// assigned local paste id (matching Kotlin `PasteItem.bindItem(coordinate)`).
+pub fn bind_import_paths(paste: &mut PasteData) {
+    let coordinate = paste.paste_coordinate();
+    for item in paste
+        .paste_appear_item
+        .iter_mut()
+        .chain(&mut paste.paste_collection.paste_items)
+    {
+        if let PasteItem::Files(files) | PasteItem::Images(files) = item {
+            files.base_path = None;
+            for path in &mut files.relative_path_list {
+                let name = path
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                *path = create_paste_relative_path(&coordinate, &name).replace('\\', "/");
+            }
+        }
+    }
+}
+
 /// Kotlin `validateStorageComponent` for names placed under managed storage.
 pub fn safe_storage_component(value: &str) -> bool {
     let safe = !value.is_empty()

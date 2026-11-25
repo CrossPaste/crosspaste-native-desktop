@@ -79,6 +79,29 @@ pub fn get_file_size(path: &Path) -> i64 {
     fs::symlink_metadata(path).map_or(0, |metadata| metadata.len() as i64)
 }
 
+/// Kotlin `FileUtils.formatBytes`: formats a byte size using binary units (`B`, `KB`, `MB`,
+/// `GB`, `TB`), truncating to one decimal place and omitting `.0` for exact integers.
+pub fn format_bytes(bytes_size: i64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes_size < 1024 {
+        return format!("{bytes_size} B");
+    }
+    let mut value = bytes_size as f64;
+    let mut unit_index = 0usize;
+    while value >= 1024.0 && unit_index < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit_index += 1;
+    }
+    let tenths = (value * 10.0) as i64;
+    let whole = tenths / 10;
+    let frac = tenths % 10;
+    if frac == 0 {
+        format!("{whole} {}", UNITS[unit_index])
+    } else {
+        format!("{whole}.{frac} {}", UNITS[unit_index])
+    }
+}
+
 /// Kotlin `FileUtils.calculateTotalSizeWithLimit`: the size of the files under `paths`, which
 /// stops counting once it is above `limit`. Unreadable paths count nothing.
 pub fn calculate_total_size_with_limit(paths: &[impl AsRef<Path>], limit: i64) -> i64 {
@@ -248,6 +271,18 @@ mod tests {
         assert_eq!(get_image_ext_from_file_name("a.txt"), None);
         assert_eq!(get_image_ext_from_file_name("png"), None);
         assert_eq!(get_image_ext_from_file_name("a."), None);
+    }
+
+    #[test]
+    fn format_bytes_matches_kotlin() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(500), "500 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1 MB");
+        assert_eq!(format_bytes(1_863_330), "1.7 MB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1 GB");
     }
 
     #[test]

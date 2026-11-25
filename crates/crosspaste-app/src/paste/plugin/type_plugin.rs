@@ -184,10 +184,20 @@ pub struct FilePluginDependencies {
 
 /// The type plugins in Kotlin's registration order.
 pub fn type_plugins(dependencies: FilePluginDependencies) -> Vec<Arc<dyn PasteTypePlugin>> {
+    type_plugins_with_config(dependencies, None)
+}
+
+/// Like [`type_plugins`], with an optional live [`crate::config::ConfigManager`] so runtime
+/// changes to `maxBackupFileSize` take effect immediately on the next capture.
+pub fn type_plugins_with_config(
+    dependencies: FilePluginDependencies,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
+) -> Vec<Arc<dyn PasteTypePlugin>> {
     vec![
         Arc::new(DesktopFilesTypePlugin {
             app_instance_id: dependencies.app_instance_id.clone(),
             max_backup_file_size: dependencies.max_backup_file_size,
+            config_manager,
             user_data_path_provider: dependencies.user_data_path_provider.clone(),
         }),
         Arc::new(DesktopHtmlTypePlugin),
@@ -491,6 +501,7 @@ impl PasteTypePlugin for DesktopUrlTypePlugin {
 pub struct DesktopFilesTypePlugin {
     app_instance_id: String,
     max_backup_file_size: i64,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     user_data_path_provider: Arc<UserDataPathProvider>,
 }
 
@@ -535,7 +546,13 @@ impl PasteTypePlugin for DesktopFilesTypePlugin {
         };
         let provider = &self.user_data_path_provider;
         let parent_path = first.parent().unwrap_or(first);
-        let max_backup_file_size = self.max_backup_file_size.saturating_mul(1024 * 1024);
+        let max_backup_mib = self
+            .config_manager
+            .as_ref()
+            .map_or(self.max_backup_file_size, |m| {
+                m.current().max_backup_file_size
+            });
+        let max_backup_file_size = max_backup_mib.saturating_mul(1024 * 1024);
         let copy_size_exceeding =
             max_backup_file_size < calculate_total_size_with_limit(paths, max_backup_file_size);
         let copy_from_crosspaste = paths
@@ -802,6 +819,7 @@ mod tests {
         let files = DesktopFilesTypePlugin {
             app_instance_id: "app".into(),
             max_backup_file_size,
+            config_manager: None,
             user_data_path_provider: storage.clone(),
         };
         let image = DesktopImageTypePlugin {

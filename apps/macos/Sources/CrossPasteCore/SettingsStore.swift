@@ -91,6 +91,7 @@ public final class SettingsStore: ObservableObject {
             maxNonFilePasteSizeMib: 8,
             maxBackupFileSizeMib: 32,
             largeFileDestinationPath: "",
+            resolvedLargeFileDestinationPath: "",
             port: 13129,
             enableDiscovery: true,
             enableEncryptSync: false,
@@ -283,7 +284,12 @@ public final class SettingsStore: ObservableObject {
         }
         if let v = patch.maxNonFilePasteSizeMib { next.maxNonFilePasteSizeMib = v }
         if let v = patch.maxBackupFileSizeMib { next.maxBackupFileSizeMib = v }
-        if let v = patch.largeFileDestinationPath { next.largeFileDestinationPath = v }
+        if let v = patch.largeFileDestinationPath {
+            next.largeFileDestinationPath = v
+            if !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                next.resolvedLargeFileDestinationPath = v
+            }
+        }
         if let v = patch.port { next.port = v }
         if let v = patch.enableDiscovery { next.enableDiscovery = v }
         if let v = patch.enableEncryptSync { next.enableEncryptSync = v }

@@ -36,16 +36,28 @@ pub trait PasteProcessPlugin: Send + Sync {
 }
 
 /// The plugins in Kotlin's order. Sort must stay last: the first item decides the row's type,
-/// hash, and search content. Kotlin reads `maxNonFilePasteSize` on every release; the config
-/// is read-only here, so the limit is fixed at construction until config writes land.
+/// hash, and search content.
 pub fn process_plugins(
     max_non_file_bytes: i64,
+    user_data_path_provider: Arc<UserDataPathProvider>,
+) -> Vec<Box<dyn PasteProcessPlugin>> {
+    process_plugins_with_config(max_non_file_bytes, None, user_data_path_provider)
+}
+
+/// Like [`process_plugins`], with an optional live [`crate::config::ConfigManager`] so runtime
+/// changes to `maxNonFilePasteSize` take effect immediately on the next capture.
+pub fn process_plugins_with_config(
+    max_non_file_bytes: i64,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
     user_data_path_provider: Arc<UserDataPathProvider>,
 ) -> Vec<Box<dyn PasteProcessPlugin>> {
     let provider = user_data_path_provider;
     vec![
         Box::new(RemoveInvalidPlugin),
-        Box::new(DiscardOversizedNonFilePlugin { max_non_file_bytes }),
+        Box::new(DiscardOversizedNonFilePlugin {
+            max_non_file_bytes,
+            config_manager,
+        }),
         Box::new(DistinctPlugin {
             user_data_path_provider: provider.clone(),
         }),
@@ -104,6 +116,19 @@ fn is_non_file_paste_type(paste_type: PasteType) -> bool {
 /// notification yet, so that is logged.
 pub struct DiscardOversizedNonFilePlugin {
     pub max_non_file_bytes: i64,
+    pub config_manager: Option<Arc<crate::config::ConfigManager>>,
+}
+
+impl DiscardOversizedNonFilePlugin {
+    fn live_limit_bytes(&self) -> i64 {
+        self.config_manager
+            .as_ref()
+            .map_or(self.max_non_file_bytes, |m| {
+                crate::sync::paste_receive::non_file_limit_bytes(
+                    m.current().max_non_file_paste_size,
+                )
+            })
+    }
 }
 
 impl PasteProcessPlugin for DiscardOversizedNonFilePlugin {
@@ -114,17 +139,18 @@ impl PasteProcessPlugin for DiscardOversizedNonFilePlugin {
         _: Option<&str>,
     ) -> Vec<PasteItem> {
         let had_items = !items.is_empty();
+        let limit_bytes = self.live_limit_bytes();
         let retained: Vec<PasteItem> = items
             .into_iter()
             .filter(|item| {
-                let oversized = is_non_file_paste_type(item.paste_type())
-                    && item.size() > self.max_non_file_bytes;
+                let oversized =
+                    is_non_file_paste_type(item.paste_type()) && item.size() > limit_bytes;
                 if oversized {
                     info!(
                         "Discard oversized {} paste item: size={}, limit={}, id={}",
                         item.paste_type().name,
                         item.size(),
-                        self.max_non_file_bytes,
+                        limit_bytes,
                         coordinate.id
                     );
                 }
@@ -685,6 +711,7 @@ mod tests {
     fn oversized_items_are_dropped_and_the_rest_kept() {
         let plugin = DiscardOversizedNonFilePlugin {
             max_non_file_bytes: MAX,
+            config_manager: None,
         };
         assert!(run(&plugin, vec![sized_text("oversized", MAX + 1)]).is_empty());
         assert_eq!(
@@ -703,6 +730,7 @@ mod tests {
     fn a_raised_limit_retains_previously_oversized_items() {
         let plugin = DiscardOversizedNonFilePlugin {
             max_non_file_bytes: 64 * 1024 * 1024,
+            config_manager: None,
         };
         let items = vec![sized_text("oversized", MAX + 1)];
         assert_eq!(run(&plugin, items.clone()), items);

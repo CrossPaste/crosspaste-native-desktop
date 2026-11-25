@@ -298,6 +298,40 @@ impl ServiceHost {
         self.runtime.as_ref().map(|rt| rt.block_on(future))
     }
 
+    /// Stops all services, drops [`AppModule`], shuts down the Tokio runtime (closing SQLite),
+    /// migrates managed storage into `target_path` while still holding `app.lock`, and finally
+    /// releases `app.lock`.
+    ///
+    /// Returns an error if the host is already stopped or migration fails (leaving the origin
+    /// store and config untouched so the caller can exit or recover safely).
+    pub fn shutdown_and_migrate(&mut self, target_path: PathBuf) -> Result<(), String> {
+        let Some(mut app) = self.app.take() else {
+            return Err("service host is already stopped".into());
+        };
+        let current_storage_root = app.effective_storage_root().to_path_buf();
+        let config_manager = app.config_manager().clone();
+
+        if let Some(runtime) = self.runtime.as_ref() {
+            runtime.block_on(app.shutdown());
+        }
+        drop(app);
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+        }
+
+        // Run migration while `app.lock` is still held and SQLite is completely closed.
+        let migration_result = crate::storage_migration::migrate_storage(
+            &current_storage_root,
+            &target_path,
+            &config_manager,
+        );
+
+        if let Some(mut app_lock) = self.app_lock.take() {
+            app_lock.release_lock();
+        }
+        migration_result
+    }
+
     /// Stops all services, drops [`AppModule`], shuts down the Tokio runtime (draining any
     /// remaining task references and closing SQLite), and releases `app.lock` last. Safe to
     /// call more than once.

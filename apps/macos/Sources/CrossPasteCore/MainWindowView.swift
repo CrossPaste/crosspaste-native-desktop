@@ -1,6 +1,7 @@
 import AppKit
 import CrossPasteFFI
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 1:1 macOS implementation of Kotlin `CrossPasteMainWindowContent.kt`, `MainMenuView.kt`, and
 /// `WindowDecoration.kt`: `160 pt` sidebar + `1 pt` vertical divider + `440 pt` content column.
@@ -9,6 +10,7 @@ public struct MainWindowView: View {
     @ObservedObject public var settingsStore: SettingsStore
     @ObservedObject public var shortcutsStore: ShortcutsStore
     @ObservedObject public var devicesStore: DevicesStore
+    @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var router: MainWindowRouter
 
@@ -46,6 +48,7 @@ public struct MainWindowView: View {
         settingsStore: SettingsStore,
         shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore,
+        storageStore: StorageStore? = nil,
         notificationStore: NotificationStore,
         router: MainWindowRouter,
         alwaysOnTop: Bool,
@@ -62,6 +65,7 @@ public struct MainWindowView: View {
         self.settingsStore = settingsStore
         self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore
+        self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore
         self.router = router
         self.alwaysOnTop = alwaysOnTop
@@ -105,6 +109,12 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
 
+            StorageModalOverlay(
+                localeStore: localeStore,
+                storageStore: storageStore,
+                notificationStore: notificationStore
+            )
+
             NotificationToastOverlay(notificationStore: notificationStore)
 
             TokenPopupOverlay(
@@ -117,6 +127,9 @@ public struct MainWindowView: View {
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .preferredColorScheme(preferredScheme)
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            handleDroppedArchiveProviders(providers)
+        }
         .onChange(of: router.currentRoute) { oldRoute, nextRoute in
             if isWindowVisible && !allowLocalPairingAcceptance && oldRoute != nextRoute {
                 onUserNavigation()
@@ -355,7 +368,9 @@ public struct MainWindowView: View {
         case .storageSettings:
             StorageSettingsView(
                 localeStore: localeStore,
-                settingsStore: settingsStore
+                settingsStore: settingsStore,
+                storageStore: storageStore,
+                notificationStore: notificationStore
             )
         case .shortcutKeys:
             ShortcutKeysView(
@@ -404,16 +419,17 @@ public struct MainWindowView: View {
                 subtitle: "Extensions, CLI tool, and proxy settings will arrive in an upcoming release."
             )
         case .importData:
-            PlaceholderRouteView(
-                icon: .download,
-                title: localeStore.t("import"),
-                subtitle: localeStore.t("import_data_merge_notice")
+            ImportRouteView(
+                localeStore: localeStore,
+                storageStore: storageStore,
+                notificationStore: notificationStore
             )
         case .exportData:
-            PlaceholderRouteView(
-                icon: .upload,
-                title: localeStore.t("export"),
-                subtitle: localeStore.t("export_tagged_only")
+            ExportRouteView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                storageStore: storageStore,
+                notificationStore: notificationStore
             )
         case .share:
             ShareRouteView(localeStore: localeStore)
@@ -424,6 +440,30 @@ public struct MainWindowView: View {
                 subtitle: "v\(settingsStore.snapshot.appVersion)"
             )
         }
+    }
+
+    private func handleDroppedArchiveProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            let url: URL?
+            if let data = item as? Data {
+                url = URL(dataRepresentation: data, relativeTo: nil)
+            } else if let direct = item as? URL {
+                url = direct
+            } else {
+                url = nil
+            }
+            guard let url, url.pathExtension.caseInsensitiveCompare("data") == .orderedSame else {
+                return
+            }
+            Task { @MainActor in
+                storageStore.selectImportFile(url)
+                router.navigateAndClearStack(to: .importData)
+            }
+        }
+        return true
     }
 }
 

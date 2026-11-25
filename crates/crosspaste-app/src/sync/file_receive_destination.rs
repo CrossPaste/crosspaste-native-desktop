@@ -35,6 +35,8 @@ pub(super) struct FileReceiveDestination {
     max_backup_bytes: i64,
     configured: Option<PathBuf>,
     downloads: Option<PathBuf>,
+    config_manager:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::config::ConfigManager>>>,
 }
 
 impl FileReceiveDestination {
@@ -44,6 +46,40 @@ impl FileReceiveDestination {
             configured: (!config.large_file_destination_path.trim().is_empty())
                 .then(|| PathBuf::from(&config.large_file_destination_path)),
             downloads: downloads_dir().ok(),
+            config_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    pub(super) fn with_config_manager(
+        self,
+        config_manager: std::sync::Arc<crate::config::ConfigManager>,
+    ) -> Self {
+        let _ = self.config_manager.set(config_manager);
+        self
+    }
+
+    pub(super) fn attach_config_manager(
+        &self,
+        config_manager: &std::sync::Arc<crate::config::ConfigManager>,
+    ) {
+        let _ = self.config_manager.set(config_manager.clone());
+    }
+
+    fn live_max_backup_bytes(&self) -> i64 {
+        self.config_manager
+            .get()
+            .map_or(self.max_backup_bytes, |m| {
+                m.current().max_backup_file_size.saturating_mul(1024 * 1024)
+            })
+    }
+
+    fn live_configured(&self) -> Option<PathBuf> {
+        if let Some(manager) = self.config_manager.get() {
+            let cfg = manager.current();
+            let trimmed = cfg.large_file_destination_path.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        } else {
+            self.configured.clone()
         }
     }
 
@@ -101,7 +137,7 @@ impl FileReceiveDestination {
         if !self.requires_external(paste) {
             return Ok(None);
         }
-        if let Some(configured) = &self.configured {
+        if let Some(configured) = self.live_configured() {
             match configured
                 .canonicalize()
                 .and_then(|base| check_destination(&base, paths).map(|()| base))
@@ -126,7 +162,7 @@ impl FileReceiveDestination {
         else {
             return false;
         };
-        files.size > self.max_backup_bytes
+        files.size > self.live_max_backup_bytes()
             || item
                 .extra_info()
                 .and_then(|extra| extra.get(SYNC_TO_DOWNLOAD))
@@ -416,6 +452,7 @@ mod tests {
             max_backup_bytes: 0,
             configured: Some(missing.clone()),
             downloads: Some(downloads.clone()),
+            config_manager: std::sync::Arc::new(std::sync::OnceLock::new()),
         };
         let p = paste(1, None);
         assert_eq!(

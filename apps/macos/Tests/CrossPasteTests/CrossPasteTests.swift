@@ -172,6 +172,27 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         )
     }
 
+    func checkStorageMigrationPath(path: String) throws -> String? { nil }
+    func clearUntaggedPastes() throws -> UInt64 { 0 }
+    func exportPastes(request: ExportRequest, listener: TransferProgressListener?) throws -> ExportResult { .empty }
+    func getStorageStatistics(taggedOnly: Bool) throws -> StorageStatisticsViewModel {
+        StorageStatisticsViewModel(
+            pasteCount: 0, pasteSizeBytes: 0, pasteSizeFormatted: "0 B",
+            textCount: 0, textSizeBytes: 0, textSizeFormatted: "0 B",
+            colorCount: 0, colorSizeBytes: 0, colorSizeFormatted: "0 B",
+            urlCount: 0, urlSizeBytes: 0, urlSizeFormatted: "0 B",
+            htmlCount: 0, htmlSizeBytes: 0, htmlSizeFormatted: "0 B",
+            rtfCount: 0, rtfSizeBytes: 0, rtfSizeFormatted: "0 B",
+            imageCount: 0, imageSizeBytes: 0, imageSizeFormatted: "0 B",
+            fileCount: 0, fileSizeBytes: 0, fileSizeFormatted: "0 B"
+        )
+    }
+    func importPastes(archivePath: String, listener: TransferProgressListener?) throws -> ImportResult {
+        .completed(successCount: 0, totalCount: 0)
+    }
+    func migrateStorageAndShutdown(targetPath: String) throws {}
+    func validateLargeFileDestination(path: String) throws -> String? { nil }
+
     func shutdown() {
         lock.lock()
         shutdownCount += 1

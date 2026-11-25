@@ -243,7 +243,12 @@ impl PasteSyncService {
             .collect();
         let dao = self.dao.clone();
         let peers = self.peers.clone();
-        let max_non_file_bytes = self.max_non_file_bytes;
+        let max_non_file_bytes = self
+            .config_manager
+            .get()
+            .map_or(self.max_non_file_bytes, |m| {
+                non_file_limit_bytes(m.current().max_non_file_paste_size)
+            });
         let enable_relay = self.live_enable_relay();
         let sync_jobs = self.sync_jobs.clone();
         let recent = self.recent.clone();

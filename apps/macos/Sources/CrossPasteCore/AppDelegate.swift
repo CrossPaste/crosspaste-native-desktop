@@ -106,6 +106,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let settingsStore: SettingsStore
     private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
+    private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
@@ -133,6 +134,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.settingsStore = SettingsStore()
         self.shortcutsStore = ShortcutsStore()
         self.devicesStore = DevicesStore()
+        self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(
@@ -145,6 +147,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsStore: settingsStore,
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
+            storageStore: storageStore,
             notificationStore: notificationStore
         )
         self.pastePanelController = PastePanelWindowController(
@@ -190,6 +193,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         self.mainWindowController.onQuitApplication = {
             NSApp.terminate(nil)
+        }
+        self.storageStore.onRequestRelaunchAfterMigration = { [weak self] in
+            self?.relaunchApplicationAfterMigration()
         }
         self.pastePanelController.onShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
@@ -241,6 +247,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
+        storageStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()
         settingsStore.detach()
@@ -257,6 +264,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 shortcutsStore.attach(host: host)
                 notificationStore.attach(host: host)
                 devicesStore.attach(host: host)
+                storageStore.attach(
+                    host: host,
+                    defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
+                )
             }
             hotKeyManager?.apply(
                 snapshot: shortcutsStore.snapshot,
@@ -712,6 +723,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func quitApplication() {
+        NSApp.terminate(nil)
+    }
+
+    private func relaunchApplicationAfterMigration() {
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-n", bundleURL.path]
+            try? process.run()
+        } else if let executableURL = Bundle.main.executableURL {
+            let process = Process()
+            process.executableURL = executableURL
+            try? process.run()
+        }
         NSApp.terminate(nil)
     }
 }

@@ -134,6 +134,65 @@ fn into_page(mut rows: Vec<PasteData>, limit: i64) -> PastePage {
     }
 }
 
+/// Kotlin `PasteResourceInfo`: aggregate item counts and byte sizes across active pastes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PasteResourceInfo {
+    pub paste_count: i64,
+    pub paste_size: i64,
+    pub text_count: i64,
+    pub text_size: i64,
+    pub color_count: i64,
+    pub color_size: i64,
+    pub url_count: i64,
+    pub url_size: i64,
+    pub html_count: i64,
+    pub html_size: i64,
+    pub rtf_count: i64,
+    pub rtf_size: i64,
+    pub image_count: i64,
+    pub image_size: i64,
+    pub file_count: i64,
+    pub file_size: i64,
+}
+
+impl PasteResourceInfo {
+    fn add_item(&mut self, item: &PasteItem) {
+        let size = item.size();
+        self.paste_count += 1;
+        self.paste_size += size;
+        match item {
+            PasteItem::Text(_) => {
+                self.text_count += 1;
+                self.text_size += size;
+            }
+            PasteItem::Color(_) => {
+                self.color_count += 1;
+                self.color_size += size;
+            }
+            PasteItem::Url(_) => {
+                self.url_count += 1;
+                self.url_size += size;
+            }
+            PasteItem::Html(_) => {
+                self.html_count += 1;
+                self.html_size += size;
+            }
+            PasteItem::Rtf(_) => {
+                self.rtf_count += 1;
+                self.rtf_size += size;
+            }
+            PasteItem::Images(_) => {
+                self.image_count += 1;
+                self.image_size += size;
+            }
+            PasteItem::Files(_) => {
+                self.file_count += 1;
+                self.file_size += size;
+            }
+        }
+    }
+}
+
 pub struct SqlPasteDao {
     app_info: AppInfo,
     database: Arc<Database>,
@@ -1237,6 +1296,94 @@ LIMIT :number"
             .map(|(name, value)| (name.as_str(), value as &dyn rusqlite::ToSql))
             .collect();
         self.query_paste_data(&sql, named.as_slice())
+    }
+
+    /// Kotlin `getPasteResourceInfo`: counts and sums item sizes across active (`pasteState != -1`)
+    /// rows, optionally filtered to tagged (`Some(true)`) or untagged (`Some(false)`) rows.
+    pub fn get_paste_resource_info(&self, tagged: Option<bool>) -> Result<PasteResourceInfo> {
+        const BATCH_SIZE: i64 = 500;
+        let tag_clause = match tagged {
+            None => "",
+            Some(true) => {
+                " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+            }
+            Some(false) => {
+                " AND NOT EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+            }
+        };
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity\nWHERE id > ?1 AND pasteState != -1{tag_clause}\nORDER BY id ASC\nLIMIT ?2"
+        );
+        let mut info = PasteResourceInfo::default();
+        let mut after_id = -1i64;
+        loop {
+            let batch = self.query_paste_data(&sql, params![after_id, BATCH_SIZE])?;
+            let Some(last) = batch.last() else {
+                break;
+            };
+            after_id = last.id;
+            for paste in &batch {
+                for item in paste.appear_items() {
+                    info.add_item(item);
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    /// Kotlin `getExportNum`: counts active rows matching `types` and optional `only_tagged`.
+    pub fn get_export_count(&self, types: &[i32], only_tagged: bool) -> Result<i64> {
+        if types.is_empty() {
+            return Ok(0);
+        }
+        let placeholders = in_list(1, types.len());
+        let tag_clause = if only_tagged {
+            " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT COUNT(*) FROM PasteDataEntity\nWHERE pasteState != -1 AND pasteType IN {placeholders}{tag_clause}"
+        );
+        let params: Vec<Value> = types
+            .iter()
+            .map(|&t| Value::Integer(i64::from(t)))
+            .collect();
+        let conn = self.database.connection();
+        conn.query_row(&sql, rusqlite::params_from_iter(params), |row| row.get(0))
+    }
+
+    /// Kotlin `getExportPasteData`: reads a batch of active rows after `after_id` matching
+    /// `types` and optional `only_tagged`, ordered by `id ASC`.
+    pub fn get_export_paste_batch(
+        &self,
+        after_id: i64,
+        limit: i64,
+        types: &[i32],
+        only_tagged: bool,
+    ) -> Result<Vec<PasteData>> {
+        if types.is_empty() || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let placeholders = in_list(2, types.len());
+        let limit_param = 2 + types.len();
+        let tag_clause = if only_tagged {
+            " AND EXISTS (SELECT 1 FROM PasteTagEntity WHERE PasteTagEntity.pasteId = PasteDataEntity.id)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT * FROM PasteDataEntity\nWHERE id > ?1 AND pasteState != -1 AND pasteType IN {placeholders}{tag_clause}\nORDER BY id ASC\nLIMIT ?{limit_param}"
+        );
+        let mut params = Vec::with_capacity(types.len() + 2);
+        params.push(Value::Integer(after_id));
+        params.extend(types.iter().map(|&t| Value::Integer(i64::from(t))));
+        params.push(Value::Integer(limit));
+        let conn = self.database.connection();
+        let mut statement = conn.prepare(&sql)?;
+        statement
+            .query_map(rusqlite::params_from_iter(params), paste_data_from_row)?
+            .collect()
     }
 
     /// Rows not marked deleted that were copied from the app `source`.
