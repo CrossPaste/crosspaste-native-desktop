@@ -134,6 +134,7 @@ public struct PasteCardRowView: View {
     public let onCut: () -> Void
     public let onPaste: (PasteWriteMode) -> Void
     public let onOpen: () -> Void
+    public let onEdit: (() -> Void)?
     public let onOpenDetail: () -> Void
     public let onBeginTitleEdit: () -> Void
     public let onEndTitleEdit: () -> Void
@@ -176,6 +177,7 @@ public struct PasteCardRowView: View {
         onCut: @escaping () -> Void = {},
         onPaste: @escaping (PasteWriteMode) -> Void,
         onOpen: @escaping () -> Void = {},
+        onEdit: (() -> Void)? = nil,
         onOpenDetail: @escaping () -> Void,
         onBeginTitleEdit: @escaping () -> Void = {},
         onEndTitleEdit: @escaping () -> Void = {},
@@ -206,6 +208,7 @@ public struct PasteCardRowView: View {
         self.onCut = onCut
         self.onPaste = onPaste
         self.onOpen = onOpen
+        self.onEdit = onEdit
         self.onOpenDetail = onOpenDetail
         self.onBeginTitleEdit = onBeginTitleEdit
         self.onEndTitleEdit = onEndTitleEdit
@@ -407,7 +410,9 @@ public struct PasteCardRowView: View {
             }
 
             switch card.kind {
-            case .text, .html, .image:
+            case .text, .html:
+                Button(localeStore.t("edit")) { (onEdit ?? onOpenDetail)() }
+            case .image:
                 Button(localeStore.t("edit")) { onOpenDetail() }
             case .color, .url, .rtf, .file:
                 Button(localeStore.t("open")) { onOpen() }

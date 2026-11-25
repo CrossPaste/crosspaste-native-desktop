@@ -1715,6 +1715,34 @@ impl AppHost {
         Ok(self.inner.cancel_cut(paste_id)?)
     }
 
+    pub fn load_paste_for_edit(&self, paste_id: i64) -> Result<PasteEditSession, CrossPasteError> {
+        Ok(self.inner.load_paste_for_edit(paste_id)?.into())
+    }
+
+    pub fn update_paste_text_content(
+        &self,
+        paste_id: i64,
+        text: String,
+        original_content_hash: String,
+    ) -> Result<PasteEditOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .update_paste_text_content(paste_id, text, original_content_hash)?
+            .into())
+    }
+
+    pub fn update_paste_rich_text_content(
+        &self,
+        paste_id: i64,
+        document: RichTextDocument,
+        original_content_hash: String,
+    ) -> Result<PasteEditOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .update_paste_rich_text_content(paste_id, document.into(), original_content_hash)?
+            .into())
+    }
+
     pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, CrossPasteError> {
         Ok(self
             .inner
@@ -2141,6 +2169,175 @@ pub fn resolve_theme_palette(theme_mode: ThemeMode, is_system_dark: bool) -> The
     ui::resolve_theme_palette(theme_mode.into(), is_system_dark).into()
 }
 
+// MARK: - RichTextDocument & Paste Content Editing
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+pub struct RichTextStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub foreground_argb: Option<i32>,
+    pub background_argb: Option<i32>,
+}
+
+impl From<ui::RichTextStyle> for RichTextStyle {
+    fn from(s: ui::RichTextStyle) -> Self {
+        Self {
+            bold: s.bold,
+            italic: s.italic,
+            underline: s.underline,
+            strikethrough: s.strikethrough,
+            foreground_argb: s.foreground_argb,
+            background_argb: s.background_argb,
+        }
+    }
+}
+
+impl From<RichTextStyle> for ui::RichTextStyle {
+    fn from(s: RichTextStyle) -> Self {
+        Self {
+            bold: s.bold,
+            italic: s.italic,
+            underline: s.underline,
+            strikethrough: s.strikethrough,
+            foreground_argb: s.foreground_argb,
+            background_argb: s.background_argb,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct RichTextRun {
+    pub text: String,
+    pub style: RichTextStyle,
+}
+
+impl From<ui::RichTextRun> for RichTextRun {
+    fn from(r: ui::RichTextRun) -> Self {
+        Self {
+            text: r.text,
+            style: r.style.into(),
+        }
+    }
+}
+
+impl From<RichTextRun> for ui::RichTextRun {
+    fn from(r: RichTextRun) -> Self {
+        Self {
+            text: r.text,
+            style: r.style.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct RichTextParagraph {
+    pub runs: Vec<RichTextRun>,
+}
+
+impl From<ui::RichTextParagraph> for RichTextParagraph {
+    fn from(p: ui::RichTextParagraph) -> Self {
+        Self {
+            runs: p.runs.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<RichTextParagraph> for ui::RichTextParagraph {
+    fn from(p: RichTextParagraph) -> Self {
+        Self {
+            runs: p.runs.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, uniffi::Record)]
+pub struct RichTextDocument {
+    pub paragraphs: Vec<RichTextParagraph>,
+}
+
+impl From<ui::RichTextDocument> for RichTextDocument {
+    fn from(d: ui::RichTextDocument) -> Self {
+        Self {
+            paragraphs: d.paragraphs.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+impl From<RichTextDocument> for ui::RichTextDocument {
+    fn from(d: RichTextDocument) -> Self {
+        Self {
+            paragraphs: d.paragraphs.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PasteEditOutcome {
+    Updated,
+    Conflict,
+    NotEditable,
+    InvalidContent { reason: String },
+}
+
+impl From<ui::PasteEditOutcome> for PasteEditOutcome {
+    fn from(o: ui::PasteEditOutcome) -> Self {
+        match o {
+            ui::PasteEditOutcome::Updated => Self::Updated,
+            ui::PasteEditOutcome::Conflict => Self::Conflict,
+            ui::PasteEditOutcome::NotEditable => Self::NotEditable,
+            ui::PasteEditOutcome::InvalidContent { reason } => Self::InvalidContent { reason },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PasteEditSession {
+    pub paste_id: i64,
+    pub kind: PasteKind,
+    pub original_content_hash: String,
+    pub text: Option<String>,
+    pub rich_document: Option<RichTextDocument>,
+    pub html_background_argb: Option<i32>,
+}
+
+impl From<ui::PasteEditSession> for PasteEditSession {
+    fn from(s: ui::PasteEditSession) -> Self {
+        Self {
+            paste_id: s.paste_id,
+            kind: s.kind.into(),
+            original_content_hash: s.original_content_hash,
+            text: s.text,
+            rich_document: s.rich_document.map(Into::into),
+            html_background_argb: s.html_background_argb,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn parse_html_to_rich_text(html: String) -> RichTextDocument {
+    ui::parse_html_to_rich_text(&html).into()
+}
+
+#[uniffi::export]
+pub fn rich_text_to_html(document: RichTextDocument) -> String {
+    let core_doc: ui::RichTextDocument = document.into();
+    ui::rich_text_to_html(&core_doc)
+}
+
+#[uniffi::export]
+pub fn rich_text_to_plain_text(document: RichTextDocument) -> String {
+    let core_doc: ui::RichTextDocument = document.into();
+    ui::rich_text_to_plain_text(&core_doc)
+}
+
+#[uniffi::export]
+pub fn normalize_rich_text_document(document: RichTextDocument) -> RichTextDocument {
+    let core_doc: ui::RichTextDocument = document.into();
+    core_doc.normalized().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2299,5 +2496,17 @@ mod tests {
         assert!(dark.is_dark);
         assert_eq!(dark.ui.content_background, 0xFF0A_0A0A);
         assert_eq!(dark.ui.section_card_background, 0xFF1F_1F1F);
+    }
+
+    #[test]
+    fn rich_text_ffi_helpers_round_trip() {
+        let html = "<p><b>Hello</b> &lt;世界&gt; 🎉</p><p><br></p><p><i>Line 2</i></p>".to_owned();
+        let doc = parse_html_to_rich_text(html.clone());
+        assert_eq!(doc.paragraphs.len(), 3);
+        assert_eq!(
+            rich_text_to_plain_text(doc.clone()),
+            "Hello <世界> 🎉\n\nLine 2"
+        );
+        assert_eq!(rich_text_to_html(normalize_rich_text_document(doc)), html);
     }
 }

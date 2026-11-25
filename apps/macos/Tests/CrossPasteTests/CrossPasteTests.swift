@@ -313,6 +313,33 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         cancelledCutIds.append(pasteId)
     }
 
+    func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
+        PasteEditSession(
+            pasteId: pasteId,
+            kind: .text,
+            originalContentHash: "hash-\(pasteId)",
+            text: "editable text \(pasteId)",
+            richDocument: nil,
+            htmlBackgroundArgb: nil
+        )
+    }
+
+    func updatePasteTextContent(
+        pasteId: Int64,
+        text: String,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome {
+        .updated
+    }
+
+    func updatePasteRichTextContent(
+        pasteId: Int64,
+        document: RichTextDocument,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome {
+        .updated
+    }
+
     func listConnectedDevices() throws -> [ConnectedDeviceViewModel] {
         lock.lock()
         defer { lock.unlock() }

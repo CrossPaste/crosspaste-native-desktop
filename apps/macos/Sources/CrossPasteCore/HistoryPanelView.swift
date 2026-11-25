@@ -811,24 +811,77 @@ private struct SearchFieldFramePreferenceKey: PreferenceKey {
     }
 }
 
+private struct CardCenterXPreferenceKey: PreferenceKey {
+    static var defaultValue: [Int64: CGFloat] = [:]
+    static func reduce(value: inout [Int64: CGFloat], nextValue: () -> [Int64: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Transparent full-window modal barrier over the Search Window while the Bubble Editor is open,
+/// swallowing clicks/scrolls and triggering the bubble's attention flash (1:1 with Kotlin `BubbleModalBarrier`).
+private struct BubbleModalBarrierView: NSViewRepresentable {
+    let onPress: () -> Void
+
+    func makeNSView(context: Context) -> BarrierNSView {
+        let view = BarrierNSView()
+        view.onPress = onPress
+        return view
+    }
+
+    func updateNSView(_ nsView: BarrierNSView, context: Context) {
+        nsView.onPress = onPress
+    }
+
+    final class BarrierNSView: NSView {
+        var onPress: (() -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            bounds.contains(point) ? self : nil
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            onPress?()
+        }
+
+        override func rightMouseDown(with event: NSEvent) {
+            onPress?()
+        }
+
+        override func otherMouseDown(with event: NSEvent) {
+            onPress?()
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            // Swallow scroll events so the card strip cannot drift behind the open modal bubble.
+        }
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SideSearchWindowContent` + `SideSearchInputView` +
 /// `QuickPasteView` + `SearchTrailingIcon` + `SearchTagsView` + `SidePasteboardContentView` +
 /// `ToStartView`.
 public struct HistoryPanelView: View {
     @ObservedObject public var store: HistoryStore
+    public let notificationStore: NotificationStore?
     public let focusToken: Int
     public let previousAppName: String?
+    public let isBubbleOpen: Bool
     public let onSelectPaste: (Int64, PasteWriteMode) -> Void
     public let onClose: () -> Void
     public let onOpenSettings: () -> Void
     public let onOpenTypeMenu: (CGRect) -> Void
     public let onSearchFieldFrameChange: (CGRect) -> Void
+    public let onEditPaste: (Int64, CGFloat?) -> Void
+    public let onCardCenterXMapChange: ([Int64: CGFloat]) -> Void
+    public let onRequestBubbleAttention: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
 
     @State private var visibleCardIndices: Set<Int> = []
+    @State private var cardCenterXById: [Int64: CGFloat] = [:]
     @ObservedObject private var localeStore: LocaleStore
     @State private var stripWidth: CGFloat = 1200
     @State private var isToStartHovered: Bool = false
@@ -853,23 +906,33 @@ public struct HistoryPanelView: View {
 
     public init(
         store: HistoryStore,
+        notificationStore: NotificationStore? = nil,
         focusToken: Int,
         previousAppName: String? = nil,
+        isBubbleOpen: Bool = false,
         onSelectPaste: @escaping (Int64, PasteWriteMode) -> Void,
         onClose: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void = {},
         onOpenTypeMenu: @escaping (CGRect) -> Void = { _ in },
-        onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in }
+        onSearchFieldFrameChange: @escaping (CGRect) -> Void = { _ in },
+        onEditPaste: @escaping (Int64, CGFloat?) -> Void = { _, _ in },
+        onCardCenterXMapChange: @escaping ([Int64: CGFloat]) -> Void = { _ in },
+        onRequestBubbleAttention: @escaping () -> Void = {}
     ) {
         self.store = store
+        self.notificationStore = notificationStore
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self.focusToken = focusToken
         self.previousAppName = previousAppName
+        self.isBubbleOpen = isBubbleOpen
         self.onSelectPaste = onSelectPaste
         self.onClose = onClose
         self.onOpenSettings = onOpenSettings
         self.onOpenTypeMenu = onOpenTypeMenu
         self.onSearchFieldFrameChange = onSearchFieldFrameChange
+        self.onEditPaste = onEditPaste
+        self.onCardCenterXMapChange = onCardCenterXMapChange
+        self.onRequestBubbleAttention = onRequestBubbleAttention
     }
 
     public var body: some View {
@@ -882,6 +945,15 @@ public struct HistoryPanelView: View {
                 horizontalCardStrip(metrics: metrics, theme: theme)
             }
             .frame(maxWidth: .infinity, minHeight: metrics.windowHeight, maxHeight: metrics.windowHeight)
+
+            if let notificationStore {
+                NotificationToastOverlay(notificationStore: notificationStore, topPadding: 8)
+            }
+
+            if isBubbleOpen {
+                BubbleModalBarrierView(onPress: onRequestBubbleAttention)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .coordinateSpace(name: "SearchWindowSpace")
         .environment(\.crossPasteTheme, theme)
@@ -891,6 +963,10 @@ public struct HistoryPanelView: View {
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
             onSearchFieldFrameChange(frame)
+        }
+        .onPreferenceChange(CardCenterXPreferenceKey.self) { centers in
+            cardCenterXById = centers
+            onCardCenterXMapChange(centers)
         }
         .overlay(alignment: .topTrailing) {
             if let banner = store.bannerMessage, !banner.isEmpty {
@@ -1378,6 +1454,9 @@ public struct HistoryPanelView: View {
                                             onOpen: {
                                                 store.openPasteItem(card)
                                             },
+                                            onEdit: {
+                                                onEditPaste(card.id, cardCenterXById[card.id])
+                                            },
                                             onOpenDetail: {
                                                 store.openDetail(pasteId: card.id)
                                             },
@@ -1413,6 +1492,14 @@ public struct HistoryPanelView: View {
                                             },
                                             onDelete: {
                                                 store.deletePaste(pasteId: card.id)
+                                            }
+                                        )
+                                        .background(
+                                            GeometryReader { cardGeo in
+                                                Color.clear.preference(
+                                                    key: CardCenterXPreferenceKey.self,
+                                                    value: [card.id: cardGeo.frame(in: .named("SearchWindowSpace")).midX]
+                                                )
                                             }
                                         )
                                         // Keep the leading (and last-card trailing) spacing inside each
