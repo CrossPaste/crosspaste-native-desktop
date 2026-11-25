@@ -108,15 +108,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
+    private let pastePanelController: PastePanelWindowController
     private var hotKeyManager: GlobalHotKeyManager?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
-    private var openHistoryMenuItem: NSMenuItem?
-    private var openMainWindowMenuItem: NSMenuItem?
-    private var syncStatusMenuItem: NSMenuItem?
-    private var accessibilityMenuItem: NSMenuItem?
-    private var quitMenuItem: NSMenuItem?
-    private var lastSyncStatus: SyncStatus?
+    private var trayMenuItemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
     private var signalSources: [DispatchSourceSignal] = []
 
     public init(launchOptions: LaunchOptions) {
@@ -138,6 +134,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             devicesStore: devicesStore,
             notificationStore: notificationStore
         )
+        self.pastePanelController = PastePanelWindowController(
+            lifecycle: lifecycle,
+            localeStore: localeStore,
+            notificationStore: notificationStore
+        )
         super.init()
         self.localeStore.onLocaleChanged = { [weak self] _ in
             self?.refreshLocalizedMenuTitles()
@@ -150,6 +151,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.store.updateThemeMode(next.themeMode)
             self?.panelController.updateThemeMode(next.themeMode)
             self?.mainWindowController.refreshDockPolicy()
+            self?.pastePanelController.applySettings(
+                showButton: next.showPastePanelButton,
+                buttonSize: next.pastePanelButtonSize,
+                themeMode: next.themeMode,
+                fontURI: next.font
+            )
         }
         self.devicesStore.onRequestShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
@@ -170,6 +177,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.mainWindowController.onQuitApplication = {
             NSApp.terminate(nil)
         }
+        self.pastePanelController.onShowMainWindow = { [weak self] in
+            self?.panelController.hidePanel(restoreFocus: false)
+            self?.mainWindowController.show()
+        }
+        self.pastePanelController.onOpenSettings = { [weak self] in
+            self?.panelController.hidePanel(restoreFocus: false)
+            self?.mainWindowController.show(route: .settings)
+        }
+        self.pastePanelController.onOpenShortcutKeys = { [weak self] in
+            self?.panelController.hidePanel(restoreFocus: false)
+            self?.mainWindowController.show(route: .shortcutKeys)
+        }
+        self.pastePanelController.onHideButtonRequested = { [weak self] in
+            self?.settingsStore.update(SettingsPatch(showPastePanelButton: false))
+        }
+        self.pastePanelController.onQuitApplication = {
+            NSApp.terminate(nil)
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -185,6 +210,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
     public func applicationWillTerminate(_ notification: Notification) {
         hotKeyManager?.unregister()
+        pastePanelController.shutdown()
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
@@ -203,10 +229,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 notificationStore.attach(host: host)
                 devicesStore.attach(host: host)
             }
-            store.updateThemeMode(settingsStore.snapshot.themeMode)
-            panelController.updateThemeMode(settingsStore.snapshot.themeMode)
+            let currentSettings = settingsStore.snapshot
+            store.updateThemeMode(currentSettings.themeMode)
+            panelController.updateThemeMode(currentSettings.themeMode)
+            store.updateUIFontURI(currentSettings.font)
+            panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
             store.updateSyncStatus(syncStatus)
-            updateSyncMenuLabel(syncStatus)
+            pastePanelController.applySettings(
+                showButton: currentSettings.showPastePanelButton,
+                buttonSize: currentSettings.pastePanelButtonSize,
+                themeMode: currentSettings.themeMode,
+                fontURI: currentSettings.font
+            )
             refreshLocalizedMenuTitles()
             if !launchOptions.startMinimized {
                 panelController.showPanel()
@@ -234,7 +268,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
             button.image = TrayIconLoader.loadMenuBarIcon()
-            button.toolTip = "CrossPaste (\(GlobalHotKeyManager.defaultDisplayString))"
+            button.toolTip = "CrossPaste"
             button.target = self
             button.action = #selector(handleStatusItemClick(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -242,54 +276,74 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         let menu = NSMenu()
         menu.delegate = self
+        var itemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
 
-        let openItem = NSMenuItem(
-            title: "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))",
-            action: #selector(toggleHistoryPanel),
-            keyEquivalent: ""
-        )
-        openItem.target = self
-        menu.addItem(openItem)
-        self.openHistoryMenuItem = openItem
+        for entry in TrayMenuEntry.macOSOrderedEntries {
+            switch entry {
+            case .separator:
+                menu.addItem(.separator())
+            case .devices:
+                let menuItem = makeTrayMenuItem(
+                    key: "devices",
+                    action: #selector(openMainWindowDevices)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .settings:
+                let menuItem = makeTrayMenuItem(
+                    key: "settings",
+                    action: #selector(openMainWindowSettings),
+                    keyEquivalent: ","
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .extension:
+                let menuItem = makeTrayMenuItem(
+                    key: "extension",
+                    action: #selector(openMainWindowExtension)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .shortcutKeys:
+                let menuItem = makeTrayMenuItem(
+                    key: "shortcut_keys",
+                    action: #selector(openMainWindowShortcutKeys)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .about:
+                let menuItem = makeTrayMenuItem(
+                    key: "about",
+                    action: #selector(openMainWindowAbout)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .checkForUpdates:
+                let menuItem = makeTrayMenuItem(
+                    key: "check_for_updates",
+                    action: #selector(openCheckForUpdates)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .faq:
+                let menuItem = makeTrayMenuItem(
+                    key: "faq",
+                    action: #selector(openFaq)
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            case .quit:
+                let menuItem = makeTrayMenuItem(
+                    key: "quit",
+                    action: #selector(quitApplication),
+                    keyEquivalent: "q"
+                )
+                menu.addItem(menuItem)
+                itemsByEntry[entry] = menuItem
+            }
+        }
 
-        let openMainItem = NSMenuItem(
-            title: localeStore.t("settings"),
-            action: #selector(openMainWindowSettings),
-            keyEquivalent: ","
-        )
-        openMainItem.target = self
-        menu.addItem(openMainItem)
-        self.openMainWindowMenuItem = openMainItem
-
-        let syncItem = NSMenuItem(
-            title: formattedSyncMenuTitle(for: lastSyncStatus),
-            action: nil,
-            keyEquivalent: ""
-        )
-        syncItem.isEnabled = false
-        menu.addItem(syncItem)
-        self.syncStatusMenuItem = syncItem
-
-        let accessibilityItem = NSMenuItem(
-            title: localeStore.t("accessibility_permission_btn"),
-            action: #selector(openAccessibilitySettings),
-            keyEquivalent: ""
-        )
-        accessibilityItem.target = self
-        menu.addItem(accessibilityItem)
-        self.accessibilityMenuItem = accessibilityItem
-
-        menu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: localeStore.t("quit"),
-            action: #selector(quitApplication),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        menu.addItem(quitItem)
-        self.quitMenuItem = quitItem
-
+        self.trayMenuItemsByEntry = itemsByEntry
         self.statusMenu = menu
         self.statusItem = item
         self.panelController.statusItemScreenFrameProvider = { [weak item] in
@@ -297,26 +351,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
     }
 
-    private func refreshLocalizedMenuTitles() {
-        openHistoryMenuItem?.title = "\(localeStore.t("open_search_window")) (\(GlobalHotKeyManager.defaultDisplayString))"
-        openMainWindowMenuItem?.title = localeStore.t("settings")
-        syncStatusMenuItem?.title = formattedSyncMenuTitle(for: lastSyncStatus)
-        accessibilityMenuItem?.title = localeStore.t("accessibility_permission_btn")
-        quitMenuItem?.title = localeStore.t("quit")
-        statusMenu?.userInterfaceLayoutDirection = localeStore.appKitLayoutDirection
+    private func makeTrayMenuItem(
+        key: String,
+        action: Selector,
+        keyEquivalent: String = ""
+    ) -> NSMenuItem {
+        let menuItem = NSMenuItem(
+            title: localeStore.t(key),
+            action: action,
+            keyEquivalent: keyEquivalent
+        )
+        menuItem.target = self
+        return menuItem
     }
 
-    private func formattedSyncMenuTitle(for status: SyncStatus?) -> String {
-        let syncLabel = localeStore.t("sync")
-        guard let status else {
-            return "\(syncLabel): \(localeStore.t("sync_status_connecting"))…"
+    private func refreshLocalizedMenuTitles() {
+        for (entry, menuItem) in trayMenuItemsByEntry {
+            if let key = entry.localizationKey {
+                menuItem.title = localeStore.t(key)
+            }
         }
-        switch status {
-        case let .running(port):
-            return "\(syncLabel): \(localeStore.t("port")) \(port)"
-        case let .unavailable(reason):
-            return "\(syncLabel): \(localeStore.t("sync_status_disconnected")) (\(reason))"
-        }
+        statusMenu?.userInterfaceLayoutDirection = localeStore.appKitLayoutDirection
     }
 
     public func menuDidClose(_ menu: NSMenu) {
@@ -333,6 +388,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         )
         switch action {
         case .togglePanel:
+            // Mirror Kotlin `TrayView.kt`: hide Main Window first on macOS before toggling Search.
+            mainWindowController.hide()
             panelController.togglePanel()
         case .showMenu:
             panelController.hidePanel(restoreFocus: false)
@@ -344,11 +401,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 statusItem.menu = nil
             }
         }
-    }
-
-    private func updateSyncMenuLabel(_ status: SyncStatus) {
-        lastSyncStatus = status
-        syncStatusMenuItem?.title = formattedSyncMenuTitle(for: status)
     }
 
     private func setupHotKey() {
@@ -385,17 +437,41 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         alert.runModal()
     }
 
-    @objc private func toggleHistoryPanel() {
-        panelController.togglePanel()
+    private func openMainWindow(route: MainWindowRoute) {
+        panelController.hidePanel(restoreFocus: false)
+        mainWindowController.show(route: route)
+    }
+
+    @objc private func openMainWindowDevices() {
+        openMainWindow(route: .devices)
     }
 
     @objc private func openMainWindowSettings() {
-        panelController.hidePanel(restoreFocus: false)
-        mainWindowController.show(route: .settings)
+        openMainWindow(route: .settings)
     }
 
-    @objc private func openAccessibilitySettings() {
-        PasteActionController.openAccessibilitySettings()
+    @objc private func openMainWindowExtension() {
+        openMainWindow(route: .extension)
+    }
+
+    @objc private func openMainWindowShortcutKeys() {
+        openMainWindow(route: .shortcutKeys)
+    }
+
+    @objc private func openMainWindowAbout() {
+        openMainWindow(route: .about)
+    }
+
+    @objc private func openCheckForUpdates() {
+        if let url = URL(string: CrossPasteWebURLBuilder.releasesURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openFaq() {
+        if let url = CrossPasteWebURLBuilder.faqURL(localeCode: localeStore.snapshot.locale) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func quitApplication() {
