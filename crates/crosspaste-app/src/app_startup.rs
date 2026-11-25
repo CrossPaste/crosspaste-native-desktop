@@ -1,12 +1,15 @@
-//! Launch-at-login service, ported from Kotlin `DesktopAppStartUpService` / `MacAppStartUpService`.
+//! Launch-at-login service, ported from Kotlin `DesktopAppStartUpService` / `MacAppStartUpService` /
+//! `WindowsAppStartUpService`.
 //!
 //! Only interactive GUI sessions invoke this service (Kotlin guards `followConfig()` behind
 //! `!headless`), and non-production (`debug_assertions`) builds are a no-op so development
-//! never modifies the user's real `~/Library/LaunchAgents` entry.
+//! never modifies the user's real `~/Library/LaunchAgents` or Windows `HKCU\...\Run` entry.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crosspaste_core::app_info::APP_NAME;
 
 use crate::paths;
 use crate::persist::OneFilePersist;
@@ -17,6 +20,12 @@ use crate::persist::OneFilePersist;
 pub const MACOS_BUNDLE_ID: &str = "com.crosspaste.mac";
 const LAUNCH_AGENTS_REL_DIR: &str = "Library/LaunchAgents";
 const MINIMIZE_ARG: &str = "--minimize";
+
+/// Microsoft Store Package Family Name used by Kotlin (`WindowsAppStartUpService.PFN`).
+pub const WINDOWS_STORE_PFN: &str = "ShenzhenCompileFutureTech.CrossPaste_gphsk9mrjnczc";
+/// HKCU registry subkey for per-user Windows login startup entries.
+pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const WINDOWS_APPS_PREFIX: &str = r"C:\Program Files\WindowsApps";
 
 /// macOS LaunchAgent manager (`~/Library/LaunchAgents/<bundleID>.plist`).
 pub struct MacAppStartUpService {
@@ -100,13 +109,350 @@ impl MacAppStartUpService {
     }
 }
 
+/// Returns whether `exe_path` looks like a Microsoft Store packaged install under
+/// `C:\Program Files\WindowsApps` (matching Kotlin `WindowsProcessUtils.isInstalledFromMicrosoftStore`).
+pub fn is_windows_microsoft_store_path(exe_path: &Path) -> bool {
+    let raw = exe_path.to_string_lossy();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let prefix_len = WINDOWS_APPS_PREFIX.len();
+    if normalized.len() < prefix_len {
+        return false;
+    }
+    let head = &normalized[..prefix_len];
+    if !head.eq_ignore_ascii_case(WINDOWS_APPS_PREFIX) {
+        return false;
+    }
+    normalized.len() == prefix_len || matches!(normalized.as_bytes()[prefix_len], b'\\' | b'/')
+}
+
+/// Formats the `REG_SZ` value stored under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+pub fn format_windows_startup_command(exe_path: &Path, is_microsoft_store: bool) -> String {
+    if is_microsoft_store {
+        format!(r"explorer.exe shell:appsFolder\{WINDOWS_STORE_PFN}!{APP_NAME}")
+    } else {
+        format!("\"{}\" {MINIMIZE_ARG}", exe_path.display())
+    }
+}
+
+/// Windows per-user Run registry manager (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+pub struct WindowsAppStartUpService {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    subkey: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    value_name: String,
+    executable_path: PathBuf,
+    is_microsoft_store: bool,
+}
+
+impl WindowsAppStartUpService {
+    pub fn new(executable_path: impl Into<PathBuf>, is_microsoft_store: bool) -> Self {
+        Self::with_registry_target(
+            WINDOWS_RUN_SUBKEY,
+            APP_NAME,
+            executable_path,
+            is_microsoft_store,
+        )
+    }
+
+    pub fn with_registry_target(
+        subkey: impl Into<String>,
+        value_name: impl Into<String>,
+        executable_path: impl Into<PathBuf>,
+        is_microsoft_store: bool,
+    ) -> Self {
+        Self {
+            subkey: subkey.into(),
+            value_name: value_name.into(),
+            executable_path: executable_path.into(),
+            is_microsoft_store,
+        }
+    }
+
+    pub fn for_current_app() -> io::Result<Self> {
+        let executable_path = std::env::current_exe()?;
+        let is_microsoft_store = is_windows_microsoft_store_path(&executable_path);
+        Ok(Self::new(executable_path, is_microsoft_store))
+    }
+
+    pub fn expected_reg_value(&self) -> String {
+        format_windows_startup_command(&self.executable_path, self.is_microsoft_store)
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if enable_auto_start_up {
+            self.make_auto_start_up();
+        } else {
+            self.remove_auto_start_up();
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn is_auto_start_up(&self) -> bool {
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(Some(value)) => value
+                .trim()
+                .eq_ignore_ascii_case(&self.expected_reg_value()),
+            Ok(None) => false,
+            Err(error) => {
+                tracing::error!(
+                    subkey = %self.subkey,
+                    value_name = %self.value_name,
+                    %error,
+                    "Failed to query Windows auto startup registry value"
+                );
+                false
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_auto_start_up(&self) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn make_auto_start_up(&self) {
+        if self.is_auto_start_up() {
+            return;
+        }
+        let value = self.expected_reg_value();
+        tracing::info!(
+            subkey = %self.subkey,
+            value_name = %self.value_name,
+            value = %value,
+            "Make Windows auto startup"
+        );
+        if let Err(error) = win_reg::write_hkcu_string(&self.subkey, &self.value_name, &value) {
+            tracing::error!(
+                subkey = %self.subkey,
+                value_name = %self.value_name,
+                %error,
+                "Failed to make Windows auto startup"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn make_auto_start_up(&self) {}
+
+    #[cfg(windows)]
+    pub fn remove_auto_start_up(&self) {
+        // Delete any existing entry under `value_name`, including legacy Kotlin Run entries whose
+        // command line did not pass `--minimize` or quotes.
+        match win_reg::read_hkcu_string(&self.subkey, &self.value_name) {
+            Ok(None) => return,
+            Ok(Some(_)) => {}
+            Err(error) => {
+                tracing::error!(
+                    subkey = %self.subkey,
+                    value_name = %self.value_name,
+                    %error,
+                    "Failed to inspect Windows auto startup registry value before removal"
+                );
+            }
+        }
+        tracing::info!(
+            subkey = %self.subkey,
+            value_name = %self.value_name,
+            "Remove Windows auto startup"
+        );
+        if let Err(error) = win_reg::delete_hkcu_value(&self.subkey, &self.value_name) {
+            tracing::error!(
+                subkey = %self.subkey,
+                value_name = %self.value_name,
+                %error,
+                "Failed to remove Windows auto startup"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn remove_auto_start_up(&self) {}
+}
+
+#[cfg(windows)]
+mod win_reg {
+    use std::io;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+        REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+
+    struct HkeyGuard(HKEY);
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open registry handle.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn read_hkcu_string(subkey: &str, value_name: &str) -> io::Result<Option<String>> {
+        let subkey_w = to_wide_nul(subkey);
+        let value_w = to_wide_nul(value_name);
+        let mut hkey: HKEY = ptr::null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        let open_status =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+        let _guard = HkeyGuard(hkey);
+
+        let mut value_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: First query determines the required byte size.
+        let size_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if size_status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if size_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(size_status as i32));
+        }
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Ok(None);
+        }
+        if byte_len == 0 {
+            return Ok(Some(String::new()));
+        }
+
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` has `actual_len` writable bytes.
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if read_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(read_status as i32));
+        }
+
+        let units = &buf[..(actual_len as usize) / 2];
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        Ok(Some(String::from_utf16_lossy(&units[..end])))
+    }
+
+    pub(super) fn write_hkcu_string(subkey: &str, value_name: &str, value: &str) -> io::Result<()> {
+        let subkey_w = to_wide_nul(subkey);
+        let value_w = to_wide_nul(value_name);
+        let data_w = to_wide_nul(value);
+        let mut hkey: HKEY = ptr::null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        let create_status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if create_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(create_status as i32));
+        }
+        let _guard = HkeyGuard(hkey);
+
+        let byte_len = u32::try_from(data_w.len() * 2)
+            .map_err(|_| io::Error::other("registry value too large"))?;
+        // SAFETY: `data_w` is NUL-terminated UTF-16 of `byte_len` bytes.
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                value_w.as_ptr(),
+                0,
+                REG_SZ,
+                data_w.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(set_status as i32));
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete_hkcu_value(subkey: &str, value_name: &str) -> io::Result<()> {
+        let subkey_w = to_wide_nul(subkey);
+        let value_w = to_wide_nul(value_name);
+        let mut hkey: HKEY = ptr::null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+        let _guard = HkeyGuard(hkey);
+
+        // SAFETY: `hkey` is open with `KEY_SET_VALUE`, and `value_w` is NUL-terminated UTF-16.
+        let delete_status = unsafe { RegDeleteValueW(hkey, value_w.as_ptr()) };
+        if delete_status == ERROR_SUCCESS || delete_status == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(delete_status as i32))
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_hkcu_key(subkey: &str) {
+        use windows_sys::Win32::System::Registry::RegDeleteKeyW;
+        let subkey_w = to_wide_nul(subkey);
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, subkey_w.as_ptr()) };
+    }
+}
+
 /// Cross-platform wrapper matching Kotlin `DesktopAppStartUpService`.
 ///
 /// Operations are gated by `is_production` (`!cfg!(debug_assertions)`) so debug builds never
-/// touch OS login items. Windows and Linux backends come with their platform layers.
+/// touch OS login items. Linux backend comes with its platform layer.
 pub struct DesktopAppStartUpService {
     is_production: bool,
     macos: Option<MacAppStartUpService>,
+    windows: Option<WindowsAppStartUpService>,
 }
 
 impl DesktopAppStartUpService {
@@ -115,6 +461,7 @@ impl DesktopAppStartUpService {
             return Ok(Self {
                 is_production: false,
                 macos: None,
+                windows: None,
             });
         }
         let macos = if cfg!(target_os = "macos") {
@@ -122,9 +469,15 @@ impl DesktopAppStartUpService {
         } else {
             None
         };
+        let windows = if cfg!(windows) {
+            Some(WindowsAppStartUpService::for_current_app()?)
+        } else {
+            None
+        };
         Ok(Self {
             is_production: true,
             macos,
+            windows,
         })
     }
 
@@ -133,6 +486,16 @@ impl DesktopAppStartUpService {
         Self {
             is_production,
             macos: Some(macos),
+            windows: None,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    fn with_windows(is_production: bool, windows: WindowsAppStartUpService) -> Self {
+        Self {
+            is_production,
+            macos: None,
+            windows: Some(windows),
         }
     }
 
@@ -143,6 +506,9 @@ impl DesktopAppStartUpService {
         if let Some(macos) = &self.macos {
             macos.follow_config(enable_auto_start_up);
         }
+        if let Some(windows) = &self.windows {
+            windows.follow_config(enable_auto_start_up);
+        }
     }
 
     pub fn is_auto_start_up(&self) -> bool {
@@ -152,6 +518,10 @@ impl DesktopAppStartUpService {
         self.macos
             .as_ref()
             .is_some_and(MacAppStartUpService::is_auto_start_up)
+            || self
+                .windows
+                .as_ref()
+                .is_some_and(WindowsAppStartUpService::is_auto_start_up)
     }
 
     pub fn make_auto_start_up(&self) {
@@ -161,6 +531,9 @@ impl DesktopAppStartUpService {
         if let Some(macos) = &self.macos {
             macos.make_auto_start_up();
         }
+        if let Some(windows) = &self.windows {
+            windows.make_auto_start_up();
+        }
     }
 
     pub fn remove_auto_start_up(&self) {
@@ -169,6 +542,9 @@ impl DesktopAppStartUpService {
         }
         if let Some(macos) = &self.macos {
             macos.remove_auto_start_up();
+        }
+        if let Some(windows) = &self.windows {
+            windows.remove_auto_start_up();
         }
     }
 }
@@ -352,5 +728,118 @@ mod tests {
         dev.remove_auto_start_up();
         assert!(!dev.is_auto_start_up());
         assert_eq!(fs::read_to_string(&plist_path).unwrap(), "existing");
+    }
+
+    #[test]
+    fn windows_microsoft_store_path_detection() {
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\WindowsApps\ShenzhenCompileFutureTech.CrossPaste_1.0\CrossPaste.exe"
+        )));
+        assert!(is_windows_microsoft_store_path(Path::new(
+            r"\\?\c:\program files\windowsapps\CrossPaste\CrossPaste.exe"
+        )));
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\WindowsAppsOther\CrossPaste.exe"
+        )));
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Program Files\CrossPaste\CrossPaste.exe"
+        )));
+    }
+
+    #[test]
+    fn windows_expected_reg_value_for_standard_and_store_installs() {
+        let standard =
+            WindowsAppStartUpService::new(r"C:\Program Files\CrossPaste\CrossPaste.exe", false);
+        assert_eq!(
+            standard.expected_reg_value(),
+            r#""C:\Program Files\CrossPaste\CrossPaste.exe" --minimize"#
+        );
+
+        let store = WindowsAppStartUpService::new(
+            r"C:\Program Files\WindowsApps\CrossPaste\CrossPaste.exe",
+            true,
+        );
+        assert_eq!(
+            store.expected_reg_value(),
+            r"explorer.exe shell:appsFolder\ShenzhenCompileFutureTech.CrossPaste_gphsk9mrjnczc!CrossPaste"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_registry_round_trip_and_production_gating() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let test_subkey = format!(
+            r"Software\CrossPaste\TestAutoStartup-{}-{nanos}",
+            std::process::id()
+        );
+        struct CleanupKey(String);
+        impl Drop for CleanupKey {
+            fn drop(&mut self) {
+                win_reg::delete_hkcu_key(&self.0);
+            }
+        }
+        let _cleanup = CleanupKey(test_subkey.clone());
+
+        let exe = r"C:\Program Files\CrossPaste\CrossPaste.exe";
+        let service = WindowsAppStartUpService::with_registry_target(
+            test_subkey.clone(),
+            APP_NAME,
+            exe,
+            false,
+        );
+
+        assert!(!service.is_auto_start_up());
+        service.follow_config(true);
+        assert!(service.is_auto_start_up());
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            Some(format!(r#""{exe}" --minimize"#))
+        );
+
+        // Stale/legacy entry is updated by `make_auto_start_up` and cleaned up by `remove_auto_start_up`.
+        win_reg::write_hkcu_string(&test_subkey, APP_NAME, r"C:\Old\CrossPaste.exe").unwrap();
+        assert!(!service.is_auto_start_up());
+        service.remove_auto_start_up();
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            None
+        );
+
+        // Non-production wrapper is a no-op; production wrapper delegates.
+        let dev = DesktopAppStartUpService::with_windows(
+            false,
+            WindowsAppStartUpService::with_registry_target(
+                test_subkey.clone(),
+                APP_NAME,
+                exe,
+                false,
+            ),
+        );
+        dev.follow_config(true);
+        assert!(!dev.is_auto_start_up());
+        assert_eq!(
+            win_reg::read_hkcu_string(&test_subkey, APP_NAME).unwrap(),
+            None
+        );
+
+        let prod = DesktopAppStartUpService::with_windows(
+            true,
+            WindowsAppStartUpService::with_registry_target(
+                test_subkey.clone(),
+                APP_NAME,
+                exe,
+                false,
+            ),
+        );
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
     }
 }

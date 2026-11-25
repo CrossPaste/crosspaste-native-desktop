@@ -35,6 +35,10 @@ use super::transferable_consumer::TransferableConsumer;
 use super::transferable_producer::{PasteboardWrite, TransferableProducer};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(280);
+/// Safety-net resync interval when the platform provides real-time clipboard change notifications
+/// (such as Windows `WM_CLIPBOARDUPDATE`): real copies wake the loop immediately via
+/// `change_notify`, while this fallback catches config resume toggles or dropped OS notifications.
+const WATCHER_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// The source lookup takes at least this long, so the activation that came with the copy has
 /// settled (Kotlin `ensureMinExecutionTime(20)`).
 const MIN_SOURCE_LOOKUP: Duration = Duration::from_millis(20);
@@ -94,6 +98,8 @@ pub struct MacosPasteboardService {
     job: Mutex<Option<JoinHandle<()>>>,
     remote_writer_job: Mutex<Option<JoinHandle<()>>>,
     icon_saver_job: Mutex<Option<JoinHandle<()>>>,
+    change_notify: Arc<Notify>,
+    change_watcher: Mutex<Option<Box<dyn Send + Sync>>>,
 }
 
 /// Runs a pasteboard call on the blocking pool: AppKit can wait on the window server.
@@ -184,6 +190,8 @@ impl MacosPasteboardService {
             job: Mutex::new(None),
             remote_writer_job: Mutex::new(None),
             icon_saver_job: Mutex::new(None),
+            change_notify: Arc::new(Notify::new()),
+            change_watcher: Mutex::new(None),
         }
     }
 
@@ -258,6 +266,18 @@ impl MacosPasteboardService {
     }
 
     pub fn start(self: &Arc<Self>) {
+        let mut watcher = self
+            .change_watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if watcher.is_none() {
+            let notify = self.change_notify.clone();
+            *watcher = self.pasteboard.subscribe_changes(Box::new(move || {
+                notify.notify_one();
+            }));
+        }
+        drop(watcher);
+
         let mut job = self.job.lock().unwrap();
         if job.as_ref().is_none_or(JoinHandle::is_finished) {
             *job = Some(tokio::spawn(self.clone().run()));
@@ -277,6 +297,14 @@ impl MacosPasteboardService {
     }
 
     pub fn stop(&self) {
+        if let Some(watcher) = self
+            .change_watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            drop(watcher);
+        }
         if let Some(job) = self.job.lock().unwrap().take() {
             job.abort();
         }
@@ -439,7 +467,7 @@ impl MacosPasteboardService {
     async fn run(self: Arc<Self>) {
         let mut first_read = true;
         loop {
-            // Each poll runs as its own task, so a panic in it (an AppKit call or the code
+            // Each poll runs as its own task, so a panic in it (an AppKit/Win32 call or the code
             // around it) is logged and the next poll still runs, as Kotlin's `runCatching`
             // around each poll does. A capture runs on its own; the poll only waits for the
             // decision.
@@ -448,7 +476,19 @@ impl MacosPasteboardService {
                 Ok(_) => first_read = false,
                 Err(e) => error!("Failed to poll the pasteboard: {e}"),
             }
-            sleep(POLL_INTERVAL).await;
+            let has_watcher = self
+                .change_watcher
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some();
+            if has_watcher {
+                tokio::select! {
+                    _ = self.change_notify.notified() => {}
+                    _ = sleep(WATCHER_FALLBACK_POLL_INTERVAL) => {}
+                }
+            } else {
+                sleep(POLL_INTERVAL).await;
+            }
         }
     }
 
@@ -1786,5 +1826,127 @@ mod tests {
         assert!(poll(&f, false).await);
         assert_eq!(f.dao.get_paste_data_list(10).unwrap().len(), 1);
         assert_eq!(f.service.current_paste_id().await, Some(first_id));
+    }
+
+    #[tokio::test]
+    async fn push_change_watcher_wakes_capture_loop_and_drops_on_stop() {
+        use std::sync::atomic::AtomicBool;
+
+        struct PushPasteboard {
+            inner: FakePasteboard,
+            callback: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Pasteboard for PushPasteboard {
+            fn change_count(&self) -> i64 {
+                self.inner.change_count()
+            }
+            fn change(&self, known: i64) -> PasteboardChange {
+                self.inner.change(known)
+            }
+            fn read(&self) -> Option<PasteboardContents> {
+                self.inner.read()
+            }
+            fn active_app(&self) -> Option<ActiveApp> {
+                self.inner.active_app()
+            }
+            fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
+                self.inner.write(contents, local_only)
+            }
+            fn subscribe_changes(
+                &self,
+                on_change: Box<dyn Fn() + Send + Sync>,
+            ) -> Option<Box<dyn Send + Sync>> {
+                *self.callback.lock().unwrap() = Some(on_change);
+                Some(Box::new(DropGuard(self.dropped.clone())))
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let pasteboard = Arc::new(PushPasteboard {
+            inner: FakePasteboard::default(),
+            callback: StdMutex::new(None),
+            dropped: dropped.clone(),
+        });
+
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let app_info = AppInfo {
+            app_instance_id: "test-instance".into(),
+            app_version: "1.0.0".into(),
+            app_revision: "abc".into(),
+            user_name: "testUser".into(),
+            pairing_version: None,
+        };
+        let storage = Arc::new(UserDataPathProvider::new(
+            std::env::temp_dir().join("crosspaste-test-push-watcher"),
+        ));
+        let dao = Arc::new(SqlPasteDao::new(app_info, database, storage.clone()));
+        let release = Arc::new(PasteReleaseService::new(
+            dao.clone(),
+            storage.clone(),
+            process_plugins(1 << 20, storage.clone()),
+        ));
+        let plugins = type_plugins(FilePluginDependencies {
+            app_instance_id: "test-instance".into(),
+            max_backup_file_size: 32,
+            user_data_path_provider: storage,
+            image_writer: crate::paste::system_image_writer(),
+        });
+        let consumer = Arc::new(TransferableConsumer::new(
+            "test-instance".into(),
+            dao.clone(),
+            release,
+            plugins.clone(),
+        ));
+        let producer = Arc::new(TransferableProducer::new(plugins));
+        let service = Arc::new(MacosPasteboardService::new(
+            pasteboard.clone(),
+            consumer,
+            producer,
+            DesktopSourceExclusionService::new("[]", "[]"),
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+        ));
+
+        service.start();
+        // Let the initial pre-launch sync run and enter `select!`.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Copy and fire the push callback; capture should finish well before the 1s fallback poll.
+        pasteboard.inner.copy("pushed-in-realtime");
+        if let Some(cb) = pasteboard.callback.lock().unwrap().as_ref() {
+            cb();
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while dao.get_latest_loaded_paste_data().unwrap().is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let loaded = dao
+            .get_latest_loaded_paste_data()
+            .unwrap()
+            .expect("pushed paste should be released well before fallback interval");
+        assert_eq!(
+            loaded.paste_search_content.as_deref(),
+            Some("pushed in realtime")
+        );
+
+        service.stop();
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "watcher guard must be dropped synchronously on stop()"
+        );
     }
 }
