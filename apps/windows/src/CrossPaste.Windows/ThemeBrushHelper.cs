@@ -1,0 +1,55 @@
+using CrossPaste.Core;
+using CrossPaste.FFI;
+using CrossPaste.Windows.Icons;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace CrossPaste.Windows;
+
+/// <summary>
+/// Converts packed ARGB colors from <see cref="ThemePalette"/> into WinUI <see cref="Color"/>
+/// and <see cref="SolidColorBrush"/> values, and maps <see cref="PasteKind"/> to shared icons.
+/// </summary>
+internal static class ThemeBrushHelper
+{
+    public static Color ColorFromArgb(uint argb) => Color.FromArgb(
+        (byte)((argb >> 24) & 0xFF),
+        (byte)((argb >> 16) & 0xFF),
+        (byte)((argb >> 8) & 0xFF),
+        (byte)(argb & 0xFF));
+
+    public static Color ColorFromArgb(int argb) => ColorFromArgb(unchecked((uint)argb));
+
+    public static Color ColorFromArgb(uint argb, double alphaMultiplier)
+    {
+        var baseAlpha = ((argb >> 24) & 0xFF) / 255.0;
+        var a = (byte)Math.Round(Math.Clamp(baseAlpha * alphaMultiplier, 0.0, 1.0) * 255.0);
+        return Color.FromArgb(
+            a,
+            (byte)((argb >> 16) & 0xFF),
+            (byte)((argb >> 8) & 0xFF),
+            (byte)(argb & 0xFF));
+    }
+
+    public static SolidColorBrush BrushFromArgb(uint argb) => new(ColorFromArgb(argb));
+
+    public static SolidColorBrush BrushFromArgb(int argb) => new(ColorFromArgb(argb));
+
+    public static SolidColorBrush BrushFromArgb(uint argb, double alphaMultiplier) =>
+        new(ColorFromArgb(argb, alphaMultiplier));
+
+    /// <summary>
+    /// Exact Kotlin <c>PasteTypeExt.kt</c> / <c>SearchTrailingIcon.kt</c> icon mapping.
+    /// </summary>
+    public static CrossPasteIcon IconForKind(PasteKind? kind) => kind switch
+    {
+        null => CrossPasteIcon.Category,
+        PasteKind.Image => CrossPasteIcon.Image,
+        PasteKind.File => CrossPasteIcon.Docs,
+        PasteKind.Url => CrossPasteIcon.Link,
+        PasteKind.Color => CrossPasteIcon.Palette,
+        PasteKind.Html => CrossPasteIcon.Code,
+        PasteKind.Rtf => CrossPasteIcon.Article,
+        _ => CrossPasteIcon.Title,
+    };
+}
