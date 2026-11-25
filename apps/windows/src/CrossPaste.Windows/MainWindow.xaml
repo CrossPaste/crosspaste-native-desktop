@@ -3,149 +3,278 @@
     x:Class="CrossPaste.Windows.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    xmlns:local="using:CrossPaste.Windows"
-    Title="CrossPaste">
+    xmlns:icons="using:CrossPaste.Windows.Icons"
+    Title="CrossPaste Search">
 
     <Grid
         x:Name="RootGrid"
-        Padding="12"
-        RowSpacing="8"
-        Background="{ThemeResource ApplicationPageBackgroundThemeBrush}"
-        PreviewKeyDown="RootGrid_PreviewKeyDown">
+        PreviewKeyDown="RootGrid_PreviewKeyDown"
+        KeyDown="RootGrid_KeyDown"
+        PreviewKeyUp="RootGrid_PreviewKeyUp"
+        SizeChanged="RootGrid_SizeChanged">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="64" />
             <RowDefinition Height="*" />
-            <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0" ColumnSpacing="8">
+        <!-- Top Bar (64 epx): Left Quick-Paste Target | Center Search Box | Right Tag Bar + Cancel Cut + Settings -->
+        <Grid x:Name="TopBarGrid" Grid.Row="0" Height="64">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition x:Name="LeftBarColumn" Width="*" />
+                <ColumnDefinition x:Name="CenterSearchColumn" Width="600" />
+                <ColumnDefinition x:Name="RightBarColumn" Width="*" />
             </Grid.ColumnDefinitions>
 
-            <TextBox
-                x:Name="SearchBox"
+            <!-- Left Flexible Region: Paste to <App> + QuickPasteView keycaps -->
+            <StackPanel
+                x:Name="LeftTargetPanel"
                 Grid.Column="0"
-                PlaceholderText="Search clipboard history (Alt+Shift+V)..."
-                TextChanged="SearchBox_TextChanged" />
+                Orientation="Horizontal"
+                VerticalAlignment="Center"
+                Spacing="8"
+                Padding="32,0,16,0"
+                Visibility="Collapsed">
+                <TextBlock
+                    x:Name="PasteToLabel"
+                    VerticalAlignment="Center"
+                    FontSize="12"
+                    TextTrimming="CharacterEllipsis"
+                    MaxLines="1" />
 
-            <Button
-                x:Name="HideButton"
+                <Button
+                    x:Name="QuickPasteEnterButton"
+                    Padding="6,2"
+                    MinWidth="0"
+                    MinHeight="22"
+                    CornerRadius="4"
+                    FontSize="11"
+                    Content="Enter"
+                    IsTabStop="False"
+                    Click="QuickPasteKeycap_Click" />
+
+                <TextBlock
+                    Text="/"
+                    VerticalAlignment="Center"
+                    FontSize="11"
+                    Opacity="0.6" />
+
+                <Button
+                    x:Name="QuickPasteDoubleClickButton"
+                    Padding="6,2"
+                    MinWidth="0"
+                    MinHeight="22"
+                    CornerRadius="4"
+                    FontSize="11"
+                    Content="Double Click"
+                    IsTabStop="False"
+                    Click="QuickPasteKeycap_Click" />
+            </StackPanel>
+
+            <!-- Center Search Field (600..800 epx, vertical padding 12, radius 8) -->
+            <Border
+                x:Name="SearchBoxContainer"
                 Grid.Column="1"
-                Content="Hide"
-                Click="HideButton_Click" />
+                Margin="0,12,0,12"
+                CornerRadius="8"
+                BorderThickness="1">
+                <Grid VerticalAlignment="Stretch">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <icons:CrossPasteIconView
+                        x:Name="SearchLeadingIcon"
+                        Grid.Column="0"
+                        Icon="Search"
+                        IconSize="18"
+                        Margin="12,0,6,0"
+                        VerticalAlignment="Center" />
+
+                    <TextBox
+                        x:Name="SearchBox"
+                        Grid.Column="1"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        VerticalAlignment="Center"
+                        VerticalContentAlignment="Center"
+                        PlaceholderText="Search clipboard..."
+                        TextChanged="SearchBox_TextChanged"
+                        SelectionChanged="SearchBox_SelectionChanged"
+                        GotFocus="SearchBox_GotFocus" />
+
+                    <Border
+                        x:Name="TypeFilterRingBorder"
+                        Grid.Column="2"
+                        CornerRadius="6"
+                        BorderThickness="1.5"
+                        BorderBrush="Transparent"
+                        Margin="2,2,4,2"
+                        VerticalAlignment="Center">
+                        <Button
+                            x:Name="TypeFilterButton"
+                            Background="Transparent"
+                            BorderThickness="0"
+                            Padding="8,4"
+                            MinWidth="34"
+                            MinHeight="30"
+                            CornerRadius="6"
+                            IsTabStop="False"
+                            Click="TypeFilterButton_Click">
+                            <icons:CrossPasteIconView
+                                x:Name="TypeFilterIcon"
+                                Icon="Category"
+                                IconSize="18" />
+                        </Button>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <!-- Right Flexible Region: Tag Bar + Cancel Cut Pill + Settings Button -->
+            <Grid
+                Grid.Column="2"
+                Padding="14,0,32,0"
+                ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <ScrollViewer
+                    x:Name="TagBarScrollViewer"
+                    Grid.Column="0"
+                    HorizontalScrollMode="Auto"
+                    HorizontalScrollBarVisibility="Hidden"
+                    VerticalScrollMode="Disabled"
+                    VerticalScrollBarVisibility="Disabled"
+                    VerticalAlignment="Center">
+                    <StackPanel
+                        x:Name="TagBarPanel"
+                        Orientation="Horizontal"
+                        Spacing="8"
+                        Padding="4,0,4,0"
+                        VerticalAlignment="Center" />
+                </ScrollViewer>
+
+                <Button
+                    x:Name="CancelCutButton"
+                    Grid.Column="1"
+                    Height="24"
+                    Padding="8,0,8,0"
+                    CornerRadius="4"
+                    Visibility="Collapsed"
+                    IsTabStop="False"
+                    VerticalAlignment="Center"
+                    Click="CancelCutButton_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <icons:CrossPasteIconView Icon="Undo" IconSize="14" Foreground="White" />
+                        <TextBlock x:Name="CancelCutLabel" Text="Cancel Cut" FontSize="11" Foreground="White" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <Border
+                    x:Name="SettingsRingBorder"
+                    Grid.Column="2"
+                    CornerRadius="6"
+                    BorderThickness="1.5"
+                    BorderBrush="Transparent"
+                    VerticalAlignment="Center">
+                    <Button
+                        x:Name="SettingsButton"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        Padding="6"
+                        MinWidth="32"
+                        MinHeight="32"
+                        CornerRadius="6"
+                        IsTabStop="False"
+                        Click="SettingsButton_Click">
+                        <icons:CrossPasteIconView
+                            x:Name="SettingsIcon"
+                            Icon="Settings"
+                            IconSize="18" />
+                    </Button>
+                </Border>
+            </Grid>
         </Grid>
 
-        <InfoBar
-            x:Name="SyncStatusBanner"
-            Grid.Row="1"
-            IsOpen="False"
-            IsClosable="False"
-            Severity="Warning"
-            Title="Sync unavailable" />
+        <!-- Horizontal Card Strip (padding bottom 16) -->
+        <Grid Grid.Row="1" Padding="0,0,0,16">
+            <ScrollViewer
+                x:Name="CardStripScrollViewer"
+                IsTabStop="True"
+                HorizontalScrollMode="Enabled"
+                HorizontalScrollBarVisibility="Auto"
+                VerticalScrollMode="Disabled"
+                VerticalScrollBarVisibility="Disabled"
+                ViewChanged="CardStripScrollViewer_ViewChanged">
+                <StackPanel
+                    x:Name="CardStripPanel"
+                    Orientation="Horizontal"
+                    Spacing="16"
+                    Padding="16,0,16,0"
+                    VerticalAlignment="Top" />
+            </ScrollViewer>
 
-        <InfoBar
-            x:Name="NoticeBanner"
-            Grid.Row="2"
-            IsOpen="False"
-            IsClosable="True"
-            Severity="Informational" />
-
-        <Grid Grid.Row="3">
-            <ListView
-                x:Name="HistoryListView"
-                SelectionMode="Single"
-                IsItemClickEnabled="True"
-                SelectionChanged="HistoryListView_SelectionChanged"
-                ItemClick="HistoryListView_ItemClick">
-                <ListView.ItemTemplate>
-                    <DataTemplate x:DataType="local:PasteCardListItem">
-                        <Grid Padding="8,6" ColumnSpacing="10">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-
-                            <Border
-                                Grid.Column="0"
-                                Width="18"
-                                Height="18"
-                                CornerRadius="4"
-                                VerticalAlignment="Center"
-                                Background="{x:Bind ColorSwatchBrush}"
-                                Visibility="{x:Bind ColorSwatchVisibility}" />
-
-                            <StackPanel Grid.Column="1" Spacing="2">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <TextBlock
-                                        Text="{x:Bind KindLabel}"
-                                        FontSize="11"
-                                        FontWeight="SemiBold"
-                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                    <TextBlock
-                                        Text="★"
-                                        FontSize="11"
-                                        Visibility="{x:Bind FavoriteVisibility}" />
-                                    <TextBlock
-                                        Text="Remote"
-                                        FontSize="11"
-                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
-                                        Visibility="{x:Bind RemoteVisibility}" />
-                                </StackPanel>
-
-                                <TextBlock
-                                    Text="{x:Bind PrimaryText}"
-                                    TextTrimming="CharacterEllipsis"
-                                    MaxLines="2" />
-
-                                <TextBlock
-                                    Text="{x:Bind SecondaryText}"
-                                    FontSize="11"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                            </StackPanel>
-                        </Grid>
-                    </DataTemplate>
-                </ListView.ItemTemplate>
-            </ListView>
-
-            <TextBlock
-                x:Name="EmptyStateText"
-                Text="Starting CrossPaste..."
+            <!-- Empty / Startup State -->
+            <StackPanel
+                x:Name="EmptyStatePanel"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
-                Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-        </Grid>
+                Spacing="8"
+                Visibility="Visible">
+                <icons:CrossPasteIconView
+                    x:Name="EmptyStateIcon"
+                    Icon="ContentPaste"
+                    IconSize="32"
+                    Opacity="0.45"
+                    HorizontalAlignment="Center" />
+                <TextBlock
+                    x:Name="EmptyStateText"
+                    Text="Starting CrossPaste..."
+                    FontSize="13"
+                    Opacity="0.7"
+                    HorizontalAlignment="Center" />
+            </StackPanel>
 
-        <Grid Grid.Row="4" ColumnSpacing="8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-
-            <TextBlock
-                x:Name="FooterStatusText"
-                Grid.Column="0"
-                VerticalAlignment="Center"
-                FontSize="11"
-                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                Text="Enter: paste · Shift+Enter: plain · Esc: close" />
-
+            <!-- Floating ToStart Button (shown when scrolled past 3 screens) -->
             <Button
-                x:Name="LoadMoreButton"
-                Grid.Column="1"
-                Content="Load more"
+                x:Name="ToStartButton"
+                Width="36"
+                Height="36"
+                Padding="0"
+                CornerRadius="18"
+                HorizontalAlignment="Right"
+                VerticalAlignment="Bottom"
+                Margin="0,0,32,16"
+                Opacity="0.75"
                 Visibility="Collapsed"
-                Click="LoadMoreButton_Click" />
+                IsTabStop="False"
+                Click="ToStartButton_Click">
+                <icons:CrossPasteIconView x:Name="ToStartIcon" Icon="ArrowLeftAlt" IconSize="20" />
+            </Button>
 
-            <Button
-                x:Name="QuitButton"
-                Grid.Column="2"
-                Content="Quit"
-                Click="QuitButton_Click" />
+            <!-- Transient Toast / Sync Status Banner overlay inside Search Window -->
+            <StackPanel
+                HorizontalAlignment="Right"
+                VerticalAlignment="Top"
+                Margin="0,4,16,0"
+                Spacing="6"
+                MaxWidth="400">
+                <InfoBar
+                    x:Name="SyncStatusBanner"
+                    IsOpen="False"
+                    IsClosable="False"
+                    Severity="Warning"
+                    Title="Sync unavailable" />
+                <InfoBar
+                    x:Name="NoticeBanner"
+                    IsOpen="False"
+                    IsClosable="True"
+                    Severity="Informational" />
+            </StackPanel>
         </Grid>
     </Grid>
 </Window>

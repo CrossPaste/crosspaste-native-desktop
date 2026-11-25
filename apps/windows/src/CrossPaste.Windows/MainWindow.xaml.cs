@@ -1,12 +1,16 @@
-using System.Collections.ObjectModel;
 using CrossPaste.Core;
 using CrossPaste.FFI;
+using CrossPaste.Windows.Icons;
 using Microsoft.UI;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI.Core;
@@ -25,22 +29,34 @@ public sealed partial class MainWindow : Window
     private readonly IUiDispatcher _dispatcher;
     private readonly AppLifecycleController _lifecycle;
     private readonly HistoryStore _historyStore;
+    private readonly LocaleStore _localeStore;
     private readonly PasteActionController _pasteController;
-    private readonly ObservableCollection<PasteCardListItem> _listItems = new();
+    private readonly PasteCardCallbacks _cardCallbacks;
+
+    private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
+    private readonly List<long> _renderedCardIds = new();
 
     private readonly nint _hwnd;
     private readonly uint _taskbarCreatedMsg;
     private nint _previousForegroundHwnd;
+    private string? _previousForegroundAppName;
     private long _panelSessionId;
     private bool _isPanelVisible;
     private bool _platformHooksInstalled;
     private bool _hotKeyRegistered;
     private bool _trayIconAdded;
     private bool _isQuitting;
-    private bool _suppressSelectionChanged;
+    private bool _suppressSearchTextChanged;
+    private bool _renderedLoadingMore;
+    private long? _lastScrolledSelectedPasteId;
+    private ulong _lastScrolledGeneration;
+    private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
+    private ThemeMode _appliedThemeMode = ThemeMode.System;
     private string _syncStatusMenuLabel = "Sync: starting...";
     private string _trayTooltip = "CrossPaste";
     private string _registeredHotKeyLabel = "Alt+Shift+V";
+    private ThemePalette _palette;
+    private Flyout? _typeFilterFlyout;
 
     public MainWindow(LaunchOptions launchOptions)
     {
@@ -50,14 +66,49 @@ public sealed partial class MainWindow : Window
         _dispatcher = new DispatcherQueueUiDispatcher(DispatcherQueue);
         _lifecycle = new AppLifecycleController(_dispatcher);
         _historyStore = new HistoryStore(_dispatcher);
+        _localeStore = new LocaleStore(_dispatcher);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
 
+        _cardCallbacks = new PasteCardCallbacks(
+            OnSelect: pasteId => _historyStore.SelectById(pasteId),
+            OnDoubleTap: pasteId =>
+            {
+                if (!_historyStore.HasCurrentGenerationResults)
+                {
+                    return;
+                }
+                _historyStore.SelectById(pasteId);
+                TriggerPaste(pasteId, PasteWriteMode.Default);
+            },
+            OnCopy: pasteId => _ = HandleCopyPasteAsync(pasteId),
+            OnCut: pasteId => _ = HandleCutPasteAsync(pasteId),
+            OnOpen: HandleOpenPaste,
+            OnOpenDetail: pasteId => _ = HandleOpenDetailAsync(pasteId),
+            OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
+            OnEditingTitleChanged: pasteId => _historyStore.EditingCardTitlePasteId = pasteId,
+            OnCommitTitleAsync: (pasteId, newTitle) => _historyStore.UpdatePasteTitleAsync(pasteId, newTitle),
+            OnLoadPasteTagsAsync: pasteId => _historyStore.LoadPasteTagsAsync(pasteId),
+            OnTogglePasteTagAsync: (pasteId, tagId) => _historyStore.TogglePasteTagAsync(pasteId, tagId),
+            OnLoadConnectedDevicesAsync: () => _historyStore.LoadConnectedDevicesAsync(),
+            OnSyncToDeviceAsync: (pasteId, deviceId) => HandleSyncToDeviceAsync(pasteId, deviceId));
+
+        _palette = ResolveCurrentPalette();
+
         _historyStore.StateChanged += OnHistoryStateChanged;
-        HistoryListView.ItemsSource = _listItems;
+        _historyStore.RelativeTimesChanged += OnRelativeTimesChanged;
+        _historyStore.SettingsChanged += OnSettingsChanged;
+        _localeStore.LocaleChanged += OnLocaleChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
-        ConfigureFloatingWindow();
+
+        CardStripScrollViewer.AddHandler(
+            UIElement.PointerWheelChangedEvent,
+            new PointerEventHandler(CardStripScrollViewer_PointerWheelChanged),
+            handledEventsToo: true);
+
+        ConfigureSearchWindow();
+        ApplyThemeAndLocaleVisuals();
         Win32Interop.InstallWindowMessageHook(_hwnd, HandleWindowMessage);
     }
 
@@ -74,18 +125,46 @@ public sealed partial class MainWindow : Window
         if (currentForeground != 0 && currentForeground != _hwnd)
         {
             _previousForegroundHwnd = currentForeground;
+            _previousForegroundAppName = Win32Interop.GetWindowAppName(currentForeground);
         }
 
-        if (_lifecycle.ActiveHost is ICrossPasteHost host && !_historyStore.IsAttached)
+        if (_lifecycle.ActiveHost is ICrossPasteHost host)
         {
-            _historyStore.Attach(host);
+            if (!_historyStore.IsAttached)
+            {
+                _historyStore.Attach(host);
+            }
+            _historyStore.ResetForWindowOpen();
         }
+
+        // Apply saved height and theme after HistoryStore.Attach loads initial settings.
+        PositionBottomDockedOnActiveMonitor();
+        if (Math.Abs(_appliedWindowHeight - _historyStore.SearchWindowHeight) > 0.01
+            || _appliedThemeMode != _historyStore.ThemeMode)
+        {
+            ApplyThemeAndLocaleVisuals();
+        }
+
+        _suppressSearchTextChanged = true;
+        try
+        {
+            SearchBox.Text = string.Empty;
+        }
+        finally
+        {
+            _suppressSearchTextChanged = false;
+        }
+
+        _lastScrolledSelectedPasteId = null;
+        _lastScrolledGeneration = 0;
+        UpdateTargetAppBanner();
+        CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
 
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
         Activate();
         Win32Interop.SetForegroundWindow(_hwnd);
         _isPanelVisible = true;
-        SearchBox.Focus(FocusState.Programmatic);
+        FocusSearchInput();
     }
 
     public void HidePanel(bool restorePreviousFocus)
@@ -99,7 +178,10 @@ public sealed partial class MainWindow : Window
         {
             Interlocked.Increment(ref _panelSessionId);
         }
+
+        _typeFilterFlyout?.Hide();
         _isPanelVisible = false;
+        _historyStore.ShowTop9Badges = false;
         _historyStore.Detach();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
 
@@ -124,34 +206,39 @@ public sealed partial class MainWindow : Window
     public void ShutdownHostSynchronously()
     {
         _historyStore.StateChanged -= OnHistoryStateChanged;
+        _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
+        _historyStore.SettingsChanged -= OnSettingsChanged;
+        _localeStore.LocaleChanged -= OnLocaleChanged;
+        _localeStore.Dispose();
         _historyStore.Dispose();
         _lifecycle.ShutdownSynchronously();
     }
 
-    private void ConfigureFloatingWindow()
+    private void ConfigureSearchWindow()
     {
-        var windowId = Win32InteropWindowId(_hwnd);
+        var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
         if (Win32Interop.ResolveTrayIconPath() is { } iconPath)
         {
             appWindow.SetIcon(iconPath);
         }
-        var dpi = Win32Interop.GetDpiForWindow(_hwnd);
-        var scale = dpi > 0 ? dpi / 96.0 : 1.0;
-        appWindow.Resize(new SizeInt32(
-            (int)Math.Round(460 * scale),
-            (int)Math.Round(620 * scale)));
 
         if (appWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.IsAlwaysOnTop = true;
-            presenter.IsResizable = true;
+            presenter.IsResizable = false;
             presenter.IsMinimizable = false;
             presenter.IsMaximizable = false;
-            presenter.SetBorderAndTitleBar(hasBorder: true, hasTitleBar: false);
+            presenter.SetBorderAndTitleBar(hasBorder: false, hasTitleBar: false);
+        }
+
+        if (Win32Interop.SupportsWindows11Blur && DesktopAcrylicController.IsSupported())
+        {
+            SystemBackdrop = new DesktopAcrylicBackdrop();
         }
 
         Win32Interop.ApplyToolWindowStyle(_hwnd);
+        PositionBottomDockedOnActiveMonitor();
 
         appWindow.Closing += (_, args) =>
         {
@@ -163,8 +250,87 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    private static WindowId Win32InteropWindowId(nint hwnd) =>
-        Microsoft.UI.Win32Interop.GetWindowIdFromWindow(hwnd);
+    private void PositionBottomDockedOnActiveMonitor()
+    {
+        var (monitorBounds, dpiScale) = Win32Interop.GetActiveDisplayMetrics(_hwnd);
+        var rect = SearchWindowMetrics.BottomDockedPixelRect(
+            monitorBounds,
+            dpiScale,
+            _historyStore.SearchWindowHeight);
+
+        var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
+        var appWindow = AppWindow.GetFromWindowId(windowId);
+        appWindow.MoveAndResize(new RectInt32(rect.X, rect.Y, rect.Width, rect.Height));
+    }
+
+    private ThemePalette ResolveCurrentPalette()
+    {
+        var isSystemDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
+        return ThemePaletteHelper.Resolve(_historyStore.ThemeMode, isSystemDark);
+    }
+
+    private void ApplyThemeAndLocaleVisuals()
+    {
+        _palette = ResolveCurrentPalette();
+        _appliedWindowHeight = _historyStore.SearchWindowHeight;
+        _appliedThemeMode = _historyStore.ThemeMode;
+        var isDark = _palette.IsDark;
+
+        RootGrid.RequestedTheme = _historyStore.ThemeMode switch
+        {
+            ThemeMode.Dark => ElementTheme.Dark,
+            ThemeMode.Light => ElementTheme.Light,
+            _ => ElementTheme.Default,
+        };
+        RootGrid.FlowDirection = _localeStore.IsRightToLeft
+            ? FlowDirection.RightToLeft
+            : FlowDirection.LeftToRight;
+
+        Win32Interop.ApplyWindowsBlurBackdrop(_hwnd, isDark);
+
+        // Windows 11 22H2+ blur backdrop with translucent GeneralBackground (alpha 0.30, matching Kotlin);
+        // older Windows uses opaque GeneralBackground.
+        RootGrid.Background = Win32Interop.SupportsWindows11Blur
+            ? ThemeBrushHelper.BrushFromArgb(_palette.Ui.GeneralBackground, 0.30)
+            : ThemeBrushHelper.BrushFromArgb(_palette.Ui.GeneralBackground);
+
+        SearchBoxContainer.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
+        SearchBoxContainer.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor);
+        SearchLeadingIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        TypeFilterIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        SettingsIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        ToStartIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        ToStartButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh);
+        CancelCutButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        PasteToLabel.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
+
+        SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
+        QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
+        CancelCutLabel.Text = _localeStore.T("cancel_cut");
+        UpdateTargetAppBanner();
+        UpdateFocusRingVisuals();
+        RebuildTagBar();
+        RebuildCardStrip(forceRebind: true);
+    }
+
+    private void UpdateTargetAppBanner()
+    {
+        if (string.IsNullOrWhiteSpace(_previousForegroundAppName))
+        {
+            LeftTargetPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PasteToLabel.Text = $"{_localeStore.T("paste_to")} {_previousForegroundAppName}";
+        LeftTargetPanel.Visibility = Visibility.Visible;
+    }
+
+    private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        var (_, searchWidth) = SearchWindowMetrics.TopBarColumnWidths(e.NewSize.Width);
+        CenterSearchColumn.Width = new GridLength(searchWidth);
+    }
 
     private void InstallPlatformHooks()
     {
@@ -193,7 +359,6 @@ public sealed partial class MainWindow : Window
         {
             _hotKeyRegistered = true;
             _registeredHotKeyLabel = "Ctrl+Alt+Shift+V";
-            SearchBox.PlaceholderText = $"Search clipboard history ({_registeredHotKeyLabel})...";
         }
         else
         {
@@ -267,7 +432,14 @@ public sealed partial class MainWindow : Window
 
     private void OpenTrayContextMenu()
     {
-        var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, _syncStatusMenuLabel, MenuCmdOpen, MenuCmdQuit);
+        var openLabel = $"{_localeStore.T("open")} CrossPaste ({_registeredHotKeyLabel})";
+        var quitLabel = _localeStore.T("quit");
+        if (string.Equals(quitLabel, "quit", StringComparison.Ordinal))
+        {
+            quitLabel = "Quit CrossPaste";
+        }
+
+        var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, openLabel, _syncStatusMenuLabel, quitLabel, MenuCmdOpen, MenuCmdQuit);
         if (cmd == MenuCmdOpen)
         {
             ShowPanel();
@@ -289,11 +461,16 @@ public sealed partial class MainWindow : Window
             case HostLifecycleState.Running running:
                 InstallPlatformHooks();
                 ApplySyncStatus(running.SyncStatus);
-                FooterStatusText.Text = $"Instance {running.AppInstanceId[..Math.Min(8, running.AppInstanceId.Length)]} · Enter: paste · Esc: close";
-                if (_isPanelVisible && _lifecycle.ActiveHost is ICrossPasteHost host)
+                if (_lifecycle.ActiveHost is ICrossPasteHost host)
                 {
-                    _historyStore.Attach(host);
+                    _localeStore.Attach(host);
+                    if (_isPanelVisible)
+                    {
+                        _historyStore.Attach(host);
+                        PositionBottomDockedOnActiveMonitor();
+                    }
                 }
+                ApplyThemeAndLocaleVisuals();
                 break;
 
             case HostLifecycleState.AlreadyRunning already:
@@ -350,6 +527,26 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnSettingsChanged()
+    {
+        PositionBottomDockedOnActiveMonitor();
+        ApplyThemeAndLocaleVisuals();
+    }
+
+    private void OnLocaleChanged(LocaleSnapshot snapshot)
+    {
+        ApplyThemeAndLocaleVisuals();
+        _historyStore.RefreshRelativeTimes();
+    }
+
+    private void OnRelativeTimesChanged()
+    {
+        foreach (var kv in _cardControlsById)
+        {
+            kv.Value.UpdateRelativeTime(_historyStore.GetRelativeTimeLabel(kv.Key));
+        }
+    }
+
     private void OnHistoryStateChanged()
     {
         if (_isQuitting)
@@ -357,115 +554,837 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        _suppressSelectionChanged = true;
-        try
-        {
-            _listItems.Clear();
-            foreach (var item in _historyStore.Items)
-            {
-                _listItems.Add(new PasteCardListItem(item));
-            }
+        TypeFilterIcon.Icon = ThemeBrushHelper.IconForKind(_historyStore.SelectedKind);
+        CancelCutButton.Visibility = _historyStore.PendingCutPasteId.HasValue
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
-            if (_historyStore.SelectedPasteId is long selectedId)
-            {
-                var idx = _listItems.ToList().FindIndex(i => i.Id == selectedId);
-                HistoryListView.SelectedIndex = idx;
-                if (idx >= 0)
-                {
-                    HistoryListView.ScrollIntoView(_listItems[idx]);
-                }
-            }
-            else
-            {
-                HistoryListView.SelectedIndex = -1;
-            }
-        }
-        finally
-        {
-            _suppressSelectionChanged = false;
-        }
+        UpdateFocusRingVisuals();
+        RebuildTagBar();
+        RebuildCardStrip(forceRebind: false);
 
         if (!string.IsNullOrEmpty(_historyStore.LastError))
         {
             ShowNotice(_historyStore.LastError, InfoBarSeverity.Error);
         }
 
-        EmptyStateText.Visibility = _listItems.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (_listItems.Count == 0 && _lifecycle.ActiveHost is not null)
+        var isEmpty = _historyStore.Items.Count == 0;
+        EmptyStatePanel.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
+        if (isEmpty && _lifecycle.ActiveHost is not null)
         {
             EmptyStateText.Text = string.IsNullOrWhiteSpace(_historyStore.SearchText)
-                ? "No clipboard history yet."
+                ? _localeStore.T("no_pasteboard_activity_detected_yet")
                 : $"No matches for \"{_historyStore.SearchText}\".";
         }
+    }
 
-        LoadMoreButton.Visibility = _historyStore.HasMore ? Visibility.Visible : Visibility.Collapsed;
-        LoadMoreButton.IsEnabled = !_historyStore.IsLoadingMore;
-        LoadMoreButton.Content = _historyStore.IsLoadingMore ? "Loading..." : "Load more";
+    private void RebuildCardStrip(bool forceRebind)
+    {
+        var metrics = new SearchWindowMetrics(_historyStore.SearchWindowHeight);
+        var items = _historyStore.Items;
+        var selectedId = _historyStore.SelectedPasteId;
+        var showTop9 = _historyStore.ShowTop9Badges;
+
+        var sameOrder = !forceRebind
+            && items.Count == _renderedCardIds.Count
+            && _historyStore.IsLoadingMore == _renderedLoadingMore;
+        if (sameOrder)
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (items[i].Id != _renderedCardIds[i])
+                {
+                    sameOrder = false;
+                    break;
+                }
+            }
+        }
+
+        if (sameOrder)
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (_cardControlsById.TryGetValue(item.Id, out var existing))
+                {
+                    existing.BindData(
+                        item,
+                        i,
+                        metrics,
+                        _palette,
+                        _localeStore,
+                        _historyStore.Tags,
+                        _historyStore.ConnectedDevices,
+                        isSelected: selectedId == item.Id,
+                        showTop9: showTop9,
+                        relativeTime: _historyStore.GetRelativeTimeLabel(item.Id));
+                }
+            }
+        }
+        else
+        {
+            CardStripPanel.Children.Clear();
+            _renderedCardIds.Clear();
+
+            var newIds = new HashSet<long>(items.Count);
+            for (var i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                newIds.Add(item.Id);
+                _renderedCardIds.Add(item.Id);
+
+                if (!_cardControlsById.TryGetValue(item.Id, out var control))
+                {
+                    control = new PasteCardControl(
+                        item,
+                        i,
+                        metrics,
+                        _palette,
+                        _localeStore,
+                        _historyStore.Tags,
+                        _historyStore.ConnectedDevices,
+                        _cardCallbacks);
+                    _cardControlsById[item.Id] = control;
+                }
+
+                control.BindData(
+                    item,
+                    i,
+                    metrics,
+                    _palette,
+                    _localeStore,
+                    _historyStore.Tags,
+                    _historyStore.ConnectedDevices,
+                    isSelected: selectedId == item.Id,
+                    showTop9: showTop9,
+                    relativeTime: _historyStore.GetRelativeTimeLabel(item.Id));
+
+                CardStripPanel.Children.Add(control);
+            }
+
+            foreach (var staleId in _cardControlsById.Keys.Where(id => !newIds.Contains(id)).ToList())
+            {
+                _cardControlsById.Remove(staleId);
+            }
+
+            _renderedLoadingMore = _historyStore.IsLoadingMore;
+            if (_historyStore.IsLoadingMore)
+            {
+                CardStripPanel.Children.Add(new Grid
+                {
+                    Width = metrics.CardSize,
+                    Height = metrics.CardSize,
+                    Children =
+                    {
+                        new ProgressRing
+                        {
+                            IsActive = true,
+                            Width = 32,
+                            Height = 32,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        }
+                    }
+                });
+            }
+        }
+
+        if (selectedId != _lastScrolledSelectedPasteId || _historyStore.DisplayedGeneration != _lastScrolledGeneration)
+        {
+            _lastScrolledSelectedPasteId = selectedId;
+            _lastScrolledGeneration = _historyStore.DisplayedGeneration;
+            EnsureSelectedCardVisible(metrics);
+        }
+    }
+
+    private void EnsureSelectedCardVisible(SearchWindowMetrics metrics)
+    {
+        if (_historyStore.SelectedPasteId is not long selectedId)
+        {
+            return;
+        }
+
+        var idx = _renderedCardIds.IndexOf(selectedId);
+        if (idx < 0)
+        {
+            return;
+        }
+
+        var stride = metrics.CardSize + SearchWindowMetrics.Padding;
+        var cardLeft = SearchWindowMetrics.Padding + idx * stride;
+        var cardRight = cardLeft + metrics.CardSize;
+        var viewportLeft = CardStripScrollViewer.HorizontalOffset;
+        var viewportWidth = CardStripScrollViewer.ViewportWidth;
+        if (viewportWidth <= 0)
+        {
+            return;
+        }
+
+        if (cardLeft < viewportLeft)
+        {
+            CardStripScrollViewer.ChangeView(Math.Max(0, cardLeft - SearchWindowMetrics.Padding), null, null);
+        }
+        else if (cardRight > viewportLeft + viewportWidth)
+        {
+            CardStripScrollViewer.ChangeView(cardRight - viewportWidth + SearchWindowMetrics.Padding, null, null);
+        }
+    }
+
+    private void RebuildTagBar()
+    {
+        TagBarPanel.Children.Clear();
+        var tags = _historyStore.Tags;
+        var isTagBarFocused = _historyStore.FocusedZone == SearchFocusZone.TagBar;
+
+        for (var i = 0; i < tags.Count; i++)
+        {
+            var tag = tags[i];
+            var isSelected = _historyStore.SelectedTagId == tag.Id;
+            var isKeyboardHighlighted = isTagBarFocused && _historyStore.HighlightedTagIndex == i;
+            var chipPalette = TagChipPalette.Resolve(tag.Color, _palette.IsDark, _palette.Scheme.Surface);
+
+            if (_historyStore.EditingTagId == tag.Id)
+            {
+                TagBarPanel.Children.Add(BuildInlineTagEditor(tag.Name, chipPalette, onCommit: name =>
+                {
+                    _ = _historyStore.RenameTagAsync(tag.Id, name);
+                }, onCancel: () =>
+                {
+                    _historyStore.EditingTagId = null;
+                }));
+                continue;
+            }
+
+            TagBarPanel.Children.Add(BuildTagChip(tag, chipPalette, isSelected, isKeyboardHighlighted));
+        }
+
+        if (_historyStore.DraftNewTag is DraftNewTag draft)
+        {
+            var draftPalette = TagChipPalette.Resolve(draft.Color, _palette.IsDark, _palette.Scheme.Surface);
+            TagBarPanel.Children.Add(BuildInlineTagEditor(draft.Name, draftPalette, onCommit: name =>
+            {
+                _ = _historyStore.CommitDraftNewTagAsync(name);
+            }, onCancel: () =>
+            {
+                _historyStore.CancelDraftNewTag();
+            }));
+        }
+
+        // Trailing '+' pill button (height = 32, minWidth = 44, matching Kotlin AddTagChip)
+        var isAddHighlighted = isTagBarFocused && _historyStore.HighlightedTagIndex == tags.Count;
+        var addRing = new Border
+        {
+            CornerRadius = new CornerRadius(16),
+            BorderThickness = new Thickness(1.5),
+            BorderBrush = isAddHighlighted
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
+                : new SolidColorBrush(Colors.Transparent),
+            Child = BuildAddTagButton(),
+        };
+        TagBarPanel.Children.Add(addRing);
+    }
+
+    private UIElement BuildTagChip(
+        PasteTagViewModel tag,
+        TagChipPalette chipPalette,
+        bool isSelected,
+        bool isKeyboardHighlighted)
+    {
+        var edge = isSelected ? TagChipEdge.Selected : TagChipEdge.Rest;
+        var dot = new Ellipse
+        {
+            Width = 8,
+            Height = 8,
+            Fill = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var label = new TextBlock
+        {
+            Text = tag.Name,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(chipPalette.ContentArgb),
+            VerticalAlignment = VerticalAlignment.Center,
+            MaxWidth = 140,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+
+        var content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        content.Children.Add(dot);
+        content.Children.Add(label);
+
+        var chip = new Border
+        {
+            Height = SearchWindowMetrics.TagChipHeight,
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Padding = new Thickness(10, 0, 12, 0),
+            Background = ThemeBrushHelper.BrushFromArgb(isSelected ? chipPalette.SelectedContainerArgb : chipPalette.ContainerArgb),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.BorderArgb(edge)),
+            BorderThickness = new Thickness(TagChipPalette.BorderWidth(edge)),
+            Child = content,
+        };
+
+        var capturedId = tag.Id;
+        chip.Tapped += (_, e) =>
+        {
+            e.Handled = true;
+            _historyStore.ToggleTagFilter(capturedId);
+        };
+        chip.DoubleTapped += (_, e) =>
+        {
+            e.Handled = true;
+            _historyStore.EditingTagId = capturedId;
+        };
+
+        var menu = new MenuFlyout();
+        var renameItem = new MenuFlyoutItem { Text = _localeStore.T("rename") };
+        renameItem.Click += (_, _) => _historyStore.EditingTagId = capturedId;
+        menu.Items.Add(renameItem);
+
+        var colorSub = new MenuFlyoutSubItem { Text = _localeStore.T("color") };
+        for (var c = 0; c < SearchWindowMetrics.DefaultTagColors.Length; c++)
+        {
+            var swatchArgb = SearchWindowMetrics.DefaultTagColors[c];
+            var swatchItem = new ToggleMenuFlyoutItem
+            {
+                Text = ColorFormatting.ToHexString(unchecked((int)swatchArgb)),
+                IsChecked = tag.Color == swatchArgb,
+            };
+            swatchItem.Click += (_, _) => _ = _historyStore.UpdateTagColorAsync(capturedId, swatchArgb);
+            colorSub.Items.Add(swatchItem);
+        }
+        menu.Items.Add(colorSub);
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var deleteItem = new MenuFlyoutItem { Text = _localeStore.T("delete") };
+        deleteItem.Click += (_, _) => _ = _historyStore.DeleteTagAsync(capturedId);
+        menu.Items.Add(deleteItem);
+
+        chip.ContextFlyout = menu;
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            BorderThickness = new Thickness(1.5),
+            BorderBrush = isKeyboardHighlighted
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
+                : new SolidColorBrush(Colors.Transparent),
+            Padding = new Thickness(1),
+            Child = chip,
+        };
+    }
+
+    private UIElement BuildInlineTagEditor(
+        string initialText,
+        TagChipPalette chipPalette,
+        Action<string> onCommit,
+        Action onCancel)
+    {
+        var committed = false;
+        var box = new TextBox
+        {
+            Text = initialText,
+            FontSize = 12,
+            MinWidth = 76,
+            MaxWidth = 150,
+            Height = SearchWindowMetrics.TagChipHeight,
+            Padding = new Thickness(8, 4, 8, 4),
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Background = ThemeBrushHelper.BrushFromArgb(chipPalette.ContainerArgb),
+            Foreground = ThemeBrushHelper.BrushFromArgb(chipPalette.ContentArgb),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(chipPalette.AccentArgb),
+            BorderThickness = new Thickness(1.5),
+        };
+
+        void Finish(bool save)
+        {
+            if (committed)
+            {
+                return;
+            }
+            committed = true;
+            if (save)
+            {
+                onCommit(box.Text);
+            }
+            else
+            {
+                onCancel();
+            }
+        }
+
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                Finish(save: true);
+            }
+            else if (e.Key == VirtualKey.Escape)
+            {
+                e.Handled = true;
+                Finish(save: false);
+            }
+        };
+        box.LostFocus += (_, _) => Finish(save: true);
+        box.Loaded += (_, _) =>
+        {
+            box.Focus(FocusState.Programmatic);
+            box.SelectAll();
+        };
+        return box;
+    }
+
+    private Button BuildAddTagButton()
+    {
+        var btn = new Button
+        {
+            Height = SearchWindowMetrics.TagChipHeight,
+            MinWidth = SearchWindowMetrics.TagAddChipMinWidth,
+            Padding = new Thickness(12, 0, 12, 0),
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TagChipHeight / 2.0),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor),
+            BorderThickness = new Thickness(1),
+            IsTabStop = false,
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Add,
+                IconSize = 16,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            }
+        };
+        btn.Click += (_, _) => _historyStore.BeginDraftNewTag(_localeStore.T("unnamed"));
+        return btn;
+    }
+
+    private void UpdateFocusRingVisuals()
+    {
+        var ringBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        var transparent = new SolidColorBrush(Colors.Transparent);
+
+        TypeFilterRingBorder.BorderBrush = _historyStore.FocusedZone == SearchFocusZone.TypeFilter
+            ? ringBrush
+            : transparent;
+        SettingsRingBorder.BorderBrush = _historyStore.FocusedZone == SearchFocusZone.Settings
+            ? ringBrush
+            : transparent;
+    }
+
+    private void OpenTypeFilterPopup()
+    {
+        if (_typeFilterFlyout is not null && _historyStore.IsTypeMenuOpen)
+        {
+            _typeFilterFlyout.Content = BuildTypeFilterPanel(_typeFilterFlyout);
+            return;
+        }
+
+        var flyout = new Flyout
+        {
+            Placement = FlyoutPlacementMode.BottomEdgeAlignedRight,
+        };
+        flyout.Content = BuildTypeFilterPanel(flyout);
+        flyout.Closed += (_, _) => _historyStore.IsTypeMenuOpen = false;
+        _typeFilterFlyout = flyout;
+        _historyStore.IsTypeMenuOpen = true;
+        flyout.ShowAt(TypeFilterButton);
+    }
+
+    private StackPanel BuildTypeFilterPanel(Flyout flyout)
+    {
+        var panel = new StackPanel
+        {
+            Spacing = 2,
+            MinWidth = 156,
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.MenuBackground),
+        };
+
+        var choices = SearchWindowMetrics.FilterTypeChoices;
+        for (var i = 0; i < choices.Length; i++)
+        {
+            var choice = choices[i];
+            var isSelected = _historyStore.SelectedKind == choice;
+            var isHighlighted = _historyStore.HighlightedTypeIndex == i;
+
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 10,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            row.Children.Add(new CrossPasteIconView
+            {
+                Icon = ThemeBrushHelper.IconForKind(choice),
+                IconSize = 16,
+                Foreground = ThemeBrushHelper.BrushFromArgb(
+                    isSelected ? _palette.Scheme.OnSecondaryContainer : _palette.Scheme.OnSurface),
+            });
+            row.Children.Add(new TextBlock
+            {
+                Text = choice is PasteKind kind ? _localeStore.PasteKindTitle(kind) : _localeStore.T("all"),
+                FontSize = 13,
+                Foreground = ThemeBrushHelper.BrushFromArgb(
+                    isSelected ? _palette.Scheme.OnSecondaryContainer : _palette.Scheme.OnSurface),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            var itemBtn = new Button
+            {
+                Height = 32,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(10, 0, 10, 0),
+                CornerRadius = new CornerRadius(6),
+                Background = isSelected
+                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer)
+                    : new SolidColorBrush(Colors.Transparent),
+                BorderThickness = new Thickness(isHighlighted ? 1.5 : 0),
+                BorderBrush = isHighlighted
+                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
+                    : new SolidColorBrush(Colors.Transparent),
+                Content = row,
+            };
+
+            var capturedChoice = choice;
+            itemBtn.Click += (_, _) =>
+            {
+                flyout.Hide();
+                _historyStore.SetSelectedKind(capturedChoice);
+            };
+            panel.Children.Add(itemBtn);
+        }
+
+        return panel;
+    }
+
+    private void FocusSearchInput()
+    {
+        _historyStore.FocusedZone = SearchFocusZone.SearchInput;
+        SearchBox.Focus(FocusState.Programmatic);
+    }
+
+    private void SearchBox_GotFocus(object sender, RoutedEventArgs e)
+    {
+        _historyStore.FocusedZone = SearchFocusZone.SearchInput;
+        UpdateSearchCaretState();
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
+        if (_suppressSearchTextChanged)
+        {
+            return;
+        }
+        UpdateSearchCaretState();
         _historyStore.UpdateSearchText(SearchBox.Text);
     }
 
-    private void HistoryListView_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SearchBox_SelectionChanged(object sender, RoutedEventArgs e)
     {
-        if (_suppressSelectionChanged)
-        {
-            return;
-        }
+        UpdateSearchCaretState();
+    }
 
-        if (HistoryListView.SelectedItem is PasteCardListItem item)
+    private void UpdateSearchCaretState()
+    {
+        var text = SearchBox.Text ?? string.Empty;
+        _historyStore.IsSearchCaretAtEnd =
+            SearchBox.SelectionLength == 0 && SearchBox.SelectionStart == text.Length;
+    }
+
+    private void CardStripScrollViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        var props = e.GetCurrentPoint(CardStripScrollViewer).Properties;
+        if (!props.IsHorizontalMouseWheel && props.MouseWheelDelta != 0)
         {
-            _historyStore.SelectById(item.Id);
+            var step = props.MouseWheelDelta * 0.75;
+            var targetOffset = Math.Clamp(
+                CardStripScrollViewer.HorizontalOffset - step,
+                0.0,
+                CardStripScrollViewer.ScrollableWidth);
+            CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: false);
+            e.Handled = true;
         }
     }
 
-    private void HistoryListView_ItemClick(object sender, ItemClickEventArgs e)
+    private void CardStripScrollViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
     {
-        if (!_historyStore.HasCurrentGenerationResults)
-        {
-            return;
-        }
+        var metrics = new SearchWindowMetrics(_historyStore.SearchWindowHeight);
+        var stride = metrics.CardSize + SearchWindowMetrics.Padding;
+        var viewportWidth = Math.Max(1.0, CardStripScrollViewer.ViewportWidth);
+        var visibleCount = Math.Max(1, (int)Math.Floor(viewportWidth / stride));
+        var firstVisibleIndex = (int)Math.Floor(CardStripScrollViewer.HorizontalOffset / stride);
 
-        if (e.ClickedItem is PasteCardListItem item)
+        // Kotlin ToStartView threshold: firstVisibleItemIndex >= visibleCount * 3
+        ToStartButton.Visibility = firstVisibleIndex >= visibleCount * 3
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        // Auto-pagination when within one viewport of the end
+        var remainingPx = CardStripScrollViewer.ScrollableWidth - CardStripScrollViewer.HorizontalOffset;
+        if (_historyStore.HasMore && !_historyStore.IsLoadingMore && remainingPx <= viewportWidth)
         {
-            _historyStore.SelectById(item.Id);
-            TriggerPaste(item.Id, PasteWriteMode.Default);
+            _ = _historyStore.LoadMoreAsync();
         }
     }
 
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        switch (e.Key)
+        if (_historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
         {
-            case VirtualKey.Down:
-                _historyStore.MoveSelection(+1);
-                e.Handled = true;
-                break;
+            return;
+        }
 
-            case VirtualKey.Up:
-                _historyStore.MoveSelection(-1);
-                e.Handled = true;
-                break;
+        var isCtrl = IsModifierPressed(VirtualKey.Control);
+        var isShift = IsModifierPressed(VirtualKey.Shift);
+        var isAlt = IsModifierPressed(VirtualKey.Menu);
 
-            case VirtualKey.Escape:
+        if (e.Key == VirtualKey.Control)
+        {
+            _historyStore.ShowTop9Badges = true;
+            return;
+        }
+
+        // Ctrl+1..9 quick paste
+        if (isCtrl && !isAlt && !isShift && e.Key is >= VirtualKey.Number1 and <= VirtualKey.Number9)
+        {
+            var oneBased = (int)(e.Key - VirtualKey.Number1) + 1;
+            if (_historyStore.GetTop9Item(oneBased) is PasteCardViewModel card)
+            {
+                _historyStore.SelectById(card.Id);
+                TriggerPaste(card.Id, PasteWriteMode.Default);
+                e.Handled = true;
+            }
+            return;
+        }
+
+        // Ctrl+Y opens detail dialog for selected card
+        if (isCtrl && !isAlt && !isShift && e.Key == VirtualKey.Y)
+        {
+            if (_historyStore.SelectedPasteId is long pasteId)
+            {
+                _ = HandleOpenDetailAsync(pasteId);
+                e.Handled = true;
+            }
+            return;
+        }
+
+        if (e.Key == VirtualKey.Escape)
+        {
+            if (_historyStore.IsTypeMenuOpen)
+            {
+                _typeFilterFlyout?.Hide();
+                _historyStore.IsTypeMenuOpen = false;
+            }
+            else
+            {
                 HidePanel(restorePreviousFocus: true);
-                e.Handled = true;
-                break;
+            }
+            e.Handled = true;
+            return;
+        }
 
-            case VirtualKey.Enter:
+        var keyCode = MapKeyCode(e.Key);
+        var stroke = new SearchKeyStroke(
+            Key: keyCode,
+            IsCtrlPressed: isCtrl,
+            IsShiftPressed: isShift,
+            IsAltPressed: isAlt);
+
+        var keyState = new SearchKeyState(
+            Zone: _historyStore.FocusedZone,
+            IsSearchCaretAtEnd: _historyStore.IsSearchCaretAtEnd,
+            IsSearchEmpty: string.IsNullOrEmpty(SearchBox.Text),
+            IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
+            IsRightToLeft: _localeStore.IsRightToLeft);
+
+        var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Preview, keyState, stroke);
+        // When the card strip ScrollViewer owns focus, handle list navigation/paste in Preview
+        // so ScrollViewer.OnKeyDown cannot swallow Left/Right/Up before RootGrid_KeyDown runs.
+        if (action is null && keyState.Zone == SearchFocusZone.PasteList)
+        {
+            action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
+        }
+        if (action is SearchWindowKeyAction resolved)
+        {
+            HandleKeyAction(resolved);
+            e.Handled = true;
+        }
+    }
+
+    private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Handled || _historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
+        {
+            return;
+        }
+
+        var keyCode = MapKeyCode(e.Key);
+        var stroke = new SearchKeyStroke(
+            Key: keyCode,
+            IsCtrlPressed: IsModifierPressed(VirtualKey.Control),
+            IsShiftPressed: IsModifierPressed(VirtualKey.Shift),
+            IsAltPressed: IsModifierPressed(VirtualKey.Menu));
+
+        var keyState = new SearchKeyState(
+            Zone: _historyStore.FocusedZone,
+            IsSearchCaretAtEnd: _historyStore.IsSearchCaretAtEnd,
+            IsSearchEmpty: string.IsNullOrEmpty(SearchBox.Text),
+            IsTypeMenuOpen: _historyStore.IsTypeMenuOpen,
+            IsRightToLeft: _localeStore.IsRightToLeft);
+
+        var action = SearchWindowKeyRouter.Resolve(SearchKeyPhase.Bubble, keyState, stroke);
+        if (action is SearchWindowKeyAction resolved)
+        {
+            HandleKeyAction(resolved);
+            e.Handled = true;
+        }
+    }
+
+    private void RootGrid_PreviewKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Control)
+        {
+            _historyStore.ShowTop9Badges = false;
+        }
+    }
+
+    private void HandleKeyAction(SearchWindowKeyAction action)
+    {
+        switch (action)
+        {
+            case SearchWindowKeyAction.Paste:
                 if (_historyStore.HasCurrentGenerationResults && _historyStore.SelectedPasteId is long pasteId)
                 {
-                    var shiftState = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
-                    var isShiftDown = (shiftState & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
-                    var mode = isShiftDown ? PasteWriteMode.PrimaryOnly : PasteWriteMode.Default;
-                    TriggerPaste(pasteId, mode);
-                    e.Handled = true;
+                    TriggerPaste(pasteId, PasteWriteMode.Default);
                 }
+                break;
+
+            case SearchWindowKeyAction.SelectPrev:
+                _historyStore.MoveSelection(-1);
+                break;
+
+            case SearchWindowKeyAction.SelectNext:
+                _historyStore.MoveSelection(+1);
+                break;
+
+            case SearchWindowKeyAction.FocusSearchInput:
+                FocusSearchInput();
+                break;
+
+            case SearchWindowKeyAction.FocusTypeFilter:
+                _historyStore.FocusedZone = SearchFocusZone.TypeFilter;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
+                break;
+
+            case SearchWindowKeyAction.FocusTagBar:
+                _historyStore.HighlightedTagIndex = 0;
+                _historyStore.FocusedZone = SearchFocusZone.TagBar;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
+                break;
+
+            case SearchWindowKeyAction.FocusTagBarEnd:
+                _historyStore.HighlightedTagIndex = _historyStore.Tags.Count;
+                _historyStore.FocusedZone = SearchFocusZone.TagBar;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
+                break;
+
+            case SearchWindowKeyAction.FocusSettings:
+                _historyStore.FocusedZone = SearchFocusZone.Settings;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
+                break;
+
+            case SearchWindowKeyAction.FocusPasteList:
+                _historyStore.FocusedZone = SearchFocusZone.PasteList;
+                CardStripScrollViewer.Focus(FocusState.Programmatic);
+                break;
+
+            case SearchWindowKeyAction.OpenTypeMenu:
+                OpenTypeFilterPopup();
+                break;
+
+            case SearchWindowKeyAction.HighlightPrevType:
+                _historyStore.HighlightedTypeIndex = Math.Max(0, _historyStore.HighlightedTypeIndex - 1);
+                OpenTypeFilterPopup();
+                break;
+
+            case SearchWindowKeyAction.HighlightNextType:
+                _historyStore.HighlightedTypeIndex = Math.Min(
+                    SearchWindowMetrics.FilterTypeChoices.Length - 1,
+                    _historyStore.HighlightedTypeIndex + 1);
+                OpenTypeFilterPopup();
+                break;
+
+            case SearchWindowKeyAction.ConfirmType:
+                _typeFilterFlyout?.Hide();
+                _historyStore.SetSelectedKind(SearchWindowMetrics.FilterTypeChoices[_historyStore.HighlightedTypeIndex]);
+                break;
+
+            case SearchWindowKeyAction.HighlightPrevTag:
+                if (_historyStore.HighlightedTagIndex <= 0)
+                {
+                    _historyStore.FocusedZone = SearchFocusZone.TypeFilter;
+                }
+                else
+                {
+                    _historyStore.HighlightedTagIndex--;
+                }
+                break;
+
+            case SearchWindowKeyAction.HighlightNextTag:
+                if (_historyStore.HighlightedTagIndex >= _historyStore.Tags.Count)
+                {
+                    _historyStore.FocusedZone = SearchFocusZone.Settings;
+                }
+                else
+                {
+                    _historyStore.HighlightedTagIndex++;
+                }
+                break;
+
+            case SearchWindowKeyAction.ActivateTag:
+                if (_historyStore.HighlightedTagIndex < _historyStore.Tags.Count)
+                {
+                    _historyStore.ToggleTagFilter(_historyStore.Tags[_historyStore.HighlightedTagIndex].Id);
+                }
+                else
+                {
+                    _historyStore.BeginDraftNewTag(_localeStore.T("unnamed"));
+                }
+                break;
+
+            case SearchWindowKeyAction.OpenSettings:
+                OpenSettingsPlaceholder();
+                break;
+
+            case SearchWindowKeyAction.Consume:
                 break;
         }
     }
+
+    private static bool IsModifierPressed(VirtualKey key)
+    {
+        var state = InputKeyboardSource.GetKeyStateForCurrentThread(key);
+        return (state & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+    }
+
+    private static SearchKeyCode MapKeyCode(VirtualKey key) => key switch
+    {
+        VirtualKey.Tab => SearchKeyCode.Tab,
+        VirtualKey.Enter => SearchKeyCode.Enter,
+        VirtualKey.Space => SearchKeyCode.Space,
+        VirtualKey.Left => SearchKeyCode.Left,
+        VirtualKey.Right => SearchKeyCode.Right,
+        VirtualKey.Up => SearchKeyCode.Up,
+        VirtualKey.Down => SearchKeyCode.Down,
+        VirtualKey.N => SearchKeyCode.LetterN,
+        VirtualKey.P => SearchKeyCode.LetterP,
+        VirtualKey.Escape => SearchKeyCode.Escape,
+        _ => SearchKeyCode.Other,
+    };
 
     private void TriggerPaste(long pasteId, PasteWriteMode mode)
     {
@@ -523,6 +1442,70 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task HandleCopyPasteAsync(long pasteId)
+    {
+        var error = await _historyStore.CopyPasteAsync(pasteId);
+        if (error is not null)
+        {
+            ShowNotice(error, InfoBarSeverity.Error);
+        }
+    }
+
+    private async Task HandleCutPasteAsync(long pasteId)
+    {
+        var error = await _historyStore.CutPasteAsync(pasteId);
+        if (error is not null)
+        {
+            ShowNotice(error, InfoBarSeverity.Error);
+        }
+    }
+
+    private void HandleOpenPaste(long pasteId)
+    {
+        var card = _historyStore.Items.FirstOrDefault(i => i.Id == pasteId);
+        if (card is null)
+        {
+            return;
+        }
+
+        var resolved = OpenTargetResolver.Resolve(card);
+        switch (resolved.Kind)
+        {
+            case OpenTargetKind.OpenUrl:
+            case OpenTargetKind.OpenFileDirect:
+                Win32Interop.OpenShellTarget(resolved.Target);
+                break;
+
+            case OpenTargetKind.RevealFileInExplorer:
+                Win32Interop.RevealFileInExplorer(resolved.Target);
+                break;
+        }
+    }
+
+    private async Task HandleOpenDetailAsync(long pasteId)
+    {
+        var detail = await _historyStore.GetPasteDetailAsync(pasteId);
+        if (detail is null || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        await PasteDetailDialog.ShowAsync(
+            RootGrid.XamlRoot,
+            detail,
+            _localeStore,
+            id => _ = HandleCopyPasteAsync(id));
+    }
+
+    private async Task HandleSyncToDeviceAsync(long pasteId, string targetDeviceId)
+    {
+        var error = await _historyStore.SyncPasteToDeviceAsync(pasteId, targetDeviceId);
+        if (error is not null)
+        {
+            ShowNotice(error, InfoBarSeverity.Error);
+        }
+    }
+
     private static bool RestoreForegroundWindow(nint targetHwnd)
     {
         if (targetHwnd == 0 || !Win32Interop.IsWindow(targetHwnd))
@@ -539,19 +1522,37 @@ public sealed partial class MainWindow : Window
         NoticeBanner.IsOpen = true;
     }
 
-    private void LoadMoreButton_Click(object sender, RoutedEventArgs e)
+    private void QuickPasteKeycap_Click(object sender, RoutedEventArgs e)
     {
-        _ = _historyStore.LoadMoreAsync();
+        if (_historyStore.HasCurrentGenerationResults && _historyStore.SelectedPasteId is long pasteId)
+        {
+            TriggerPaste(pasteId, PasteWriteMode.Default);
+        }
     }
 
-    private void HideButton_Click(object sender, RoutedEventArgs e)
+    private void TypeFilterButton_Click(object sender, RoutedEventArgs e)
     {
-        HidePanel(restorePreviousFocus: true);
+        OpenTypeFilterPopup();
     }
 
-    private void QuitButton_Click(object sender, RoutedEventArgs e)
+    private void CancelCutButton_Click(object sender, RoutedEventArgs e)
     {
-        QuitApplication();
+        _ = _historyStore.CancelCutAsync();
+    }
+
+    private void SettingsButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenSettingsPlaceholder();
+    }
+
+    private void OpenSettingsPlaceholder()
+    {
+        ShowNotice($"{_localeStore.T("settings")} window will be wired in the next Windows milestone.", InfoBarSeverity.Informational);
+    }
+
+    private void ToStartButton_Click(object sender, RoutedEventArgs e)
+    {
+        CardStripScrollViewer.ChangeView(0.0, null, null, disableAnimation: false);
     }
 
     private void QuitApplication()

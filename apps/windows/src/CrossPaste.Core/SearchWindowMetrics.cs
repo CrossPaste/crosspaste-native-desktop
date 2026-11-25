@@ -1,0 +1,362 @@
+using CrossPaste.FFI;
+
+namespace CrossPaste.Core;
+
+public readonly record struct PixelRect(int X, int Y, int Width, int Height);
+
+/// <summary>
+/// Exact 1:1 geometry, layout, and tag color constants ported from Kotlin
+/// <c>DesktopAppSize.kt</c>, <c>PasteTypeColors.kt</c>, and <c>EditableTagChip.kt</c>.
+/// On Windows WinUI 3, Compose <c>1 dp == 1 epx</c>.
+/// </summary>
+public readonly record struct SearchWindowMetrics
+{
+    public const double MinHeight = 250.0;
+    public const double MaxHeight = 420.0;
+    public const double DefaultHeight = 332.0;
+
+    public const double TopBarHeight = 64.0;
+    public const double Padding = 16.0;
+    public const double SideTitleHeightRatio = 60.0 / 252.0;
+    public const double CardCornerRadius = 10.0;
+    public const double SelectionBorderWidth = 3.0;
+    public const double BottomBarHeight = 60.0;
+
+    public const double DefaultSideIconCornerRadius = 6.0;
+    public const double DefaultSideIconHorizontalPadding = 8.0;
+    public const double DefaultSideIconSize = 48.0;
+    public const double MaxSideIconWidthRatio = 0.45;
+
+    public const double TagChipHeight = 32.0;
+    public const double TagAddChipMinWidth = 44.0;
+    public const string DefaultNewTagName = "Unnamed";
+
+    /// <summary>
+    /// Ordered paste type choices matching Kotlin <c>PasteSelectionViewModel.pasteTypeChoices</c>.
+    /// </summary>
+    public static readonly PasteKind?[] FilterTypeChoices =
+    [
+        null,
+        PasteKind.Text,
+        PasteKind.Html,
+        PasteKind.Rtf,
+        PasteKind.Url,
+        PasteKind.Image,
+        PasteKind.File,
+        PasteKind.Color,
+    ];
+
+    /// <summary>
+    /// Exact Kotlin <c>PasteTag.colors</c> ARGB swatch palette.
+    /// </summary>
+    public static readonly long[] DefaultTagColors =
+    [
+        0xFFFF_3B30,
+        0xFFFF_9500,
+        0xFFFF_CC00,
+        0xFF4C_D964,
+        0xFF00_7AFF,
+        0xFFAF_52DE,
+        0xFFFF_2D55,
+        0xFF8E_8E93,
+    ];
+
+    public SearchWindowMetrics() : this(DefaultHeight)
+    {
+    }
+
+    public SearchWindowMetrics(double searchWindowHeight)
+    {
+        var clamped = ClampHeight(searchWindowHeight);
+        WindowHeight = clamped;
+        CardSize = clamped - TopBarHeight - Padding;
+        CardTitleHeight = CardSize * SideTitleHeightRatio;
+        CardContentHeight = CardSize - CardTitleHeight;
+    }
+
+    public double WindowHeight { get; }
+    public double CardSize { get; }
+    public double CardTitleHeight { get; }
+    public double CardContentHeight { get; }
+
+    public static double ClampHeight(double height) =>
+        Math.Clamp(height, MinHeight, MaxHeight);
+
+    /// <summary>
+    /// Computes the bottom-docked, full-width window rectangle in physical screen pixels
+    /// on the active monitor, matching Kotlin <c>DesktopAppSize.getSearchWindowState</c>.
+    /// </summary>
+    public static PixelRect BottomDockedPixelRect(
+        PixelRect monitorBounds,
+        double dpiScale,
+        double searchWindowHeight = DefaultHeight)
+    {
+        var safeScale = dpiScale > 0 ? dpiScale : 1.0;
+        var metrics = new SearchWindowMetrics(searchWindowHeight);
+        var pixelHeight = Math.Max(1, (int)Math.Round(metrics.WindowHeight * safeScale));
+        var clampedHeight = Math.Min(pixelHeight, Math.Max(1, monitorBounds.Height));
+        return new PixelRect(
+            X: monitorBounds.X,
+            Y: monitorBounds.Y + monitorBounds.Height - clampedHeight,
+            Width: Math.Max(1, monitorBounds.Width),
+            Height: clampedHeight);
+    }
+
+    /// <summary>
+    /// Computes symmetric left/right column widths and centered search field width for a given
+    /// search window width in effective pixels (epx), matching Kotlin's <c>600..800</c> centered
+    /// search field with graceful fallback on narrower displays.
+    /// </summary>
+    public static (double SideWidth, double SearchWidth) TopBarColumnWidths(double totalWidth)
+    {
+        var width = Math.Max(0.0, totalWidth);
+        double searchWidth;
+        if (width >= 1800.0)
+        {
+            searchWidth = Math.Min(800.0, width - 1200.0);
+        }
+        else if (width >= 1200.0)
+        {
+            searchWidth = 600.0;
+        }
+        else
+        {
+            var targetSide = Math.Max(160.0, Math.Min(300.0, width * 0.275));
+            searchWidth = Math.Max(240.0, Math.Min(600.0, width - targetSide * 2.0));
+        }
+
+        var clampedSearch = Math.Min(width, searchWidth);
+        var sideWidth = Math.Max(0.0, (width - clampedSearch) / 2.0);
+        return (sideWidth, clampedSearch);
+    }
+
+    /// <summary>
+    /// Computes the next default tag color from <paramref name="maxSortOrder"/>, matching Kotlin
+    /// <c>PasteTag.createDefaultPasteTag</c>.
+    /// </summary>
+    public static long DefaultTagColorForNextSortOrder(long maxSortOrder)
+    {
+        var nextOrder = maxSortOrder + 1;
+        var count = (long)DefaultTagColors.Length;
+        var index = (int)(((nextOrder % count) + count) % count);
+        return DefaultTagColors[index];
+    }
+
+    /// <summary>
+    /// Returns high-contrast dark or white foreground ARGB for a given background ARGB, matching
+    /// Kotlin <c>ColorAccessibility.getBestTextColor()</c>.
+    /// </summary>
+    public static uint BestTextColorArgb(uint backgroundArgb)
+    {
+        var r = ((backgroundArgb >> 16) & 0xFF) / 255.0;
+        var g = ((backgroundArgb >> 8) & 0xFF) / 255.0;
+        var b = (backgroundArgb & 0xFF) / 255.0;
+
+        static double Linearize(double channel) =>
+            channel <= 0.03928 ? channel / 12.92 : Math.Pow((channel + 0.055) / 1.055, 2.4);
+
+        var luminance = 0.2126 * Linearize(r) + 0.7152 * Linearize(g) + 0.0722 * Linearize(b);
+        return luminance > 0.45 ? 0xE000_0000u : 0xFFFF_FFFFu;
+    }
+
+    public static string DefaultTypeTitle(PasteKind kind) => kind switch
+    {
+        PasteKind.Text => "Text",
+        PasteKind.Html => "HTML",
+        PasteKind.Url => "URL",
+        PasteKind.Rtf => "RTF",
+        PasteKind.Image => "Image",
+        PasteKind.File => "Files",
+        PasteKind.Color => "Color",
+        _ => "Item",
+    };
+
+    public static string FormatFileSize(long sizeBytes)
+    {
+        if (sizeBytes < 1024)
+        {
+            return $"{Math.Max(0, sizeBytes)} B";
+        }
+        if (sizeBytes < 1024 * 1024)
+        {
+            return $"{sizeBytes / 1024.0:0.#} KB";
+        }
+        if (sizeBytes < 1024L * 1024 * 1024)
+        {
+            return $"{sizeBytes / (1024.0 * 1024.0):0.#} MB";
+        }
+        return $"{sizeBytes / (1024.0 * 1024.0 * 1024.0):0.##} GB";
+    }
+}
+
+public enum TagChipEdge
+{
+    Rest,
+    Hovered,
+    Selected,
+}
+
+/// <summary>
+/// 1:1 port of Kotlin <c>TagChipPalette</c> / <c>rememberTagChipPalette</c> (<c>EditableTagChip.kt</c>).
+/// Tag chip fills are flattened onto the opaque app surface so they remain crisp pastel pills over
+/// the translucent search window backdrop.
+/// </summary>
+public readonly record struct TagChipPalette(
+    uint AccentArgb,
+    uint ContentArgb,
+    uint ContainerArgb,
+    uint SelectedContainerArgb,
+    uint RestBorderArgb,
+    uint CloseIconArgb)
+{
+    public uint BorderArgb(TagChipEdge edge) => edge == TagChipEdge.Rest ? RestBorderArgb : AccentArgb;
+
+    public static double BorderWidth(TagChipEdge edge) => edge switch
+    {
+        TagChipEdge.Rest => 1.0,
+        TagChipEdge.Hovered => 1.5,
+        TagChipEdge.Selected => 2.0,
+        _ => 1.0,
+    };
+
+    public static TagChipPalette Resolve(long tagColor, bool isDark, uint surfaceArgb)
+    {
+        var accentBits = unchecked((uint)tagColor);
+        var contentBits = isDark
+            ? LerpArgb(accentBits, 0xFFFF_FFFFu, 0.35)
+            : LerpArgb(accentBits, 0xFF00_0000u, 0.50);
+        var containerBits = CompositeOver(
+            WithAlpha(accentBits, isDark ? 0.22 : 0.16),
+            surfaceArgb);
+        var selectedContainerBits = CompositeOver(
+            WithAlpha(accentBits, isDark ? 0.36 : 0.28),
+            surfaceArgb);
+        var restBorderBits = WithAlpha(accentBits, isDark ? 0.45 : 0.40);
+        var closeIconBits = WithAlpha(contentBits, 0.75);
+
+        return new TagChipPalette(
+            AccentArgb: accentBits,
+            ContentArgb: contentBits,
+            ContainerArgb: containerBits,
+            SelectedContainerArgb: selectedContainerBits,
+            RestBorderArgb: restBorderBits,
+            CloseIconArgb: closeIconBits);
+    }
+
+    public static uint WithAlpha(uint argb, double alpha)
+    {
+        var clamped = Math.Clamp(alpha, 0.0, 1.0);
+        var a = (uint)Math.Round(clamped * 255.0);
+        return (a << 24) | (argb & 0x00FF_FFFFu);
+    }
+
+    /// <summary>
+    /// Interpolates two sRGB ARGB colors in the Oklab color space, matching Jetpack Compose's
+    /// <c>androidx.compose.ui.graphics.lerp</c>.
+    /// </summary>
+    public static uint LerpArgb(uint start, uint stop, double fraction)
+    {
+        var t = Math.Clamp(fraction, 0.0, 1.0);
+        var sa = ((start >> 24) & 0xFF) / 255.0;
+        var sr = ((start >> 16) & 0xFF) / 255.0;
+        var sg = ((start >> 8) & 0xFF) / 255.0;
+        var sb = (start & 0xFF) / 255.0;
+
+        var ea = ((stop >> 24) & 0xFF) / 255.0;
+        var er = ((stop >> 16) & 0xFF) / 255.0;
+        var eg = ((stop >> 8) & 0xFF) / 255.0;
+        var eb = (stop & 0xFF) / 255.0;
+
+        var startLab = SrgbToOklab(sr, sg, sb);
+        var stopLab = SrgbToOklab(er, eg, eb);
+
+        var l = startLab.L + (stopLab.L - startLab.L) * t;
+        var a = startLab.A + (stopLab.A - startLab.A) * t;
+        var b = startLab.B + (stopLab.B - startLab.B) * t;
+        var alpha = sa + (ea - sa) * t;
+
+        var rgb = OklabToSrgb(l, a, b);
+
+        var outA = (uint)Math.Round(Math.Clamp(alpha, 0.0, 1.0) * 255.0);
+        var outR = (uint)Math.Round(Math.Clamp(rgb.R, 0.0, 1.0) * 255.0);
+        var outG = (uint)Math.Round(Math.Clamp(rgb.G, 0.0, 1.0) * 255.0);
+        var outB = (uint)Math.Round(Math.Clamp(rgb.B, 0.0, 1.0) * 255.0);
+        return (outA << 24) | (outR << 16) | (outG << 8) | outB;
+    }
+
+    public static uint CompositeOver(uint foregroundArgb, uint backgroundArgb)
+    {
+        var fa = ((foregroundArgb >> 24) & 0xFF) / 255.0;
+        var fr = ((foregroundArgb >> 16) & 0xFF) / 255.0;
+        var fg = ((foregroundArgb >> 8) & 0xFF) / 255.0;
+        var fb = (foregroundArgb & 0xFF) / 255.0;
+
+        var ba = ((backgroundArgb >> 24) & 0xFF) / 255.0;
+        var br = ((backgroundArgb >> 16) & 0xFF) / 255.0;
+        var bg = ((backgroundArgb >> 8) & 0xFF) / 255.0;
+        var bb = (backgroundArgb & 0xFF) / 255.0;
+
+        var outA = fa + ba * (1.0 - fa);
+        if (outA <= 0.0)
+        {
+            return 0;
+        }
+
+        var outR = (fr * fa + br * ba * (1.0 - fa)) / outA;
+        var outG = (fg * fa + bg * ba * (1.0 - fa)) / outA;
+        var outB = (fb * fa + bb * ba * (1.0 - fa)) / outA;
+
+        var a = (uint)Math.Round(Math.Clamp(outA, 0.0, 1.0) * 255.0);
+        var r = (uint)Math.Round(Math.Clamp(outR, 0.0, 1.0) * 255.0);
+        var g = (uint)Math.Round(Math.Clamp(outG, 0.0, 1.0) * 255.0);
+        var b = (uint)Math.Round(Math.Clamp(outB, 0.0, 1.0) * 255.0);
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    private static double SrgbToLinear(double channel) =>
+        channel <= 0.04045 ? (channel / 12.92) : Math.Pow((channel + 0.055) / 1.055, 2.4);
+
+    private static double LinearToSrgb(double channel)
+    {
+        var clamped = Math.Clamp(channel, 0.0, 1.0);
+        return clamped <= 0.0031308
+            ? (12.92 * clamped)
+            : (1.055 * Math.Pow(clamped, 1.0 / 2.4) - 0.055);
+    }
+
+    private static (double L, double A, double B) SrgbToOklab(double r, double g, double b)
+    {
+        var lr = SrgbToLinear(r);
+        var lg = SrgbToLinear(g);
+        var lb = SrgbToLinear(b);
+
+        var l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+        var m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+        var s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+
+        var lCube = Math.Cbrt(l);
+        var mCube = Math.Cbrt(m);
+        var sCube = Math.Cbrt(s);
+
+        var okL = 0.2104542553 * lCube + 0.7936177850 * mCube - 0.0040720468 * sCube;
+        var okA = 1.9779984951 * lCube - 2.4285922050 * mCube + 0.4505937099 * sCube;
+        var okB = 0.0259040371 * lCube + 0.7827717662 * mCube - 0.8086757660 * sCube;
+        return (okL, okA, okB);
+    }
+
+    private static (double R, double G, double B) OklabToSrgb(double l, double a, double b)
+    {
+        var lCube = l + 0.3963377774 * a + 0.2158037573 * b;
+        var mCube = l - 0.1055613458 * a - 0.0638541728 * b;
+        var sCube = l - 0.0894841775 * a - 1.2914855480 * b;
+
+        var lLin = lCube * lCube * lCube;
+        var mLin = mCube * mCube * mCube;
+        var sLin = sCube * sCube * sCube;
+
+        var lr = +4.0767416621 * lLin - 3.3077115913 * mLin + 0.2309699292 * sLin;
+        var lg = -1.2684380046 * lLin + 2.6097574011 * mLin - 0.3413193965 * sLin;
+        var lb = -0.0041960863 * lLin - 0.7034186147 * mLin + 1.7076147010 * sLin;
+        return (LinearToSrgb(lr), LinearToSrgb(lg), LinearToSrgb(lb));
+    }
+}
