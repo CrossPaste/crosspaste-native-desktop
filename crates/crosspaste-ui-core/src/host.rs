@@ -11,6 +11,7 @@ use crosspaste_storage::paste::PasteSearch;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
 
+use crate::changelog::{ChangelogEntry, load_changelog_entries};
 use crate::devices::{
     AddDeviceOutcome, DevicesListener, DevicesService, DevicesSnapshot, DevicesSubscriptionHandle,
     PairingV3UiResult,
@@ -25,6 +26,10 @@ use crate::i18n::{
 use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
     PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+use crate::notification_center::{
+    NotificationCenterListener, NotificationCenterService, NotificationCenterSnapshot,
+    NotificationCenterSubscriptionHandle, handle_universal_clipboard_hint,
 };
 use crate::notifications::{
     NotificationListener, NotificationMessageType, NotificationService,
@@ -55,8 +60,11 @@ use crate::storage::{
 pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
+    user_dir: std::path::PathBuf,
+    first_launch: bool,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
+    notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
     devices: Arc<DevicesService>,
@@ -68,6 +76,7 @@ pub struct AppHost {
     storage_lifecycle_lock: RwLock<()>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
+    universal_clipboard_task: Mutex<Option<tokio::task::AbortHandle>>,
     service_host: RwLock<Option<ServiceHost>>,
 }
 
@@ -92,6 +101,8 @@ impl AppHost {
     fn from_service_host(service_host: ServiceHost) -> Result<Self, UiError> {
         let sync_status = SyncStatus::from(service_host.sync_state());
         let app_instance_id = service_host.app_instance_id().to_owned();
+        let user_dir = service_host.user_dir().to_path_buf();
+        let first_launch = service_host.first_launch();
         let apply_launch_at_login = service_host.apply_launch_at_login();
         let app = service_host.app().ok_or(UiError::HostStopped)?;
         let runtime = service_host.runtime_handle().ok_or(UiError::HostStopped)?;
@@ -103,6 +114,11 @@ impl AppHost {
             runtime.clone(),
         ));
         let notifications = Arc::new(NotificationService::new(runtime.clone()));
+        let notification_center = Arc::new(NotificationCenterService::for_user_dir(
+            &user_dir,
+            localization.clone(),
+            runtime.clone(),
+        ));
         let settings = Arc::new(SettingsService::new(
             app.config_manager().clone(),
             app.effective_storage_root().to_path_buf(),
@@ -167,11 +183,41 @@ impl AppHost {
             }
         }
 
+        let universal_clipboard_task = app.pasteboard_service().map(|pasteboard_service| {
+            let mut rx = pasteboard_service.subscribe_universal_clipboard();
+            let sync_manager = app.sync_manager().clone();
+            let center = notification_center.clone();
+            let toasts = notifications.clone();
+            let i18n = localization.clone();
+            runtime
+                .spawn(async move {
+                    let check_and_save = || {
+                        let has_apple_peer = sync_manager
+                            .get_sync_handlers()
+                            .values()
+                            .any(|handler| handler.current_sync_runtime_info().platform.is_apple());
+                        handle_universal_clipboard_hint(&center, &toasts, &i18n, has_apple_peer);
+                    };
+                    if *rx.borrow_and_update() > 0 {
+                        check_and_save();
+                    }
+                    while rx.changed().await.is_ok() {
+                        if *rx.borrow_and_update() > 0 {
+                            check_and_save();
+                        }
+                    }
+                })
+                .abort_handle()
+        });
+
         Ok(Self {
             sync_status,
             app_instance_id,
+            user_dir,
+            first_launch,
             localization,
             notifications,
+            notification_center,
             settings,
             shortcuts,
             devices,
@@ -179,6 +225,7 @@ impl AppHost {
             storage_lifecycle_lock: RwLock::new(()),
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
+            universal_clipboard_task: Mutex::new(universal_clipboard_task),
             service_host: RwLock::new(Some(service_host)),
         })
     }
@@ -1376,7 +1423,83 @@ impl AppHost {
         result
     }
 
+    /// Loads saved notifications from `notifications.json` (quarantining corrupt files).
+    pub fn load_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
+        self.notification_center.load()
+    }
+
+    /// Returns the latest in-memory Notification Center snapshot localized in the current locale.
+    pub fn current_saved_notifications(&self) -> NotificationCenterSnapshot {
+        self.notification_center.current_snapshot()
+    }
+
+    /// Saves a persistent notice to the Notification Center. Returns `false` if `once_key` was
+    /// already delivered previously.
+    pub fn save_notification(
+        &self,
+        title_key: String,
+        message_key: Option<String>,
+        message_type: NotificationMessageType,
+        once_key: Option<String>,
+        message_args: Vec<String>,
+    ) -> Result<bool, UiError> {
+        self.notification_center
+            .save(title_key, message_key, message_type, once_key, message_args)
+    }
+
+    /// Clears all saved notifications while retaining `deliveredOnceKeys`.
+    pub fn clear_saved_notifications(&self) -> Result<NotificationCenterSnapshot, UiError> {
+        self.notification_center.clear_all()
+    }
+
+    /// Subscribes `listener` to Notification Center updates.
+    pub fn subscribe_saved_notifications(
+        &self,
+        listener: Arc<dyn NotificationCenterListener>,
+    ) -> Result<NotificationCenterSubscriptionHandle, UiError> {
+        Ok(self.notification_center.subscribe(listener))
+    }
+
+    /// Seeds `lastSeenChangelogVersion` once when blank, matching Kotlin `MainMenuView.kt`:
+    /// fresh installs seed `currentVersion` (no badge), while upgrades from older builds seed
+    /// `"0.0.0"` so the unread changelog badge is shown.
+    pub fn seed_changelog_version_if_needed(&self) -> Result<SettingsSnapshot, UiError> {
+        let current = self.settings.current_snapshot();
+        if !current.last_seen_changelog_version.trim().is_empty() {
+            return Ok(current);
+        }
+        let seed = if self.first_launch {
+            self.settings.app_version().to_owned()
+        } else {
+            "0.0.0".to_owned()
+        };
+        self.settings.update(SettingsPatch {
+            last_seen_changelog_version: Some(seed),
+            ..Default::default()
+        })
+    }
+
+    /// Loads bundled product changelog entries localized for the active UI language.
+    pub fn load_changelog_entries(&self) -> Vec<ChangelogEntry> {
+        load_changelog_entries(&self.localization.current_locale().locale)
+    }
+
+    /// Returns the user plugins folder path (`<user_dir>/plugins`), creating it if needed.
+    pub fn plugins_directory(&self) -> Result<String, UiError> {
+        let dir = self.user_dir.join("plugins");
+        let _ = std::fs::create_dir_all(&dir);
+        Ok(dir.to_string_lossy().into_owned())
+    }
+
     fn stop_presentation_services(&self) {
+        if let Some(handle) = self
+            .universal_clipboard_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         let handles: Vec<tokio::task::AbortHandle> = self
             .pending_cut_tasks
             .lock()
@@ -2542,5 +2665,186 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn universal_clipboard_saves_one_time_hint_when_apple_peer_is_paired() {
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::dto::sync::{EndpointInfo, HostInfo, SyncInfo};
+        use crosspaste_core::platform::Platform;
+
+        struct UniversalClipboardTestPasteboard {
+            state: Mutex<(i64, RemoteSource)>,
+        }
+
+        impl UniversalClipboardTestPasteboard {
+            fn new() -> Self {
+                Self {
+                    state: Mutex::new((0, RemoteSource::Local)),
+                }
+            }
+
+            fn trigger_universal_clipboard(&self) {
+                let mut state = self.state.lock().unwrap();
+                state.0 += 1;
+                state.1 = RemoteSource::UniversalClipboard;
+            }
+        }
+
+        impl Pasteboard for UniversalClipboardTestPasteboard {
+            fn change_count(&self) -> i64 {
+                self.state.lock().unwrap().0
+            }
+
+            fn change(&self, _known: i64) -> PasteboardChange {
+                let (count, remote) = *self.state.lock().unwrap();
+                PasteboardChange {
+                    change_count: count,
+                    remote,
+                    from_crosspaste: false,
+                    concealed: false,
+                }
+            }
+
+            fn read(&self) -> Option<PasteboardContents> {
+                None
+            }
+
+            fn active_app(&self) -> Option<ActiveApp> {
+                None
+            }
+
+            fn write(&self, _contents: &PasteboardContents, _local_only: bool) -> Option<i64> {
+                None
+            }
+        }
+
+        struct ToastCollector(Mutex<Vec<crate::notifications::UiNotification>>);
+        impl NotificationListener for ToastCollector {
+            fn on_notification(&self, notification: crate::notifications::UiNotification) {
+                self.0.lock().unwrap().push(notification);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pasteboard = Arc::new(UniversalClipboardTestPasteboard::new());
+        let mut app_lock = AppLock::new(dir.path());
+        let lock_state = app_lock.acquire_lock();
+        assert!(lock_state.acquired_lock);
+        let bootstrap = Bootstrap {
+            user_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+            app_instance_id: "ui-core-uc-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                enable_pasteboard_listening: true,
+                enable_auto_start_up: false,
+                ..AppConfig::default()
+            },
+        };
+        let single =
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
+        let host = AppHost::start_with_single_instance(
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: Some(pasteboard.clone()),
+                allow_storage_migration: false,
+            },
+        )
+        .unwrap();
+
+        let toasts = Arc::new(ToastCollector(Mutex::new(Vec::new())));
+        let _toast_sub = host.subscribe_notifications(toasts.clone()).unwrap();
+
+        // 1. Before any Apple peer is paired, Universal Clipboard should not persist a hint.
+        pasteboard.trigger_universal_clipboard();
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(host.load_saved_notifications().unwrap().entries.is_empty());
+        assert!(toasts.0.lock().unwrap().is_empty());
+
+        // 2. Add a paired iOS peer to SyncManager, then trigger Universal Clipboard.
+        {
+            let guard = host.service_host.read().unwrap();
+            let sync_manager = guard.as_ref().unwrap().app().unwrap().sync_manager();
+            let apple_info = SyncInfo {
+                app_info: AppInfo {
+                    app_instance_id: "ios-peer-1".into(),
+                    app_version: "2.3.1".into(),
+                    app_revision: "1".into(),
+                    user_name: "user".into(),
+                    pairing_version: Some(3),
+                },
+                endpoint_info: EndpointInfo {
+                    device_id: "ios-dev-1".into(),
+                    device_name: "iPhone".into(),
+                    platform: Platform {
+                        name: Platform::IPHONE.into(),
+                        arch: "arm64".into(),
+                        bit_mode: 64,
+                        version: "18.0".into(),
+                    },
+                    host_info_list: vec![HostInfo {
+                        network_prefix_length: 24,
+                        host_address: "192.168.1.20".into(),
+                        last_seen: 0,
+                    }],
+                    port: 13129,
+                },
+            };
+            sync_manager.trust_sync_info(&apple_info, None);
+        }
+        // Wait briefly for SyncManager to materialize the handler for the trusted iPhone peer.
+        let handler_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < handler_deadline {
+            let has_apple = {
+                let guard = host.service_host.read().unwrap();
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .app()
+                    .unwrap()
+                    .sync_manager()
+                    .get_sync_handlers()
+                    .values()
+                    .any(|h| h.current_sync_runtime_info().platform.is_apple())
+            };
+            if has_apple {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        pasteboard.trigger_universal_clipboard();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut entries = Vec::new();
+        while std::time::Instant::now() < deadline {
+            entries = host.load_saved_notifications().unwrap().entries;
+            if !entries.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].title_key,
+            crate::notification_center::UNIVERSAL_CLIPBOARD_HINT_TITLE_KEY
+        );
+        assert!(entries[0].message.is_some());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(toasts.0.lock().unwrap().len(), 1);
+
+        // 3. Clearing notifications keeps `deliveredOnceKeys`, so another Universal Clipboard
+        //    event does not re-create the hint.
+        let cleared = host.clear_saved_notifications().unwrap();
+        assert!(cleared.entries.is_empty());
+        pasteboard.trigger_universal_clipboard();
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(host.load_saved_notifications().unwrap().entries.is_empty());
+
+        host.shutdown();
     }
 }

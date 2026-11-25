@@ -91,6 +91,7 @@ pub struct MacosPasteboardService {
     local_icon_cache: Option<(String, Arc<UserDataPathProvider>)>,
     icon_save_queue: Arc<Mutex<IconSaveQueue>>,
     icon_save_notify: Notify,
+    universal_clipboard_tx: tokio::sync::watch::Sender<u64>,
     job: Mutex<Option<JoinHandle<()>>>,
     remote_writer_job: Mutex<Option<JoinHandle<()>>>,
     icon_saver_job: Mutex<Option<JoinHandle<()>>>,
@@ -181,6 +182,7 @@ impl MacosPasteboardService {
             local_icon_cache: None,
             icon_save_queue: Arc::new(Mutex::new(IconSaveQueue::default())),
             icon_save_notify: Notify::new(),
+            universal_clipboard_tx: tokio::sync::watch::channel(0).0,
             job: Mutex::new(None),
             remote_writer_job: Mutex::new(None),
             icon_saver_job: Mutex::new(None),
@@ -193,6 +195,12 @@ impl MacosPasteboardService {
 
     pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
         let _ = self.config_manager.set(manager.clone());
+    }
+
+    /// Subscribes to Universal Clipboard change events (monotonic counter bumped on each
+    /// observed `RemoteSource::UniversalClipboard` clipboard change).
+    pub fn subscribe_universal_clipboard(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.universal_clipboard_tx.subscribe()
     }
 
     fn is_listening(&self) -> bool {
@@ -511,6 +519,9 @@ impl MacosPasteboardService {
 
         if change.remote == RemoteSource::UniversalClipboard {
             debug!("Universal Clipboard content");
+            self.universal_clipboard_tx.send_modify(|count| {
+                *count = count.saturating_add(1);
+            });
         }
         // Always ignore clipboard content present before launch or copied while listening was
         // paused: the first observed change only syncs `change_count` so excluded sources can

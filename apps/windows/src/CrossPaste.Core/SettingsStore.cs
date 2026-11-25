@@ -96,7 +96,14 @@ public sealed class SettingsStore : IDisposable
         MaxStorageMib: 2048,
         CleanupPercentage: 20,
         ShowTutorial: true,
-        LastSeenChangelogVersion: string.Empty);
+        LastSeenChangelogVersion: string.Empty,
+        ShowChangelogBadge: false,
+        OcrLanguage: string.Empty,
+        UseManualProxy: false,
+        ProxyType: "HTTP",
+        ProxyHost: "127.0.0.1",
+        ProxyPort: "7890",
+        ShowInstallCliPrompt: true);
 
     public void Attach(ICrossPasteHost host)
     {
@@ -391,6 +398,12 @@ public sealed class SettingsStore : IDisposable
             CleanupPercentage = patch.CleanupPercentage ?? _snapshot.CleanupPercentage,
             ShowTutorial = patch.ShowTutorial ?? _snapshot.ShowTutorial,
             LastSeenChangelogVersion = patch.LastSeenChangelogVersion ?? _snapshot.LastSeenChangelogVersion,
+            OcrLanguage = patch.OcrLanguage ?? _snapshot.OcrLanguage,
+            UseManualProxy = patch.UseManualProxy ?? _snapshot.UseManualProxy,
+            ProxyType = patch.ProxyType ?? _snapshot.ProxyType,
+            ProxyHost = patch.ProxyHost ?? _snapshot.ProxyHost,
+            ProxyPort = patch.ProxyPort ?? _snapshot.ProxyPort,
+            ShowInstallCliPrompt = patch.ShowInstallCliPrompt ?? _snapshot.ShowInstallCliPrompt,
         };
         ApplySnapshot(next, enforceMonotonicRevision: false);
     }
@@ -450,7 +463,14 @@ public sealed class SettingsStore : IDisposable
             && a.MaxStorageMib == b.MaxStorageMib
             && a.CleanupPercentage == b.CleanupPercentage
             && a.ShowTutorial == b.ShowTutorial
-            && string.Equals(a.LastSeenChangelogVersion, b.LastSeenChangelogVersion, StringComparison.Ordinal);
+            && string.Equals(a.LastSeenChangelogVersion, b.LastSeenChangelogVersion, StringComparison.Ordinal)
+            && a.ShowChangelogBadge == b.ShowChangelogBadge
+            && string.Equals(a.OcrLanguage, b.OcrLanguage, StringComparison.Ordinal)
+            && a.UseManualProxy == b.UseManualProxy
+            && string.Equals(a.ProxyType, b.ProxyType, StringComparison.Ordinal)
+            && string.Equals(a.ProxyHost, b.ProxyHost, StringComparison.Ordinal)
+            && string.Equals(a.ProxyPort, b.ProxyPort, StringComparison.Ordinal)
+            && a.ShowInstallCliPrompt == b.ShowInstallCliPrompt;
     }
 
     public void Dispose()

@@ -138,6 +138,24 @@ pub struct AppConfig {
     /// Height in logical units (dp/pt) of the bottom horizontal search window (Kotlin default 332).
     #[serde(default = "default_search_window_height")]
     pub search_window_height: i32,
+    /// `+`-separated OCR language codes (Kotlin `ocrLanguage`, e.g. `"eng+chi_sim"`).
+    #[serde(default)]
+    pub ocr_language: String,
+    /// Whether outbound extension/update requests use manual proxy settings.
+    #[serde(default)]
+    pub use_manual_proxy: bool,
+    /// Manual proxy protocol (`"HTTP"` or `"SOCKS"`, Kotlin `proxyType`).
+    #[serde(default = "default_proxy_type")]
+    pub proxy_type: String,
+    /// Manual proxy host (Kotlin `proxyHost`, default `"127.0.0.1"`).
+    #[serde(default = "default_proxy_host")]
+    pub proxy_host: String,
+    /// Manual proxy port string (Kotlin `proxyPort`, default `"7890"`).
+    #[serde(default = "default_proxy_port")]
+    pub proxy_port: String,
+    /// One-time macOS prompt offering to install the `/usr/local/bin/crosspaste` CLI symlink.
+    #[serde(default = "default_true")]
+    pub show_install_cli_prompt: bool,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -244,9 +262,27 @@ impl Default for AppConfig {
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),
             search_window_height: default_search_window_height(),
+            ocr_language: String::new(),
+            use_manual_proxy: false,
+            proxy_type: default_proxy_type(),
+            proxy_host: default_proxy_host(),
+            proxy_port: default_proxy_port(),
+            show_install_cli_prompt: true,
             paste_sync: PasteSyncConfig::default(),
         }
     }
+}
+
+fn default_proxy_type() -> String {
+    "HTTP".into()
+}
+
+fn default_proxy_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_proxy_port() -> String {
+    "7890".into()
 }
 
 fn default_empty_json_list() -> String {
