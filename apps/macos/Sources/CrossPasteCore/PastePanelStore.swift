@@ -34,6 +34,11 @@ public final class PastePanelStore: ObservableObject {
     private let repeatPressGuardNanoseconds: UInt64
 
     private let workQueue = DispatchQueue(label: "com.crosspaste.macos.paste-panel", qos: .userInitiated)
+    private let paginationQueue = DispatchQueue(
+        label: "com.crosspaste.macos.paste-panel.pagination",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private var host: AppHostProtocol?
     private var subscriptionHandle: SubscriptionHandleProtocol?
     private var listenerBridge: HistoryListenerBridge?
@@ -43,6 +48,8 @@ public final class PastePanelStore: ObservableObject {
     private var firstPageItems: [PasteCardViewModel] = []
     private var extraPageItems: [PasteCardViewModel] = []
     private var nextCursor: HistoryCursor?
+    private var isRefreshingTail: Bool = false
+    private var pendingLoadMore: Bool = false
     private var isPasteInFlight: Bool = false
 
     public init(
@@ -92,6 +99,8 @@ public final class PastePanelStore: ObservableObject {
         self.nextCursor = nil
         self.hasMore = false
         self.isLoadingMore = false
+        self.isRefreshingTail = false
+        self.pendingLoadMore = false
 
         let epoch = subscriptionEpoch
         let query = makeQuery(after: nil)
@@ -124,6 +133,8 @@ public final class PastePanelStore: ObservableObject {
         subscriptionEpoch &+= 1
         isSubscribed = false
         isLoadingMore = false
+        isRefreshingTail = false
+        pendingLoadMore = false
         listenerBridge?.invalidate()
         listenerBridge = nil
         let oldHandle = subscriptionHandle
@@ -138,25 +149,58 @@ public final class PastePanelStore: ObservableObject {
 
     /// Loads the next page of history items when the tail comes into view.
     public func loadMore() {
-        guard isSubscribed, !isLoadingMore, hasMore, let cursor = nextCursor, let host else {
+        guard isSubscribed, !isLoadingMore, let host else {
+            return
+        }
+        if isRefreshingTail {
+            // Defer until the in-flight tail refresh reconciles `nextCursor` and `hasMore`.
+            pendingLoadMore = true
+            return
+        }
+        guard hasMore, let cursor = nextCursor else {
             return
         }
         isLoadingMore = true
         let epoch = subscriptionEpoch
+        let expectedRevision = lastAppliedRevision
+        let expectedCursor = cursor
         let query = makeQuery(after: cursor)
 
-        workQueue.async { [weak self] in
+        paginationQueue.async { [weak self] in
             let page = try? host.queryHistoryPage(query: query)
             Task { @MainActor [weak self] in
                 guard let self, self.isSubscribed, self.subscriptionEpoch == epoch else { return }
-                self.isLoadingMore = false
-                guard let page else { return }
-                self.extraPageItems.append(contentsOf: page.items)
-                self.nextCursor = page.nextCursor
-                self.hasMore = page.hasMore && page.nextCursor != nil
-                self.rebuildVisibleItems()
+                self.applyNextPage(
+                    page,
+                    expectedRevision: expectedRevision,
+                    expectedCursor: expectedCursor
+                )
             }
         }
+    }
+
+    private func applyNextPage(
+        _ page: HistorySnapshot?,
+        expectedRevision: UInt64,
+        expectedCursor: HistoryCursor
+    ) {
+        guard lastAppliedRevision == expectedRevision,
+              nextCursor == expectedCursor,
+              !isRefreshingTail
+        else {
+            // Discard stale page fetched against an older revision or cursor.
+            if isRefreshingTail {
+                pendingLoadMore = true
+            }
+            return
+        }
+
+        isLoadingMore = false
+        guard let page else { return }
+        extraPageItems.append(contentsOf: page.items)
+        nextCursor = page.nextCursor
+        hasMore = page.hasMore && page.nextCursor != nil
+        rebuildVisibleItems()
     }
 
     /// Writes `item` to the clipboard (preserving history order) and pastes into the currently
@@ -262,16 +306,30 @@ public final class PastePanelStore: ObservableObject {
         lastAppliedRevision = snapshot.revision
         firstPageItems = snapshot.items
 
-        if extraPageItems.isEmpty {
+        if isLoadingMore {
+            // An in-flight `loadMore()` was issued against an older revision/cursor.
+            // Mark it pending so it retries against the reconciled cursor once this refresh settles.
+            pendingLoadMore = true
+            isLoadingMore = false
+        }
+
+        if extraPageItems.isEmpty || !snapshot.hasMore || snapshot.items.isEmpty {
+            isRefreshingTail = false
+            extraPageItems = []
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore && snapshot.nextCursor != nil
             rebuildVisibleItems()
+            if pendingLoadMore {
+                pendingLoadMore = false
+                if hasMore {
+                    loadMore()
+                }
+            }
             return
         }
 
-        // Preserve any already-paged tail items if the user scrolled past page 1 while new items
-        // arrived; refresh the tail synchronously off the main actor when a cursor exists.
-        guard let cursor = snapshot.nextCursor, snapshot.hasMore, let host else {
+        guard let boundary = snapshot.items.last else {
+            isRefreshingTail = false
             extraPageItems = []
             nextCursor = snapshot.nextCursor
             hasMore = snapshot.hasMore && snapshot.nextCursor != nil
@@ -279,15 +337,54 @@ public final class PastePanelStore: ObservableObject {
             return
         }
 
-        let targetExtraCount = extraPageItems.count
+        // Preserve previously loaded rows strictly older than the refreshed first page's tail in
+        // `(createdAtMs, id)` keyset order so items pushed off page 1 never leave a gap.
+        var seenIds = Set(snapshot.items.map(\.id))
+        let contiguousTail = items.filter { candidate in
+            Self.isStrictlyOlder(candidate, than: boundary) && seenIds.insert(candidate.id).inserted
+        }
+
+        if contiguousTail.isEmpty {
+            isRefreshingTail = false
+            extraPageItems = []
+            nextCursor = snapshot.nextCursor
+            hasMore = snapshot.hasMore && snapshot.nextCursor != nil
+            rebuildVisibleItems()
+            if pendingLoadMore {
+                pendingLoadMore = false
+                if hasMore {
+                    loadMore()
+                }
+            }
+            return
+        }
+
+        guard let cursor = snapshot.nextCursor, let host else {
+            isRefreshingTail = false
+            extraPageItems = contiguousTail
+            nextCursor = snapshot.nextCursor
+            hasMore = false
+            pendingLoadMore = false
+            rebuildVisibleItems()
+            return
+        }
+
+        isRefreshingTail = true
+        extraPageItems = contiguousTail
+        rebuildVisibleItems()
+
+        let targetExtraCount = contiguousTail.count
         let epoch = subscriptionEpoch
         let expectedRevision = snapshot.revision
         let pageLimit = pageSize
+        let fallbackCursor = snapshot.nextCursor
+        let fallbackHasMore = snapshot.hasMore && snapshot.nextCursor != nil
 
-        workQueue.async { [weak self] in
+        paginationQueue.async { [weak self] in
             var collected: [PasteCardViewModel] = []
             var currentCursor: HistoryCursor? = cursor
             var more = true
+            var succeeded = true
 
             while collected.count < targetExtraCount, let activeCursor = currentCursor {
                 let remaining = targetExtraCount - collected.count
@@ -302,6 +399,7 @@ public final class PastePanelStore: ObservableObject {
                     after: activeCursor
                 )
                 guard let page = try? host.queryHistoryPage(query: query) else {
+                    succeeded = false
                     break
                 }
                 collected.append(contentsOf: page.items)
@@ -315,6 +413,7 @@ public final class PastePanelStore: ObservableObject {
             let finalCollected = collected
             let finalCursor = currentCursor
             let finalMore = more
+            let finalSucceeded = succeeded
             Task { @MainActor [weak self] in
                 guard let self,
                       self.isSubscribed,
@@ -323,12 +422,35 @@ public final class PastePanelStore: ObservableObject {
                 else {
                     return
                 }
-                self.extraPageItems = finalCollected
-                self.nextCursor = finalCursor
-                self.hasMore = finalMore && finalCursor != nil
+                self.isRefreshingTail = false
+                if finalSucceeded {
+                    self.extraPageItems = finalCollected
+                    self.nextCursor = finalCursor
+                    self.hasMore = finalMore && finalCursor != nil
+                } else {
+                    self.extraPageItems = []
+                    self.nextCursor = fallbackCursor
+                    self.hasMore = fallbackHasMore
+                }
                 self.rebuildVisibleItems()
+                if self.pendingLoadMore {
+                    self.pendingLoadMore = false
+                    if self.hasMore {
+                        self.loadMore()
+                    }
+                }
             }
         }
+    }
+
+    private static func isStrictlyOlder(
+        _ candidate: PasteCardViewModel,
+        than boundary: PasteCardViewModel
+    ) -> Bool {
+        if candidate.createdAtMs != boundary.createdAtMs {
+            return candidate.createdAtMs < boundary.createdAtMs
+        }
+        return candidate.id < boundary.id
     }
 
     private func rebuildVisibleItems() {

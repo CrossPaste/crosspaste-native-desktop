@@ -345,6 +345,154 @@ final class PastePanelAndTrayTests: XCTestCase {
         XCTAssertFalse(store.hasMore)
     }
 
+    @MainActor
+    func testPastePanelStoreFirstPaginationRetriesWithRefreshedCursorOnConcurrentLiveUpdate() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let item4 = makeCard(id: 4, kind: .text, preview: "Four")
+        let item3 = makeCard(id: 3, kind: .text, preview: "Three")
+        let item2 = makeCard(id: 2, kind: .text, preview: "Two")
+        let item1 = makeCard(id: 1, kind: .text, preview: "One")
+        let cursor2 = HistoryCursor(createdAtMs: item2.createdAtMs, id: item2.id)
+        let cursor3 = HistoryCursor(createdAtMs: item3.createdAtMs, id: item3.id)
+
+        let staleQueryStarted = DispatchSemaphore(value: 0)
+        let releaseStaleQuery = DispatchSemaphore(value: 0)
+        let refreshedQueryDone = expectation(description: "refreshed pagination completes")
+
+        let host = PastePanelProbeHost(onQueryPage: { query in
+            if query.after == cursor2 {
+                staleQueryStarted.signal()
+                _ = releaseStaleQuery.wait(timeout: .now() + 2.0)
+                return HistorySnapshot(
+                    revision: 1,
+                    queryGeneration: query.generation,
+                    items: [item1],
+                    nextCursor: nil,
+                    hasMore: false
+                )
+            }
+            if query.after == cursor3 {
+                defer { refreshedQueryDone.fulfill() }
+                return HistorySnapshot(
+                    revision: 2,
+                    queryGeneration: query.generation,
+                    items: [item2, item1],
+                    nextCursor: nil,
+                    hasMore: false
+                )
+            }
+            return HistorySnapshot(
+                revision: 2,
+                queryGeneration: query.generation,
+                items: [],
+                nextCursor: nil,
+                hasMore: false
+            )
+        })
+
+        let store = PastePanelStore(localeStore: localeStore, pageSize: 2, repeatPressGuardNanoseconds: 0)
+        store.attachHostForTesting(host)
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 1, queryGeneration: 1, items: [item3, item2], nextCursor: cursor2, hasMore: true)
+        )
+
+        // Start page-2 query against cursor2, wait until it is in flight.
+        store.loadMore()
+        XCTAssertEqual(staleQueryStarted.wait(timeout: .now() + 2.0), .success)
+
+        // Live refresh pushes item2 off page 1 while the old page-2 query is still in flight.
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 2, queryGeneration: 1, items: [item4, item3], nextCursor: cursor3, hasMore: true)
+        )
+
+        // Release the stale query; its `[item1]` response must be discarded while the retried
+        // cursor3 query fills `[item2, item1]`, leaving no gap.
+        releaseStaleQuery.signal()
+        await fulfillment(of: [refreshedQueryDone], timeout: 2.0)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(store.items.map(\.id), [4, 3, 2, 1])
+        XCTAssertFalse(store.hasMore)
+    }
+
+    @MainActor
+    func testPastePanelStoreDefersLoadMoreUntilTailRefreshSettles() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let item5 = makeCard(id: 5, kind: .text, preview: "Five")
+        let item4 = makeCard(id: 4, kind: .text, preview: "Four")
+        let item3 = makeCard(id: 3, kind: .text, preview: "Three")
+        let item2 = makeCard(id: 2, kind: .text, preview: "Two")
+        let item1 = makeCard(id: 1, kind: .text, preview: "One")
+        let cursor3 = HistoryCursor(createdAtMs: item3.createdAtMs, id: item3.id)
+        let cursor4 = HistoryCursor(createdAtMs: item4.createdAtMs, id: item4.id)
+        let cursor2 = HistoryCursor(createdAtMs: item2.createdAtMs, id: item2.id)
+
+        let tailRefreshStarted = DispatchSemaphore(value: 0)
+        let releaseTailRefresh = DispatchSemaphore(value: 0)
+        let deferredPageLoaded = expectation(description: "deferred loadMore completes after tail refresh")
+
+        let host = PastePanelProbeHost(onQueryPage: { query in
+            if query.after == cursor3 {
+                return HistorySnapshot(
+                    revision: 1,
+                    queryGeneration: query.generation,
+                    items: [item2],
+                    nextCursor: cursor2,
+                    hasMore: true
+                )
+            }
+            if query.after == cursor4 {
+                tailRefreshStarted.signal()
+                _ = releaseTailRefresh.wait(timeout: .now() + 2.0)
+                return HistorySnapshot(
+                    revision: 2,
+                    queryGeneration: query.generation,
+                    items: [item3, item2],
+                    nextCursor: cursor2,
+                    hasMore: true
+                )
+            }
+            if query.after == cursor2 {
+                defer { deferredPageLoaded.fulfill() }
+                return HistorySnapshot(
+                    revision: 2,
+                    queryGeneration: query.generation,
+                    items: [item1],
+                    nextCursor: nil,
+                    hasMore: false
+                )
+            }
+            return HistorySnapshot(revision: 2, queryGeneration: query.generation, items: [], nextCursor: nil, hasMore: false)
+        })
+
+        let store = PastePanelStore(localeStore: localeStore, pageSize: 2, repeatPressGuardNanoseconds: 0)
+        store.attachHostForTesting(host)
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 1, queryGeneration: 1, items: [item4, item3], nextCursor: cursor3, hasMore: true)
+        )
+
+        // Load page 2 (`item2`) so extraPageItems is non-empty.
+        store.loadMore()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(store.items.map(\.id), [4, 3, 2])
+
+        // Live refresh arrives and triggers tail refresh starting at cursor4.
+        store.applySnapshotForTesting(
+            HistorySnapshot(revision: 2, queryGeneration: 1, items: [item5, item4], nextCursor: cursor4, hasMore: true)
+        )
+        XCTAssertEqual(tailRefreshStarted.wait(timeout: .now() + 2.0), .success)
+
+        // User scrolls to bottom while tail refresh is in flight; loadMore must defer until reconciled.
+        store.loadMore()
+        releaseTailRefresh.signal()
+
+        await fulfillment(of: [deferredPageLoaded], timeout: 2.0)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(store.items.map(\.id), [5, 4, 3, 2, 1])
+        XCTAssertFalse(store.hasMore)
+    }
+
     // MARK: - Context Menu & Tray Menu Parity
 
     @MainActor
@@ -549,9 +697,14 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var _pastedIds: [Int64] = []
     private let nextPage: HistorySnapshot?
+    private let onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)?
 
-    init(nextPage: HistorySnapshot? = nil) {
+    init(
+        nextPage: HistorySnapshot? = nil,
+        onQueryPage: (@Sendable (HistoryQuery) -> HistorySnapshot)? = nil
+    ) {
         self.nextPage = nextPage
+        self.onQueryPage = onQueryPage
     }
 
     var pastedIds: [Int64] {
@@ -568,7 +721,10 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func queryHistoryPage(query: HistoryQuery) throws -> HistorySnapshot {
-        nextPage ?? HistorySnapshot(
+        if let onQueryPage {
+            return onQueryPage(query)
+        }
+        return nextPage ?? HistorySnapshot(
             revision: 1,
             queryGeneration: query.generation,
             items: [],
