@@ -118,6 +118,10 @@ impl FilePullService {
         self.cleanup.retry(peer);
     }
 
+    pub(super) fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
+        self.destination.attach_config_manager(manager);
+    }
+
     pub(super) async fn download(
         &self,
         source: &FileSource,

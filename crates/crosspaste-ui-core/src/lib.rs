@@ -21,6 +21,7 @@ mod relative_time;
 pub mod rich_text;
 pub mod settings;
 pub mod shortcuts;
+pub mod storage;
 pub mod theme;
 
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
@@ -66,6 +67,10 @@ pub use shortcuts::{
     ShortcutAction, ShortcutBindingViewModel, ShortcutKeyViewModel, ShortcutPasteKind,
     ShortcutUpdateResult, ShortcutsListener, ShortcutsService, ShortcutsSnapshot,
     ShortcutsSubscriptionHandle, current_platform_key_catalog, default_shortcuts_snapshot,
+};
+pub use storage::{
+    CleanTimeOptionViewModel, ExportRequest, ExportResult, ImportResult,
+    StorageStatisticsViewModel, TransferProgressListener, clean_time_options, format_storage_bytes,
 };
 pub use theme::{
     AppUiColors, ArgbColor, BrandGradient, IconColorPair, IconColorSet, PasteTypeColorSet,

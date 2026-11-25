@@ -58,7 +58,7 @@ struct SettingRowDivider: View {
     }
 }
 
-private struct SettingIconBadge: View {
+struct SettingIconBadge: View {
     let icon: CrossPasteIcon
     let iconColor: IconColorPair
     var isSmall: Bool = false
@@ -126,7 +126,7 @@ private struct SettingNavRow: View {
     }
 }
 
-private struct SettingSwitchRow: View {
+struct SettingSwitchRow: View {
     let title: String
     var subtitle: String? = nil
     var subtitleLineLimit: Int? = nil
@@ -1703,40 +1703,6 @@ struct NetworkSettingsView: View {
                             }
                         }
                     }
-                }
-            }
-            .padding(.horizontal, CrossPasteUISize.medium)
-            .padding(.bottom, CrossPasteUISize.medium)
-        }
-    }
-}
-
-// MARK: - Storage (`StorageSettingsContentView.kt`)
-
-struct StorageSettingsView: View {
-    @ObservedObject var localeStore: LocaleStore
-    @ObservedObject var settingsStore: SettingsStore
-
-    @Environment(\.crossPasteTheme) private var theme
-
-    var body: some View {
-        let s = settingsStore.snapshot
-        MainWindowScrollView {
-            VStack(spacing: CrossPasteUISize.tiny) {
-                SettingSectionCard {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(localeStore.t("storage_path"))
-                            .font(theme.font(size: 14, weight: .regular))
-                            .foregroundStyle(theme.onSurface)
-                        Text(s.effectiveStoragePath.isEmpty ? "Default" : s.effectiveStoragePath)
-                            .font(.system(size: 12).monospaced())
-                            .foregroundStyle(theme.onSurfaceVariant)
-                            .textSelection(.enabled)
-                            .lineLimit(3)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, CrossPasteUISize.medium)
-                    .padding(.vertical, 12)
                 }
             }
             .padding(.horizontal, CrossPasteUISize.medium)

@@ -106,6 +106,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let settingsStore: SettingsStore
     private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
+    private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
@@ -133,6 +134,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.settingsStore = SettingsStore()
         self.shortcutsStore = ShortcutsStore()
         self.devicesStore = DevicesStore()
+        self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(
@@ -145,6 +147,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsStore: settingsStore,
             shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
+            storageStore: storageStore,
             notificationStore: notificationStore
         )
         self.pastePanelController = PastePanelWindowController(
@@ -190,6 +193,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         self.mainWindowController.onQuitApplication = {
             NSApp.terminate(nil)
+        }
+        self.storageStore.onRequestRelaunchAfterMigration = { [weak self] in
+            self?.relaunchApplicationAfterMigration()
+        }
+        self.storageStore.onRecoverAfterMigrationFailure = { [weak self] errorMessage in
+            self?.recoverFromMigrationFailure(errorMessage: errorMessage)
         }
         self.pastePanelController.onShowMainWindow = { [weak self] in
             self?.panelController.hidePanel(restoreFocus: false)
@@ -241,6 +250,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
+        storageStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()
         settingsStore.detach()
@@ -251,30 +261,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func handleStartupState(_ state: HostLifecycleState) {
         switch state {
         case let .running(syncStatus, _):
-            if let host = lifecycle.activeHost {
-                localeStore.attach(host: host)
-                settingsStore.attach(host: host)
-                shortcutsStore.attach(host: host)
-                notificationStore.attach(host: host)
-                devicesStore.attach(host: host)
-            }
-            hotKeyManager?.apply(
-                snapshot: shortcutsStore.snapshot,
-                catalog: shortcutsStore.keyCatalog
-            )
-            let currentSettings = settingsStore.snapshot
-            store.updateThemeMode(currentSettings.themeMode)
-            panelController.updateThemeMode(currentSettings.themeMode)
-            store.updateUIFontURI(currentSettings.font)
-            panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
-            store.updateSyncStatus(syncStatus)
-            pastePanelController.applySettings(
-                showButton: currentSettings.showPastePanelButton,
-                buttonSize: currentSettings.pastePanelButtonSize,
-                themeMode: currentSettings.themeMode,
-                fontURI: currentSettings.font
-            )
-            refreshLocalizedMenuTitles()
+            attachStoresToActiveHost(syncStatus: syncStatus)
             if !launchOptions.startMinimized {
                 panelController.showPanel()
             }
@@ -294,6 +281,63 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
 
         case .idle, .starting, .stopped:
             break
+        }
+    }
+
+    private func attachStoresToActiveHost(syncStatus: SyncStatus) {
+        if let host = lifecycle.activeHost {
+            localeStore.attach(host: host)
+            settingsStore.attach(host: host)
+            shortcutsStore.attach(host: host)
+            notificationStore.attach(host: host)
+            devicesStore.attach(host: host)
+            storageStore.attach(
+                host: host,
+                defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
+            )
+        }
+        hotKeyManager?.apply(
+            snapshot: shortcutsStore.snapshot,
+            catalog: shortcutsStore.keyCatalog
+        )
+        let currentSettings = settingsStore.snapshot
+        store.updateThemeMode(currentSettings.themeMode)
+        panelController.updateThemeMode(currentSettings.themeMode)
+        store.updateUIFontURI(currentSettings.font)
+        panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
+        store.updateSyncStatus(syncStatus)
+        pastePanelController.applySettings(
+            showButton: currentSettings.showPastePanelButton,
+            buttonSize: currentSettings.pastePanelButtonSize,
+            themeMode: currentSettings.themeMode,
+            fontURI: currentSettings.font
+        )
+        refreshLocalizedMenuTitles()
+    }
+
+    private func recoverFromMigrationFailure(errorMessage: String) {
+        panelController.hidePanel(restoreFocus: false)
+        notificationStore.detach()
+        storageStore.detach()
+        devicesStore.detach()
+        shortcutsStore.detach()
+        settingsStore.detach()
+        localeStore.detach()
+
+        lifecycle.restart { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case let .running(syncStatus, _):
+                self.attachStoresToActiveHost(syncStatus: syncStatus)
+                self.storageStore.refreshStatistics()
+                self.notificationStore.pushLocal(
+                    title: errorMessage,
+                    messageType: .error,
+                    durationMs: nil
+                )
+            default:
+                self.handleStartupState(state)
+            }
         }
     }
 
@@ -712,6 +756,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     @objc private func quitApplication() {
+        NSApp.terminate(nil)
+    }
+
+    private func relaunchApplicationAfterMigration() {
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            process.arguments = ["-n", bundleURL.path]
+            try? process.run()
+        } else if let executableURL = Bundle.main.executableURL {
+            let process = Process()
+            process.executableURL = executableURL
+            try? process.run()
+        }
         NSApp.terminate(nil)
     }
 }

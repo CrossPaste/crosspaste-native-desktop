@@ -99,6 +99,14 @@ impl PushSessionManager {
         self
     }
 
+    pub fn with_config_manager(
+        mut self,
+        config_manager: Arc<crate::config::ConfigManager>,
+    ) -> Self {
+        self.destination = self.destination.with_config_manager(config_manager);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_downloads(mut self, downloads: PathBuf) -> Self {
         self.destination = self.destination.with_downloads(downloads);

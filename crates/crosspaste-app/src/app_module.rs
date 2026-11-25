@@ -12,6 +12,7 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
+use crate::clean::CleanScheduler;
 use crate::config::PasteSyncConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::net::HostAndPort;
@@ -41,8 +42,10 @@ use crate::pairing::system_clock;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
-use crate::paste::plugin::process_plugin::process_plugins;
-use crate::paste::plugin::type_plugin::{FilePluginDependencies, PasteWriteScope, type_plugins};
+use crate::paste::plugin::process_plugin::process_plugins_with_config;
+use crate::paste::plugin::type_plugin::{
+    FilePluginDependencies, PasteWriteScope, type_plugins_with_config,
+};
 use crate::paste::source_exclusion::DesktopSourceExclusionService;
 use crate::paste::transferable_consumer::TransferableConsumer;
 use crate::paste::transferable_producer::TransferableProducer;
@@ -65,6 +68,7 @@ use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
+use crosspaste_storage::task::SqlTaskDao;
 use crosspaste_storage::{DB_NAME, Database};
 
 /// Outcome of starting the sync listener and sync background services.
@@ -123,6 +127,7 @@ pub struct AppModule {
     paste_server: PasteServer,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
+    clean_scheduler: CleanScheduler,
     pid_file: DesktopPidFileService,
 }
 
@@ -168,17 +173,21 @@ impl AppModule {
         let paste_release_service = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
             user_data_path_provider.clone(),
-            process_plugins(
+            process_plugins_with_config(
                 non_file_limit_bytes(config.max_non_file_paste_size),
+                Some(config_manager.clone()),
                 user_data_path_provider.clone(),
             ),
         ));
-        let plugins = type_plugins(FilePluginDependencies {
-            app_instance_id: app_info.app_instance_id.clone(),
-            max_backup_file_size: config.max_backup_file_size,
-            user_data_path_provider: user_data_path_provider.clone(),
-            image_writer: system_image_writer(),
-        });
+        let plugins = type_plugins_with_config(
+            FilePluginDependencies {
+                app_instance_id: app_info.app_instance_id.clone(),
+                max_backup_file_size: config.max_backup_file_size,
+                user_data_path_provider: user_data_path_provider.clone(),
+                image_writer: system_image_writer(),
+            },
+            Some(config_manager.clone()),
+        );
         let transferable_consumer = Arc::new(TransferableConsumer::new(
             app_info.app_instance_id.clone(),
             paste_dao.clone(),
@@ -372,7 +381,8 @@ impl AppModule {
             user_data_path_provider,
             secure_store.secure_key_pair().clone(),
             &bootstrap.config,
-        );
+        )
+        .with_config_manager(config_manager.clone());
         if let Some(pasteboard) = &pasteboard_service {
             push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
         }
@@ -385,6 +395,7 @@ impl AppModule {
                 bootstrap.config.max_non_file_paste_size,
                 push_sessions.clone(),
             )
+            .with_config_manager(config_manager.clone())
             .with_paste_sync(paste_sync.clone())
             .with_file_pull(paste_pull_service.clone()),
         );
@@ -419,6 +430,10 @@ impl AppModule {
             server_port,
         );
 
+        let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
+        let clean_scheduler =
+            CleanScheduler::new(paste_dao.clone(), task_dao, config_manager.clone());
+
         Ok(Self {
             pairing_protocol_v3_service,
             qr_token_service,
@@ -447,6 +462,7 @@ impl AppModule {
             push_sweep: None,
             paste_server,
             pasteboard_service,
+            clean_scheduler,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
         })
     }
@@ -522,6 +538,10 @@ impl AppModule {
 
     pub fn pasteboard_service(&self) -> Option<&Arc<MacosPasteboardService>> {
         self.pasteboard_service.as_ref()
+    }
+
+    pub fn clean_delete_drain_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.clean_scheduler.drain_notifier()
     }
 
     #[cfg(test)]
@@ -697,6 +717,7 @@ impl AppModule {
             }
             Err(error) => return Err(error),
         };
+        self.clean_scheduler.start();
         self.pid_file.start()?;
         Ok(sync_state)
     }
@@ -707,6 +728,7 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        self.clean_scheduler.stop().await;
         self.qr_token_service.stop();
         self.pid_file.stop();
         self.sync_manager.notify_exit().await;

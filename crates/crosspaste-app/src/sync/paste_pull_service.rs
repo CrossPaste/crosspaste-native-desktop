@@ -90,6 +90,15 @@ impl PastePullService {
 
     pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
         let _ = self.config_manager.set(manager.clone());
+        self.file_pull.attach_config_manager(manager);
+    }
+
+    fn live_max_non_file_paste_bytes(&self) -> i64 {
+        self.config_manager
+            .get()
+            .map_or(self.max_non_file_paste_bytes, |m| {
+                non_file_limit_bytes(m.current().max_non_file_paste_size)
+            })
     }
 
     fn live_auto_pull_write_clipboard(&self) -> bool {
@@ -109,7 +118,7 @@ impl PastePullService {
             tracing::warn!(%peer, remote_id, "Live file pull requires a positive sender paste ID");
             return Err(Code::SYNC_PASTE_ERROR);
         }
-        if classify(&paste, self.max_non_file_paste_bytes) == PasteDisposition::Discard {
+        if classify(&paste, self.live_max_non_file_paste_bytes()) == PasteDisposition::Discard {
             // Invalid content is an intentional discard, as for other live pastes.
             return crate::sync::paste_receive::store_live_discard(self.paste_dao.clone(), paste)
                 .await;
@@ -325,7 +334,7 @@ impl PastePullService {
         }
         let dao = self.paste_dao.clone();
         let peer_id = peer.to_owned();
-        let max_bytes = self.max_non_file_paste_bytes;
+        let max_bytes = self.live_max_non_file_paste_bytes();
         let batch_guard = guard.clone();
         let received = match tokio::task::spawn_blocking(move || {
             // A blocking SQLite operation can finish after its async worker is cancelled.
