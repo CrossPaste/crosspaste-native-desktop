@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use super::network_interface::{NetworkInterfaceInfo, NetworkInterfaceService};
 use super::sync_info_factory::SyncInfoFactory;
+use crate::config::{AppConfig, ConfigManager};
 use crate::sync::sync_manager::SyncManager;
 
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
@@ -30,8 +31,10 @@ pub struct MdnsDiscovery {
     local_id: String,
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
+    config_manager: Option<Arc<ConfigManager>>,
     nearby: watch::Sender<NearbySnapshot>,
     searching: watch::Sender<bool>,
+    active: watch::Sender<bool>,
     refresh_notify: Arc<Notify>,
     task: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
@@ -46,11 +49,20 @@ impl MdnsDiscovery {
             local_id,
             interfaces,
             sync_info,
+            config_manager: None,
             nearby: watch::Sender::default(),
             searching: watch::Sender::new(false),
+            active: watch::Sender::new(false),
             refresh_notify: Arc::new(Notify::new()),
             task: Mutex::new(None),
         }
+    }
+
+    /// Attaches a live [`ConfigManager`] so toggling `enableDiscovery` or changing
+    /// `useNetworkInterfaces` starts, stops, or rebinds mDNS discovery immediately.
+    pub fn with_config_manager(mut self, config_manager: Arc<ConfigManager>) -> Self {
+        self.config_manager = Some(config_manager);
+        self
     }
 
     /// Current presence keyed by the advertised app instance ID. Entries are unauthenticated.
@@ -70,6 +82,15 @@ impl MdnsDiscovery {
         *self.searching.borrow()
     }
 
+    /// Whether an underlying mDNS daemon is currently running and advertising/browsing.
+    pub fn is_active(&self) -> bool {
+        *self.active.borrow()
+    }
+
+    pub fn subscribe_active(&self) -> watch::Receiver<bool> {
+        self.active.subscribe()
+    }
+
     /// Triggers a manual mDNS re-browse without clearing already-discovered devices
     /// (matching Kotlin `PasteBonjourService.refreshAll()`).
     pub fn refresh_all(&self) {
@@ -87,8 +108,10 @@ impl MdnsDiscovery {
             self.local_id.clone(),
             self.interfaces.clone(),
             self.sync_info.clone(),
+            self.config_manager.clone(),
             self.nearby.clone(),
             self.searching.clone(),
+            self.active.clone(),
             self.refresh_notify.clone(),
             sync_manager,
             stopped,
@@ -105,6 +128,7 @@ impl MdnsDiscovery {
                 self.nearby.send_replace(BTreeMap::new());
             }
             self.searching.send_replace(false);
+            self.active.send_replace(false);
         }
     }
 }
@@ -114,29 +138,60 @@ async fn run(
     local_id: String,
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
+    config_manager: Option<Arc<ConfigManager>>,
     nearby: watch::Sender<NearbySnapshot>,
     searching: watch::Sender<bool>,
+    active_tx: watch::Sender<bool>,
     refresh_notify: Arc<Notify>,
     sync_manager: Arc<SyncManager>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut scans = tokio::time::interval(INTERFACE_SCAN_INTERVAL);
     scans.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut config_rx = config_manager.as_ref().map(|cm| {
+        let mut rx = cm.subscribe();
+        rx.borrow_and_update();
+        rx
+    });
     let mut presence = Presence::new(local_id, nearby);
     let mut active: Option<ActiveDiscovery> = None;
     let mut search_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
+            changed = wait_config_change(config_rx.as_mut()) => {
+                if changed {
+                    reconcile_discovery(
+                        &interfaces,
+                        &sync_info,
+                        &mut presence,
+                        &mut active,
+                        &active_tx,
+                        &searching,
+                        &mut search_deadline,
+                    ).await;
+                } else {
+                    config_rx = None;
+                }
+            }
             _ = refresh_notify.notified() => {
-                searching.send_replace(true);
-                search_deadline = Some(tokio::time::Instant::now() + MANUAL_SEARCH_DURATION);
+                reconcile_discovery(
+                    &interfaces,
+                    &sync_info,
+                    &mut presence,
+                    &mut active,
+                    &active_tx,
+                    &searching,
+                    &mut search_deadline,
+                ).await;
                 // Re-browse on the active daemon without clearing `presence`, so devices
                 // already on screen stay visible during a manual refresh.
-                if let Some(current) = active.as_mut()
-                    && let Ok(events) = current.daemon.0.browse(SERVICE_TYPE)
-                {
-                    current.events = events;
+                if let Some(current) = active.as_mut() {
+                    searching.send_replace(true);
+                    search_deadline = Some(tokio::time::Instant::now() + MANUAL_SEARCH_DURATION);
+                    if let Ok(events) = current.daemon.0.browse(SERVICE_TYPE) {
+                        current.events = events;
+                    }
                 }
             }
             _ = async {
@@ -150,24 +205,15 @@ async fn run(
                 searching.send_replace(false);
             }
             _ = scans.tick() => {
-                let mut selected = interfaces.get_current_use_network_interfaces();
-                selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
-                if active.as_ref().is_some_and(|active| active.interfaces == selected) {
-                    continue;
-                }
-                if let Some(old) = active.take() {
-                    presence.clear();
-                    old.stop().await;
-                }
-                if !selected.is_empty() {
-                    let local = sync_info.create_sync_info(
-                        selected.iter().map(NetworkInterfaceInfo::to_host_info).collect(),
-                    ).await;
-                    match ActiveDiscovery::start(selected, &local) {
-                        Ok(started) => active = Some(started),
-                        Err(error) => tracing::warn!(%error, "Could not start Bonjour discovery"),
-                    }
-                }
+                reconcile_discovery(
+                    &interfaces,
+                    &sync_info,
+                    &mut presence,
+                    &mut active,
+                    &active_tx,
+                    &searching,
+                    &mut search_deadline,
+                ).await;
             }
             event = next_event(active.as_ref()) => {
                 match event {
@@ -178,6 +224,7 @@ async fn run(
                     Some(event) => presence.handle(event),
                     None => {
                         presence.clear();
+                        active_tx.send_replace(false);
                         if let Some(old) = active.take() {
                             old.stop().await;
                         }
@@ -188,9 +235,62 @@ async fn run(
         }
     }
     searching.send_replace(false);
+    active_tx.send_replace(false);
     presence.clear();
     if let Some(active) = active {
         active.stop().await;
+    }
+}
+
+async fn wait_config_change(rx: Option<&mut watch::Receiver<(u64, AppConfig)>>) -> bool {
+    match rx {
+        Some(rx) => rx.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn reconcile_discovery(
+    interfaces: &NetworkInterfaceService,
+    sync_info: &SyncInfoFactory,
+    presence: &mut Presence,
+    active: &mut Option<ActiveDiscovery>,
+    active_tx: &watch::Sender<bool>,
+    searching: &watch::Sender<bool>,
+    search_deadline: &mut Option<tokio::time::Instant>,
+) {
+    let mut selected = interfaces.get_current_use_network_interfaces();
+    selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
+    if active
+        .as_ref()
+        .is_some_and(|current| current.interfaces == selected)
+    {
+        return;
+    }
+    if let Some(old) = active.take() {
+        active_tx.send_replace(false);
+        if selected.is_empty() {
+            *search_deadline = None;
+            searching.send_replace(false);
+        }
+        presence.clear();
+        old.stop().await;
+    }
+    if !selected.is_empty() {
+        let local = sync_info
+            .create_sync_info(
+                selected
+                    .iter()
+                    .map(NetworkInterfaceInfo::to_host_info)
+                    .collect(),
+            )
+            .await;
+        match ActiveDiscovery::start(selected, &local) {
+            Ok(started) => {
+                *active = Some(started);
+                active_tx.send_replace(true);
+            }
+            Err(error) => tracing::warn!(%error, "Could not start Bonjour discovery"),
+        }
     }
 }
 
@@ -540,5 +640,81 @@ mod tests {
         assert!(snapshot.borrow().contains_key("other-device"));
         presence.clear();
         assert!(snapshot.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_toggles_discovery_when_enable_discovery_config_changes() {
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::DiscoverySelection;
+        use crate::platform_utils::platform;
+        use crate::sync::test_support::{Device, LOOPBACK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: false,
+            use_network_interfaces: r#"["lo0"]"#.into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let interfaces = Arc::new(
+            NetworkInterfaceService::with_enumerate(
+                DiscoverySelection {
+                    enable_discovery: initial.enable_discovery,
+                    use_network_interfaces: initial.use_network_interfaces,
+                },
+                Box::new(|| {
+                    vec![NetworkInterfaceInfo {
+                        name: "lo0".into(),
+                        network_prefix_length: 8,
+                        host_address: LOOPBACK.into(),
+                        is_likely_virtual: false,
+                    }]
+                }),
+            )
+            .with_config_manager(cm.clone()),
+        );
+        let device = Device::new("mdns-live-toggle");
+        let (_port_tx, port_rx) = watch::channel(14567u16);
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            device.app_info.clone(),
+            EndpointInfoFactory::new(port_rx, platform().clone()),
+        ));
+        let discovery = MdnsDiscovery::new(device.id().into(), interfaces, sync_info_factory)
+            .with_config_manager(cm.clone());
+        let mut active_rx = discovery.subscribe_active();
+        let sync_manager = device.sync_manager();
+
+        discovery.start(sync_manager.clone());
+        // Starts inactive when `enableDiscovery` is false.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!discovery.is_active());
+
+        // Enabling discovery at runtime starts the mDNS daemon immediately.
+        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(true))])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !*active_rx.borrow() {
+                active_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("discovery should activate immediately when enableDiscovery becomes true");
+        assert!(discovery.is_active());
+
+        // Disabling discovery at runtime shuts down the mDNS daemon immediately.
+        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(false))])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while *active_rx.borrow() {
+                active_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("discovery should deactivate immediately when enableDiscovery becomes false");
+        assert!(!discovery.is_active());
+
+        discovery.stop().await;
+        sync_manager.stop();
     }
 }

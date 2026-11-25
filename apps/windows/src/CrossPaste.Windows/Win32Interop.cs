@@ -6,10 +6,15 @@ using CrossPaste.Core;
 
 namespace CrossPaste.Windows;
 
+public readonly record struct TrayMenuEntry(uint CommandId, string? Label, bool IsSeparator = false, bool IsEnabled = true)
+{
+    public static TrayMenuEntry Separator => new(0, null, IsSeparator: true, IsEnabled: false);
+}
+
 /// <summary>
 /// Source-generated, NativeAOT-compatible Win32 interop for global hotkey registration,
-/// active monitor bounds/DPI, Win11 blur backdrop, floating panel focus tracking/restoration,
-/// Ctrl+V paste injection, and the system tray icon.
+/// active monitor bounds/DPI, Win11 blur backdrop &amp; rounded corners, floating panel focus tracking/restoration,
+/// Ctrl+V paste injection, native file/font/window queries, and the system tray icon.
 /// </summary>
 internal static unsafe partial class Win32Interop
 {
@@ -32,15 +37,32 @@ internal static unsafe partial class Win32Interop
     public const uint WmContextMenu = 0x007B;
 
     public const int SwHide = 0;
+    public const int SwShowNoActivate = 4;
     public const int SwShow = 5;
 
+    private const uint WmNcLButtonDown = 0x00A1;
+    private const int HtCaption = 2;
+
+    private const uint MonitorDefaultToPrimary = 1;
     private const uint MonitorDefaultToNearest = 2;
     private const int MdtEffectiveDpi = 0;
     private const uint ProcessQueryLimitedInformation = 0x1000;
 
     private const int DwmwaUseImmersiveDarkMode = 20;
+    private const int DwmwaWindowCornerPreference = 33;
+    private const int DwmwcpRound = 2;
     private const int DwmwaSystemBackdropType = 38;
     private const int DwmsbtTransientWindow = 3;
+
+    private const uint CfUnicodeText = 13;
+    private const uint GmemMoveable = 0x0002;
+    private const uint OfnFileMustExist = 0x00001000;
+    private const uint OfnPathMustExist = 0x00000800;
+    private const uint OfnNoChangeDir = 0x00000008;
+    private const uint SndAsync = 0x0001;
+    private const uint SndNoDefault = 0x0002;
+    private const uint SndAlias = 0x00010000;
+    private const byte DefaultCharset = 1;
 
     private const uint InputKeyboard = 1;
     private const uint KeyeventfKeyup = 0x0002;
@@ -229,6 +251,86 @@ internal static unsafe partial class Win32Interop
     [LibraryImport("ole32.dll")]
     private static partial void CoTaskMemFree(nint pv);
 
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ReleaseCapture();
+
+    [LibraryImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static partial nint SendMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetWindowRect(nint hWnd, out Rect lpRect);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint MonitorFromWindow(nint hwnd, uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsWindowVisible(nint hWnd);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowTextLengthW")]
+    private static partial int GetWindowTextLength(nint hWnd);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetClassNameW")]
+    private static partial int GetClassName(nint hWnd, char* lpClassName, int nMaxCount);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EnumWindows(
+        delegate* unmanaged[Stdcall]<nint, nint, int> lpEnumFunc,
+        nint lParam);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint GetDC(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    private static partial int ReleaseDC(nint hWnd, nint hDC);
+
+    [LibraryImport("gdi32.dll", EntryPoint = "EnumFontFamiliesExW")]
+    private static partial int EnumFontFamiliesEx(
+        nint hdc,
+        LogFontW* lpLogfont,
+        delegate* unmanaged[Stdcall]<LogFontW*, nint, uint, nint, int> lpProc,
+        nint lParam,
+        uint dwFlags);
+
+    [LibraryImport("comdlg32.dll", EntryPoint = "GetOpenFileNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetOpenFileName(OpenFileNameW* lpofn);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool OpenClipboard(nint hWndNewOwner);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool EmptyClipboard();
+
+    [LibraryImport("user32.dll")]
+    private static partial nint SetClipboardData(uint uFormat, nint hMem);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool CloseClipboard();
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GlobalAlloc(uint uFlags, nuint dwBytes);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GlobalLock(nint hMem);
+
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GlobalUnlock(nint hMem);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GlobalFree(nint hMem);
+
+    [LibraryImport("winmm.dll", EntryPoint = "PlaySoundW", StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PlaySound(string pszSound, nint hmod, uint fdwSound);
+
     public static (PixelRect MonitorBounds, double DpiScale) GetActiveDisplayMetrics(nint fallbackHwnd)
     {
         if (!GetCursorPos(out var pt))
@@ -280,6 +382,289 @@ internal static unsafe partial class Win32Interop
         {
             var backdrop = DwmsbtTransientWindow;
             _ = DwmSetWindowAttribute(hWnd, DwmwaSystemBackdropType, &backdrop, sizeof(int));
+        }
+    }
+
+    public static void ApplyWindowsRoundedCorners(nint hWnd, bool isDark)
+    {
+        var darkValue = isDark ? 1 : 0;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaUseImmersiveDarkMode, &darkValue, sizeof(int));
+
+        var cornerPreference = DwmwcpRound;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaWindowCornerPreference, &cornerPreference, sizeof(int));
+    }
+
+    public static void BeginWindowDrag(nint hWnd)
+    {
+        if (hWnd == 0)
+        {
+            return;
+        }
+
+        _ = ReleaseCapture();
+        _ = SendMessage(hWnd, WmNcLButtonDown, (nuint)HtCaption, 0);
+    }
+
+    public static PixelRect? GetWindowPixelRect(nint hWnd)
+    {
+        if (hWnd == 0 || !GetWindowRect(hWnd, out var r))
+        {
+            return null;
+        }
+
+        return new PixelRect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+    }
+
+    public static (PixelRect WorkArea, double DpiScale) GetPrimaryWorkAreaMetrics(nint fallbackHwnd)
+    {
+        var monitor = MonitorFromPoint(default, MonitorDefaultToPrimary);
+        return ResolveMonitorWorkArea(monitor, fallbackHwnd);
+    }
+
+    public static (PixelRect WorkArea, double DpiScale) GetWorkAreaMetricsForWindow(nint hWnd)
+    {
+        var monitor = hWnd != 0
+            ? MonitorFromWindow(hWnd, MonitorDefaultToNearest)
+            : MonitorFromPoint(default, MonitorDefaultToPrimary);
+        return ResolveMonitorWorkArea(monitor, hWnd);
+    }
+
+    private static (PixelRect WorkArea, double DpiScale) ResolveMonitorWorkArea(nint monitor, nint fallbackHwnd)
+    {
+        if (monitor != 0)
+        {
+            var info = new MonitorInfo { cbSize = (uint)sizeof(MonitorInfo) };
+            if (GetMonitorInfo(monitor, ref info))
+            {
+                var work = new PixelRect(
+                    X: info.rcWork.Left,
+                    Y: info.rcWork.Top,
+                    Width: info.rcWork.Right - info.rcWork.Left,
+                    Height: info.rcWork.Bottom - info.rcWork.Top);
+
+                double scale = 1.0;
+                if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
+                {
+                    scale = dpiX / 96.0;
+                }
+                else if (fallbackHwnd != 0)
+                {
+                    var winDpi = GetDpiForWindow(fallbackHwnd);
+                    if (winDpi > 0)
+                    {
+                        scale = winDpi / 96.0;
+                    }
+                }
+
+                return (work, scale);
+            }
+        }
+
+        var fallbackDpi = fallbackHwnd != 0 ? GetDpiForWindow(fallbackHwnd) : 96u;
+        var fallbackScale = fallbackDpi > 0 ? fallbackDpi / 96.0 : 1.0;
+        return (new PixelRect(0, 0, 1920, 1040), fallbackScale);
+    }
+
+    public static List<string> EnumerateRunningAppNames()
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var handle = GCHandle.Alloc(names);
+        try
+        {
+            _ = EnumWindows(&EnumRunningWindowsCallback, GCHandle.ToIntPtr(handle));
+        }
+        finally
+        {
+            handle.Free();
+        }
+
+        var list = names.ToList();
+        list.Sort(StringComparer.CurrentCultureIgnoreCase);
+        return list;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int EnumRunningWindowsCallback(nint hWnd, nint lParam)
+    {
+        try
+        {
+            if (!IsWindowVisible(hWnd) || GetWindowTextLength(hWnd) <= 0)
+            {
+                return 1;
+            }
+
+            var classBuf = stackalloc char[128];
+            var classLen = GetClassName(hWnd, classBuf, 128);
+            if (classLen > 0)
+            {
+                var className = new string(classBuf, 0, classLen).Trim();
+                if (string.Equals(className, "Shell_TrayWnd", StringComparison.Ordinal)
+                    || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.Ordinal))
+                {
+                    return 1;
+                }
+            }
+
+            if (GetWindowAppName(hWnd) is { Length: > 0 } appName
+                && GCHandle.FromIntPtr(lParam).Target is HashSet<string> set)
+            {
+                set.Add(appName);
+            }
+        }
+        catch
+        {
+            // Ignore individual window inspection failures.
+        }
+
+        return 1;
+    }
+
+    public static List<string> EnumerateSystemFontFamilies()
+    {
+        var families = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var hdc = GetDC(0);
+        if (hdc == 0)
+        {
+            return new List<string>();
+        }
+
+        var handle = GCHandle.Alloc(families);
+        try
+        {
+            var lf = new LogFontW { lfCharSet = DefaultCharset };
+            _ = EnumFontFamiliesEx(hdc, &lf, &EnumFontFamiliesCallback, GCHandle.ToIntPtr(handle), 0);
+        }
+        finally
+        {
+            handle.Free();
+            _ = ReleaseDC(0, hdc);
+        }
+
+        var list = families.ToList();
+        list.Sort(StringComparer.CurrentCultureIgnoreCase);
+        return list;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static int EnumFontFamiliesCallback(LogFontW* lpelfe, nint lpntme, uint fontType, nint lParam)
+    {
+        try
+        {
+            if (lpelfe is not null && GCHandle.FromIntPtr(lParam).Target is HashSet<string> set)
+            {
+                var name = new string(lpelfe->lfFaceName).Trim();
+                if (!string.IsNullOrEmpty(name) && !name.StartsWith('@'))
+                {
+                    set.Add(name);
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed font entries.
+        }
+
+        return 1;
+    }
+
+    public static string? PickExecutableFile(nint ownerHwnd)
+    {
+        var fileBuffer = new char[1024];
+        var filter = "Applications (*.exe)\0*.exe\0\0";
+        var initialDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+
+        fixed (char* pFile = fileBuffer)
+        fixed (char* pFilter = filter)
+        fixed (char* pInitDir = initialDir)
+        {
+            var ofn = new OpenFileNameW
+            {
+                lStructSize = (uint)sizeof(OpenFileNameW),
+                hwndOwner = ownerHwnd,
+                lpstrFilter = pFilter,
+                nFilterIndex = 1,
+                lpstrFile = pFile,
+                nMaxFile = (uint)fileBuffer.Length,
+                lpstrInitialDir = string.IsNullOrEmpty(initialDir) ? null : pInitDir,
+                Flags = OfnFileMustExist | OfnPathMustExist | OfnNoChangeDir,
+            };
+
+            if (!GetOpenFileName(&ofn))
+            {
+                return null;
+            }
+
+            var nullIndex = Array.IndexOf(fileBuffer, '\0');
+            return nullIndex > 0 ? new string(fileBuffer, 0, nullIndex) : null;
+        }
+    }
+
+    public static bool CopyPlainTextToClipboard(nint ownerHwnd, string text)
+    {
+        if (text is null)
+        {
+            return false;
+        }
+
+        if (!OpenClipboard(ownerHwnd))
+        {
+            return false;
+        }
+
+        try
+        {
+            _ = EmptyClipboard();
+            var bytes = (nuint)((text.Length + 1) * sizeof(char));
+            var hGlobal = GlobalAlloc(GmemMoveable, bytes);
+            if (hGlobal == 0)
+            {
+                return false;
+            }
+
+            var locked = GlobalLock(hGlobal);
+            if (locked == 0)
+            {
+                _ = GlobalFree(hGlobal);
+                return false;
+            }
+
+            try
+            {
+                fixed (char* src = text)
+                {
+                    Buffer.MemoryCopy(src, (void*)locked, bytes, (nuint)(text.Length * sizeof(char)));
+                }
+                ((char*)locked)[text.Length] = '\0';
+            }
+            finally
+            {
+                _ = GlobalUnlock(hGlobal);
+            }
+
+            if (SetClipboardData(CfUnicodeText, hGlobal) == 0)
+            {
+                _ = GlobalFree(hGlobal);
+                return false;
+            }
+
+            return true;
+        }
+        finally
+        {
+            _ = CloseClipboard();
+        }
+    }
+
+    public static void PlayToggleSound(bool enabled)
+    {
+        try
+        {
+            var alias = enabled ? "SystemAsterisk" : "SystemDefault";
+            _ = PlaySound(alias, 0, SndAlias | SndAsync | SndNoDefault);
+        }
+        catch
+        {
+            // Ignore sound playback errors on headless/muted systems.
         }
     }
 
@@ -445,13 +830,7 @@ internal static unsafe partial class Win32Interop
         DestroyOwnedTrayIcon();
     }
 
-    public static uint ShowTrayContextMenu(
-        nint hWnd,
-        string openLabel,
-        string syncStatusLabel,
-        string quitLabel,
-        uint openCmdId,
-        uint quitCmdId)
+    public static uint ShowTrayContextMenu(nint hWnd, IReadOnlyList<TrayMenuEntry> entries)
     {
         var menu = CreatePopupMenu();
         if (menu == 0)
@@ -461,10 +840,18 @@ internal static unsafe partial class Win32Interop
 
         try
         {
-            AppendMenu(menu, MfString, openCmdId, openLabel);
-            AppendMenu(menu, MfString | MfGrayed, 0, syncStatusLabel);
-            AppendMenu(menu, MfSeparator, 0, null);
-            AppendMenu(menu, MfString, quitCmdId, quitLabel);
+            foreach (var entry in entries)
+            {
+                if (entry.IsSeparator)
+                {
+                    AppendMenu(menu, MfSeparator, 0, null);
+                }
+                else
+                {
+                    var flags = entry.IsEnabled ? MfString : (MfString | MfGrayed);
+                    AppendMenu(menu, flags, entry.CommandId, entry.Label ?? string.Empty);
+                }
+            }
 
             GetCursorPos(out var pt);
             SetForegroundWindow(hWnd);
@@ -642,6 +1029,53 @@ internal static unsafe partial class Win32Interop
         public uint dwInfoFlags;
         public Guid guidItem;
         public nint hBalloonIcon;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct LogFontW
+    {
+        public int lfHeight;
+        public int lfWidth;
+        public int lfEscapement;
+        public int lfOrientation;
+        public int lfWeight;
+        public byte lfItalic;
+        public byte lfUnderline;
+        public byte lfStrikeOut;
+        public byte lfCharSet;
+        public byte lfOutPrecision;
+        public byte lfClipPrecision;
+        public byte lfQuality;
+        public byte lfPitchAndFamily;
+        public fixed char lfFaceName[32];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenFileNameW
+    {
+        public uint lStructSize;
+        public nint hwndOwner;
+        public nint hInstance;
+        public char* lpstrFilter;
+        public char* lpstrCustomFilter;
+        public uint nMaxCustFilter;
+        public uint nFilterIndex;
+        public char* lpstrFile;
+        public uint nMaxFile;
+        public char* lpstrFileTitle;
+        public uint nMaxFileTitle;
+        public char* lpstrInitialDir;
+        public char* lpstrTitle;
+        public uint Flags;
+        public ushort nFileOffset;
+        public ushort nFileExtension;
+        public char* lpstrDefExt;
+        public nint lCustData;
+        public nint lpfnHook;
+        public char* lpTemplateName;
+        public nint pvReserved;
+        public uint dwReserved;
+        public uint FlagsEx;
     }
 }
 
