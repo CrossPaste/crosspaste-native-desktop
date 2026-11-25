@@ -276,5 +276,8 @@
                     Severity="Informational" />
             </StackPanel>
         </Grid>
+
+        <!-- Notification Toasts Overlay (mirrors Kotlin NotificationHost inside Search Window) -->
+        <Grid x:Name="SearchNotificationOverlayHost" Grid.RowSpan="2" />
     </Grid>
 </Window>

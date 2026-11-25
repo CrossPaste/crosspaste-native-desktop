@@ -38,6 +38,22 @@ internal static class ThemeBrushHelper
     public static SolidColorBrush BrushFromArgb(uint argb, double alphaMultiplier) =>
         new(ColorFromArgb(argb, alphaMultiplier));
 
+    public static FontFamily ResolveFontFamily(string? fontUri)
+    {
+        var family = FontUriHelper.FamilyNameFromUri(fontUri);
+        return string.IsNullOrEmpty(family) ? FontFamily.XamlAutoFontFamily : new FontFamily(family);
+    }
+
+    public static void ApplyFontFamily(Microsoft.UI.Xaml.Controls.Control control, string? fontUri)
+    {
+        control.FontFamily = ResolveFontFamily(fontUri);
+    }
+
+    public static void ApplyFontFamily(Microsoft.UI.Xaml.Controls.TextBlock textBlock, string? fontUri)
+    {
+        textBlock.FontFamily = ResolveFontFamily(fontUri);
+    }
+
     /// <summary>
     /// Exact Kotlin <c>PasteTypeExt.kt</c> / <c>SearchTrailingIcon.kt</c> icon mapping.
     /// </summary>

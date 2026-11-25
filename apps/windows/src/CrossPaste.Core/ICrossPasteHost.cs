@@ -44,7 +44,16 @@ public interface ICrossPasteHost : IDisposable
     ILocaleSubscriptionHandle SubscribeLocale(LocaleListener listener);
 
     SettingsSnapshot CurrentSettings();
+    SettingsSnapshot UpdateSettings(SettingsPatch patch);
     ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener);
+    string[] DistinctPasteSources();
+    string? ResolveSourceIconPath(string source);
+
+    INotificationSubscriptionHandle SubscribeNotifications(NotificationListener listener);
+    void SendNotification(string title, string? message, NotificationMessageType messageType, ulong? durationMs);
+
+    DevicesSnapshot CurrentDevices();
+    bool UnblockDevice(string appInstanceId);
 
     void Shutdown();
 }
@@ -113,8 +122,28 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public SettingsSnapshot CurrentSettings() => _inner.CurrentSettings();
 
+    public SettingsSnapshot UpdateSettings(SettingsPatch patch) => _inner.UpdateSettings(patch);
+
     public ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener)
         => _inner.SubscribeSettings(listener);
+
+    public string[] DistinctPasteSources() => _inner.DistinctPasteSources();
+
+    public string? ResolveSourceIconPath(string source) => _inner.ResolveSourceIconPath(source);
+
+    public INotificationSubscriptionHandle SubscribeNotifications(NotificationListener listener)
+        => _inner.SubscribeNotifications(listener);
+
+    public void SendNotification(
+        string title,
+        string? message,
+        NotificationMessageType messageType,
+        ulong? durationMs)
+        => _inner.SendNotification(title, message, messageType, durationMs);
+
+    public DevicesSnapshot CurrentDevices() => _inner.CurrentDevices();
+
+    public bool UnblockDevice(string appInstanceId) => _inner.UnblockDevice(appInstanceId);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
