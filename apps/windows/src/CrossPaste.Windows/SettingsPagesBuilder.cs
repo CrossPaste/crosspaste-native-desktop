@@ -1131,19 +1131,22 @@ internal static class SettingsPagesBuilder
 
         root.Children.Add(CreateSectionCard(ctx,
         [
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_encrypt_sync"), null, null, null, isSmall: true, s.EnableEncryptSync,
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("allow_discovery_by_new_devices"), null, null, null, isSmall: true, s.EnableDiscovery,
+                v => ctx.SettingsStore.Update(new SettingsPatch(EnableDiscovery: v))),
+            CreateRowDivider(ctx, leadingInset: 16),
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("encrypted_sync"), null, null, null, isSmall: true, s.EnableEncryptSync,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableEncryptSync: v))),
             CreateRowDivider(ctx, leadingInset: 16),
             CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_clipboard_relay"), null, null, null, isSmall: true, s.EnableClipboardRelay,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableClipboardRelay: v))),
             CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_auto_paste_pull"), null, null, null, isSmall: true, s.EnableAutoPastePull,
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("auto_pull_missed_pastes"), null, null, null, isSmall: true, s.EnableAutoPastePull,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPastePull: v))),
             CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_auto_pull_write_clipboard"), null, null, null, isSmall: true, s.EnableAutoPullWriteClipboard,
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("auto_pull_write_clipboard"), null, null, null, isSmall: true, s.EnableAutoPullWriteClipboard,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPullWriteClipboard: v))),
             CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_remote_show_pairing_code"), null, null, null, isSmall: true, s.EnableRemoteShowPairingCode,
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("allow_remote_show_pairing_code"), null, null, null, isSmall: true, s.EnableRemoteShowPairingCode,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableRemoteShowPairingCode: v))),
             CreateRowDivider(ctx, leadingInset: 16),
             CreateCustomRow(ctx, ctx.LocaleStore.T("port"), null, null, null, isSmall: true, portValue),
@@ -1174,7 +1177,7 @@ internal static class SettingsPagesBuilder
             CreateSwitchRow(ctx, ctx.LocaleStore.T("color"), null, null, null, isSmall: true, s.EnableSyncColor,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncColor: v))),
             CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enabled_sync_file_size_limit"), null, null, null, isSmall: true, s.EnabledSyncFileSizeLimit,
+            CreateSwitchRow(ctx, ctx.LocaleStore.T("sync_file_size_limit"), null, null, null, isSmall: true, s.EnabledSyncFileSizeLimit,
                 v => ctx.SettingsStore.Update(new SettingsPatch(EnabledSyncFileSizeLimit: v))),
         };
 
@@ -1222,7 +1225,7 @@ internal static class SettingsPagesBuilder
                 var device = blocked[i];
                 var unblockBtn = CreateTonalPillButton(
                     ctx,
-                    ctx.LocaleStore.T("unblock"),
+                    ctx.LocaleStore.T("remove_blacklist"),
                     enabled: true,
                     onClick: () =>
                     {
@@ -1273,7 +1276,7 @@ internal static class SettingsPagesBuilder
 
         var titleBlock = new TextBlock
         {
-            Text = ctx.LocaleStore.T("storage_path"),
+            Text = ctx.LocaleStore.T("storage_directory"),
             FontFamily = fontFamily,
             FontSize = 14,
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
@@ -1641,7 +1644,7 @@ internal static class SettingsPagesBuilder
             var text = $"{ctx.LocaleStore.T("share_title")}\n{ctx.LocaleStore.T("share_content")} https://crosspaste.com";
             if (Win32Interop.CopyPlainTextToClipboard(ctx.OwnerHwnd, text))
             {
-                copyLabel.Text = ctx.LocaleStore.T("copied");
+                copyLabel.Text = ctx.LocaleStore.T("copy_successful");
             }
         };
         stack.Children.Add(copyBtn);
@@ -1920,6 +1923,7 @@ internal static class SettingsPagesBuilder
         var suppress = false;
         var toggle = new ToggleSwitch
         {
+            Tag = $"switch:{title}",
             IsOn = isOn,
             OnContent = string.Empty,
             OffContent = string.Empty,
@@ -1999,6 +2003,7 @@ internal static class SettingsPagesBuilder
 
         var minusBtn = new Button
         {
+            Tag = $"stepper-minus:{title}",
             Width = 28,
             Height = 28,
             MinWidth = 28,
@@ -2024,6 +2029,7 @@ internal static class SettingsPagesBuilder
 
         var plusBtn = new Button
         {
+            Tag = $"stepper-plus:{title}",
             Width = 28,
             Height = 28,
             MinWidth = 28,

@@ -34,6 +34,7 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private ThemePalette _palette;
     private SettingsSnapshot? _lastAppliedSettings;
+    private MainWindowRoute? _lastRenderedRoute;
     private bool _hasShownOnce;
     private PixelRect? _lastPixelRect;
     private bool _alwaysOnTop;
@@ -461,6 +462,26 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void RebuildRouteContent()
     {
+        var currentRoute = _router.CurrentRoute;
+        var isSameRoute = _lastRenderedRoute == currentRoute;
+
+        double? savedScrollOffset = null;
+        string? savedFocusTag = null;
+        if (isSameRoute)
+        {
+            if (RouteContentHost.Content is ScrollViewer existingScroll && existingScroll.VerticalOffset > 0)
+            {
+                savedScrollOffset = existingScroll.VerticalOffset;
+            }
+
+            if (RootGrid.XamlRoot is not null
+                && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is FrameworkElement focused
+                && focused.Tag is string tag)
+            {
+                savedFocusTag = tag;
+            }
+        }
+
         RunActiveRouteCleanups();
 
         var ctx = new SettingsPageContext(
@@ -476,9 +497,63 @@ public sealed partial class CrossPasteMainWindow : Window
             OnRebuildCurrentPage: RebuildRouteContent,
             RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup));
 
-        RouteContentHost.Content = SettingsPagesBuilder.BuildRouteContent(_router.CurrentRoute, ctx);
+        var nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
+        _lastRenderedRoute = currentRoute;
+        RouteContentHost.Content = nextContent;
         RouteContentHost.IsHitTestVisible = _settingsStore.IsAttached || _settingsStore.AllowOfflineMutations;
         RouteContentHost.Opacity = (_settingsStore.IsAttached || _settingsStore.AllowOfflineMutations) ? 1.0 : 0.6;
+
+        if (isSameRoute && (savedScrollOffset.HasValue || savedFocusTag is not null) && nextContent is FrameworkElement fe)
+        {
+            var restoreOffset = savedScrollOffset;
+            var restoreTag = savedFocusTag;
+            RoutedEventHandler? onLoaded = null;
+            onLoaded = (_, _) =>
+            {
+                fe.Loaded -= onLoaded;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!ReferenceEquals(RouteContentHost.Content, nextContent))
+                    {
+                        return;
+                    }
+
+                    if (restoreTag is not null
+                        && FindControlByTag(nextContent, restoreTag) is Control targetControl
+                        && targetControl.IsEnabled)
+                    {
+                        _ = targetControl.Focus(FocusState.Programmatic);
+                    }
+
+                    if (restoreOffset is double offset && nextContent is ScrollViewer nextScroll)
+                    {
+                        nextScroll.UpdateLayout();
+                        nextScroll.ChangeView(null, offset, null, disableAnimation: true);
+                    }
+                });
+            };
+            fe.Loaded += onLoaded;
+        }
+    }
+
+    private static Control? FindControlByTag(DependencyObject root, string targetTag)
+    {
+        if (root is Control ctrl && ctrl.Tag is string tag && string.Equals(tag, targetTag, StringComparison.Ordinal))
+        {
+            return ctrl;
+        }
+
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var found = FindControlByTag(VisualTreeHelper.GetChild(root, i), targetTag);
+            if (found is not null)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     private void RunActiveRouteCleanups()
@@ -567,7 +642,7 @@ public sealed partial class CrossPasteMainWindow : Window
     {
         _notificationStore.PushLocal(
             title: _localeStore.T("notification_center"),
-            message: _localeStore.T("no_notifications"),
+            message: _localeStore.T("notification_center_empty"),
             messageType: NotificationMessageType.Info);
     }
 
