@@ -750,4 +750,157 @@ mod tests {
             "empty owner directory must be removed once orphaned file is reclaimed"
         );
     }
+
+    #[test]
+    fn drain_protects_collection_only_managed_reference_and_prunes_unprotected_siblings() {
+        use crosspaste_core::paste::PasteCollection;
+
+        let now = 1_700_000_000_000i64;
+        let f = Fixture::new(AppConfig::default());
+
+        // 1. Collection-only reference: Row 1 owns an image; Row 2 (tagged) has HTML as appear
+        // item and references Row 1's managed image ONLY inside `pasteCollection`.
+        let img_owner_id = f.insert_item(PasteType::IMAGE, 512, now - 6_000);
+        let img_owner_dir = f
+            .provider
+            .resolve(AppFileType::Image)
+            .join(format!("local/2026-01-01/{img_owner_id}"));
+        let managed_img = img_owner_dir.join("pic.png");
+        fs::create_dir_all(&img_owner_dir).unwrap();
+        fs::write(&managed_img, b"png-data").unwrap();
+
+        let mut img_owner = f
+            .paste_dao
+            .get_no_delete_paste_data(img_owner_id)
+            .unwrap()
+            .unwrap();
+        img_owner.paste_appear_item = Some(PasteItem::Images(create::files(
+            Vec::new(),
+            None,
+            vec![format!("local/2026-01-01/{img_owner_id}/pic.png")],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&img_owner).unwrap();
+
+        let composite_tagged = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::HTML.code,
+            paste_appear_item: Some(PasteItem::Html(create::html(
+                Vec::new(),
+                "<img src='pic.png'>".into(),
+                None,
+            ))),
+            paste_collection: PasteCollection {
+                paste_items: vec![PasteItem::Images(create::files(
+                    Vec::new(),
+                    Some(img_owner_dir.to_string_lossy().into_owned()),
+                    vec!["pic.png".into()],
+                    IndexMap::new(),
+                    None,
+                ))],
+            },
+            size: 512,
+            hash: "h-composite-tagged".into(),
+            create_time: now - 3_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let composite_id = f
+            .paste_dao
+            .create_paste_data(&composite_tagged, Some(paste_state::LOADED))
+            .unwrap();
+        let tag_id = f.tag_dao.create_paste_tag("fav", 0x00FF00).unwrap();
+        f.tag_dao
+            .switch_pin_paste_tag(composite_id, tag_id)
+            .unwrap();
+
+        // 2. Partially protected directory: Row 3 owns a directory `bundle/` containing
+        // `keep.txt`, `sibling.txt`, and `unused_sub/extra.txt`; Row 4 (tagged) references ONLY
+        // `bundle/keep.txt`.
+        let dir_owner_id = f.insert_item(PasteType::FILE, 2048, now - 5_000);
+        let dir_owner_root = f
+            .provider
+            .resolve(AppFileType::File)
+            .join(format!("local/2026-01-01/{dir_owner_id}"));
+        let bundle_dir = dir_owner_root.join("bundle");
+        let keep_file = bundle_dir.join("keep.txt");
+        let sibling_file = bundle_dir.join("sibling.txt");
+        let unused_sub = bundle_dir.join("unused_sub");
+        fs::create_dir_all(&unused_sub).unwrap();
+        fs::write(&keep_file, b"keep").unwrap();
+        fs::write(&sibling_file, b"sibling").unwrap();
+        fs::write(unused_sub.join("extra.txt"), b"extra").unwrap();
+
+        let mut dir_owner = f
+            .paste_dao
+            .get_no_delete_paste_data(dir_owner_id)
+            .unwrap()
+            .unwrap();
+        dir_owner.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec![format!("local/2026-01-01/{dir_owner_id}/bundle")],
+            IndexMap::new(),
+            None,
+        )));
+        f.paste_dao.update_file_path(&dir_owner).unwrap();
+
+        let partial_ref = PasteData {
+            app_instance_id: "local".into(),
+            paste_type: PasteType::FILE.code,
+            paste_appear_item: Some(PasteItem::Files(create::files(
+                Vec::new(),
+                Some(bundle_dir.to_string_lossy().into_owned()),
+                vec!["keep.txt".into()],
+                IndexMap::new(),
+                None,
+            ))),
+            size: 4,
+            hash: "h-partial-ref".into(),
+            create_time: now - 2_000,
+            paste_state: paste_state::LOADED,
+            ..PasteData::default()
+        };
+        let partial_ref_id = f
+            .paste_dao
+            .create_paste_data(&partial_ref, Some(paste_state::LOADED))
+            .unwrap();
+        f.tag_dao
+            .switch_pin_paste_tag(partial_ref_id, tag_id)
+            .unwrap();
+
+        // Clear all untagged rows and drain.
+        let queued = f.paste_dao.mark_all_delete_except_tagged().unwrap();
+        assert_eq!(queued.len(), 2);
+        let reclaimed = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed, 2);
+
+        // Collection-only referenced image must survive; unprotected siblings in `bundle/` must
+        // be pruned immediately while `keep.txt` survives.
+        assert!(
+            managed_img.exists(),
+            "image referenced only inside pasteCollection must be preserved"
+        );
+        assert!(keep_file.exists(), "referenced file in bundle must survive");
+        assert!(
+            !sibling_file.exists(),
+            "unprotected sibling file must be pruned immediately"
+        );
+        assert!(
+            !unused_sub.exists(),
+            "unprotected sibling subdirectory must be pruned immediately"
+        );
+
+        // Delete the remaining tagged references and verify complete disk reclamation.
+        f.paste_dao.mark_delete_paste_data(composite_id).unwrap();
+        f.paste_dao.mark_delete_paste_data(partial_ref_id).unwrap();
+        let reclaimed_refs = drain_delete_paste_tasks(&f.paste_dao, &f.task_dao).unwrap();
+        assert_eq!(reclaimed_refs, 2);
+        assert!(!managed_img.exists());
+        assert!(!img_owner_dir.exists());
+        assert!(!keep_file.exists());
+        assert!(!bundle_dir.exists());
+        assert!(!dir_owner_root.exists());
+    }
 }

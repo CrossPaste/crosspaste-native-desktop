@@ -145,23 +145,10 @@ impl UserDataPathProvider {
                     continue;
                 }
                 let target_dir = root.join(paste_dir);
-                if !target_dir.exists() {
+                if std::fs::symlink_metadata(&target_dir).is_err() {
                     continue;
                 }
-                if protected_paths
-                    .iter()
-                    .any(|protected| is_inside(protected, &target_dir))
-                {
-                    continue;
-                }
-                if is_inside(&target_dir, &root)
-                    && let Err(e) = std::fs::remove_dir_all(&target_dir)
-                {
-                    tracing::warn!(
-                        "Failed to delete paste directory {} under {app_file_type:?}: {e}",
-                        paste_dir.display()
-                    );
-                }
+                delete_path_under_except(&target_dir, &root, protected_paths);
             }
         }
     }
@@ -196,10 +183,39 @@ pub(crate) fn stored_path_segments(path: &str) -> Vec<&str> {
 /// itself deletes nothing. A missing path is not an error; any failure is ignored, as Kotlin's
 /// `FileUtils.deleteFile` is by its callers.
 pub(crate) fn delete_file_under(path: &Path, root: &Path) {
-    if !path.exists() || !is_inside(path, root) || is_inside(root, path) {
+    delete_path_under_except(path, root, &[]);
+}
+
+/// Deletes `path` strictly under `root`, preserving any entry in `protected_paths` and its
+/// ancestor directories while recursively pruning all unprotected sibling files and
+/// subdirectories inside a partially protected directory.
+pub(crate) fn delete_path_under_except(path: &Path, root: &Path, protected_paths: &[PathBuf]) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !is_inside(path, root) || is_inside(root, path) {
         return;
     }
-    let _ = if path.is_dir() {
+    // If `path` itself is protected (or sits inside a protected ancestor), keep it intact.
+    if protected_paths
+        .iter()
+        .any(|protected| is_inside(path, protected))
+    {
+        return;
+    }
+    let has_protected_descendant = protected_paths
+        .iter()
+        .any(|protected| is_inside(protected, path));
+    if meta.is_dir() && has_protected_descendant {
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() {
+                delete_path_under_except(&entry.path(), root, protected_paths);
+            }
+        }
+        let _ = std::fs::remove_dir(path);
+        return;
+    }
+    let _ = if meta.is_dir() {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)

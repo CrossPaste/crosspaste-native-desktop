@@ -27,13 +27,13 @@ use rusqlite::{Connection, OptionalExtension, Result, Row, params, params_from_i
 
 use super::files::{
     FileReceiveMode, bind_external_receive_paths, bind_file_receive_paths, clear_paste_data_except,
-    extract_managed_owner_paste_dir, file_receive_directories, get_file_paths, is_protected_path,
+    extract_managed_owner_paste_dir, file_receive_directories, get_file_paths,
     managed_reference_file_paths, rewrite_managed_base_paths_in_paste,
 };
 use super::{in_list, paste_search_fts_query};
 use crate::Database;
 use crate::database::immediate;
-use crate::path::{UserDataPathProvider, delete_file_under};
+use crate::path::{UserDataPathProvider, delete_path_under_except};
 use crate::task::TaskBuilder;
 
 const DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
@@ -1247,9 +1247,6 @@ WHERE id = :id",
         if !managed_refs.is_empty() {
             let conn = self.database.connection();
             for (root_type, ref_path) in managed_refs {
-                if is_protected_path(&ref_path, &protected_paths) {
-                    continue;
-                }
                 let root = self.user_data_path_provider.resolve(root_type);
                 let Some((owner_id, owner_dir)) = extract_managed_owner_paste_dir(&ref_path, &root)
                 else {
@@ -1266,7 +1263,7 @@ WHERE id = :id",
                 if owner_active {
                     continue;
                 }
-                delete_file_under(&ref_path, &root);
+                delete_path_under_except(&ref_path, &root, &protected_paths);
                 remove_empty_dirs_up_to(ref_path.parent(), &owner_dir);
             }
         }
@@ -1778,6 +1775,13 @@ fn paste_data_from_row(row: &Row) -> Result<PasteData> {
     })
 }
 
+/// Shared SQL prefilter matching rows whose `pasteAppearItem` or `pasteCollection` mentions
+/// `basePath`. Using `%basePath%` (without literal quotes) matches both raw JSON in
+/// `pasteAppearItem` (`"basePath"`) and JSON-escaped string elements in `pasteCollection`
+/// (`\"basePath\"`); callers always perform exact JSON decoding afterwards.
+const BASE_PATH_JSON_FILTER: &str =
+    "(pasteAppearItem LIKE '%basePath%' OR pasteCollection LIKE '%basePath%')";
+
 /// Collects every resolved managed-storage file path referenced via explicit `basePath` by any
 /// active (`pasteState != -1`) row other than `excluding_paste_id`.
 fn active_managed_reference_paths(
@@ -1785,13 +1789,14 @@ fn active_managed_reference_paths(
     excluding_paste_id: i64,
     provider: &UserDataPathProvider,
 ) -> Result<Vec<PathBuf>> {
-    let mut stmt = conn.prepare(
+    let sql = format!(
         "SELECT pasteAppearItem, pasteCollection
 FROM PasteDataEntity
 WHERE id != ?1
   AND pasteState != -1
-  AND (pasteAppearItem LIKE '%\"basePath\"%' OR pasteCollection LIKE '%\"basePath\"%')",
-    )?;
+  AND {BASE_PATH_JSON_FILTER}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([excluding_paste_id], |row| {
         Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
     })?;
@@ -1833,26 +1838,38 @@ fn remove_empty_dirs_up_to(start: Option<&Path>, stop_at: &Path) {
     }
 }
 
-/// Rewrites absolute `basePath` references pointing inside `from_root` to `to_root` in an
-/// offline SQLite database copy (`crosspaste.db`) during storage directory migration, preserving
-/// all external `basePath` values untouched. Returns the number of updated rows.
+/// Rewrites absolute `basePath` references pointing inside any migrated `(origin_dir, target_dir)`
+/// mapping in an offline SQLite database copy (`crosspaste.db`) during storage directory
+/// migration, preserving all unmigrated and external `basePath` values untouched. Returns the
+/// number of updated rows.
 pub fn rewrite_managed_base_paths(
     db_path: &Path,
-    from_root: &Path,
-    to_root: &Path,
+    migrated_dirs: &[(PathBuf, PathBuf)],
 ) -> Result<usize> {
+    if migrated_dirs.is_empty() {
+        return Ok(0);
+    }
     let mut conn = Connection::open(db_path)?;
     conn.pragma_update(None, "busy_timeout", 10_000)?;
-    let canonical_from = std::fs::canonicalize(from_root).ok();
+    let dir_mappings: Vec<(PathBuf, Option<PathBuf>, PathBuf)> = migrated_dirs
+        .iter()
+        .map(|(from_dir, to_dir)| {
+            (
+                from_dir.clone(),
+                std::fs::canonicalize(from_dir).ok(),
+                to_dir.clone(),
+            )
+        })
+        .collect();
 
     let tx = immediate(&mut conn)?;
     let candidates: Vec<(i64, Option<String>, String)> = {
-        let mut stmt = tx.prepare(
+        let sql = format!(
             "SELECT id, pasteAppearItem, pasteCollection
 FROM PasteDataEntity
-WHERE pasteAppearItem LIKE '%\"basePath\"%'
-   OR pasteCollection LIKE '%\"basePath\"%'",
-        )?;
+WHERE {BASE_PATH_JSON_FILTER}"
+        );
+        let mut stmt = tx.prepare(&sql)?;
         stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<_>>()?
     };
@@ -1869,9 +1886,7 @@ WHERE id = ?3",
             if let Some((new_appear, new_collection)) = rewrite_managed_base_paths_in_paste(
                 appear_json.as_deref(),
                 &collection_json,
-                from_root,
-                canonical_from.as_deref(),
-                to_root,
+                &dir_mappings,
             ) {
                 update_stmt.execute(params![new_appear, new_collection, id])?;
                 updated += 1;

@@ -7,11 +7,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crosspaste_core::paste::{PasteCollection, PasteCoordinate, PasteData, PasteItem};
+use crosspaste_core::paste::{PasteCoordinate, PasteData, PasteItem};
 
 use crate::path::{
-    AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under, is_inside,
-    stored_path_segments,
+    AppFileType, UserDataPathProvider, create_paste_relative_path, delete_file_under,
+    delete_path_under_except, is_inside, stored_path_segments,
 };
 
 /// Kotlin `UrlPasteItem.OPEN_GRAPH_IMAGE`: the preview image name older versions wrote.
@@ -385,18 +385,9 @@ fn clear_paste_item_except(
     {
         let root = provider.resolve(app_file_type(item));
         for path in get_file_paths(item, provider) {
-            if is_protected_path(&path, protected_paths) {
-                continue;
-            }
-            delete_file_under(&path, &root);
+            delete_path_under_except(&path, &root, protected_paths);
         }
     }
-}
-
-pub(crate) fn is_protected_path(path: &Path, protected_paths: &[PathBuf]) -> bool {
-    protected_paths
-        .iter()
-        .any(|protected| is_inside(protected, path) || is_inside(path, protected))
 }
 
 /// Returns `(root_type, resolved_path)` for every file/image entry of `paste_data` that uses an
@@ -455,45 +446,63 @@ pub(crate) fn extract_managed_owner_paste_dir(path: &Path, root: &Path) -> Optio
     Some((owner_id, owner_dir))
 }
 
-/// Rewrites absolute `basePath` values pointing inside `from_root` to `to_root` within a stored
-/// paste row's `pasteAppearItem` and `pasteCollection` JSON, leaving external paths untouched.
-/// Returns `Some((new_appear_json, new_collection_json))` only when at least one path changed.
+/// Rewrites absolute `basePath` values pointing inside any migrated `(from_dir, canonical_from, to_dir)`
+/// mapping within a stored paste row's `pasteAppearItem` and `pasteCollection` JSON, leaving
+/// unmigrated and external paths untouched.
+///
+/// `pasteCollection` elements are processed individually so undecodable or unknown future items
+/// remain verbatim instead of clearing the collection. Returns `Some((new_appear_json,
+/// new_collection_json))` only when at least one `basePath` changed.
 pub(crate) fn rewrite_managed_base_paths_in_paste(
     appear_json: Option<&str>,
     collection_json: &str,
-    from_root: &Path,
-    canonical_from: Option<&Path>,
-    to_root: &Path,
+    dir_mappings: &[(PathBuf, Option<PathBuf>, PathBuf)],
 ) -> Option<(Option<String>, String)> {
-    let mut changed = false;
-
+    let mut appear_changed = false;
     let mut appear_item = appear_json.and_then(PasteItem::from_stored_json);
     if let Some(ref mut item) = appear_item {
-        changed |= rewrite_item_base_path(item, from_root, canonical_from, to_root);
+        appear_changed = rewrite_item_base_path(item, dir_mappings);
     }
 
-    let mut collection = PasteCollection::from_stored_json(collection_json).unwrap_or_default();
-    for item in &mut collection.paste_items {
-        changed |= rewrite_item_base_path(item, from_root, canonical_from, to_root);
-    }
+    let mut collection_changed = false;
+    let new_collection = match serde_json::from_str::<Vec<serde_json::Value>>(collection_json) {
+        Ok(mut elements) => {
+            for elem in &mut elements {
+                let Some(raw) = elem.as_str() else {
+                    continue;
+                };
+                let Some(mut item) = PasteItem::from_stored_json(raw) else {
+                    continue;
+                };
+                if rewrite_item_base_path(&mut item, dir_mappings) {
+                    *elem = serde_json::Value::String(item.to_stored_json());
+                    collection_changed = true;
+                }
+            }
+            if collection_changed {
+                serde_json::Value::Array(elements).to_string()
+            } else {
+                collection_json.to_owned()
+            }
+        }
+        Err(_) => collection_json.to_owned(),
+    };
 
-    if !changed {
+    if !appear_changed && !collection_changed {
         return None;
     }
 
-    let new_appear = appear_item
-        .as_ref()
-        .map(PasteItem::to_stored_json)
-        .or_else(|| appear_json.map(str::to_owned));
-    let new_collection = collection.to_stored_json();
+    let new_appear = if appear_changed {
+        appear_item.as_ref().map(PasteItem::to_stored_json)
+    } else {
+        appear_json.map(str::to_owned)
+    };
     Some((new_appear, new_collection))
 }
 
 fn rewrite_item_base_path(
     item: &mut PasteItem,
-    from_root: &Path,
-    canonical_from: Option<&Path>,
-    to_root: &Path,
+    dir_mappings: &[(PathBuf, Option<PathBuf>, PathBuf)],
 ) -> bool {
     let (PasteItem::Files(files) | PasteItem::Images(files)) = item else {
         return false;
@@ -505,20 +514,22 @@ fn rewrite_item_base_path(
     if !base.is_absolute() {
         return false;
     }
-    let rewritten = base
-        .strip_prefix(from_root)
-        .ok()
-        .map(|rel| to_root.join(rel))
-        .or_else(|| {
-            let canon_from = canonical_from?;
-            if let Ok(rel) = base.strip_prefix(canon_from) {
-                return Some(to_root.join(rel));
+    let canonical_base = fs::canonicalize(base).ok();
+    let rewritten = dir_mappings
+        .iter()
+        .find_map(|(from_dir, canonical_from, to_dir)| {
+            if let Ok(rel) = base.strip_prefix(from_dir) {
+                return Some(to_dir.join(rel));
             }
-            let canon_base = fs::canonicalize(base).ok()?;
-            canon_base
+            let canon_from = canonical_from.as_deref()?;
+            if let Ok(rel) = base.strip_prefix(canon_from) {
+                return Some(to_dir.join(rel));
+            }
+            canonical_base
+                .as_deref()?
                 .strip_prefix(canon_from)
                 .ok()
-                .map(|rel| to_root.join(rel))
+                .map(|rel| to_dir.join(rel))
         });
     if let Some(new_base) = rewritten {
         let new_str = new_base.to_string_lossy().into_owned();

@@ -156,6 +156,7 @@ pub fn migrate_storage(
             }
         }
 
+        let mut migrated_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (ty, origin_dir) in &origin_type_dirs {
             if !origin_dir.exists() {
                 continue;
@@ -163,14 +164,14 @@ pub fn migrate_storage(
             let target_dir = target_provider.resolve(*ty);
             created_target_paths.push(target_dir.clone());
             copy_path(origin_dir, &target_dir)?;
+            migrated_dirs.push((origin_dir.clone(), target_dir));
         }
 
-        // Rebind absolute `basePath` values pointing inside `current_storage_root` in the copied
-        // target database before switching `appConfig.json` and deleting origin directories.
-        if target_db.exists() {
+        // Rebind absolute `basePath` values pointing inside actually-migrated directories in the
+        // copied target database before switching `appConfig.json` and deleting origin directories.
+        if target_db.exists() && !migrated_dirs.is_empty() {
             let rewritten =
-                rewrite_managed_base_paths(&target_db, current_storage_root, target_path)
-                    .map_err(io::Error::other)?;
+                rewrite_managed_base_paths(&target_db, &migrated_dirs).map_err(io::Error::other)?;
             if rewritten > 0 {
                 info!(
                     rewritten,
@@ -520,5 +521,199 @@ mod tests {
             &target_provider,
         );
         assert_eq!(resolved_external, vec![external.join("outside.txt")]);
+    }
+
+    #[test]
+    fn migrate_storage_rewrites_collection_refs_preserves_unknown_items_and_skips_unmigrated_dirs()
+    {
+        use std::sync::Arc;
+
+        use crosspaste_core::paste::{
+            PasteCollection, PasteData, PasteItem, PasteType, create, paste_state,
+        };
+        use crosspaste_storage::paste::SqlPasteDao;
+        use crosspaste_storage::paste::files::get_file_paths;
+        use indexmap::IndexMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let origin = dir.path().join("origin");
+        let target = dir.path().join("target");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(origin.join("data")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let managed_files_dir = origin.join("files/local/2026-01-01/1");
+        let managed_images_dir = origin.join("images/local/2026-01-01/2");
+        let personal_dir = origin.join("personal");
+        fs::create_dir_all(&managed_files_dir).unwrap();
+        fs::create_dir_all(&managed_images_dir).unwrap();
+        fs::create_dir_all(&personal_dir).unwrap();
+        fs::write(managed_files_dir.join("doc.pdf"), b"pdf").unwrap();
+        fs::write(managed_images_dir.join("pic.png"), b"png").unwrap();
+        fs::write(personal_dir.join("notes.txt"), b"personal").unwrap();
+
+        let (collection_only_id, mixed_collection_id, personal_id) = {
+            let db = Arc::new(
+                crosspaste_storage::Database::open(&origin.join("data").join(DB_NAME)).unwrap(),
+            );
+            let provider = Arc::new(UserDataPathProvider::new(origin.clone()));
+            let dao = SqlPasteDao::new(
+                crate::app_info_factory::create_app_info("local".into()),
+                db.clone(),
+                provider,
+            );
+
+            // Row A: HTML appear item (no `basePath`), managed image reference ONLY in collection.
+            let row_a = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::HTML.code,
+                paste_appear_item: Some(PasteItem::Html(create::html(
+                    Vec::new(),
+                    "<img src='pic.png'>".into(),
+                    None,
+                ))),
+                paste_collection: PasteCollection {
+                    paste_items: vec![PasteItem::Images(create::files(
+                        Vec::new(),
+                        Some(managed_images_dir.to_string_lossy().into_owned()),
+                        vec!["pic.png".into()],
+                        IndexMap::new(),
+                        None,
+                    ))],
+                },
+                size: 3,
+                hash: "h-col-only".into(),
+                create_time: 1000,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            };
+            let id_a = dao
+                .create_paste_data(&row_a, Some(paste_state::LOADED))
+                .unwrap();
+
+            // Row B: Managed file in appear item + collection containing BOTH a readable Text item
+            // and an undecodable future item JSON string.
+            let row_b = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    Some(managed_files_dir.to_string_lossy().into_owned()),
+                    vec!["doc.pdf".into()],
+                    IndexMap::new(),
+                    None,
+                ))),
+                size: 3,
+                hash: "h-mixed-col".into(),
+                create_time: 2000,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            };
+            let id_b = dao
+                .create_paste_data(&row_b, Some(paste_state::LOADED))
+                .unwrap();
+            let text_item_json =
+                PasteItem::Text(create::text(Vec::new(), "readable-text".into(), None))
+                    .to_stored_json();
+            let unknown_item_json = r#"{"type":"FutureUnknownType","payload":"keep-me"}"#;
+            let raw_collection = serde_json::json!([text_item_json, unknown_item_json]).to_string();
+            db.connection()
+                .execute(
+                    "UPDATE PasteDataEntity SET pasteCollection = ?1 WHERE id = ?2",
+                    (&raw_collection, id_b),
+                )
+                .unwrap();
+
+            // Row C: Personal directory directly under `origin` (NOT in `MIGRATION_FILE_TYPES`).
+            let row_c = PasteData {
+                app_instance_id: "local".into(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(create::files(
+                    Vec::new(),
+                    Some(personal_dir.to_string_lossy().into_owned()),
+                    vec!["notes.txt".into()],
+                    IndexMap::new(),
+                    None,
+                ))),
+                size: 8,
+                hash: "h-personal".into(),
+                create_time: 3000,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            };
+            let id_c = dao
+                .create_paste_data(&row_c, Some(paste_state::LOADED))
+                .unwrap();
+
+            (id_a, id_b, id_c)
+        };
+
+        let config_manager = ConfigManager::for_user_dir(&user_dir, AppConfig::default());
+        migrate_storage(&origin, &target, &config_manager).unwrap();
+
+        let target_db = Arc::new(
+            crosspaste_storage::Database::open(&target.join("data").join(DB_NAME)).unwrap(),
+        );
+        let target_provider = Arc::new(UserDataPathProvider::new(target.clone()));
+        let target_dao = SqlPasteDao::new(
+            crate::app_info_factory::create_app_info("local".into()),
+            target_db.clone(),
+            target_provider.clone(),
+        );
+
+        // Row A: collection-only managed image reference was rewritten and exists in target.
+        let migrated_a = target_dao
+            .get_no_delete_paste_data(collection_only_id)
+            .unwrap()
+            .unwrap();
+        let resolved_a = get_file_paths(
+            &migrated_a.paste_collection.paste_items[0],
+            &target_provider,
+        );
+        assert_eq!(
+            resolved_a,
+            vec![target.join("images/local/2026-01-01/2/pic.png")]
+        );
+        assert!(resolved_a[0].exists());
+
+        // Row B: appear item was rewritten AND readable + unknown collection entries survived.
+        let migrated_b = target_dao
+            .get_no_delete_paste_data(mixed_collection_id)
+            .unwrap()
+            .unwrap();
+        let resolved_b = get_file_paths(
+            migrated_b.paste_appear_item.as_ref().unwrap(),
+            &target_provider,
+        );
+        assert_eq!(
+            resolved_b,
+            vec![target.join("files/local/2026-01-01/1/doc.pdf")]
+        );
+        assert_eq!(migrated_b.paste_collection.paste_items.len(), 1);
+        let raw_b_col: String = target_db
+            .connection()
+            .query_row(
+                "SELECT pasteCollection FROM PasteDataEntity WHERE id = ?1",
+                [mixed_collection_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            raw_b_col.contains("FutureUnknownType"),
+            "undecodable collection item must remain verbatim"
+        );
+
+        // Row C: unmigrated personal folder stayed in `origin/personal` and was NOT rewritten.
+        assert!(personal_dir.join("notes.txt").exists());
+        let migrated_c = target_dao
+            .get_no_delete_paste_data(personal_id)
+            .unwrap()
+            .unwrap();
+        let resolved_c = get_file_paths(
+            migrated_c.paste_appear_item.as_ref().unwrap(),
+            &target_provider,
+        );
+        assert_eq!(resolved_c, vec![personal_dir.join("notes.txt")]);
     }
 }
