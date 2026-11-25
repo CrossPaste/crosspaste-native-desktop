@@ -403,6 +403,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         )
         let desiredPolicy: NSApplication.ActivationPolicy = showDock ? .regular : .accessory
         if app.activationPolicy() != desiredPolicy {
+            if desiredPolicy == .regular {
+                AppIconLoader.applyApplicationIcon(to: app)
+            }
             app.setActivationPolicy(desiredPolicy)
             if desiredPolicy == .regular {
                 app.activate(ignoringOtherApps: true)
