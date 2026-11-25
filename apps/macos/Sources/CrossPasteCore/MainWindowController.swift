@@ -171,6 +171,7 @@ public enum MainWindowTrigger: Equatable, Sendable {
 public final class MainWindowController: NSObject, NSWindowDelegate {
     private let localeStore: LocaleStore
     private let settingsStore: SettingsStore
+    private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
     private let notificationStore: NotificationStore
     public let router: MainWindowRouter
@@ -191,12 +192,14 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
+        shortcutsStore: ShortcutsStore? = nil,
         devicesStore: DevicesStore? = nil,
         notificationStore: NotificationStore? = nil,
         router: MainWindowRouter? = nil
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
+        self.shortcutsStore = shortcutsStore ?? ShortcutsStore()
         self.devicesStore = devicesStore ?? DevicesStore()
         self.notificationStore = notificationStore ?? NotificationStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
@@ -205,6 +208,14 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     public var isVisible: Bool {
         window?.isVisible ?? false
+    }
+
+    public var isKeyWindow: Bool {
+        window?.isKeyWindow ?? false
+    }
+
+    public var hasAttachedSheet: Bool {
+        window?.attachedSheet != nil
     }
 
     public func show(route: MainWindowRoute? = nil, trigger: MainWindowTrigger = .user) {
@@ -256,6 +267,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         isWindowVisible = false
         isWindowMiniaturized = false
         allowLocalPairingAcceptance = false
+        shortcutsStore.endEditing()
+        shortcutsStore.showGrantAccessibilityDialog = false
         devicesStore.setLocalPairingAcceptanceActive(false)
         devicesStore.setPairingQrActive(false)
         window.orderOut(nil)
@@ -299,6 +312,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         isWindowVisible = false
         isWindowMiniaturized = false
         allowLocalPairingAcceptance = false
+        shortcutsStore.endEditing()
+        shortcutsStore.showGrantAccessibilityDialog = false
         devicesStore.setLocalPairingAcceptanceActive(false)
         devicesStore.setPairingQrActive(false)
         rebuildRootView()
@@ -368,6 +383,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         MainWindowView(
             localeStore: localeStore,
             settingsStore: settingsStore,
+            shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
             notificationStore: notificationStore,
             router: router,

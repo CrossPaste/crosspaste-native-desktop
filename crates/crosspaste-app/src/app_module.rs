@@ -103,6 +103,7 @@ pub struct AppModule {
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
     config_manager: Arc<crate::config::ConfigManager>,
+    shortcut_keys_manager: Arc<crate::shortcut_keys::ShortcutKeysManager>,
     effective_storage_root: std::path::PathBuf,
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
@@ -149,6 +150,9 @@ impl AppModule {
             &bootstrap.user_dir,
             bootstrap.config.clone(),
         ));
+        let shortcut_keys_manager = Arc::new(
+            crate::shortcut_keys::ShortcutKeysManager::for_user_dir(&bootstrap.user_dir),
+        );
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
@@ -413,6 +417,7 @@ impl AppModule {
             paste_dao,
             paste_tag_dao,
             config_manager,
+            shortcut_keys_manager,
             effective_storage_root,
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
@@ -446,6 +451,10 @@ impl AppModule {
 
     pub fn config_manager(&self) -> &Arc<crate::config::ConfigManager> {
         &self.config_manager
+    }
+
+    pub fn shortcut_keys_manager(&self) -> &Arc<crate::shortcut_keys::ShortcutKeysManager> {
+        &self.shortcut_keys_manager
     }
 
     pub fn effective_storage_root(&self) -> &std::path::Path {

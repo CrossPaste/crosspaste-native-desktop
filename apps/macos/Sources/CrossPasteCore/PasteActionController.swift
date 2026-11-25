@@ -18,24 +18,64 @@ public struct SystemAccessibilityChecker: AccessibilityPermissionChecking {
 
 public protocol PasteKeystrokeDispatching: Sendable {
     func sendCommandV()
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags)
+}
+
+public extension PasteKeystrokeDispatching {
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
+        sendCommandV()
+    }
 }
 
 public struct SystemPasteKeystrokeDispatcher: PasteKeystrokeDispatching {
     public init() {}
 
     public func sendCommandV() {
+        sendPasteKeystroke(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+    }
+
+    public func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
         let source = CGEventSource(stateID: .combinedSessionState)
-        let keyCode = CGKeyCode(kVK_ANSI_V)
         guard
             let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
             let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
         else {
             return
         }
-        keyDown.flags = .maskCommand
-        keyUp.flags = .maskCommand
+        keyDown.flags = flags
+        keyUp.flags = flags
         keyDown.post(tap: .cgAnnotatedSessionEventTap)
         keyUp.post(tap: .cgAnnotatedSessionEventTap)
+    }
+}
+
+/// Waits until no hardware modifier keys (`⌃`, `⌥`, `⇧`, `⌘`) are held down, then waits a brief
+/// delivery settle window (50 ms), matching Kotlin `DesktopShortcutKeysListener.awaitKeysReleased`.
+/// Prevents held shortcut modifiers from merging into a simulated paste keystroke.
+public enum ShortcutKeyReleaseWaiter {
+    public static let trackedModifierFlags: CGEventFlags = [
+        .maskShift,
+        .maskControl,
+        .maskAlternate,
+        .maskCommand,
+    ]
+
+    public static func waitUntilModifiersReleased(
+        timeout: Duration = .milliseconds(500),
+        pollInterval: Duration = .milliseconds(15),
+        deliveryDelay: Duration = .milliseconds(50),
+        readFlags: @Sendable () -> CGEventFlags = {
+            CGEventSource.flagsState(.hidSystemState)
+        }
+    ) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while !readFlags().intersection(trackedModifierFlags).isEmpty && clock.now < deadline {
+            try? await Task.sleep(for: pollInterval)
+        }
+        if deliveryDelay > .zero {
+            try? await Task.sleep(for: deliveryDelay)
+        }
     }
 }
 

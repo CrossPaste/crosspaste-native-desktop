@@ -211,6 +211,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var activeBubblePasteId: Int64?
     private var latestCardCenterXById: [Int64: CGFloat] = [:]
 
+    /// Controls whether bare Escape dismisses the search window (default `true`; wired by
+    /// `AppDelegate` to reflect whether `hide_window` is bound to `Esc`).
+    public var isEscapeHideEnabled: () -> Bool = { true }
+
     public var isVisible: Bool {
         panel.isVisible
     }
@@ -313,6 +317,45 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         if let observer = systemThemeObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
         }
+    }
+
+    public var isKeyWindow: Bool {
+        panel.isKeyWindow
+    }
+
+    /// Closes an open type-filter popup while keeping the search window open (matching Kotlin
+    /// `DesktopShortKeysAction.hideWindow`: one Esc, one layer).
+    @discardableResult
+    public func dismissTypeMenuIfOpen() -> Bool {
+        guard panel.isVisible, store.isTypeMenuOpen else {
+            return false
+        }
+        dismissTypeFilterMenu(restoreZone: true)
+        return true
+    }
+
+    /// Closes an active overlay (bubble editor, inline title/tag edit, or detail sheet) while
+    /// keeping the search window open.
+    @discardableResult
+    public func dismissActiveOverlayIfOpen() -> Bool {
+        guard panel.isVisible else { return false }
+        if bubbleController.isVisible {
+            closeBubbleEditor(restoreSearchFocus: true)
+            return true
+        }
+        if store.editingCardTitlePasteId != nil {
+            store.editingCardTitlePasteId = nil
+            return true
+        }
+        if store.isEditingTag {
+            store.cancelTagEditing(restorePasteListFocus: true)
+            return true
+        }
+        if store.activeDetail != nil {
+            store.closeDetail()
+            return true
+        }
+        return false
     }
 
     public func togglePanel() {
@@ -699,8 +742,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                     self.store.closeDetail()
                     return nil
                 }
-                self.hidePanel(restoreFocus: true)
-                return nil
+                if self.isEscapeHideEnabled() {
+                    self.hidePanel(restoreFocus: true)
+                    return nil
+                }
+                return event
             }
 
             // 1) Panel-level global shortcuts (Ctrl+1..9, Ctrl+N/P, Cmd+Y, Cmd+Backspace).

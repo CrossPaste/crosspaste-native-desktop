@@ -424,6 +424,19 @@ public final class PastePanelWindowController: NSObject {
         }
     }
 
+    /// Reveals a floating button that was temporarily hidden over a fullscreen app instead of
+    /// toggling the persisted setting off unseen (matching Kotlin `revealPastePanelButton`).
+    @discardableResult
+    public func revealButtonIfSuppressed() -> Bool {
+        guard buttonEnabled, buttonSuppressedForFullscreen else {
+            return false
+        }
+        buttonSuppressedForFullscreen = false
+        buttonPanel.ensurePopUpMenuLevel()
+        buttonPanel.orderFrontRegardless()
+        return true
+    }
+
     public func togglePanel() {
         if panelRequestedOpen {
             hidePanel()

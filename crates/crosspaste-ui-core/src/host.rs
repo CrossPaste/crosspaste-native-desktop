@@ -5,8 +5,9 @@ use std::time::Duration;
 use crosspaste_app::paste::plugin::type_plugin::PasteWriteScope;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
 use crosspaste_core::paste::search_content::create_search_content;
-use crosspaste_core::paste::{PasteType, reader};
+use crosspaste_core::paste::{PasteItem, PasteType, reader};
 use crosspaste_core::time::now_epoch_millis;
+use crosspaste_storage::paste::PasteSearch;
 use crosspaste_storage::paste::files::clear_paste_data;
 use crosspaste_storage::sync::sync_state;
 use crosspaste_storage::task::{PasteTaskExtraInfo, SqlTaskDao, task_status};
@@ -35,6 +36,10 @@ use crate::rich_text::RichTextDocument;
 use crate::settings::{
     SettingsListener, SettingsPatch, SettingsService, SettingsSnapshot, SettingsSubscriptionHandle,
 };
+use crate::shortcuts::{
+    ShortcutAction, ShortcutKeyViewModel, ShortcutPasteKind, ShortcutUpdateResult,
+    ShortcutsListener, ShortcutsService, ShortcutsSnapshot, ShortcutsSubscriptionHandle,
+};
 
 /// Long-lived in-process GUI application host.
 ///
@@ -50,8 +55,13 @@ pub struct AppHost {
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
     settings: Arc<SettingsService>,
+    shortcuts: Arc<ShortcutsService>,
     devices: Arc<DevicesService>,
     history: Mutex<Option<Arc<HistoryService>>>,
+    /// Tracks `(paste_id, latest_db_create_time_at_selection)` when the user explicitly writes a
+    /// paste to the clipboard, so `paste_plain_text` / `paste_primary_type` follow the active
+    /// clipboard item while automatically deferring to any newly captured paste.
+    current_paste_selection: Mutex<Option<(i64, i64)>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     service_host: RwLock<Option<ServiceHost>>,
 }
@@ -93,6 +103,10 @@ impl AppHost {
             app.effective_storage_root().to_path_buf(),
             env!("CARGO_PKG_VERSION"),
             apply_launch_at_login,
+            runtime.clone(),
+        ));
+        let shortcuts = Arc::new(ShortcutsService::new(
+            app.shortcut_keys_manager().clone(),
             runtime.clone(),
         ));
         let devices = DevicesService::new(
@@ -150,8 +164,10 @@ impl AppHost {
             localization,
             notifications,
             settings,
+            shortcuts,
             devices,
             history: Mutex::new(Some(history)),
+            current_paste_selection: Mutex::new(None),
             pending_cut_tasks,
             service_host: RwLock::new(Some(service_host)),
         })
@@ -200,6 +216,46 @@ impl AppHost {
             return Err(UiError::HostStopped);
         }
         Ok(self.settings.subscribe(listener))
+    }
+
+    // MARK: - Global Shortcuts
+
+    /// Returns the platform key catalog (81 keys with persisted `VC_*` codes, native `raw_code`,
+    /// keycap labels, and modifier flags).
+    pub fn shortcut_key_catalog(&self) -> Vec<ShortcutKeyViewModel> {
+        self.shortcuts.key_catalog()
+    }
+
+    /// Returns the current revisioned global shortcuts snapshot.
+    pub fn current_shortcuts(&self) -> Result<ShortcutsSnapshot, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.shortcuts.current_snapshot())
+    }
+
+    /// Updates and persists a single shortcut binding to `shortcut-keys.properties`, validating
+    /// against the reserved system paste shortcut and duplicate assignments.
+    pub fn update_shortcut(
+        &self,
+        action: ShortcutAction,
+        key_codes: Vec<i32>,
+    ) -> Result<ShortcutUpdateResult, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.shortcuts.update(action, &key_codes)
+    }
+
+    /// Subscribes to live, watch-coalesced global shortcut snapshots.
+    pub fn subscribe_shortcuts(
+        &self,
+        listener: Arc<dyn ShortcutsListener>,
+    ) -> Result<ShortcutsSubscriptionHandle, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        Ok(self.shortcuts.subscribe(listener))
     }
 
     // MARK: - Notifications
@@ -553,12 +609,146 @@ impl AppHost {
         if update_create_time {
             paste_dao.update_create_time(paste_id)?;
         }
+        self.record_current_paste_selection(&paste_dao, paste_id);
 
         Ok(PasteWriteOutcome {
             paste_id,
             written_to_clipboard: true,
             ready_to_paste: true,
         })
+    }
+
+    /// Prepares a global paste shortcut (`paste_plain_text`, `paste_primary_type`,
+    /// `paste_local_last`, `paste_remote_last`) matching Kotlin `DesktopShortKeysAction`:
+    /// resolves the target paste, writes it to the system clipboard with `local_only = true`,
+    /// updates its `create_time`, and returns `Ok(Some(outcome))` so the native shell can wait
+    /// for shortcut modifiers to release and simulate the configured paste keystroke.
+    ///
+    /// Returns `Ok(None)` when there is no matching paste (or no plain-text representation for
+    /// `PlainText`).
+    pub fn prepare_shortcut_paste(
+        &self,
+        kind: ShortcutPasteKind,
+    ) -> Result<Option<PasteWriteOutcome>, UiError> {
+        let (paste_dao, pasteboard, runtime) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+            (
+                app.paste_dao().clone(),
+                app.pasteboard_service().cloned(),
+                runtime,
+            )
+        };
+
+        let target = match kind {
+            ShortcutPasteKind::PlainText | ShortcutPasteKind::PrimaryType => {
+                self.resolve_current_paste(&paste_dao)?
+            }
+            ShortcutPasteKind::LocalLast => paste_dao
+                .search_paste_data(&PasteSearch {
+                    local: Some(true),
+                    ..PasteSearch::new(Vec::new(), 1)
+                })?
+                .into_iter()
+                .next(),
+            ShortcutPasteKind::RemoteLast => paste_dao
+                .search_paste_data(&PasteSearch {
+                    local: Some(false),
+                    ..PasteSearch::new(Vec::new(), 1)
+                })?
+                .into_iter()
+                .next(),
+        };
+
+        let Some(paste) = target else {
+            return Ok(None);
+        };
+        let pasteboard = pasteboard.ok_or(UiError::PasteboardUnavailable)?;
+
+        let written = match kind {
+            ShortcutPasteKind::PlainText => {
+                let plain_item = paste
+                    .appear_items()
+                    .find(|item| matches!(item, PasteItem::Text(_)))
+                    .or_else(|| {
+                        paste
+                            .appear_items()
+                            .find(|item| matches!(item, PasteItem::Url(_) | PasteItem::Color(_)))
+                    });
+                let Some(item) = plain_item else {
+                    return Ok(None);
+                };
+                runtime.block_on(pasteboard.try_write_pasteboard_item(item, true))
+            }
+            ShortcutPasteKind::PrimaryType => runtime.block_on(pasteboard.try_write_pasteboard(
+                &paste,
+                true,
+                Some(PasteWriteScope::PrimaryCategory),
+            )),
+            ShortcutPasteKind::LocalLast | ShortcutPasteKind::RemoteLast => {
+                runtime.block_on(pasteboard.try_write_pasteboard(&paste, true, None))
+            }
+        };
+
+        if !written {
+            return Err(UiError::ClipboardWriteFailed(format!(
+                "paste {} could not be written to the system clipboard",
+                paste.id
+            )));
+        }
+
+        paste_dao.update_create_time(paste.id)?;
+        self.record_current_paste_selection(&paste_dao, paste.id);
+
+        Ok(Some(PasteWriteOutcome {
+            paste_id: paste.id,
+            written_to_clipboard: true,
+            ready_to_paste: true,
+        }))
+    }
+
+    fn record_current_paste_selection(
+        &self,
+        paste_dao: &crosspaste_storage::paste::SqlPasteDao,
+        paste_id: i64,
+    ) {
+        let latest_create_time = paste_dao
+            .get_latest_loaded_paste_data()
+            .ok()
+            .flatten()
+            .map_or(0, |p| p.create_time);
+        *self
+            .current_paste_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((paste_id, latest_create_time));
+    }
+
+    fn resolve_current_paste(
+        &self,
+        paste_dao: &crosspaste_storage::paste::SqlPasteDao,
+    ) -> Result<Option<crosspaste_core::paste::PasteData>, UiError> {
+        let latest = paste_dao.get_latest_loaded_paste_data()?;
+        let selected = *self
+            .current_paste_selection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((selected_id, seen_latest_create_time)) = selected {
+            let newer_arrived = latest
+                .as_ref()
+                .is_some_and(|p| p.id != selected_id && p.create_time > seen_latest_create_time);
+            if !newer_arrived
+                && let Some(paste) = paste_dao.get_no_delete_paste_data(selected_id)?
+            {
+                return Ok(Some(paste));
+            }
+        }
+        Ok(latest)
     }
 
     /// Prepares the selected paste for immediate pasting from the history panel: writes it to the
@@ -1777,5 +1967,75 @@ mod tests {
         assert_eq!(closed.acceptance_open_until, 0);
 
         host.shutdown();
+    }
+
+    #[test]
+    fn app_host_persists_shortcuts_validates_conflicts_and_handles_empty_paste_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        assert_eq!(host.shortcut_key_catalog().len(), 81);
+        let initial = host.current_shortcuts().unwrap();
+        assert_eq!(initial.revision, 1);
+        assert_eq!(initial.bindings.len(), 11);
+
+        // Update ToggleEncrypt and confirm it persists across host restarts.
+        let result = host
+            .update_shortcut(
+                ShortcutAction::ToggleEncrypt,
+                vec![
+                    crosspaste_app::shortcut_keys::VC_SHIFT,
+                    crosspaste_app::shortcut_keys::VC_META,
+                    crosspaste_app::shortcut_keys::VC_E,
+                ],
+            )
+            .unwrap();
+        assert!(matches!(result, ShortcutUpdateResult::Updated { .. }));
+
+        // No pastes exist yet: all shortcut paste kinds return Ok(None) cleanly.
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::PlainText)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::PrimaryType)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::LocalLast)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            host.prepare_shortcut_paste(ShortcutPasteKind::RemoteLast)
+                .unwrap(),
+            None
+        );
+
+        host.shutdown();
+
+        // Reload in the same user_dir and verify `shortcut-keys.properties` persisted the change.
+        let reloaded = start_test_host(dir.path(), 0);
+        let snap = reloaded.current_shortcuts().unwrap();
+        let toggle_encrypt = snap
+            .bindings
+            .iter()
+            .find(|b| b.action == ShortcutAction::ToggleEncrypt)
+            .unwrap();
+        assert_eq!(
+            toggle_encrypt
+                .keys
+                .iter()
+                .map(|k| k.code)
+                .collect::<Vec<_>>(),
+            vec![
+                crosspaste_app::shortcut_keys::VC_SHIFT,
+                crosspaste_app::shortcut_keys::VC_META,
+                crosspaste_app::shortcut_keys::VC_E,
+            ]
+        );
+        reloaded.shutdown();
     }
 }

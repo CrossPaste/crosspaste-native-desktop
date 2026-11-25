@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CrossPasteFFI
 import Foundation
 
@@ -103,13 +104,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let lifecycle: AppLifecycleController
     private let localeStore: LocaleStore
     private let settingsStore: SettingsStore
+    private let shortcutsStore: ShortcutsStore
     private let devicesStore: DevicesStore
     private let notificationStore: NotificationStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
     private let pastePanelController: PastePanelWindowController
+    private let pasteKeystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher()
+    private let shortcutPasteQueue = DispatchQueue(
+        label: "com.crosspaste.macos.shortcut-paste",
+        qos: .userInitiated
+    )
+    private var isShortcutPasteInFlight = false
     private var hotKeyManager: GlobalHotKeyManager?
+    private var localHideWindowMonitor: Any?
+    private var globalHideWindowMonitor: Any?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var trayMenuItemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
@@ -120,6 +130,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.lifecycle = AppLifecycleController()
         self.localeStore = LocaleStore()
         self.settingsStore = SettingsStore()
+        self.shortcutsStore = ShortcutsStore()
         self.devicesStore = DevicesStore()
         self.notificationStore = NotificationStore()
         self.store = HistoryStore(localeStore: localeStore)
@@ -131,6 +142,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.mainWindowController = MainWindowController(
             localeStore: localeStore,
             settingsStore: settingsStore,
+            shortcutsStore: shortcutsStore,
             devicesStore: devicesStore,
             notificationStore: notificationStore
         )
@@ -195,6 +207,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.pastePanelController.onQuitApplication = {
             NSApp.terminate(nil)
         }
+        self.shortcutsStore.onShortcutsChanged = { [weak self] next in
+            guard let self else { return }
+            self.hotKeyManager?.apply(snapshot: next, catalog: self.shortcutsStore.keyCatalog)
+        }
+        self.shortcutsStore.onEditingModeChanged = { [weak self] isEditing in
+            self?.hotKeyManager?.setSuspended(isEditing)
+        }
+        self.panelController.isEscapeHideEnabled = { [weak self] in
+            guard let self else { return true }
+            let hideKeys = self.shortcutsStore.keys(for: .hideWindow)
+            return hideKeys.count == 1 && hideKeys[0].code == MacShortcutKeyMapper.vcEscape
+        }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
@@ -209,12 +233,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
-        hotKeyManager?.unregister()
+        removeHideWindowMonitors()
+        hotKeyManager?.unregisterAll()
         pastePanelController.shutdown()
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
         devicesStore.detach()
+        shortcutsStore.detach()
         settingsStore.detach()
         localeStore.detach()
         lifecycle.shutdownSynchronously()
@@ -226,9 +252,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             if let host = lifecycle.activeHost {
                 localeStore.attach(host: host)
                 settingsStore.attach(host: host)
+                shortcutsStore.attach(host: host)
                 notificationStore.attach(host: host)
                 devicesStore.attach(host: host)
             }
+            hotKeyManager?.apply(
+                snapshot: shortcutsStore.snapshot,
+                catalog: shortcutsStore.keyCatalog
+            )
             let currentSettings = settingsStore.snapshot
             store.updateThemeMode(currentSettings.themeMode)
             panelController.updateThemeMode(currentSettings.themeMode)
@@ -404,15 +435,223 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func setupHotKey() {
-        let manager = GlobalHotKeyManager { [weak self] in
+        let manager = GlobalHotKeyManager { [weak self] action in
             Task { @MainActor [weak self] in
-                self?.panelController.togglePanel()
+                self?.handleGlobalShortcutAction(action)
             }
         }
-        if !manager.register() {
-            fputs("CrossPaste: failed to register global hotkey \(GlobalHotKeyManager.defaultDisplayString)\n", stderr)
-        }
+        manager.apply(snapshot: shortcutsStore.snapshot, catalog: shortcutsStore.keyCatalog)
         self.hotKeyManager = manager
+        installHideWindowMonitors()
+    }
+
+    private func installHideWindowMonitors() {
+        removeHideWindowMonitors()
+
+        localHideWindowMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            guard self.shortcutsStore.activeEditingAction == nil,
+                  let hideBinding = self.shortcutsStore.binding(for: .hideWindow),
+                  MacShortcutKeyMapper.matchesEvent(
+                    binding: hideBinding,
+                    keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags,
+                    catalog: self.shortcutsStore.keyCatalog
+                  )
+            else {
+                return event
+            }
+
+            // Let FloatingPanelController own bare Escape when the Search Window is key so inline
+            // editing, IME composition, bubble editor, type menu, and detail sheets dismiss cleanly.
+            let isBareEscape = hideBinding.keys.count == 1
+                && hideBinding.keys[0].code == MacShortcutKeyMapper.vcEscape
+            if self.panelController.isVisible && self.panelController.isKeyWindow && isBareEscape {
+                return event
+            }
+
+            // Do not dismiss Main Window while an OS sheet/modal overlay or IME composition is active.
+            if self.mainWindowController.isKeyWindow {
+                if self.mainWindowController.hasAttachedSheet
+                    || self.devicesStore.activeDialog != nil
+                    || self.devicesStore.snapshot.unverifiedDevice != nil
+                    || self.shortcutsStore.showGrantAccessibilityDialog
+                {
+                    return event
+                }
+                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView,
+                   textView.hasMarkedText()
+                {
+                    return event
+                }
+            }
+
+            if self.panelController.isVisible
+                || self.mainWindowController.isVisible
+                || self.pastePanelController.isPanelVisible
+            {
+                self.handleGlobalShortcutAction(.hideWindow)
+                return nil
+            }
+            return event
+        }
+
+        // Passive global observer (never swallows events in other apps): allows `hide_window` to
+        // close non-activating CrossPaste windows (Quick Paste Panel / Search / Main) even when
+        // another application holds focus.
+        globalHideWindowMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let keyCode = event.keyCode
+            let modifiers = event.modifierFlags
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.shortcutsStore.activeEditingAction == nil,
+                      self.panelController.isVisible
+                        || self.mainWindowController.isVisible
+                        || self.pastePanelController.isPanelVisible,
+                      let hideBinding = self.shortcutsStore.binding(for: .hideWindow),
+                      MacShortcutKeyMapper.matchesEvent(
+                        binding: hideBinding,
+                        keyCode: keyCode,
+                        modifierFlags: modifiers,
+                        catalog: self.shortcutsStore.keyCatalog
+                      )
+                else {
+                    return
+                }
+                self.handleGlobalShortcutAction(.hideWindow)
+            }
+        }
+    }
+
+    private func removeHideWindowMonitors() {
+        if let localHideWindowMonitor {
+            NSEvent.removeMonitor(localHideWindowMonitor)
+            self.localHideWindowMonitor = nil
+        }
+        if let globalHideWindowMonitor {
+            NSEvent.removeMonitor(globalHideWindowMonitor)
+            self.globalHideWindowMonitor = nil
+        }
+    }
+
+    /// Executes any of the 10 user-configurable global shortcut actions, mirroring Kotlin
+    /// `DesktopShortKeysAction.kt` 1:1.
+    private func handleGlobalShortcutAction(_ action: ShortcutAction) {
+        switch action {
+        case .paste:
+            break
+
+        case .showMain:
+            panelController.hidePanel(restoreFocus: false)
+            mainWindowController.show()
+
+        case .showSearch:
+            panelController.togglePanel()
+
+        case .showPastePanel:
+            if pastePanelController.revealButtonIfSuppressed() {
+                return
+            }
+            settingsStore.update(
+                SettingsPatch(showPastePanelButton: !settingsStore.snapshot.showPastePanelButton)
+            )
+
+        case .hideWindow:
+            if panelController.dismissTypeMenuIfOpen() {
+                return
+            }
+            if panelController.dismissActiveOverlayIfOpen() {
+                return
+            }
+            if mainWindowController.isVisible && !mainWindowController.hasAttachedSheet {
+                mainWindowController.hide()
+            }
+            if panelController.isVisible {
+                panelController.hidePanel(restoreFocus: true)
+            }
+            if pastePanelController.isPanelVisible {
+                pastePanelController.hidePanel()
+            }
+
+        case .togglePasteboardMonitoring:
+            settingsStore.update(
+                SettingsPatch(
+                    enablePasteboardListening: !settingsStore.snapshot.enablePasteboardListening
+                )
+            )
+
+        case .toggleEncrypt:
+            settingsStore.update(
+                SettingsPatch(enableEncryptSync: !settingsStore.snapshot.enableEncryptSync)
+            )
+
+        case .pastePlainText:
+            performGlobalShortcutPaste(kind: .plainText)
+
+        case .pastePrimaryType:
+            performGlobalShortcutPaste(kind: .primaryType)
+
+        case .pasteLocalLast:
+            performGlobalShortcutPaste(kind: .localLast)
+
+        case .pasteRemoteLast:
+            performGlobalShortcutPaste(kind: .remoteLast)
+        }
+    }
+
+    private func performGlobalShortcutPaste(kind: ShortcutPasteKind) {
+        guard !isShortcutPasteInFlight, let host = lifecycle.activeHost else {
+            return
+        }
+        isShortcutPasteInFlight = true
+        let pasteKeys = shortcutsStore.keys(for: .paste)
+        let pasteSpec = MacShortcutKeyMapper.cgEventSpec(for: pasteKeys)
+            ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        let dispatcher = pasteKeystrokeDispatcher
+
+        shortcutPasteQueue.async { [weak self] in
+            do {
+                let outcome = try host.prepareShortcutPaste(kind: kind)
+                guard let outcome, outcome.writtenToClipboard else {
+                    Task { @MainActor [weak self] in
+                        self?.isShortcutPasteInFlight = false
+                    }
+                    return
+                }
+
+                let isTrusted = AXIsProcessTrusted()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.isShortcutPasteInFlight = false }
+                    guard outcome.readyToPaste, isTrusted else {
+                        let shortcut = self.shortcutsStore.pasteShortcutDisplayString
+                        self.notificationStore.pushLocal(
+                            title: self.localeStore.t(
+                                "paste_manually_required",
+                                ["shortcut": shortcut]
+                            ),
+                            messageType: .info
+                        )
+                        return
+                    }
+
+                    // Wait for the user's held shortcut modifiers to release before injecting
+                    // the paste keystroke (matching Kotlin `awaitShortcutReleased`).
+                    await ShortcutKeyReleaseWaiter.waitUntilModifiersReleased()
+                    self.hotKeyManager?.suppressTemporarily(for: 0.25)
+                    dispatcher.sendPasteKeystroke(keyCode: pasteSpec.keyCode, flags: pasteSpec.flags)
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isShortcutPasteInFlight = false
+                    self.notificationStore.pushLocal(
+                        title: self.localeStore.t("copy_failed"),
+                        messageType: .error
+                    )
+                }
+            }
+        }
     }
 
     private func setupSignalHandlers() {

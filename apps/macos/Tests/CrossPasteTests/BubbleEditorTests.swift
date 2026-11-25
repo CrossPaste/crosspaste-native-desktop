@@ -688,4 +688,13 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
     func updatePasteTitle(pasteId: Int64, title: String) throws {}
     func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
     func updateTagColor(tagId: Int64, color: Int64) throws {}
+    func shortcutKeyCatalog() -> [ShortcutKeyViewModel] { CrossPasteFFI.shortcutKeyCatalog() }
+    func currentShortcuts() throws -> ShortcutsSnapshot { CrossPasteFFI.defaultShortcutsSnapshot() }
+    func updateShortcut(action: ShortcutAction, keyCodes: [Int32]) throws -> ShortcutUpdateResult {
+        .updated(snapshot: CrossPasteFFI.defaultShortcutsSnapshot())
+    }
+    func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? { nil }
 }
