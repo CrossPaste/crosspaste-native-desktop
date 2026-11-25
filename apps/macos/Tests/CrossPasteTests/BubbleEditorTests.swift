@@ -1,5 +1,5 @@
 import AppKit
-import CrossPasteCore
+@testable import CrossPasteCore
 import CrossPasteFFI
 import XCTest
 
@@ -278,4 +278,282 @@ final class BubbleEditorTests: XCTestCase {
         XCTAssertFalse(controller.isVisible)
         XCTAssertEqual(closedRestoreFocus, true)
     }
+
+    // MARK: - Regression Tests for P1 Fixes
+
+    func testMonacoFontPreservesBoldAndItalicAcrossRoundTrip() throws {
+        let monaco = try XCTUnwrap(NSFont(name: "Monaco", size: 15))
+        let html = "<p><b>One</b><i>Two</i><b><i>Three</i></b></p>"
+        let doc = CrossPasteFFI.parseHtmlToRichText(html: html)
+        let defaultColor = NSColor(argb: 0xFF11_1111)
+
+        let attributed = RichTextAttributedAdapter.toAttributedString(
+            document: doc,
+            baseFont: monaco,
+            defaultTextColor: defaultColor
+        )
+        let roundTripped = RichTextAttributedAdapter.fromAttributedString(
+            attributed,
+            defaultTextColor: defaultColor
+        )
+        XCTAssertEqual(roundTripped, doc)
+        XCTAssertEqual(CrossPasteFFI.richTextToHtml(document: roundTripped), html)
+    }
+
+    @MainActor
+    func testMultiParagraphAllBoldSelectionReportsBoldActiveAndUnboldsInSingleToggle() {
+        let baseFont = NSFont.systemFont(ofSize: 15)
+        let defaultColor = NSColor(argb: 0xFF00_0000)
+        let doc = CrossPasteFFI.parseHtmlToRichText(html: "<p><b>One</b></p><p><b>Two</b></p>")
+
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 200))
+        textView.isRichText = true
+        textView.textStorage?.setAttributedString(
+            RichTextAttributedAdapter.toAttributedString(
+                document: doc,
+                baseFont: baseFont,
+                defaultTextColor: defaultColor
+            )
+        )
+
+        // Select all ("One\nTwo", 7 UTF-16 units) across the default-attributed paragraph separator.
+        textView.setSelectedRange(NSRange(location: 0, length: 7))
+        let state = RichTextAttributedAdapter.activeFormattingState(for: textView)
+        XCTAssertTrue(state.bold)
+
+        // One Cmd+B toggle must clear bold on both paragraphs.
+        XCTAssertTrue(RichTextAttributedAdapter.toggleFormatting(.bold, in: textView, baseFont: baseFont))
+        let updated = RichTextAttributedAdapter.fromAttributedString(
+            textView.textStorage!,
+            defaultTextColor: defaultColor
+        )
+        XCTAssertEqual(CrossPasteFFI.richTextToHtml(document: updated), "<p>One</p><p>Two</p>")
+
+        // Selecting only the newline separator falls back to typingAttributes.
+        textView.setSelectedRange(NSRange(location: 3, length: 1))
+        textView.typingAttributes = [
+            .font: RichTextAttributedAdapter.fontWithTraits(baseFont: baseFont, bold: true, italic: false),
+        ]
+        XCTAssertTrue(RichTextAttributedAdapter.activeFormattingState(for: textView).bold)
+    }
+
+    func testEditHistoryClearRedoPreventsAbandonedBranchFromReturning() {
+        var history = EditHistoryStack(initial: "base")
+        history.push("base old")
+        XCTAssertEqual(history.undo(), "base")
+        XCTAssertTrue(history.canRedo)
+
+        // Simulating a new keystroke before the 300ms debounce commits clears the redo branch.
+        history.clearRedo()
+        XCTAssertFalse(history.canRedo)
+        XCTAssertNil(history.redo())
+    }
+
+    @MainActor
+    func testStaleSaveCompletionDoesNotCloseNewlyOpenedBubbleSession() async {
+        let localeStore = LocaleStore()
+        let controller = BubbleWindowController(localeStore: localeStore)
+        let searchPanel = CrossPastePanel(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 332))
+
+        let saveStarted = DispatchSemaphore(value: 0)
+        let allowSaveFinish = DispatchSemaphore(value: 0)
+        let host = StaleSaveProbeHost(
+            onSaveText: { pasteId in
+                if pasteId == 1 {
+                    saveStarted.signal()
+                    allowSaveFinish.wait()
+                }
+                return .updated
+            }
+        )
+
+        var editOutcomes: [Bool] = []
+        controller.onEditOutcome = { editOutcomes.append($0) }
+
+        controller.show(
+            pasteId: 1,
+            itemCenterX: 300,
+            searchPanel: searchPanel,
+            host: host,
+            themeMode: .light,
+            fontFamily: nil
+        )
+
+        // Kick off save for session A (pasteId = 1), which blocks on `allowSaveFinish`.
+        var sessionACompletionCalled = false
+        controller.saveText(pasteId: 1, text: "edited A", originalHash: "hash-1") { _ in
+            sessionACompletionCalled = true
+            controller.hide(restoreSearchFocus: true)
+        }
+        XCTAssertEqual(saveStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Close A and open session B (pasteId = 2) before A's save returns.
+        controller.hide(restoreSearchFocus: false)
+        controller.show(
+            pasteId: 2,
+            itemCenterX: 500,
+            searchPanel: searchPanel,
+            host: host,
+            themeMode: .light,
+            fontFamily: nil
+        )
+        // Wait for session B to finish loading.
+        for _ in 0..<40 where controller.state.session?.pasteId != 2 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.state.session?.pasteId, 2)
+
+        // Release A's stale save and give the MainActor time to drain callbacks.
+        allowSaveFinish.signal()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(sessionACompletionCalled)
+        XCTAssertTrue(editOutcomes.isEmpty)
+        XCTAssertTrue(controller.isVisible)
+        XCTAssertEqual(controller.state.session?.pasteId, 2)
+
+        controller.hide(restoreSearchFocus: false)
+    }
+}
+
+private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
+    let onSaveText: @Sendable (Int64) -> PasteEditOutcome
+
+    init(onSaveText: @escaping @Sendable (Int64) -> PasteEditOutcome) {
+        self.onSaveText = onSaveText
+    }
+
+    func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
+        PasteEditSession(
+            pasteId: pasteId,
+            kind: .text,
+            originalContentHash: "hash-\(pasteId)",
+            text: "text-\(pasteId)",
+            richDocument: nil,
+            htmlBackgroundArgb: nil
+        )
+    }
+
+    func updatePasteTextContent(
+        pasteId: Int64,
+        text: String,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome {
+        onSaveText(pasteId)
+    }
+
+    func updatePasteRichTextContent(
+        pasteId: Int64,
+        document: RichTextDocument,
+        originalContentHash: String
+    ) throws -> PasteEditOutcome {
+        .updated
+    }
+
+    func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func appInstanceId() -> String { "probe" }
+    func appVersion() -> String { "3.0.0" }
+    func blockNearbyDevice(appInstanceId: String) throws {}
+    func cancelCut(pasteId: Int64) throws {}
+    func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        PasteTagViewModel(id: 1, name: name, color: color, sortOrder: 1)
+    }
+    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(
+            locale: "en",
+            legacyCode: "en",
+            displayName: "English",
+            layoutDirection: .leftToRight,
+            revision: 1
+        )
+    }
+    func currentSettings() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func cutPaste(pasteId: Int64, undoDelayMs: Int64) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func deletePaste(pasteId: Int64) throws {}
+    func deleteTag(tagId: Int64) throws {}
+    func distinctPasteSources() throws -> [String] { [] }
+    func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] { [] }
+    func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        throw CrossPasteError.PasteNotFound(pasteId: pasteId)
+    }
+    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+    func ignoreVerifyDevice(appInstanceId: String) throws {}
+    func isRunning() -> Bool { true }
+    func listConnectedDevices() throws -> [ConnectedDeviceViewModel] { [] }
+    func listTags() throws -> [PasteTagViewModel] { [] }
+    func pairNearbyDevice(appInstanceId: String) throws {}
+    func pairingQrStart() throws {}
+    func pairingQrStop() throws {}
+    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
+    func pairingV3CloseAcceptanceWindow() throws {}
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+    func pairingV3OpenAcceptanceWindow() throws {}
+    func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func pairingV3Reject(sessionId: String) throws -> Bool { false }
+    func pairingV3RenewAcceptanceWindow() throws {}
+    func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func queryHistoryPage(query: HistoryQuery) throws -> HistorySnapshot {
+        HistorySnapshot(revision: 1, queryGeneration: query.generation, items: [], nextCursor: nil, hasMore: false)
+    }
+    func refreshAllDevices() throws {}
+    func refreshDevice(appInstanceId: String) throws {}
+    func refreshNearbyDevices() throws {}
+    func removeDevice(appInstanceId: String) throws {}
+    func renameTag(tagId: Int64, name: String) throws {}
+    func reorderTags(orderedIds: [Int64]) throws {}
+    func resolveSourceIconPath(source: String) throws -> String? { nil }
+    func searchWindowHeight() -> UInt32 { 332 }
+    func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
+    func setLocale(locale: String) throws -> LocaleSnapshot { currentLocale() }
+    func shutdown() {}
+    func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func supportedLocales() -> [LocaleInfo] { [] }
+    func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
+    func syncStatus() -> SyncStatus { .running(port: 12345) }
+    func toVerifyDevice(appInstanceId: String) throws {}
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [] }
+    func translate(key: String, args: [TextArg]) -> String { key }
+    func unblockDevice(appInstanceId: String) throws -> Bool { false }
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
+    func updatePasteTitle(pasteId: Int64, title: String) throws {}
+    func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func updateTagColor(tagId: Int64, color: Int64) throws {}
 }

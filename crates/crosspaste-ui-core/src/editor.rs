@@ -18,7 +18,9 @@ use crosspaste_storage::paste::SqlPasteDao;
 
 use crate::error::UiError;
 use crate::model::PasteKind;
-use crate::rich_text::{RichTextDocument, parse_html_to_rich_text, rich_text_to_html};
+use crate::rich_text::{
+    RichTextDocument, parse_html_to_rich_text, rich_text_to_html, rich_text_to_plain_text,
+};
 
 /// Outcome of a guarded paste content edit, matching Kotlin `PasteContentEditor.EditOutcome`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,7 @@ pub fn update_paste_text_content(
         &paste,
         main_item,
         new_main,
+        None,
         original_content_hash,
     )
 }
@@ -149,6 +152,7 @@ pub fn update_paste_rich_text_content(
     };
 
     let new_html = rich_text_to_html(document);
+    let plain_text_companion = rich_text_to_plain_text(document);
     let new_main = PasteItem::Html(create::html(
         html_item.identifiers.clone(),
         new_html,
@@ -159,6 +163,7 @@ pub fn update_paste_rich_text_content(
         &paste,
         main_item,
         new_main,
+        Some(plain_text_companion),
         original_content_hash,
     )
 }
@@ -168,10 +173,11 @@ fn apply_edit(
     paste: &PasteData,
     main_item: &PasteItem,
     new_main: PasteItem,
+    derived_text_override: Option<String>,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, UiError> {
     let old_companions = &paste.paste_collection.paste_items;
-    let derived_text = reader::get_text(&new_main);
+    let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
 
     let new_companions: Vec<PasteItem> = old_companions
         .iter()
@@ -449,6 +455,44 @@ mod tests {
             panic!("expected HtmlPasteItem");
         };
         assert_eq!(h.html, original_html);
+    }
+
+    #[test]
+    fn html_edit_preserves_blank_lines_and_literal_backslash_n_in_plain_text_companion() {
+        let f = fixture();
+        let paste = insert_paste(
+            &f.dao,
+            PasteItem::Html(create::html(
+                vec!["text/html".into()],
+                "<p>old</p>".into(),
+                None,
+            )),
+            vec![PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "old".into(),
+                None,
+            ))],
+            PasteType::HTML,
+        );
+
+        let edited = RichTextDocument {
+            paragraphs: vec![
+                RichTextParagraph::new(vec![RichTextRun::plain(r#"First printf("hi\n")"#)]),
+                RichTextParagraph::default(),
+                RichTextParagraph::new(vec![RichTextRun::plain("Second")]),
+            ],
+        };
+        let outcome =
+            update_paste_rich_text_content(&f.dao, paste.id, &edited, &paste.hash).unwrap();
+        assert_eq!(outcome, PasteEditOutcome::Updated);
+
+        let stored = f.dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        let companions = &stored.paste_collection.paste_items;
+        assert_eq!(companions.len(), 1);
+        match &companions[0] {
+            PasteItem::Text(t) => assert_eq!(t.text, "First printf(\"hi\\n\")\n\nSecond"),
+            other => panic!("expected TextPasteItem companion, got {other:?}"),
+        }
     }
 
     #[test]

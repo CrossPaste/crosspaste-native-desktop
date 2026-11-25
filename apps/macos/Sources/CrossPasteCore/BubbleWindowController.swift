@@ -65,7 +65,11 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
     private var hostingView: NSHostingView<BubbleEditorRootView>?
     private weak var searchPanel: NSPanel?
     private var activeHost: AppHostProtocol?
-    private let ioQueue = DispatchQueue(label: "com.crosspaste.macos.bubble-editor", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(
+        label: "com.crosspaste.macos.bubble-editor",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
     private var loadGeneration: UInt64 = 0
     private var attentionTask: Task<Void, Never>?
     private var gracePeriodTask: Task<Void, Never>?
@@ -273,7 +277,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
         hostingView = hosting
     }
 
-    private func saveText(
+    func saveText(
         pasteId: Int64,
         text: String,
         originalHash: String,
@@ -284,6 +288,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
             completion(false)
             return
         }
+        let generation = loadGeneration
         state.isSaving = true
         ioQueue.async { [weak self] in
             let saved: Bool
@@ -298,14 +303,17 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
                 saved = false
             }
             Task { @MainActor [weak self] in
-                self?.state.isSaving = false
-                self?.onEditOutcome?(saved)
+                guard let self, self.loadGeneration == generation, self.panel.isVisible else {
+                    return
+                }
+                self.state.isSaving = false
+                self.onEditOutcome?(saved)
                 completion(saved)
             }
         }
     }
 
-    private func saveRichText(
+    func saveRichText(
         pasteId: Int64,
         document: RichTextDocument,
         originalHash: String,
@@ -316,6 +324,7 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
             completion(false)
             return
         }
+        let generation = loadGeneration
         state.isSaving = true
         ioQueue.async { [weak self] in
             let saved: Bool
@@ -330,8 +339,11 @@ public final class BubbleWindowController: NSObject, NSWindowDelegate {
                 saved = false
             }
             Task { @MainActor [weak self] in
-                self?.state.isSaving = false
-                self?.onEditOutcome?(saved)
+                guard let self, self.loadGeneration == generation, self.panel.isVisible else {
+                    return
+                }
+                self.state.isSaving = false
+                self.onEditOutcome?(saved)
                 completion(saved)
             }
         }

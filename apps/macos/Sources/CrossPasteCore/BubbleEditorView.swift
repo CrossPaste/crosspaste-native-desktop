@@ -310,6 +310,10 @@ private struct PasteHtmlBubbleEditorView: View {
         currentDocument != savedDocument
     }
 
+    private var canRedo: Bool {
+        history.canRedo && currentDocument == history.current
+    }
+
     private func scheduleHistoryPush(_ doc: RichTextDocument) {
         debounceTask?.cancel()
         debounceTask = Task { @MainActor in
@@ -336,6 +340,7 @@ private struct PasteHtmlBubbleEditorView: View {
     }
 
     private func performRedo() {
+        guard canRedo else { return }
         debounceTask?.cancel()
         guard let next = history.redo() else { return }
         currentDocument = next
@@ -378,6 +383,9 @@ private struct PasteHtmlBubbleEditorView: View {
                 defaultTextColor: defaultTextNSColor,
                 insertionPointColor: defaultTextNSColor,
                 onDocumentEdited: { updated, immediate in
+                    if updated != currentDocument {
+                        history.clearRedo()
+                    }
                     currentDocument = updated
                     if immediate {
                         commitImmediateChange(updated)
@@ -462,7 +470,7 @@ private struct PasteHtmlBubbleEditorView: View {
                 BubbleToolbarIconButton(
                     icon: .redo,
                     help: "Redo (⇧⌘Z)",
-                    isEnabled: history.canRedo,
+                    isEnabled: canRedo,
                     action: performRedo
                 )
                 BubbleToolbarIconButton(

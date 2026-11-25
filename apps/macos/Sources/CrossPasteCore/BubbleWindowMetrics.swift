@@ -218,6 +218,12 @@ public struct EditHistoryStack<State: Equatable>: Equatable {
         return current
     }
 
+    public mutating func clearRedo() {
+        if index < entries.count - 1 {
+            entries = Array(entries.prefix(index + 1))
+        }
+    }
+
     public mutating func reset(to state: State) {
         entries = [state]
         index = 0

@@ -677,16 +677,50 @@ fn strip_important(value: &str) -> &str {
     trimmed
 }
 
+/// Returns `true` when a paragraph contains leading/trailing spaces, consecutive spaces, or tabs
+/// that normal HTML whitespace collapsing would lose unless emitted with `white-space: pre-wrap`.
+fn paragraph_needs_pre_wrap(paragraph: &RichTextParagraph) -> bool {
+    let mut prev_space = false;
+    let mut saw_any = false;
+    let mut ends_with_space = false;
+
+    for run in &paragraph.runs {
+        for ch in run.text.chars() {
+            if ch == '\t' {
+                return true;
+            }
+            let is_space = ch == ' ';
+            if !saw_any && is_space {
+                return true;
+            }
+            if prev_space && is_space {
+                return true;
+            }
+            prev_space = is_space;
+            ends_with_space = is_space;
+            saw_any = true;
+        }
+    }
+
+    ends_with_space
+}
+
 /// Serializes a [`RichTextDocument`] into clean, escaped HTML (`<p>...</p>` per paragraph).
 ///
 /// Escapes literal `<`, `>`, and `&` in run text so markup-like text round-trips literally without
-/// ever executing or injecting HTML elements.
+/// ever executing or injecting HTML elements. Paragraphs with significant whitespace (leading,
+/// trailing, consecutive spaces, or tabs) emit `style="white-space: pre-wrap;"` so code
+/// indentation survives save/reload round trips.
 pub fn rich_text_to_html(doc: &RichTextDocument) -> String {
     let normalized = doc.normalized();
     let mut out = String::new();
 
     for paragraph in &normalized.paragraphs {
-        out.push_str("<p>");
+        if paragraph_needs_pre_wrap(paragraph) {
+            out.push_str("<p style=\"white-space: pre-wrap;\">");
+        } else {
+            out.push_str("<p>");
+        }
         if paragraph.is_empty() {
             out.push_str("<br>");
         } else {
@@ -841,6 +875,28 @@ mod tests {
         assert_eq!(
             rich_text_to_plain_text(&doc),
             "fn main() {\n    println!(\"hi\");\n}"
+        );
+    }
+
+    #[test]
+    fn preserves_code_indentation_and_inline_styles_across_html_round_trip() {
+        let input = "<pre>if ready:\n    <b>run</b>()\n\treturn  1</pre>";
+        let doc = parse_html_to_rich_text(input);
+        assert_eq!(
+            rich_text_to_plain_text(&doc),
+            "if ready:\n    run()\n\treturn  1"
+        );
+
+        let html = rich_text_to_html(&doc);
+        assert_eq!(
+            html,
+            "<p>if ready:</p><p style=\"white-space: pre-wrap;\">    <b>run</b>()</p><p style=\"white-space: pre-wrap;\">\treturn  1</p>"
+        );
+        let reloaded = parse_html_to_rich_text(&html);
+        assert_eq!(reloaded, doc);
+        assert_eq!(
+            rich_text_to_plain_text(&reloaded),
+            "if ready:\n    run()\n\treturn  1"
         );
     }
 

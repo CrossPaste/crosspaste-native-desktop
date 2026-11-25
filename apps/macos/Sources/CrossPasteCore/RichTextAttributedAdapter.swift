@@ -159,8 +159,13 @@ public enum RichTextAttributedAdapter {
         var allUnderline = true
         var allStrike = true
         var sawAny = false
+        let fullString = storage.string as NSString
 
-        storage.enumerateAttributes(in: clampedRange, options: []) { attrs, _, _ in
+        storage.enumerateAttributes(in: clampedRange, options: []) { attrs, subrange, _ in
+            let text = fullString.substring(with: subrange)
+            // Skip pure paragraph-separator runs (`\n`/`\r`) whose default attributes must not
+            // turn all-bold/all-italic multi-paragraph selections into mixed formatting.
+            guard text.contains(where: { $0 != "\n" && $0 != "\r" }) else { return }
             sawAny = true
             let state = formattingState(from: attrs)
             if !state.bold { allBold = false }
@@ -357,39 +362,76 @@ public enum RichTextAttributedAdapter {
     }
 
     /// Resolves an `NSFont` carrying the requested bold and italic symbolic traits while preserving
-    /// the original font's family and point size whenever possible.
+    /// the original font's family and point size whenever possible. If the chosen UI font lacks a
+    /// bold or italic variant (e.g. Monaco), falls back to a system font that carries the requested
+    /// traits so both rendering and `fromAttributedString` round-tripping remain lossless.
     public static func fontWithTraits(baseFont: NSFont, bold: Bool, italic: Bool) -> NSFont {
+        if let converted = convertFont(baseFont, bold: bold, italic: italic) {
+            return converted
+        }
+
+        if baseFont.isFixedPitch {
+            let mono = NSFont.monospacedSystemFont(
+                ofSize: baseFont.pointSize,
+                weight: bold ? .bold : .regular
+            )
+            if let converted = convertFont(mono, bold: bold, italic: italic) {
+                return converted
+            }
+        }
+
+        let system = NSFont.systemFont(
+            ofSize: baseFont.pointSize,
+            weight: bold ? .bold : .regular
+        )
+        if let converted = convertFont(system, bold: bold, italic: italic) {
+            return converted
+        }
+
+        var desired: NSFontDescriptor.SymbolicTraits = []
+        if bold { desired.insert(.bold) }
+        if italic { desired.insert(.italic) }
+        let fallbackDescriptor = NSFontDescriptor(fontAttributes: [.family: "Helvetica Neue"])
+            .withSymbolicTraits(desired)
+        if let fallback = NSFont(descriptor: fallbackDescriptor, size: baseFont.pointSize),
+           matchesRequestedTraits(fallback, bold: bold, italic: italic)
+        {
+            return fallback
+        }
+
+        return system
+    }
+
+    private static func convertFont(_ source: NSFont, bold: Bool, italic: Bool) -> NSFont? {
         let manager = NSFontManager.shared
-        var font = baseFont
+        var font = source
 
-        if bold {
-            font = manager.convert(font, toHaveTrait: .boldFontMask)
-        } else {
-            font = manager.convert(font, toNotHaveTrait: .boldFontMask)
-        }
+        font = bold
+            ? manager.convert(font, toHaveTrait: .boldFontMask)
+            : manager.convert(font, toNotHaveTrait: .boldFontMask)
+        font = italic
+            ? manager.convert(font, toHaveTrait: .italicFontMask)
+            : manager.convert(font, toNotHaveTrait: .italicFontMask)
 
-        if italic {
-            font = manager.convert(font, toHaveTrait: .italicFontMask)
-        } else {
-            font = manager.convert(font, toNotHaveTrait: .italicFontMask)
-        }
-
-        // Fallback via NSFontDescriptor if NSFontManager could not apply both traits on the
-        // system font (for example, SF Pro italic+bold on certain macOS versions).
-        let actualTraits = font.fontDescriptor.symbolicTraits
-        if actualTraits.contains(.bold) == bold && actualTraits.contains(.italic) == italic {
+        if matchesRequestedTraits(font, bold: bold, italic: italic) {
             return font
         }
 
-        var desired = baseFont.fontDescriptor.symbolicTraits
+        var desired = source.fontDescriptor.symbolicTraits
         if bold { desired.insert(.bold) } else { desired.remove(.bold) }
         if italic { desired.insert(.italic) } else { desired.remove(.italic) }
-
-        let descriptor = baseFont.fontDescriptor.withSymbolicTraits(desired)
-        if let converted = NSFont(descriptor: descriptor, size: baseFont.pointSize) {
+        let descriptor = source.fontDescriptor.withSymbolicTraits(desired)
+        if let converted = NSFont(descriptor: descriptor, size: source.pointSize),
+           matchesRequestedTraits(converted, bold: bold, italic: italic)
+        {
             return converted
         }
-        return font
+        return nil
+    }
+
+    private static func matchesRequestedTraits(_ font: NSFont, bold: Bool, italic: Bool) -> Bool {
+        let traits = font.fontDescriptor.symbolicTraits
+        return traits.contains(.bold) == bold && traits.contains(.italic) == italic
     }
 
     public static func srgbArgb(from color: NSColor) -> Int32? {
