@@ -545,6 +545,28 @@ private final class TagColorSwatchButton: NSControl {
     }
 }
 
+/// `NSPressGestureRecognizer` subclass that tracks the latest window X coordinate during the
+/// pre-recognition press wait so `.began` can apply the accumulated pointer drift immediately
+/// instead of snapping on the next `mouseDragged` event.
+private final class TrackingPressGestureRecognizer: NSPressGestureRecognizer {
+    private(set) var latestWindowX: CGFloat?
+
+    override func mouseDown(with event: NSEvent) {
+        latestWindowX = event.locationInWindow.x
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        latestWindowX = event.locationInWindow.x
+        super.mouseDragged(with: event)
+    }
+
+    override func reset() {
+        latestWindowX = nil
+        super.reset()
+    }
+}
+
 public final class TagChipInteractionNSView: NSView, NSGestureRecognizerDelegate {
     public var selectedColor: Int64 = 0
     public var renameTitle: String = "Rename"
@@ -566,7 +588,7 @@ public final class TagChipInteractionNSView: NSView, NSGestureRecognizerDelegate
 
     private let singleClickRecognizer = NSClickGestureRecognizer()
     private let doubleClickRecognizer = NSClickGestureRecognizer()
-    private let longPressRecognizer = NSPressGestureRecognizer()
+    private let longPressRecognizer = TrackingPressGestureRecognizer()
     private var trackingAreaRef: NSTrackingArea?
     private var lastPressWindowX: CGFloat?
 
@@ -653,16 +675,18 @@ public final class TagChipInteractionNSView: NSView, NSGestureRecognizerDelegate
         onDoubleTap()
     }
 
-    @objc private func handleLongPress(_ recognizer: NSPressGestureRecognizer) {
-        let locationX = recognizer.location(in: nil).x
+    @objc private func handleLongPress(_ recognizer: TrackingPressGestureRecognizer) {
+        let pressLocationX = recognizer.location(in: nil).x
         switch recognizer.state {
         case .began:
-            lastPressWindowX = locationX
-            onDragChanged(0, true)
+            let currentX = recognizer.latestWindowX ?? pressLocationX
+            lastPressWindowX = currentX
+            onDragChanged(currentX - pressLocationX, true)
         case .changed:
-            let previousX = lastPressWindowX ?? locationX
-            lastPressWindowX = locationX
-            onDragChanged(locationX - previousX, false)
+            let currentX = recognizer.latestWindowX ?? pressLocationX
+            let previousX = lastPressWindowX ?? currentX
+            lastPressWindowX = currentX
+            onDragChanged(currentX - previousX, false)
         case .ended:
             if lastPressWindowX != nil {
                 lastPressWindowX = nil

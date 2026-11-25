@@ -6227,16 +6227,20 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(tapCount, 1)
         XCTAssertEqual(doubleTapCount, 1)
 
-        // 3) Long press (>= minimumPressDuration) + drag triggers reorder and suppresses tap.
+        // 3) Long press (>= minimumPressDuration) with movement during the wait applies the
+        // accumulated drift immediately on `.began` and reports only the incremental delta next.
         t = ProcessInfo.processInfo.systemUptime
         try sendMouseEvent(.leftMouseDown, at: inside, clickCount: 1, timestamp: t)
-        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 66, y: 36), clickCount: 1, timestamp: t + 0.02)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 135, y: 36), clickCount: 1, timestamp: t + 0.02)
         try await wait(for: 0.1)
-        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: t + 0.12)
-        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 90, y: 36), clickCount: 1, timestamp: t + 0.13)
-        try await wait(for: waitAfterClick)
         XCTAssertEqual(dragStarts.count, 1)
-        XCTAssertEqual(dragDeltas.reduce(0, +), 30, accuracy: 0.5)
+        XCTAssertEqual(dragStarts[0], 75, accuracy: 0.5)
+        XCTAssertTrue(dragDeltas.isEmpty)
+        try sendMouseEvent(.leftMouseDragged, at: NSPoint(x: 136, y: 36), clickCount: 1, timestamp: t + 0.12)
+        try sendMouseEvent(.leftMouseUp, at: NSPoint(x: 136, y: 36), clickCount: 1, timestamp: t + 0.13)
+        try await wait(for: waitAfterClick)
+        XCTAssertEqual(dragDeltas.count, 1)
+        XCTAssertEqual(dragDeltas[0], 1, accuracy: 0.5)
         XCTAssertEqual(dragEndCount, 1)
         XCTAssertEqual(tapCount, 1)
         XCTAssertEqual(doubleTapCount, 1)
