@@ -7,11 +7,12 @@
 //! resolves it on demand, and the mDNS service polls it for changes.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crosspaste_core::dto::sync::HostInfo;
 use if_addrs::IfAddr;
 
+use crate::config::ConfigManager;
 use crate::pairing::lock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,8 +104,9 @@ type Enumerate = Box<dyn Fn() -> Vec<NetworkInterfaceInfo> + Send + Sync>;
 
 pub struct NetworkInterfaceService {
     enable_discovery: bool,
-    /// `useNetworkInterfaces`, parsed once.
+    /// `useNetworkInterfaces`, parsed once as the initial fallback when no `ConfigManager` is attached.
     chosen: Vec<String>,
+    config_manager: Option<Arc<ConfigManager>>,
     enumerate: Enumerate,
     /// The last diagnostics logged, so a repeated enumeration logs nothing.
     last_logged: Mutex<Vec<String>>,
@@ -116,16 +118,32 @@ impl NetworkInterfaceService {
     }
 
     pub(crate) fn with_enumerate(selection: DiscoverySelection, enumerate: Enumerate) -> Self {
-        let chosen = serde_json::from_str(&selection.use_network_interfaces).unwrap_or_else(|e| {
-            tracing::warn!("useNetworkInterfaces is not a JSON list of names: {e}");
-            Vec::new()
-        });
+        let chosen = parse_interface_names(&selection.use_network_interfaces);
         Self {
             enable_discovery: selection.enable_discovery,
             chosen,
+            config_manager: None,
             enumerate,
             last_logged: Mutex::default(),
         }
+    }
+
+    /// Attaches a live [`ConfigManager`] so `enable_discovery` and `use_network_interfaces`
+    /// changes take effect immediately without restarting.
+    pub fn with_config_manager(mut self, config_manager: Arc<ConfigManager>) -> Self {
+        self.config_manager = Some(config_manager);
+        self
+    }
+
+    fn current_selection(&self) -> (bool, Vec<String>) {
+        if let Some(config_manager) = &self.config_manager {
+            let cfg = config_manager.current();
+            return (
+                cfg.enable_discovery,
+                parse_interface_names(&cfg.use_network_interfaces),
+            );
+        }
+        (self.enable_discovery, self.chosen.clone())
     }
 
     /// Every usable IPv4 address: up, not loopback.
@@ -164,13 +182,14 @@ impl NetworkInterfaceService {
     /// discovery is off; the chosen interfaces when any is up; otherwise the preferred one.
     /// Kotlin saves an automatic first choice to the config; Rust never writes the config.
     pub fn get_current_use_network_interfaces(&self) -> Vec<NetworkInterfaceInfo> {
-        if !self.enable_discovery {
+        let (enable_discovery, chosen) = self.current_selection();
+        if !enable_discovery {
             return Vec::new();
         }
         let all = self.get_all_network_interface_info();
         let selected: Vec<_> = all
             .iter()
-            .filter(|info| self.chosen.contains(&info.name))
+            .filter(|info| chosen.contains(&info.name))
             .cloned()
             .collect();
         if selected.is_empty() {
@@ -213,6 +232,13 @@ impl NetworkInterfaceService {
             host_info
         }
     }
+}
+
+fn parse_interface_names(raw: &str) -> Vec<String> {
+    serde_json::from_str(raw).unwrap_or_else(|e| {
+        tracing::warn!("useNetworkInterfaces is not a JSON list of names: {e}");
+        Vec::new()
+    })
 }
 
 /// Kotlin `getAllNetworkInterfaceInfo` over `if-addrs`: every IPv4 address on an interface
@@ -557,6 +583,63 @@ mod tests {
                 .advertise_host_info("192.168.1.5")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn follows_live_config_changes_for_enable_discovery_and_interfaces() {
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: false,
+            use_network_interfaces: r#"["en0"]"#.into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let all = vec![
+            nic("en0", 24, "192.168.1.10"),
+            nic("en1", 24, "192.168.1.20"),
+        ];
+        let svc = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: initial.enable_discovery,
+                use_network_interfaces: initial.use_network_interfaces,
+            },
+            Box::new(move || all.clone()),
+        )
+        .with_config_manager(cm.clone());
+
+        assert!(svc.get_current_use_network_interfaces().is_empty());
+        assert!(svc.advertise_host_info("192.168.1.10").is_empty());
+
+        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(true))])
+            .unwrap();
+        assert_eq!(
+            svc.get_current_use_network_interfaces()
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            ["en0"]
+        );
+        assert_eq!(svc.advertise_host_info("192.168.1.10").len(), 1);
+
+        cm.update_fields(&[(
+            "useNetworkInterfaces",
+            ConfigValue::String(r#"["en1"]"#.into()),
+        )])
+        .unwrap();
+        assert_eq!(
+            svc.get_current_use_network_interfaces()
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>(),
+            ["en1"]
+        );
+
+        cm.update_fields(&[("enableDiscovery", ConfigValue::Bool(false))])
+            .unwrap();
+        assert!(svc.get_current_use_network_interfaces().is_empty());
+        assert!(svc.advertise_host_info("192.168.1.20").is_empty());
     }
 
     #[test]

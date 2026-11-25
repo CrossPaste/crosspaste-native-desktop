@@ -51,6 +51,12 @@ internal sealed class FakeSettingsSubscriptionHandle : ISettingsSubscriptionHand
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeNotificationSubscriptionHandle : INotificationSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+}
+
 internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
@@ -78,7 +84,17 @@ internal sealed class FakeHost : ICrossPasteHost
     public HistoryListener? LastListener { get; private set; }
     public LocaleListener? LastLocaleListener { get; private set; }
     public SettingsListener? LastSettingsListener { get; private set; }
+    public NotificationListener? LastNotificationListener { get; private set; }
     public FakeSubscriptionHandle? LastSubscription { get; private set; }
+    public FakeSettingsSubscriptionHandle? LastSettingsSubscription { get; private set; }
+    public FakeNotificationSubscriptionHandle? LastNotificationSubscription { get; private set; }
+    public SettingsSnapshot? StoredSettings { get; set; }
+    public List<SettingsPatch> AppliedPatches { get; } = new();
+    public List<string> DistinctSources { get; } = new();
+    public Dictionary<string, string> SourceIconPaths { get; } = new();
+    public List<NearbyDeviceViewModel> BlockedDevicesList { get; } = new();
+    public List<string> UnblockedDeviceIds { get; } = new();
+    public List<UiNotification> SentNotifications { get; } = new();
     public Func<HistoryQuery, HistorySnapshot>? OnQueryPage { get; set; }
     public Func<long, PasteWriteMode, PasteWriteOutcome>? OnPasteSelected { get; set; }
 
@@ -233,59 +249,148 @@ internal sealed class FakeHost : ICrossPasteHost
         return new FakeLocaleSubscriptionHandle();
     }
 
-    public SettingsSnapshot CurrentSettings() => new(
-        Revision: 1,
-        AppVersion: Version,
-        LanguageCode: ActiveLocale.Locale,
-        Font: string.Empty,
-        ThemeMode: ThemeMode.System,
-        EnableAutoStartUp: false,
-        EnableDebugMode: false,
-        SearchWindowHeight: WindowHeight,
-        ShowDockIcon: true,
-        ShowPastePanelButton: false,
-        PastePanelButtonSize: PastePanelButtonSize.Normal,
-        EnablePasteboardListening: true,
-        PastePrimaryTypeOnly: false,
-        EnableUrlPreview: true,
-        EnableSoundEffect: false,
-        SourceExclusions: Array.Empty<string>(),
-        SourceExclusionPatterns: Array.Empty<string>(),
-        MaxNonFilePasteSizeMib: 10,
-        MaxBackupFileSizeMib: 50,
-        LargeFileDestinationPath: string.Empty,
-        Port: 14567,
-        EnableDiscovery: true,
-        EnableEncryptSync: true,
-        EnableClipboardRelay: true,
-        EnableAutoPastePull: true,
-        EnableAutoPullWriteClipboard: false,
-        EnableRemoteShowPairingCode: true,
-        EnableSyncText: true,
-        EnableSyncUrl: true,
-        EnableSyncHtml: true,
-        EnableSyncRtf: true,
-        EnableSyncImage: true,
-        EnableSyncFile: true,
-        EnableSyncColor: true,
-        EnabledSyncFileSizeLimit: true,
-        MaxSyncFileSizeMib: 50,
-        UseDefaultStoragePath: true,
-        StoragePath: string.Empty,
-        EffectiveStoragePath: string.Empty,
-        EnableExpirationCleanup: false,
-        ImageCleanTimeIndex: 0,
-        FileCleanTimeIndex: 0,
-        EnableThresholdCleanup: false,
-        MaxStorageMib: 1024,
-        CleanupPercentage: 80,
-        ShowTutorial: false,
-        LastSeenChangelogVersion: Version);
+    public SettingsSnapshot CurrentSettings()
+    {
+        if (StoredSettings is not null)
+        {
+            return StoredSettings;
+        }
+
+        StoredSettings = SettingsStore.DefaultSnapshot(Version) with
+        {
+            Revision = 1,
+            LanguageCode = ActiveLocale.Locale,
+            EnableAutoStartUp = false,
+            SearchWindowHeight = WindowHeight,
+            PastePrimaryTypeOnly = false,
+            EnableSoundEffect = false,
+            MaxNonFilePasteSizeMib = 10,
+            MaxBackupFileSizeMib = 50,
+            Port = 14567,
+            EnableEncryptSync = true,
+            EnableClipboardRelay = true,
+            MaxSyncFileSizeMib = 50,
+            EnableExpirationCleanup = false,
+            ImageCleanTimeIndex = 0,
+            FileCleanTimeIndex = 0,
+            EnableThresholdCleanup = false,
+            MaxStorageMib = 1024,
+            CleanupPercentage = 80,
+            ShowTutorial = false,
+            LastSeenChangelogVersion = Version,
+        };
+        return StoredSettings;
+    }
+
+    public SettingsSnapshot UpdateSettings(SettingsPatch patch)
+    {
+        AppliedPatches.Add(patch);
+        var current = CurrentSettings();
+        var next = current with
+        {
+            Revision = current.Revision + 1,
+            Font = patch.Font ?? current.Font,
+            ThemeMode = patch.ThemeMode ?? current.ThemeMode,
+            EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            EnableDebugMode = patch.EnableDebugMode ?? current.EnableDebugMode,
+            SearchWindowHeight = patch.SearchWindowHeight ?? current.SearchWindowHeight,
+            ShowDockIcon = patch.ShowDockIcon ?? current.ShowDockIcon,
+            ShowPastePanelButton = patch.ShowPastePanelButton ?? current.ShowPastePanelButton,
+            PastePanelButtonSize = patch.PastePanelButtonSize ?? current.PastePanelButtonSize,
+            EnablePasteboardListening = patch.EnablePasteboardListening ?? current.EnablePasteboardListening,
+            PastePrimaryTypeOnly = patch.PastePrimaryTypeOnly ?? current.PastePrimaryTypeOnly,
+            EnableUrlPreview = patch.EnableUrlPreview ?? current.EnableUrlPreview,
+            EnableSoundEffect = patch.EnableSoundEffect ?? current.EnableSoundEffect,
+            SourceExclusions = patch.SourceExclusions ?? current.SourceExclusions,
+            SourceExclusionPatterns = patch.SourceExclusionPatterns ?? current.SourceExclusionPatterns,
+            MaxNonFilePasteSizeMib = patch.MaxNonFilePasteSizeMib ?? current.MaxNonFilePasteSizeMib,
+            MaxBackupFileSizeMib = patch.MaxBackupFileSizeMib ?? current.MaxBackupFileSizeMib,
+            LargeFileDestinationPath = patch.LargeFileDestinationPath ?? current.LargeFileDestinationPath,
+            Port = patch.Port ?? current.Port,
+            EnableDiscovery = patch.EnableDiscovery ?? current.EnableDiscovery,
+            EnableEncryptSync = patch.EnableEncryptSync ?? current.EnableEncryptSync,
+            EnableClipboardRelay = patch.EnableClipboardRelay ?? current.EnableClipboardRelay,
+            EnableAutoPastePull = patch.EnableAutoPastePull ?? current.EnableAutoPastePull,
+            EnableAutoPullWriteClipboard = patch.EnableAutoPullWriteClipboard ?? current.EnableAutoPullWriteClipboard,
+            EnableRemoteShowPairingCode = patch.EnableRemoteShowPairingCode ?? current.EnableRemoteShowPairingCode,
+            EnableSyncText = patch.EnableSyncText ?? current.EnableSyncText,
+            EnableSyncUrl = patch.EnableSyncUrl ?? current.EnableSyncUrl,
+            EnableSyncHtml = patch.EnableSyncHtml ?? current.EnableSyncHtml,
+            EnableSyncRtf = patch.EnableSyncRtf ?? current.EnableSyncRtf,
+            EnableSyncImage = patch.EnableSyncImage ?? current.EnableSyncImage,
+            EnableSyncFile = patch.EnableSyncFile ?? current.EnableSyncFile,
+            EnableSyncColor = patch.EnableSyncColor ?? current.EnableSyncColor,
+            EnabledSyncFileSizeLimit = patch.EnabledSyncFileSizeLimit ?? current.EnabledSyncFileSizeLimit,
+            MaxSyncFileSizeMib = patch.MaxSyncFileSizeMib ?? current.MaxSyncFileSizeMib,
+            EnableExpirationCleanup = patch.EnableExpirationCleanup ?? current.EnableExpirationCleanup,
+            ImageCleanTimeIndex = patch.ImageCleanTimeIndex ?? current.ImageCleanTimeIndex,
+            FileCleanTimeIndex = patch.FileCleanTimeIndex ?? current.FileCleanTimeIndex,
+            EnableThresholdCleanup = patch.EnableThresholdCleanup ?? current.EnableThresholdCleanup,
+            MaxStorageMib = patch.MaxStorageMib ?? current.MaxStorageMib,
+            CleanupPercentage = patch.CleanupPercentage ?? current.CleanupPercentage,
+            ShowTutorial = patch.ShowTutorial ?? current.ShowTutorial,
+            LastSeenChangelogVersion = patch.LastSeenChangelogVersion ?? current.LastSeenChangelogVersion,
+        };
+        StoredSettings = next;
+        return next;
+    }
 
     public ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener)
     {
         LastSettingsListener = listener;
-        return new FakeSettingsSubscriptionHandle();
+        var handle = new FakeSettingsSubscriptionHandle();
+        LastSettingsSubscription = handle;
+        return handle;
+    }
+
+    public string[] DistinctPasteSources() => DistinctSources.ToArray();
+
+    public string? ResolveSourceIconPath(string source) =>
+        SourceIconPaths.TryGetValue(source, out var path) ? path : null;
+
+    public INotificationSubscriptionHandle SubscribeNotifications(NotificationListener listener)
+    {
+        LastNotificationListener = listener;
+        var handle = new FakeNotificationSubscriptionHandle();
+        LastNotificationSubscription = handle;
+        return handle;
+    }
+
+    public void SendNotification(string title, string? message, NotificationMessageType messageType, ulong? durationMs)
+    {
+        SentNotifications.Add(new UiNotification((ulong)(SentNotifications.Count + 1), title, message, messageType, durationMs));
+    }
+
+    public DevicesSnapshot CurrentDevices() => new(
+        Revision: 1,
+        LocalDevice: new LocalDeviceViewModel(
+            AppInstanceId: InstanceId,
+            DeviceName: "Win-Dev",
+            UserName: "dev",
+            AppVersion: Version,
+            DeviceId: "win-dev-id",
+            PlatformKind: DevicePlatformKind.Windows,
+            PlatformDisplayName: "Windows",
+            PlatformVersion: "11",
+            Arch: "x86_64",
+            Port: 14567),
+        OnlineDevices: Array.Empty<PairedDeviceViewModel>(),
+        OfflineDevices: Array.Empty<PairedDeviceViewModel>(),
+        NearbyDevices: Array.Empty<NearbyDeviceViewModel>(),
+        BlockedDevices: BlockedDevicesList.ToArray(),
+        SearchingNearby: false,
+        UnverifiedDevice: null,
+        PairingSessions: Array.Empty<PairingSessionViewModel>(),
+        AcceptanceOpenUntil: 0,
+        AcceptanceLocked: false,
+        ShowPairingCodeSeq: 0,
+        QrCodePayload: null,
+        QrCodeExpiresAt: 0);
+
+    public bool UnblockDevice(string appInstanceId)
+    {
+        UnblockedDeviceIds.Add(appInstanceId);
+        return BlockedDevicesList.RemoveAll(d => d.AppInstanceId == appInstanceId) > 0;
     }
 
     public void Shutdown()
@@ -949,5 +1054,179 @@ public sealed class CoreLogicTests
 
         var res3 = await tcs3.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.IsType<PasteDispatchResult.Failed>(res3);
+    }
+
+    [Fact]
+    public void MainWindowMetrics_ClampsHeightAndCentersOrReclampsInsideWorkArea()
+    {
+        // Standard 1080p usable height keeps exact 600x700 design size.
+        var normal = MainWindowMetrics.ClampedLogicalSize(usableHeight: 1040);
+        Assert.Equal(600.0, normal.Width);
+        Assert.Equal(700.0, normal.Height);
+
+        // Heavily scaled / small display clamps height to usableHeight - 32 while keeping 600 width.
+        var clamped = MainWindowMetrics.ClampedLogicalSize(usableHeight: 620);
+        Assert.Equal(600.0, clamped.Width);
+        Assert.Equal(588.0, clamped.Height);
+
+        // Implausibly tiny usableHeight (< 200) skips clamping.
+        var implausible = MainWindowMetrics.ClampedLogicalSize(usableHeight: 120);
+        Assert.Equal(700.0, implausible.Height);
+
+        // 4K 200% DPI work area (3840x2080 physical = 1920x1040 logical) -> 1200x1400 centered.
+        var work4k = new PixelRect(0, 0, 3840, 2080);
+        var centered = MainWindowMetrics.CenteredPixelRect(work4k, dpiScale: 2.0);
+        Assert.Equal(1200, centered.Width);
+        Assert.Equal(1400, centered.Height);
+        Assert.Equal(1320, centered.X);
+        Assert.Equal(340, centered.Y);
+
+        // Re-clamping preserves dragged top-left when inside workArea and clamps when off-edge.
+        var dragged = new PixelRect(3200, 1200, 1200, 1400);
+        var reclamped = MainWindowMetrics.ReclampedPixelRect(dragged, work4k, dpiScale: 2.0);
+        Assert.Equal(2640, reclamped.X);
+        Assert.Equal(680, reclamped.Y);
+        Assert.Equal(1200, reclamped.Width);
+        Assert.Equal(1400, reclamped.Height);
+    }
+
+    [Fact]
+    public void MainWindowRouter_TracksBackStackAndSidebarRoot()
+    {
+        var router = new MainWindowRouter(MainWindowRoute.Settings);
+        Assert.Equal(MainWindowRoute.Settings, router.CurrentRoute);
+        Assert.False(router.CanNavigateBack);
+        Assert.Equal(MainWindowRoute.Settings, router.SidebarRoot);
+
+        router.Navigate(MainWindowRoute.PasteboardSettings);
+        router.Navigate(MainWindowRoute.SourceControl);
+        Assert.True(router.CanNavigateBack);
+        Assert.Equal(MainWindowRoute.SourceControl, router.CurrentRoute);
+        Assert.Equal(MainWindowRoute.Settings, router.SidebarRoot);
+        Assert.Equal("source_control_settings", MainWindowRouteMetadata.TitleKey(router.CurrentRoute));
+
+        router.NavigateBack();
+        Assert.Equal(MainWindowRoute.PasteboardSettings, router.CurrentRoute);
+        Assert.True(router.CanNavigateBack);
+
+        router.NavigateAndClearStack(MainWindowRoute.About);
+        Assert.Equal(MainWindowRoute.About, router.CurrentRoute);
+        Assert.False(router.CanNavigateBack);
+        Assert.Equal(MainWindowRoute.About, router.SidebarRoot);
+    }
+
+    [Fact]
+    public void SettingsStore_UpdatesViaHostEnforcesMonotonicRevisionsAndManagesSourceExclusions()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new SettingsStore(dispatcher);
+
+        // Detached writes fail safely without mutating snapshot.
+        Assert.False(store.Update(new SettingsPatch(ThemeMode: ThemeMode.Dark)));
+        Assert.NotNull(store.LastErrorMessage);
+
+        store.Attach(host);
+        Assert.True(store.IsAttached);
+        Assert.Null(store.LastErrorMessage);
+        Assert.Equal(1UL, store.Snapshot.Revision);
+
+        // Valid host update advances revision.
+        Assert.True(store.Update(new SettingsPatch(ThemeMode: ThemeMode.Dark, SearchWindowHeight: 360)));
+        Assert.Equal(ThemeMode.Dark, store.Snapshot.ThemeMode);
+        Assert.Equal(360u, store.Snapshot.SearchWindowHeight);
+        Assert.Equal(2UL, store.Snapshot.Revision);
+
+        // Stale background callback with older revision is ignored.
+        host.LastSettingsListener!.OnSnapshot(store.Snapshot with { Revision = 1, ThemeMode = ThemeMode.Light });
+        dispatcher.DrainAll();
+        Assert.Equal(ThemeMode.Dark, store.Snapshot.ThemeMode);
+
+        // Source exclusions & case-insensitive patterns dedup.
+        Assert.True(store.AddSourceExclusion("1Password"));
+        Assert.False(store.AddSourceExclusion("1Password"));
+        Assert.Equal(["1Password"], store.Snapshot.SourceExclusions);
+
+        Assert.True(store.AddSourceExclusionPattern(" KeePass "));
+        Assert.False(store.AddSourceExclusionPattern("keepass"));
+        Assert.Equal(["KeePass"], store.Snapshot.SourceExclusionPatterns);
+
+        Assert.True(store.RemoveSourceExclusion("1Password"));
+        Assert.Empty(store.Snapshot.SourceExclusions);
+
+        Assert.True(store.RemoveSourceExclusionPattern("KeePass"));
+        Assert.Empty(store.Snapshot.SourceExclusionPatterns);
+
+        store.Detach();
+        Assert.True(host.LastSettingsSubscription!.Cancelled);
+    }
+
+    [Fact]
+    public void NotificationStore_EnqueuesCapsAtFiveDismissesAndAutoExpires()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var pendingDelays = new List<TaskCompletionSource>();
+        using var store = new NotificationStore(
+            dispatcher,
+            delayAsync: (_, ct) =>
+            {
+                var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ct.Register(() => tcs.TrySetCanceled(ct));
+                pendingDelays.Add(tcs);
+                return tcs.Task;
+            });
+
+        var host = new FakeHost();
+        store.Attach(host);
+
+        for (ulong i = 1; i <= 7; i++)
+        {
+            host.LastNotificationListener!.OnNotification(new UiNotification(
+                Id: i,
+                Title: $"Toast {i}",
+                Message: null,
+                MessageType: NotificationMessageType.Info,
+                DurationMs: 3000));
+        }
+
+        dispatcher.DrainAll();
+        Assert.Equal(NotificationStore.MaxActiveToasts, store.ActiveToasts.Count);
+        Assert.Equal(7UL, store.ActiveToasts[0].Id);
+        Assert.Equal(3UL, store.ActiveToasts[^1].Id);
+
+        // Complete expiry for Toast 7 (last delay scheduled).
+        pendingDelays[^1].TrySetResult();
+        // Give continuation a brief moment to enqueue onto ManualUiDispatcher.
+        SpinWait.SpinUntil(() => dispatcher.PendingCount > 0, TimeSpan.FromSeconds(2));
+        dispatcher.DrainAll();
+        Assert.DoesNotContain(store.ActiveToasts, t => t.Id == 7UL);
+
+        store.Dismiss(6UL);
+        Assert.DoesNotContain(store.ActiveToasts, t => t.Id == 6UL);
+
+        store.Detach();
+        Assert.True(host.LastNotificationSubscription!.Cancelled);
+    }
+
+    [Fact]
+    public void FontUriHelperAndSourceExclusionHelper_RoundTripAndFilterCorrectly()
+    {
+        var uri = FontUriHelper.SystemFontUri("Segoe UI Variable");
+        Assert.Equal("system:Segoe%20UI%20Variable", uri);
+        Assert.Equal("Segoe UI Variable", FontUriHelper.FamilyNameFromUri(uri));
+        Assert.Equal("Default", FontUriHelper.DisplayNameForUri(""));
+        Assert.Null(FontUriHelper.FamilyNameFromUri("file:///legacy/font.ttf"));
+
+        var fonts = FontUriHelper.BuildSelectableFonts(["@VerticalFont", "Consolas", "Arial", "consolas", ".Private"]);
+        Assert.Equal(["Default", "Arial", "Consolas"], fonts.Select(f => f.Name).ToArray());
+
+        var merged = SourceExclusionHelper.MergeCandidates(
+            historySources: ["Notepad", "1Password", "Code"],
+            runningApps: ["Code", "Explorer", ""],
+            exclusions: ["1Password"]);
+        Assert.Equal(["Code", "Explorer", "Notepad"], merged);
+
+        Assert.Equal("KeePassXC", SourceExclusionHelper.ResolveExeSourceName(@"C:\Program Files\KeePassXC\KeePassXC.exe"));
+        Assert.Null(SourceExclusionHelper.ResolveExeSourceName(@"C:\Notes\readme.txt"));
     }
 }

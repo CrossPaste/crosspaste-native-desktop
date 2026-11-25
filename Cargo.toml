@@ -33,7 +33,9 @@ tempfile = "3"
 
 # Keep file/line info for workspace backtraces while stripping dependency debuginfo
 # to reduce `target/debug` disk usage and link time.
-# Override temporarily for full debugger symbols with `CARGO_PROFILE_DEV_DEBUG=full`.
+# For full debugger symbols on workspace crates, set `CARGO_PROFILE_DEV_DEBUG=full`.
+# To include third-party dependencies too, run:
+# `CARGO_PROFILE_DEV_DEBUG=full cargo build --config 'profile.dev.package."*".debug="full"'`
 [profile.dev]
 debug = "line-tables-only"
 

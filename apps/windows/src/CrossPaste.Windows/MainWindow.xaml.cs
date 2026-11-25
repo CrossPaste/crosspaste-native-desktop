@@ -22,26 +22,38 @@ public sealed partial class MainWindow : Window
 {
     private const int HotKeyId = 0x4350;
     private const uint TrayIconId = 1;
-    private const uint MenuCmdOpen = 1001;
-    private const uint MenuCmdQuit = 1002;
+    private const uint MenuCmdDevices = 1001;
+    private const uint MenuCmdSettings = 1002;
+    private const uint MenuCmdExtension = 1003;
+    private const uint MenuCmdShortcuts = 1004;
+    private const uint MenuCmdAbout = 1005;
+    private const uint MenuCmdCheckUpdates = 1006;
+    private const uint MenuCmdFaq = 1007;
+    private const uint MenuCmdQuit = 1008;
 
     private readonly LaunchOptions _launchOptions;
     private readonly IUiDispatcher _dispatcher;
     private readonly AppLifecycleController _lifecycle;
     private readonly HistoryStore _historyStore;
     private readonly LocaleStore _localeStore;
+    private readonly SettingsStore _settingsStore;
+    private readonly NotificationStore _notificationStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
+    private readonly NotificationToastOverlay _searchToastOverlay;
 
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
 
     private readonly nint _hwnd;
     private readonly uint _taskbarCreatedMsg;
+    private CrossPasteMainWindow? _managementWindow;
     private nint _previousForegroundHwnd;
     private string? _previousForegroundAppName;
     private long _panelSessionId;
     private bool _isPanelVisible;
+    private bool _isShowingHeightPreview;
+    private double? _previewWindowHeight;
     private bool _platformHooksInstalled;
     private bool _hotKeyRegistered;
     private bool _trayIconAdded;
@@ -52,9 +64,7 @@ public sealed partial class MainWindow : Window
     private ulong _lastScrolledGeneration;
     private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
     private ThemeMode _appliedThemeMode = ThemeMode.System;
-    private string _syncStatusMenuLabel = "Sync: starting...";
     private string _trayTooltip = "CrossPaste";
-    private string _registeredHotKeyLabel = "Alt+Shift+V";
     private ThemePalette _palette;
     private Flyout? _typeFilterFlyout;
 
@@ -67,6 +77,8 @@ public sealed partial class MainWindow : Window
         _lifecycle = new AppLifecycleController(_dispatcher);
         _historyStore = new HistoryStore(_dispatcher);
         _localeStore = new LocaleStore(_dispatcher);
+        _settingsStore = new SettingsStore(_dispatcher);
+        _notificationStore = new NotificationStore(_dispatcher);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
 
         _cardCallbacks = new PasteCardCallbacks(
@@ -93,10 +105,13 @@ public sealed partial class MainWindow : Window
             OnSyncToDeviceAsync: (pasteId, deviceId) => HandleSyncToDeviceAsync(pasteId, deviceId));
 
         _palette = ResolveCurrentPalette();
+        _searchToastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 12.0);
+        SearchNotificationOverlayHost.Children.Add(_searchToastOverlay);
 
         _historyStore.StateChanged += OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged += OnRelativeTimesChanged;
         _historyStore.SettingsChanged += OnSettingsChanged;
+        _settingsStore.SettingsChanged += OnSharedSettingsChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
@@ -120,6 +135,8 @@ public sealed partial class MainWindow : Window
     public void ShowPanel()
     {
         Interlocked.Increment(ref _panelSessionId);
+        _isShowingHeightPreview = false;
+        _previewWindowHeight = null;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
         if (currentForeground != 0 && currentForeground != _hwnd)
@@ -139,8 +156,8 @@ public sealed partial class MainWindow : Window
 
         // Apply saved height and theme after HistoryStore.Attach loads initial settings.
         PositionBottomDockedOnActiveMonitor();
-        if (Math.Abs(_appliedWindowHeight - _historyStore.SearchWindowHeight) > 0.01
-            || _appliedThemeMode != _historyStore.ThemeMode)
+        if (Math.Abs(_appliedWindowHeight - EffectiveSearchWindowHeight) > 0.01
+            || _appliedThemeMode != EffectiveThemeMode)
         {
             ApplyThemeAndLocaleVisuals();
         }
@@ -205,10 +222,17 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
+        _managementWindow?.CloseForShutdown();
+        _managementWindow = null;
+
+        _searchToastOverlay.Detach();
         _historyStore.StateChanged -= OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
         _historyStore.SettingsChanged -= OnSettingsChanged;
+        _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
+        _notificationStore.Dispose();
+        _settingsStore.Dispose();
         _localeStore.Dispose();
         _historyStore.Dispose();
         _lifecycle.ShutdownSynchronously();
@@ -250,13 +274,24 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    private double EffectiveSearchWindowHeight =>
+        _previewWindowHeight
+        ?? (_settingsStore.IsAttached
+            ? _settingsStore.Snapshot.SearchWindowHeight
+            : _historyStore.SearchWindowHeight);
+
+    private ThemeMode EffectiveThemeMode =>
+        _settingsStore.IsAttached
+            ? _settingsStore.Snapshot.ThemeMode
+            : _historyStore.ThemeMode;
+
     private void PositionBottomDockedOnActiveMonitor()
     {
         var (monitorBounds, dpiScale) = Win32Interop.GetActiveDisplayMetrics(_hwnd);
         var rect = SearchWindowMetrics.BottomDockedPixelRect(
             monitorBounds,
             dpiScale,
-            _historyStore.SearchWindowHeight);
+            EffectiveSearchWindowHeight);
 
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
@@ -266,17 +301,17 @@ public sealed partial class MainWindow : Window
     private ThemePalette ResolveCurrentPalette()
     {
         var isSystemDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
-        return ThemePaletteHelper.Resolve(_historyStore.ThemeMode, isSystemDark);
+        return ThemePaletteHelper.Resolve(EffectiveThemeMode, isSystemDark);
     }
 
     private void ApplyThemeAndLocaleVisuals()
     {
         _palette = ResolveCurrentPalette();
-        _appliedWindowHeight = _historyStore.SearchWindowHeight;
-        _appliedThemeMode = _historyStore.ThemeMode;
+        _appliedWindowHeight = EffectiveSearchWindowHeight;
+        _appliedThemeMode = EffectiveThemeMode;
         var isDark = _palette.IsDark;
 
-        RootGrid.RequestedTheme = _historyStore.ThemeMode switch
+        RootGrid.RequestedTheme = EffectiveThemeMode switch
         {
             ThemeMode.Dark => ElementTheme.Dark,
             ThemeMode.Light => ElementTheme.Light,
@@ -304,6 +339,12 @@ public sealed partial class MainWindow : Window
         CancelCutButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
         PasteToLabel.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
+
+        var fontUri = _settingsStore.Snapshot.Font;
+        ThemeBrushHelper.ApplyFontFamily(SearchBox, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(PasteToLabel, fontUri);
+        ThemeBrushHelper.ApplyFontFamily(EmptyStateText, fontUri);
+        _searchToastOverlay.UpdateAppearance(_palette, fontUri);
 
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
@@ -349,7 +390,6 @@ public sealed partial class MainWindow : Window
         if (hotKeyRegistered)
         {
             _hotKeyRegistered = true;
-            _registeredHotKeyLabel = "Alt+Shift+V";
         }
         else if (Win32Interop.RegisterHotKey(
             _hwnd,
@@ -358,12 +398,10 @@ public sealed partial class MainWindow : Window
             Win32Interop.VkV))
         {
             _hotKeyRegistered = true;
-            _registeredHotKeyLabel = "Ctrl+Alt+Shift+V";
         }
         else
         {
             _hotKeyRegistered = false;
-            _registeredHotKeyLabel = "Unavailable";
             ShowNotice("Global hotkey Alt+Shift+V (and fallback Ctrl+Alt+Shift+V) is already registered.", InfoBarSeverity.Warning);
         }
 
@@ -432,21 +470,46 @@ public sealed partial class MainWindow : Window
 
     private void OpenTrayContextMenu()
     {
-        var openLabel = $"{_localeStore.T("open")} CrossPaste ({_registeredHotKeyLabel})";
-        var quitLabel = _localeStore.T("quit");
-        if (string.Equals(quitLabel, "quit", StringComparison.Ordinal))
+        var entries = new TrayMenuEntry[]
         {
-            quitLabel = "Quit CrossPaste";
-        }
+            new(MenuCmdDevices, _localeStore.T("devices")),
+            new(MenuCmdSettings, _localeStore.T("settings")),
+            new(MenuCmdExtension, _localeStore.T("extension")),
+            new(MenuCmdShortcuts, _localeStore.T("shortcut_keys")),
+            new(MenuCmdAbout, _localeStore.T("about")),
+            new(MenuCmdCheckUpdates, _localeStore.T("check_for_updates")),
+            new(MenuCmdFaq, _localeStore.T("faq")),
+            TrayMenuEntry.Separator,
+            new(MenuCmdQuit, _localeStore.T("quit")),
+        };
 
-        var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, openLabel, _syncStatusMenuLabel, quitLabel, MenuCmdOpen, MenuCmdQuit);
-        if (cmd == MenuCmdOpen)
+        var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, entries);
+        switch (cmd)
         {
-            ShowPanel();
-        }
-        else if (cmd == MenuCmdQuit)
-        {
-            QuitApplication();
+            case MenuCmdDevices:
+                OpenManagementWindow(MainWindowRoute.Devices);
+                break;
+            case MenuCmdSettings:
+                OpenManagementWindow(MainWindowRoute.Settings);
+                break;
+            case MenuCmdExtension:
+                OpenManagementWindow(MainWindowRoute.Extension);
+                break;
+            case MenuCmdShortcuts:
+                OpenManagementWindow(MainWindowRoute.ShortcutKeys);
+                break;
+            case MenuCmdAbout:
+                OpenManagementWindow(MainWindowRoute.About);
+                break;
+            case MenuCmdCheckUpdates:
+                Win32Interop.OpenShellTarget("https://github.com/CrossPaste/crosspaste-desktop/releases");
+                break;
+            case MenuCmdFaq:
+                Win32Interop.OpenShellTarget("https://crosspaste.com/docs/faq");
+                break;
+            case MenuCmdQuit:
+                QuitApplication();
+                break;
         }
     }
 
@@ -464,6 +527,8 @@ public sealed partial class MainWindow : Window
                 if (_lifecycle.ActiveHost is ICrossPasteHost host)
                 {
                     _localeStore.Attach(host);
+                    _settingsStore.Attach(host);
+                    _notificationStore.Attach(host);
                     if (_isPanelVisible)
                     {
                         _historyStore.Attach(host);
@@ -477,7 +542,6 @@ public sealed partial class MainWindow : Window
                 var pidText = string.IsNullOrEmpty(already.RunningPid)
                     ? "Another CrossPaste instance is already running."
                     : $"Another CrossPaste instance is already running (PID {already.RunningPid}).";
-                _syncStatusMenuLabel = "Already running";
                 if (!_launchOptions.StartMinimized)
                 {
                     Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
@@ -487,14 +551,12 @@ public sealed partial class MainWindow : Window
                 break;
 
             case HostLifecycleState.Failed failed:
-                _syncStatusMenuLabel = "Startup failed";
                 Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
                 Win32Interop.ShowErrorMessageBox(0, "CrossPaste", failed.Message);
                 QuitApplication();
                 break;
 
             case HostLifecycleState.Stopped:
-                _syncStatusMenuLabel = "Stopped";
                 break;
         }
     }
@@ -505,14 +567,12 @@ public sealed partial class MainWindow : Window
         {
             case SyncStatus.Running running:
                 SyncStatusBanner.IsOpen = false;
-                _syncStatusMenuLabel = $"Sync: listening on port {running.Port}";
                 _trayTooltip = $"CrossPaste (sync port {running.Port})";
                 break;
 
             case SyncStatus.Unavailable unavailable:
                 SyncStatusBanner.Message = unavailable.Reason;
                 SyncStatusBanner.IsOpen = true;
-                _syncStatusMenuLabel = $"Sync unavailable: {unavailable.Reason}";
                 _trayTooltip = "CrossPaste (sync unavailable)";
                 break;
         }
@@ -528,6 +588,12 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnSettingsChanged()
+    {
+        PositionBottomDockedOnActiveMonitor();
+        ApplyThemeAndLocaleVisuals();
+    }
+
+    private void OnSharedSettingsChanged(SettingsSnapshot _)
     {
         PositionBottomDockedOnActiveMonitor();
         ApplyThemeAndLocaleVisuals();
@@ -580,7 +646,7 @@ public sealed partial class MainWindow : Window
 
     private void RebuildCardStrip(bool forceRebind)
     {
-        var metrics = new SearchWindowMetrics(_historyStore.SearchWindowHeight);
+        var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var items = _historyStore.Items;
         var selectedId = _historyStore.SelectedPasteId;
         var showTop9 = _historyStore.ShowTop9Badges;
@@ -1547,7 +1613,66 @@ public sealed partial class MainWindow : Window
 
     private void OpenSettingsPlaceholder()
     {
-        ShowNotice($"{_localeStore.T("settings")} window will be wired in the next Windows milestone.", InfoBarSeverity.Informational);
+        if (_isPanelVisible)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
+        OpenManagementWindow(MainWindowRoute.Settings);
+    }
+
+    public void OpenManagementWindow(MainWindowRoute route)
+    {
+        _managementWindow ??= new CrossPasteMainWindow(
+            localeStore: _localeStore,
+            settingsStore: _settingsStore,
+            notificationStore: _notificationStore,
+            onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
+            onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
+            onQuitApplication: QuitApplication,
+            initialRoute: route);
+
+        _managementWindow.ShowRoute(route);
+    }
+
+    private void PreviewSearchWindowHeight(double height)
+    {
+        var clamped = Math.Clamp(height, SearchWindowMetrics.MinHeight, SearchWindowMetrics.MaxHeight);
+        _previewWindowHeight = clamped;
+
+        if (!_isPanelVisible && !_isShowingHeightPreview)
+        {
+            _isShowingHeightPreview = true;
+            if (_lifecycle.ActiveHost is ICrossPasteHost host && !_historyStore.IsAttached)
+            {
+                _historyStore.Attach(host);
+            }
+            PositionBottomDockedOnActiveMonitor();
+            ApplyThemeAndLocaleVisuals();
+            Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShowNoActivate);
+        }
+        else
+        {
+            PositionBottomDockedOnActiveMonitor();
+            RebuildCardStrip(forceRebind: true);
+        }
+    }
+
+    private void EndSearchWindowHeightPreview()
+    {
+        var wasPreviewing = _isShowingHeightPreview;
+        _previewWindowHeight = null;
+        _isShowingHeightPreview = false;
+
+        if (wasPreviewing && !_isPanelVisible)
+        {
+            _historyStore.Detach();
+            Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+        }
+        else if (_isPanelVisible)
+        {
+            PositionBottomDockedOnActiveMonitor();
+            RebuildCardStrip(forceRebind: true);
+        }
     }
 
     private void ToStartButton_Click(object sender, RoutedEventArgs e)

@@ -233,22 +233,27 @@ impl AppModule {
         ));
 
         // Network module: discovery and self-description
-        let network_interface_service =
-            Arc::new(NetworkInterfaceService::new(DiscoverySelection {
+        let network_interface_service = Arc::new(
+            NetworkInterfaceService::new(DiscoverySelection {
                 enable_discovery: bootstrap.config.enable_discovery,
                 use_network_interfaces: bootstrap.config.use_network_interfaces.clone(),
-            }));
+            })
+            .with_config_manager(config_manager.clone()),
+        );
         let sync_info_factory = Arc::new(SyncInfoFactory::new(
             app_info.clone(),
             endpoint_info_factory,
         ));
-        let discovery = bootstrap.config.enable_discovery.then(|| {
-            Arc::new(MdnsDiscovery::new(
+        // Always construct MdnsDiscovery so toggling `enableDiscovery` at runtime starts or stops
+        // Bonjour advertising/browsing immediately without restarting (no daemon runs while off).
+        let discovery = Some(Arc::new(
+            MdnsDiscovery::new(
                 app_info.app_instance_id.clone(),
                 network_interface_service.clone(),
                 sync_info_factory.clone(),
-            ))
-        });
+            )
+            .with_config_manager(config_manager.clone()),
+        ));
 
         // Network module: client
         let paste_client = Arc::new(PasteClient::new(
@@ -786,7 +791,7 @@ mod tests {
         assert!(!pid_path.exists());
         let port = app.start().await.unwrap();
         assert_ne!(port, 0);
-        assert!(app.discovery.is_none());
+        assert!(app.discovery.as_ref().is_some_and(|d| !d.is_active()));
         assert_eq!(
             std::fs::read_to_string(&pid_path).unwrap(),
             std::process::id().to_string()
