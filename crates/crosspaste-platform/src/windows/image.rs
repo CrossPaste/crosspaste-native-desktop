@@ -70,6 +70,10 @@ impl ImageWriter for WindowsImageWriter {
         let rgba = frame_to_rgba(&factory, &frame)?;
         encode_rgba_with_factory(&factory, &rgba, "png")
     }
+
+    fn encode_rgba_png(&self, image: &RgbaImage) -> Option<Vec<u8>> {
+        encode_rgba_to_png(image)
+    }
 }
 
 /// Checks whether WIC can decode the first frame of `data`.

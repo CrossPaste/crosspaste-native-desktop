@@ -181,6 +181,43 @@ impl ImageWriter for MacosImageWriter {
         })
     }
 
+    fn encode_rgba_png(&self, image: &RgbaImage) -> Option<Vec<u8>> {
+        objc2::rc::autoreleasepool(|_| {
+            let width = usize::try_from(image.width).ok()?;
+            let height = usize::try_from(image.height).ok()?;
+            let pixel_count = width.checked_mul(height)?;
+            if pixel_count == 0 || pixel_count > MAX_PIXELS || image.pixels.len() != pixel_count * 4
+            {
+                return None;
+            }
+            let mut premultiplied = Vec::new();
+            premultiplied.try_reserve_exact(image.pixels.len()).ok()?;
+            for px in image.pixels.as_chunks::<4>().0 {
+                let a = u32::from(px[3]);
+                premultiplied.push(((u32::from(px[0]) * a + 127) / 255) as u8);
+                premultiplied.push(((u32::from(px[1]) * a + 127) / 255) as u8);
+                premultiplied.push(((u32::from(px[2]) * a + 127) / 255) as u8);
+                premultiplied.push(px[3]);
+            }
+            let space = CGColorSpace::new_device_rgb()?;
+            // SAFETY: `premultiplied` holds `height` rows of `width * 4` bytes and outlives
+            // `context`.
+            let context = unsafe {
+                CGBitmapContextCreate(
+                    premultiplied.as_mut_ptr().cast::<c_void>(),
+                    width,
+                    height,
+                    8,
+                    width * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0,
+                )
+            }?;
+            let cg_image = CGBitmapContextCreateImage(Some(&context))?;
+            encode(&cg_image, "png")
+        })
+    }
+
     fn write_image(&self, data: &[u8], format: &str, path: &Path) -> bool {
         let encoded =
             objc2::rc::autoreleasepool(|_| decode(data).and_then(|image| encode(&image, format)));

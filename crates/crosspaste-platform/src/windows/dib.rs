@@ -52,41 +52,46 @@ pub fn decode_dib_32bpp(dib: &[u8]) -> Option<RgbaImage> {
         return None;
     }
 
-    // Standard BGRA layout defaults for BI_RGB.
-    let (r_mask, g_mask, b_mask, a_mask, extra_mask_bytes) = if compression == BI_BITFIELDS {
-        if header_size == BITMAPINFOHEADER_SIZE {
-            let r = read_u32_le(dib, 40)?;
-            let g = read_u32_le(dib, 44)?;
-            let b = read_u32_le(dib, 48)?;
-            (r, g, b, 0u32, 12usize)
-        } else if header_size >= 56 {
-            let r = read_u32_le(dib, 40)?;
-            let g = read_u32_le(dib, 44)?;
-            let b = read_u32_le(dib, 48)?;
-            let a = read_u32_le(dib, 52)?;
-            (r, g, b, a, 0usize)
-        } else if header_size >= 52 {
-            let r = read_u32_le(dib, 40)?;
-            let g = read_u32_le(dib, 44)?;
-            let b = read_u32_le(dib, 48)?;
-            (r, g, b, 0u32, 0usize)
+    // Standard BGRA layout defaults for BI_RGB. Only apply the all-zero-alpha -> opaque heuristic
+    // to legacy headers without an explicit `BI_BITFIELDS` alpha mask (such as 40-byte `BI_RGB`
+    // DIBs); `BITMAPV4HEADER`/`BITMAPV5HEADER` bitmaps declaring a non-zero alpha mask carry true
+    // alpha, including fully transparent pixels.
+    let (r_mask, g_mask, b_mask, a_mask, extra_mask_bytes, has_explicit_alpha_mask) =
+        if compression == BI_BITFIELDS {
+            if header_size == BITMAPINFOHEADER_SIZE {
+                let r = read_u32_le(dib, 40)?;
+                let g = read_u32_le(dib, 44)?;
+                let b = read_u32_le(dib, 48)?;
+                (r, g, b, 0u32, 12usize, false)
+            } else if header_size >= 56 {
+                let r = read_u32_le(dib, 40)?;
+                let g = read_u32_le(dib, 44)?;
+                let b = read_u32_le(dib, 48)?;
+                let a = read_u32_le(dib, 52)?;
+                (r, g, b, a, 0usize, a != 0)
+            } else if header_size >= 52 {
+                let r = read_u32_le(dib, 40)?;
+                let g = read_u32_le(dib, 44)?;
+                let b = read_u32_le(dib, 48)?;
+                (r, g, b, 0u32, 0usize, false)
+            } else {
+                return None;
+            }
         } else {
-            return None;
-        }
-    } else {
-        let a_mask = if header_size >= BITMAPV4HEADER_SIZE {
-            read_u32_le(dib, 52).unwrap_or(0xFF00_0000)
-        } else {
-            0xFF00_0000
+            let a_mask = if header_size >= BITMAPV4HEADER_SIZE {
+                read_u32_le(dib, 52).unwrap_or(0xFF00_0000)
+            } else {
+                0xFF00_0000
+            };
+            (
+                0x00FF_0000u32,
+                0x0000_FF00u32,
+                0x0000_00FFu32,
+                a_mask,
+                0usize,
+                false,
+            )
         };
-        (
-            0x00FF_0000u32,
-            0x0000_FF00u32,
-            0x0000_00FFu32,
-            a_mask,
-            0usize,
-        )
-    };
 
     let color_table_bytes = (clr_used as usize).checked_mul(4)?;
     let pixel_offset = (header_size as usize)
@@ -136,7 +141,7 @@ pub fn decode_dib_32bpp(dib: &[u8]) -> Option<RgbaImage> {
         }
     }
 
-    if a_mask == 0 || !any_nonzero_alpha {
+    if a_mask == 0 || (!has_explicit_alpha_mask && !any_nonzero_alpha) {
         for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -306,6 +311,18 @@ mod tests {
                 0, 0, 255, 0, // bottom-left: transparent blue
                 10, 20, 30, 255, // bottom-right: dark opaque
             ],
+        };
+        let dib = rgba_to_dibv5(&image).unwrap();
+        let decoded = decode_dib_32bpp(&dib).unwrap();
+        assert_eq!(decoded, image);
+    }
+
+    #[test]
+    fn dibv5_preserves_fully_transparent_pixels() {
+        let image = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![17, 34, 51, 0],
         };
         let dib = rgba_to_dibv5(&image).unwrap();
         let decoded = decode_dib_32bpp(&dib).unwrap();

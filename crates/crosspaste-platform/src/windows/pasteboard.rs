@@ -27,8 +27,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
-    GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -380,13 +380,26 @@ impl Pasteboard for WindowsPasteboard {
             let _ = set_clipboard_bytes(formats.crosspaste, &[0u8]);
         }
 
-        // Close the clipboard before reading `GetClipboardSequenceNumber()`: Windows synthesizes
-        // derived formats (such as `CF_TEXT`, `CF_OEMTEXT`, `CF_LOCALE`, `CF_DIB`, `CF_BITMAP`)
-        // during `CloseClipboard()`, incrementing the sequence number for each synthesized format.
+        // Record the pre-close sequence number before releasing the clipboard lock. Windows
+        // synthesizes derived formats (`CF_TEXT`, `CF_OEMTEXT`, `CF_LOCALE`, `CF_DIB`,
+        // `CF_BITMAP`) during `CloseClipboard()`, incrementing the sequence number. Keep
+        // `owner_window` alive across `CloseClipboard()` so we can verify via
+        // `GetClipboardOwner()` that no concurrent writer hijacked the clipboard before trusting
+        // the post-close sequence number; if another app already took over, return `pre_close_seq`
+        // so the capture loop never misattributes the external copy as our own write.
+        let pre_close_seq = i64::from(unsafe { GetClipboardSequenceNumber() });
         drop(guard);
+
+        let post_seq_before_check = i64::from(unsafe { GetClipboardSequenceNumber() });
+        let still_owner = unsafe { GetClipboardOwner() }.ok() == Some(owner_window.hwnd);
+        let post_seq_after_check = i64::from(unsafe { GetClipboardSequenceNumber() });
         drop(owner_window);
 
-        let seq = i64::from(unsafe { GetClipboardSequenceNumber() });
+        let seq = if still_owner && post_seq_before_check == post_seq_after_check {
+            post_seq_before_check
+        } else {
+            pre_close_seq
+        };
         Some(seq)
     }
 

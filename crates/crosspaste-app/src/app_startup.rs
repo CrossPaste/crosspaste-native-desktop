@@ -114,15 +114,15 @@ impl MacAppStartUpService {
 pub fn is_windows_microsoft_store_path(exe_path: &Path) -> bool {
     let raw = exe_path.to_string_lossy();
     let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let prefix_len = WINDOWS_APPS_PREFIX.len();
-    if normalized.len() < prefix_len {
+    let bytes = normalized.as_bytes();
+    let prefix = WINDOWS_APPS_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() {
         return false;
     }
-    let head = &normalized[..prefix_len];
-    if !head.eq_ignore_ascii_case(WINDOWS_APPS_PREFIX) {
+    if !bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
         return false;
     }
-    normalized.len() == prefix_len || matches!(normalized.as_bytes()[prefix_len], b'\\' | b'/')
+    bytes.len() == prefix.len() || matches!(bytes[prefix.len()], b'\\' | b'/')
 }
 
 /// Formats the `REG_SZ` value stored under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -743,6 +743,10 @@ mod tests {
         )));
         assert!(!is_windows_microsoft_store_path(Path::new(
             r"C:\Program Files\CrossPaste\CrossPaste.exe"
+        )));
+        // Byte offset 28 falls inside a multi-byte UTF-8 character; must not panic.
+        assert!(!is_windows_microsoft_store_path(Path::new(
+            r"C:\Users\张三\Desktop\跨平台工具\CrossPaste.Windows.exe"
         )));
     }
 

@@ -24,20 +24,52 @@ pub fn decode_cf_html(raw: &[u8]) -> Option<String> {
         return None;
     }
 
-    let html_bytes = if starts_with_ignore_ascii_case(bytes, b"Version:") {
+    if starts_with_ignore_ascii_case(bytes, b"Version:") {
         let header = parse_header(bytes);
-        slice_from_offsets(bytes, header.start_html, header.end_html)
-            .or_else(|| slice_from_offsets(bytes, header.start_fragment, header.end_fragment))
-            .or_else(|| bytes.iter().position(|&b| b == b'<').map(|i| &bytes[i..]))
-            .unwrap_or(bytes)
-    } else {
-        bytes
-    };
+        if let Some((start_html, end_html)) =
+            resolve_offset_range(bytes.len(), header.start_html, header.end_html)
+        {
+            let html_slice = &bytes[start_html..end_html];
+            if html_slice.is_empty() {
+                return None;
+            }
+            // Some Windows sources (e.g. OpenOffice/LibreOffice Writer) indicate the selected
+            // fragment solely via `StartFragment`/`EndFragment` byte offsets without embedding
+            // `<!--StartFragment-->` / `<!--EndFragment-->` comments in the HTML. Preserve those
+            // boundaries as standard CF_HTML comments so re-encoding on paste keeps the exact
+            // fragment instead of expanding to the entire document.
+            if let Some((start_frag, end_frag)) =
+                resolve_offset_range(bytes.len(), header.start_fragment, header.end_fragment)
+                && start_frag >= start_html
+                && end_frag <= end_html
+                && !contains_bytes(html_slice, START_FRAGMENT_MARKER.as_bytes())
+                && !contains_bytes(html_slice, END_FRAGMENT_MARKER.as_bytes())
+            {
+                let rel_start = start_frag - start_html;
+                let rel_end = end_frag - start_html;
+                let mut with_markers = Vec::with_capacity(
+                    html_slice.len() + START_FRAGMENT_MARKER.len() + END_FRAGMENT_MARKER.len(),
+                );
+                with_markers.extend_from_slice(&html_slice[..rel_start]);
+                with_markers.extend_from_slice(START_FRAGMENT_MARKER.as_bytes());
+                with_markers.extend_from_slice(&html_slice[rel_start..rel_end]);
+                with_markers.extend_from_slice(END_FRAGMENT_MARKER.as_bytes());
+                with_markers.extend_from_slice(&html_slice[rel_end..]);
+                return Some(String::from_utf8_lossy(&with_markers).into_owned());
+            }
+            return Some(String::from_utf8_lossy(html_slice).into_owned());
+        }
 
-    if html_bytes.is_empty() {
-        return None;
+        let fallback = slice_from_offsets(bytes, header.start_fragment, header.end_fragment)
+            .or_else(|| bytes.iter().position(|&b| b == b'<').map(|i| &bytes[i..]))
+            .unwrap_or(bytes);
+        if fallback.is_empty() {
+            return None;
+        }
+        return Some(String::from_utf8_lossy(fallback).into_owned());
     }
-    Some(String::from_utf8_lossy(html_bytes).into_owned())
+
+    Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
 /// Wraps an HTML string into a NUL-terminated Windows `CF_HTML` (`HTML Format`) UTF-8 payload.
@@ -157,17 +189,33 @@ fn parse_header(bytes: &[u8]) -> CfHtmlHeader {
     header
 }
 
-fn slice_from_offsets(bytes: &[u8], start: Option<isize>, end: Option<isize>) -> Option<&[u8]> {
+fn resolve_offset_range(
+    len: usize,
+    start: Option<isize>,
+    end: Option<isize>,
+) -> Option<(usize, usize)> {
     let start = usize::try_from(start?).ok()?;
-    if start >= bytes.len() {
+    if start >= len {
         return None;
     }
     let end = match end.and_then(|v| usize::try_from(v).ok()) {
-        Some(end) if end > start => end.min(bytes.len()),
+        Some(end) if end > start => end.min(len),
         Some(_) => return None,
-        None => bytes.len(),
+        None => len,
     };
+    Some((start, end))
+}
+
+fn slice_from_offsets(bytes: &[u8], start: Option<isize>, end: Option<isize>) -> Option<&[u8]> {
+    let (start, end) = resolve_offset_range(bytes.len(), start, end)?;
     Some(&bytes[start..end])
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn starts_with_ignore_ascii_case(bytes: &[u8], prefix: &[u8]) -> bool {
@@ -235,5 +283,42 @@ mod tests {
             Some("<div>plain</div>")
         );
         assert_eq!(decode_cf_html(b"\0\0"), None);
+    }
+
+    #[test]
+    fn preserves_offset_only_fragment_selection_across_round_trip() {
+        let doc = "<html><body><p>before</p><b>selected</b><p>after</p></body></html>";
+        let frag = "<b>selected</b>";
+        let header_len = format_cf_html_header(0, 0, 0, 0).len();
+        let frag_rel_start = doc.find(frag).unwrap();
+        let frag_rel_end = frag_rel_start + frag.len();
+
+        let header = format_cf_html_header(
+            header_len,
+            header_len + doc.len(),
+            header_len + frag_rel_start,
+            header_len + frag_rel_end,
+        );
+        let mut original = Vec::new();
+        original.extend_from_slice(header.as_bytes());
+        original.extend_from_slice(doc.as_bytes());
+        original.push(0);
+
+        let decoded = decode_cf_html(&original).unwrap();
+        assert_eq!(
+            decoded,
+            "<html><body><p>before</p><!--StartFragment--><b>selected</b><!--EndFragment--><p>after</p></body></html>"
+        );
+
+        let reencoded = encode_cf_html(&decoded);
+        let reencoded_no_nul = &reencoded[..reencoded.len() - 1];
+        let reencoded_header = parse_header(reencoded_no_nul);
+        let round_trip_frag = slice_from_offsets(
+            reencoded_no_nul,
+            reencoded_header.start_fragment,
+            reencoded_header.end_fragment,
+        )
+        .unwrap();
+        assert_eq!(std::str::from_utf8(round_trip_frag).unwrap(), frag);
     }
 }
