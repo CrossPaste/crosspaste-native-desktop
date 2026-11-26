@@ -32,6 +32,7 @@ public sealed partial class MainWindow : Window
 
     private readonly LaunchOptions _launchOptions;
     private readonly IUiDispatcher _dispatcher;
+    private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly AppLifecycleController _lifecycle;
     private readonly HistoryStore _historyStore;
     private readonly LocaleStore _localeStore;
@@ -66,6 +67,7 @@ public sealed partial class MainWindow : Window
     private ulong _lastScrolledGeneration;
     private double _appliedWindowHeight = SearchWindowMetrics.DefaultHeight;
     private ThemeMode _appliedThemeMode = ThemeMode.System;
+    private bool _appliedIsDark;
     private string _trayTooltip = "CrossPaste";
     private ThemePalette _palette;
     private Flyout? _typeFilterFlyout;
@@ -76,6 +78,7 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
 
         _dispatcher = new DispatcherQueueUiDispatcher(DispatcherQueue);
+        _systemThemeMonitor = new WindowsSystemThemeMonitor(_dispatcher);
         _lifecycle = new AppLifecycleController(_dispatcher);
         _historyStore = new HistoryStore(_dispatcher);
         _localeStore = new LocaleStore(_dispatcher);
@@ -121,6 +124,7 @@ public sealed partial class MainWindow : Window
         _historyStore.SettingsChanged += OnSettingsChanged;
         _settingsStore.SettingsChanged += OnSharedSettingsChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
+        _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
         _hwnd = WindowNative.GetWindowHandle(this);
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
@@ -170,8 +174,12 @@ public sealed partial class MainWindow : Window
 
         // Apply saved height and theme after HistoryStore.Attach loads initial settings.
         PositionBottomDockedOnActiveMonitor();
+        var expectedIsDark = ThemePaletteHelper.ResolveIsDark(
+            EffectiveThemeMode,
+            _systemThemeMonitor.QueryIsSystemDark());
         if (Math.Abs(_appliedWindowHeight - EffectiveSearchWindowHeight) > 0.01
-            || _appliedThemeMode != EffectiveThemeMode)
+            || _appliedThemeMode != EffectiveThemeMode
+            || _appliedIsDark != expectedIsDark)
         {
             ApplyThemeAndLocaleVisuals();
         }
@@ -245,6 +253,8 @@ public sealed partial class MainWindow : Window
         _historyStore.SettingsChanged -= OnSettingsChanged;
         _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
+        _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
+        _systemThemeMonitor.Dispose();
         _devicesStore.RequestShowMainWindow -= OnDevicesRequestShowMainWindow;
         _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
         _shortcutsStore.EditingModeChanged -= OnShortcutEditingModeChanged;
@@ -325,8 +335,16 @@ public sealed partial class MainWindow : Window
 
     private ThemePalette ResolveCurrentPalette()
     {
-        var isSystemDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
+        var isSystemDark = _systemThemeMonitor.QueryIsSystemDark();
         return ThemePaletteHelper.Resolve(EffectiveThemeMode, isSystemDark);
+    }
+
+    private void OnSystemThemeChanged(bool _)
+    {
+        if (!_isQuitting && EffectiveThemeMode == ThemeMode.System)
+        {
+            ApplyThemeAndLocaleVisuals();
+        }
     }
 
     private void ApplyThemeAndLocaleVisuals()
@@ -335,13 +353,12 @@ public sealed partial class MainWindow : Window
         _appliedWindowHeight = EffectiveSearchWindowHeight;
         _appliedThemeMode = EffectiveThemeMode;
         var isDark = _palette.IsDark;
+        _appliedIsDark = isDark;
 
-        RootGrid.RequestedTheme = EffectiveThemeMode switch
-        {
-            ThemeMode.Dark => ElementTheme.Dark,
-            ThemeMode.Light => ElementTheme.Light,
-            _ => ElementTheme.Default,
-        };
+        // Always set an explicit resolved ElementTheme instead of ElementTheme.Default so switching
+        // Light -> System immediately adopts Dark when Windows is in Dark mode (even if OS theme
+        // changed after startup, when Application.Current.RequestedTheme is stale).
+        RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
         RootGrid.FlowDirection = _localeStore.IsRightToLeft
             ? FlowDirection.RightToLeft
             : FlowDirection.LeftToRight;
@@ -429,6 +446,18 @@ public sealed partial class MainWindow : Window
             if (_platformHooksInstalled)
             {
                 _dispatcher.TryEnqueue(RestoreTrayIconAfterTaskbarCreated);
+            }
+            return false;
+        }
+
+        if (msg == Win32Interop.WmSettingChange)
+        {
+            var area = lParam != 0
+                ? System.Runtime.InteropServices.Marshal.PtrToStringUni(lParam)
+                : null;
+            if (area is null || string.Equals(area, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase))
+            {
+                _dispatcher.TryEnqueue(_systemThemeMonitor.Refresh);
             }
             return false;
         }
@@ -1836,7 +1865,8 @@ public sealed partial class MainWindow : Window
             RootGrid.XamlRoot,
             detail,
             _localeStore,
-            id => _ = HandleCopyPasteAsync(id));
+            id => _ = HandleCopyPasteAsync(id),
+            requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
     }
 
     private async Task HandleSyncToDeviceAsync(long pasteId, string targetDeviceId)
@@ -1922,6 +1952,7 @@ public sealed partial class MainWindow : Window
             shortcutsStore: _shortcutsStore,
             storageStore: _storageStore,
             notificationStore: _notificationStore,
+            systemThemeMonitor: _systemThemeMonitor,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
             onQuitApplication: QuitApplication,

@@ -31,6 +31,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly ShortcutsStore _shortcutsStore;
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
+    private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
     private readonly Action _onEndSearchWindowHeightPreview;
@@ -62,13 +63,14 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _allowClose;
     private bool _isBackHeaderHovered;
 
-    public CrossPasteMainWindow(
+    internal CrossPasteMainWindow(
         LocaleStore localeStore,
         SettingsStore settingsStore,
         DevicesStore devicesStore,
         ShortcutsStore shortcutsStore,
         StorageStore storageStore,
         NotificationStore notificationStore,
+        WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
         Action onQuitApplication,
@@ -80,6 +82,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore = shortcutsStore;
         _storageStore = storageStore;
         _notificationStore = notificationStore;
+        _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
         _onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview;
@@ -132,6 +135,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
+        _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
         ConfigureWindow();
         ApplyVisualsAndRebuild();
@@ -245,6 +249,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
+        _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
 
         try
         {
@@ -336,8 +341,16 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private ThemePalette ResolveCurrentPalette()
     {
-        var isSystemDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
+        var isSystemDark = _systemThemeMonitor.QueryIsSystemDark();
         return ThemePaletteHelper.Resolve(_settingsStore.Snapshot.ThemeMode, isSystemDark);
+    }
+
+    private void OnSystemThemeChanged(bool _)
+    {
+        if (!_allowClose && _settingsStore.Snapshot.ThemeMode == ThemeMode.System)
+        {
+            ApplyVisualsAndRebuild();
+        }
     }
 
     private void SyncPairingLifecycle()
@@ -609,12 +622,10 @@ public sealed partial class CrossPasteMainWindow : Window
         _palette = ResolveCurrentPalette();
         var fontUri = _settingsStore.Snapshot.Font;
 
-        RootGrid.RequestedTheme = _settingsStore.Snapshot.ThemeMode switch
-        {
-            ThemeMode.Dark => ElementTheme.Dark,
-            ThemeMode.Light => ElementTheme.Light,
-            _ => ElementTheme.Default,
-        };
+        // Always set an explicit resolved ElementTheme instead of ElementTheme.Default so switching
+        // Light -> System immediately adopts Dark when Windows is in Dark mode (even if OS theme
+        // changed after startup, when Application.Current.RequestedTheme is stale).
+        RootGrid.RequestedTheme = _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light;
         RootGrid.FlowDirection = _localeStore.IsRightToLeft
             ? FlowDirection.RightToLeft
             : FlowDirection.LeftToRight;
@@ -858,6 +869,9 @@ public sealed partial class CrossPasteMainWindow : Window
 
         double? savedScrollOffset = null;
         string? savedFocusTag = null;
+        string? savedPatternDraft = null;
+        int? savedPatternSelectionStart = null;
+        int? savedPatternSelectionLength = null;
         if (isSameRoute)
         {
             if (FindPrimaryScrollViewer(RouteContentHost.Content) is ScrollViewer existingScroll
@@ -871,6 +885,15 @@ public sealed partial class CrossPasteMainWindow : Window
                 && focused.Tag is string tag)
             {
                 savedFocusTag = tag;
+            }
+
+            if (RouteContentHost.Content is DependencyObject existingRoot
+                && FindControlByTag(existingRoot, SettingsPagesBuilder.SourceExclusionPatternInputTag) is TextBox existingPatternBox
+                && !string.IsNullOrEmpty(existingPatternBox.Text))
+            {
+                savedPatternDraft = existingPatternBox.Text;
+                savedPatternSelectionStart = existingPatternBox.SelectionStart;
+                savedPatternSelectionLength = existingPatternBox.SelectionLength;
             }
         }
 
@@ -967,7 +990,8 @@ public sealed partial class CrossPasteMainWindow : Window
                 OnPreviewSearchWindowHeight: _onPreviewSearchWindowHeight,
                 OnEndSearchWindowHeightPreview: _onEndSearchWindowHeightPreview,
                 OnRebuildCurrentPage: RebuildRouteContent,
-                RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup));
+                RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup),
+                InitialSourceExclusionPatternDraft: savedPatternDraft);
 
             nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
         }
@@ -982,6 +1006,8 @@ public sealed partial class CrossPasteMainWindow : Window
         {
             var restoreOffset = savedScrollOffset;
             var restoreTag = savedFocusTag;
+            var restoreSelectionStart = savedPatternSelectionStart;
+            var restoreSelectionLength = savedPatternSelectionLength;
             RoutedEventHandler? onLoaded = null;
             onLoaded = (_, _) =>
             {
@@ -998,6 +1024,16 @@ public sealed partial class CrossPasteMainWindow : Window
                         && targetControl.IsEnabled)
                     {
                         _ = targetControl.Focus(FocusState.Programmatic);
+                        if (targetControl is TextBox restoredBox
+                            && string.Equals(restoreTag, SettingsPagesBuilder.SourceExclusionPatternInputTag, StringComparison.Ordinal)
+                            && restoreSelectionStart is int selStart
+                            && restoreSelectionLength is int selLen)
+                        {
+                            var maxLen = restoredBox.Text.Length;
+                            var clampedStart = Math.Clamp(selStart, 0, maxLen);
+                            restoredBox.SelectionStart = clampedStart;
+                            restoredBox.SelectionLength = Math.Clamp(selLen, 0, maxLen - clampedStart);
+                        }
                     }
 
                     if (restoreOffset is double offset

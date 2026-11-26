@@ -26,33 +26,28 @@ public struct BubbleEditorRootView: View {
     public let onSaveRichText: (Int64, RichTextDocument, String, @escaping @MainActor (Bool) -> Void) -> Void
     public let onClose: () -> Void
 
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
     private var theme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: state.themeMode,
-            isSystemDark: systemColorScheme == .dark
+            isSystemDark: systemAppearance.isSystemDark
         )
         return CrossPasteTheme.resolve(isDark: isDark, fontFamily: state.uiFontFamily)
     }
 
-    private var preferredScheme: ColorScheme? {
-        switch state.themeMode {
-        case .light: return .light
-        case .dark: return .dark
-        case .system: return nil
-        }
-    }
-
+    @MainActor
     public init(
         state: BubbleEditorState,
         localeStore: LocaleStore,
+        systemAppearance: SystemAppearanceObserver? = nil,
         onSaveText: @escaping (Int64, String, String, @escaping @MainActor (Bool) -> Void) -> Void,
         onSaveRichText: @escaping (Int64, RichTextDocument, String, @escaping @MainActor (Bool) -> Void) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.state = state
         self.localeStore = localeStore
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.onSaveText = onSaveText
         self.onSaveRichText = onSaveRichText
         self.onClose = onClose
@@ -138,7 +133,8 @@ public struct BubbleEditorRootView: View {
         .environment(\.crossPasteTheme, activeTheme)
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
-        .preferredColorScheme(preferredScheme)
+        .environment(\.colorScheme, activeTheme.colorScheme)
+        .preferredColorScheme(activeTheme.colorScheme)
     }
 }
 

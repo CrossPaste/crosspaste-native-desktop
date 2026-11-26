@@ -14,9 +14,12 @@ public static class ThemePaletteHelper
         {
             return CrosspasteFfiMethods.ResolveThemePalette(mode, isSystemDark);
         }
-        catch (DllNotFoundException)
+        catch (Exception ex) when (
+            ex is DllNotFoundException
+            || (ex is TypeInitializationException tie
+                && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
         {
-            var isDark = mode == ThemeMode.Dark || (mode == ThemeMode.System && isSystemDark);
+            var isDark = ResolveIsDark(mode, isSystemDark);
             return CreateFallbackPalette(isDark);
         }
     }
@@ -27,6 +30,20 @@ public static class ThemePaletteHelper
         ThemeMode.Dark => true,
         _ => isSystemDark,
     };
+
+    /// <summary>
+    /// Microsoft's recommended luminance heuristic for Windows <c>UISettings.GetColorValue(UIColorType.Foreground)</c>:
+    /// a light foreground color indicates the OS is currently in Dark mode.
+    /// </summary>
+    public static bool IsLightForegroundRgb(byte r, byte g, byte b) =>
+        (5 * g + 2 * r + b) > (8 * 128);
+
+    /// <summary>
+    /// Interprets Windows registry <c>HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme</c>:
+    /// <c>0</c> means Dark mode, non-zero means Light mode, <c>null</c> means unknown.
+    /// </summary>
+    public static bool? IsAppsUseLightThemeDark(int? appsUseLightTheme) =>
+        appsUseLightTheme.HasValue ? appsUseLightTheme.Value == 0 : null;
 
     public static uint HeaderBackgroundArgb(ThemePalette palette, PasteKind kind) => kind switch
     {
@@ -153,5 +170,48 @@ public static class ThemePaletteHelper
             PasteTypeSideIcon: sideIcon,
             BrandGradient: new BrandGradient(0xFF4F_9CF9u, 0xFF3B_82F6u, 0xFF25_63EBu),
             MutedText: isDark ? 0xFF9C_A3AFu : 0xFF6B_7280u);
+    }
+}
+
+/// <summary>
+/// Tracks live OS dark-mode queries separately from the last-notified state so a synchronous
+/// <see cref="QueryIsSystemDark"/> read before a queued <see cref="Refresh"/> never swallows
+/// <see cref="SystemThemeChanged"/> for other subscribers.
+/// </summary>
+public sealed class SystemThemeTracker
+{
+    private readonly Func<bool> _queryLiveIsSystemDark;
+    private bool _lastNotifiedIsSystemDark;
+
+    public SystemThemeTracker(Func<bool> queryLiveIsSystemDark)
+    {
+        _queryLiveIsSystemDark = queryLiveIsSystemDark;
+        _lastNotifiedIsSystemDark = _queryLiveIsSystemDark();
+    }
+
+    public event Action<bool>? SystemThemeChanged;
+
+    public bool LastNotifiedIsSystemDark => _lastNotifiedIsSystemDark;
+
+    /// <summary>
+    /// Returns the live OS dark-mode state without modifying the last-notified baseline.
+    /// </summary>
+    public bool QueryIsSystemDark() => _queryLiveIsSystemDark();
+
+    /// <summary>
+    /// Re-queries the live OS dark-mode state and notifies subscribers iff it differs from the
+    /// last published value.
+    /// </summary>
+    public bool Refresh()
+    {
+        var next = _queryLiveIsSystemDark();
+        if (next == _lastNotifiedIsSystemDark)
+        {
+            return false;
+        }
+
+        _lastNotifiedIsSystemDark = next;
+        SystemThemeChanged?.Invoke(next);
+        return true;
     }
 }

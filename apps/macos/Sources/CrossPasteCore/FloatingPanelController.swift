@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CrossPasteFFI
 import SwiftUI
 
@@ -204,6 +205,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private var localFlagsMonitor: Any?
     private var localScrollMonitor: Any?
     private var systemThemeObserver: NSObjectProtocol?
+    private var systemAppearanceCancellable: AnyCancellable?
     private var focusToken: Int = 0
     private let typeFilterMenuPresenter = TypeFilterMenuPresenter()
     private var latestSearchFieldFrame: CGRect = .zero
@@ -249,8 +251,14 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         themeMode: ThemeMode,
         systemAppearance: NSAppearance? = nil
     ) -> Bool {
-        let effective = systemAppearance ?? NSApp?.effectiveAppearance
-        let isSystemDark = effective?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isSystemDark: Bool
+        if let systemAppearance {
+            isSystemDark = systemAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        } else if let effective = NSApp?.effectiveAppearance {
+            isSystemDark = effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        } else {
+            isSystemDark = SystemAppearanceObserver.detectSystemIsDark()
+        }
         return CrossPasteFFI.resolveIsDark(themeMode: themeMode, isSystemDark: isSystemDark)
     }
 
@@ -307,10 +315,18 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                SystemAppearanceObserver.shared.refresh()
                 guard let self, self.store.themeMode == .system else { return }
                 self.applyPanelBackdrop()
             }
         }
+        self.systemAppearanceCancellable = SystemAppearanceObserver.shared.$isSystemDark
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, self.store.themeMode == .system else { return }
+                self.applyPanelBackdrop()
+            }
     }
 
     deinit {

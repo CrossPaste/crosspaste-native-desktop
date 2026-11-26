@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CrossPasteFFI
 import Foundation
 import SwiftUI
@@ -298,6 +299,7 @@ public final class PastePanelWindowController: NSObject {
     private var fullscreenPollTask: Task<Void, Never>?
     private var screenChangeObserver: NSObjectProtocol?
     private var systemThemeObserver: NSObjectProtocol?
+    private var systemAppearanceCancellable: AnyCancellable?
 
     public var isButtonVisible: Bool {
         buttonPanel.isVisible
@@ -540,10 +542,18 @@ public final class PastePanelWindowController: NSObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                SystemAppearanceObserver.shared.refresh()
                 guard let self, self.store.themeMode == .system else { return }
                 self.applyPanelBackdrop()
             }
         }
+        systemAppearanceCancellable = SystemAppearanceObserver.shared.$isSystemDark
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                guard let self, self.store.themeMode == .system else { return }
+                self.applyPanelBackdrop()
+            }
     }
 
     // MARK: - Positioning & Resizing
