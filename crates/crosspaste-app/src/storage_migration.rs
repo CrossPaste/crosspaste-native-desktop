@@ -241,11 +241,30 @@ pub fn is_inside(child: &Path, parent: &Path) -> bool {
 
 fn normalize_dir_string(path: &Path) -> String {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut s = canonical.to_string_lossy().to_lowercase();
+    let raw = canonical.to_string_lossy();
+    let stripped = strip_windows_verbatim_prefix(&raw);
+    let mut s = if cfg!(windows) {
+        stripped.replace('/', "\\").to_lowercase()
+    } else {
+        stripped.to_lowercase()
+    };
     if !s.ends_with(std::path::MAIN_SEPARATOR) {
         s.push(std::path::MAIN_SEPARATOR);
     }
     s
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return std::borrow::Cow::Owned(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        return std::borrow::Cow::Borrowed(rest);
+    }
+    std::borrow::Cow::Borrowed(path)
 }
 
 #[cfg(test)]

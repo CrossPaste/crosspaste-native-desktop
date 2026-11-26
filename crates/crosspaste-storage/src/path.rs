@@ -232,10 +232,25 @@ pub(crate) fn is_inside(child: &Path, parent: &Path) -> bool {
 
 fn with_trailing_separator(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = canonical.to_string_lossy().into_owned();
-    if text.ends_with(std::path::MAIN_SEPARATOR) {
-        text
+    let raw = canonical.to_string_lossy();
+    let stripped: std::borrow::Cow<'_, str> = if cfg!(windows) {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!(r"\\{unc}"))
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            std::borrow::Cow::Borrowed(rest)
+        } else {
+            raw
+        }
     } else {
-        text + std::path::MAIN_SEPARATOR_STR
+        raw
+    };
+    let mut text = if cfg!(windows) {
+        stripped.replace('/', "\\")
+    } else {
+        stripped.into_owned()
+    };
+    if !text.ends_with(std::path::MAIN_SEPARATOR) {
+        text.push(std::path::MAIN_SEPARATOR);
     }
+    text
 }
