@@ -17,6 +17,7 @@ internal sealed record SettingsPageContext(
     LocaleStore LocaleStore,
     SettingsStore SettingsStore,
     DevicesStore DevicesStore,
+    ShortcutsStore ShortcutsStore,
     NotificationStore NotificationStore,
     MainWindowRouter Router,
     ThemePalette Palette,
@@ -56,11 +57,7 @@ internal static class SettingsPagesBuilder
         MainWindowRoute.StorageSettings => BuildStorageSettings(ctx),
         MainWindowRoute.About => BuildAboutView(ctx),
         MainWindowRoute.Share => BuildShareView(ctx),
-        MainWindowRoute.ShortcutKeys => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.Keyboard,
-            ctx.LocaleStore.T("shortcut_keys"),
-            "Custom global shortcut editing will arrive in an upcoming Windows milestone."),
+        MainWindowRoute.ShortcutKeys => ShortcutsPagesBuilder.BuildShortcutKeysPage(ctx),
         MainWindowRoute.Extension => BuildPlaceholder(
             ctx,
             CrossPasteIcon.Extension,
