@@ -472,4 +472,35 @@ final class NotificationChangelogExtensionTests: XCTestCase {
             .easeInOut(duration: AnimatedSegmentedControlMetrics.reducedMotionDuration)
         )
     }
+
+    // MARK: - MCP Settings View & Command Formatting
+
+    @MainActor
+    func testMcpExtensionViewFormatsClaudeCommandAndRenders() {
+        let defaultSnap = SettingsStore.defaultSnapshot()
+        XCTAssertFalse(defaultSnap.enableMcpServer)
+        XCTAssertEqual(defaultSnap.mcpServerPort, 13130)
+        XCTAssertEqual(
+            McpExtensionView.claudeCommand(port: 0),
+            "claude mcp add --transport http crosspaste http://127.0.0.1:13130/mcp"
+        )
+        XCTAssertEqual(
+            McpExtensionView.claudeCommand(port: 14567),
+            "claude mcp add --transport http crosspaste http://127.0.0.1:14567/mcp"
+        )
+
+        let localeStore = LocaleStore(initialLocale: "en")
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        let notificationStore = NotificationStore()
+        let theme = CrossPasteTheme.resolve(themeMode: .light, systemColorScheme: .light)
+        let view = McpExtensionView(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            notificationStore: notificationStore
+        )
+        .environment(\.crossPasteTheme, theme)
+
+        let hosting = NSHostingView(rootView: view)
+        XCTAssertGreaterThan(hosting.fittingSize.height, 40)
+    }
 }

@@ -125,7 +125,9 @@ public final class SettingsStore: ObservableObject {
             proxyType: "HTTP",
             proxyHost: "127.0.0.1",
             proxyPort: "7890",
-            showInstallCliPrompt: true
+            showInstallCliPrompt: true,
+            enableMcpServer: false,
+            mcpServerPort: 13130
         )
     }
 
@@ -182,6 +184,46 @@ public final class SettingsStore: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    /// Runs a settings update off the main thread (used for operations that perform socket bind/stop
+    /// such as toggling or rebinding the local MCP server) and publishes the result on `@MainActor`.
+    public func updateAsync(
+        _ patch: SettingsPatch,
+        completion: @escaping @MainActor (Bool) -> Void = { _ in }
+    ) {
+        guard let host else {
+            if allowOfflineMutations {
+                applyOfflinePatch(patch)
+                completion(true)
+                return
+            }
+            lastErrorMessage = "CrossPaste is still starting…"
+            completion(false)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            do {
+                let next = try host.updateSettings(patch: patch)
+                Task { @MainActor [weak self] in
+                    self?.lastErrorMessage = nil
+                    self?.applySnapshot(next, enforceMonotonicRevision: true)
+                    completion(true)
+                }
+            } catch let error as CrossPasteError {
+                let message = AppLifecycleController.describe(error)
+                Task { @MainActor [weak self] in
+                    self?.lastErrorMessage = message
+                    completion(false)
+                }
+            } catch {
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.lastErrorMessage = message
+                    completion(false)
+                }
+            }
         }
     }
 
@@ -350,6 +392,8 @@ public final class SettingsStore: ObservableObject {
             next.proxyPort = v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if let v = patch.showInstallCliPrompt { next.showInstallCliPrompt = v }
+        if let v = patch.enableMcpServer { next.enableMcpServer = v }
+        if let v = patch.mcpServerPort, v >= 1024 { next.mcpServerPort = v }
         applySnapshot(next)
     }
 }

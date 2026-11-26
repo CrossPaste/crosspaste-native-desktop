@@ -33,4 +33,21 @@ pub trait ImageWriter: Send + Sync {
     fn encode_rgba_png(&self, _image: &RgbaImage) -> Option<Vec<u8>> {
         None
     }
+
+    /// Encodes an image file on disk for MCP `ImageContent` (matching Kotlin `McpImageEncoder`):
+    /// checks header dimensions against `max_source_pixels` before decoding pixels, downscales
+    /// so the longest edge is at most `max_edge`, and writes JPEG (`jpeg_quality`) for opaque
+    /// images or PNG for images with an alpha channel.
+    ///
+    /// Returns `(encoded_bytes, mime_type)` (`"image/jpeg"` or `"image/png"`), or `None` when
+    /// the file cannot be decoded or exceeds `max_source_pixels`.
+    fn encode_mcp_image(
+        &self,
+        _path: &Path,
+        _max_edge: u32,
+        _max_source_pixels: u64,
+        _jpeg_quality: f32,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        None
+    }
 }

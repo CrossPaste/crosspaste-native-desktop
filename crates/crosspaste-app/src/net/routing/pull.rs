@@ -20,6 +20,7 @@ use crate::net::plugin::server_encryption::{ReceiveError, receive_body};
 use crate::net::response::{
     AppInstanceId, fail_response, fail_response_with, receive_json, success_json,
 };
+use crate::sync::file_push_service::is_explicit_file_pull_granted;
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
 use crate::sync::sync_manager::SyncManager;
 
@@ -46,7 +47,7 @@ pub fn pull_routing(routing: Arc<PullRouting>) -> Router {
 }
 
 /// Check the caller, target, and send permission before reading any paste data.
-struct AuthorizedPull;
+struct AuthorizedPull(String);
 
 impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
     type Rejection = Response;
@@ -64,7 +65,7 @@ impl FromRequestParts<Arc<PullRouting>> for AuthorizedPull {
             return Err(fail_response(StandardErrorCode::NOT_MATCH_APP_INSTANCE_ID));
         }
         routing.check_sender(&caller).map_err(fail_response)?;
-        Ok(Self)
+        Ok(Self(caller))
     }
 }
 
@@ -158,7 +159,7 @@ async fn latest_paste(State(routing): State<Arc<PullRouting>>, _: AuthorizedPull
 
 async fn pull_file(
     State(routing): State<Arc<PullRouting>>,
-    _: AuthorizedPull,
+    AuthorizedPull(caller): AuthorizedPull,
     request: Request,
 ) -> Response {
     use StandardErrorCode as Code;
@@ -180,7 +181,7 @@ async fn pull_file(
     let Some(request) = receive_json::<PullFileRequest>(&headers, &body) else {
         return fail_response(Code::INVALID_PARAMETER);
     };
-    match tokio::task::spawn_blocking(move || routing.read_file_chunk(request)).await {
+    match tokio::task::spawn_blocking(move || routing.read_file_chunk(&caller, request)).await {
         Ok(Ok(bytes)) => {
             ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response()
         }
@@ -254,7 +255,11 @@ impl PullRouting {
         Ok(())
     }
 
-    fn read_file_chunk(&self, request: PullFileRequest) -> Result<Vec<u8>, StandardErrorCode> {
+    fn read_file_chunk(
+        &self,
+        caller: &str,
+        request: PullFileRequest,
+    ) -> Result<Vec<u8>, StandardErrorCode> {
         use StandardErrorCode as Code;
 
         let PullFileRequest { id, chunk_index } = request;
@@ -269,6 +274,12 @@ impl PullRouting {
                 !paste.remote
                     && paste.app_instance_id == self.app_instance_id
                     && paste.is_file_type()
+                    && (paste.source.as_deref() != Some("MCP")
+                        || is_explicit_file_pull_granted(
+                            self.paste_dao.user_data_path_provider(),
+                            caller,
+                            paste.id,
+                        ))
             })
             .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
         if !self.live_paste_sync_config().allows_paste(&paste) {
@@ -313,9 +324,11 @@ impl PullRouting {
             }
         };
         // Kotlin applies the sender's sync policy after selecting the recent window.
-        let mut allowed = pastes
-            .iter()
-            .filter(|paste| self.live_paste_sync_config().allows_paste(paste));
+        // Local-only MCP items (`source == "MCP"`) are never shared with peers.
+        let mut allowed = pastes.iter().filter(|paste| {
+            paste.source.as_deref() != Some("MCP")
+                && self.live_paste_sync_config().allows_paste(paste)
+        });
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
                 Some(paste) => success_json(paste),
@@ -1100,5 +1113,115 @@ mod tests {
                 assert_eq!(batch[0].id, id);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_items_are_excluded_from_pull_routes_and_file_chunks() {
+        use crate::sync::file_push_service::grant_explicit_file_pull;
+        use crosspaste_core::paste::FileInfoTree;
+
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let regular_id = f.insert(paste("regular local paste"));
+        let mcp_text_id = f.insert(PasteData {
+            source: Some("MCP".to_string()),
+            ..paste("local-only mcp text")
+        });
+        let source_dir = tempfile::tempdir().unwrap();
+        let mcp_payload = b"explicitly-sent-mcp-file";
+        std::fs::write(source_dir.path().join("mcp.bin"), mcp_payload).unwrap();
+        let mcp_files = create::files(
+            Vec::new(),
+            Some(source_dir.path().to_str().unwrap().into()),
+            vec!["mcp.bin".into()],
+            [(
+                "mcp.bin".into(),
+                FileInfoTree::File {
+                    size: mcp_payload.len() as i64,
+                    hash: "mcp.bin".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let mcp_file_id = f.insert(PasteData {
+            source: Some("MCP".to_string()),
+            paste_type: PasteType::FILE.code,
+            size: mcp_files.size,
+            hash: mcp_files.hash.clone(),
+            paste_appear_item: Some(PasteItem::Files(mcp_files)),
+            ..paste("local-only mcp file")
+        });
+        assert_ne!(mcp_text_id, regular_id);
+        assert_ne!(mcp_file_id, regular_id);
+
+        assert_eq!(
+            f.batch("/pull/pasteBatchById?afterId=0").await,
+            [regular_id]
+        );
+        assert_eq!(f.batch("/pull/pasteBatch").await, [regular_id]);
+
+        let (status, body) = f.get("/pull/paste").await;
+        assert_eq!(status, StatusCode::OK);
+        let latest: PasteData = serde_json::from_slice(&body).unwrap();
+        assert_eq!(latest.id, regular_id);
+
+        // Without an explicit grant, file chunk pull is denied.
+        assert_eq!(
+            f.routing
+                .read_file_chunk(
+                    CALLER,
+                    PullFileRequest {
+                        id: mcp_file_id,
+                        chunk_index: 0,
+                    },
+                )
+                .unwrap_err(),
+            StandardErrorCode::NOT_FOUND_FILES_INDEX
+        );
+
+        // A grant for a different peer must NOT authorize CALLER.
+        grant_explicit_file_pull(
+            f.routing.paste_dao.user_data_path_provider(),
+            "other-peer",
+            mcp_file_id,
+        )
+        .unwrap();
+        assert_eq!(
+            f.routing
+                .read_file_chunk(
+                    CALLER,
+                    PullFileRequest {
+                        id: mcp_file_id,
+                        chunk_index: 0,
+                    },
+                )
+                .unwrap_err(),
+            StandardErrorCode::NOT_FOUND_FILES_INDEX
+        );
+
+        // Once explicitly granted for CALLER, chunk pull succeeds while history pull stays closed.
+        grant_explicit_file_pull(
+            f.routing.paste_dao.user_data_path_provider(),
+            CALLER,
+            mcp_file_id,
+        )
+        .unwrap();
+        assert_eq!(
+            f.routing
+                .read_file_chunk(
+                    CALLER,
+                    PullFileRequest {
+                        id: mcp_file_id,
+                        chunk_index: 0,
+                    },
+                )
+                .unwrap(),
+            mcp_payload
+        );
+        assert_eq!(
+            f.batch("/pull/pasteBatchById?afterId=0").await,
+            [regular_id]
+        );
     }
 }
