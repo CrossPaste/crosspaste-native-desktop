@@ -329,6 +329,19 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         }
         XCTAssertTrue(multiText.contains("안녕하세요"), "Expected Korean line preserved, got: \(multiText)")
         XCTAssertTrue(multiText.contains("你好世界"), "Expected Chinese line preserved, got: \(multiText)")
+    }
+
+    @MainActor
+    func testImageOCRServiceRecognizesEnglishAndHindiWhenSystemSupportsHindi() async throws {
+        try XCTSkipUnless(
+            VisionOCRLanguageCatalog.systemSupportedLanguages().contains("hi-IN"),
+            "Apple Vision does not support Hindi (hi-IN) on this macOS version."
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-ocr-hi-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
 
         // English + Hindi falls back to auto-detect so neither English nor Hindi is dropped/corrupted.
         let englishHindiURL = tempDir.appendingPathComponent("en-hi.png")
