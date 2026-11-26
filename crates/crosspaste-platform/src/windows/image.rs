@@ -4,10 +4,12 @@
 //! TIFF (WebP is encoded by `crosspaste-app` via libwebp from [`ImageWriter::decode_rgba`]).
 //! Formats without alpha (JPEG and BMP) are composited over opaque black before encoding.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
 use tracing::warn;
+use windows::Win32::Foundation::GENERIC_READ;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
     GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_ContainerFormatTiff,
@@ -23,7 +25,7 @@ use windows::Win32::System::Com::{
     STATSTG, STREAM_SEEK_SET,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::GUID;
+use windows::core::{GUID, PCWSTR};
 
 use crate::image::{ImageWriter, RgbaImage};
 
@@ -90,23 +92,23 @@ impl ImageWriter for WindowsImageWriter {
 }
 
 fn frame_has_alpha(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> bool {
+    const ALPHA_PIXEL_FORMATS: &[GUID] = &[
+        GUID_WICPixelFormat32bppBGRA,
+        GUID_WICPixelFormat32bppRGBA,
+        GUID_WICPixelFormat32bppPBGRA,
+        GUID_WICPixelFormat32bppPRGBA,
+        GUID_WICPixelFormat64bppBGRA,
+        GUID_WICPixelFormat64bppRGBA,
+        GUID_WICPixelFormat64bppPBGRA,
+        GUID_WICPixelFormat64bppPRGBA,
+        GUID_WICPixelFormat128bppRGBAFloat,
+        GUID_WICPixelFormat128bppPRGBAFloat,
+    ];
     // SAFETY: `frame` is a valid WIC COM pointer.
     let Ok(pixel_format) = (unsafe { frame.GetPixelFormat() }) else {
         return false;
     };
-    if matches!(
-        pixel_format,
-        GUID_WICPixelFormat32bppBGRA
-            | GUID_WICPixelFormat32bppRGBA
-            | GUID_WICPixelFormat32bppPBGRA
-            | GUID_WICPixelFormat32bppPRGBA
-            | GUID_WICPixelFormat64bppBGRA
-            | GUID_WICPixelFormat64bppRGBA
-            | GUID_WICPixelFormat64bppPBGRA
-            | GUID_WICPixelFormat64bppPRGBA
-            | GUID_WICPixelFormat128bppRGBAFloat
-            | GUID_WICPixelFormat128bppPRGBAFloat
-    ) {
+    if ALPHA_PIXEL_FORMATS.contains(&pixel_format) {
         return true;
     }
     // Check palette transparency for indexed formats (GIF / indexed PNG).
@@ -163,15 +165,41 @@ fn bitmap_source_to_rgba(
     })
 }
 
+fn decode_first_frame_from_file(
+    factory: &IWICImagingFactory,
+    path: &Path,
+) -> Option<IWICBitmapFrameDecode> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return None;
+    }
+    wide.push(0);
+    // SAFETY: `factory` is a valid COM pointer and `wide` is a NUL-terminated UTF-16 path.
+    let decoder: IWICBitmapDecoder = unsafe {
+        factory.CreateDecoderFromFilename(
+            PCWSTR(wide.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand,
+        )
+    }
+    .ok()?;
+    let frame_count = unsafe { decoder.GetFrameCount() }.ok()?;
+    if frame_count == 0 {
+        return None;
+    }
+    unsafe { decoder.GetFrame(0) }.ok()
+}
+
 fn encode_mcp_image_windows(
     path: &Path,
     max_edge: u32,
     max_source_pixels: u64,
 ) -> Option<(Vec<u8>, &'static str)> {
-    let data = std::fs::read(path).ok()?;
     let _com = ComGuard::init(COINIT_MULTITHREADED)?;
     let factory = create_factory()?;
-    let frame = decode_first_frame(&factory, &data)?;
+    // Open via WIC file decoder so header dimensions are checked before reading pixel data.
+    let frame = decode_first_frame_from_file(&factory, path)?;
 
     // Check header dimensions BEFORE decoding pixels (decompression-bomb guard).
     let (mut src_w, mut src_h) = (0u32, 0u32);

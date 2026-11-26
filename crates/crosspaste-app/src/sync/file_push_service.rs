@@ -1,6 +1,7 @@
 //! Kotlin `FilePushService`: send existing files through a prepared HTTP push session.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crosspaste_core::dto::push::PushPrepareResponse;
@@ -9,9 +10,11 @@ use crosspaste_core::paste::PasteData;
 use crosspaste_core::paste::file_transfer_limits::{
     MAX_CHUNK_COUNT, MAX_CHUNK_SIZE, MAX_SESSION_TOKEN_LENGTH,
 };
+use crosspaste_core::time::now_epoch_millis;
 use crosspaste_storage::paste::SourceIcon;
-use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::path::{AppFileType, UserDataPathProvider};
 use futures_util::{StreamExt, TryStreamExt, stream};
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::net::HostAndPort;
@@ -21,6 +24,87 @@ use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_me
 
 const MAX_COMPLETE_ROUNDS: usize = 2;
 const MAX_IN_FLIGHT_CHUNKS: usize = 4;
+const EXPLICIT_PULL_GRANTS_DIR: &str = "explicit-file-pull-grants";
+const EXPLICIT_PULL_GRANT_TTL_MS: i64 = 30 * 60 * 1000;
+
+fn explicit_pull_grants_dir(paths: &UserDataPathProvider) -> PathBuf {
+    paths
+        .resolve(AppFileType::Temp)
+        .join(EXPLICIT_PULL_GRANTS_DIR)
+}
+
+fn explicit_pull_grant_path(paths: &UserDataPathProvider, peer: &str, paste_id: i64) -> PathBuf {
+    let peer_hash = Sha256::digest(peer.as_bytes());
+    let mut hex = String::with_capacity(peer_hash.len() * 2);
+    for byte in peer_hash {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    explicit_pull_grants_dir(paths).join(format!("{paste_id}-{hex}.grant"))
+}
+
+/// Records a short-lived per-peer pull grant so a local-only MCP file/image item explicitly
+/// sent by the user (GUI or `send-file` CLI) can be served via `/pull/file` to that target peer
+/// if push preparation falls back to pull, without exposing MCP items to automatic history pulls.
+pub(crate) fn grant_explicit_file_pull(paths: &UserDataPathProvider, peer: &str, paste_id: i64) {
+    if paste_id <= 0 || peer.is_empty() {
+        return;
+    }
+    let dir = explicit_pull_grants_dir(paths);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = now_epoch_millis();
+    // Opportunistically prune expired grant markers so the temp subdirectory stays tidy.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("grant") {
+                continue;
+            }
+            let expired = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .is_none_or(|expires_at| now > expires_at);
+            if expired {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let expires_at = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
+    let _ = std::fs::write(
+        explicit_pull_grant_path(paths, peer, paste_id),
+        expires_at.to_string(),
+    );
+}
+
+/// Checks whether `peer` holds an active explicit file-pull grant for `paste_id` (refreshing the
+/// TTL while chunk transfer is in progress, and deleting expired markers).
+pub(crate) fn is_explicit_file_pull_granted(
+    paths: &UserDataPathProvider,
+    peer: &str,
+    paste_id: i64,
+) -> bool {
+    if paste_id <= 0 || peer.is_empty() {
+        return false;
+    }
+    let path = explicit_pull_grant_path(paths, peer, paste_id);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let now = now_epoch_millis();
+    let Some(expires_at) = raw.trim().parse::<i64>().ok() else {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    };
+    if now > expires_at {
+        let _ = std::fs::remove_file(&path);
+        return false;
+    }
+    let refreshed = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
+    let _ = std::fs::write(&path, refreshed.to_string());
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileSendOutcome {
@@ -67,8 +151,13 @@ impl FilePushService {
                 // Verify that the sender can serve the same source through /pull/file.
                 let paths = self.paths.clone();
                 let source = paste.clone();
+                let grant_peer = (paste.source.as_deref() == Some("MCP")).then(|| peer.to_owned());
                 tokio::task::spawn_blocking(move || {
-                    FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)
+                    let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
+                    if let Some(target_peer) = grant_peer {
+                        grant_explicit_file_pull(&paths, &target_peer, source.id);
+                    }
+                    Ok::<_, std::io::Error>(index)
                 })
                 .await
                 .map_err(|error| local_error(Code::PUSH_PREPARE_FAIL, error))?

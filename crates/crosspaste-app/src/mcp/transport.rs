@@ -22,7 +22,7 @@ use axum::routing::{get, post};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use uuid::Uuid;
 
 use super::HTTP_PATH;
@@ -51,6 +51,7 @@ pub(crate) struct TransportState {
     sse_sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
     session_idle_timeout: Duration,
     max_streamable_sessions: usize,
+    reaper_shutdown: Arc<Notify>,
 }
 
 impl TransportState {
@@ -74,14 +75,52 @@ impl TransportState {
             sse_sessions: Arc::new(Mutex::new(HashMap::new())),
             session_idle_timeout,
             max_streamable_sessions: max_streamable_sessions.max(1),
+            reaper_shutdown: Arc::new(Notify::new()),
         }
     }
 
-    /// Closes all active SSE streams immediately by dropping every channel sender.
+    /// Closes all active SSE streams immediately by dropping every channel sender, and stops
+    /// any background idle-session reaper task.
     pub(crate) fn close_all_streams(&self) {
+        self.reaper_shutdown.notify_waiters();
         self.sse_sessions.lock().unwrap().clear();
         self.unscoped_streams.lock().unwrap().clear();
         self.streamable_sessions.lock().unwrap().clear();
+    }
+
+    /// Spawns a background reaper that proactively removes expired Streamable HTTP sessions
+    /// and closes their associated `GET /mcp` SSE streams even when no further requests arrive.
+    /// Holds only a `Weak` reference to the session map so it exits automatically when the
+    /// router and all `TransportState` clones are dropped, or immediately on `close_all_streams`.
+    fn spawn_session_reaper(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let weak_sessions = Arc::downgrade(&self.streamable_sessions);
+        let idle_timeout = self.session_idle_timeout;
+        let shutdown = self.reaper_shutdown.clone();
+        let sweep_interval =
+            (idle_timeout / 4).clamp(Duration::from_millis(25), Duration::from_secs(60));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate zero-delay first tick.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.notified() => break,
+                    _ = ticker.tick() => {
+                        let Some(sessions) = weak_sessions.upgrade() else {
+                            break;
+                        };
+                        let now = Instant::now();
+                        sessions.lock().unwrap().retain(|_, session| {
+                            now.duration_since(session.last_active) < idle_timeout
+                        });
+                    }
+                }
+            }
+        });
     }
 
     fn prune_sessions(
@@ -107,6 +146,7 @@ impl TransportState {
 }
 
 pub(crate) fn mcp_router(state: TransportState) -> Router {
+    state.spawn_session_reaper();
     Router::new()
         .route(
             HTTP_PATH,

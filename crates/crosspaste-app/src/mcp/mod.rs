@@ -992,8 +992,25 @@ mod tests {
             .unwrap();
         assert!(evicted.is_none());
 
-        // Session 3 expires after idle timeout (> 50ms).
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Session 3 opens a GET SSE stream and then goes completely idle (> 50ms) with NO
+        // subsequent HTTP requests: the background reaper must proactively evict it and close
+        // the open SSE stream with EOF.
+        let mut s3_stream = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &s3)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s3_stream.status(), reqwest::StatusCode::OK);
+
+        let idle_eof = tokio::time::timeout(Duration::from_secs(1), s3_stream.chunk())
+            .await
+            .expect("idle session SSE stream did not close without subsequent HTTP requests")
+            .unwrap();
+        assert!(idle_eof.is_none());
+
+        // Subsequent POST with the reaped session ID gets 404.
         let expired = mcp_post(
             &client,
             &mcp_url,
