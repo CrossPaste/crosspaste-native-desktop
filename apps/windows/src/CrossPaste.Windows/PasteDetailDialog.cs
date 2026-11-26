@@ -3,6 +3,7 @@ using CrossPaste.FFI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation;
 
 namespace CrossPaste.Windows;
 
@@ -15,7 +16,8 @@ internal static class PasteDetailDialog
         XamlRoot xamlRoot,
         PasteDetailViewModel detail,
         LocaleStore localeStore,
-        Action<long> onCopy)
+        Action<long> onCopy,
+        ElementTheme requestedTheme = ElementTheme.Default)
     {
         var stack = new StackPanel { Spacing = 10, MinWidth = 420 };
 
@@ -93,6 +95,7 @@ internal static class PasteDetailDialog
             });
         }
 
+        var hostElement = xamlRoot.Content as FrameworkElement;
         var dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
@@ -103,9 +106,29 @@ internal static class PasteDetailDialog
             PrimaryButtonText = localeStore.T("copy"),
             CloseButtonText = localeStore.T("cancel"),
             DefaultButton = ContentDialogButton.Close,
+            RequestedTheme = requestedTheme,
         };
 
-        var result = await dialog.ShowAsync();
+        TypedEventHandler<FrameworkElement, object>? onActualThemeChanged = null;
+        if (hostElement is not null)
+        {
+            onActualThemeChanged = (sender, _) => dialog.RequestedTheme = sender.ActualTheme;
+            hostElement.ActualThemeChanged += onActualThemeChanged;
+        }
+
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        finally
+        {
+            if (hostElement is not null && onActualThemeChanged is not null)
+            {
+                hostElement.ActualThemeChanged -= onActualThemeChanged;
+            }
+        }
+
         if (result == ContentDialogResult.Primary)
         {
             onCopy(detail.Id);

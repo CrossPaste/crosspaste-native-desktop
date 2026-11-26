@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation;
 using Windows.System;
 
 namespace CrossPaste.Windows;
@@ -27,7 +28,8 @@ internal sealed record SettingsPageContext(
     Action<double> OnPreviewSearchWindowHeight,
     Action OnEndSearchWindowHeightPreview,
     Action OnRebuildCurrentPage,
-    Action<Action> RegisterCleanup);
+    Action<Action> RegisterCleanup,
+    string? InitialSourceExclusionPatternDraft = null);
 
 /// <summary>
 /// Builds NativeAOT-compatible WinUI 3 views for all Main Window routes, matching Kotlin
@@ -38,6 +40,8 @@ internal sealed record SettingsPageContext(
 /// </summary>
 internal static class SettingsPagesBuilder
 {
+    internal const string SourceExclusionPatternInputTag = "source-exclusion-pattern-input";
+
     private const double SectionCardCornerRadius = 12.0;
     private const double SettingRowMinHeight = 56.0;
     private const double SmallSettingRowMinHeight = 44.0;
@@ -753,8 +757,11 @@ internal static class SettingsPagesBuilder
                 trailing: null),
         };
 
+        var initialPatternDraft = ctx.InitialSourceExclusionPatternDraft ?? string.Empty;
         var patternInput = new TextBox
         {
+            Tag = SourceExclusionPatternInputTag,
+            Text = initialPatternDraft,
             PlaceholderText = ctx.LocaleStore.T("source_exclusion_pattern_hint"),
             FontFamily = fontFamily,
             FontSize = 13,
@@ -774,7 +781,11 @@ internal static class SettingsPagesBuilder
             _ = ctx.SettingsStore.AddSourceExclusionPattern(value);
         }
 
-        addPatternBtn = CreateTonalPillButton(ctx, ctx.LocaleStore.T("add"), enabled: false, onClick: SubmitPattern);
+        addPatternBtn = CreateTonalPillButton(
+            ctx,
+            ctx.LocaleStore.T("add"),
+            enabled: !string.IsNullOrWhiteSpace(initialPatternDraft),
+            onClick: SubmitPattern);
         patternInput.TextChanged += (_, _) =>
         {
             var canSubmit = !string.IsNullOrWhiteSpace(patternInput.Text);
@@ -932,6 +943,14 @@ internal static class SettingsPagesBuilder
             return SourceExclusionHelper.MergeCandidates(history, running, exclusions);
         });
 
+        var hostElement = xamlRoot.Content as FrameworkElement;
+        var initialIsDark = hostElement is not null
+            ? hostElement.ActualTheme == ElementTheme.Dark
+            : ctx.Palette.IsDark;
+        var initialPalette = initialIsDark == ctx.Palette.IsDark
+            ? ctx.Palette
+            : ThemePaletteHelper.Resolve(initialIsDark ? ThemeMode.Dark : ThemeMode.Light, initialIsDark);
+
         var body = new StackPanel
         {
             Orientation = Orientation.Vertical,
@@ -939,28 +958,32 @@ internal static class SettingsPagesBuilder
             Width = 340,
         };
 
-        body.Children.Add(new TextBlock
+        var descBlock = new TextBlock
         {
             Text = ctx.LocaleStore.T("source_exclusion_pick_desc"),
             FontFamily = fontFamily,
             FontSize = 13,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
-        });
+        };
+        body.Children.Add(descBlock);
 
         ContentDialog? dialog = null;
+        TextBlock? emptyBlock = null;
+        Border? listBorder = null;
+        var candidateLabels = new List<TextBlock>();
+        var fallbackIconTiles = new List<(Border Tile, CrossPasteIconView Icon)>();
 
         if (candidates.Count == 0)
         {
-            body.Children.Add(new TextBlock
+            emptyBlock = new TextBlock
             {
                 Text = ctx.LocaleStore.T("source_exclusion_no_candidates"),
                 FontFamily = fontFamily,
                 FontSize = 13,
-                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 6, 0, 6),
-            });
+            };
+            body.Children.Add(emptyBlock);
         }
         else
         {
@@ -974,17 +997,24 @@ internal static class SettingsPagesBuilder
                     Spacing = 12,
                     VerticalAlignment = VerticalAlignment.Center,
                 };
-                rowContent.Children.Add(CreateSourceAppIcon(ctx, captured, size: 24));
-                rowContent.Children.Add(new TextBlock
+                var appIcon = CreateSourceAppIcon(ctx, captured, size: 24);
+                if (appIcon is Border tile && tile.Child is CrossPasteIconView fallbackIcon)
+                {
+                    fallbackIconTiles.Add((tile, fallbackIcon));
+                }
+                rowContent.Children.Add(appIcon);
+
+                var candidateLabel = new TextBlock
                 {
                     Text = captured,
                     FontFamily = fontFamily,
                     FontSize = 14,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     MaxLines = 1,
                     VerticalAlignment = VerticalAlignment.Center,
-                });
+                };
+                candidateLabels.Add(candidateLabel);
+                rowContent.Children.Add(candidateLabel);
 
                 var btn = new Button
                 {
@@ -1004,10 +1034,9 @@ internal static class SettingsPagesBuilder
                 listStack.Children.Add(btn);
             }
 
-            body.Children.Add(new Border
+            listBorder = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.SurfaceContainerHigh),
                 Padding = new Thickness(4),
                 Child = new ScrollViewer
                 {
@@ -1015,8 +1044,39 @@ internal static class SettingsPagesBuilder
                     VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                     Content = listStack,
                 },
-            });
+            };
+            body.Children.Add(listBorder);
         }
+
+        void ApplyDialogTheme(ThemePalette palette)
+        {
+            var mutedBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant);
+            var primaryTextBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface);
+            descBlock.Foreground = mutedBrush;
+            if (emptyBlock is not null)
+            {
+                emptyBlock.Foreground = mutedBrush;
+            }
+            if (listBorder is not null)
+            {
+                listBorder.Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHigh);
+            }
+            foreach (var label in candidateLabels)
+            {
+                label.Foreground = primaryTextBrush;
+            }
+            if (fallbackIconTiles.Count > 0)
+            {
+                var tileBg = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHighest);
+                foreach (var (tile, icon) in fallbackIconTiles)
+                {
+                    tile.Background = tileBg;
+                    icon.Foreground = mutedBrush;
+                }
+            }
+        }
+
+        ApplyDialogTheme(initialPalette);
 
         dialog = new ContentDialog
         {
@@ -1026,10 +1086,33 @@ internal static class SettingsPagesBuilder
             PrimaryButtonText = ctx.LocaleStore.T("source_exclusion_browse"),
             CloseButtonText = ctx.LocaleStore.T("cancel"),
             DefaultButton = ContentDialogButton.Close,
-            RequestedTheme = ctx.Palette.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            RequestedTheme = initialIsDark ? ElementTheme.Dark : ElementTheme.Light,
         };
 
-        var result = await dialog.ShowAsync();
+        TypedEventHandler<FrameworkElement, object>? onActualThemeChanged = null;
+        if (hostElement is not null)
+        {
+            onActualThemeChanged = (sender, _) =>
+            {
+                var nextIsDark = sender.ActualTheme == ElementTheme.Dark;
+                dialog.RequestedTheme = sender.ActualTheme;
+                ApplyDialogTheme(ThemePaletteHelper.Resolve(nextIsDark ? ThemeMode.Dark : ThemeMode.Light, nextIsDark));
+            };
+            hostElement.ActualThemeChanged += onActualThemeChanged;
+        }
+
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        finally
+        {
+            if (hostElement is not null && onActualThemeChanged is not null)
+            {
+                hostElement.ActualThemeChanged -= onActualThemeChanged;
+            }
+        }
         if (result == ContentDialogResult.Primary)
         {
             var picked = Win32Interop.PickExecutableFile(ctx.OwnerHwnd);

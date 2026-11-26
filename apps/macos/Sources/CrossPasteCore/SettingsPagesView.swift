@@ -1357,6 +1357,8 @@ struct SourceControlView: View {
             )
             .environment(\.crossPasteTheme, theme)
             .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
+            .environment(\.colorScheme, theme.colorScheme)
+            .preferredColorScheme(theme.colorScheme)
         }
     }
 
