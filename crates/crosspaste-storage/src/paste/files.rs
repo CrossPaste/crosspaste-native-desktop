@@ -619,6 +619,41 @@ fn generated_rendering_file_path(
         .join(create_paste_relative_path(coordinate, file_name))
 }
 
+/// Content-addressed target path (`opengraph/<app>/<date>/<id>/openGraphImage-<hash>.png`)
+/// for a URL item's rendered OpenGraph preview image. Returns `None` for non-URL items or
+/// bundled marketing items.
+pub fn url_rendering_target_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
+        return None;
+    }
+    Some(generated_rendering_file_path(
+        coordinate,
+        provider,
+        &format!("openGraphImage-{}.png", item.hash()),
+    ))
+}
+
+/// Legacy target path (`opengraph/<app>/<date>/<id>/openGraphImage.png`) written by older
+/// CrossPaste releases before content-addressed preview filenames.
+pub fn url_legacy_rendering_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
+        return None;
+    }
+    Some(generated_rendering_file_path(
+        coordinate,
+        provider,
+        OPEN_GRAPH_IMAGE,
+    ))
+}
+
 /// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
 /// (preferring the content-addressed `openGraphImage-<hash>.png` and falling back to legacy
 /// `openGraphImage.png`), or `None` when no preview image has been generated yet.
@@ -627,18 +662,11 @@ pub fn url_rendering_file_path(
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
 ) -> Option<PathBuf> {
-    if !matches!(item, PasteItem::Url(_)) {
-        return None;
-    }
-    let content_addressed = generated_rendering_file_path(
-        coordinate,
-        provider,
-        &format!("openGraphImage-{}.png", item.hash()),
-    );
+    let content_addressed = url_rendering_target_path(item, coordinate, provider)?;
     if content_addressed.is_file() {
         return Some(content_addressed);
     }
-    let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
+    let legacy = url_legacy_rendering_path(item, coordinate, provider)?;
     if legacy.is_file() {
         return Some(legacy);
     }

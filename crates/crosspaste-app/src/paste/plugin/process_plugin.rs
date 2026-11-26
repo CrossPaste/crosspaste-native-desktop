@@ -51,12 +51,30 @@ pub fn process_plugins_with_config(
     config_manager: Option<Arc<crate::config::ConfigManager>>,
     user_data_path_provider: Arc<UserDataPathProvider>,
 ) -> Vec<Box<dyn PasteProcessPlugin>> {
+    process_plugins_with_hooks(
+        max_non_file_bytes,
+        config_manager,
+        user_data_path_provider,
+        None,
+    )
+}
+
+/// Like [`process_plugins_with_config`], additionally accepting a watch channel notified whenever
+/// [`DiscardOversizedNonFilePlugin`] discards every item of a paste (matching Kotlin's warning
+/// notification `non_file_paste_discarded_too_large`).
+pub fn process_plugins_with_hooks(
+    max_non_file_bytes: i64,
+    config_manager: Option<Arc<crate::config::ConfigManager>>,
+    user_data_path_provider: Arc<UserDataPathProvider>,
+    on_oversized_all_discarded: Option<tokio::sync::watch::Sender<u64>>,
+) -> Vec<Box<dyn PasteProcessPlugin>> {
     let provider = user_data_path_provider;
     vec![
         Box::new(RemoveInvalidPlugin),
         Box::new(DiscardOversizedNonFilePlugin {
             max_non_file_bytes,
             config_manager,
+            on_all_discarded: on_oversized_all_discarded,
         }),
         Box::new(DistinctPlugin {
             user_data_path_provider: provider.clone(),
@@ -112,11 +130,11 @@ fn is_non_file_paste_type(paste_type: PasteType) -> bool {
 }
 
 /// Drops non-file items larger than `maxNonFilePasteSize`; files and images are governed by the
-/// file sync limits instead. Kotlin notifies the user when every item is dropped; there is no
-/// notification yet, so that is logged.
+/// file sync limits instead. Notifies `on_all_discarded` when every item of a paste is dropped.
 pub struct DiscardOversizedNonFilePlugin {
     pub max_non_file_bytes: i64,
     pub config_manager: Option<Arc<crate::config::ConfigManager>>,
+    pub on_all_discarded: Option<tokio::sync::watch::Sender<u64>>,
 }
 
 impl DiscardOversizedNonFilePlugin {
@@ -162,6 +180,9 @@ impl PasteProcessPlugin for DiscardOversizedNonFilePlugin {
                 "Every item of paste {} was too large to keep",
                 coordinate.id
             );
+            if let Some(tx) = &self.on_all_discarded {
+                tx.send_modify(|count| *count = count.wrapping_add(1));
+            }
         }
         retained
     }
@@ -709,11 +730,14 @@ mod tests {
 
     #[test]
     fn oversized_items_are_dropped_and_the_rest_kept() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
         let plugin = DiscardOversizedNonFilePlugin {
             max_non_file_bytes: MAX,
             config_manager: None,
+            on_all_discarded: Some(tx),
         };
         assert!(run(&plugin, vec![sized_text("oversized", MAX + 1)]).is_empty());
+        assert_eq!(*rx.borrow(), 1);
         assert_eq!(
             run(
                 &plugin,
@@ -721,9 +745,11 @@ mod tests {
             ),
             vec![text("small")]
         );
+        assert_eq!(*rx.borrow(), 1);
         assert!(run(&plugin, Vec::new()).is_empty());
         let at_limit = vec![sized_text("at-limit", MAX)];
         assert_eq!(run(&plugin, at_limit.clone()), at_limit);
+        assert_eq!(*rx.borrow(), 1);
     }
 
     #[test]
@@ -731,6 +757,7 @@ mod tests {
         let plugin = DiscardOversizedNonFilePlugin {
             max_non_file_bytes: 64 * 1024 * 1024,
             config_manager: None,
+            on_all_discarded: None,
         };
         let items = vec![sized_text("oversized", MAX + 1)];
         assert_eq!(run(&plugin, items.clone()), items);

@@ -208,6 +208,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
     public var onEndSearchWindowHeightPreview: (() -> Void)?
+    public var onDropPastePayload: ((DroppedPastePayload) -> Void)?
     public var onQuitApplication: (() -> Void)?
 
     public init(
@@ -431,6 +432,9 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             },
             onEndSearchWindowHeightPreview: { [weak self] in
                 self?.onEndSearchWindowHeightPreview?()
+            },
+            onDropPastePayload: { [weak self] payload in
+                self?.onDropPastePayload?(payload)
             },
             onQuit: { [weak self] in
                 self?.onQuitApplication?()

@@ -77,6 +77,7 @@ impl PasteClient {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         let default_redirects = reqwest::redirect::Policy::default();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .default_headers(headers)
             .timeout(DEFAULT_TIMEOUT)
             .no_proxy()

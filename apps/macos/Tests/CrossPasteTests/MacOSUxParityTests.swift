@@ -1,0 +1,175 @@
+import AppKit
+import CrossPasteFFI
+import Foundation
+import XCTest
+
+@testable import CrossPasteCore
+
+@MainActor
+final class MacOSUxParityTests: XCTestCase {
+    private final class DummyTarget: NSObject {
+        @objc func dummyAction() {}
+    }
+
+    func testMainMenuControllerStructureAndRelocalization() throws {
+        let localeStore = LocaleStore()
+        let target = DummyTarget()
+        let sel = #selector(DummyTarget.dummyAction)
+
+        let controller = MainMenuController(
+            localeStore: localeStore,
+            actions: MainMenuActions(
+                target: target,
+                about: sel,
+                devices: sel,
+                pairingCode: sel,
+                settings: sel,
+                extensions: sel,
+                importData: sel,
+                exportData: sel,
+                shortcutKeys: sel,
+                checkForUpdates: sel,
+                faq: sel,
+                quit: sel
+            )
+        )
+
+        // 5 top-level menus: App ("CrossPaste"), Edit, Sync, Action, Help.
+        XCTAssertEqual(controller.mainMenu.items.count, 5)
+        let appSubmenu = controller.mainMenu.items[0].submenu
+        let editSubmenu = controller.mainMenu.items[1].submenu
+        let syncSubmenu = controller.mainMenu.items[2].submenu
+        let actionSubmenu = controller.mainMenu.items[3].submenu
+        let helpSubmenu = controller.mainMenu.items[4].submenu
+
+        XCTAssertNotNil(appSubmenu)
+        XCTAssertNotNil(editSubmenu)
+        XCTAssertEqual(syncSubmenu?.items.count, 2)
+        XCTAssertEqual(actionSubmenu?.items.count, 4)
+        XCTAssertEqual(helpSubmenu?.items.count, 4)
+
+        // Edit menu exposes standard Cocoa responder selectors for text fields/views.
+        let editKeyEquivalents = editSubmenu?.items.map(\.keyEquivalent) ?? []
+        XCTAssertTrue(editKeyEquivalents.contains("c"))
+        XCTAssertTrue(editKeyEquivalents.contains("v"))
+        XCTAssertTrue(editKeyEquivalents.contains("x"))
+        XCTAssertTrue(editKeyEquivalents.contains("a"))
+        XCTAssertTrue(editKeyEquivalents.contains("z"))
+
+        // App menu exposes About, Settings (Cmd+,), and Quit (Cmd+Q).
+        let appKeyEquivalents = appSubmenu?.items.map(\.keyEquivalent) ?? []
+        XCTAssertTrue(appKeyEquivalents.contains(","))
+        XCTAssertTrue(appKeyEquivalents.contains("q"))
+
+        // Switching to Persian updates titles and switches menus to right-to-left.
+        let beforeSyncTitle = controller.mainMenu.items[2].title
+        try localeStore.setLocale("fa")
+        controller.refreshLocalization(localeStore: localeStore)
+        XCTAssertEqual(controller.mainMenu.userInterfaceLayoutDirection, .rightToLeft)
+        XCTAssertEqual(syncSubmenu?.userInterfaceLayoutDirection, .rightToLeft)
+        XCTAssertEqual(controller.mainMenu.items[2].title, localeStore.t("sync"))
+        XCTAssertNotEqual(beforeSyncTitle, controller.mainMenu.items[2].title)
+    }
+
+    func testNotificationStorePlaysSoundsAndRoutesSystemAlerts() {
+        let store = NotificationStore()
+        var playedSounds: [NotificationMessageType] = []
+        var systemAlerts: [UiNotification] = []
+        var soundEnabled = true
+        var overlayVisible = false
+        var systemAccepted = true
+
+        store.isSoundEnabled = { soundEnabled }
+        store.isInAppOverlayVisible = { overlayVisible }
+        store.soundPlayer = { playedSounds.append($0) }
+        store.systemNotifier = { notification in
+            systemAlerts.append(notification)
+            return systemAccepted
+        }
+
+        // Hidden overlay + warning routes to system alert instead of in-app toast stack.
+        store.pushLocal(title: "Too large", messageType: .warning, durationMs: nil)
+        XCTAssertEqual(playedSounds, [.warning])
+        XCTAssertEqual(systemAlerts.count, 1)
+        XCTAssertTrue(store.activeToasts.isEmpty)
+
+        // Hidden overlay + info stays in-app (matches DesktopNotificationManager.needsSystemNotification).
+        store.pushLocal(title: "Copied", messageType: .info, durationMs: nil)
+        XCTAssertEqual(systemAlerts.count, 1)
+        XCTAssertEqual(store.activeToasts.count, 1)
+
+        // When system alert delivery fails, error falls back to in-app toast.
+        systemAccepted = false
+        store.pushLocal(title: "Sync error", messageType: .error, durationMs: nil)
+        XCTAssertEqual(systemAlerts.count, 2)
+        XCTAssertEqual(store.activeToasts.count, 2)
+
+        // Disabling sound suppresses sound playback.
+        soundEnabled = false
+        overlayVisible = true
+        let countBefore = playedSounds.count
+        store.pushLocal(title: "Done", messageType: .success, durationMs: nil)
+        XCTAssertEqual(playedSounds.count, countBefore)
+    }
+
+    func testMainWindowDropExtractorIdentifiesSingleImportArchive() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-drop-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let archiveFile = tempDir.appendingPathComponent("backup.DATA")
+        try Data("zip".utf8).write(to: archiveFile)
+        let plainFile = tempDir.appendingPathComponent("note.txt")
+        try Data("hi".utf8).write(to: plainFile)
+
+        let singleArchivePayload = DroppedPastePayload(
+            source: "Finder",
+            filePaths: [archiveFile.path],
+            text: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            imageBytes: nil
+        )
+        XCTAssertEqual(
+            MainWindowDropExtractor.singleImportArchiveURL(from: singleArchivePayload),
+            archiveFile
+        )
+        XCTAssertFalse(MainWindowDropExtractor.isEmpty(singleArchivePayload))
+
+        // Multi-file drop or non-.data file is NOT treated as a single import archive.
+        let multiFilePayload = DroppedPastePayload(
+            source: "Finder",
+            filePaths: [archiveFile.path, plainFile.path],
+            text: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            imageBytes: nil
+        )
+        XCTAssertNil(MainWindowDropExtractor.singleImportArchiveURL(from: multiFilePayload))
+
+        let plainPayload = DroppedPastePayload(
+            source: "Finder",
+            filePaths: [plainFile.path],
+            text: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            imageBytes: nil
+        )
+        XCTAssertNil(MainWindowDropExtractor.singleImportArchiveURL(from: plainPayload))
+
+        let emptyPayload = DroppedPastePayload(
+            source: nil,
+            filePaths: [],
+            text: nil,
+            html: nil,
+            rtf: nil,
+            url: nil,
+            imageBytes: nil
+        )
+        XCTAssertTrue(MainWindowDropExtractor.isEmpty(emptyPayload))
+    }
+}
