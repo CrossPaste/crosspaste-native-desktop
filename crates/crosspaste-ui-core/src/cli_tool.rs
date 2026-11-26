@@ -12,6 +12,7 @@ use std::fs;
 #[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -19,10 +20,13 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MACOS_LINK_PATH: &str = "/usr/local/bin/crosspaste";
 pub const UNIX_COMMAND_NAME: &str = "crosspaste";
 pub const WINDOWS_COMMAND_NAME: &str = "crosspaste-cli";
+/// `cmd.exe` reads at most 8191 characters of an environment variable; refuse to grow the
+/// combined machine + user PATH past this threshold (matches Kotlin `WindowsUserPathManager`).
+pub const MAX_COMBINED_PATH_CHARS: usize = 8191;
 const RESOLVED_MARKER: &str = "__CROSSPASTE_RESOLVED__";
-#[cfg(unix)]
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(any(unix, windows))]
 const MAX_PROBE_BYTES: usize = 64 * 1024;
 
 /// Installation state matching Kotlin `CliSymlinkState`.
@@ -141,9 +145,9 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
     };
 
     if let Some(exe) = current_exe {
-        if let Some(macos_dir) = exe.parent() {
+        if let Some(exe_dir) = exe.parent() {
             // Packaged macOS bundle: Contents/Resources/bin/crosspaste-cli (matches Kotlin layout)
-            if let Some(contents_dir) = macos_dir.parent() {
+            if let Some(contents_dir) = exe_dir.parent() {
                 for name in cli_names {
                     let bundled = contents_dir.join("Resources").join("bin").join(name);
                     if is_usable_cli_candidate(&bundled, Some(exe)) {
@@ -151,8 +155,15 @@ fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
                     }
                 }
             }
+            // Packaged Windows / Linux bundle: <exe_dir>/bin/crosspaste-cli(.exe)
             for name in cli_names {
-                let sibling = macos_dir.join(name);
+                let bundled_bin = exe_dir.join("bin").join(name);
+                if is_usable_cli_candidate(&bundled_bin, Some(exe)) {
+                    return Some(bundled_bin);
+                }
+            }
+            for name in cli_names {
+                let sibling = exe_dir.join(name);
                 if is_usable_cli_candidate(&sibling, Some(exe)) {
                     return Some(sibling);
                 }
@@ -241,22 +252,192 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// `where.exe` prints one bare path per match; the first non-empty line wins.
+pub fn parse_where_path(output: &str) -> Option<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Whether `path` sits inside an installed MSIX package payload (`\WindowsApps\`).
+pub fn is_msix_payload_path(path: &str) -> bool {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    normalized.contains("\\windowsapps\\")
+}
+
+/// Canonical form for Windows PATH entry comparison: trimmed, unquoted, no trailing separator,
+/// lowercased (matching Kotlin `WindowsUserPathManager.canonicalPathEntry`).
+pub fn canonical_path_entry(entry: &str) -> String {
+    let trimmed = entry.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// Whether the semicolon-separated `path_value` contains `dir`, comparing both raw entries and
+/// expanded entries (for `REG_EXPAND_SZ` `%VAR%` references).
+pub fn path_value_contains_dir<F>(path_value: Option<&str>, dir: &str, expand: F) -> bool
+where
+    F: Fn(&str) -> String,
+{
+    let Some(path_value) = path_value else {
+        return false;
+    };
+    let target = canonical_path_entry(dir);
+    if target.is_empty() {
+        return false;
+    }
+    path_value.split(';').any(|entry| {
+        let canonical = canonical_path_entry(entry);
+        !canonical.is_empty()
+            && (canonical == target || canonical_path_entry(&expand(entry)) == target)
+    })
+}
+
+/// Appends `dir` to a semicolon-separated Windows PATH string, tolerating a trailing separator.
+pub fn append_to_path_value(path_value: Option<&str>, dir: &str) -> String {
+    match path_value {
+        None => dir.to_owned(),
+        Some(v) if v.trim().is_empty() => dir.to_owned(),
+        Some(v) if v.ends_with(';') => format!("{v}{dir}"),
+        Some(v) => format!("{v};{dir}"),
+    }
+}
+
+/// Moves `dir` to the front of `path_value`, dropping duplicate entries equal to `dir` (raw or
+/// expanded) while preserving all other entries' text and order.
+pub fn promote_in_path_value<F>(path_value: Option<&str>, dir: &str, expand: F) -> String
+where
+    F: Fn(&str) -> String,
+{
+    let target = canonical_path_entry(dir);
+    let mut parts = Vec::new();
+    parts.push(dir.to_owned());
+    if let Some(raw) = path_value {
+        for entry in raw.split(';') {
+            let canonical = canonical_path_entry(entry);
+            if !canonical.is_empty()
+                && canonical != target
+                && canonical_path_entry(&expand(entry)) != target
+            {
+                parts.push(entry.to_owned());
+            }
+        }
+    }
+    parts.join(";")
+}
+
+/// Pure Windows CLI state machine matching Kotlin `CliSymlinkService.computeWindowsState`.
+pub fn compute_windows_cli_state<FOnPath, FResolves>(
+    binary: Option<&Path>,
+    is_on_path: FOnPath,
+    resolves_to_binary: FResolves,
+) -> CliSymlinkState
+where
+    FOnPath: FnOnce(&str) -> bool,
+    FResolves: FnOnce(&Path) -> bool,
+{
+    let Some(binary) = binary.filter(|p| p.is_file()) else {
+        return CliSymlinkState::BinaryMissing;
+    };
+    let binary_str = binary.to_string_lossy();
+    if is_msix_payload_path(&binary_str) {
+        return CliSymlinkState::ExternallyManaged;
+    }
+    let Some(bin_dir) = binary.parent().and_then(|p| p.to_str()) else {
+        return CliSymlinkState::ExternallyManaged;
+    };
+    if !is_on_path(bin_dir) {
+        return CliSymlinkState::NotInstalled;
+    }
+    if resolves_to_binary(binary) {
+        CliSymlinkState::Installed
+    } else {
+        CliSymlinkState::NeedsRepair
+    }
+}
+
+/// Pure Windows PATH install/repair coordinator matching Kotlin `CliSymlinkService.windowsPathInstall`.
+pub fn install_windows_path<FOnPath, FAdd, FPromote, FResolves>(
+    binary: Option<&Path>,
+    mut is_on_path: FOnPath,
+    mut add_to_user_path: FAdd,
+    mut promote_to_front: FPromote,
+    mut resolves_to_binary: FResolves,
+) -> CliInstallResult
+where
+    FOnPath: FnMut(&str) -> bool,
+    FAdd: FnMut(&str) -> bool,
+    FPromote: FnMut(&str) -> bool,
+    FResolves: FnMut(&Path) -> bool,
+{
+    let current = compute_windows_cli_state(binary, &mut is_on_path, &mut resolves_to_binary);
+    if !matches!(
+        current,
+        CliSymlinkState::NotInstalled | CliSymlinkState::NeedsRepair
+    ) {
+        return CliInstallResult::Failure;
+    }
+    let Some(binary) = binary else {
+        return CliInstallResult::Failure;
+    };
+    let Some(bin_dir) = binary.parent().and_then(|p| p.to_str()) else {
+        return CliInstallResult::Failure;
+    };
+    if !add_to_user_path(bin_dir) {
+        return CliInstallResult::Failure;
+    }
+    if !resolves_to_binary(binary) && !promote_to_front(bin_dir) {
+        return CliInstallResult::Failure;
+    }
+    let final_state =
+        compute_windows_cli_state(Some(binary), &mut is_on_path, &mut resolves_to_binary);
+    if final_state == CliSymlinkState::Installed {
+        CliInstallResult::Success
+    } else {
+        CliInstallResult::Failure
+    }
+}
+
 /// Probes current CLI installation status and (optionally) login shell resolution.
 pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
     let binary = resolve_default_cli_binary();
-    let link_path = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
     let command_name = if cfg!(windows) {
         WINDOWS_COMMAND_NAME.to_owned()
     } else {
         UNIX_COMMAND_NAME.to_owned()
     };
 
-    let state = if cfg!(target_os = "macos") {
-        compute_macos_symlink_state(binary.as_deref(), &link_path)
-    } else if binary.as_deref().is_some_and(Path::is_file) {
-        CliSymlinkState::ExternallyManaged
-    } else {
-        CliSymlinkState::BinaryMissing
+    #[cfg(target_os = "macos")]
+    let (state, link_path) = {
+        let lp = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
+        let st = compute_macos_symlink_state(binary.as_deref(), &lp);
+        (st, lp.to_string_lossy().into_owned())
+    };
+
+    #[cfg(windows)]
+    let (state, link_path) = {
+        let st = win_path::compute_state(binary.as_deref(), &command_name);
+        let lp = binary
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        (st, lp)
+    };
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (state, link_path) = {
+        let st = if binary.as_deref().is_some_and(Path::is_file) {
+            CliSymlinkState::ExternallyManaged
+        } else {
+            CliSymlinkState::BinaryMissing
+        };
+        (st, DEFAULT_MACOS_LINK_PATH.to_owned())
     };
 
     let shells = if probe_shells {
@@ -269,18 +450,33 @@ pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
         state,
         command_name,
         binary_path: binary.map(|p| p.to_string_lossy().into_owned()),
-        link_path: link_path.to_string_lossy().into_owned(),
+        link_path,
         shells,
     }
 }
 
-/// Installs or repairs the `/usr/local/bin/crosspaste` symlink on macOS.
+/// Installs or repairs the CLI terminal command:
+/// - macOS: creates or repairs `/usr/local/bin/crosspaste` symlink
+/// - Windows (non-MSIX): adds/promotes the CLI folder in `HKCU\Environment\Path`
 pub fn install_cli_tool() -> CliInstallResult {
     let binary = resolve_default_cli_binary();
-    let link_path = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
-    install_macos_symlink(binary.as_deref(), &link_path, osascript_install_symlink)
+    #[cfg(target_os = "macos")]
+    {
+        let link_path = PathBuf::from(DEFAULT_MACOS_LINK_PATH);
+        install_macos_symlink(binary.as_deref(), &link_path, osascript_install_symlink)
+    }
+    #[cfg(windows)]
+    {
+        win_path::install(binary.as_deref(), WINDOWS_COMMAND_NAME)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = binary;
+        CliInstallResult::Failure
+    }
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn install_macos_symlink<F>(
     binary: Option<&Path>,
     link_path: &Path,
@@ -318,6 +514,7 @@ where
 /// Attempts direct symlink creation without privilege escalation.
 /// Returns `Some(Failure)` on foreign-file conflict (must never escalate to delete it),
 /// `Some(Success)` when created directly, or `None` when escalation should be attempted.
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn attempt_direct_symlink_install(binary: &Path, link_path: &Path) -> Option<CliInstallResult> {
     if let Ok(meta) = fs::symlink_metadata(link_path) {
         if !meta.file_type().is_symlink() {
@@ -357,6 +554,7 @@ fn attempt_direct_symlink_install(binary: &Path, link_path: &Path) -> Option<Cli
 }
 
 /// Escalated macOS symlink creation via `osascript` matching Kotlin `CliSymlinkService.osascriptInstall`.
+#[cfg(target_os = "macos")]
 fn osascript_install_symlink(cli_binary: &Path, link: &Path) -> CliInstallResult {
     let dir = link.parent().unwrap_or(link);
     let script = concat!(
@@ -429,10 +627,419 @@ pub fn probe_shell_availability(command_name: &str) -> Vec<ShellAvailability> {
             })
             .collect()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win_path::probe_shell_availability(command_name)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = command_name;
         Vec::new()
+    }
+}
+
+#[cfg(windows)]
+mod win_path {
+    use std::io;
+    use std::os::windows::process::CommandExt;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ,
+        REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+
+    use super::{
+        CliInstallResult, CliSymlinkState, MAX_COMBINED_PATH_CHARS, MAX_PROBE_BYTES, PROBE_TIMEOUT,
+        RESOLVED_MARKER, ShellAvailability, append_to_path_value, canonical_path_entry,
+        compute_windows_cli_state, install_windows_path, parse_resolved_command, parse_where_path,
+        path_value_contains_dir, promote_in_path_value,
+    };
+
+    const USER_ENV_KEY: &str = "Environment";
+    const MACHINE_ENV_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    const PATH_VALUE: &str = "Path";
+    const BROADCAST_PER_WINDOW_TIMEOUT_MS: u32 = 1000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct HkeyGuard(HKEY);
+    impl Drop for HkeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open registry key handle.
+                unsafe { RegCloseKey(self.0) };
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn expand_env(value: &str) -> String {
+        let input = to_wide_nul(value);
+        // SAFETY: Query required output length with null destination buffer.
+        let required = unsafe { ExpandEnvironmentStringsW(input.as_ptr(), ptr::null_mut(), 0) };
+        if required == 0 {
+            return value.to_owned();
+        }
+        let mut buf = vec![0u16; required as usize];
+        // SAFETY: `buf` has capacity `required` UTF-16 code units.
+        let written =
+            unsafe { ExpandEnvironmentStringsW(input.as_ptr(), buf.as_mut_ptr(), required) };
+        if written == 0 || written > required {
+            return value.to_owned();
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// Reads raw (unexpanded) `Path` string and whether its type is `REG_EXPAND_SZ`.
+    /// Missing value returns `Ok((None, true))`.
+    fn read_raw_path(root: HKEY, key_path: &str) -> io::Result<(Option<String>, bool)> {
+        let subkey_w = to_wide_nul(key_path);
+        let value_w = to_wide_nul(PATH_VALUE);
+        let mut hkey: HKEY = ptr::null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        let open_status = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok((None, true));
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(open_status as i32));
+        }
+        let _guard = HkeyGuard(hkey);
+
+        let mut value_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: First query gets the byte length of the value.
+        let size_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if size_status == ERROR_FILE_NOT_FOUND {
+            return Ok((None, true));
+        }
+        if size_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(size_status as i32));
+        }
+        if value_type != REG_SZ && value_type != REG_EXPAND_SZ {
+            return Ok((None, true));
+        }
+        let expandable = value_type == REG_EXPAND_SZ;
+        if byte_len == 0 {
+            return Ok((Some(String::new()), expandable));
+        }
+
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` has `actual_len` writable bytes.
+        let read_status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if read_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(read_status as i32));
+        }
+        let utf16_len = (actual_len as usize) / 2;
+        let slice = &buf[..utf16_len.min(buf.len())];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Ok((Some(String::from_utf16_lossy(&slice[..end])), expandable))
+    }
+
+    fn read_expanded_path(root: HKEY, key_path: &str) -> Option<String> {
+        read_raw_path(root, key_path)
+            .ok()
+            .and_then(|(raw, _)| raw)
+            .map(|s| expand_env(&s))
+    }
+
+    fn write_user_path(value: &str, expandable: bool) -> io::Result<()> {
+        let subkey_w = to_wide_nul(USER_ENV_KEY);
+        let value_w = to_wide_nul(PATH_VALUE);
+        let data_w = to_wide_nul(value);
+        let mut hkey: HKEY = ptr::null_mut();
+
+        // SAFETY: `subkey_w` is NUL-terminated UTF-16.
+        let create_status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        if create_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(create_status as i32));
+        }
+        let _guard = HkeyGuard(hkey);
+
+        let reg_type = if expandable { REG_EXPAND_SZ } else { REG_SZ };
+        let byte_len = (data_w.len() * 2) as u32;
+        // SAFETY: `data_w` is NUL-terminated UTF-16 with length `byte_len` bytes.
+        let set_status = unsafe {
+            RegSetValueExW(
+                hkey,
+                value_w.as_ptr(),
+                0,
+                reg_type,
+                data_w.as_ptr().cast::<u8>(),
+                byte_len,
+            )
+        };
+        if set_status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(set_status as i32));
+        }
+        Ok(())
+    }
+
+    fn broadcast_environment_change() {
+        let param = to_wide_nul("Environment");
+        let mut _result: usize = 0;
+        // SAFETY: `param` is NUL-terminated UTF-16 kept alive across the synchronous call.
+        let ret = unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0,
+                param.as_ptr() as isize,
+                SMTO_ABORTIFHUNG,
+                BROADCAST_PER_WINDOW_TIMEOUT_MS,
+                &mut _result,
+            )
+        };
+        if ret == 0 {
+            tracing::warn!(
+                "WM_SETTINGCHANGE broadcast timed out or failed; open terminals may need a re-login"
+            );
+        }
+    }
+
+    fn new_process_path() -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(machine) = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY)
+            && !machine.is_empty()
+        {
+            parts.push(machine);
+        }
+        if let Some(user) = read_expanded_path(HKEY_CURRENT_USER, USER_ENV_KEY)
+            && !user.is_empty()
+        {
+            parts.push(user);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(";"))
+        }
+    }
+
+    fn is_on_path(dir: &str) -> bool {
+        let user_raw = match read_raw_path(HKEY_CURRENT_USER, USER_ENV_KEY) {
+            Ok((raw, _)) => raw,
+            Err(err) => {
+                tracing::warn!(%err, "Failed to read HKCU Environment Path");
+                None
+            }
+        };
+        if path_value_contains_dir(user_raw.as_deref(), dir, expand_env) {
+            return true;
+        }
+        let machine = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY);
+        path_value_contains_dir(machine.as_deref(), dir, expand_env)
+    }
+
+    fn edit_user_path<F>(dir: &str, transform: F) -> bool
+    where
+        F: FnOnce(Option<&str>) -> String,
+    {
+        let (raw, expandable) = match read_raw_path(HKEY_CURRENT_USER, USER_ENV_KEY) {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(%err, "Failed to read HKCU Environment Path");
+                return false;
+            }
+        };
+        let updated = transform(raw.as_deref());
+        if raw.as_deref() != Some(updated.as_str()) {
+            let machine = read_expanded_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_KEY);
+            let combined_len =
+                append_to_path_value(machine.as_deref(), &expand_env(&updated)).len();
+            if combined_len > MAX_COMBINED_PATH_CHARS {
+                tracing::warn!(
+                    combined_len,
+                    limit = MAX_COMBINED_PATH_CHARS,
+                    dir,
+                    "Refusing to grow PATH beyond Windows cmd.exe limit"
+                );
+                return false;
+            }
+            if let Err(err) = write_user_path(&updated, expandable) {
+                tracing::warn!(%err, dir, "Failed to write HKCU Environment Path");
+                return false;
+            }
+        }
+        broadcast_environment_change();
+        true
+    }
+
+    fn add_to_user_path(dir: &str) -> bool {
+        edit_user_path(dir, |raw| {
+            if path_value_contains_dir(raw, dir, expand_env) {
+                raw.unwrap_or_default().to_owned()
+            } else {
+                append_to_path_value(raw, dir)
+            }
+        })
+    }
+
+    fn promote_to_user_path_front(dir: &str) -> bool {
+        edit_user_path(dir, |raw| promote_in_path_value(raw, dir, expand_env))
+    }
+
+    fn run_probe_process<P>(
+        program: &str,
+        args: &[&str],
+        env_path: Option<&str>,
+        parse: P,
+        timeout: Duration,
+    ) -> Option<String>
+    where
+        P: Fn(&str) -> Option<String> + Send + 'static,
+    {
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(path) = env_path {
+            cmd.env("Path", path);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while buf.len() < MAX_PROBE_BYTES {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let keep = (MAX_PROBE_BYTES - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                        let text = String::from_utf8_lossy(&buf);
+                        if text.contains('\n')
+                            && let Some(found) = parse(&text)
+                        {
+                            let _ = tx.send(Some(found));
+                            return;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&buf);
+            let _ = tx.send(parse(&text));
+        });
+
+        let deadline = Instant::now() + timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let answer = rx.recv_timeout(remaining).ok().flatten();
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        answer
+    }
+
+    fn resolves_to_binary(command_name: &str, binary: &Path) -> bool {
+        let env_path = new_process_path();
+        let Some(resolved) = run_probe_process(
+            "where.exe",
+            &[command_name],
+            env_path.as_deref(),
+            parse_where_path,
+            PROBE_TIMEOUT,
+        ) else {
+            return false;
+        };
+        canonical_path_entry(&resolved) == canonical_path_entry(&binary.to_string_lossy())
+    }
+
+    pub(super) fn compute_state(binary: Option<&Path>, command_name: &str) -> CliSymlinkState {
+        compute_windows_cli_state(binary, is_on_path, |b| resolves_to_binary(command_name, b))
+    }
+
+    pub(super) fn install(binary: Option<&Path>, command_name: &str) -> CliInstallResult {
+        install_windows_path(
+            binary,
+            is_on_path,
+            add_to_user_path,
+            promote_to_user_path_front,
+            |b| resolves_to_binary(command_name, b),
+        )
+    }
+
+    pub(super) fn probe_shell_availability(command_name: &str) -> Vec<ShellAvailability> {
+        let registry_path = new_process_path();
+        let cmd_resolved = run_probe_process(
+            "where.exe",
+            &[command_name],
+            registry_path.as_deref(),
+            parse_where_path,
+            PROBE_TIMEOUT,
+        );
+        let ps_script = format!(
+            "$p=(Get-Command {command_name} -ErrorAction SilentlyContinue).Source; if($p){{Write-Output ('{RESOLVED_MARKER}' + $p)}}"
+        );
+        let ps_resolved = run_probe_process(
+            "powershell.exe",
+            &["-NoProfile", "-NonInteractive", "-Command", &ps_script],
+            registry_path.as_deref(),
+            parse_resolved_command,
+            PROBE_TIMEOUT,
+        );
+        vec![
+            ShellAvailability {
+                shell: "cmd".to_owned(),
+                available: cmd_resolved.is_some(),
+                resolved_path: cmd_resolved,
+            },
+            ShellAvailability {
+                shell: "powershell".to_owned(),
+                available: ps_resolved.is_some(),
+                resolved_path: ps_resolved,
+            },
+        ]
     }
 }
 
@@ -565,6 +1172,7 @@ mod tests {
         assert_eq!(fs::read(&link).unwrap(), b"foreign");
     }
 
+    #[cfg(unix)]
     #[test]
     fn translocated_binary_path_is_detected() {
         let dir = tempfile::tempdir().unwrap();
@@ -607,5 +1215,114 @@ mod tests {
             resolve_cli_binary_from_exe(Some(&gui_exe)).as_deref(),
             Some(bundled_cli.as_path())
         );
+    }
+
+    #[test]
+    fn windows_path_helpers_match_kotlin_semantics() {
+        assert!(is_msix_payload_path(
+            r"C:\Program Files\WindowsApps\CrossPaste_1.0\app\bin\crosspaste-cli.exe"
+        ));
+        assert!(is_msix_payload_path(
+            "C:/Program Files/WindowsApps/CrossPaste/crosspaste-cli.exe"
+        ));
+        assert!(!is_msix_payload_path(
+            r"C:\Users\alice\CrossPaste\bin\crosspaste-cli.exe"
+        ));
+
+        assert_eq!(
+            canonical_path_entry(r#" "C:\Tools\CrossPaste\" "#),
+            r"c:\tools\crosspaste"
+        );
+
+        let expand = |s: &str| s.replace("%USERPROFILE%", r"C:\Users\alice");
+        assert!(path_value_contains_dir(
+            Some(r"C:\Windows;%USERPROFILE%\CrossPaste\bin;C:\Other"),
+            r"c:\users\alice\crosspaste\bin\",
+            expand
+        ));
+        assert!(!path_value_contains_dir(
+            Some(r"C:\Windows;C:\Other"),
+            r"C:\Users\alice\CrossPaste\bin",
+            expand
+        ));
+
+        assert_eq!(append_to_path_value(None, r"C:\App\bin"), r"C:\App\bin");
+        assert_eq!(
+            append_to_path_value(Some(r"C:\Windows;"), r"C:\App\bin"),
+            r"C:\Windows;C:\App\bin"
+        );
+        assert_eq!(
+            append_to_path_value(Some(r"C:\Windows"), r"C:\App\bin"),
+            r"C:\Windows;C:\App\bin"
+        );
+
+        assert_eq!(
+            promote_in_path_value(
+                Some(r"C:\First;%USERPROFILE%\CrossPaste\bin;C:\Last"),
+                r"C:\Users\alice\CrossPaste\bin",
+                expand
+            ),
+            r"C:\Users\alice\CrossPaste\bin;C:\First;C:\Last"
+        );
+
+        assert_eq!(
+            parse_where_path(
+                "\r\n  C:\\App\\bin\\crosspaste-cli.exe  \r\nC:\\Other\\crosspaste-cli.exe\r\n"
+            )
+            .as_deref(),
+            Some(r"C:\App\bin\crosspaste-cli.exe")
+        );
+        assert_eq!(parse_where_path("   \n\t\n"), None);
+    }
+
+    #[test]
+    fn windows_cli_state_machine_and_install_repair_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let binary = bin_dir.join("crosspaste-cli.exe");
+        fs::write(&binary, b"fake-exe").unwrap();
+
+        assert_eq!(
+            compute_windows_cli_state(None, |_| true, |_| true),
+            CliSymlinkState::BinaryMissing
+        );
+        assert_eq!(
+            compute_windows_cli_state(Some(&binary), |_| false, |_| false),
+            CliSymlinkState::NotInstalled
+        );
+        assert_eq!(
+            compute_windows_cli_state(Some(&binary), |_| true, |_| false),
+            CliSymlinkState::NeedsRepair
+        );
+        assert_eq!(
+            compute_windows_cli_state(Some(&binary), |_| true, |_| true),
+            CliSymlinkState::Installed
+        );
+
+        // Install from NotInstalled with shadow -> add + promote -> Installed.
+        let on_path = std::cell::Cell::new(false);
+        let promoted = std::cell::Cell::new(false);
+        let res = install_windows_path(
+            Some(&binary),
+            |_| on_path.get(),
+            |_| {
+                on_path.set(true);
+                true
+            },
+            |_| {
+                promoted.set(true);
+                true
+            },
+            |_| promoted.get(),
+        );
+        assert_eq!(res, CliInstallResult::Success);
+        assert!(on_path.get());
+        assert!(promoted.get());
+
+        // Machine-PATH shadow survives promotion -> Failure (never claims false success).
+        let res_shadowed =
+            install_windows_path(Some(&binary), |_| true, |_| true, |_| true, |_| false);
+        assert_eq!(res_shadowed, CliInstallResult::Failure);
     }
 }

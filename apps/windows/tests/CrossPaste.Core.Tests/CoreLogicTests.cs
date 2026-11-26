@@ -57,6 +57,12 @@ internal sealed class FakeNotificationSubscriptionHandle : INotificationSubscrip
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeNotificationCenterSubscriptionHandle : INotificationCenterSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+}
+
 internal sealed class FakeDevicesSubscriptionHandle : IDevicesSubscriptionHandle
 {
     public bool Cancelled { get; private set; }
@@ -301,6 +307,12 @@ internal sealed class FakeHost : ICrossPasteHost
     public SettingsSnapshot UpdateSettings(SettingsPatch patch)
     {
         AppliedPatches.Add(patch);
+        if (OnUpdateSettings is not null)
+        {
+            var custom = OnUpdateSettings(patch);
+            StoredSettings = custom;
+            return custom;
+        }
         var current = CurrentSettings();
         var next = current with
         {
@@ -626,6 +638,86 @@ internal sealed class FakeHost : ICrossPasteHost
         listener?.OnProgress(1.0f);
         return new ImportResult.Completed(3, 4);
     }
+
+    public NotificationCenterListener? LastNotificationCenterListener { get; private set; }
+    public FakeNotificationCenterSubscriptionHandle? LastNotificationCenterSubscription { get; private set; }
+    public Func<NotificationCenterSnapshot>? OnLoadSavedNotifications { get; set; }
+    public Func<NotificationCenterSnapshot>? OnCurrentSavedNotifications { get; set; }
+    public Func<NotificationCenterSnapshot>? OnClearSavedNotifications { get; set; }
+    public Func<SettingsSnapshot>? OnSeedChangelogVersionIfNeeded { get; set; }
+    public ChangelogEntry[] StoredChangelogEntries { get; set; } = Array.Empty<ChangelogEntry>();
+    public string StoredPluginsDirectory { get; set; } = @"C:\Users\dev\.crosspaste\plugins";
+    public NotificationCenterSnapshot StoredNotificationCenterSnapshot { get; set; } = new(
+        Revision: 1,
+        Loaded: true,
+        Entries: Array.Empty<SavedNotificationViewModel>(),
+        HasSavedNotifications: false);
+    public List<string> SavedNotificationTitleKeys { get; } = new();
+    public Func<SettingsPatch, SettingsSnapshot>? OnUpdateSettings { get; set; }
+
+    public NotificationCenterSnapshot LoadSavedNotifications() =>
+        OnLoadSavedNotifications is not null ? OnLoadSavedNotifications() : StoredNotificationCenterSnapshot;
+
+    public NotificationCenterSnapshot CurrentSavedNotifications() =>
+        OnCurrentSavedNotifications is not null ? OnCurrentSavedNotifications() : StoredNotificationCenterSnapshot;
+
+    public bool SaveNotification(
+        string titleKey,
+        string? messageKey,
+        NotificationMessageType messageType,
+        string? onceKey,
+        string[] messageArgs)
+    {
+        SavedNotificationTitleKeys.Add(titleKey);
+        return true;
+    }
+
+    public NotificationCenterSnapshot ClearSavedNotifications()
+    {
+        if (OnClearSavedNotifications is not null)
+        {
+            return OnClearSavedNotifications();
+        }
+
+        StoredNotificationCenterSnapshot = new(
+            Revision: StoredNotificationCenterSnapshot.Revision + 1,
+            Loaded: true,
+            Entries: Array.Empty<SavedNotificationViewModel>(),
+            HasSavedNotifications: false);
+        return StoredNotificationCenterSnapshot;
+    }
+
+    public INotificationCenterSubscriptionHandle SubscribeSavedNotifications(NotificationCenterListener listener)
+    {
+        LastNotificationCenterListener = listener;
+        var handle = new FakeNotificationCenterSubscriptionHandle();
+        LastNotificationCenterSubscription = handle;
+        return handle;
+    }
+
+    public SettingsSnapshot SeedChangelogVersionIfNeeded()
+    {
+        if (OnSeedChangelogVersionIfNeeded is not null)
+        {
+            return OnSeedChangelogVersionIfNeeded();
+        }
+
+        var current = CurrentSettings();
+        var seeded = current with
+        {
+            Revision = current.Revision + 1,
+            LastSeenChangelogVersion = string.IsNullOrEmpty(current.LastSeenChangelogVersion)
+                ? current.AppVersion
+                : current.LastSeenChangelogVersion,
+            ShowChangelogBadge = false,
+        };
+        StoredSettings = seeded;
+        return seeded;
+    }
+
+    public ChangelogEntry[] LoadChangelogEntries() => StoredChangelogEntries;
+
+    public string PluginsDirectory() => StoredPluginsDirectory;
 
     public void Shutdown()
     {
@@ -2363,6 +2455,339 @@ public sealed class CoreLogicTests
 
         migrationGate.TrySetResult();
         await WaitUntilAsync(dispatcher, () => !store.IsMigrating);
+    }
+
+    [Fact]
+    public void MainWindowRouteMetadata_MapsNotificationCenterAndExtensionSubRoutes()
+    {
+        Assert.Equal("notification_center", MainWindowRouteMetadata.TitleKey(MainWindowRoute.NotificationCenter));
+        Assert.Equal(MainWindowRoute.NotificationCenter, MainWindowRouteMetadata.SidebarRoot(MainWindowRoute.NotificationCenter));
+
+        Assert.Equal("mcp_settings", MainWindowRouteMetadata.TitleKey(MainWindowRoute.McpSettings));
+        Assert.Equal(MainWindowRoute.Extension, MainWindowRouteMetadata.SidebarRoot(MainWindowRoute.McpSettings));
+
+        Assert.Equal("command_line", MainWindowRouteMetadata.TitleKey(MainWindowRoute.CliTool));
+        Assert.Equal(MainWindowRoute.Extension, MainWindowRouteMetadata.SidebarRoot(MainWindowRoute.CliTool));
+
+        Assert.Equal("plugins", MainWindowRouteMetadata.TitleKey(MainWindowRoute.Plugins));
+        Assert.Equal(MainWindowRoute.Extension, MainWindowRouteMetadata.SidebarRoot(MainWindowRoute.Plugins));
+    }
+
+    [Fact]
+    public async Task NotificationStore_LoadsSubscribesClearsAndRespectsMonotonicRevision()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var notice1 = new SavedNotificationViewModel(
+            Id: "n-1",
+            TitleKey: "update_available",
+            Title: "A new version is available",
+            Message: "v3.1.0",
+            MessageType: NotificationMessageType.Info,
+            CreatedAtMs: 1_700_000_000_000,
+            RelativeTime: "Just now");
+        var host = new FakeHost
+        {
+            StoredNotificationCenterSnapshot = new NotificationCenterSnapshot(
+                Revision: 2,
+                Loaded: true,
+                Entries: [notice1],
+                HasSavedNotifications: true),
+        };
+
+        using var store = new NotificationStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+        store.Attach(host);
+        await WaitUntilAsync(dispatcher, () => store.IsNotificationCenterLoaded && store.SavedNotifications.Count == 1);
+
+        Assert.True(store.HasSavedNotifications);
+        Assert.Single(store.SavedNotifications);
+        Assert.Equal("n-1", store.SavedNotifications[0].Id);
+
+        // Stale revision is ignored.
+        host.LastNotificationCenterListener!.OnSnapshot(new NotificationCenterSnapshot(
+            Revision: 1,
+            Loaded: true,
+            Entries: Array.Empty<SavedNotificationViewModel>(),
+            HasSavedNotifications: false));
+        dispatcher.DrainAll();
+        Assert.Single(store.SavedNotifications);
+
+        // Newer snapshot updates entries.
+        var notice2 = notice1 with { Id = "n-2", RelativeTime = "5 seconds ago" };
+        host.LastNotificationCenterListener.OnSnapshot(new NotificationCenterSnapshot(
+            Revision: 3,
+            Loaded: true,
+            Entries: [notice2, notice1],
+            HasSavedNotifications: true));
+        dispatcher.DrainAll();
+        Assert.Equal(2, store.SavedNotifications.Count);
+
+        // Clear all empties list.
+        host.StoredNotificationCenterSnapshot = new NotificationCenterSnapshot(
+            Revision: 3,
+            Loaded: true,
+            Entries: [notice2, notice1],
+            HasSavedNotifications: true);
+        await store.ClearSavedNotificationsAsync();
+        dispatcher.DrainAll();
+        Assert.Empty(store.SavedNotifications);
+        Assert.False(store.HasSavedNotifications);
+        Assert.False(store.NotificationCenterClearFailed);
+
+        // Clear failure sets NotificationCenterClearFailed cleanly.
+        host.OnClearSavedNotifications = () => throw new InvalidOperationException("disk full");
+        await store.ClearSavedNotificationsAsync();
+        dispatcher.DrainAll();
+        Assert.True(store.NotificationCenterClearFailed);
+
+        store.Detach();
+        Assert.True(host.LastNotificationCenterSubscription!.Cancelled);
+    }
+
+    [Fact]
+    public async Task NotificationStore_LoadFailureSetsFlagAndRecoversOnRetry()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var shouldFail = true;
+        var host = new FakeHost
+        {
+            OnLoadSavedNotifications = () =>
+            {
+                if (shouldFail)
+                {
+                    throw new InvalidOperationException("corrupt json");
+                }
+                return new NotificationCenterSnapshot(
+                    Revision: 1,
+                    Loaded: true,
+                    Entries: Array.Empty<SavedNotificationViewModel>(),
+                    HasSavedNotifications: false);
+            },
+        };
+
+        using var store = new NotificationStore(dispatcher);
+        store.Attach(host);
+        await WaitUntilAsync(dispatcher, () => store.NotificationCenterLoadFailed);
+        Assert.False(store.IsNotificationCenterLoaded);
+
+        shouldFail = false;
+        await store.LoadSavedNotificationsAsync();
+        dispatcher.DrainAll();
+        Assert.True(store.IsNotificationCenterLoaded);
+        Assert.False(store.NotificationCenterLoadFailed);
+    }
+
+    [Fact]
+    public void ChangelogInlineParser_ParsesBoldBareLinksAndTrailingPunctuation()
+    {
+        var segments = ChangelogInlineParser.Parse(
+            "See **Release Notes** at https://crosspaste.com/docs/changelog. Also (https://github.com/CrossPaste/crosspaste-desktop), and **unclosed");
+
+        Assert.Equal(
+            new ChangelogInlineSegment[]
+            {
+                new ChangelogInlineSegment.Text("See "),
+                new ChangelogInlineSegment.Bold("Release Notes"),
+                new ChangelogInlineSegment.Text(" at "),
+                new ChangelogInlineSegment.Link("https://crosspaste.com/docs/changelog", "https://crosspaste.com/docs/changelog"),
+                new ChangelogInlineSegment.Text(". Also ("),
+                new ChangelogInlineSegment.Link("https://github.com/CrossPaste/crosspaste-desktop", "https://github.com/CrossPaste/crosspaste-desktop"),
+                new ChangelogInlineSegment.Text("), and **unclosed"),
+            },
+            segments);
+    }
+
+    [Fact]
+    public void ChangelogEntrySelector_PicksCurrentVersionOrFallsBackToFirst()
+    {
+        var v3 = new ChangelogEntry("3.0.0", "2026-11-26", ["## Highlights", "- Native rewrite"]);
+        var v2 = new ChangelogEntry("2.3.1", "2026-09-01", ["- Previous release"]);
+
+        var (primary, rest) = ChangelogEntrySelector.Select([v3, v2], "2.3.1");
+        Assert.Equal(v2, primary);
+        Assert.Single(rest);
+        Assert.Equal(v3, rest[0]);
+
+        var (fallback, fallbackRest) = ChangelogEntrySelector.Select([v3, v2], "9.9.9");
+        Assert.Equal(v3, fallback);
+        Assert.Single(fallbackRest);
+        Assert.Equal(v2, fallbackRest[0]);
+    }
+
+    [Fact]
+    public async Task UpdateCheckStore_EvaluatesPrimaryFallbackDismissalAndUpToDate()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var openedUrls = new List<string>();
+        var showMainWindowCount = 0;
+        var upToDateMessages = new List<string>();
+        var endpoints = new UpdateEndpoints(
+            MetadataPropertiesUrl: "https://example.test/metadata.properties",
+            VersionApiUrl: "https://example.test/desktop.json",
+            ReleasesUrl: "https://example.test/releases");
+
+        var mode = "primary-update";
+        var store = new UpdateCheckStore(
+            dispatcher,
+            url => openedUrls.Add(url),
+            getEndpoints: () => endpoints,
+            fetchTextAsync: (_, url, _) => Task.FromResult<string?>(mode switch
+            {
+                "primary-update" when url == endpoints.MetadataPropertiesUrl => "app.version=3.1.0\napp.revision=1",
+                "fallback-uptodate" when url == endpoints.VersionApiUrl => "{\"version\":\"3.0.0\",\"revision\":\"1\"}",
+                _ => null,
+            }),
+            evalMetadataProperties: (current, body) =>
+                body.Contains("3.1.0", StringComparison.Ordinal)
+                    ? new UpdateCheckEvaluation(true, current, "3.1.0", "3.1.0.1", "https://example.test/releases/3.1.0.1")
+                    : null,
+            evalVersionJson: (current, body) =>
+                body.Contains("3.0.0", StringComparison.Ordinal)
+                    ? new UpdateCheckEvaluation(false, current, "3.0.0", "3.0.0.1", endpoints.ReleasesUrl)
+                    : null);
+        store.OnRequestShowMainWindowForUpdate = () => showMainWindowCount++;
+        store.OnUserCheckUpToDate = msg => upToDateMessages.Add(msg);
+
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(
+            dispatcher,
+            delayAsync: (_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct));
+        var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
+
+        // Primary endpoint returns newer release -> shows modal + requests main window.
+        await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true);
+        dispatcher.DrainAll();
+        Assert.True(store.ShowUpdateDialog);
+        Assert.Equal("3.1.0", store.LatestEvaluation?.LatestVersion);
+        Assert.Equal(1, showMainWindowCount);
+
+        // Dismissing suppresses background re-prompt for the same version.
+        store.DismissDialog();
+        Assert.False(store.ShowUpdateDialog);
+        await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
+        dispatcher.DrainAll();
+        Assert.False(store.ShowUpdateDialog);
+
+        // User-initiated check still re-shows the dialog even if dismissed earlier.
+        await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true);
+        dispatcher.DrainAll();
+        Assert.True(store.ShowUpdateDialog);
+
+        // Opening release page closes dialog and launches release URL.
+        store.OpenReleasePage();
+        Assert.False(store.ShowUpdateDialog);
+        Assert.Contains("https://example.test/releases/3.1.0.1", openedUrls);
+
+        // Fallback endpoint reports up-to-date -> pushes toast + invokes up-to-date callback.
+        mode = "fallback-uptodate";
+        await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true);
+        dispatcher.DrainAll();
+        Assert.False(store.ShowUpdateDialog);
+        Assert.Single(upToDateMessages);
+        Assert.Single(notificationStore.ActiveToasts);
+
+        // Both endpoints unreachable -> user-initiated opens Releases page directly.
+        mode = "offline";
+        openedUrls.Clear();
+        await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true);
+        dispatcher.DrainAll();
+        Assert.Single(openedUrls);
+        Assert.Equal(endpoints.ReleasesUrl, openedUrls[0]);
+    }
+
+    [Fact]
+    public void UpdateCheckStore_TryBuildManualProxyUri_HandlesHttpSocksIpv6AndInvalid()
+    {
+        var baseSettings = SettingsStore.DefaultSnapshot();
+        Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(baseSettings));
+
+        var httpProxy = baseSettings with
+        {
+            UseManualProxy = true,
+            ProxyType = "HTTP",
+            ProxyHost = "127.0.0.1",
+            ProxyPort = "7890",
+        };
+        Assert.Equal("http://127.0.0.1:7890/", UpdateCheckStore.TryBuildManualProxyUri(httpProxy)?.ToString());
+
+        var socksIpv6 = baseSettings with
+        {
+            UseManualProxy = true,
+            ProxyType = "SOCKS",
+            ProxyHost = "::1",
+            ProxyPort = "1080",
+        };
+        Assert.Equal("socks5://[::1]:1080/", UpdateCheckStore.TryBuildManualProxyUri(socksIpv6)?.ToString());
+
+        var invalidPort = httpProxy with { ProxyPort = "99999" };
+        Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(invalidPort));
+    }
+
+    [Fact]
+    public async Task SettingsStore_UpdateAsyncSeedChangelogAndPluginsDirectoryWork()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            StoredSettings = SettingsStore.DefaultSnapshot("3.0.0") with
+            {
+                ShowChangelogBadge = true,
+                LastSeenChangelogVersion = "2.3.1",
+            },
+            StoredPluginsDirectory = @"C:\Users\dev\.crosspaste\plugins",
+        };
+
+        using var store = new SettingsStore(dispatcher);
+        store.Attach(host);
+        Assert.True(store.Snapshot.ShowChangelogBadge);
+        Assert.Equal(@"C:\Users\dev\.crosspaste\plugins", store.PluginsDirectory());
+
+        store.SeedChangelogVersionIfNeeded();
+        Assert.False(store.Snapshot.ShowChangelogBadge);
+
+        var okTask = store.UpdateAsync(new SettingsPatch(EnableMcpServer: true, McpServerPort: 14000));
+        await WaitUntilAsync(dispatcher, () => okTask.IsCompleted);
+        Assert.True(await okTask);
+        Assert.True(store.Snapshot.EnableMcpServer);
+        Assert.Equal((ushort)14000, store.Snapshot.McpServerPort);
+
+        host.OnUpdateSettings = _ => throw new InvalidOperationException("port in use");
+        var failTask = store.UpdateAsync(new SettingsPatch(McpServerPort: 14001));
+        await WaitUntilAsync(dispatcher, () => failTask.IsCompleted);
+        Assert.False(await failTask);
+        Assert.Equal("port in use", store.LastErrorMessage);
+    }
+
+    [Fact]
+    public void ExtensionHelpers_ValidateMcpProxyAndCliPresentation()
+    {
+        Assert.Equal((ushort)13130, McpExtensionConfig.ResolvePort(0));
+        Assert.Equal((ushort)13130, McpExtensionConfig.ResolvePort(80));
+        Assert.Equal((ushort)14140, McpExtensionConfig.ResolvePort(14140));
+        Assert.Equal("http://127.0.0.1:13130/mcp", McpExtensionConfig.EndpointUrl(0));
+        Assert.Equal(
+            "claude mcp add --transport http crosspaste http://127.0.0.1:14140/mcp",
+            McpExtensionConfig.ClaudeCommand(14140));
+        Assert.True(McpExtensionConfig.TryParseValidPort(" 13130 ", out var parsedPort));
+        Assert.Equal((ushort)13130, parsedPort);
+        Assert.False(McpExtensionConfig.TryParseValidPort("1023", out _));
+        Assert.False(McpExtensionConfig.TryParseValidPort("70000", out _));
+
+        Assert.Equal("HTTP", ProxySettingsHelper.NormalizeProtocol("http"));
+        Assert.Equal("SOCKS", ProxySettingsHelper.NormalizeProtocol("socks"));
+        Assert.True(ProxySettingsHelper.TryValidateManualProxy(" 127.0.0.1 ", " 7890 ", out var host, out var port));
+        Assert.Equal("127.0.0.1", host);
+        Assert.Equal("7890", port);
+        Assert.False(ProxySettingsHelper.TryValidateManualProxy("", "7890", out _, out _));
+        Assert.False(ProxySettingsHelper.TryValidateManualProxy("127.0.0.1", "0", out _, out _));
+
+        Assert.Equal("command_line", CliToolPresentation.TitleKey(CliSymlinkState.NotInstalled));
+        Assert.Equal("cli_tool_windows_path_desc", CliToolPresentation.SubtitleKey(CliSymlinkState.NotInstalled, isDebugBuild: false));
+        Assert.Equal("cli_tool_windows_shadowed_desc", CliToolPresentation.SubtitleKey(CliSymlinkState.NeedsRepair, isDebugBuild: false));
+        Assert.Equal("add_to_path", CliToolPresentation.ActionKey(CliSymlinkState.NotInstalled));
+        Assert.Equal("repair", CliToolPresentation.ActionKey(CliSymlinkState.NeedsRepair));
+        Assert.True(CliToolPresentation.IsActionable(CliSymlinkState.NotInstalled));
+        Assert.True(CliToolPresentation.IsActionable(CliSymlinkState.NeedsRepair));
+        Assert.False(CliToolPresentation.IsActionable(CliSymlinkState.Installed));
     }
 
     private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)

@@ -63,18 +63,8 @@ internal static class SettingsPagesBuilder
         MainWindowRoute.About => BuildAboutView(ctx),
         MainWindowRoute.Share => BuildShareView(ctx),
         MainWindowRoute.ShortcutKeys => ShortcutsPagesBuilder.BuildShortcutKeysPage(ctx),
-        MainWindowRoute.Extension => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.Extension,
-            ctx.LocaleStore.T("extension"),
-            "Extensions, CLI tool, and proxy settings will arrive in an upcoming release."),
         MainWindowRoute.ImportData => BuildImportDataView(ctx),
         MainWindowRoute.ExportData => BuildExportDataView(ctx),
-        MainWindowRoute.ChangeLog => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.AutoAwesome,
-            ctx.LocaleStore.T("change_log"),
-            $"v{ctx.SettingsStore.Snapshot.AppVersion}"),
         _ => BuildSettingsRoot(ctx),
     };
 
@@ -1690,52 +1680,6 @@ internal static class SettingsPagesBuilder
             }
         };
         stack.Children.Add(copyBtn);
-
-        return new Grid { Children = { stack } };
-    }
-
-    private static UIElement BuildPlaceholder(
-        SettingsPageContext ctx,
-        CrossPasteIcon icon,
-        string title,
-        string subtitle)
-    {
-        var fontFamily = ResolveFont(ctx);
-        var stack = new StackPanel
-        {
-            Orientation = Orientation.Vertical,
-            Spacing = 12,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Padding = new Thickness(24),
-        };
-
-        stack.Children.Add(new CrossPasteIconView
-        {
-            Icon = icon,
-            IconSize = 36,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = title,
-            FontFamily = fontFamily,
-            FontSize = 16,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        });
-        stack.Children.Add(new TextBlock
-        {
-            Text = subtitle,
-            FontFamily = fontFamily,
-            FontSize = 13,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 300,
-        });
 
         return new Grid { Children = { stack } };
     }

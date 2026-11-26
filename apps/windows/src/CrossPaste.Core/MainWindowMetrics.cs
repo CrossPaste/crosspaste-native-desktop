@@ -128,6 +128,14 @@ public enum MainWindowRoute
     SourceControl,
     NetworkSettings,
     StorageSettings,
+
+    // Extension sub-pages
+    McpSettings,
+    CliTool,
+    Plugins,
+
+    // Top bar utility route
+    NotificationCenter,
 }
 
 public readonly record struct MainWindowRouteEntry(MainWindowRoute Route, string? Parameter = null);
@@ -153,6 +161,10 @@ public static class MainWindowRouteMetadata
         MainWindowRoute.SourceControl => "source_control_settings",
         MainWindowRoute.NetworkSettings => "network_settings",
         MainWindowRoute.StorageSettings => "storage_settings",
+        MainWindowRoute.McpSettings => "mcp_settings",
+        MainWindowRoute.CliTool => "command_line",
+        MainWindowRoute.Plugins => "plugins",
+        MainWindowRoute.NotificationCenter => "notification_center",
         _ => "settings",
     };
 
@@ -168,6 +180,9 @@ public static class MainWindowRouteMetadata
             or MainWindowRoute.SourceControl
             or MainWindowRoute.NetworkSettings
             or MainWindowRoute.StorageSettings => MainWindowRoute.Settings,
+        MainWindowRoute.McpSettings
+            or MainWindowRoute.CliTool
+            or MainWindowRoute.Plugins => MainWindowRoute.Extension,
         _ => route,
     };
 }

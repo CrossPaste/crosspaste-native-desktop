@@ -41,6 +41,7 @@ public sealed partial class MainWindow : Window
     private readonly ShortcutsStore _shortcutsStore;
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
+    private readonly UpdateCheckStore _updateStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
     private readonly NotificationToastOverlay _searchToastOverlay;
@@ -87,10 +88,13 @@ public sealed partial class MainWindow : Window
         _shortcutsStore = new ShortcutsStore(_dispatcher);
         _storageStore = new StorageStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher);
+        _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
         _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
         _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
+        _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
+        _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: pasteId => _historyStore.SelectById(pasteId),
@@ -528,7 +532,11 @@ public sealed partial class MainWindow : Window
                 OpenManagementWindow(MainWindowRoute.About);
                 break;
             case MenuCmdCheckUpdates:
-                Win32Interop.OpenShellTarget("https://github.com/CrossPaste/crosspaste-desktop/releases");
+                _updateStore.CheckForUpdates(
+                    _settingsStore.Snapshot,
+                    _localeStore,
+                    _notificationStore,
+                    userInitiated: true);
                 break;
             case MenuCmdFaq:
                 Win32Interop.OpenShellTarget("https://crosspaste.com/docs/faq");
@@ -583,6 +591,7 @@ public sealed partial class MainWindow : Window
         {
             _localeStore.Attach(host);
             _settingsStore.Attach(host);
+            _settingsStore.SeedChangelogVersionIfNeeded();
             _devicesStore.Attach(host);
             _shortcutsStore.Attach(host);
             _notificationStore.Attach(host);
@@ -685,6 +694,7 @@ public sealed partial class MainWindow : Window
     {
         ApplyThemeAndLocaleVisuals();
         _historyStore.RefreshRelativeTimes();
+        _notificationStore.RefreshSavedNotificationsLocalizationAndTimes();
     }
 
     private void OnRelativeTimesChanged()
@@ -1941,6 +1951,35 @@ public sealed partial class MainWindow : Window
         OpenManagementWindow(route: null, trigger: MainWindowTrigger.System);
     }
 
+    private void OnUpdateRequestShowMainWindow()
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        if (_isPanelVisible)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
+
+        OpenManagementWindow(route: null, trigger: MainWindowTrigger.System);
+    }
+
+    private void OnUserCheckUpToDate(string message)
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        var mainVisible = _managementWindow?.IsWindowVisible == true;
+        if (!mainVisible && !_isPanelVisible)
+        {
+            Win32Interop.ShowInfoMessageBox(0, "CrossPaste", message);
+        }
+    }
+
     public void OpenManagementWindow(
         MainWindowRoute? route = MainWindowRoute.Devices,
         MainWindowTrigger trigger = MainWindowTrigger.User)
@@ -1952,6 +1991,7 @@ public sealed partial class MainWindow : Window
             shortcutsStore: _shortcutsStore,
             storageStore: _storageStore,
             notificationStore: _notificationStore,
+            updateStore: _updateStore,
             systemThemeMonitor: _systemThemeMonitor,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,

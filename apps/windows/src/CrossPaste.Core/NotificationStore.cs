@@ -48,9 +48,58 @@ internal sealed class NotificationListenerBridge : NotificationListener
     }
 }
 
+internal sealed class NotificationCenterListenerBridge : NotificationCenterListener
+{
+    private readonly object _gate = new();
+    private readonly IUiDispatcher _dispatcher;
+    private readonly Action<NotificationCenterSnapshot> _onDeliver;
+    private bool _isActive = true;
+
+    public NotificationCenterListenerBridge(
+        IUiDispatcher dispatcher,
+        Action<NotificationCenterSnapshot> onDeliver)
+    {
+        _dispatcher = dispatcher;
+        _onDeliver = onDeliver;
+    }
+
+    public void Invalidate()
+    {
+        lock (_gate)
+        {
+            _isActive = false;
+        }
+    }
+
+    public void OnSnapshot(NotificationCenterSnapshot snapshot)
+    {
+        lock (_gate)
+        {
+            if (!_isActive)
+            {
+                return;
+            }
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            lock (_gate)
+            {
+                if (!_isActive)
+                {
+                    return;
+                }
+            }
+
+            _onDeliver(snapshot);
+        });
+    }
+}
+
 /// <summary>
-/// Shared observable toast notification store backed by Rust's <c>NotificationService</c>,
-/// mirroring Kotlin <c>NotificationHost.kt</c> and macOS <c>NotificationStore.swift</c>.
+/// Shared observable notification store backed by Rust's <c>NotificationService</c> and
+/// persistent <c>NotificationCenterService</c>, mirroring Kotlin <c>NotificationHost.kt</c>,
+/// <c>NotificationCenterContentView.kt</c>, and macOS <c>NotificationStore.swift</c>.
 /// </summary>
 public sealed class NotificationStore : IDisposable
 {
@@ -64,7 +113,18 @@ public sealed class NotificationStore : IDisposable
     private ICrossPasteHost? _host;
     private INotificationSubscriptionHandle? _subscription;
     private NotificationListenerBridge? _listenerBridge;
+    private INotificationCenterSubscriptionHandle? _centerSubscription;
+    private NotificationCenterListenerBridge? _centerListenerBridge;
     private ulong _localIdSeed = 1_000_000;
+    private ulong _appliedCenterRevision;
+    private int _attachGeneration;
+
+    private SavedNotificationViewModel[] _savedNotifications = Array.Empty<SavedNotificationViewModel>();
+    private bool _isNotificationCenterLoaded;
+    private bool _isLoadingSavedNotifications;
+    private bool _notificationCenterLoadFailed;
+    private bool _isClearingSavedNotifications;
+    private bool _notificationCenterClearFailed;
     private bool _hasSavedNotifications;
 
     public NotificationStore(
@@ -78,6 +138,12 @@ public sealed class NotificationStore : IDisposable
     public event Action? StateChanged;
 
     public IReadOnlyList<UiNotification> ActiveToasts => _activeToasts;
+    public IReadOnlyList<SavedNotificationViewModel> SavedNotifications => _savedNotifications;
+    public bool IsNotificationCenterLoaded => _isNotificationCenterLoaded;
+    public bool IsLoadingSavedNotifications => _isLoadingSavedNotifications;
+    public bool NotificationCenterLoadFailed => _notificationCenterLoadFailed;
+    public bool IsClearingSavedNotifications => _isClearingSavedNotifications;
+    public bool NotificationCenterClearFailed => _notificationCenterClearFailed;
 
     public bool HasSavedNotifications
     {
@@ -96,6 +162,8 @@ public sealed class NotificationStore : IDisposable
     {
         Detach();
         _host = host;
+        _appliedCenterRevision = 0;
+        var generation = Interlocked.Increment(ref _attachGeneration);
 
         var bridge = new NotificationListenerBridge(_dispatcher, Enqueue);
         _listenerBridge = bridge;
@@ -107,10 +175,31 @@ public sealed class NotificationStore : IDisposable
         {
             // Keep store operational for local fallback notices even if host subscription fails.
         }
+
+        var centerBridge = new NotificationCenterListenerBridge(_dispatcher, snapshot =>
+        {
+            if (Volatile.Read(ref _attachGeneration) == generation)
+            {
+                ApplyCenterSnapshot(snapshot);
+            }
+        });
+        _centerListenerBridge = centerBridge;
+        try
+        {
+            _centerSubscription = host.SubscribeSavedNotifications(centerBridge);
+        }
+        catch
+        {
+            // Keep operational if subscription fails.
+        }
+
+        LoadSavedNotifications();
     }
 
     public void Detach()
     {
+        Interlocked.Increment(ref _attachGeneration);
+
         _listenerBridge?.Invalidate();
         _listenerBridge = null;
 
@@ -132,8 +221,230 @@ public sealed class NotificationStore : IDisposable
             _subscription = null;
         }
 
+        _centerListenerBridge?.Invalidate();
+        _centerListenerBridge = null;
+
+        if (_centerSubscription is not null)
+        {
+            try
+            {
+                _centerSubscription.Cancel();
+            }
+            catch
+            {
+                // Best-effort cancellation during teardown.
+            }
+
+            if (_centerSubscription is IDisposable centerDisposable)
+            {
+                centerDisposable.Dispose();
+            }
+            _centerSubscription = null;
+        }
+
         CancelAllExpiryTimers();
         _host = null;
+        _appliedCenterRevision = 0;
+        _isLoadingSavedNotifications = false;
+        _isClearingSavedNotifications = false;
+    }
+
+    public void LoadSavedNotifications() => _ = LoadSavedNotificationsAsync();
+
+    public Task LoadSavedNotificationsAsync()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            _isNotificationCenterLoaded = true;
+            _isLoadingSavedNotifications = false;
+            _notificationCenterLoadFailed = false;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        var generation = Volatile.Read(ref _attachGeneration);
+        _isLoadingSavedNotifications = true;
+        _notificationCenterLoadFailed = false;
+        StateChanged?.Invoke();
+
+        return Task.Run(() =>
+        {
+            NotificationCenterSnapshot? snapshot = null;
+            var failed = false;
+            try
+            {
+                snapshot = host.LoadSavedNotifications();
+            }
+            catch
+            {
+                failed = true;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (Volatile.Read(ref _attachGeneration) != generation)
+                {
+                    return;
+                }
+
+                _isLoadingSavedNotifications = false;
+                if (failed || snapshot is null)
+                {
+                    _notificationCenterLoadFailed = true;
+                    StateChanged?.Invoke();
+                }
+                else
+                {
+                    _notificationCenterLoadFailed = false;
+                    ApplyCenterSnapshot(snapshot);
+                }
+            });
+        });
+    }
+
+    public void ClearSavedNotifications() => _ = ClearSavedNotificationsAsync();
+
+    public Task ClearSavedNotificationsAsync()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            _savedNotifications = Array.Empty<SavedNotificationViewModel>();
+            _hasSavedNotifications = false;
+            _notificationCenterClearFailed = false;
+            StateChanged?.Invoke();
+            return Task.CompletedTask;
+        }
+
+        if (_isClearingSavedNotifications)
+        {
+            return Task.CompletedTask;
+        }
+
+        var generation = Volatile.Read(ref _attachGeneration);
+        _isClearingSavedNotifications = true;
+        _notificationCenterClearFailed = false;
+        StateChanged?.Invoke();
+
+        return Task.Run(() =>
+        {
+            NotificationCenterSnapshot? snapshot = null;
+            var failed = false;
+            try
+            {
+                snapshot = host.ClearSavedNotifications();
+            }
+            catch
+            {
+                failed = true;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (Volatile.Read(ref _attachGeneration) != generation)
+                {
+                    return;
+                }
+
+                _isClearingSavedNotifications = false;
+                if (failed || snapshot is null)
+                {
+                    _notificationCenterClearFailed = true;
+                    StateChanged?.Invoke();
+                }
+                else
+                {
+                    _notificationCenterClearFailed = false;
+                    ApplyCenterSnapshot(snapshot);
+                }
+            });
+        });
+    }
+
+    public void RefreshSavedNotificationsLocalizationAndTimes()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var snapshot = host.CurrentSavedNotifications();
+            if (snapshot.Loaded)
+            {
+                _savedNotifications = snapshot.Entries;
+                _hasSavedNotifications = snapshot.HasSavedNotifications;
+                _isNotificationCenterLoaded = true;
+                StateChanged?.Invoke();
+            }
+        }
+        catch
+        {
+            // Keep last displayed notifications if host is unavailable.
+        }
+    }
+
+    public void SaveNotification(
+        string titleKey,
+        string? messageKey = null,
+        NotificationMessageType messageType = NotificationMessageType.Info,
+        string? onceKey = null,
+        string[]? messageArgs = null)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        var args = messageArgs ?? Array.Empty<string>();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _ = host.SaveNotification(titleKey, messageKey, messageType, onceKey, args);
+            }
+            catch
+            {
+                // Best-effort persistence.
+            }
+        });
+    }
+
+    /// <summary>
+    /// Test/preview helper to inject saved notifications without a live host.
+    /// </summary>
+    public void SetSavedNotificationsForTesting(SavedNotificationViewModel[] entries)
+    {
+        _savedNotifications = entries;
+        _hasSavedNotifications = entries.Length > 0;
+        _isNotificationCenterLoaded = true;
+        _notificationCenterLoadFailed = false;
+        _notificationCenterClearFailed = false;
+        StateChanged?.Invoke();
+    }
+
+    private void ApplyCenterSnapshot(NotificationCenterSnapshot snapshot)
+    {
+        if (!snapshot.Loaded)
+        {
+            return;
+        }
+
+        if (snapshot.Revision < _appliedCenterRevision)
+        {
+            return;
+        }
+
+        _appliedCenterRevision = snapshot.Revision;
+        _savedNotifications = snapshot.Entries;
+        _hasSavedNotifications = snapshot.HasSavedNotifications;
+        _isNotificationCenterLoaded = true;
+        _notificationCenterLoadFailed = false;
+        StateChanged?.Invoke();
     }
 
     public void Enqueue(UiNotification notification)
