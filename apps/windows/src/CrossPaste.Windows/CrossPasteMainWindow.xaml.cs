@@ -76,7 +76,9 @@ public sealed partial class CrossPasteMainWindow : Window
 
         var initialFontUri = _settingsStore.Snapshot.Font;
         _devicesModalOverlay = new DevicesModalOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
+        _devicesModalOverlay.ModalOpenChanged += OnDevicesModalOpenChanged;
         DevicesModalOverlayHost.Children.Add(_devicesModalOverlay);
+        SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
         NotificationOverlayHost.Children.Add(_toastOverlay);
@@ -175,6 +177,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _allowLocalPairingAcceptance = false;
         SyncPairingLifecycle();
         RunActiveRouteCleanups();
+        _devicesModalOverlay.ModalOpenChanged -= OnDevicesModalOpenChanged;
+        SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
@@ -356,6 +360,20 @@ public sealed partial class CrossPasteMainWindow : Window
     private void OnActiveDialogChanged(DevicesDialog? _)
     {
         _devicesModalOverlay.Refresh();
+    }
+
+    private void OnDevicesModalOpenChanged(bool isOpen)
+    {
+        SplitGrid.IsHitTestVisible = !isOpen;
+    }
+
+    private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
+    {
+        if (_devicesModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _devicesModalOverlay.FocusActiveModal();
+        }
     }
 
     private void OnSettingsChanged(SettingsSnapshot next)

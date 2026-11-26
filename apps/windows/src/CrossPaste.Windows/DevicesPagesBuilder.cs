@@ -1328,6 +1328,7 @@ internal static class DevicesPagesBuilder
         Grid.SetColumn(textStack, 1);
         grid.Children.Add(textStack);
 
+        var lastSubmitted = isOn;
         var toggle = new ToggleSwitch
         {
             IsOn = isOn,
@@ -1338,9 +1339,11 @@ internal static class DevicesPagesBuilder
         };
         toggle.Toggled += (_, _) =>
         {
-            if (toggle.IsOn != isOn)
+            var next = toggle.IsOn;
+            if (next != lastSubmitted)
             {
-                onToggled(toggle.IsOn);
+                lastSubmitted = next;
+                onToggled(next);
             }
         };
         Grid.SetColumn(toggle, 2);

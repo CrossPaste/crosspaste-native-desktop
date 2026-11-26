@@ -328,9 +328,11 @@ internal sealed partial class TokenPopupOverlay : Grid
         if (hasVisiblePin && session.Pin is string pin)
         {
             // 6-digit OTPCodeBox (`36x48`, `12` radius, `14` spacing -> 6*36 + 5*14 = 286 inside 320 card)
+            // Always LeftToRight so RTL locales (e.g. Persian) never reverse the 6-digit PIN order.
             var digitsRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
+                FlowDirection = FlowDirection.LeftToRight,
                 Spacing = TokenViewMetrics.DigitBoxSpacing,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(12, 12, 12, 14),

@@ -1420,6 +1420,9 @@ public sealed class CoreLogicTests
         Assert.Equal("123.456.789.012", DevicesInputValidation.FormatIpInput("123.456.789.012345"));
         Assert.True(DevicesInputValidation.IsValidIpv4("192.168.1.25"));
         Assert.True(DevicesInputValidation.IsValidIpv4("0.0.0.0"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.001.10"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("01.2.3.4"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.00.1"));
         Assert.False(DevicesInputValidation.IsValidIpv4("256.1.1.1"));
         Assert.False(DevicesInputValidation.IsValidIpv4("192.168.1"));
         Assert.False(DevicesInputValidation.IsValidIpv4("192.168.1."));
@@ -1547,5 +1550,40 @@ public sealed class CoreLogicTests
             if (hasBlack && hasWhite) break;
         }
         Assert.True(hasBlack && hasWhite);
+
+        // Oversized Byte-mode payload exceeding QR Version 40 EC-L capacity (> 2953 bytes) returns null instead of throwing.
+        var oversized = new string('a', 3100);
+        Assert.Null(QrCodeBitmapRenderer.Render(oversized));
+    }
+
+    [Fact]
+    public async Task DevicesStore_SerializesSyncPermissionUpdatesInFifoOrder()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new DevicesStore(dispatcher);
+        store.Attach(host);
+
+        store.UpdateAllowSend("peer-1", true);
+        store.UpdateAllowSend("peer-1", false);
+        store.UpdateAllowSend("peer-1", true);
+        store.UpdateAllowReceive("peer-1", false);
+        store.UpdateAllowReceive("peer-1", true);
+
+        await store.FlushQueuedCommandsAsync();
+
+        var sendCommands = host.RecordedDeviceCommands
+            .Where(static c => c.StartsWith("allow_send:peer-1:", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(
+            ["allow_send:peer-1:True", "allow_send:peer-1:False", "allow_send:peer-1:True"],
+            sendCommands);
+
+        var receiveCommands = host.RecordedDeviceCommands
+            .Where(static c => c.StartsWith("allow_receive:peer-1:", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(
+            ["allow_receive:peer-1:False", "allow_receive:peer-1:True"],
+            receiveCommands);
     }
 }

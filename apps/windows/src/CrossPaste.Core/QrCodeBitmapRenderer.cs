@@ -25,15 +25,31 @@ public static class QrCodeBitmapRenderer
             return null;
         }
 
-        using var generator = new QRCodeGenerator();
-        using var qrData = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.L);
-        var core = ExtractCoreModules(qrData.ModuleMatrix);
-        if (core is null)
+        QRCodeData qrData;
+        try
+        {
+            using var generator = new QRCodeGenerator();
+            qrData = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.L);
+        }
+        catch (QRCoder.Exceptions.DataTooLongException)
+        {
+            return null;
+        }
+        catch (ArgumentException)
         {
             return null;
         }
 
-        return RenderMatrix(core, pixelSize, quietZoneModules);
+        using (qrData)
+        {
+            var core = ExtractCoreModules(qrData.ModuleMatrix);
+            if (core is null)
+            {
+                return null;
+            }
+
+            return RenderMatrix(core, pixelSize, quietZoneModules);
+        }
     }
 
     /// <summary>

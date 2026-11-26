@@ -223,6 +223,12 @@ public static class DevicesInputValidation
                 return false;
             }
 
+            // Match Rust std::net::Ipv4Addr::from_str which strictly rejects leading zeros.
+            if (part.Length > 1 && part[0] == '0')
+            {
+                return false;
+            }
+
             foreach (var ch in part)
             {
                 if (ch < '0' || ch > '9')
@@ -378,6 +384,7 @@ public sealed class DevicesStore : IDisposable
     private bool _desiredPairingQrActive;
     private bool _appliedPairingQrActive;
     private Task _qrCommandQueueTask = Task.CompletedTask;
+    private readonly Dictionary<(string DeviceId, string Permission), Task> _permissionQueueTasks = new();
 
     public DevicesStore(
         IUiDispatcher dispatcher,
@@ -833,44 +840,58 @@ public sealed class DevicesStore : IDisposable
 
     public void UpdateAllowSend(string appInstanceId, bool allowSend)
     {
-        var host = _host;
-        if (host is null)
-        {
-            return;
-        }
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                host.UpdateDeviceAllowSend(appInstanceId, allowSend);
-            }
-            catch
-            {
-                // Ignore transient host errors.
-            }
-        });
+        EnqueuePermissionCommand(
+            appInstanceId,
+            "allow_send",
+            host => host.UpdateDeviceAllowSend(appInstanceId, allowSend));
     }
 
     public void UpdateAllowReceive(string appInstanceId, bool allowReceive)
     {
-        var host = _host;
-        if (host is null)
+        EnqueuePermissionCommand(
+            appInstanceId,
+            "allow_receive",
+            host => host.UpdateDeviceAllowReceive(appInstanceId, allowReceive));
+    }
+
+    private void EnqueuePermissionCommand(
+        string appInstanceId,
+        string permissionKey,
+        Action<ICrossPasteHost> operation)
+    {
+        var activeHost = _host;
+        if (activeHost is null)
         {
             return;
         }
 
-        _ = Task.Run(() =>
+        var key = (appInstanceId, permissionKey);
+        lock (_queueLock)
         {
-            try
+            var previous = _permissionQueueTasks.TryGetValue(key, out var existing)
+                ? existing
+                : Task.CompletedTask;
+            _permissionQueueTasks[key] = Task.Run(async () =>
             {
-                host.UpdateDeviceAllowReceive(appInstanceId, allowReceive);
-            }
-            catch
-            {
-                // Ignore transient host errors.
-            }
-        });
+                try
+                {
+                    await previous.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Never break the FIFO queue chain.
+                }
+
+                try
+                {
+                    operation(activeHost);
+                }
+                catch
+                {
+                    // Ignore transient host errors.
+                }
+            });
+        }
     }
 
     public void RemoveDevice(string appInstanceId)
@@ -1323,19 +1344,22 @@ public sealed class DevicesStore : IDisposable
     }
 
     /// <summary>
-    /// Waits for all queued acceptance-window and QR commands to finish (used in unit tests).
+    /// Waits for all queued acceptance-window, QR, and device-permission commands to finish (used in unit tests).
     /// </summary>
     public Task FlushQueuedCommandsAsync()
     {
-        Task acceptance;
-        Task qr;
+        List<Task> tasks;
         lock (_queueLock)
         {
-            acceptance = _acceptanceWindowQueueTask;
-            qr = _qrCommandQueueTask;
+            tasks = new List<Task>(_permissionQueueTasks.Count + 2)
+            {
+                _acceptanceWindowQueueTask,
+                _qrCommandQueueTask,
+            };
+            tasks.AddRange(_permissionQueueTasks.Values);
         }
 
-        return Task.WhenAll(acceptance, qr);
+        return Task.WhenAll(tasks);
     }
 
     public void Dispose()

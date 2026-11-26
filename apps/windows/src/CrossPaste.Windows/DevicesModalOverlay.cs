@@ -25,9 +25,14 @@ internal sealed partial class DevicesModalOverlay : Grid
 
     private ThemePalette _palette;
     private string? _fontUri;
+    private ulong _appliedLocaleRevision;
     private string? _activePairingDeviceId;
     private PairingV3DialogController? _activePairingController;
     private DevicesDialog? _renderedActiveDialog;
+    private ulong _dialogSessionToken;
+    private bool _isNonPairingDialogBusy;
+    private Control? _previouslyFocusedControl;
+    private bool _isModalOpen;
     private bool _detached;
 
     public DevicesModalOverlay(
@@ -40,6 +45,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         _devicesStore = devicesStore;
         _palette = palette;
         _fontUri = fontUri;
+        _appliedLocaleRevision = localeStore.Snapshot.Revision;
 
         Visibility = Visibility.Collapsed;
 
@@ -54,13 +60,63 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
+            TabFocusNavigation = KeyboardNavigationMode.Cycle,
+            XYFocusKeyboardNavigation = XYFocusKeyboardNavigationMode.Enabled,
         };
+        _cardHost.PreviewKeyDown += OnCardHostPreviewKeyDown;
 
         Children.Add(_scrim);
         Children.Add(_cardHost);
 
         ApplyScrimBrush();
         Refresh();
+    }
+
+    public bool IsModalOpen => _isModalOpen;
+    public event Action<bool>? ModalOpenChanged;
+
+    public void FocusActiveModal()
+    {
+        if (_detached || !_isModalOpen)
+        {
+            return;
+        }
+
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (_detached || !_isModalOpen)
+            {
+                return;
+            }
+
+            if (XamlRoot is not null
+                && FocusManager.GetFocusedElement(XamlRoot) is DependencyObject current
+                && IsDescendantOf(current, _cardHost))
+            {
+                return;
+            }
+
+            if (FocusManager.FindFirstFocusableElement(_cardHost) is Control target && target.IsEnabled)
+            {
+                _ = target.Focus(FocusState.Programmatic);
+            }
+        });
+    }
+
+    private static bool IsDescendantOf(DependencyObject element, DependencyObject ancestor)
+    {
+        var current = element;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor))
+            {
+                return true;
+            }
+
+            current = VisualTreeHelper.GetParent(current);
+        }
+
+        return false;
     }
 
     public void UpdateAppearance(ThemePalette palette, string? fontUri)
@@ -70,8 +126,17 @@ internal sealed partial class DevicesModalOverlay : Grid
             return;
         }
 
+        var localeRevision = _localeStore.Snapshot.Revision;
+        if (Equals(_palette, palette)
+            && string.Equals(_fontUri, fontUri, StringComparison.Ordinal)
+            && _appliedLocaleRevision == localeRevision)
+        {
+            return;
+        }
+
         _palette = palette;
         _fontUri = fontUri;
+        _appliedLocaleRevision = localeRevision;
         ApplyScrimBrush();
         RebuildForAppearanceChange();
     }
@@ -87,6 +152,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (unverified is not null)
         {
             _renderedActiveDialog = null;
+            _isNonPairingDialogBusy = false;
+            _dialogSessionToken++;
 
             if (string.Equals(_activePairingDeviceId, unverified.AppInstanceId, StringComparison.Ordinal)
                 && _activePairingController is not null)
@@ -108,7 +175,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 _cardHost.Children.Add(_activePairingController.Root);
             }
 
-            Visibility = Visibility.Visible;
+            SetModalOpen(true);
             return;
         }
 
@@ -122,21 +189,25 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (dialog is null)
         {
             _renderedActiveDialog = null;
+            _isNonPairingDialogBusy = false;
+            _dialogSessionToken++;
             _cardHost.Children.Clear();
-            Visibility = Visibility.Collapsed;
+            SetModalOpen(false);
             return;
         }
 
         if (Equals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
         {
-            Visibility = Visibility.Visible;
+            SetModalOpen(true);
             return;
         }
 
         _renderedActiveDialog = dialog;
+        _isNonPairingDialogBusy = false;
+        var sessionToken = ++_dialogSessionToken;
         _cardHost.Children.Clear();
-        _cardHost.Children.Add(BuildDialogCard(dialog));
-        Visibility = Visibility.Visible;
+        _cardHost.Children.Add(BuildDialogCard(dialog, sessionToken));
+        SetModalOpen(true);
     }
 
     public void Detach()
@@ -147,9 +218,70 @@ internal sealed partial class DevicesModalOverlay : Grid
         }
 
         _detached = true;
+        _cardHost.PreviewKeyDown -= OnCardHostPreviewKeyDown;
         TeardownPairingController(cancelActiveSession: true);
+        _isNonPairingDialogBusy = false;
+        _dialogSessionToken++;
         _cardHost.Children.Clear();
-        Visibility = Visibility.Collapsed;
+        _previouslyFocusedControl = null;
+        SetModalOpen(false);
+    }
+
+    private void SetModalOpen(bool isOpen)
+    {
+        if (_isModalOpen == isOpen)
+        {
+            Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
+            return;
+        }
+
+        if (isOpen)
+        {
+            if (XamlRoot is not null && FocusManager.GetFocusedElement(XamlRoot) is Control focused)
+            {
+                _previouslyFocusedControl = focused;
+            }
+            _isModalOpen = true;
+            Visibility = Visibility.Visible;
+            ModalOpenChanged?.Invoke(true);
+            FocusActiveModal();
+        }
+        else
+        {
+            _isModalOpen = false;
+            Visibility = Visibility.Collapsed;
+            ModalOpenChanged?.Invoke(false);
+
+            var toRestore = _previouslyFocusedControl;
+            _previouslyFocusedControl = null;
+            if (toRestore is not null && toRestore.IsLoaded && toRestore.IsEnabled)
+            {
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (!_detached && !_isModalOpen && toRestore.IsLoaded && toRestore.IsEnabled)
+                    {
+                        _ = toRestore.Focus(FocusState.Programmatic);
+                    }
+                });
+            }
+        }
+    }
+
+    private void OnCardHostPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_detached || !_isModalOpen)
+        {
+            return;
+        }
+
+        if (e.Key == VirtualKey.Escape && _activePairingController is null)
+        {
+            e.Handled = true;
+            if (!_isNonPairingDialogBusy)
+            {
+                _devicesStore.ActiveDialog = null;
+            }
+        }
     }
 
     private void ApplyScrimBrush()
@@ -165,13 +297,21 @@ internal sealed partial class DevicesModalOverlay : Grid
             return;
         }
 
+        // Never tear down an actively submitting AddDevice form on theme/font change.
+        if (_isNonPairingDialogBusy)
+        {
+            return;
+        }
+
         if (_renderedActiveDialog is not null)
         {
             var current = _renderedActiveDialog;
             _renderedActiveDialog = null;
+            var sessionToken = ++_dialogSessionToken;
             _cardHost.Children.Clear();
-            _cardHost.Children.Add(BuildDialogCard(current));
+            _cardHost.Children.Add(BuildDialogCard(current, sessionToken));
             _renderedActiveDialog = current;
+            FocusActiveModal();
         }
     }
 
@@ -180,6 +320,11 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (_activePairingController is not null)
         {
             _activePairingController.CancelPairing();
+            return;
+        }
+
+        if (_isNonPairingDialogBusy)
+        {
             return;
         }
 
@@ -201,10 +346,10 @@ internal sealed partial class DevicesModalOverlay : Grid
         _activePairingDeviceId = null;
     }
 
-    private UIElement BuildDialogCard(DevicesDialog dialog) => dialog switch
+    private UIElement BuildDialogCard(DevicesDialog dialog, ulong sessionToken) => dialog switch
     {
         DevicesDialog.CurrentDevice => BuildCurrentDeviceCard(),
-        DevicesDialog.AddDevice => BuildAddDeviceCard(),
+        DevicesDialog.AddDevice => BuildAddDeviceCard(sessionToken),
         DevicesDialog.EditNote edit => BuildEditNoteCard(edit.Device),
         DevicesDialog.RemoveDevice remove => BuildRemoveDeviceCard(remove.Device),
         _ => new Grid(),
@@ -302,14 +447,16 @@ internal sealed partial class DevicesModalOverlay : Grid
             backgroundArgb: _palette.Scheme.SurfaceContainer,
             showBorder: false));
 
-        return DialogComponents.CreateModalCard(_palette, stack);
+        var card = DialogComponents.CreateModalCard(_palette, stack);
+        card.Loaded += (_, _) => _ = closeBtn.Focus(FocusState.Programmatic);
+        return card;
     }
 
     // =========================================================================
     // AddDeviceDialog (`AddDeviceDialog.kt`)
     // =========================================================================
 
-    private Border BuildAddDeviceCard()
+    private Border BuildAddDeviceCard(ulong sessionToken)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
         var ipValue = string.Empty;
@@ -355,20 +502,32 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             isLoading = true;
+            _isNonPairingDialogBusy = true;
             UpdateButtons();
             try
             {
                 var outcome = await _devicesStore.AddDeviceManuallyAsync(ipValue.Trim(), portNum);
-                if (outcome == AddDeviceOutcome.Added)
+                if (_detached || _dialogSessionToken != sessionToken)
                 {
+                    return;
+                }
+
+                if (outcome == AddDeviceOutcome.Added
+                    && _devicesStore.ActiveDialog is DevicesDialog.AddDevice)
+                {
+                    _isNonPairingDialogBusy = false;
                     _devicesStore.ActiveDialog = null;
                     return;
                 }
             }
             finally
             {
-                isLoading = false;
-                UpdateButtons();
+                if (!_detached && _dialogSessionToken == sessionToken)
+                {
+                    isLoading = false;
+                    _isNonPairingDialogBusy = false;
+                    UpdateButtons();
+                }
             }
         }
 
@@ -656,7 +815,9 @@ internal sealed partial class DevicesModalOverlay : Grid
         });
         stack.Children.Add(actions);
 
-        return DialogComponents.CreateModalCard(_palette, stack);
+        var card = DialogComponents.CreateModalCard(_palette, stack);
+        card.Loaded += (_, _) => _ = cancelHandle.Button.Focus(FocusState.Programmatic);
+        return card;
     }
 
     // =========================================================================
@@ -789,6 +950,7 @@ internal sealed partial class DevicesModalOverlay : Grid
                 FontFamily = new FontFamily("Consolas, Cascadia Mono, Courier New"),
                 FontSize = 12,
                 FontWeight = FontWeights.Medium,
+                FlowDirection = FlowDirection.LeftToRight,
                 Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant),
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed,
@@ -805,7 +967,11 @@ internal sealed partial class DevicesModalOverlay : Grid
             };
 
             // 6-digit PIN input row (`36x48`, `12` radius, SpaceBetween — 1:1 Kotlin `TokenInputRow.kt`)
-            var boxesGrid = new Grid();
+            // Always LeftToRight so RTL locales (e.g. Persian) never reverse the 6-digit PIN boxes.
+            var boxesGrid = new Grid
+            {
+                FlowDirection = FlowDirection.LeftToRight,
+            };
             for (var i = 0; i < DevicesInputValidation.PinLength; i++)
             {
                 boxesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

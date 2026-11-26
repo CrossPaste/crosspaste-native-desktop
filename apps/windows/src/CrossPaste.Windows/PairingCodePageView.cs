@@ -39,6 +39,9 @@ internal sealed partial class PairingCodePageView : Grid
     private readonly Border _qrImageClip;
     private readonly Image _qrImage;
     private readonly CrossPasteIconView _loadingSpinnerIcon;
+    private readonly StackPanel _qrUnavailablePanel;
+    private readonly CrossPasteIconView _qrUnavailableIcon;
+    private readonly TextBlock _qrUnavailableText;
     private readonly CrossPasteIconView _securityIcon;
     private readonly TextBlock _securityText;
     private readonly TextBlock _expiryText;
@@ -49,6 +52,7 @@ internal sealed partial class PairingCodePageView : Grid
     private Storyboard? _loadingStoryboard;
     private ThemePalette _palette;
     private string? _cachedQrPayload;
+    private bool _qrUnavailable;
     private bool _suppressToggle;
     private bool _detached;
 
@@ -135,9 +139,36 @@ internal sealed partial class PairingCodePageView : Grid
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        _qrUnavailableIcon = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.Warning,
+            IconSize = 36,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        _qrUnavailableText = new TextBlock
+        {
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            TextAlignment = TextAlignment.Center,
+            TextWrapping = TextWrapping.Wrap,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        _qrUnavailablePanel = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 8,
+            Padding = new Thickness(16),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+        };
+        _qrUnavailablePanel.Children.Add(_qrUnavailableIcon);
+        _qrUnavailablePanel.Children.Add(_qrUnavailableText);
+
         var qrInnerGrid = new Grid();
         qrInnerGrid.Children.Add(_qrImageClip);
         qrInnerGrid.Children.Add(_loadingSpinnerIcon);
+        qrInnerGrid.Children.Add(_qrUnavailablePanel);
 
         _qrBoxBorder = new Border
         {
@@ -210,7 +241,18 @@ internal sealed partial class PairingCodePageView : Grid
             var next = _remoteToggleSwitch.IsOn;
             if (next != _settingsStore.Snapshot.EnableRemoteShowPairingCode)
             {
-                _settingsStore.Update(new SettingsPatch(EnableRemoteShowPairingCode: next));
+                if (!_settingsStore.Update(new SettingsPatch(EnableRemoteShowPairingCode: next)))
+                {
+                    _suppressToggle = true;
+                    try
+                    {
+                        _remoteToggleSwitch.IsOn = _settingsStore.Snapshot.EnableRemoteShowPairingCode;
+                    }
+                    finally
+                    {
+                        _suppressToggle = false;
+                    }
+                }
             }
         };
 
@@ -322,6 +364,10 @@ internal sealed partial class PairingCodePageView : Grid
 
         _qrBoxBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant);
         _loadingSpinnerIcon.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary);
+        _qrUnavailableIcon.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error);
+        _qrUnavailableText.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error);
+        _qrUnavailableText.FontFamily = fontFamily;
+        _qrUnavailableText.Text = _localeStore.T("unavailable");
 
         _securityIcon.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Success.Color);
         _securityText.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurfaceVariant);
@@ -396,19 +442,35 @@ internal sealed partial class PairingCodePageView : Grid
 
     private void RenderQrPayload(string? payload)
     {
-        var rendered = QrCodeBitmapRenderer.Render(payload);
-        if (rendered is null)
+        if (string.IsNullOrEmpty(payload))
         {
+            _qrUnavailable = false;
             _qrImage.Source = null;
             _qrImage.Visibility = Visibility.Collapsed;
+            _qrUnavailablePanel.Visibility = Visibility.Collapsed;
             _loadingSpinnerIcon.Visibility = Visibility.Visible;
             _loadingStoryboard ??= DevicesPagesBuilder.AttachSpinAnimation(_loadingSpinnerIcon);
             return;
         }
 
+        var rendered = QrCodeBitmapRenderer.Render(payload);
+        if (rendered is null)
+        {
+            _qrUnavailable = true;
+            _loadingStoryboard?.Stop();
+            _loadingStoryboard = null;
+            _loadingSpinnerIcon.Visibility = Visibility.Collapsed;
+            _qrImage.Source = null;
+            _qrImage.Visibility = Visibility.Collapsed;
+            _qrUnavailablePanel.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _qrUnavailable = false;
         _loadingStoryboard?.Stop();
         _loadingStoryboard = null;
         _loadingSpinnerIcon.Visibility = Visibility.Collapsed;
+        _qrUnavailablePanel.Visibility = Visibility.Collapsed;
 
         var bitmap = new WriteableBitmap(rendered.Width, rendered.Height);
         using (var stream = bitmap.PixelBuffer.AsStream())
@@ -425,6 +487,12 @@ internal sealed partial class PairingCodePageView : Grid
     {
         if (_detached)
         {
+            return;
+        }
+
+        if (_qrUnavailable)
+        {
+            _expiryText.Text = _localeStore.T("unavailable");
             return;
         }
 
