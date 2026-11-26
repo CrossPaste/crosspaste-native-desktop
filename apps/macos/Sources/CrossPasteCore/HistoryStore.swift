@@ -1171,7 +1171,7 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func extractTextFromImage(path: String) {
-        ImageOCRService.recognizeText(atPath: path, ocrLanguageConfig: ocrLanguageConfig) { [weak self] result in
+        ImageOCRService.recognizeText(atPath: path, legacyOcrLanguage: ocrLanguageConfig) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(text):
