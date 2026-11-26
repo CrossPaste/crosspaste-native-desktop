@@ -448,6 +448,11 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore,
                 router: router
             )
+        case .ocrSettings:
+            OCRSettingsView(
+                localeStore: localeStore,
+                settingsStore: settingsStore
+            )
         case .cliTool:
             CliToolView(
                 localeStore: localeStore,

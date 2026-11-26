@@ -86,6 +86,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
     case storageSettings
 
     // Extension sub-pages
+    case ocrSettings
     case cliTool
     case mcpSettings
     case plugins
@@ -113,6 +114,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
         case .sourceControl: return "source_control_settings"
         case .networkSettings: return "network_settings"
         case .storageSettings: return "storage_settings"
+        case .ocrSettings: return "ocr_settings"
         case .cliTool: return "command_line"
         case .mcpSettings: return "mcp_settings"
         case .plugins: return "plugins"
@@ -127,7 +129,7 @@ public enum MainWindowRoute: Equatable, Hashable, Sendable {
             return .devices
         case .appearanceSettings, .pasteboardSettings, .sourceControl, .networkSettings, .storageSettings:
             return .settings
-        case .cliTool, .mcpSettings, .plugins:
+        case .ocrSettings, .cliTool, .mcpSettings, .plugins:
             return .extension
         default:
             return self

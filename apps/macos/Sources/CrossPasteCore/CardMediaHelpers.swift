@@ -189,19 +189,139 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
 // MARK: - Image OCR Service (macOS Vision framework)
 
-public enum ImageOCRService {
-    /// Creates the system Apple Vision text recognition request with automatic language detection.
-    /// macOS uses native Vision directly rather than Tesseract language packs.
-    public static func makeRecognitionRequest() -> VNRecognizeTextRequest {
+/// macOS-local Apple Vision OCR preferences (platform-specific; not coupled to Tesseract).
+public enum MacOSOCRPreferences {
+    public static let usesLanguageCorrectionKey = "crosspaste.macos.ocr.usesLanguageCorrection"
+
+    public static func usesLanguageCorrection(in defaults: UserDefaults = .standard) -> Bool {
+        if let stored = defaults.object(forKey: usesLanguageCorrectionKey) as? Bool {
+            return stored
+        }
+        return true
+    }
+
+    public static func setUsesLanguageCorrection(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: usesLanguageCorrectionKey)
+    }
+}
+
+/// Dynamic Apple Vision recognition-language helper for macOS.
+/// Queries system-supported BCP-47 languages directly from `VNRecognizeTextRequest` and
+/// transparently normalizes legacy Kotlin Tesseract codes if present in migrated settings.
+public enum VisionOCRLanguageCatalog {
+    private static let legacyCodeMap: [String: String] = [
+        "deu": "de-DE",
+        "eng": "en-US",
+        "spa": "es-ES",
+        "fra": "fr-FR",
+        "kor": "ko-KR",
+        "jpn": "ja-JP",
+        "por": "pt-BR",
+        "chi_sim": "zh-Hans",
+        "chi_tra": "zh-Hant",
+    ]
+
+    private static let cachedSystemLanguages: [String] = {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
+        return (try? request.supportedRecognitionLanguages()) ?? []
+    }()
+
+    /// Returns all BCP-47 language codes supported by macOS Apple Vision (`.accurate`).
+    public static func systemSupportedLanguages() -> [String] {
+        cachedSystemLanguages
+    }
+
+    /// Resolves `+`-delimited `ocrLanguage` config into ordered, deduplicated Apple Vision
+    /// BCP-47 codes supported by the current macOS system. Returns `[]` when empty or when
+    /// no supported preferred languages are present (callers fall back to automatic detection).
+    public static func resolvePreferredLanguages(
+        from raw: String,
+        supportedLanguages: [String]? = nil
+    ) -> [String] {
+        let supported = supportedLanguages ?? cachedSystemLanguages
+        var canonicalByLower: [String: String] = [:]
+        for code in supported {
+            canonicalByLower[code.lowercased()] = code
+        }
+
+        var seen = Set<String>()
+        var result: [String] = []
+        for token in raw.split(separator: "+") {
+            let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let mapped = legacyCodeMap[trimmed.lowercased()] ?? trimmed
+            if let canonical = canonicalByLower[mapped.lowercased()],
+               seen.insert(canonical).inserted
+            {
+                result.append(canonical)
+            }
+        }
+        return result
+    }
+
+    /// Serializes ordered BCP-47 codes into CrossPaste's `+`-delimited `ocrLanguage` string.
+    public static func serialize(_ codes: [String]) -> String {
+        var seen = Set<String>()
+        var ordered: [String] = []
+        for code in codes {
+            let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                ordered.append(trimmed)
+            }
+        }
+        return ordered.joined(separator: "+")
+    }
+
+    /// Returns a human-readable localized name for an Apple Vision language code.
+    public static func displayName(for languageCode: String, localeCode: String) -> String {
+        let locale = Locale(identifier: localeCode)
+        if let localized = locale.localizedString(forIdentifier: languageCode),
+           !localized.isEmpty,
+           localized.caseInsensitiveCompare(languageCode) != .orderedSame
+        {
+            return localized
+        }
+        // Fallback for non-standard region codes returned by Vision (e.g. "vi-VT").
+        let primary = String(languageCode.split(whereSeparator: { $0 == "-" || $0 == "_" }).first ?? "")
+        if !primary.isEmpty,
+           let byLanguage = locale.localizedString(forLanguageCode: primary),
+           !byLanguage.isEmpty
+        {
+            return byLanguage
+        }
+        return languageCode
+    }
+}
+
+public enum ImageOCRService {
+    /// Creates the system Apple Vision text recognition request.
+    /// Uses automatic language detection by default; applies ordered preferred languages when configured.
+    public static func makeRecognitionRequest(
+        ocrLanguageConfig: String = "",
+        usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection(),
+        supportedLanguages: [String]? = nil
+    ) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = usesLanguageCorrection
+        let preferred = VisionOCRLanguageCatalog.resolvePreferredLanguages(
+            from: ocrLanguageConfig,
+            supportedLanguages: supportedLanguages
+        )
+        if preferred.isEmpty {
+            request.automaticallyDetectsLanguage = true
+        } else {
+            request.automaticallyDetectsLanguage = false
+            request.recognitionLanguages = preferred
+        }
         return request
     }
 
     public static func recognizeText(
         atPath path: String,
+        ocrLanguageConfig: String = "",
+        usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection(),
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -219,7 +339,10 @@ public enum ImageOCRService {
                 return
             }
 
-            let request = makeRecognitionRequest()
+            let request = makeRecognitionRequest(
+                ocrLanguageConfig: ocrLanguageConfig,
+                usesLanguageCorrection: usesLanguageCorrection
+            )
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
                 try handler.perform([request])

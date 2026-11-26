@@ -51,6 +51,15 @@ public struct ExtensionHubView: View {
                     }
                     SettingRowDivider()
                     ExtensionNavRow(
+                        title: localeStore.t("ocr_settings"),
+                        subtitle: localeStore.t("ocr_macos_system_desc"),
+                        icon: .documentScanner,
+                        iconColor: theme.iconColors.violet
+                    ) {
+                        router.navigate(to: .ocrSettings)
+                    }
+                    SettingRowDivider()
+                    ExtensionNavRow(
                         title: localeStore.t("command_line"),
                         subtitle: localeStore.t("install_cli_tool_desc"),
                         icon: .terminal,
@@ -298,6 +307,293 @@ private struct ProxySectionCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Native macOS Vision OCR Settings
+
+private enum OCRLanguageSelectionMode: Hashable {
+    case auto
+    case custom
+}
+
+public struct OCRSettingsView: View {
+    @ObservedObject public var localeStore: LocaleStore
+    @ObservedObject public var settingsStore: SettingsStore
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var selectionMode: OCRLanguageSelectionMode = .auto
+    @State private var usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection()
+
+    public init(localeStore: LocaleStore, settingsStore: SettingsStore) {
+        self.localeStore = localeStore
+        self.settingsStore = settingsStore
+    }
+
+    private var supportedLanguages: [String] {
+        VisionOCRLanguageCatalog.systemSupportedLanguages()
+    }
+
+    private var selectedLanguages: [String] {
+        VisionOCRLanguageCatalog.resolvePreferredLanguages(
+            from: settingsStore.snapshot.ocrLanguage,
+            supportedLanguages: supportedLanguages
+        )
+    }
+
+    private var availableLanguages: [String] {
+        let selectedSet = Set(selectedLanguages)
+        let localeCode = localeStore.snapshot.locale
+        return supportedLanguages
+            .filter { !selectedSet.contains($0) }
+            .sorted { lhs, rhs in
+                let lhsName = VisionOCRLanguageCatalog.displayName(for: lhs, localeCode: localeCode)
+                let rhsName = VisionOCRLanguageCatalog.displayName(for: rhs, localeCode: localeCode)
+                return lhsName.localizedStandardCompare(rhsName) == .orderedAscending
+            }
+    }
+
+    public var body: some View {
+        MainWindowScrollView {
+            VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
+                SettingSectionHeader(
+                    title: localeStore.t("ocr_recognition_language"),
+                    topPadding: 0
+                )
+
+                SettingSectionCard {
+                    VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+                        CrossPasteAnimatedSegmentedControl<OCRLanguageSelectionMode>(
+                            items: [.auto, .custom],
+                            selectedItem: selectionMode,
+                            label: { mode in
+                                switch mode {
+                                case .auto:
+                                    return localeStore.t("ocr_language_auto")
+                                case .custom:
+                                    return localeStore.t("ocr_language_custom")
+                                }
+                            }
+                        ) { next in
+                            selectionMode = next
+                            if next == .auto, !settingsStore.snapshot.ocrLanguage.isEmpty {
+                                settingsStore.update(SettingsPatch(ocrLanguage: ""))
+                            }
+                        }
+
+                        Text(
+                            localeStore.t(
+                                selectionMode == .auto
+                                    ? "ocr_language_auto_desc"
+                                    : "ocr_language_custom_desc"
+                            )
+                        )
+                        .font(theme.font(size: 12, weight: .regular))
+                        .foregroundStyle(theme.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(CrossPasteUISize.medium)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+
+                    SettingSwitchRow(
+                        title: localeStore.t("ocr_language_correction"),
+                        subtitle: localeStore.t("ocr_language_correction_desc"),
+                        isOn: usesLanguageCorrection
+                    ) { enabled in
+                        usesLanguageCorrection = enabled
+                        MacOSOCRPreferences.setUsesLanguageCorrection(enabled)
+                    }
+                }
+
+                if selectionMode == .custom {
+                    if !selectedLanguages.isEmpty {
+                        SettingSectionHeader(
+                            title: localeStore.t("ocr_preferred_languages"),
+                            topPadding: CrossPasteUISize.medium
+                        )
+
+                        SettingSectionCard {
+                            ForEach(Array(selectedLanguages.enumerated()), id: \.element) { index, code in
+                                if index > 0 {
+                                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+                                }
+                                selectedLanguageRow(
+                                    index: index,
+                                    code: code,
+                                    total: selectedLanguages.count
+                                )
+                            }
+                        }
+                    }
+
+                    if !availableLanguages.isEmpty {
+                        SettingSectionHeader(
+                            title: localeStore.t("ocr_available_languages"),
+                            topPadding: CrossPasteUISize.medium
+                        )
+
+                        SettingSectionCard {
+                            ForEach(Array(availableLanguages.enumerated()), id: \.element) { index, code in
+                                if index > 0 {
+                                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+                                }
+                                availableLanguageRow(code)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .padding(.bottom, CrossPasteUISize.medium)
+        }
+        .onAppear {
+            usesLanguageCorrection = MacOSOCRPreferences.usesLanguageCorrection()
+            selectionMode = selectedLanguages.isEmpty ? .auto : .custom
+        }
+        .onChange(of: settingsStore.snapshot.ocrLanguage) { _, _ in
+            if !selectedLanguages.isEmpty, selectionMode != .custom {
+                selectionMode = .custom
+            }
+        }
+    }
+
+    private func selectedLanguageRow(index: Int, code: String, total: Int) -> some View {
+        let displayName = VisionOCRLanguageCatalog.displayName(
+            for: code,
+            localeCode: localeStore.snapshot.locale
+        )
+        return HStack(spacing: CrossPasteUISize.small2X) {
+            Text("\(index + 1)")
+                .font(theme.font(size: 13, weight: .medium))
+                .foregroundStyle(theme.onSurfaceVariant)
+                .frame(width: 18, alignment: .leading)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(theme.font(size: 14, weight: .medium))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                Text(code)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(theme.onSurfaceVariant)
+            }
+
+            Spacer(minLength: CrossPasteUISize.tiny)
+
+            if total > 1 {
+                HStack(spacing: 4) {
+                    Button {
+                        moveLanguage(from: index, to: index - 1)
+                    } label: {
+                        CrossPasteIconView(.keyboardArrowUp, size: 16)
+                            .foregroundStyle(
+                                index > 0 ? theme.onSurfaceVariant : theme.onSurfaceVariant.opacity(0.3)
+                            )
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(index == 0)
+
+                    Button {
+                        moveLanguage(from: index, to: index + 1)
+                    } label: {
+                        CrossPasteIconView(.keyboardArrowDown, size: 16)
+                            .foregroundStyle(
+                                index < total - 1
+                                    ? theme.onSurfaceVariant
+                                    : theme.onSurfaceVariant.opacity(0.3)
+                            )
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(index >= total - 1)
+                }
+            }
+
+            ocrActionPill(
+                title: localeStore.t("remove"),
+                background: theme.error.opacity(0.18),
+                foreground: theme.error
+            ) {
+                removeLanguage(code)
+            }
+        }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 10)
+        .frame(minHeight: 48)
+    }
+
+    private func availableLanguageRow(_ code: String) -> some View {
+        let displayName = VisionOCRLanguageCatalog.displayName(
+            for: code,
+            localeCode: localeStore.snapshot.locale
+        )
+        return HStack(spacing: CrossPasteUISize.small2X) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(displayName)
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                Text(code)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(theme.onSurfaceVariant)
+            }
+
+            Spacer(minLength: CrossPasteUISize.tiny)
+
+            ocrActionPill(
+                title: localeStore.t("add"),
+                background: theme.primaryContainer,
+                foreground: theme.onPrimaryContainer
+            ) {
+                addLanguage(code)
+            }
+        }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 10)
+        .frame(minHeight: 48)
+    }
+
+    private func ocrActionPill(
+        title: String,
+        background: Color,
+        foreground: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(theme.font(size: 12, weight: .medium))
+                .foregroundStyle(foreground)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(background)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func addLanguage(_ code: String) {
+        var next = selectedLanguages
+        guard !next.contains(code) else { return }
+        next.append(code)
+        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
+    }
+
+    private func removeLanguage(_ code: String) {
+        let next = selectedLanguages.filter { $0 != code }
+        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
+    }
+
+    private func moveLanguage(from: Int, to: Int) {
+        var next = selectedLanguages
+        guard from >= 0, from < next.count, to >= 0, to < next.count, from != to else { return }
+        let moved = next.remove(at: from)
+        next.insert(moved, at: to)
+        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
     }
 }
 

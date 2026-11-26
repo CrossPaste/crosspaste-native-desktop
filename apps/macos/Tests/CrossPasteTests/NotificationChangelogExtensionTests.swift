@@ -30,7 +30,7 @@ final class NotificationChangelogExtensionTests: XCTestCase {
     @MainActor
     func testExtensionSubRoutesHighlightExtensionSidebarRoot() {
         let router = MainWindowRouter(initialRoute: .extension)
-        for subRoute in [MainWindowRoute.cliTool, .mcpSettings, .plugins] {
+        for subRoute in [MainWindowRoute.ocrSettings, .cliTool, .mcpSettings, .plugins] {
             router.navigateAndClearStack(to: .extension)
             router.navigate(to: subRoute)
             XCTAssertEqual(router.sidebarRoot, .extension)
@@ -105,11 +105,63 @@ final class NotificationChangelogExtensionTests: XCTestCase {
 
     // MARK: - Native macOS Vision OCR
 
-    func testImageOCRServiceUsesSystemAutomaticLanguageDetection() {
-        let request = ImageOCRService.makeRecognitionRequest()
+    func testImageOCRServiceDefaultsToSystemAutomaticLanguageDetection() {
+        let request = ImageOCRService.makeRecognitionRequest(
+            ocrLanguageConfig: "",
+            usesLanguageCorrection: true
+        )
         XCTAssertEqual(request.recognitionLevel, .accurate)
         XCTAssertTrue(request.usesLanguageCorrection)
         XCTAssertTrue(request.automaticallyDetectsLanguage)
+    }
+
+    func testImageOCRServiceAppliesPreferredVisionLanguagesAndCorrectionOption() {
+        let supported = ["en-US", "zh-Hans", "ja-JP", "vi-VT"]
+        let custom = ImageOCRService.makeRecognitionRequest(
+            ocrLanguageConfig: "ja-JP+en-US",
+            usesLanguageCorrection: false,
+            supportedLanguages: supported
+        )
+        XCTAssertFalse(custom.automaticallyDetectsLanguage)
+        XCTAssertEqual(custom.recognitionLanguages, ["ja-JP", "en-US"])
+        XCTAssertFalse(custom.usesLanguageCorrection)
+
+        // Legacy migrated Tesseract codes normalize seamlessly to Vision BCP-47 codes,
+        // while unsupported tokens are dropped cleanly (falling back to auto-detect if empty).
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolvePreferredLanguages(
+                from: "chi_sim + eng + jpn + chi_sim",
+                supportedLanguages: supported
+            ),
+            ["zh-Hans", "en-US", "ja-JP"]
+        )
+        let unsupportedOnly = ImageOCRService.makeRecognitionRequest(
+            ocrLanguageConfig: "fas",
+            usesLanguageCorrection: true,
+            supportedLanguages: supported
+        )
+        XCTAssertTrue(unsupportedOnly.automaticallyDetectsLanguage)
+
+        // Apple Vision's non-standard "vi-VT" code resolves to a human-readable language name.
+        let viName = VisionOCRLanguageCatalog.displayName(for: "vi-VT", localeCode: "en")
+        XCTAssertNotEqual(viName.lowercased(), "vi-vt")
+
+        // System Vision reports non-empty built-in language list on macOS.
+        let systemLanguages = VisionOCRLanguageCatalog.systemSupportedLanguages()
+        XCTAssertTrue(systemLanguages.contains("en-US"))
+        XCTAssertTrue(systemLanguages.contains("zh-Hans"))
+    }
+
+    func testMacOSOCRPreferencesRoundTripLanguageCorrectionSetting() {
+        let suiteName = "CrossPasteTests.OCRPreferences.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
+        MacOSOCRPreferences.setUsesLanguageCorrection(false, in: defaults)
+        XCTAssertFalse(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
+        MacOSOCRPreferences.setUsesLanguageCorrection(true, in: defaults)
+        XCTAssertTrue(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
     }
 
     // MARK: - NotificationStore Saved Notifications State
