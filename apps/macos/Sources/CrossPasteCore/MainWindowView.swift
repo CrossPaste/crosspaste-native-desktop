@@ -525,9 +525,10 @@ public struct MainWindowView: View {
     ]
 
     /// Routes dropped providers matching Kotlin `DragTargetContentView.kt`:
+    /// - Starts every `NSItemProvider` load synchronously BEFORE returning from `onDrop` so
+    ///   SwiftUI/AppKit keeps drag data and security-scoped URL promises alive until read.
     /// - On the Import route, a single regular `.data` file populates the import picker.
-    /// - Otherwise, extracts files, image bytes, HTML, RTF, URL, and text off the main thread
-    ///   and forwards a `DroppedPastePayload` to Rust to store and sync.
+    /// - Otherwise forwards the extracted `DroppedPastePayload` to Rust to store and sync.
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
         guard !providers.isEmpty else { return false }
         let onImportPage = router.currentRoute == .importData
@@ -535,20 +536,18 @@ public struct MainWindowView: View {
         let storageStore = self.storageStore
         let onDropPastePayload = self.onDropPastePayload
 
-        Task.detached(priority: .userInitiated) {
-            let extracted = await MainWindowDropExtractor.extract(from: providers, source: source)
+        return MainWindowDropExtractor.startExtraction(from: providers, source: source) { extracted in
             if onImportPage, let singleArchive = MainWindowDropExtractor.singleImportArchiveURL(from: extracted) {
-                await MainActor.run {
+                Task { @MainActor in
                     storageStore.selectImportFile(singleArchive)
                 }
                 return
             }
             guard !MainWindowDropExtractor.isEmpty(extracted) else { return }
-            await MainActor.run {
+            Task { @MainActor in
                 onDropPastePayload(extracted)
             }
         }
-        return true
     }
 }
 
@@ -634,128 +633,207 @@ public enum MainWindowDropExtractor {
             && (payload.imageBytes?.isEmpty ?? true)
     }
 
-    static func extract(from providers: [NSItemProvider], source: String?) async -> DroppedPastePayload {
-        var filePaths: [String] = []
-        var imageBytes: Data?
-        var html: String?
-        var rtf: String?
-        var urlString: String?
-        var text: String?
+    /// Synchronously initiates all `NSItemProvider` load requests before returning so SwiftUI's
+    /// `onDrop` callback never ends data access before reads begin, then delivers the merged
+    /// `DroppedPastePayload` once every started load completes.
+    @discardableResult
+    public static func startExtraction(
+        from providers: [NSItemProvider],
+        source: String?,
+        completion: @escaping @Sendable (DroppedPastePayload) -> Void
+    ) -> Bool {
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var filePathsByIndex: [Int: String] = [:]
+            private var directImageBytes: Data?
+            private var fallbackImageBytes: Data?
+            private var html: String?
+            private var rtf: String?
+            private var urlString: String?
+            private var text: String?
 
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
-               let fileURL = await loadURL(provider: provider, typeIdentifier: UTType.fileURL.identifier),
-               fileURL.isFileURL
-            {
-                filePaths.append(fileURL.path)
+            func setFilePath(_ path: String, index: Int) {
+                lock.lock()
+                filePathsByIndex[index] = path
+                lock.unlock()
+            }
+
+            func setDirectImageBytes(_ data: Data) {
+                lock.lock()
+                if directImageBytes == nil { directImageBytes = data }
+                lock.unlock()
+            }
+
+            func setFallbackImageBytes(_ data: Data) {
+                lock.lock()
+                if fallbackImageBytes == nil { fallbackImageBytes = data }
+                lock.unlock()
+            }
+
+            func setHtml(_ value: String) {
+                lock.lock()
+                if html == nil { html = value }
+                lock.unlock()
+            }
+
+            func setRtf(_ value: String) {
+                lock.lock()
+                if rtf == nil { rtf = value }
+                lock.unlock()
+            }
+
+            func setUrl(_ value: String) {
+                lock.lock()
+                if urlString == nil { urlString = value }
+                lock.unlock()
+            }
+
+            func setText(_ value: String) {
+                lock.lock()
+                if text == nil { text = value }
+                lock.unlock()
+            }
+
+            func build(source: String?) -> DroppedPastePayload {
+                lock.lock()
+                defer { lock.unlock() }
+                let orderedFiles = filePathsByIndex
+                    .sorted { $0.key < $1.key }
+                    .map(\.value)
+                return DroppedPastePayload(
+                    source: source,
+                    filePaths: orderedFiles,
+                    text: text,
+                    html: html,
+                    rtf: rtf,
+                    url: urlString,
+                    imageBytes: directImageBytes ?? fallbackImageBytes
+                )
+            }
+        }
+
+        let collector = Collector()
+        let group = DispatchGroup()
+        var startedAny = false
+        var startedImage = false
+        var startedHtml = false
+        var startedRtf = false
+        var startedUrl = false
+        var startedText = false
+
+        for (index, provider) in providers.enumerated() {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let fileURL = decodeURL(from: item), fileURL.isFileURL {
+                        collector.setFilePath(fileURL.path, index: index)
+                    }
+                }
                 continue
             }
-            if imageBytes == nil,
-               provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-               let data = await loadImageBytes(provider: provider)
-            {
-                imageBytes = data
+            if !startedImage, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                startedAny = true
+                startedImage = true
+                group.enter()
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    defer { group.leave() }
+                    if let data, !data.isEmpty {
+                        collector.setDirectImageBytes(data)
+                    }
+                }
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let data = item as? Data, !data.isEmpty {
+                        collector.setFallbackImageBytes(data)
+                    } else if let image = item as? NSImage, let tiff = image.tiffRepresentation {
+                        collector.setFallbackImageBytes(tiff)
+                    } else if let url = item as? URL, let data = try? Data(contentsOf: url), !data.isEmpty {
+                        collector.setFallbackImageBytes(data)
+                    }
+                }
             }
-            if html == nil,
-               provider.hasItemConformingToTypeIdentifier(UTType.html.identifier),
-               let value = await loadString(provider: provider, typeIdentifier: UTType.html.identifier)
-            {
-                html = value
+            if !startedHtml, provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+                startedAny = true
+                startedHtml = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.html.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setHtml(value)
+                    }
+                }
             }
-            if rtf == nil,
-               provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier),
-               let value = await loadString(provider: provider, typeIdentifier: UTType.rtf.identifier)
-            {
-                rtf = value
+            if !startedRtf, provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier) {
+                startedAny = true
+                startedRtf = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.rtf.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setRtf(value)
+                    }
+                }
             }
-            if urlString == nil,
-               provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
-               let droppedURL = await loadURL(provider: provider, typeIdentifier: UTType.url.identifier),
-               !droppedURL.isFileURL
-            {
-                urlString = droppedURL.absoluteString
+            if !startedUrl, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                startedAny = true
+                startedUrl = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let droppedURL = decodeURL(from: item), !droppedURL.isFileURL {
+                        collector.setUrl(droppedURL.absoluteString)
+                    }
+                }
             }
-            if text == nil {
+            if !startedText {
                 let textType = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
                     ? UTType.utf8PlainText.identifier
                     : UTType.plainText.identifier
-                if provider.hasItemConformingToTypeIdentifier(textType),
-                   let value = await loadString(provider: provider, typeIdentifier: textType)
-                {
-                    text = value
+                if provider.hasItemConformingToTypeIdentifier(textType) {
+                    startedAny = true
+                    startedText = true
+                    group.enter()
+                    provider.loadItem(forTypeIdentifier: textType, options: nil) { item, _ in
+                        defer { group.leave() }
+                        if let value = decodeString(from: item), !value.isEmpty {
+                            collector.setText(value)
+                        }
+                    }
                 }
             }
         }
 
-        return DroppedPastePayload(
-            source: source,
-            filePaths: filePaths,
-            text: text,
-            html: html,
-            rtf: rtf,
-            url: urlString,
-            imageBytes: imageBytes
-        )
+        guard startedAny else { return false }
+        group.notify(queue: .global(qos: .userInitiated)) {
+            completion(collector.build(source: source))
+        }
+        return true
     }
 
-    private static func loadURL(provider: NSItemProvider, typeIdentifier: String) async -> URL? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let url = item as? URL {
-                    continuation.resume(returning: url)
-                } else if let data = item as? Data,
-                          let url = URL(dataRepresentation: data, relativeTo: nil)
-                {
-                    continuation.resume(returning: url)
-                } else if let str = item as? String, let url = URL(string: str) {
-                    continuation.resume(returning: url)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
+    private static func decodeURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL {
+            return url
         }
+        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+            return url
+        }
+        if let str = item as? String, let url = URL(string: str) {
+            return url
+        }
+        return nil
     }
 
-    private static func loadString(provider: NSItemProvider, typeIdentifier: String) async -> String? {
-        await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let str = item as? String {
-                    continuation.resume(returning: str)
-                } else if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
-                    continuation.resume(returning: str)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
+    private static func decodeString(from item: NSSecureCoding?) -> String? {
+        if let str = item as? String {
+            return str
         }
-    }
-
-    private static func loadImageBytes(provider: NSItemProvider) async -> Data? {
-        let directData: Data? = await withCheckedContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-                if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
+        if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+            return str
         }
-        if let directData {
-            return directData
-        }
-        return await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
-                if let data = item as? Data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else if let image = item as? NSImage, let tiff = image.tiffRepresentation {
-                    continuation.resume(returning: tiff)
-                } else if let url = item as? URL, let data = try? Data(contentsOf: url), !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-        }
+        return nil
     }
 }
 

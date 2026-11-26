@@ -89,6 +89,9 @@ pub struct PasteSourceContext {
     pub source: Option<String>,
     pub remote: bool,
     pub target_app_instance_ids: Option<HashSet<String>>,
+    /// Matches Kotlin `PasteSourceContext.dragAndDrop`: marks dropped file/image items with
+    /// `extraInfo.syncToDownload = true` so paired peers save them to the Downloads destination.
+    pub drag_and_drop: bool,
 }
 
 /// Content dropped onto a native shell window (`DragTargetContentView`) to be recorded into

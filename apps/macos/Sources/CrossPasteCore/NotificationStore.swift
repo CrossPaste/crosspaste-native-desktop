@@ -30,8 +30,14 @@ public enum MacOSUserNotifier {
             && Bundle.main.bundleIdentifier != nil
     }
 
-    public static func post(_ notification: UiNotification) -> Bool {
-        guard isBundledApp else { return false }
+    public static func post(
+        _ notification: UiNotification,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        guard isBundledApp else {
+            completion(false)
+            return
+        }
         let center = UNUserNotificationCenter.current()
         let title = notification.title
         let body = notification.message ?? ""
@@ -48,22 +54,25 @@ public enum MacOSUserNotifier {
                     content: content,
                     trigger: nil
                 )
-                center.add(request)
+                center.add(request) { error in
+                    completion(error == nil)
+                }
             }
             switch settings.authorizationStatus {
             case .authorized, .provisional:
                 deliver()
             case .notDetermined:
-                center.requestAuthorization(options: [.alert]) { granted, _ in
-                    if granted {
+                center.requestAuthorization(options: [.alert]) { granted, error in
+                    if granted && error == nil {
                         deliver()
+                    } else {
+                        completion(false)
                     }
                 }
             default:
-                break
+                completion(false)
             }
         }
-        return true
     }
 }
 
@@ -158,8 +167,11 @@ public final class NotificationStore: ObservableObject {
     public var isInAppOverlayVisible: () -> Bool = { true }
     /// Sound playback hook (overridable in unit tests).
     public var soundPlayer: (NotificationMessageType) -> Void = CrossPasteSoundPlayer.play(for:)
-    /// OS notification delivery hook (overridable in unit tests).
-    public var systemNotifier: (UiNotification) -> Bool = MacOSUserNotifier.post
+    /// Async OS notification delivery hook (overridable in unit tests). Invokes `completion(true)`
+    /// only after macOS accepts the notification request; `completion(false)` triggers in-app toast
+    /// fallback.
+    public var systemNotifier: (UiNotification, @escaping @Sendable (Bool) -> Void) -> Void =
+        MacOSUserNotifier.post
 
     private var host: AppHostProtocol?
     private var subscription: NotificationSubscriptionHandle?
@@ -332,10 +344,18 @@ public final class NotificationStore: ObservableObject {
         let needsSystemAlert =
             notification.messageType == .error || notification.messageType == .warning
         if needsSystemAlert && !isInAppOverlayVisible() {
-            if systemNotifier(notification) {
-                return
+            systemNotifier(notification) { [weak self] delivered in
+                guard !delivered else { return }
+                Task { @MainActor [weak self] in
+                    self?.enqueueInAppToast(notification)
+                }
             }
+            return
         }
+        enqueueInAppToast(notification)
+    }
+
+    private func enqueueInAppToast(_ notification: UiNotification) {
         withAnimation(.easeInOut(duration: 0.2)) {
             activeToasts.insert(notification, at: 0)
             if activeToasts.count > 5 {

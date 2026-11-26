@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::ConfigManager;
-use crate::net::resources_client::{ResourcesClient, is_http_url, limits};
+use crate::net::resources_client::{ResourceFetchPolicy, ResourcesClient, is_http_url, limits};
 use crate::paste::image_handler::DesktopImageHandler;
 use crate::striped_mutex::StripedMutex;
 
@@ -371,7 +371,11 @@ impl OpenGraphService {
 
         let response = match self
             .resources_client
-            .request(&url_item.url, limits::HTML)
+            .request_with_policy(
+                &url_item.url,
+                limits::HTML,
+                ResourceFetchPolicy::AllowPrivateInitial,
+            )
             .await
         {
             Ok(response) => response,
@@ -389,6 +393,11 @@ impl OpenGraphService {
             return;
         }
 
+        let image_policy = if response.fetched_from_public {
+            ResourceFetchPolicy::PublicOnly
+        } else {
+            ResourceFetchPolicy::AllowPrivateInitial
+        };
         let html = response.decode_text();
         let metadata = tokio::task::spawn_blocking(move || extract_open_graph(&html))
             .await
@@ -405,7 +414,7 @@ impl OpenGraphService {
 
         let image_response = match self
             .resources_client
-            .request(&image_url, limits::IMAGE)
+            .request_with_policy(&image_url, limits::IMAGE, image_policy)
             .await
         {
             Ok(response) => response,
@@ -510,7 +519,12 @@ impl OpenGraphService {
         let updated_item = PasteItem::Url(updated_url);
 
         let body_search = reader::get_search_content(&updated_item);
-        let mut search_parts: Vec<&str> = vec![title];
+        let manual_name = updated_item.user_edit_name();
+        let mut search_parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(name) = manual_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            search_parts.push(name);
+        }
+        search_parts.push(title);
         if let Some(body) = body_search.as_deref() {
             search_parts.push(body);
         }
@@ -644,7 +658,7 @@ mod tests {
 
     struct FakeResourcesClient {
         responses: HashMap<String, Result<ResourceResponse, String>>,
-        requested: StdMutex<Vec<(String, usize)>>,
+        requested: StdMutex<Vec<(String, usize, ResourceFetchPolicy)>>,
     }
 
     impl FakeResourcesClient {
@@ -655,21 +669,22 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<(String, usize)> {
+        fn calls(&self) -> Vec<(String, usize, ResourceFetchPolicy)> {
             self.requested.lock().unwrap().clone()
         }
     }
 
     impl ResourcesClient for FakeResourcesClient {
-        fn request<'a>(
+        fn request_with_policy<'a>(
             &'a self,
             url: &'a str,
             max_bytes: usize,
+            policy: ResourceFetchPolicy,
         ) -> BoxFuture<'a, Result<ResourceResponse, ResourceError>> {
             self.requested
                 .lock()
                 .unwrap()
-                .push((url.to_owned(), max_bytes));
+                .push((url.to_owned(), max_bytes, policy));
             let res = match self.responses.get(url) {
                 Some(Ok(ok)) => Ok(ok.clone()),
                 Some(Err(msg)) => Err(ResourceError::Transport(msg.clone())),
@@ -812,6 +827,7 @@ mod tests {
             Ok(ResourceResponse {
                 body: html.into_bytes(),
                 content_type: Some("text/html; charset=utf-8".into()),
+                fetched_from_public: true,
             }),
         );
         responses.insert(
@@ -819,6 +835,7 @@ mod tests {
             Ok(ResourceResponse {
                 body: b"fake-img".to_vec(),
                 content_type: Some("image/png".into()),
+                fetched_from_public: true,
             }),
         );
         let (_dir, dao, storage, client, service) = harness(true, responses);
@@ -831,8 +848,16 @@ mod tests {
         assert_eq!(
             client.calls(),
             vec![
-                (page_url.to_owned(), limits::HTML),
-                (fallback_img.to_owned(), limits::IMAGE),
+                (
+                    page_url.to_owned(),
+                    limits::HTML,
+                    ResourceFetchPolicy::AllowPrivateInitial,
+                ),
+                (
+                    fallback_img.to_owned(),
+                    limits::IMAGE,
+                    ResourceFetchPolicy::PublicOnly,
+                ),
             ]
         );
         // Title persisted via CAS
@@ -911,6 +936,7 @@ mod tests {
                 )
                 .into_bytes(),
                 content_type: Some("text/html".into()),
+                fetched_from_public: true,
             }),
         );
         responses.insert(
@@ -918,6 +944,7 @@ mod tests {
             Ok(ResourceResponse {
                 body: b"img-bytes".to_vec(),
                 content_type: Some("image/png".into()),
+                fetched_from_public: true,
             }),
         );
         let (_dir, dao, storage, _client, service) = harness(true, responses);
@@ -947,5 +974,47 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn title_writeback_preserves_manual_name_in_search_index() {
+        use crosspaste_storage::paste::PasteSearch;
+
+        let page_url = "https://example.com/renamed";
+        let mut responses = HashMap::new();
+        responses.insert(
+            page_url.to_owned(),
+            Ok(ResourceResponse {
+                body: br#"<meta property="og:title" content="Fetched Web Title">"#.to_vec(),
+                content_type: Some("text/html; charset=utf-8".into()),
+                fetched_from_public: true,
+            }),
+        );
+        let (_dir, dao, _storage, _client, service) = harness(true, responses);
+        let paste = insert_url_paste(&dao, page_url);
+
+        // Simulate a user renaming the URL card before OpenGraph starts reading the row.
+        let mut renamed_item = paste.paste_appear_item.clone().unwrap();
+        renamed_item.set_user_edit_name("CustomBookmark".into());
+        let renamed_search =
+            create_search_content(paste.source.as_deref(), ["CustomBookmark", page_url]);
+        assert!(
+            dao.update_paste_appear_item_if_unchanged(&paste, &renamed_item, &renamed_search, 0)
+                .unwrap()
+        );
+
+        service.render_by_id(paste.id).await;
+
+        let by_manual = dao
+            .search_paste_data(&PasteSearch::new(vec!["CustomBookmark".into()], 10))
+            .unwrap();
+        assert_eq!(by_manual.len(), 1);
+        assert_eq!(by_manual[0].id, paste.id);
+
+        let by_og_title = dao
+            .search_paste_data(&PasteSearch::new(vec!["Fetched".into()], 10))
+            .unwrap();
+        assert_eq!(by_og_title.len(), 1);
+        assert_eq!(by_og_title[0].id, paste.id);
     }
 }

@@ -71,7 +71,7 @@ final class MacOSUxParityTests: XCTestCase {
         XCTAssertNotEqual(beforeSyncTitle, controller.mainMenu.items[2].title)
     }
 
-    func testNotificationStorePlaysSoundsAndRoutesSystemAlerts() {
+    func testNotificationStorePlaysSoundsAndRoutesSystemAlertsAsyncFallback() async {
         let store = NotificationStore()
         var playedSounds: [NotificationMessageType] = []
         var systemAlerts: [UiNotification] = []
@@ -82,13 +82,17 @@ final class MacOSUxParityTests: XCTestCase {
         store.isSoundEnabled = { soundEnabled }
         store.isInAppOverlayVisible = { overlayVisible }
         store.soundPlayer = { playedSounds.append($0) }
-        store.systemNotifier = { notification in
+        store.systemNotifier = { notification, completion in
             systemAlerts.append(notification)
-            return systemAccepted
+            let accepted = systemAccepted
+            DispatchQueue.global(qos: .userInitiated).async {
+                completion(accepted)
+            }
         }
 
-        // Hidden overlay + warning routes to system alert instead of in-app toast stack.
+        // Hidden overlay + warning routes to system alert when macOS accepts delivery.
         store.pushLocal(title: "Too large", messageType: .warning, durationMs: nil)
+        try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(playedSounds, [.warning])
         XCTAssertEqual(systemAlerts.count, 1)
         XCTAssertTrue(store.activeToasts.isEmpty)
@@ -98,11 +102,13 @@ final class MacOSUxParityTests: XCTestCase {
         XCTAssertEqual(systemAlerts.count, 1)
         XCTAssertEqual(store.activeToasts.count, 1)
 
-        // When system alert delivery fails, error falls back to in-app toast.
+        // When async system alert delivery fails or permission is denied, error falls back to in-app toast.
         systemAccepted = false
         store.pushLocal(title: "Sync error", messageType: .error, durationMs: nil)
+        try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(systemAlerts.count, 2)
         XCTAssertEqual(store.activeToasts.count, 2)
+        XCTAssertEqual(store.activeToasts.first?.title, "Sync error")
 
         // Disabling sound suppresses sound playback.
         soundEnabled = false
@@ -110,6 +116,41 @@ final class MacOSUxParityTests: XCTestCase {
         let countBefore = playedSounds.count
         store.pushLocal(title: "Done", messageType: .success, durationMs: nil)
         XCTAssertEqual(playedSounds.count, countBefore)
+    }
+
+    func testDropExtractorStartsProviderLoadsSynchronouslyAndMergesPayload() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-sync-drop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileA = tempDir.appendingPathComponent("a.txt")
+        let fileB = tempDir.appendingPathComponent("b.txt")
+        try Data("a".utf8).write(to: fileA)
+        try Data("b".utf8).write(to: fileB)
+
+        let providers = [
+            NSItemProvider(object: fileA as NSURL),
+            NSItemProvider(object: fileB as NSURL),
+        ]
+
+        let expectation = expectation(description: "extracted dropped files")
+        var resultPayload: DroppedPastePayload?
+
+        let started = MainWindowDropExtractor.startExtraction(
+            from: providers,
+            source: "Finder"
+        ) { payload in
+            Task { @MainActor in
+                resultPayload = payload
+                expectation.fulfill()
+            }
+        }
+        XCTAssertTrue(started)
+
+        wait(for: [expectation], timeout: 3.0)
+        XCTAssertEqual(resultPayload?.source, "Finder")
+        XCTAssertEqual(resultPayload?.filePaths, [fileA.path, fileB.path])
     }
 
     func testMainWindowDropExtractorIdentifiesSingleImportArchive() throws {

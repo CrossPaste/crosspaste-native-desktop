@@ -597,31 +597,57 @@ pub fn clear_rendering_files(
     if item.marketing_path().is_some() {
         return;
     }
-    let content_addressed = generated_rendering_file_path(
-        coordinate,
-        provider,
-        &format!("openGraphImage-{}.png", item.hash()),
-    );
-    let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
     let root = provider.resolve(AppFileType::OpenGraph);
-    for path in [content_addressed, legacy] {
+    for path in [
+        generated_rendering_file_path(
+            coordinate,
+            provider,
+            &format!("openGraphImage-{}.png", item.hash()),
+        ),
+        generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE),
+    ]
+    .into_iter()
+    .flatten()
+    {
         delete_file_under(&path, &root);
     }
+}
+
+fn is_safe_single_path_segment(value: &str) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false;
+    }
+    if value.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(value).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 fn generated_rendering_file_path(
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
     file_name: &str,
-) -> PathBuf {
-    provider
-        .resolve(AppFileType::OpenGraph)
-        .join(create_paste_relative_path(coordinate, file_name))
+) -> Option<PathBuf> {
+    if !is_safe_single_path_segment(&coordinate.app_instance_id)
+        || !is_safe_single_path_segment(file_name)
+    {
+        return None;
+    }
+    let root = provider.resolve(AppFileType::OpenGraph);
+    let candidate = root.join(create_paste_relative_path(coordinate, file_name));
+    if !crate::path::is_inside(&candidate, &root) {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Content-addressed target path (`opengraph/<app>/<date>/<id>/openGraphImage-<hash>.png`)
-/// for a URL item's rendered OpenGraph preview image. Returns `None` for non-URL items or
-/// bundled marketing items.
+/// for a URL item's rendered OpenGraph preview image. Returns `None` for non-URL items,
+/// bundled marketing items, or unsafe path segments that would escape the OpenGraph root.
 pub fn url_rendering_target_path(
     item: &PasteItem,
     coordinate: &PasteCoordinate,
@@ -630,11 +656,11 @@ pub fn url_rendering_target_path(
     if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
         return None;
     }
-    Some(generated_rendering_file_path(
-        coordinate,
-        provider,
-        &format!("openGraphImage-{}.png", item.hash()),
-    ))
+    let hash = item.hash();
+    if !is_safe_single_path_segment(hash) {
+        return None;
+    }
+    generated_rendering_file_path(coordinate, provider, &format!("openGraphImage-{hash}.png"))
 }
 
 /// Legacy target path (`opengraph/<app>/<date>/<id>/openGraphImage.png`) written by older
@@ -647,11 +673,7 @@ pub fn url_legacy_rendering_path(
     if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
         return None;
     }
-    Some(generated_rendering_file_path(
-        coordinate,
-        provider,
-        OPEN_GRAPH_IMAGE,
-    ))
+    generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE)
 }
 
 /// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
@@ -1116,5 +1138,30 @@ mod tests {
             &provider,
         );
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn url_rendering_paths_reject_traversal_hash_and_device_id() {
+        let (_storage, provider) = setup();
+        let mut malicious_url = create::url(Vec::new(), "https://example.com", None);
+        malicious_url.hash = "../../../../outside".into();
+        let item = PasteItem::Url(malicious_url);
+        let normal_coord = paste_data(9, DAY, item.clone()).paste_coordinate();
+        assert_eq!(
+            url_rendering_target_path(&item, &normal_coord, &provider),
+            None
+        );
+
+        let clean_item = PasteItem::Url(create::url(Vec::new(), "https://example.com", None));
+        let mut malicious_coord = paste_data(10, DAY, clean_item.clone()).paste_coordinate();
+        malicious_coord.app_instance_id = "../escape".into();
+        assert_eq!(
+            url_rendering_target_path(&clean_item, &malicious_coord, &provider),
+            None
+        );
+        assert_eq!(
+            url_legacy_rendering_path(&clean_item, &malicious_coord, &provider),
+            None
+        );
     }
 }

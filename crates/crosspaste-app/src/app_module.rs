@@ -595,6 +595,7 @@ impl AppModule {
                 source,
                 remote: false,
                 target_app_instance_ids: None,
+                drag_and_drop: true,
             },
         )
     }

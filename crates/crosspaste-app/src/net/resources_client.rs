@@ -6,13 +6,19 @@
 //! - Enforces hard response-body byte limits (`Content-Length` pre-check plus bounded chunk
 //!   streaming) so remote pages cannot exhaust memory.
 //! - Rejects non-HTTP(S) URLs and non-HTTP(S) redirect targets.
+//! - Guards public web previews against SSRF into loopback, link-local, or private/LAN addresses
+//!   on redirects and sub-resource (`og:image`) fetches via a custom `reqwest::dns::Resolve`
+//!   resolver, while still allowing users who explicitly copy a local/LAN URL to preview it.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{
     ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, DNT, HeaderMap, HeaderValue, USER_AGENT,
 };
@@ -37,6 +43,17 @@ pub mod limits {
     pub const HTML: usize = 8 * 1024 * 1024;
     /// Encoded OpenGraph / favicon image bytes before decoding.
     pub const IMAGE: usize = 16 * 1024 * 1024;
+}
+
+/// Network boundary policy for an outbound resource request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceFetchPolicy {
+    /// Allows fetching a local/LAN URL when explicitly requested as the initial URL, while
+    /// blocking any redirect from a public initial URL to loopback, link-local, or private IPs.
+    AllowPrivateInitial,
+    /// Strictly requires public destination addresses on both the target and every redirect
+    /// (used for `og:image` fetches discovered inside a public HTML document).
+    PublicOnly,
 }
 
 /// Kotlin `UrlUtils.isHttpUrl`: accepts only absolute `http://` or `https://` URLs with a
@@ -65,11 +82,124 @@ pub fn is_http_url(raw: &str) -> bool {
         && parsed.host_str().is_some_and(|host| !host.is_empty())
 }
 
-/// Fetched HTTP resource body and its optional `Content-Type` header.
+/// Returns `true` when `ip` is loopback, link-local, private (RFC 1918 / ULA), CGNAT,
+/// unspecified, multicast, documentation, or reserved rather than globally routable.
+pub fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_v4(v4),
+        IpAddr::V6(v6) => is_non_public_v6(v6),
+    }
+}
+
+fn is_non_public_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    let is_cgnat = a == 100 && (b & 0b1100_0000) == 64; // 100.64.0.0/10
+    let is_reserved = a == 0 || a >= 240; // 0.0.0.0/8, 240.0.0.0/4
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || is_cgnat
+        || is_reserved
+}
+
+fn is_non_public_v6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_non_public_v4(mapped);
+    }
+    let seg0 = v6.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+    v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_unique_local || is_link_local
+}
+
+/// Returns `true` when a URL host string is `localhost`, `*.localhost`, or a literal non-public IP.
+pub fn is_non_public_host_literal(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized == "localhost" || normalized.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return is_non_public_ip(ip);
+    }
+    false
+}
+
+/// DNS resolver that rejects any host resolving to loopback, link-local, or private/non-public IPs.
+/// Attached to `reqwest::ClientBuilder::dns_resolver` so redirects and DNS rebinding cannot bypass
+/// the public-only boundary at connect time.
+struct PublicOnlyDnsResolver;
+
+impl Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            if is_non_public_host_literal(&host) {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("blocked non-public host: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            if addrs.is_empty() || addrs.iter().any(|addr| is_non_public_ip(addr.ip())) {
+                return Err(Box::new(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("blocked non-public resolved address for host: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// Resolves `host:port` to determine whether an explicitly copied initial URL targets a local/LAN
+/// address (`true`) or a public address (`false`). DNS failure returns `false` so the request stays
+/// on the stricter public-only path.
+async fn host_resolves_to_non_public(host: &str, port: u16) -> bool {
+    if is_non_public_host_literal(host) {
+        return true;
+    }
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    match tokio::net::lookup_host((clean_host, port)).await {
+        Ok(addrs) => {
+            let mut saw_any = false;
+            for addr in addrs {
+                saw_any = true;
+                if is_non_public_ip(addr.ip()) {
+                    return true;
+                }
+            }
+            !saw_any
+        }
+        Err(_) => false,
+    }
+}
+
+/// Fetched HTTP resource body, optional `Content-Type` header, and whether the origin was public.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceResponse {
     pub body: Vec<u8>,
     pub content_type: Option<String>,
+    /// `true` when the page was fetched over the public network boundary (so sub-resource image
+    /// fetches discovered in its HTML must use [`ResourceFetchPolicy::PublicOnly`]).
+    pub fetched_from_public: bool,
 }
 
 impl ResourceResponse {
@@ -112,10 +242,11 @@ impl ResourceResponse {
     }
 }
 
-/// Errors returned by [`ResourcesClient::request`].
+/// Errors returned by [`ResourcesClient::request_with_policy`].
 #[derive(Debug)]
 pub enum ResourceError {
     InvalidUrl(String),
+    BlockedPrivateAddress(String),
     TooLarge { max_bytes: usize },
     HttpStatus(u16),
     Transport(String),
@@ -125,6 +256,9 @@ impl std::fmt::Display for ResourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidUrl(url) => write!(f, "invalid resource URL: {url}"),
+            Self::BlockedPrivateAddress(url) => {
+                write!(f, "blocked non-public resource URL: {url}")
+            }
             Self::TooLarge { max_bytes } => {
                 write!(f, "resource response exceeds {max_bytes} bytes")
             }
@@ -141,11 +275,20 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Abstraction over external HTTP fetches so [`crate::rendering::OpenGraphService`] can be tested
 /// offline with deterministic fixtures.
 pub trait ResourcesClient: Send + Sync {
+    fn request_with_policy<'a>(
+        &'a self,
+        url: &'a str,
+        max_bytes: usize,
+        policy: ResourceFetchPolicy,
+    ) -> BoxFuture<'a, Result<ResourceResponse, ResourceError>>;
+
     fn request<'a>(
         &'a self,
         url: &'a str,
         max_bytes: usize,
-    ) -> BoxFuture<'a, Result<ResourceResponse, ResourceError>>;
+    ) -> BoxFuture<'a, Result<ResourceResponse, ResourceError>> {
+        self.request_with_policy(url, max_bytes, ResourceFetchPolicy::AllowPrivateInitial)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,28 +296,33 @@ struct ProxyKey {
     is_socks: bool,
     host: String,
     port: u16,
+    block_private_redirects: bool,
 }
 
 /// Production cross-platform resource client backed by `reqwest` + `rustls`, honoring live manual
 /// proxy settings from [`ConfigManager`].
 pub struct DesktopResourcesClient {
     config_manager: Arc<ConfigManager>,
-    no_proxy_client: reqwest::Client,
+    direct_public_client: reqwest::Client,
+    direct_any_client: reqwest::Client,
     proxy_clients: Mutex<HashMap<ProxyKey, reqwest::Client>>,
 }
 
 impl DesktopResourcesClient {
     pub fn new(config_manager: Arc<ConfigManager>) -> Self {
-        let no_proxy_client =
-            build_client(None).expect("default reqwest client for resources should build");
+        let direct_public_client =
+            build_client(None, true).expect("public-only reqwest client should build");
+        let direct_any_client =
+            build_client(None, false).expect("direct reqwest client should build");
         Self {
             config_manager,
-            no_proxy_client,
+            direct_public_client,
+            direct_any_client,
             proxy_clients: Mutex::new(HashMap::new()),
         }
     }
 
-    fn current_proxy_key(&self) -> Option<ProxyKey> {
+    fn current_proxy_key(&self, block_private_redirects: bool) -> Option<ProxyKey> {
         let cfg = self.config_manager.current();
         if !cfg.use_manual_proxy {
             return None;
@@ -191,37 +339,38 @@ impl DesktopResourcesClient {
             is_socks: cfg.proxy_type.trim().eq_ignore_ascii_case("SOCKS"),
             host: host.to_owned(),
             port,
+            block_private_redirects,
         })
     }
 
-    fn client_for_request(&self) -> reqwest::Client {
-        let Some(key) = self.current_proxy_key() else {
-            return self.no_proxy_client.clone();
-        };
+    fn proxy_client(&self, key: ProxyKey) -> Option<reqwest::Client> {
         let mut cache = self
             .proxy_clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(client) = cache.get(&key) {
-            return client.clone();
+            return Some(client.clone());
         }
-        match build_client(Some(&key)) {
+        match build_client(Some(&key), key.block_private_redirects) {
             Ok(client) => {
                 if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
                     cache.clear();
                 }
                 cache.insert(key, client.clone());
-                client
+                Some(client)
             }
             Err(error) => {
                 warn!(%error, "Failed to build proxied resources client; falling back to direct");
-                self.no_proxy_client.clone()
+                None
             }
         }
     }
 }
 
-fn build_client(proxy: Option<&ProxyKey>) -> Result<reqwest::Client, reqwest::Error> {
+fn build_client(
+    proxy: Option<&ProxyKey>,
+    public_only: bool,
+) -> Result<reqwest::Client, reqwest::Error> {
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
     headers.insert(ACCEPT, HeaderValue::from_static(DEFAULT_ACCEPT));
@@ -231,12 +380,16 @@ fn build_client(proxy: Option<&ProxyKey>) -> Result<reqwest::Client, reqwest::Er
     );
     headers.insert(DNT, HeaderValue::from_static("1"));
 
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+    let redirect = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many redirects");
         }
-        if !is_http_url(attempt.url().as_str()) {
+        let target = attempt.url();
+        if !is_http_url(target.as_str()) {
             return attempt.error("redirect to non-HTTP(S) URL blocked");
+        }
+        if public_only && target.host_str().is_none_or(is_non_public_host_literal) {
+            return attempt.error("redirect to non-public host blocked");
         }
         attempt.follow()
     });
@@ -258,27 +411,70 @@ fn build_client(proxy: Option<&ProxyKey>) -> Result<reqwest::Client, reqwest::Er
         builder = builder.proxy(reqwest::Proxy::all(&proxy_url)?);
     } else {
         builder = builder.no_proxy();
+        if public_only {
+            builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver));
+        }
     }
 
     builder.build()
 }
 
 impl ResourcesClient for DesktopResourcesClient {
-    fn request<'a>(
+    fn request_with_policy<'a>(
         &'a self,
         url: &'a str,
         max_bytes: usize,
+        policy: ResourceFetchPolicy,
     ) -> BoxFuture<'a, Result<ResourceResponse, ResourceError>> {
         Box::pin(async move {
             if !is_http_url(url) {
                 return Err(ResourceError::InvalidUrl(url.to_owned()));
             }
-            let client = self.client_for_request();
-            let mut response = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| ResourceError::Transport(e.to_string()))?;
+            let parsed =
+                url::Url::parse(url).map_err(|_| ResourceError::InvalidUrl(url.to_owned()))?;
+            let host = parsed
+                .host_str()
+                .ok_or_else(|| ResourceError::InvalidUrl(url.to_owned()))?;
+            let port = parsed.port_or_known_default().unwrap_or(80);
+
+            let (client, fetched_from_public) = if let Some(proxy_key) = self.current_proxy_key(
+                policy == ResourceFetchPolicy::PublicOnly || !is_non_public_host_literal(host),
+            ) {
+                if policy == ResourceFetchPolicy::PublicOnly && is_non_public_host_literal(host) {
+                    return Err(ResourceError::BlockedPrivateAddress(url.to_owned()));
+                }
+                let is_public = !is_non_public_host_literal(host);
+                match self.proxy_client(proxy_key) {
+                    Some(client) => (client, is_public),
+                    None => {
+                        if policy == ResourceFetchPolicy::PublicOnly {
+                            (self.direct_public_client.clone(), true)
+                        } else if host_resolves_to_non_public(host, port).await {
+                            (self.direct_any_client.clone(), false)
+                        } else {
+                            (self.direct_public_client.clone(), true)
+                        }
+                    }
+                }
+            } else if policy == ResourceFetchPolicy::PublicOnly {
+                if is_non_public_host_literal(host) {
+                    return Err(ResourceError::BlockedPrivateAddress(url.to_owned()));
+                }
+                (self.direct_public_client.clone(), true)
+            } else if host_resolves_to_non_public(host, port).await {
+                (self.direct_any_client.clone(), false)
+            } else {
+                (self.direct_public_client.clone(), true)
+            };
+
+            let mut response = client.get(url).send().await.map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("blocked non-public") {
+                    ResourceError::BlockedPrivateAddress(url.to_owned())
+                } else {
+                    ResourceError::Transport(msg)
+                }
+            })?;
 
             let status = response.status();
             if !status.is_success() {
@@ -309,7 +505,11 @@ impl ResourcesClient for DesktopResourcesClient {
                 body.extend_from_slice(&chunk);
             }
 
-            Ok(ResourceResponse { body, content_type })
+            Ok(ResourceResponse {
+                body,
+                content_type,
+                fetched_from_public,
+            })
         })
     }
 }
@@ -317,6 +517,7 @@ impl ResourcesClient for DesktopResourcesClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
 
     #[test]
     fn is_http_url_matches_kotlin_web_url_rules() {
@@ -353,10 +554,48 @@ mod tests {
     }
 
     #[test]
+    fn non_public_ip_and_host_classification() {
+        for blocked in [
+            "localhost",
+            "sub.localhost",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.1",
+            "192.168.1.20",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "[::1]",
+            "[fc00::1]",
+            "[fe80::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:192.168.1.1]",
+        ] {
+            assert!(
+                is_non_public_host_literal(blocked),
+                "expected non-public host: {blocked}"
+            );
+        }
+
+        for public in [
+            "example.com",
+            "93.184.216.34",
+            "1.1.1.1",
+            "[2606:4700:4700::1111]",
+        ] {
+            assert!(
+                !is_non_public_host_literal(public),
+                "expected public host: {public}"
+            );
+        }
+    }
+
+    #[test]
     fn resource_response_content_type_and_charset_decoding() {
         let html = ResourceResponse {
             body: b"hello".to_vec(),
             content_type: Some("text/html; charset=utf-8".into()),
+            fetched_from_public: true,
         };
         assert!(html.is_html_or_xml());
         assert_eq!(html.decode_text(), "hello");
@@ -364,12 +603,14 @@ mod tests {
         let xml = ResourceResponse {
             body: b"<doc/>".to_vec(),
             content_type: Some("application/xml".into()),
+            fetched_from_public: true,
         };
         assert!(xml.is_html_or_xml());
 
         let image = ResourceResponse {
             body: vec![1, 2, 3],
             content_type: Some("image/png".into()),
+            fetched_from_public: true,
         };
         assert!(!image.is_html_or_xml());
 
@@ -378,7 +619,46 @@ mod tests {
         let gbk = ResourceResponse {
             body: gbk_bytes.into_owned(),
             content_type: Some("text/html; charset=gbk".into()),
+            fetched_from_public: true,
         };
         assert_eq!(gbk.decode_text(), "中文");
+    }
+
+    #[tokio::test]
+    async fn public_only_policy_blocks_loopback_while_explicit_local_initial_is_allowed() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/", get(|| async { "ok" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig::default(),
+        ));
+        let client = DesktopResourcesClient::new(cfg);
+        let url = format!("http://{addr}/");
+
+        let blocked = client
+            .request_with_policy(&url, limits::IMAGE, ResourceFetchPolicy::PublicOnly)
+            .await;
+        assert!(matches!(
+            blocked,
+            Err(ResourceError::BlockedPrivateAddress(_))
+        ));
+
+        let allowed = client
+            .request_with_policy(&url, limits::HTML, ResourceFetchPolicy::AllowPrivateInitial)
+            .await
+            .unwrap();
+        assert_eq!(allowed.body, b"ok");
+        assert!(!allowed.fetched_from_public);
+
+        server.abort();
     }
 }
