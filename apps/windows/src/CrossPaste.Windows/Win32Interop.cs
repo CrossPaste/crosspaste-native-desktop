@@ -85,6 +85,10 @@ internal static unsafe partial class Win32Interop
     private const uint NifMessage = 0x00000001;
     private const uint NifIcon = 0x00000002;
     private const uint NifTip = 0x00000004;
+    private const uint NifInfo = 0x00000010;
+    private const uint NiifInfo = 0x00000001;
+    private const uint NiifError = 0x00000003;
+    private const uint NiifNoSound = 0x00000010;
 
     private const uint MfString = 0x00000000;
     private const uint MfGrayed = 0x00000001;
@@ -860,6 +864,50 @@ internal static unsafe partial class Win32Interop
     {
         var data = CreateNotifyIconData(hWnd, id, tooltip, includeIcon: false);
         data.uFlags = NifTip;
+        return ShellNotifyIcon(NimModify, &data);
+    }
+
+    /// <summary>
+    /// Displays a non-activating Windows shell tray notification (balloon/toast via <c>NIF_INFO</c>)
+    /// so feedback remains visible when all CrossPaste windows are hidden.
+    /// </summary>
+    public static bool ShowTrayBalloonNotification(
+        nint hWnd,
+        uint id,
+        string title,
+        string message,
+        bool isError = false)
+    {
+        if (hWnd == 0)
+        {
+            return false;
+        }
+
+        var data = new NotifyIconDataW
+        {
+            cbSize = (uint)sizeof(NotifyIconDataW),
+            hWnd = hWnd,
+            uID = id,
+            uFlags = NifInfo,
+            dwInfoFlags = (isError ? NiifError : NiifInfo) | NiifNoSound,
+        };
+
+        var titleSpan = (title ?? string.Empty).AsSpan();
+        var titleLen = Math.Min(titleSpan.Length, 63);
+        for (var i = 0; i < titleLen; i++)
+        {
+            data.szInfoTitle[i] = titleSpan[i];
+        }
+        data.szInfoTitle[titleLen] = '\0';
+
+        var msgSpan = (message ?? string.Empty).AsSpan();
+        var msgLen = Math.Min(msgSpan.Length, 255);
+        for (var i = 0; i < msgLen; i++)
+        {
+            data.szInfo[i] = msgSpan[i];
+        }
+        data.szInfo[msgLen] = '\0';
+
         return ShellNotifyIcon(NimModify, &data);
     }
 

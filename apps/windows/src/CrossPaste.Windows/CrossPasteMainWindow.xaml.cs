@@ -109,6 +109,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesStore.DevicesChanged += OnDevicesChanged;
         _devicesStore.ActiveDialogChanged += OnActiveDialogChanged;
         _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
+        _shortcutsStore.RegistrationStateChanged += OnShortcutsRegistrationStateChanged;
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
@@ -117,6 +118,7 @@ public sealed partial class CrossPasteMainWindow : Window
         ApplyVisualsAndRebuild();
     }
 
+    public nint Hwnd => _hwnd;
     public bool IsWindowVisible => _isVisible;
     public bool HasActiveModal => _devicesModalOverlay.IsModalOpen || _shortcutsModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
@@ -214,6 +216,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesStore.DevicesChanged -= OnDevicesChanged;
         _devicesStore.ActiveDialogChanged -= OnActiveDialogChanged;
         _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
+        _shortcutsStore.RegistrationStateChanged -= OnShortcutsRegistrationStateChanged;
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
@@ -390,6 +393,14 @@ public sealed partial class CrossPasteMainWindow : Window
     }
 
     private void OnShortcutsChanged(ShortcutsSnapshot _)
+    {
+        if (_isVisible && _router.CurrentRoute == MainWindowRoute.ShortcutKeys)
+        {
+            RebuildRouteContent();
+        }
+    }
+
+    private void OnShortcutsRegistrationStateChanged()
     {
         if (_isVisible && _router.CurrentRoute == MainWindowRoute.ShortcutKeys)
         {

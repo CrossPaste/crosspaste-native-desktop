@@ -608,6 +608,7 @@ public sealed class ShortcutsStore : IDisposable
     private ulong _appliedHostRevision;
     private string? _lastErrorMessage;
     private ShortcutAction? _activeEditingAction;
+    private readonly HashSet<ShortcutAction> _registrationFailedActions = new();
 
     public ShortcutsStore(
         IUiDispatcher dispatcher,
@@ -625,11 +626,39 @@ public sealed class ShortcutsStore : IDisposable
     public event Action<string?>? ErrorChanged;
     public event Action<ShortcutAction?>? ActiveEditingActionChanged;
     public event Action<bool>? EditingModeChanged;
+    public event Action? RegistrationStateChanged;
+
+    /// <summary>
+    /// Optional OS-level availability probe invoked before persisting a new global hotkey binding
+    /// (e.g., Win32 <c>RegisterHotKey</c> check so bindings already taken by Windows or another app
+    /// are rejected instead of saved as non-functional).
+    /// </summary>
+    public Func<ShortcutAction, IReadOnlyList<ShortcutKeyViewModel>, bool>? CanRegisterGlobalShortcut { get; set; }
 
     public ShortcutsSnapshot Snapshot => _snapshot;
     public IReadOnlyList<ShortcutKeyViewModel> KeyCatalog => _keyCatalog;
+    public IReadOnlySet<ShortcutAction> RegistrationFailedActions => _registrationFailedActions;
     public bool IsAttached => _host is not null;
     public bool AllowOfflineMutations => _allowOfflineMutations;
+
+    public bool IsRegistrationFailed(ShortcutAction action) => _registrationFailedActions.Contains(action);
+
+    public void SetRegistrationFailedActions(IEnumerable<ShortcutAction> failedActions)
+    {
+        var next = new HashSet<ShortcutAction>(failedActions);
+        if (_registrationFailedActions.SetEquals(next))
+        {
+            return;
+        }
+
+        _registrationFailedActions.Clear();
+        foreach (var action in next)
+        {
+            _registrationFailedActions.Add(action);
+        }
+
+        RegistrationStateChanged?.Invoke();
+    }
 
     public string? LastErrorMessage
     {
@@ -822,6 +851,26 @@ public sealed class ShortcutsStore : IDisposable
             codes[i] = capturedKeys[i].Code;
         }
 
+        // Probe OS-level global hotkey availability before persisting when the chord is non-empty
+        // and does not already collide with an internal CrossPaste binding (which should report the
+        // more specific reserved/already-assigned message from Rust).
+        if (capturedKeys.Count > 0 && !HasInternalConflict(action, codes))
+        {
+            var probe = new ShortcutBindingViewModel(
+                Action: action,
+                Keys: capturedKeys as ShortcutKeyViewModel[] ?? capturedKeys.ToArray(),
+                HasReservedPasteConflict: false);
+            if (WindowsShortcutKeyMapper.Win32HotKeySpec(probe) is not null
+                && CanRegisterGlobalShortcut is not null
+                && !CanRegisterGlobalShortcut(action, capturedKeys))
+            {
+                notificationStore.PushLocal(
+                    title: FormatOsRegistrationConflictMessage(capturedKeys, localeStore),
+                    messageType: NotificationMessageType.Error);
+                return false;
+            }
+        }
+
         var result = UpdateShortcut(action, codes);
         if (result is null)
         {
@@ -855,6 +904,44 @@ public sealed class ShortcutsStore : IDisposable
             default:
                 return false;
         }
+    }
+
+    public static string FormatOsRegistrationConflictMessage(
+        IReadOnlyList<ShortcutKeyViewModel> keys,
+        LocaleStore localeStore)
+    {
+        var combo = WindowsShortcutKeyMapper.FormatPasteShortcutDisplay(keys);
+        var locale = localeStore.Snapshot.Locale;
+        if (locale.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"快捷键 {combo} 已被系统或其他应用占用，请更换其他组合。";
+        }
+        return $"Shortcut {combo} is already in use by Windows or another app. Please choose a different combination.";
+    }
+
+    private bool HasInternalConflict(ShortcutAction action, int[] codes)
+    {
+        if (codes.Length == 0)
+        {
+            return false;
+        }
+
+        var sortedNew = codes.OrderBy(c => c).ToArray();
+        foreach (var binding in _snapshot.Bindings)
+        {
+            if (binding.Action == action || binding.Keys.Length != sortedNew.Length)
+            {
+                continue;
+            }
+
+            var other = binding.Keys.Select(k => k.Code).OrderBy(c => c).ToArray();
+            if (other.SequenceEqual(sortedNew))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private void ApplySnapshot(ShortcutsSnapshot next, bool enforceMonotonicRevision)

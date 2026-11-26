@@ -162,7 +162,10 @@ public sealed class PasteActionController
     /// Executes one of the 4 global shortcut paste actions (<see cref="ShortcutPasteKind"/>),
     /// matching Kotlin <c>DesktopShortKeysAction.kt</c>: writes the resolved item to the clipboard,
     /// waits for held shortcut modifiers to release so they do not merge into the synthetic paste
-    /// chord, temporarily suppresses hotkey re-entry, and injects the configured paste shortcut.
+    /// chord, verifies the original foreground window is still active, temporarily suppresses hotkey
+    /// re-entry, and injects the configured paste shortcut.
+    /// Falls back to <see cref="ShortcutPasteDispatchResult.CopiedManualPasteRequired"/> when
+    /// modifiers remain held after timeout, focus changed, or <c>SendInput</c> fails.
     /// </summary>
     public bool PerformGlobalShortcutPaste(
         ShortcutPasteKind kind,
@@ -171,8 +174,10 @@ public sealed class PasteActionController
         Func<bool> areShortcutModifiersDown,
         Action? onBeforeSendKeystroke,
         Action<ShortcutPasteDispatchResult> onComplete,
+        Func<bool>? isTargetForeground = null,
         TimeSpan? modifierReleaseTimeout = null,
-        TimeSpan? modifierPollInterval = null)
+        TimeSpan? modifierPollInterval = null,
+        TimeSpan? releaseSettleDelay = null)
     {
         if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
         {
@@ -181,6 +186,7 @@ public sealed class PasteActionController
 
         var timeout = modifierReleaseTimeout ?? TimeSpan.FromMilliseconds(800);
         var poll = modifierPollInterval ?? TimeSpan.FromMilliseconds(15);
+        var settle = releaseSettleDelay ?? TimeSpan.FromMilliseconds(40);
 
         _ = Task.Run(async () =>
         {
@@ -205,7 +211,22 @@ public sealed class PasteActionController
                     return;
                 }
 
-                await WaitUntilModifiersReleasedAsync(areShortcutModifiersDown, timeout, poll).ConfigureAwait(false);
+                var modifiersReleased = await WaitUntilModifiersReleasedAsync(
+                    areShortcutModifiersDown,
+                    timeout,
+                    poll,
+                    settle).ConfigureAwait(false);
+                if (!modifiersReleased)
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    return;
+                }
+
+                if (isTargetForeground is not null && !isTargetForeground())
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    return;
+                }
 
                 onBeforeSendKeystroke?.Invoke();
                 if (!_keystrokeDispatcher.SendPasteShortcut(pasteSpec))
@@ -229,21 +250,32 @@ public sealed class PasteActionController
         return true;
     }
 
-    private static async Task WaitUntilModifiersReleasedAsync(
+    private static async Task<bool> WaitUntilModifiersReleasedAsync(
         Func<bool> areShortcutModifiersDown,
         TimeSpan timeout,
-        TimeSpan pollInterval)
+        TimeSpan pollInterval,
+        TimeSpan releaseSettleDelay)
     {
-        if (!areShortcutModifiersDown())
+        if (areShortcutModifiersDown())
         {
-            return;
+            var deadline = DateTime.UtcNow + timeout;
+            while (DateTime.UtcNow < deadline && areShortcutModifiersDown())
+            {
+                await Task.Delay(pollInterval).ConfigureAwait(false);
+            }
+
+            if (areShortcutModifiersDown())
+            {
+                return false;
+            }
         }
 
-        var deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline && areShortcutModifiersDown())
+        if (releaseSettleDelay > TimeSpan.Zero)
         {
-            await Task.Delay(pollInterval).ConfigureAwait(false);
+            await Task.Delay(releaseSettleDelay).ConfigureAwait(false);
         }
+
+        return !areShortcutModifiersDown();
     }
 
     private void CompleteShortcut(

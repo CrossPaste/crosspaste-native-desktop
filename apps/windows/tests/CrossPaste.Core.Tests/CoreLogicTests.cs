@@ -1804,9 +1804,35 @@ public sealed class CoreLogicTests
         Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, shiftWinSpace, localeStore, notificationStore));
         Assert.Contains("Show or hide search window", notificationStore.ActiveToasts[0].Title, StringComparison.Ordinal);
 
-        // Valid combination succeeds and updates snapshot.
-        host.OnUpdateShortcut = null;
+        // OS-level registration probe rejects shortcuts already taken by Windows/other apps without persisting.
+        var updateCalls = 0;
+        host.OnUpdateShortcut = (_, _) =>
+        {
+            updateCalls++;
+            return new ShortcutUpdateResult.Updated(host.ShortcutsSnapshotValue);
+        };
+        store.CanRegisterGlobalShortcut = (_, _) => false;
         var ctrlShiftT = WindowsShortcutKeyMapper.Normalize([WindowsShortcutKeyMapper.VcControl, WindowsShortcutKeyMapper.VcShift, 20], store.KeyCatalog);
+        Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, ctrlShiftT, localeStore, notificationStore));
+        Assert.Equal(0, updateCalls);
+        Assert.Empty(store.Keys(ShortcutAction.PastePlainText));
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Contains("Ctrl+Shift+T", notificationStore.ActiveToasts[0].Title, StringComparison.Ordinal);
+
+        // Failed registration state tracking notifies listeners when startup/sync registration fails.
+        var regNotifications = 0;
+        store.RegistrationStateChanged += () => regNotifications++;
+        store.SetRegistrationFailedActions([ShortcutAction.ShowSearch]);
+        Assert.True(store.IsRegistrationFailed(ShortcutAction.ShowSearch));
+        Assert.False(store.IsRegistrationFailed(ShortcutAction.ShowMain));
+        Assert.Equal(1, regNotifications);
+        store.SetRegistrationFailedActions([]);
+        Assert.False(store.IsRegistrationFailed(ShortcutAction.ShowSearch));
+        Assert.Equal(2, regNotifications);
+
+        // Valid combination succeeds once OS probe accepts it.
+        store.CanRegisterGlobalShortcut = (_, _) => true;
+        host.OnUpdateShortcut = null;
         Assert.True(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, ctrlShiftT, localeStore, notificationStore));
         Assert.Equal(new[] { "Ctrl", "Shift", "T" }, store.Keys(ShortcutAction.PastePlainText).Select(k => k.Label).ToArray());
 
@@ -1840,7 +1866,7 @@ public sealed class CoreLogicTests
         Assert.IsType<ShortcutPasteDispatchResult.NoItemAvailable>(await noItemTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Equal(0, keystrokes.CtrlVCount);
 
-        // 2. Waits until held modifiers release, calls suppression hook, and sends custom paste chord.
+        // 2. Waits until held modifiers release, checks foreground target, calls suppression hook, and sends custom paste chord.
         host.OnPrepareShortcutPaste = _ => new PasteWriteOutcome(PasteId: 1, WrittenToClipboard: true, ReadyToPaste: true);
         var pollCount = 0;
         var suppressed = false;
@@ -1853,8 +1879,10 @@ public sealed class CoreLogicTests
             areShortcutModifiersDown: () => Interlocked.Increment(ref pollCount) < 3,
             onBeforeSendKeystroke: () => suppressed = true,
             onComplete: r => pastedTcs.TrySetResult(r),
+            isTargetForeground: () => true,
             modifierReleaseTimeout: TimeSpan.FromMilliseconds(500),
-            modifierPollInterval: TimeSpan.FromMilliseconds(5)));
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.FromMilliseconds(5)));
 
         Assert.IsType<ShortcutPasteDispatchResult.PastedAutomatically>(await pastedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.True(pollCount >= 3);
@@ -1862,7 +1890,38 @@ public sealed class CoreLogicTests
         Assert.Single(keystrokes.SentSpecs);
         Assert.Equal(0x2D, keystrokes.SentSpecs[0].TriggerVirtualKey);
 
-        // 3. Keystroke failure degrades to CopiedManualPasteRequired.
+        // 3. Modifiers still held after timeout -> skips SendInput and falls back to CopiedManualPasteRequired.
+        var countBeforeTimeout = keystrokes.SentSpecs.Count;
+        var heldTimeoutTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.PlainText,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => true,
+            onBeforeSendKeystroke: null,
+            onComplete: r => heldTimeoutTcs.TrySetResult(r),
+            isTargetForeground: () => true,
+            modifierReleaseTimeout: TimeSpan.FromMilliseconds(30),
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.Zero));
+        Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await heldTimeoutTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(countBeforeTimeout, keystrokes.SentSpecs.Count);
+
+        // 4. Foreground window changed before send -> skips SendInput and falls back to CopiedManualPasteRequired.
+        var focusChangedTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.PlainText,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => false,
+            onBeforeSendKeystroke: null,
+            onComplete: r => focusChangedTcs.TrySetResult(r),
+            isTargetForeground: () => false,
+            releaseSettleDelay: TimeSpan.Zero));
+        Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await focusChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(countBeforeTimeout, keystrokes.SentSpecs.Count);
+
+        // 5. Keystroke failure degrades to CopiedManualPasteRequired.
         keystrokes.ShouldSucceed = false;
         var fallbackTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         Assert.True(controller.PerformGlobalShortcutPaste(
@@ -1871,7 +1930,9 @@ public sealed class CoreLogicTests
             WindowsPasteKeySpec.DefaultCtrlV,
             areShortcutModifiersDown: () => false,
             onBeforeSendKeystroke: null,
-            onComplete: r => fallbackTcs.TrySetResult(r)));
+            onComplete: r => fallbackTcs.TrySetResult(r),
+            isTargetForeground: () => true,
+            releaseSettleDelay: TimeSpan.Zero));
         Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await fallbackTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 }

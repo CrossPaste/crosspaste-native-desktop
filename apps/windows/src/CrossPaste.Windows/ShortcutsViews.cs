@@ -51,14 +51,14 @@ internal static class ShortcutsPagesBuilder
         };
     }
 
-    public static Border CreateKeyCapView(ThemePalette palette, string label)
+    public static Border CreateKeyCapView(ThemePalette palette, string label, bool isError = false)
     {
         return new Border
         {
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(10, 6, 10, 6),
             Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.SurfaceContainerHighest),
-            BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(isError ? palette.Scheme.Error : palette.Scheme.OutlineVariant),
             BorderThickness = new Thickness(1),
             Child = new TextBlock
             {
@@ -66,14 +66,17 @@ internal static class ShortcutsPagesBuilder
                 FontFamily = KeycapMonoFont,
                 FontSize = 14,
                 FontWeight = FontWeights.Bold,
-                Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
+                Foreground = ThemeBrushHelper.BrushFromArgb(isError ? palette.Scheme.Error : palette.Scheme.OnSurface),
                 MaxLines = 1,
                 VerticalAlignment = VerticalAlignment.Center,
             },
         };
     }
 
-    public static StackPanel CreateKeyCapsRow(ThemePalette palette, IReadOnlyList<ShortcutKeyViewModel> keys)
+    public static StackPanel CreateKeyCapsRow(
+        ThemePalette palette,
+        IReadOnlyList<ShortcutKeyViewModel> keys,
+        bool isError = false)
     {
         var row = new StackPanel
         {
@@ -84,7 +87,7 @@ internal static class ShortcutsPagesBuilder
 
         foreach (var key in keys)
         {
-            row.Children.Add(CreateKeyCapView(palette, key.Label));
+            row.Children.Add(CreateKeyCapView(palette, key.Label, isError));
         }
 
         return row;
@@ -162,6 +165,7 @@ internal static class ShortcutsPagesBuilder
         Grid.SetColumn(titleText, 0);
         grid.Children.Add(titleText);
 
+        var registrationFailed = keys.Length > 0 && ctx.ShortcutsStore.IsRegistrationFailed(action);
         FrameworkElement trailing;
         if (keys.Length == 0)
         {
@@ -174,6 +178,24 @@ internal static class ShortcutsPagesBuilder
                 Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
                 VerticalAlignment = VerticalAlignment.Center,
             };
+        }
+        else if (registrationFailed)
+        {
+            var warningRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 8,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            warningRow.Children.Add(new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.WarningFilled,
+                IconSize = 16,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Error),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            warningRow.Children.Add(CreateKeyCapsRow(ctx.Palette, keys, isError: true));
+            trailing = warningRow;
         }
         else
         {
@@ -196,6 +218,12 @@ internal static class ShortcutsPagesBuilder
             Background = new SolidColorBrush(Colors.Transparent),
             Content = grid,
         };
+        if (registrationFailed)
+        {
+            ToolTipService.SetToolTip(
+                btn,
+                ShortcutsStore.FormatOsRegistrationConflictMessage(keys, ctx.LocaleStore));
+        }
         btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
         btn.Resources["ButtonBackgroundPressed"] = pressedBg;
         btn.Click += (_, _) => ctx.ShortcutsStore.BeginEditing(action);
