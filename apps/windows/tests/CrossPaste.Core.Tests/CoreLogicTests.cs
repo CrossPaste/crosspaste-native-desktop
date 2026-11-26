@@ -352,6 +352,8 @@ internal sealed class FakeHost : ICrossPasteHost
             ProxyHost = patch.ProxyHost ?? current.ProxyHost,
             ProxyPort = patch.ProxyPort ?? current.ProxyPort,
             ShowInstallCliPrompt = patch.ShowInstallCliPrompt ?? current.ShowInstallCliPrompt,
+            EnableMcpServer = patch.EnableMcpServer ?? current.EnableMcpServer,
+            McpServerPort = patch.McpServerPort ?? current.McpServerPort,
         };
         StoredSettings = next;
         return next;

@@ -156,6 +156,12 @@ pub struct AppConfig {
     /// One-time macOS prompt offering to install the `/usr/local/bin/crosspaste` CLI symlink.
     #[serde(default = "default_true")]
     pub show_install_cli_prompt: bool,
+    /// Whether the built-in MCP server is enabled (Kotlin `DesktopAppConfig.enableMcpServer`).
+    #[serde(default)]
+    pub enable_mcp_server: bool,
+    /// Configured MCP server port (Kotlin `DesktopAppConfig.mcpServerPort`, `0` = default `13130`).
+    #[serde(default)]
+    pub mcp_server_port: i32,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -268,6 +274,8 @@ impl Default for AppConfig {
             proxy_host: default_proxy_host(),
             proxy_port: default_proxy_port(),
             show_install_cli_prompt: true,
+            enable_mcp_server: false,
+            mcp_server_port: 0,
             paste_sync: PasteSyncConfig::default(),
         }
     }

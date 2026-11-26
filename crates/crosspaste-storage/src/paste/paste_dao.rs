@@ -715,6 +715,7 @@ WHERE id = :id AND
     }
 
     /// The legacy pull window, optionally restricted to pastes created after a timestamp.
+    /// Excludes local-only MCP-created items (`source = 'MCP'`).
     pub fn get_recent_paste_data(
         &self,
         after_create_time: Option<i64>,
@@ -722,7 +723,7 @@ WHERE id = :id AND
     ) -> Result<Vec<PasteData>> {
         self.query_paste_data(
             "SELECT * FROM PasteDataEntity
-WHERE appInstanceId = ?1 AND pasteState = 1 AND (?2 IS NULL OR createTime > ?2)
+WHERE appInstanceId = ?1 AND pasteState = 1 AND COALESCE(source, '') != 'MCP' AND (?2 IS NULL OR createTime > ?2)
 ORDER BY id DESC LIMIT ?3",
             params![self.app_info.app_instance_id, after_create_time, limit],
         )
@@ -730,6 +731,7 @@ ORDER BY id DESC LIMIT ?3",
 
     /// The newest local, loaded pastes with an id strictly above the peer's receipt cursor.
     /// Older rows beyond this recent window are outside the reconnect pull.
+    /// Excludes local-only MCP-created items (`source = 'MCP'`).
     pub fn get_recent_paste_data_after_id(
         &self,
         after_id: i64,
@@ -737,7 +739,7 @@ ORDER BY id DESC LIMIT ?3",
     ) -> Result<Vec<PasteData>> {
         self.query_paste_data(
             "SELECT * FROM PasteDataEntity
-WHERE appInstanceId = ?1 AND pasteState = 1 AND id > ?2
+WHERE appInstanceId = ?1 AND pasteState = 1 AND COALESCE(source, '') != 'MCP' AND id > ?2
 ORDER BY id DESC LIMIT ?3",
             params![self.app_info.app_instance_id, after_id, limit],
         )

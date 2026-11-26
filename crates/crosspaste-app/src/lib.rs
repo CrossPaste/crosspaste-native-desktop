@@ -12,6 +12,7 @@ pub mod clean;
 pub mod config;
 pub mod device;
 mod endpoint_info_factory;
+pub mod mcp;
 mod metadata;
 pub mod net;
 pub mod pair_command;
