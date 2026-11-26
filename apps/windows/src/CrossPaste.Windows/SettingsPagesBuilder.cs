@@ -19,6 +19,7 @@ internal sealed record SettingsPageContext(
     SettingsStore SettingsStore,
     DevicesStore DevicesStore,
     ShortcutsStore ShortcutsStore,
+    StorageStore StorageStore,
     NotificationStore NotificationStore,
     MainWindowRouter Router,
     ThemePalette Palette,
@@ -58,7 +59,7 @@ internal static class SettingsPagesBuilder
         MainWindowRoute.PasteboardSettings => BuildPasteboardSettings(ctx),
         MainWindowRoute.SourceControl => BuildSourceControl(ctx),
         MainWindowRoute.NetworkSettings => BuildNetworkSettings(ctx),
-        MainWindowRoute.StorageSettings => BuildStorageSettings(ctx),
+        MainWindowRoute.StorageSettings => BuildStorageSettingsView(ctx),
         MainWindowRoute.About => BuildAboutView(ctx),
         MainWindowRoute.Share => BuildShareView(ctx),
         MainWindowRoute.ShortcutKeys => ShortcutsPagesBuilder.BuildShortcutKeysPage(ctx),
@@ -67,16 +68,8 @@ internal static class SettingsPagesBuilder
             CrossPasteIcon.Extension,
             ctx.LocaleStore.T("extension"),
             "Extensions, CLI tool, and proxy settings will arrive in an upcoming release."),
-        MainWindowRoute.ImportData => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.Download,
-            ctx.LocaleStore.T("import"),
-            ctx.LocaleStore.T("import_data_merge_notice")),
-        MainWindowRoute.ExportData => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.Upload,
-            ctx.LocaleStore.T("export"),
-            ctx.LocaleStore.T("export_tagged_only")),
+        MainWindowRoute.ImportData => BuildImportDataView(ctx),
+        MainWindowRoute.ExportData => BuildExportDataView(ctx),
         MainWindowRoute.ChangeLog => BuildPlaceholder(
             ctx,
             CrossPasteIcon.AutoAwesome,
@@ -1330,77 +1323,46 @@ internal static class SettingsPagesBuilder
     }
 
     // =========================================================================
-    // Storage Settings
+    // Storage Settings, Import & Export
     // =========================================================================
 
-    private static UIElement BuildStorageSettings(SettingsPageContext ctx)
+    private static UIElement BuildStorageSettingsView(SettingsPageContext ctx)
     {
-        var s = ctx.SettingsStore.Snapshot;
-        var root = CreatePageStack();
-        var fontFamily = ResolveFont(ctx);
+        var view = new StorageSettingsPageView(
+            ctx.LocaleStore,
+            ctx.SettingsStore,
+            ctx.StorageStore,
+            ctx.NotificationStore,
+            ctx.OwnerHwnd,
+            ctx.Palette);
+        ctx.RegisterCleanup(view.Detach);
+        return view;
+    }
 
-        var pathDisplay = string.IsNullOrWhiteSpace(s.EffectiveStoragePath)
-            ? "Default"
-            : s.EffectiveStoragePath;
+    private static UIElement BuildExportDataView(SettingsPageContext ctx)
+    {
+        var view = new ExportRoutePageView(
+            ctx.LocaleStore,
+            ctx.SettingsStore,
+            ctx.StorageStore,
+            ctx.NotificationStore,
+            ctx.OwnerHwnd,
+            ctx.Palette);
+        ctx.RegisterCleanup(view.Detach);
+        return view;
+    }
 
-        var content = new StackPanel
-        {
-            Orientation = Orientation.Vertical,
-            Spacing = 6,
-            Padding = new Thickness(16, 12, 16, 12),
-        };
-
-        var headerGrid = new Grid();
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var titleBlock = new TextBlock
-        {
-            Text = ctx.LocaleStore.T("storage_directory"),
-            FontFamily = fontFamily,
-            FontSize = 14,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        Grid.SetColumn(titleBlock, 0);
-        headerGrid.Children.Add(titleBlock);
-
-        if (!string.IsNullOrWhiteSpace(s.EffectiveStoragePath) && Directory.Exists(s.EffectiveStoragePath))
-        {
-            var folderPath = s.EffectiveStoragePath;
-            var openBtn = new Button
-            {
-                Padding = new Thickness(8, 4, 8, 4),
-                MinHeight = 28,
-                CornerRadius = new CornerRadius(6),
-                BorderThickness = new Thickness(0),
-                Background = new SolidColorBrush(Colors.Transparent),
-                Content = new CrossPasteIconView
-                {
-                    Icon = CrossPasteIcon.Folder,
-                    IconSize = 16,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
-                },
-            };
-            ToolTipService.SetToolTip(openBtn, ctx.LocaleStore.T("open"));
-            openBtn.Click += (_, _) => Win32Interop.OpenShellTarget(folderPath);
-            Grid.SetColumn(openBtn, 1);
-            headerGrid.Children.Add(openBtn);
-        }
-
-        content.Children.Add(headerGrid);
-        content.Children.Add(new TextBlock
-        {
-            Text = pathDisplay,
-            FontFamily = new FontFamily("Consolas"),
-            FontSize = 12,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            IsTextSelectionEnabled = true,
-            TextWrapping = TextWrapping.Wrap,
-        });
-
-        root.Children.Add(CreateSectionCard(ctx, [content]));
-        return WrapInScrollViewer(root);
+    private static UIElement BuildImportDataView(SettingsPageContext ctx)
+    {
+        var view = new ImportRoutePageView(
+            ctx.LocaleStore,
+            ctx.SettingsStore,
+            ctx.StorageStore,
+            ctx.NotificationStore,
+            ctx.OwnerHwnd,
+            ctx.Palette);
+        ctx.RegisterCleanup(view.Detach);
+        return view;
     }
 
     // =========================================================================

@@ -85,6 +85,37 @@ public sealed class FfiSmokeTests
                 var cleared = host.UpdateShortcut(ShortcutAction.PastePlainText, Array.Empty<int>());
                 Assert.IsType<ShortcutUpdateResult.Updated>(cleared);
 
+                // Verify live Storage Management & Import/Export FFI round-trip.
+                var cleanOptions = CrosspasteFfiMethods.CleanTimeOptions();
+                Assert.Equal(16, cleanOptions.Length);
+                Assert.Equal("1.5 KB", CrosspasteFfiMethods.FormatStorageBytes(1536));
+
+                var allStats = host.GetStorageStatistics(taggedOnly: false);
+                var taggedStats = host.GetStorageStatistics(taggedOnly: true);
+                Assert.True(allStats.PasteCount >= taggedStats.PasteCount);
+                Assert.Equal(0UL, host.ClearUntaggedPastes());
+
+                var validLargeFileDir = Path.Combine(tempHome, "large-files");
+                Directory.CreateDirectory(validLargeFileDir);
+                Assert.Null(host.ValidateLargeFileDestination(validLargeFileDir));
+                Assert.Equal("directory_not_exist", host.ValidateLargeFileDestination(Path.Combine(tempHome, "missing-dir")));
+
+                var exportDir = Path.Combine(tempHome, "exports");
+                Directory.CreateDirectory(exportDir);
+                var exportResult = host.ExportPastes(
+                    new ExportRequest(
+                        Kinds: StorageStore.ExportableKinds,
+                        OnlyTagged: false,
+                        MaxFileSizeMib: null,
+                        ExportDir: exportDir),
+                    listener: null);
+                Assert.IsType<ExportResult.Empty>(exportResult);
+
+                var importMissing = host.ImportPastes(
+                    Path.Combine(tempHome, "nonexistent.data"),
+                    listener: null);
+                Assert.IsType<ImportResult.Failed>(importMissing);
+
                 var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,

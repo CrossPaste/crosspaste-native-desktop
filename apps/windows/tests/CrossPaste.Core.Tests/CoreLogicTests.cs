@@ -540,6 +540,93 @@ internal sealed class FakeHost : ICrossPasteHost
             ? OnPrepareShortcutPaste(kind)
             : new PasteWriteOutcome(PasteId: 1, WrittenToClipboard: true, ReadyToPaste: true);
 
+    public Func<bool, StorageStatisticsViewModel>? OnGetStorageStatistics { get; set; }
+    public Func<ulong>? OnClearUntaggedPastes { get; set; }
+    public Func<string, string?>? OnValidateLargeFileDestination { get; set; }
+    public Func<string, string?>? OnCheckStorageMigrationPath { get; set; }
+    public Action<string>? OnMigrateStorageAndShutdown { get; set; }
+    public Func<ExportRequest, TransferProgressListener?, ExportResult>? OnExportPastes { get; set; }
+    public Func<string, TransferProgressListener?, ImportResult>? OnImportPastes { get; set; }
+    public int ClearUntaggedCalls { get; private set; }
+    public ExportRequest? LastExportRequest { get; private set; }
+    public string? LastImportArchivePath { get; private set; }
+    public string? LastMigratedTargetPath { get; private set; }
+
+    public StorageStatisticsViewModel GetStorageStatistics(bool taggedOnly)
+    {
+        if (OnGetStorageStatistics is not null)
+        {
+            return OnGetStorageStatistics(taggedOnly);
+        }
+
+        return taggedOnly
+            ? new StorageStatisticsViewModel(
+                PasteCount: 2, PasteSizeBytes: 512, PasteSizeFormatted: "512 B",
+                TextCount: 2, TextSizeBytes: 512, TextSizeFormatted: "512 B",
+                ColorCount: 0, ColorSizeBytes: 0, ColorSizeFormatted: "0 B",
+                UrlCount: 0, UrlSizeBytes: 0, UrlSizeFormatted: "0 B",
+                HtmlCount: 0, HtmlSizeBytes: 0, HtmlSizeFormatted: "0 B",
+                RtfCount: 0, RtfSizeBytes: 0, RtfSizeFormatted: "0 B",
+                ImageCount: 0, ImageSizeBytes: 0, ImageSizeFormatted: "0 B",
+                FileCount: 0, FileSizeBytes: 0, FileSizeFormatted: "0 B")
+            : new StorageStatisticsViewModel(
+                PasteCount: 5, PasteSizeBytes: 2048, PasteSizeFormatted: "2 KB",
+                TextCount: 5, TextSizeBytes: 2048, TextSizeFormatted: "2 KB",
+                ColorCount: 0, ColorSizeBytes: 0, ColorSizeFormatted: "0 B",
+                UrlCount: 0, UrlSizeBytes: 0, UrlSizeFormatted: "0 B",
+                HtmlCount: 0, HtmlSizeBytes: 0, HtmlSizeFormatted: "0 B",
+                RtfCount: 0, RtfSizeBytes: 0, RtfSizeFormatted: "0 B",
+                ImageCount: 0, ImageSizeBytes: 0, ImageSizeFormatted: "0 B",
+                FileCount: 0, FileSizeBytes: 0, FileSizeFormatted: "0 B");
+    }
+
+    public ulong ClearUntaggedPastes()
+    {
+        ClearUntaggedCalls++;
+        return OnClearUntaggedPastes is not null ? OnClearUntaggedPastes() : 3UL;
+    }
+
+    public string? ValidateLargeFileDestination(string path)
+        => OnValidateLargeFileDestination?.Invoke(path);
+
+    public string? CheckStorageMigrationPath(string path)
+        => OnCheckStorageMigrationPath?.Invoke(path);
+
+    public void MigrateStorageAndShutdown(string targetPath)
+    {
+        LastMigratedTargetPath = targetPath;
+        if (OnMigrateStorageAndShutdown is not null)
+        {
+            OnMigrateStorageAndShutdown(targetPath);
+            return;
+        }
+        Running = false;
+    }
+
+    public ExportResult ExportPastes(ExportRequest request, TransferProgressListener? listener)
+    {
+        LastExportRequest = request;
+        if (OnExportPastes is not null)
+        {
+            return OnExportPastes(request, listener);
+        }
+        listener?.OnProgress(0.5f);
+        listener?.OnProgress(1.0f);
+        return new ExportResult.Success("crosspaste-export-1.data", 2);
+    }
+
+    public ImportResult ImportPastes(string archivePath, TransferProgressListener? listener)
+    {
+        LastImportArchivePath = archivePath;
+        if (OnImportPastes is not null)
+        {
+            return OnImportPastes(archivePath, listener);
+        }
+        listener?.OnProgress(0.5f);
+        listener?.OnProgress(1.0f);
+        return new ImportResult.Completed(3, 4);
+    }
+
     public void Shutdown()
     {
         ShutdownCount++;
@@ -1989,5 +2076,310 @@ public sealed class CoreLogicTests
         Assert.False(tracker.QueryIsSystemDark());
         Assert.True(tracker.Refresh());
         Assert.Equal([true, false], received);
+    }
+
+    // =========================================================================
+    // Storage Management, Migration, Export & Import Tests
+    // =========================================================================
+
+    [Fact]
+    public void StorageHelpers_CleanTimeOptionsByteFormattingAndArchiveExtensionMatchKotlin()
+    {
+        var options = StorageStore.LoadCleanTimeOptions();
+        Assert.Equal(16, options.Length);
+        Assert.Equal(1, options[0].Days);
+        Assert.Equal("day", options[0].UnitKey);
+        Assert.Equal(7, options[6].Days);
+        Assert.Equal("week", options[6].UnitKey);
+        Assert.Equal(365, options[^1].Days);
+        Assert.Equal("year", options[^1].UnitKey);
+
+        Assert.Equal("0 B", StorageStore.FormatBytesFallback(0));
+        Assert.Equal("512 B", StorageStore.FormatBytesFallback(512));
+        Assert.Equal("1 KB", StorageStore.FormatBytesFallback(1024));
+        Assert.Equal("1.5 KB", StorageStore.FormatBytesFallback(1536));
+        Assert.Equal("1.7 MB", StorageStore.FormatBytesFallback(1_863_330));
+
+        Assert.True(StorageStore.IsSupportedImportArchivePath(@"C:\exports\backup.data"));
+        Assert.True(StorageStore.IsSupportedImportArchivePath(@"C:\exports\BACKUP.DATA"));
+        Assert.False(StorageStore.IsSupportedImportArchivePath(@"C:\exports\backup.zip"));
+        Assert.False(StorageStore.IsSupportedImportArchivePath(null));
+    }
+
+    [Fact]
+    public async Task StorageStore_RefreshesStatisticsClearsUntaggedAndRunsExportImport()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        using var store = new StorageStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+
+        store.Attach(host, defaultMaxSyncFileSizeMib: 256);
+        Assert.Equal(256, store.ExportMaxFileSizeMib);
+
+        store.RefreshStatistics();
+        await WaitUntilAsync(dispatcher, () => store.Statistics is not null);
+        Assert.Equal(5, store.Statistics!.PasteCount);
+        Assert.Equal("2 KB", store.Statistics.PasteSizeFormatted);
+
+        store.SetTaggedOnlyStatistics(true);
+        await WaitUntilAsync(dispatcher, () => store.Statistics?.PasteCount == 2);
+        Assert.Equal("512 B", store.Statistics!.PasteSizeFormatted);
+
+        store.OpenClearConfirmDialog();
+        Assert.Equal(StorageDialogKind.ClearUntaggedConfirm, store.ActiveDialog);
+        store.ClearUntaggedPastes(localeStore, notificationStore);
+        await WaitUntilAsync(dispatcher, () => !store.IsClearingUntagged && host.ClearUntaggedCalls == 1);
+        Assert.False(store.ShowClearConfirmDialog);
+        Assert.Equal(StorageDialogKind.None, store.ActiveDialog);
+
+        // Export flow
+        store.ToggleExportKind(PasteKind.Color);
+        Assert.DoesNotContain(PasteKind.Color, store.ExportSelectedKinds);
+        store.SetExportTaggedOnly(true);
+        store.SetExportSizeFilterEnabled(true);
+        store.SetExportMaxFileSizeMib(64);
+        store.StartExport(@"C:\Temp\exports", notificationStore);
+        await WaitUntilAsync(dispatcher, () => !store.IsExporting && host.LastExportRequest is not null);
+        Assert.True(host.LastExportRequest!.OnlyTagged);
+        Assert.Equal(64L, host.LastExportRequest.MaxFileSizeMib);
+        Assert.DoesNotContain(PasteKind.Color, host.LastExportRequest.Kinds);
+        Assert.Equal(@"C:\Temp\exports", host.LastExportRequest.ExportDir);
+
+        // Import flow (mirrors PasteImportSelection lifecycle)
+        var archivePath = @"C:\Temp\crosspaste-export-123.data";
+        store.SelectImportFile(archivePath);
+        Assert.Equal(archivePath, store.SelectedImportPath);
+        store.StartImport(notificationStore);
+        await WaitUntilAsync(dispatcher, () => !store.IsImporting && store.ImportOutcome is not null);
+        Assert.Null(store.SelectedImportPath);
+        Assert.Equal("crosspaste-export-123.data", store.ImportOutcome!.FileName);
+        var completed = Assert.IsType<ImportResult.Completed>(store.ImportOutcome.Result);
+        Assert.Equal(3UL, completed.SuccessCount);
+        Assert.Equal(4UL, completed.TotalCount);
+
+        store.DismissImportOutcome();
+        Assert.Null(store.ImportOutcome);
+    }
+
+    [Fact]
+    public void StorageStore_LargeFileDestinationValidationRejectsOrPersistsPath()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost
+        {
+            OnValidateLargeFileDestination = path =>
+                path.Contains("managed", StringComparison.OrdinalIgnoreCase)
+                    ? "cant_select_child_directory"
+                    : null,
+        };
+        using var localeStore = new LocaleStore(dispatcher);
+        using var settingsStore = new SettingsStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        using var store = new StorageStore(dispatcher);
+
+        settingsStore.Attach(host);
+        store.Attach(host);
+
+        var rejected = store.ValidateAndApplyLargeFileDestination(
+            @"C:\Users\demo\.crosspaste\managed",
+            settingsStore,
+            localeStore,
+            notificationStore);
+        Assert.False(rejected);
+        Assert.Single(notificationStore.ActiveToasts);
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Null(notificationStore.ActiveToasts[0].DurationMs);
+
+        var accepted = store.ValidateAndApplyLargeFileDestination(
+            @"D:\Downloads\CrossPasteLarge",
+            settingsStore,
+            localeStore,
+            notificationStore);
+        Assert.True(accepted);
+        Assert.Equal(@"D:\Downloads\CrossPasteLarge", settingsStore.Snapshot.LargeFileDestinationPath);
+
+        Assert.True(store.ResetLargeFileDestination(settingsStore));
+        Assert.Equal(string.Empty, settingsStore.Snapshot.LargeFileDestinationPath);
+    }
+
+    [Fact]
+    public async Task StorageStore_MigrationSuccessAndFailureRecoveryFlows()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+
+        // 1. Success path triggers relaunch callback after shutdown_and_migrate.
+        var okHost = new FakeHost();
+        using var okStore = new StorageStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+        okStore.Attach(okHost);
+        var relaunched = false;
+        okStore.OnRequestRelaunchAfterMigration = () => relaunched = true;
+
+        Assert.True(okStore.ValidateAndStageMigrationPath(@"D:\CrossPasteData", localeStore, notificationStore));
+        Assert.Equal(StorageDialogKind.MigrationConfirm, okStore.ActiveDialog);
+        okStore.ConfirmMigration(localeStore, notificationStore);
+
+        await WaitUntilAsync(dispatcher, () => relaunched);
+        Assert.Equal(@"D:\CrossPasteData", okHost.LastMigratedTargetPath);
+        Assert.Null(okStore.PendingMigrationPath);
+        Assert.False(okStore.IsMigrating);
+
+        // 2. Pre-shutdown error leaves host running -> no recovery callback, direct persistent error toast.
+        var preFailHost = new FakeHost
+        {
+            OnMigrateStorageAndShutdown = _ => throw new CrossPasteException.InvalidInput("directory_not_empty"),
+        };
+        using var failStore = new StorageStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+        failStore.Attach(preFailHost);
+        var recoveredMessages = new List<string>();
+        failStore.OnRecoverAfterMigrationFailure = msg => recoveredMessages.Add(msg);
+
+        Assert.True(failStore.ValidateAndStageMigrationPath(@"D:\NonEmpty", localeStore, notificationStore));
+        failStore.ConfirmMigration(localeStore, notificationStore);
+
+        await WaitUntilAsync(dispatcher, () => !failStore.IsMigrating && failStore.PendingMigrationPath is null);
+        Assert.Empty(recoveredMessages);
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Equal("Directory must be empty", notificationStore.ActiveToasts[0].Title);
+
+        // 3. Post-shutdown I/O error stops host -> invokes recovery callback with error message.
+        var postFailHost = new FakeHost();
+        postFailHost.OnMigrateStorageAndShutdown = _ =>
+        {
+            postFailHost.Running = false;
+            throw new CrossPasteException.InvalidInput("No space left on device");
+        };
+        failStore.Attach(postFailHost);
+        Assert.True(failStore.ValidateAndStageMigrationPath(@"D:\FullDisk", localeStore, notificationStore));
+        failStore.ConfirmMigration(localeStore, notificationStore);
+
+        await WaitUntilAsync(dispatcher, () => !failStore.IsMigrating && recoveredMessages.Count == 1);
+        Assert.Equal("No space left on device", recoveredMessages[0]);
+        Assert.Null(failStore.PendingMigrationPath);
+    }
+
+    [Fact]
+    public async Task AppLifecycleController_RestartBootsFreshHostAfterStoppedState()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var startCount = 0;
+        var hosts = new List<FakeHost>();
+
+        using var lifecycle = new AppLifecycleController(dispatcher, () =>
+        {
+            startCount++;
+            var h = new FakeHost { InstanceId = $"inst-{startCount}" };
+            hosts.Add(h);
+            return h;
+        });
+
+        HostLifecycleState.Running? r1 = null;
+        lifecycle.Start(s =>
+        {
+            if (s is HostLifecycleState.Running r)
+            {
+                r1 = r;
+            }
+        });
+        await WaitUntilAsync(dispatcher, () => r1 is not null);
+        Assert.Equal("inst-1", r1!.AppInstanceId);
+
+        // Simulate post-shutdown migration failure leaving host stopped
+        hosts[0].Running = false;
+
+        HostLifecycleState.Running? r2 = null;
+        lifecycle.Restart(s =>
+        {
+            if (s is HostLifecycleState.Running r)
+            {
+                r2 = r;
+            }
+        });
+        await WaitUntilAsync(dispatcher, () => r2 is not null);
+        Assert.Equal("inst-2", r2!.AppInstanceId);
+        Assert.Equal(2, startCount);
+        Assert.Equal(1, hosts[0].DisposeCount);
+    }
+
+    [Fact]
+    public async Task StorageStore_DefersDefaultExportLimitUntilFirstExportOpenAndSkipsStatsDuringMigration()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var statsCalls = 0;
+        var migrationGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var migrationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var host = new FakeHost
+        {
+            OnGetStorageStatistics = _ =>
+            {
+                Interlocked.Increment(ref statsCalls);
+                return new StorageStatisticsViewModel(
+                    PasteCount: 1, PasteSizeBytes: 10, PasteSizeFormatted: "10 B",
+                    TextCount: 1, TextSizeBytes: 10, TextSizeFormatted: "10 B",
+                    ColorCount: 0, ColorSizeBytes: 0, ColorSizeFormatted: "0 B",
+                    UrlCount: 0, UrlSizeBytes: 0, UrlSizeFormatted: "0 B",
+                    HtmlCount: 0, HtmlSizeBytes: 0, HtmlSizeFormatted: "0 B",
+                    RtfCount: 0, RtfSizeBytes: 0, RtfSizeFormatted: "0 B",
+                    ImageCount: 0, ImageSizeBytes: 0, ImageSizeFormatted: "0 B",
+                    FileCount: 0, FileSizeBytes: 0, FileSizeFormatted: "0 B");
+            },
+            OnMigrateStorageAndShutdown = _ =>
+            {
+                migrationEntered.TrySetResult();
+                migrationGate.Task.GetAwaiter().GetResult();
+            },
+        };
+
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        using var store = new StorageStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+
+        // Attach without pinning defaultMaxSyncFileSizeMib so later sync-limit edits take effect on first Export open.
+        store.Attach(host);
+        store.SyncDefaultExportLimitIfUnset(2048);
+        Assert.Equal(2048, store.ExportMaxFileSizeMib);
+
+        // Subsequent sync calls and user edits keep the user's export limit intact.
+        store.SyncDefaultExportLimitIfUnset(128);
+        Assert.Equal(2048, store.ExportMaxFileSizeMib);
+        store.SetExportMaxFileSizeMib(768);
+        store.SyncDefaultExportLimitIfUnset(4096);
+        Assert.Equal(768, store.ExportMaxFileSizeMib);
+
+        // While migration is active, RefreshStatistics must be suppressed.
+        Assert.True(store.ValidateAndStageMigrationPath(@"D:\CrossPasteMigrated", localeStore, notificationStore));
+        store.ConfirmMigration(localeStore, notificationStore);
+        await migrationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(store.IsMigrating);
+
+        store.RefreshStatistics();
+        await Task.Delay(50);
+        dispatcher.DrainAll();
+        Assert.Equal(0, Volatile.Read(ref statsCalls));
+
+        migrationGate.TrySetResult();
+        await WaitUntilAsync(dispatcher, () => !store.IsMigrating);
+    }
+
+    private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)
+    {
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+        while (true)
+        {
+            dispatcher.DrainAll();
+            if (condition())
+            {
+                return;
+            }
+            if (DateTime.UtcNow >= deadline)
+            {
+                throw new TimeoutException("Timed out waiting for test condition.");
+            }
+            await Task.Delay(15);
+        }
     }
 }

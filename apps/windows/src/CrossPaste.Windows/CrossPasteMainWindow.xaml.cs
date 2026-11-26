@@ -9,7 +9,9 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
+using Windows.Storage;
 using Windows.System;
 using Windows.UI.Core;
 using WinRT.Interop;
@@ -27,6 +29,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
     private readonly ShortcutsStore _shortcutsStore;
+    private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
@@ -38,6 +41,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly NotificationToastOverlay _toastOverlay;
     private readonly DevicesModalOverlay _devicesModalOverlay;
     private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
+    private readonly StorageModalOverlay _storageModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
@@ -46,6 +50,9 @@ public sealed partial class CrossPasteMainWindow : Window
     private MainWindowRoute? _lastRenderedRoute;
     private string? _lastRenderedParameter;
     private PairingCodePageView? _activePairingCodeView;
+    private StorageSettingsPageView? _activeStorageSettingsView;
+    private ExportRoutePageView? _activeExportRouteView;
+    private ImportRoutePageView? _activeImportRouteView;
     private bool _hasShownOnce;
     private PixelRect? _lastPixelRect;
     private bool _alwaysOnTop;
@@ -61,6 +68,7 @@ public sealed partial class CrossPasteMainWindow : Window
         SettingsStore settingsStore,
         DevicesStore devicesStore,
         ShortcutsStore shortcutsStore,
+        StorageStore storageStore,
         NotificationStore notificationStore,
         WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
@@ -72,6 +80,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _settingsStore = settingsStore;
         _devicesStore = devicesStore;
         _shortcutsStore = shortcutsStore;
+        _storageStore = storageStore;
         _notificationStore = notificationStore;
         _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
@@ -98,6 +107,16 @@ public sealed partial class CrossPasteMainWindow : Window
             initialFontUri);
         _shortcutsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         ShortcutsModalOverlayHost.Children.Add(_shortcutsModalOverlay);
+
+        _storageModalOverlay = new StorageModalOverlay(
+            _localeStore,
+            _storageStore,
+            _notificationStore,
+            _palette,
+            initialFontUri);
+        _storageModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        StorageModalOverlayHost.Children.Add(_storageModalOverlay);
+
         SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
@@ -124,7 +143,10 @@ public sealed partial class CrossPasteMainWindow : Window
 
     public nint Hwnd => _hwnd;
     public bool IsWindowVisible => _isVisible;
-    public bool HasActiveModal => _devicesModalOverlay.IsModalOpen || _shortcutsModalOverlay.IsModalOpen;
+    public bool HasActiveModal =>
+        _devicesModalOverlay.IsModalOpen
+        || _shortcutsModalOverlay.IsModalOpen
+        || _storageModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
     public void ShowRoute(
@@ -167,6 +189,7 @@ public sealed partial class CrossPasteMainWindow : Window
         }
         _devicesModalOverlay.Refresh();
         _shortcutsModalOverlay.Refresh();
+        _storageModalOverlay.Refresh();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
 
@@ -208,9 +231,11 @@ public sealed partial class CrossPasteMainWindow : Window
         RunActiveRouteCleanups();
         _devicesModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _shortcutsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _storageModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _shortcutsModalOverlay.Detach();
+        _storageModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
@@ -433,7 +458,12 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (_shortcutsModalOverlay.IsModalOpen)
+        if (_storageModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _storageModalOverlay.FocusActiveModal();
+        }
+        else if (_shortcutsModalOverlay.IsModalOpen)
         {
             args.TryCancel();
             _shortcutsModalOverlay.FocusActiveModal();
@@ -442,6 +472,62 @@ public sealed partial class CrossPasteMainWindow : Window
         {
             args.TryCancel();
             _devicesModalOverlay.FocusActiveModal();
+        }
+    }
+
+    private void RootGrid_DragOver(object sender, DragEventArgs e)
+    {
+        if (_storageStore.IsImporting || HasActiveModal)
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+            return;
+        }
+
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            e.DragUIOverride.IsCaptionVisible = true;
+            e.DragUIOverride.Caption = _localeStore.T("import");
+        }
+        else
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+        }
+    }
+
+    private async void RootGrid_Drop(object sender, DragEventArgs e)
+    {
+        if (_storageStore.IsImporting || HasActiveModal)
+        {
+            return;
+        }
+
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems))
+        {
+            return;
+        }
+
+        var deferral = e.GetDeferral();
+        try
+        {
+            var items = await e.DataView.GetStorageItemsAsync();
+            foreach (var item in items)
+            {
+                if (item is StorageFile file && StorageStore.IsSupportedImportArchivePath(file.Path))
+                {
+                    _storageStore.SelectImportFile(file.Path);
+                    _router.NavigateAndClearStack(MainWindowRoute.ImportData);
+                    break;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed or inaccessible drop payloads.
+        }
+        finally
+        {
+            deferral.Complete();
         }
     }
 
@@ -573,6 +659,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _toastOverlay.UpdateAppearance(_palette, fontUri);
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
+        _storageModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
@@ -742,7 +829,7 @@ public sealed partial class CrossPasteMainWindow : Window
         var isSameRoute = _lastRenderedRoute == currentRoute
             && string.Equals(_lastRenderedParameter, currentParameter, StringComparison.Ordinal);
 
-        // Reuse PairingCodePageView in-place on theme/locale/settings updates so QR bitmap & timer survive cleanly.
+        // Reuse stateful views in-place on theme/locale/settings updates so timers & progress survive cleanly.
         if (currentRoute == MainWindowRoute.PairingCode
             && isSameRoute
             && _activePairingCodeView is not null
@@ -750,6 +837,33 @@ public sealed partial class CrossPasteMainWindow : Window
         {
             _activePairingCodeView.UpdateVisuals(_palette);
             _activePairingCodeView.UpdateFromDevicesSnapshot(_devicesStore.Snapshot);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.StorageSettings
+            && isSameRoute
+            && _activeStorageSettingsView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeStorageSettingsView))
+        {
+            _activeStorageSettingsView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.ExportData
+            && isSameRoute
+            && _activeExportRouteView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeExportRouteView))
+        {
+            _activeExportRouteView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.ImportData
+            && isSameRoute
+            && _activeImportRouteView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeImportRouteView))
+        {
+            _activeImportRouteView.UpdateVisuals(_palette);
             return;
         }
 
@@ -800,6 +914,66 @@ public sealed partial class CrossPasteMainWindow : Window
             });
             nextContent = pairingView;
         }
+        else if (currentRoute == MainWindowRoute.StorageSettings)
+        {
+            var storageView = new StorageSettingsPageView(
+                _localeStore,
+                _settingsStore,
+                _storageStore,
+                _notificationStore,
+                _hwnd,
+                _palette);
+            _activeStorageSettingsView = storageView;
+            _activeRouteCleanups.Add(() =>
+            {
+                storageView.Detach();
+                if (ReferenceEquals(_activeStorageSettingsView, storageView))
+                {
+                    _activeStorageSettingsView = null;
+                }
+            });
+            nextContent = storageView;
+        }
+        else if (currentRoute == MainWindowRoute.ExportData)
+        {
+            var exportView = new ExportRoutePageView(
+                _localeStore,
+                _settingsStore,
+                _storageStore,
+                _notificationStore,
+                _hwnd,
+                _palette);
+            _activeExportRouteView = exportView;
+            _activeRouteCleanups.Add(() =>
+            {
+                exportView.Detach();
+                if (ReferenceEquals(_activeExportRouteView, exportView))
+                {
+                    _activeExportRouteView = null;
+                }
+            });
+            nextContent = exportView;
+        }
+        else if (currentRoute == MainWindowRoute.ImportData)
+        {
+            var importView = new ImportRoutePageView(
+                _localeStore,
+                _settingsStore,
+                _storageStore,
+                _notificationStore,
+                _hwnd,
+                _palette);
+            _activeImportRouteView = importView;
+            _activeRouteCleanups.Add(() =>
+            {
+                importView.Detach();
+                if (ReferenceEquals(_activeImportRouteView, importView))
+                {
+                    _activeImportRouteView = null;
+                }
+            });
+            nextContent = importView;
+        }
         else
         {
             var ctx = new SettingsPageContext(
@@ -807,6 +981,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 SettingsStore: _settingsStore,
                 DevicesStore: _devicesStore,
                 ShortcutsStore: _shortcutsStore,
+                StorageStore: _storageStore,
                 NotificationStore: _notificationStore,
                 Router: _router,
                 Palette: _palette,

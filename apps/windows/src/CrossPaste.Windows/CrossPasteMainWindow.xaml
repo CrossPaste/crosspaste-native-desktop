@@ -6,7 +6,12 @@
     xmlns:icons="using:CrossPaste.Windows.Icons"
     Title="CrossPaste">
 
-    <Grid x:Name="RootGrid" PreviewKeyDown="RootGrid_PreviewKeyDown">
+    <Grid
+        x:Name="RootGrid"
+        AllowDrop="True"
+        DragOver="RootGrid_DragOver"
+        Drop="RootGrid_Drop"
+        PreviewKeyDown="RootGrid_PreviewKeyDown">
         <!-- Base Two-Column Layout: 160 Sidebar + 1 Divider + 439 Content -->
         <Grid x:Name="SplitGrid">
             <Grid.ColumnDefinitions>
@@ -250,6 +255,9 @@
 
         <!-- Global Shortcut Capture Modal Overlay (scrim + centered 360 epx modal card) -->
         <Grid x:Name="ShortcutsModalOverlayHost" />
+
+        <!-- Storage Cleanup & Migration Modal Overlay (scrim + centered 360 epx modal card) -->
+        <Grid x:Name="StorageModalOverlayHost" />
 
         <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
         <Grid x:Name="NotificationOverlayHost" />
