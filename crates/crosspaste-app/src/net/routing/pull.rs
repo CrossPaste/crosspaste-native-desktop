@@ -1185,7 +1185,8 @@ mod tests {
             f.routing.paste_dao.user_data_path_provider(),
             "other-peer",
             mcp_file_id,
-        );
+        )
+        .unwrap();
         assert_eq!(
             f.routing
                 .read_file_chunk(
@@ -1204,7 +1205,8 @@ mod tests {
             f.routing.paste_dao.user_data_path_provider(),
             CALLER,
             mcp_file_id,
-        );
+        )
+        .unwrap();
         assert_eq!(
             f.routing
                 .read_file_chunk(

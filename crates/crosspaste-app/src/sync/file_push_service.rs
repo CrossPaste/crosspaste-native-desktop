@@ -46,14 +46,19 @@ fn explicit_pull_grant_path(paths: &UserDataPathProvider, peer: &str, paste_id: 
 /// Records a short-lived per-peer pull grant so a local-only MCP file/image item explicitly
 /// sent by the user (GUI or `send-file` CLI) can be served via `/pull/file` to that target peer
 /// if push preparation falls back to pull, without exposing MCP items to automatic history pulls.
-pub(crate) fn grant_explicit_file_pull(paths: &UserDataPathProvider, peer: &str, paste_id: i64) {
+pub(crate) fn grant_explicit_file_pull(
+    paths: &UserDataPathProvider,
+    peer: &str,
+    paste_id: i64,
+) -> std::io::Result<()> {
     if paste_id <= 0 || peer.is_empty() {
-        return;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid explicit file-pull grant target",
+        ));
     }
     let dir = explicit_pull_grants_dir(paths);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
+    std::fs::create_dir_all(&dir)?;
     let now = now_epoch_millis();
     // Opportunistically prune expired grant markers so the temp subdirectory stays tidy.
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -72,10 +77,10 @@ pub(crate) fn grant_explicit_file_pull(paths: &UserDataPathProvider, peer: &str,
         }
     }
     let expires_at = now.saturating_add(EXPLICIT_PULL_GRANT_TTL_MS);
-    let _ = std::fs::write(
+    std::fs::write(
         explicit_pull_grant_path(paths, peer, paste_id),
         expires_at.to_string(),
-    );
+    )
 }
 
 /// Checks whether `peer` holds an active explicit file-pull grant for `paste_id` (refreshing the
@@ -155,7 +160,7 @@ impl FilePushService {
                 tokio::task::spawn_blocking(move || {
                     let index = FilesIndex::for_send(&source, &paths, CHUNK_SIZE, total_size)?;
                     if let Some(target_peer) = grant_peer {
-                        grant_explicit_file_pull(&paths, &target_peer, source.id);
+                        grant_explicit_file_pull(&paths, &target_peer, source.id)?;
                     }
                     Ok::<_, std::io::Error>(index)
                 })
@@ -892,5 +897,37 @@ mod tests {
                 .is_err()
         );
         assert_eq!(forwarded.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn mcp_pull_fallback_propagates_grant_write_failure_without_notifying_peer() {
+        let (_dir, paths, mut paste) = source();
+        paste.source = Some("MCP".into());
+        // Occupy the grants directory path with a regular file so `create_dir_all` fails.
+        let temp_dir = paths.resolve(AppFileType::Temp);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(explicit_pull_grants_dir(&paths), b"blocker").unwrap();
+
+        let sync_paste_calls = Arc::new(AtomicUsize::new(0));
+        let counter = sync_paste_calls.clone();
+        let peer = serve(Router::new().route(
+            "/sync/paste",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    fail_response(Code::PUSH_SESSION_REJECTED)
+                }
+            }),
+        ))
+        .await;
+        let service = service(paths, Duration::from_secs(3));
+        let error = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, peer.port))
+            .await
+            .unwrap_err();
+        assert_eq!(error.error_code(), Some(Code::PUSH_PREPARE_FAIL.code()));
+        // Only the initial prepare_push request ran; notify_file_pull was never sent.
+        assert_eq!(sync_paste_calls.load(Ordering::Relaxed), 1);
     }
 }
