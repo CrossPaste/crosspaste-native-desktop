@@ -57,6 +57,12 @@ internal sealed class FakeNotificationSubscriptionHandle : INotificationSubscrip
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeDevicesSubscriptionHandle : IDevicesSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+}
+
 internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
@@ -85,9 +91,19 @@ internal sealed class FakeHost : ICrossPasteHost
     public LocaleListener? LastLocaleListener { get; private set; }
     public SettingsListener? LastSettingsListener { get; private set; }
     public NotificationListener? LastNotificationListener { get; private set; }
+    public DevicesListener? LastDevicesListener { get; private set; }
     public FakeSubscriptionHandle? LastSubscription { get; private set; }
     public FakeSettingsSubscriptionHandle? LastSettingsSubscription { get; private set; }
     public FakeNotificationSubscriptionHandle? LastNotificationSubscription { get; private set; }
+    public FakeDevicesSubscriptionHandle? LastDevicesSubscription { get; private set; }
+    public DevicesSnapshot? StoredDevicesSnapshot { get; set; }
+    public ConcurrentQueue<string> RecordedDeviceCommands { get; } = new();
+    public ConcurrentQueue<string> DismissedPairingSessionIds { get; } = new();
+    public Func<string, ushort, AddDeviceOutcome>? OnAddDeviceManually { get; set; }
+    public Func<string, PairingV3UiResult>? OnPairingV3Start { get; set; }
+    public Func<string, string, PairingV3UiResult>? OnPairingV3SubmitPin { get; set; }
+    public Func<string, PairingV3UiResult>? OnPairingV3Recover { get; set; }
+    public Func<string, string, PairingV3UiResult>? OnPairingV3Restart { get; set; }
     public SettingsSnapshot? StoredSettings { get; set; }
     public List<SettingsPatch> AppliedPatches { get; } = new();
     public List<string> DistinctSources { get; } = new();
@@ -367,7 +383,7 @@ internal sealed class FakeHost : ICrossPasteHost
         SentNotifications.Add(new UiNotification((ulong)(SentNotifications.Count + 1), title, message, messageType, durationMs));
     }
 
-    public DevicesSnapshot CurrentDevices() => new(
+    public DevicesSnapshot CurrentDevices() => StoredDevicesSnapshot ?? new(
         Revision: 1,
         LocalDevice: new LocalDeviceViewModel(
             AppInstanceId: InstanceId,
@@ -393,11 +409,97 @@ internal sealed class FakeHost : ICrossPasteHost
         QrCodePayload: null,
         QrCodeExpiresAt: 0);
 
+    public IDevicesSubscriptionHandle SubscribeDevices(DevicesListener listener)
+    {
+        LastDevicesListener = listener;
+        var handle = new FakeDevicesSubscriptionHandle();
+        LastDevicesSubscription = handle;
+        return handle;
+    }
+
+    public void RefreshAllDevices() => RecordedDeviceCommands.Enqueue("refresh_all");
+    public void RefreshDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"refresh:{appInstanceId}");
+    public void RefreshNearbyDevices() => RecordedDeviceCommands.Enqueue("refresh_nearby");
+    public void PairNearbyDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"pair_nearby:{appInstanceId}");
+    public void BlockNearbyDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"block_nearby:{appInstanceId}");
+
     public bool UnblockDevice(string appInstanceId)
     {
         UnblockedDeviceIds.Add(appInstanceId);
+        RecordedDeviceCommands.Enqueue($"unblock:{appInstanceId}");
         return BlockedDevicesList.RemoveAll(d => d.AppInstanceId == appInstanceId) > 0;
     }
+
+    public AddDeviceOutcome AddDeviceManually(string ip, ushort port)
+    {
+        RecordedDeviceCommands.Enqueue($"add:{ip}:{port}");
+        return OnAddDeviceManually?.Invoke(ip, port) ?? AddDeviceOutcome.Added;
+    }
+
+    public void UpdateDeviceNoteName(string appInstanceId, string noteName)
+        => RecordedDeviceCommands.Enqueue($"note:{appInstanceId}:{noteName}");
+
+    public void UpdateDeviceAllowSend(string appInstanceId, bool allowSend)
+        => RecordedDeviceCommands.Enqueue($"allow_send:{appInstanceId}:{allowSend}");
+
+    public void UpdateDeviceAllowReceive(string appInstanceId, bool allowReceive)
+        => RecordedDeviceCommands.Enqueue($"allow_receive:{appInstanceId}:{allowReceive}");
+
+    public void RemoveDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"remove:{appInstanceId}");
+    public void ToVerifyDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"to_verify:{appInstanceId}");
+    public void IgnoreVerifyDevice(string appInstanceId) => RecordedDeviceCommands.Enqueue($"ignore_verify:{appInstanceId}");
+
+    public PairingV3UiResult PairingV3Start(string peerAppInstanceId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_start:{peerAppInstanceId}");
+        return OnPairingV3Start?.Invoke(peerAppInstanceId)
+            ?? new PairingV3UiResult.SessionReady("sess-1", 1, 30_000, "AB12 CD34");
+    }
+
+    public PairingV3UiResult PairingV3SubmitPin(string sessionId, string pin)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_pin:{sessionId}:{pin}");
+        return OnPairingV3SubmitPin?.Invoke(sessionId, pin) ?? new PairingV3UiResult.Paired();
+    }
+
+    public PairingV3UiResult PairingV3Recover(string sessionId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_recover:{sessionId}");
+        return OnPairingV3Recover?.Invoke(sessionId)
+            ?? new PairingV3UiResult.SessionReady(sessionId, 2, 60_000, "AB12 CD34");
+    }
+
+    public PairingV3UiResult PairingV3Restart(string sessionId, string peerAppInstanceId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_restart:{sessionId}:{peerAppInstanceId}");
+        return OnPairingV3Restart?.Invoke(sessionId, peerAppInstanceId)
+            ?? new PairingV3UiResult.SessionReady("sess-2", 1, 60_000, "AB12 CD34");
+    }
+
+    public bool PairingV3Cancel(string sessionId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_cancel:{sessionId}");
+        return true;
+    }
+
+    public bool PairingV3Reject(string sessionId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_reject:{sessionId}");
+        return true;
+    }
+
+    public bool PairingV3Dismiss(string sessionId)
+    {
+        RecordedDeviceCommands.Enqueue($"v3_dismiss:{sessionId}");
+        DismissedPairingSessionIds.Enqueue(sessionId);
+        return true;
+    }
+
+    public void PairingV3OpenAcceptanceWindow() => RecordedDeviceCommands.Enqueue("v3_open_window");
+    public void PairingV3RenewAcceptanceWindow() => RecordedDeviceCommands.Enqueue("v3_renew_window");
+    public void PairingV3CloseAcceptanceWindow() => RecordedDeviceCommands.Enqueue("v3_close_window");
+    public void PairingQrStart() => RecordedDeviceCommands.Enqueue("qr_start");
+    public void PairingQrStop() => RecordedDeviceCommands.Enqueue("qr_stop");
 
     public void Shutdown()
     {
@@ -1234,5 +1336,271 @@ public sealed class CoreLogicTests
 
         Assert.Equal("KeePassXC", SourceExclusionHelper.ResolveExeSourceName(@"C:\Program Files\KeePassXC\KeePassXC.exe"));
         Assert.Null(SourceExclusionHelper.ResolveExeSourceName(@"C:\Notes\readme.txt"));
+    }
+
+    [Fact]
+    public void MainWindowRouter_SupportsParameterizedDeviceDetailRoutes()
+    {
+        var router = new MainWindowRouter(MainWindowRoute.Devices);
+        Assert.Equal(MainWindowRoute.Devices, router.CurrentRoute);
+        Assert.Null(router.CurrentParameter);
+        Assert.False(router.CanNavigateBack);
+
+        router.Navigate(MainWindowRoute.DeviceDetail, "peer-1");
+        Assert.Equal(MainWindowRoute.DeviceDetail, router.CurrentRoute);
+        Assert.Equal("peer-1", router.CurrentParameter);
+        Assert.Equal(MainWindowRoute.Devices, router.SidebarRoot);
+        Assert.Equal("device_detail", MainWindowRouteMetadata.TitleKey(router.CurrentRoute));
+        Assert.True(router.CanNavigateBack);
+
+        router.Navigate(MainWindowRoute.NearbyDeviceDetail, "nearby-2");
+        Assert.Equal(MainWindowRoute.NearbyDeviceDetail, router.CurrentRoute);
+        Assert.Equal("nearby-2", router.CurrentParameter);
+        Assert.Equal(MainWindowRoute.Devices, router.SidebarRoot);
+        Assert.Equal("nearby_device_detail", MainWindowRouteMetadata.TitleKey(router.CurrentRoute));
+
+        router.NavigateBack();
+        Assert.Equal(MainWindowRoute.DeviceDetail, router.CurrentRoute);
+        Assert.Equal("peer-1", router.CurrentParameter);
+
+        router.NavigateAndClearStack(MainWindowRoute.PairingCode);
+        Assert.Equal(MainWindowRoute.PairingCode, router.CurrentRoute);
+        Assert.Null(router.CurrentParameter);
+        Assert.False(router.CanNavigateBack);
+    }
+
+    [Fact]
+    public void PairingTokenCardLogic_FiltersVisibleSelfDismissingAndComputesProgress()
+    {
+        var sessions = new PairingSessionViewModel[]
+        {
+            new("acc-pin", PairingRole.Acceptor, "Mac", "m1", "AA11", "123456", 35_000, 1, PairingSessionState.PinAvailable, 100),
+            new("acc-trusted", PairingRole.Acceptor, "iPhone", "m2", "BB22", null, 0, 1, PairingSessionState.Trusted, 101),
+            new("acc-cancelled", PairingRole.Acceptor, "Linux", "m3", "CC33", null, 0, 1, PairingSessionState.Cancelled, 102),
+            new("acc-rejected", PairingRole.Acceptor, "iPad", "m4", "DD44", null, 0, 1, PairingSessionState.Rejected, 103),
+            new("acc-expired", PairingRole.Acceptor, "Android", "m5", "EE55", null, 0, 1, PairingSessionState.Expired, 104),
+            new("init-pin", PairingRole.Initiator, "Win", "m6", "FF66", null, 35_000, 1, PairingSessionState.PinAvailable, 105),
+        };
+
+        var visible = PairingTokenCardLogic.VisibleTokenCardSessions(sessions);
+        Assert.Equal(["acc-pin", "acc-expired"], visible.Select(static s => s.SessionId).ToArray());
+
+        var selfDismissing = PairingTokenCardLogic.SelfDismissingSessionIds(sessions);
+        Assert.Equal(["acc-trusted", "acc-cancelled"], selfDismissing.ToArray());
+
+        Assert.Equal(0, PairingTokenCardLogic.SecondsUntil(10_000, 10_000));
+        Assert.Equal(0, PairingTokenCardLogic.SecondsUntil(9_500, 10_000));
+        Assert.Equal(1, PairingTokenCardLogic.SecondsUntil(10_001, 10_000));
+        Assert.Equal(30, PairingTokenCardLogic.SecondsUntil(40_000, 10_000));
+
+        Assert.Equal(0.0, PairingTokenCardLogic.PinProgress(0));
+        Assert.Equal(0.5, PairingTokenCardLogic.PinProgress(15));
+        Assert.Equal(1.0, PairingTokenCardLogic.PinProgress(45));
+    }
+
+    [Fact]
+    public void PairingCodeMetrics_ClampsDisplaySizeAndExpiryCountdown()
+    {
+        Assert.Equal(120.0, PairingCodeMetrics.QrDisplaySize(100.0));
+        Assert.Equal(260.0, PairingCodeMetrics.QrDisplaySize(400.0));
+        Assert.Equal(320.0, PairingCodeMetrics.QrDisplaySize(800.0));
+
+        // Loading state (expiresAt <= 0) shows 30 so countdown never flashes 0.
+        Assert.Equal(30, PairingCodeMetrics.QrSecondsRemaining(0, 1_000_000));
+        Assert.Equal(30, PairingCodeMetrics.QrSecondsRemaining(-1, 1_000_000));
+        Assert.Equal(12, PairingCodeMetrics.QrSecondsRemaining(1_011_200, 1_000_000));
+        Assert.Equal(30, PairingCodeMetrics.QrSecondsRemaining(1_045_000, 1_000_000));
+        Assert.Equal(0, PairingCodeMetrics.QrSecondsRemaining(999_000, 1_000_000));
+    }
+
+    [Fact]
+    public void DevicesInputValidation_SanitizesAndValidatesIpPortAndPin()
+    {
+        Assert.Equal("192.168.0.10", DevicesInputValidation.FormatIpInput("192.168.0.10abc"));
+        Assert.Equal("123.456.789.012", DevicesInputValidation.FormatIpInput("123.456.789.012345"));
+        Assert.True(DevicesInputValidation.IsValidIpv4("192.168.1.25"));
+        Assert.True(DevicesInputValidation.IsValidIpv4("0.0.0.0"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.001.10"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("01.2.3.4"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.00.1"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("256.1.1.1"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.1"));
+        Assert.False(DevicesInputValidation.IsValidIpv4("192.168.1."));
+
+        // Preserves 5-digit out-of-range numbers without silently rewriting them, rejected by ParseValidPort.
+        Assert.Equal("99999", DevicesInputValidation.SanitizePortInput("99999x"));
+        Assert.Null(DevicesInputValidation.ParseValidPort("99999"));
+        Assert.Null(DevicesInputValidation.ParseValidPort("0"));
+        Assert.Equal((ushort)13129, DevicesInputValidation.ParseValidPort("13129"));
+        Assert.Equal((ushort)65535, DevicesInputValidation.ParseValidPort("65535"));
+
+        Assert.Equal("482910", DevicesInputValidation.SanitizePinInput("48-29 1099"));
+    }
+
+    [Fact]
+    public async Task DevicesStore_HandlesRemoteWakeupAutoDismissAndFifoLifecycleAcrossLateAttach()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new DevicesStore(dispatcher);
+
+        var wakeupCount = 0;
+        store.RequestShowMainWindow += () => wakeupCount++;
+
+        // Activate before Attach(host): desired state must survive and execute once host attaches.
+        store.SetLocalPairingAcceptanceActive(true);
+        store.SetPairingQrActive(true);
+        Assert.Empty(host.RecordedDeviceCommands);
+
+        store.Attach(host);
+        await store.FlushQueuedCommandsAsync();
+
+        var commandsAfterAttach = host.RecordedDeviceCommands.ToArray();
+        Assert.Contains("v3_open_window", commandsAfterAttach);
+        Assert.Contains("qr_start", commandsAfterAttach);
+
+        // Remote `/sync/showPairingCode` seq bump triggers Main Window wakeup.
+        var baseSnap = host.CurrentDevices();
+        host.LastDevicesListener!.OnDevicesChanged(baseSnap with { Revision = 2, ShowPairingCodeSeq = 1 });
+        dispatcher.DrainAll();
+        Assert.Equal(1, wakeupCount);
+
+        // Incoming acceptor session triggers wakeup; Trusted acceptor session auto-dismisses.
+        var acceptorPin = new PairingSessionViewModel(
+            "acc-1", PairingRole.Acceptor, "MacBook", "mac-1", "11AA 22BB",
+            "654321", 50_000, 1, PairingSessionState.PinAvailable, 100);
+        var acceptorTrusted = new PairingSessionViewModel(
+            "acc-2", PairingRole.Acceptor, "iPhone", "ios-1", "33CC 44DD",
+            null, 0, 1, PairingSessionState.Trusted, 101);
+        host.LastDevicesListener.OnDevicesChanged(baseSnap with
+        {
+            Revision = 3,
+            ShowPairingCodeSeq = 1,
+            PairingSessions = [acceptorPin, acceptorTrusted],
+        });
+        dispatcher.DrainAll();
+        Assert.Equal(2, wakeupCount);
+
+        SpinWait.SpinUntil(() => host.DismissedPairingSessionIds.Contains("acc-2"), TimeSpan.FromSeconds(2));
+        Assert.Contains("acc-2", host.DismissedPairingSessionIds);
+
+        // Out-of-order older revision is ignored.
+        host.LastDevicesListener.OnDevicesChanged(baseSnap with { Revision = 2, ShowPairingCodeSeq = 99 });
+        dispatcher.DrainAll();
+        Assert.Equal(3UL, store.Snapshot.Revision);
+        Assert.Equal(2, wakeupCount);
+
+        // Deactivating closes acceptance window & stops QR in FIFO order.
+        store.SetLocalPairingAcceptanceActive(false);
+        store.SetPairingQrActive(false);
+        await store.FlushQueuedCommandsAsync();
+
+        var allCommands = host.RecordedDeviceCommands.ToArray();
+        Assert.True(Array.IndexOf(allCommands, "v3_open_window") < Array.LastIndexOf(allCommands, "v3_close_window"));
+        Assert.True(Array.IndexOf(allCommands, "qr_start") < Array.LastIndexOf(allCommands, "qr_stop"));
+
+        store.Detach();
+        Assert.True(host.LastDevicesSubscription!.Cancelled);
+    }
+
+    [Fact]
+    public void QrCodeBitmapRenderer_RendersCrispBgraWithWhiteQuietZone()
+    {
+        Assert.Null(QrCodeBitmapRenderer.Render(null));
+        Assert.Null(QrCodeBitmapRenderer.Render(string.Empty));
+
+        // Synthetic 3x3 diagonal matrix rendered to 110x110 with 4-module quiet zone:
+        // total modules = 3 + 8 = 11 -> multiple = 10 px/module, drawWidth = 30, leftPadding = 40.
+        var matrix = new bool[3, 3];
+        matrix[0, 0] = true;
+        matrix[1, 1] = true;
+        matrix[2, 2] = true;
+        var synthetic = QrCodeBitmapRenderer.RenderMatrix(matrix, pixelSize: 110, quietZoneModules: 4);
+        Assert.NotNull(synthetic);
+        Assert.Equal(110, synthetic!.Width);
+        Assert.Equal(110, synthetic.Height);
+        Assert.Equal(110 * 110 * 4, synthetic.BgraPixels.Length);
+
+        // Top-left corner (0, 0) is inside the white quiet zone.
+        Assert.Equal((byte)0xFF, synthetic.BgraPixels[0]);
+        Assert.Equal((byte)0xFF, synthetic.BgraPixels[1]);
+        Assert.Equal((byte)0xFF, synthetic.BgraPixels[2]);
+        Assert.Equal((byte)0xFF, synthetic.BgraPixels[3]);
+
+        // Pixel (40, 40) is the top-left of module (0, 0) -> pure black opaque.
+        var blackIdx = (40 * 110 + 40) * 4;
+        Assert.Equal((byte)0x00, synthetic.BgraPixels[blackIdx]);
+        Assert.Equal((byte)0x00, synthetic.BgraPixels[blackIdx + 1]);
+        Assert.Equal((byte)0x00, synthetic.BgraPixels[blackIdx + 2]);
+        Assert.Equal((byte)0xFF, synthetic.BgraPixels[blackIdx + 3]);
+
+        // Real Base64 sync payload renders cleanly at 512x512 with pure white outer border and dark modules.
+        var rendered = QrCodeBitmapRenderer.Render("eyJ2IjoxLCJob3N0IjoiMTkyLjE2OC4xLjEwIiwicG9ydCI6MTMxMjl9");
+        Assert.NotNull(rendered);
+        Assert.Equal(PairingCodeMetrics.QrBitmapSize, rendered!.Width);
+        Assert.Equal(PairingCodeMetrics.QrBitmapSize, rendered.Height);
+        Assert.True(rendered.ModuleCount >= 21);
+
+        var hasBlack = false;
+        var hasWhite = false;
+        for (var i = 0; i < rendered.BgraPixels.Length; i += 4)
+        {
+            if (rendered.BgraPixels[i] == 0x00) hasBlack = true;
+            if (rendered.BgraPixels[i] == 0xFF) hasWhite = true;
+            if (hasBlack && hasWhite) break;
+        }
+        Assert.True(hasBlack && hasWhite);
+
+        // Oversized Byte-mode payload exceeding QR Version 40 EC-L capacity (> 2953 bytes) returns null instead of throwing.
+        var oversized = new string('a', 3100);
+        Assert.Null(QrCodeBitmapRenderer.Render(oversized));
+    }
+
+    [Fact]
+    public async Task DevicesStore_SerializesSyncPermissionUpdatesInFifoOrder()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var host = new FakeHost();
+        using var store = new DevicesStore(dispatcher);
+        store.Attach(host);
+
+        store.UpdateAllowSend("peer-1", true);
+        store.UpdateAllowSend("peer-1", false);
+        store.UpdateAllowSend("peer-1", true);
+        store.UpdateAllowReceive("peer-1", false);
+        store.UpdateAllowReceive("peer-1", true);
+
+        await store.FlushQueuedCommandsAsync();
+
+        var sendCommands = host.RecordedDeviceCommands
+            .Where(static c => c.StartsWith("allow_send:peer-1:", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(
+            ["allow_send:peer-1:True", "allow_send:peer-1:False", "allow_send:peer-1:True"],
+            sendCommands);
+
+        var receiveCommands = host.RecordedDeviceCommands
+            .Where(static c => c.StartsWith("allow_receive:peer-1:", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Equal(
+            ["allow_receive:peer-1:False", "allow_receive:peer-1:True"],
+            receiveCommands);
+    }
+
+    [Fact]
+    public void DevicesModalLogic_MatchesLogicalAddDeviceInstanceAcrossOverlayAndReplacement()
+    {
+        var firstAdd = new DevicesDialog.AddDevice();
+        var secondAdd = new DevicesDialog.AddDevice();
+
+        // Same logical instance (including while overlaid by UnverifiedDevice): clears on Added.
+        Assert.True(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, AddDeviceOutcome.Unreachable));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, null));
+
+        // Replaced by a newer AddDevice instance or another dialog: stale completion must not clear it.
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(secondAdd, firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(new DevicesDialog.CurrentDevice(), firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(null, firstAdd, AddDeviceOutcome.Added));
     }
 }
