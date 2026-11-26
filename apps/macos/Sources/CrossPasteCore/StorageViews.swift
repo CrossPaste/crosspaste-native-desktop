@@ -72,10 +72,12 @@ public struct StorageSettingsView: View {
                 .font(theme.font(size: 14, weight: .semibold))
                 .foregroundStyle(theme.sectionTitleColor)
             Spacer()
-            StorageScopeSegmentedControl(
-                allTitle: localeStore.t("all"),
-                taggedTitle: localeStore.t("tagged"),
-                taggedOnly: storageStore.taggedOnlyStatistics
+            CrossPasteAnimatedSegmentedControl(
+                items: [false, true],
+                selectedItem: storageStore.taggedOnlyStatistics,
+                label: { taggedOnly in
+                    localeStore.t(taggedOnly ? "tagged" : "all")
+                }
             ) { taggedOnly in
                 storageStore.setTaggedOnlyStatistics(taggedOnly)
             }
@@ -1031,46 +1033,6 @@ public struct ImportRouteView: View {
 }
 
 // MARK: - Supporting Controls
-
-private struct StorageScopeSegmentedControl: View {
-    let allTitle: String
-    let taggedTitle: String
-    let taggedOnly: Bool
-    let onSelect: (Bool) -> Void
-
-    @Environment(\.crossPasteTheme) private var theme
-
-    var body: some View {
-        HStack(spacing: 2) {
-            segmentButton(title: allTitle, selected: !taggedOnly) {
-                onSelect(false)
-            }
-            segmentButton(title: taggedTitle, selected: taggedOnly) {
-                onSelect(true)
-            }
-        }
-        .padding(2)
-        .background(
-            Capsule().fill(theme.surfaceContainerHighest)
-        )
-    }
-
-    private func segmentButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(theme.font(size: 12, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? theme.onPrimary : theme.onSurfaceVariant)
-                .padding(.horizontal, 12)
-                .frame(height: 24)
-                .background(
-                    Capsule().fill(selected ? theme.primary : Color.clear)
-                )
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .animation(.easeInOut(duration: 0.16), value: selected)
-    }
-}
 
 private enum StorageActionPillStyle {
     case tonal
