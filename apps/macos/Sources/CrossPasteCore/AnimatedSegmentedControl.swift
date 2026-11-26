@@ -10,6 +10,22 @@ public enum AnimatedSegmentedControlMetrics {
     public static let labelFontSize: CGFloat = 12                                 // Material labelMedium
     public static let springResponse: Double = 0.32
     public static let springDampingFraction: Double = 0.8
+    public static let reducedMotionDuration: Double = 0.15
+    public static let labelColorDuration: Double = 0.2
+
+    public static func usesGeometricSlide(reduceMotion: Bool) -> Bool {
+        !reduceMotion
+    }
+
+    public static func indicatorAnimation(reduceMotion: Bool) -> Animation {
+        if reduceMotion {
+            return .easeInOut(duration: reducedMotionDuration)
+        }
+        return .spring(
+            response: springResponse,
+            dampingFraction: springDampingFraction
+        )
+    }
 }
 
 /// Reusable animated segmented switcher mirroring Kotlin `AnimatedSegmentedControl.kt`:
@@ -46,13 +62,7 @@ public struct CrossPasteAnimatedSegmentedControl<Item: Hashable>: View {
     }
 
     private var slidingAnimation: Animation {
-        if reduceMotion {
-            return .easeInOut(duration: 0.15)
-        }
-        return .spring(
-            response: AnimatedSegmentedControlMetrics.springResponse,
-            dampingFraction: AnimatedSegmentedControlMetrics.springDampingFraction
-        )
+        AnimatedSegmentedControlMetrics.indicatorAnimation(reduceMotion: reduceMotion)
     }
 
     public var body: some View {
@@ -62,6 +72,7 @@ public struct CrossPasteAnimatedSegmentedControl<Item: Hashable>: View {
                 SegmentedItemButton(
                     title: label(item),
                     isSelected: isSelected,
+                    reduceMotion: reduceMotion,
                     horizontalPadding: itemHorizontalPadding,
                     verticalPadding: itemVerticalPadding,
                     indicatorNamespace: indicatorNamespace
@@ -88,6 +99,7 @@ public struct CrossPasteAnimatedSegmentedControl<Item: Hashable>: View {
 private struct SegmentedItemButton: View {
     let title: String
     let isSelected: Bool
+    let reduceMotion: Bool
     let horizontalPadding: CGFloat
     let verticalPadding: CGFloat
     let indicatorNamespace: Namespace.ID
@@ -103,6 +115,26 @@ private struct SegmentedItemButton: View {
         )
     }
 
+    @ViewBuilder
+    private var selectedIndicatorView: some View {
+        let base = itemShape
+            .fill(theme.surface)
+            .shadow(
+                color: Color.black.opacity(theme.isDark ? 0.22 : 0.06),
+                radius: 2,
+                x: 0,
+                y: 1
+            )
+        if AnimatedSegmentedControlMetrics.usesGeometricSlide(reduceMotion: reduceMotion) {
+            base.matchedGeometryEffect(
+                id: "CrossPasteAnimatedSegmentedIndicator",
+                in: indicatorNamespace
+            )
+        } else {
+            base.transition(.opacity)
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             Text(title)
@@ -114,23 +146,16 @@ private struct SegmentedItemButton: View {
                 )
                 .foregroundStyle(isSelected ? theme.primary : theme.onSurfaceVariant)
                 .lineLimit(1)
+                .animation(
+                    .easeInOut(duration: AnimatedSegmentedControlMetrics.labelColorDuration),
+                    value: isSelected
+                )
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, verticalPadding)
                 .background {
                     ZStack {
                         if isSelected {
-                            itemShape
-                                .fill(theme.surface)
-                                .shadow(
-                                    color: Color.black.opacity(theme.isDark ? 0.22 : 0.06),
-                                    radius: 2,
-                                    x: 0,
-                                    y: 1
-                                )
-                                .matchedGeometryEffect(
-                                    id: "CrossPasteAnimatedSegmentedIndicator",
-                                    in: indicatorNamespace
-                                )
+                            selectedIndicatorView
                         } else if isHovered {
                             itemShape
                                 .fill(theme.onSurface.opacity(0.08))
@@ -145,7 +170,6 @@ private struct SegmentedItemButton: View {
                 isHovered = hovering
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: isSelected)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }

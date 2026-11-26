@@ -167,6 +167,8 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(AnimatedSegmentedControlMetrics.itemVerticalPadding, 8)
         XCTAssertEqual(AnimatedSegmentedControlMetrics.labelFontSize, 12)
         XCTAssertEqual(AnimatedSegmentedControlMetrics.springDampingFraction, 0.8)
+        XCTAssertTrue(AnimatedSegmentedControlMetrics.usesGeometricSlide(reduceMotion: false))
+        XCTAssertFalse(AnimatedSegmentedControlMetrics.usesGeometricSlide(reduceMotion: true))
     }
 
     @MainActor
@@ -187,5 +189,22 @@ final class NotificationChangelogExtensionTests: XCTestCase {
             XCTAssertLessThan(fitting.width, 260)
             XCTAssertGreaterThan(fitting.height, 24)
         }
+    }
+
+    func testAnimatedSegmentedControlIndicatorAnimationRespectsReduceMotion() {
+        let standard = AnimatedSegmentedControlMetrics.indicatorAnimation(reduceMotion: false)
+        let reduced = AnimatedSegmentedControlMetrics.indicatorAnimation(reduceMotion: true)
+        XCTAssertNotEqual(standard, reduced)
+        XCTAssertEqual(
+            standard,
+            .spring(
+                response: AnimatedSegmentedControlMetrics.springResponse,
+                dampingFraction: AnimatedSegmentedControlMetrics.springDampingFraction
+            )
+        )
+        XCTAssertEqual(
+            reduced,
+            .easeInOut(duration: AnimatedSegmentedControlMetrics.reducedMotionDuration)
+        )
     }
 }
