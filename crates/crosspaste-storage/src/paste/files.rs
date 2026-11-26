@@ -518,18 +518,14 @@ fn rewrite_item_base_path(
     let rewritten = dir_mappings
         .iter()
         .find_map(|(from_dir, canonical_from, to_dir)| {
-            if let Ok(rel) = base.strip_prefix(from_dir) {
+            if let Some(rel) = strip_dir_prefix(base, from_dir) {
                 return Some(to_dir.join(rel));
             }
             let canon_from = canonical_from.as_deref()?;
-            if let Ok(rel) = base.strip_prefix(canon_from) {
+            if let Some(rel) = strip_dir_prefix(base, canon_from) {
                 return Some(to_dir.join(rel));
             }
-            canonical_base
-                .as_deref()?
-                .strip_prefix(canon_from)
-                .ok()
-                .map(|rel| to_dir.join(rel))
+            strip_dir_prefix(canonical_base.as_deref()?, canon_from).map(|rel| to_dir.join(rel))
         });
     if let Some(new_base) = rewritten {
         let new_str = new_base.to_string_lossy().into_owned();
@@ -539,6 +535,53 @@ fn rewrite_item_base_path(
         }
     }
     false
+}
+
+/// Strips directory prefix `dir` from `path`, handling Windows verbatim `\\?\` prefixes,
+/// forward/back slash variations, and case-insensitive path prefixes while preserving the
+/// original relative component casing.
+fn strip_dir_prefix(path: &Path, dir: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(dir) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let norm_path = strip_windows_verbatim_path(&path.to_string_lossy()).replace('/', "\\");
+        let norm_dir = strip_windows_verbatim_path(&dir.to_string_lossy()).replace('/', "\\");
+        let trimmed_dir = norm_dir.trim_end_matches('\\');
+        if trimmed_dir.is_empty() {
+            return None;
+        }
+        let path_chars: Vec<char> = norm_path.chars().collect();
+        let dir_chars: Vec<char> = trimmed_dir.chars().collect();
+        if path_chars.len() < dir_chars.len() {
+            return None;
+        }
+        for (p, d) in path_chars.iter().zip(dir_chars.iter()) {
+            if !p.to_lowercase().eq(d.to_lowercase()) {
+                return None;
+            }
+        }
+        if path_chars.len() == dir_chars.len() {
+            return Some(PathBuf::new());
+        }
+        if path_chars[dir_chars.len()] == '\\' {
+            let rel: String = path_chars[dir_chars.len() + 1..].iter().collect();
+            return Some(PathBuf::from(rel));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
 }
 
 /// Kotlin `UrlPasteItem.clearRenderingFiles`, for a URL `item`: deletes the generated preview image, under its

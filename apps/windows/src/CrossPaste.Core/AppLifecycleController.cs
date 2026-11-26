@@ -129,6 +129,46 @@ public sealed class AppLifecycleController : IDisposable
     }
 
     /// <summary>
+    /// Resets a previously stopped host (for example, after a post-shutdown storage migration
+    /// failure released <c>app.lock</c>) and boots a fresh <see cref="ICrossPasteHost"/> instance.
+    /// </summary>
+    public void Restart(Action<HostLifecycleState> onStateChanged)
+    {
+        ICrossPasteHost? staleHost;
+        lock (_gate)
+        {
+            if (_isStarting)
+            {
+                return;
+            }
+            staleHost = _host;
+            _host = null;
+            _didShutdown = false;
+        }
+
+        if (staleHost is not null)
+        {
+            try
+            {
+                if (staleHost.IsRunning())
+                {
+                    staleHost.Shutdown();
+                }
+            }
+            catch
+            {
+                // Best-effort cleanup of stale host before restart.
+            }
+            finally
+            {
+                staleHost.Dispose();
+            }
+        }
+
+        Start(onStateChanged);
+    }
+
+    /// <summary>
     /// Synchronously shuts down the active host so <c>app.lock</c> is released before process exit.
     /// Safe to call multiple times.
     /// </summary>

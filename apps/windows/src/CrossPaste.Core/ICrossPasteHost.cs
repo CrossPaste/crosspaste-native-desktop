@@ -87,6 +87,14 @@ public interface ICrossPasteHost : IDisposable
     IShortcutsSubscriptionHandle SubscribeShortcuts(ShortcutsListener listener);
     PasteWriteOutcome? PrepareShortcutPaste(ShortcutPasteKind kind);
 
+    StorageStatisticsViewModel GetStorageStatistics(bool taggedOnly);
+    ulong ClearUntaggedPastes();
+    string? ValidateLargeFileDestination(string path);
+    string? CheckStorageMigrationPath(string path);
+    void MigrateStorageAndShutdown(string targetPath);
+    ExportResult ExportPastes(ExportRequest request, TransferProgressListener? listener);
+    ImportResult ImportPastes(string archivePath, TransferProgressListener? listener);
+
     void Shutdown();
 }
 
@@ -220,6 +228,20 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.SubscribeShortcuts(listener);
     public PasteWriteOutcome? PrepareShortcutPaste(ShortcutPasteKind kind)
         => _inner.PrepareShortcutPaste(kind);
+
+    public StorageStatisticsViewModel GetStorageStatistics(bool taggedOnly)
+        => _inner.GetStorageStatistics(taggedOnly);
+    public ulong ClearUntaggedPastes() => _inner.ClearUntaggedPastes();
+    public string? ValidateLargeFileDestination(string path)
+        => _inner.ValidateLargeFileDestination(path);
+    public string? CheckStorageMigrationPath(string path)
+        => _inner.CheckStorageMigrationPath(path);
+    public void MigrateStorageAndShutdown(string targetPath)
+        => _inner.MigrateStorageAndShutdown(targetPath);
+    public ExportResult ExportPastes(ExportRequest request, TransferProgressListener? listener)
+        => _inner.ExportPastes(request, listener);
+    public ImportResult ImportPastes(string archivePath, TransferProgressListener? listener)
+        => _inner.ImportPastes(archivePath, listener);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();

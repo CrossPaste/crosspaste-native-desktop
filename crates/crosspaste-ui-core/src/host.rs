@@ -67,7 +67,7 @@ pub struct AppHost {
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
-    devices: Arc<DevicesService>,
+    devices: Mutex<Option<Arc<DevicesService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
     /// storage directory migration: transfers hold a read guard so migration waits for any
@@ -221,7 +221,7 @@ impl AppHost {
             notification_center,
             settings,
             shortcuts,
-            devices,
+            devices: Mutex::new(Some(devices)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
             mcp_update_lock: Mutex::new(()),
@@ -408,12 +408,20 @@ impl AppHost {
 
     // MARK: - Devices & Pairing v3
 
-    /// Returns the current revisioned Devices page snapshot.
-    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+    fn devices_service(&self) -> Result<Arc<DevicesService>, UiError> {
         if !self.is_running() {
             return Err(UiError::HostStopped);
         }
-        Ok(self.devices.current_snapshot())
+        self.devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)
+    }
+
+    /// Returns the current revisioned Devices page snapshot.
+    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+        Ok(self.devices_service()?.current_snapshot())
     }
 
     /// Subscribes to live, watch-coalesced Devices page snapshots.
@@ -421,61 +429,37 @@ impl AppHost {
         &self,
         listener: Arc<dyn DevicesListener>,
     ) -> Result<DevicesSubscriptionHandle, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.subscribe(listener))
+        Ok(self.devices_service()?.subscribe(listener))
     }
 
     pub fn refresh_all_devices(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_all_devices();
+        self.devices_service()?.refresh_all_devices();
         Ok(())
     }
 
     pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_device(app_instance_id)
+        self.devices_service()?.refresh_device(app_instance_id)
     }
 
     pub fn refresh_nearby_devices(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_nearby_devices();
+        self.devices_service()?.refresh_nearby_devices();
         Ok(())
     }
 
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pair_nearby_device(app_instance_id)
+        self.devices_service()?.pair_nearby_device(app_instance_id)
     }
 
     pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.block_nearby_device(app_instance_id)
+        self.devices_service()?.block_nearby_device(app_instance_id)
     }
 
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.unblock_device(app_instance_id)
+        self.devices_service()?.unblock_device(app_instance_id)
     }
 
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.add_device_manually(ip, port)
+        self.devices_service()?.add_device_manually(ip, port)
     }
 
     pub fn update_device_note_name(
@@ -483,10 +467,8 @@ impl AppHost {
         app_instance_id: &str,
         note_name: &str,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.update_note_name(app_instance_id, note_name);
+        self.devices_service()?
+            .update_note_name(app_instance_id, note_name);
         Ok(())
     }
 
@@ -495,10 +477,8 @@ impl AppHost {
         app_instance_id: &str,
         allow_send: bool,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.update_allow_send(app_instance_id, allow_send);
+        self.devices_service()?
+            .update_allow_send(app_instance_id, allow_send);
         Ok(())
     }
 
@@ -507,35 +487,24 @@ impl AppHost {
         app_instance_id: &str,
         allow_receive: bool,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices
+        self.devices_service()?
             .update_allow_receive(app_instance_id, allow_receive);
         Ok(())
     }
 
     pub fn remove_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.remove_device(app_instance_id);
+        self.devices_service()?.remove_device(app_instance_id);
         Ok(())
     }
 
     pub fn to_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.to_verify_device(app_instance_id);
+        self.devices_service()?.to_verify_device(app_instance_id);
         Ok(())
     }
 
     pub fn ignore_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.ignore_verify_device(app_instance_id);
+        self.devices_service()?
+            .ignore_verify_device(app_instance_id);
         Ok(())
     }
 
@@ -543,10 +512,9 @@ impl AppHost {
         &self,
         peer_app_instance_id: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_start(peer_app_instance_id))
+        Ok(self
+            .devices_service()?
+            .pairing_v3_start(peer_app_instance_id))
     }
 
     pub fn pairing_v3_submit_pin(
@@ -554,17 +522,13 @@ impl AppHost {
         session_id: &str,
         pin: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_submit_pin(session_id, pin))
+        Ok(self
+            .devices_service()?
+            .pairing_v3_submit_pin(session_id, pin))
     }
 
     pub fn pairing_v3_recover(&self, session_id: &str) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_recover(session_id))
+        Ok(self.devices_service()?.pairing_v3_recover(session_id))
     }
 
     pub fn pairing_v3_restart(
@@ -572,72 +536,45 @@ impl AppHost {
         session_id: &str,
         peer_app_instance_id: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
         Ok(self
-            .devices
+            .devices_service()?
             .pairing_v3_restart(session_id, peer_app_instance_id))
     }
 
     pub fn pairing_v3_cancel(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_cancel(session_id))
+        Ok(self.devices_service()?.pairing_v3_cancel(session_id))
     }
 
     pub fn pairing_v3_reject(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_reject(session_id))
+        Ok(self.devices_service()?.pairing_v3_reject(session_id))
     }
 
     pub fn pairing_v3_dismiss(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_dismiss(session_id))
+        Ok(self.devices_service()?.pairing_v3_dismiss(session_id))
     }
 
     pub fn pairing_v3_open_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_open_acceptance_window();
+        self.devices_service()?.pairing_v3_open_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_v3_renew_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_renew_acceptance_window();
+        self.devices_service()?.pairing_v3_renew_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_v3_close_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_close_acceptance_window();
+        self.devices_service()?.pairing_v3_close_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_qr_start(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_qr_start();
+        self.devices_service()?.pairing_qr_start();
         Ok(())
     }
 
     pub fn pairing_qr_stop(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_qr_stop();
+        self.devices_service()?.pairing_qr_stop();
         Ok(())
     }
 
@@ -1333,6 +1270,10 @@ impl AppHost {
         &self,
         tagged_only: bool,
     ) -> Result<StorageStatisticsViewModel, UiError> {
+        let _storage_guard = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (paste_dao, _) = self.daos()?;
         let filter = if tagged_only { Some(true) } else { None };
         let info = paste_dao.get_paste_resource_info(filter)?;
@@ -1572,7 +1513,14 @@ impl AppHost {
         for handle in handles {
             handle.abort();
         }
-        self.devices.stop();
+        if let Some(devices) = self
+            .devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            devices.stop();
+        }
         self.localization.shutdown();
         if let Some(history) = self
             .history
@@ -2996,5 +2944,151 @@ mod tests {
 
         drop(occupied);
         host.shutdown();
+    }
+
+    #[test]
+    fn concurrent_storage_statistics_and_migration_preserves_uncheckpointed_wal_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("app");
+        let target_dir = dir.path().join("migrated");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let single = {
+            let mut app_lock = AppLock::new(&user_dir);
+            let state = app_lock.acquire_lock();
+            assert!(state.acquired_lock);
+            let data_dir = user_dir.join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let bootstrap = Bootstrap {
+                user_dir: user_dir.clone(),
+                data_dir,
+                app_instance_id: "ui-core-test".into(),
+                secure_key_pair: SecureKeyPair::generate(),
+                config: AppConfig {
+                    port: 0,
+                    enable_discovery: false,
+                    enable_pasteboard_listening: false,
+                    enable_auto_start_up: false,
+                    ..AppConfig::default()
+                },
+            };
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
+        };
+        let host = Arc::new(
+            AppHost::start_with_single_instance(
+                single,
+                ServiceHostOptions {
+                    apply_launch_at_login: false,
+                    pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
+                    allow_storage_migration: true,
+                },
+            )
+            .expect("host with migration enabled should start"),
+        );
+
+        // Disable WAL autocheckpoint and commit a record so committed data stays in `-wal`.
+        let db = {
+            let guard = host.service_host.read().unwrap();
+            let app = guard.as_ref().unwrap().app().unwrap();
+            let db = app.database().clone();
+            db.connection()
+                .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            let text = "wal-only-committed-record";
+            let paste = PasteData {
+                app_instance_id: "ui-core-test".into(),
+                paste_type: PasteType::TEXT.code,
+                create_time: 20_000,
+                paste_appear_item: Some(PasteItem::Text(create::text(
+                    Vec::new(),
+                    text.into(),
+                    None,
+                ))),
+                size: text.len() as i64,
+                hash: "h-wal-only".into(),
+                paste_state: paste_state::LOADED,
+                ..Default::default()
+            };
+            app.paste_dao()
+                .create_paste_data(&paste, Some(paste_state::LOADED))
+                .unwrap();
+            db
+        };
+
+        let origin_wal = user_dir
+            .join("data")
+            .join(format!("{}-wal", crosspaste_storage::DB_NAME));
+        assert!(
+            origin_wal.exists() && std::fs::metadata(&origin_wal).unwrap().len() > 0,
+            "committed record should live in uncheckpointed WAL file"
+        );
+
+        // Hold the SQLite connection mutex so `get_storage_statistics` stays in flight while holding
+        // `storage_lifecycle_lock.read()`.
+        let db_lock = db.connection();
+
+        let stats_host = host.clone();
+        let stats_thread = std::thread::spawn(move || stats_host.get_storage_statistics(false));
+
+        let lock_deadline = Instant::now() + Duration::from_secs(5);
+        while host.storage_lifecycle_lock.try_write().is_ok() {
+            assert!(
+                Instant::now() < lock_deadline,
+                "timed out waiting for in-flight get_storage_statistics to acquire storage_lifecycle_lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let migrate_host = host.clone();
+        let migrate_target = target_dir.to_string_lossy().into_owned();
+        let migrate_thread =
+            std::thread::spawn(move || migrate_host.migrate_storage_and_shutdown(migrate_target));
+
+        // Migration must remain blocked until the in-flight statistics query finishes and releases
+        // its SQLite connection handle.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            host.is_running(),
+            "migration must not shut down SQLite while get_storage_statistics is in flight"
+        );
+
+        // Release both the mutex guard and the test's Arc<Database> before joining so only the
+        // in-flight statistics query and AppHost own handles.
+        drop(db_lock);
+        drop(db);
+
+        let stats = stats_thread
+            .join()
+            .unwrap()
+            .expect("in-flight statistics query should complete cleanly before migration");
+        assert_eq!(stats.paste_count, 1);
+
+        migrate_thread
+            .join()
+            .unwrap()
+            .expect("migration should succeed once in-flight statistics query releases SQLite");
+
+        assert!(
+            !user_dir.join("data").exists(),
+            "origin data directory should be cleanly deleted after SQLite release"
+        );
+
+        let migrated_db = crosspaste_storage::Database::open(
+            &target_dir.join("data").join(crosspaste_storage::DB_NAME),
+        )
+        .unwrap();
+        let count: i64 = migrated_db
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM PasteDataEntity WHERE hash = 'h-wal-only'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "committed WAL record must be preserved in migrated target database"
+        );
     }
 }

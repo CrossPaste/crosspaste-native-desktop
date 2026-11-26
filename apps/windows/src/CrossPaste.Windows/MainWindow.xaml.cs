@@ -38,6 +38,7 @@ public sealed partial class MainWindow : Window
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
     private readonly ShortcutsStore _shortcutsStore;
+    private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
@@ -81,9 +82,12 @@ public sealed partial class MainWindow : Window
         _settingsStore = new SettingsStore(_dispatcher);
         _devicesStore = new DevicesStore(_dispatcher);
         _shortcutsStore = new ShortcutsStore(_dispatcher);
+        _storageStore = new StorageStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
+        _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
+        _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: pasteId => _historyStore.SelectById(pasteId),
@@ -246,8 +250,11 @@ public sealed partial class MainWindow : Window
         _shortcutsStore.EditingModeChanged -= OnShortcutEditingModeChanged;
         _shortcutsStore.CanRegisterGlobalShortcut = null;
         _hotKeyManager.RegistrationStateChanged -= OnHotKeyRegistrationStateChanged;
+        _storageStore.OnRequestRelaunchAfterMigration = null;
+        _storageStore.OnRecoverAfterMigrationFailure = null;
         _hotKeyManager.Dispose();
         _shortcutsStore.Dispose();
+        _storageStore.Dispose();
         _devicesStore.Dispose();
         _notificationStore.Dispose();
         _settingsStore.Dispose();
@@ -470,7 +477,7 @@ public sealed partial class MainWindow : Window
             new(MenuCmdCheckUpdates, _localeStore.T("check_for_updates")),
             new(MenuCmdFaq, _localeStore.T("faq")),
             TrayMenuEntry.Separator,
-            new(MenuCmdQuit, _localeStore.T("quit")),
+            new(MenuCmdQuit, _localeStore.T("quit"), IsEnabled: !_storageStore.IsMigrating),
         };
 
         var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, entries);
@@ -512,20 +519,7 @@ public sealed partial class MainWindow : Window
                 break;
 
             case HostLifecycleState.Running running:
-                ApplySyncStatus(running.SyncStatus);
-                if (_lifecycle.ActiveHost is ICrossPasteHost host)
-                {
-                    _localeStore.Attach(host);
-                    _settingsStore.Attach(host);
-                    _devicesStore.Attach(host);
-                    _shortcutsStore.Attach(host);
-                    _notificationStore.Attach(host);
-                    if (_isPanelVisible)
-                    {
-                        _historyStore.Attach(host);
-                        PositionBottomDockedOnActiveMonitor();
-                    }
-                }
+                AttachStoresToActiveHost(running.SyncStatus);
                 InstallPlatformHooks();
                 ApplyThemeAndLocaleVisuals();
                 break;
@@ -551,6 +545,73 @@ public sealed partial class MainWindow : Window
             case HostLifecycleState.Stopped:
                 break;
         }
+    }
+
+    private void AttachStoresToActiveHost(SyncStatus syncStatus)
+    {
+        ApplySyncStatus(syncStatus);
+        if (_lifecycle.ActiveHost is ICrossPasteHost host)
+        {
+            _localeStore.Attach(host);
+            _settingsStore.Attach(host);
+            _devicesStore.Attach(host);
+            _shortcutsStore.Attach(host);
+            _notificationStore.Attach(host);
+            _storageStore.Attach(host);
+            if (_isPanelVisible)
+            {
+                _historyStore.Attach(host);
+                PositionBottomDockedOnActiveMonitor();
+            }
+        }
+    }
+
+    private void RecoverFromMigrationFailure(string errorMessage)
+    {
+        if (_isPanelVisible)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
+
+        _notificationStore.Detach();
+        _storageStore.Detach();
+        _devicesStore.Detach();
+        _shortcutsStore.Detach();
+        _settingsStore.Detach();
+        _localeStore.Detach();
+        _historyStore.Detach();
+
+        _lifecycle.Restart(state =>
+        {
+            if (state is HostLifecycleState.Running running)
+            {
+                AttachStoresToActiveHost(running.SyncStatus);
+                ApplyThemeAndLocaleVisuals();
+                _storageStore.RefreshStatistics();
+                _notificationStore.PushLocal(
+                    title: errorMessage,
+                    messageType: NotificationMessageType.Error,
+                    durationMs: null);
+            }
+            else
+            {
+                OnLifecycleStateChanged(state);
+            }
+        });
+    }
+
+    private void RelaunchApplicationAfterMigration()
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+        _isQuitting = true;
+
+        CleanupPlatformHooks();
+        ShutdownHostSynchronously();
+        _ = Win32Interop.RelaunchCurrentProcess();
+        Close();
     }
 
     private void ApplySyncStatus(SyncStatus status)
@@ -1859,6 +1920,7 @@ public sealed partial class MainWindow : Window
             settingsStore: _settingsStore,
             devicesStore: _devicesStore,
             shortcutsStore: _shortcutsStore,
+            storageStore: _storageStore,
             notificationStore: _notificationStore,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
@@ -1916,7 +1978,7 @@ public sealed partial class MainWindow : Window
 
     private void QuitApplication()
     {
-        if (_isQuitting)
+        if (_isQuitting || _storageStore.IsMigrating)
         {
             return;
         }
