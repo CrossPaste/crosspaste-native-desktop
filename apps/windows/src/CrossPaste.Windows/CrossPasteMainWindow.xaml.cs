@@ -755,6 +755,9 @@ public sealed partial class CrossPasteMainWindow : Window
 
         double? savedScrollOffset = null;
         string? savedFocusTag = null;
+        string? savedPatternDraft = null;
+        int? savedPatternSelectionStart = null;
+        int? savedPatternSelectionLength = null;
         if (isSameRoute)
         {
             if (FindPrimaryScrollViewer(RouteContentHost.Content) is ScrollViewer existingScroll
@@ -768,6 +771,15 @@ public sealed partial class CrossPasteMainWindow : Window
                 && focused.Tag is string tag)
             {
                 savedFocusTag = tag;
+            }
+
+            if (RouteContentHost.Content is DependencyObject existingRoot
+                && FindControlByTag(existingRoot, SettingsPagesBuilder.SourceExclusionPatternInputTag) is TextBox existingPatternBox
+                && !string.IsNullOrEmpty(existingPatternBox.Text))
+            {
+                savedPatternDraft = existingPatternBox.Text;
+                savedPatternSelectionStart = existingPatternBox.SelectionStart;
+                savedPatternSelectionLength = existingPatternBox.SelectionLength;
             }
         }
 
@@ -803,7 +815,8 @@ public sealed partial class CrossPasteMainWindow : Window
                 OnPreviewSearchWindowHeight: _onPreviewSearchWindowHeight,
                 OnEndSearchWindowHeightPreview: _onEndSearchWindowHeightPreview,
                 OnRebuildCurrentPage: RebuildRouteContent,
-                RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup));
+                RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup),
+                InitialSourceExclusionPatternDraft: savedPatternDraft);
 
             nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
         }
@@ -818,6 +831,8 @@ public sealed partial class CrossPasteMainWindow : Window
         {
             var restoreOffset = savedScrollOffset;
             var restoreTag = savedFocusTag;
+            var restoreSelectionStart = savedPatternSelectionStart;
+            var restoreSelectionLength = savedPatternSelectionLength;
             RoutedEventHandler? onLoaded = null;
             onLoaded = (_, _) =>
             {
@@ -834,6 +849,16 @@ public sealed partial class CrossPasteMainWindow : Window
                         && targetControl.IsEnabled)
                     {
                         _ = targetControl.Focus(FocusState.Programmatic);
+                        if (targetControl is TextBox restoredBox
+                            && string.Equals(restoreTag, SettingsPagesBuilder.SourceExclusionPatternInputTag, StringComparison.Ordinal)
+                            && restoreSelectionStart is int selStart
+                            && restoreSelectionLength is int selLen)
+                        {
+                            var maxLen = restoredBox.Text.Length;
+                            var clampedStart = Math.Clamp(selStart, 0, maxLen);
+                            restoredBox.SelectionStart = clampedStart;
+                            restoredBox.SelectionLength = Math.Clamp(selLen, 0, maxLen - clampedStart);
+                        }
                     }
 
                     if (restoreOffset is double offset

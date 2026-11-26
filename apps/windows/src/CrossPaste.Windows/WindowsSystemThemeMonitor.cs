@@ -17,7 +17,7 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
 
     private readonly IUiDispatcher _dispatcher;
     private readonly UISettings? _uiSettings;
-    private bool _isSystemDark;
+    private readonly SystemThemeTracker _tracker;
     private bool _disposed;
 
     public WindowsSystemThemeMonitor(IUiDispatcher dispatcher)
@@ -33,26 +33,25 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
             _uiSettings = null;
         }
 
-        _isSystemDark = QueryLiveIsSystemDark();
+        _tracker = new SystemThemeTracker(QueryLiveIsSystemDark);
     }
 
-    public event Action<bool>? SystemThemeChanged;
-
-    public bool IsSystemDark => _isSystemDark;
+    public event Action<bool>? SystemThemeChanged
+    {
+        add => _tracker.SystemThemeChanged += value;
+        remove => _tracker.SystemThemeChanged -= value;
+    }
 
     /// <summary>
-    /// Queries the current live Windows system dark-mode setting and updates <see cref="IsSystemDark"/>.
+    /// Queries the current live Windows system dark-mode setting without mutating the
+    /// last-notified state used by <see cref="Refresh"/>.
     /// </summary>
-    public bool QueryIsSystemDark()
-    {
-        var live = QueryLiveIsSystemDark();
-        _isSystemDark = live;
-        return live;
-    }
+    public bool QueryIsSystemDark() => _tracker.QueryIsSystemDark();
 
     /// <summary>
     /// Re-queries the live Windows theme (for example after <c>WM_SETTINGCHANGE</c> /
-    /// <c>ImmersiveColorSet</c>) and raises <see cref="SystemThemeChanged"/> if it changed.
+    /// <c>ImmersiveColorSet</c>) and raises <see cref="SystemThemeChanged"/> if it changed
+    /// since the last published notification.
     /// </summary>
     public void Refresh()
     {
@@ -61,14 +60,7 @@ internal sealed class WindowsSystemThemeMonitor : IDisposable
             return;
         }
 
-        var next = QueryLiveIsSystemDark();
-        if (next == _isSystemDark)
-        {
-            return;
-        }
-
-        _isSystemDark = next;
-        SystemThemeChanged?.Invoke(next);
+        _ = _tracker.Refresh();
     }
 
     public void Dispose()

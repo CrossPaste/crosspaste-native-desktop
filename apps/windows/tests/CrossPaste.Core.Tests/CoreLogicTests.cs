@@ -1962,4 +1962,32 @@ public sealed class CoreLogicTests
         Assert.True(ThemePaletteHelper.Resolve(ThemeMode.Dark, isSystemDark: false).IsDark);
         Assert.False(ThemePaletteHelper.Resolve(ThemeMode.System, isSystemDark: false).IsDark);
     }
+
+    [Fact]
+    public void SystemThemeTracker_SyncQueryBeforeQueuedRefreshDoesNotSwallowNotification()
+    {
+        var liveIsDark = false;
+        var tracker = new SystemThemeTracker(() => liveIsDark);
+        var received = new List<bool>();
+        tracker.SystemThemeChanged += isDark => received.Add(isDark);
+
+        // OS switches Light -> Dark; Search Window synchronously queries before queued Refresh runs.
+        liveIsDark = true;
+        Assert.True(tracker.QueryIsSystemDark());
+        Assert.Empty(received);
+
+        // Queued Refresh must still notify all subscribers (e.g. Management Window).
+        Assert.True(tracker.Refresh());
+        Assert.Equal([true], received);
+
+        // Duplicate Refresh (e.g. both UISettings and WM_SETTINGCHANGE) must not double-fire.
+        Assert.False(tracker.Refresh());
+        Assert.Single(received);
+
+        // Same sequence in reverse: Dark -> Light with synchronous query ahead of Refresh.
+        liveIsDark = false;
+        Assert.False(tracker.QueryIsSystemDark());
+        Assert.True(tracker.Refresh());
+        Assert.Equal([true, false], received);
+    }
 }

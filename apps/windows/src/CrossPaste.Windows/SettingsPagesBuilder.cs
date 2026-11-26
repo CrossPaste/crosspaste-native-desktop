@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation;
 using Windows.System;
 
 namespace CrossPaste.Windows;
@@ -26,7 +27,8 @@ internal sealed record SettingsPageContext(
     Action<double> OnPreviewSearchWindowHeight,
     Action OnEndSearchWindowHeightPreview,
     Action OnRebuildCurrentPage,
-    Action<Action> RegisterCleanup);
+    Action<Action> RegisterCleanup,
+    string? InitialSourceExclusionPatternDraft = null);
 
 /// <summary>
 /// Builds NativeAOT-compatible WinUI 3 views for all Main Window routes, matching Kotlin
@@ -37,6 +39,8 @@ internal sealed record SettingsPageContext(
 /// </summary>
 internal static class SettingsPagesBuilder
 {
+    internal const string SourceExclusionPatternInputTag = "source-exclusion-pattern-input";
+
     private const double SectionCardCornerRadius = 12.0;
     private const double SettingRowMinHeight = 56.0;
     private const double SmallSettingRowMinHeight = 44.0;
@@ -760,8 +764,11 @@ internal static class SettingsPagesBuilder
                 trailing: null),
         };
 
+        var initialPatternDraft = ctx.InitialSourceExclusionPatternDraft ?? string.Empty;
         var patternInput = new TextBox
         {
+            Tag = SourceExclusionPatternInputTag,
+            Text = initialPatternDraft,
             PlaceholderText = ctx.LocaleStore.T("source_exclusion_pattern_hint"),
             FontFamily = fontFamily,
             FontSize = 13,
@@ -781,7 +788,11 @@ internal static class SettingsPagesBuilder
             _ = ctx.SettingsStore.AddSourceExclusionPattern(value);
         }
 
-        addPatternBtn = CreateTonalPillButton(ctx, ctx.LocaleStore.T("add"), enabled: false, onClick: SubmitPattern);
+        addPatternBtn = CreateTonalPillButton(
+            ctx,
+            ctx.LocaleStore.T("add"),
+            enabled: !string.IsNullOrWhiteSpace(initialPatternDraft),
+            onClick: SubmitPattern);
         patternInput.TextChanged += (_, _) =>
         {
             var canSubmit = !string.IsNullOrWhiteSpace(patternInput.Text);
@@ -1025,6 +1036,7 @@ internal static class SettingsPagesBuilder
             });
         }
 
+        var hostElement = xamlRoot.Content as FrameworkElement;
         dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
@@ -1036,7 +1048,25 @@ internal static class SettingsPagesBuilder
             RequestedTheme = ctx.Palette.IsDark ? ElementTheme.Dark : ElementTheme.Light,
         };
 
-        var result = await dialog.ShowAsync();
+        TypedEventHandler<FrameworkElement, object>? onActualThemeChanged = null;
+        if (hostElement is not null)
+        {
+            onActualThemeChanged = (sender, _) => dialog.RequestedTheme = sender.ActualTheme;
+            hostElement.ActualThemeChanged += onActualThemeChanged;
+        }
+
+        ContentDialogResult result;
+        try
+        {
+            result = await dialog.ShowAsync();
+        }
+        finally
+        {
+            if (hostElement is not null && onActualThemeChanged is not null)
+            {
+                hostElement.ActualThemeChanged -= onActualThemeChanged;
+            }
+        }
         if (result == ContentDialogResult.Primary)
         {
             var picked = Win32Interop.PickExecutableFile(ctx.OwnerHwnd);
