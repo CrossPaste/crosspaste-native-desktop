@@ -88,6 +88,7 @@ ocr_language_correction_desc = غلط‌های املایی را خودکار ا
 ocr_language_custom = سفارشی
 ocr_language_custom_desc = زبان‌های انتخاب‌شده را به ترتیب اولویت تشخیص می‌دهد. در صورت خالی بودن از تشخیص خودکار استفاده می‌شود.
 ocr_macos_system_desc = زبان‌ها و گزینه‌های OCR سیستم
+ocr_multiscript_auto_fallback_notice = زبان‌های انتخاب‌شده از خط‌های متفاوتی استفاده می‌کنند؛ برای جلوگیری از جا افتادن متن، تشخیص خودکار زبان به‌کار می‌رود.
 ocr_preferred_languages = زبان‌های اولویت‌دار
 ocr_recognition_language = زبان تشخیص
 ocr_settings = OCR

@@ -107,40 +107,74 @@ final class NotificationChangelogExtensionTests: XCTestCase {
 
     func testImageOCRServiceDefaultsToSystemAutomaticLanguageDetection() {
         let request = ImageOCRService.makeRecognitionRequest(
-            ocrLanguageConfig: "",
-            usesLanguageCorrection: true
+            config: MacOSOCRConfig(mode: .auto, preferredLanguages: [], usesLanguageCorrection: true)
         )
         XCTAssertEqual(request.recognitionLevel, .accurate)
         XCTAssertTrue(request.usesLanguageCorrection)
         XCTAssertTrue(request.automaticallyDetectsLanguage)
     }
 
-    func testImageOCRServiceAppliesPreferredVisionLanguagesAndCorrectionOption() {
-        let supported = ["en-US", "zh-Hans", "ja-JP", "vi-VT"]
-        let custom = ImageOCRService.makeRecognitionRequest(
-            ocrLanguageConfig: "ja-JP+en-US",
-            usesLanguageCorrection: false,
-            supportedLanguages: supported
-        )
-        XCTAssertFalse(custom.automaticallyDetectsLanguage)
-        XCTAssertEqual(custom.recognitionLanguages, ["ja-JP", "en-US"])
-        XCTAssertFalse(custom.usesLanguageCorrection)
+    func testVisionOCRLanguageStrategyPreventsDroppingNonLatinAndMultiScriptLanguages() {
+        let supported = ["en-US", "de-DE", "zh-Hans", "ja-JP", "ko-KR", "ru-RU", "vi-VT"]
 
-        // Legacy migrated Tesseract codes normalize seamlessly to Vision BCP-47 codes,
-        // while unsupported tokens are dropped cleanly (falling back to auto-detect if empty).
+        // English ahead of Simplified Chinese must reorder Chinese first so Vision does not drop CJK.
         XCTAssertEqual(
-            VisionOCRLanguageCatalog.resolvePreferredLanguages(
-                from: "chi_sim + eng + jpn + chi_sim",
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["en-US", "zh-Hans"],
                 supportedLanguages: supported
             ),
-            ["zh-Hans", "en-US", "ja-JP"]
+            .preferred(["zh-Hans", "en-US"])
         )
-        let unsupportedOnly = ImageOCRService.makeRecognitionRequest(
-            ocrLanguageConfig: "fas",
-            usesLanguageCorrection: true,
+
+        // Relative order inside the CJK group is preserved while moving CJK ahead of English.
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["en-US", "ja-JP", "zh-Hans"],
+                supportedLanguages: supported
+            ),
+            .preferred(["ja-JP", "zh-Hans", "en-US"])
+        )
+
+        // Pure Latin/Cyrillic lists preserve exact user order.
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["de-DE", "en-US"],
+                supportedLanguages: supported
+            ),
+            .preferred(["de-DE", "en-US"])
+        )
+
+        // Incompatible script families fall back to automatic detection instead of silently dropping text.
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["zh-Hans", "ko-KR"],
+                supportedLanguages: supported
+            ),
+            .automaticMultiScriptFallback(["zh-Hans", "ko-KR"])
+        )
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["zh-Hans", "de-DE"],
+                supportedLanguages: supported
+            ),
+            .automaticMultiScriptFallback(["zh-Hans", "de-DE"])
+        )
+
+        let multiScriptReq = ImageOCRService.makeRecognitionRequest(
+            config: MacOSOCRConfig(
+                mode: .custom,
+                preferredLanguages: ["zh-Hans", "ko-KR"],
+                usesLanguageCorrection: false
+            ),
             supportedLanguages: supported
         )
-        XCTAssertTrue(unsupportedOnly.automaticallyDetectsLanguage)
+        XCTAssertTrue(multiScriptReq.automaticallyDetectsLanguage)
+        XCTAssertFalse(multiScriptReq.usesLanguageCorrection)
 
         // Apple Vision's non-standard "vi-VT" code resolves to a human-readable language name.
         let viName = VisionOCRLanguageCatalog.displayName(for: "vi-VT", localeCode: "en")
@@ -152,16 +186,133 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertTrue(systemLanguages.contains("zh-Hans"))
     }
 
-    func testMacOSOCRPreferencesRoundTripLanguageCorrectionSetting() {
+    func testMacOSOCRPreferencesIsolatesFromLegacyKotlinConfigAndMigratesReadOnly() {
         let suiteName = "CrossPasteTests.OCRPreferences.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        let supported = ["en-US", "zh-Hans", "ja-JP"]
 
-        XCTAssertTrue(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
+        // Unconfigured defaults migrate legacy Kotlin Tesseract string read-only without mutating it.
+        XCTAssertFalse(MacOSOCRPreferences.hasExplicitLanguagePreference(in: defaults))
+        let migrated = MacOSOCRPreferences.load(
+            legacyOcrLanguage: "eng + chi_sim + fas",
+            in: defaults,
+            supportedLanguages: supported
+        )
+        XCTAssertEqual(migrated.mode, .custom)
+        XCTAssertEqual(migrated.preferredLanguages, ["en-US", "zh-Hans"])
+        XCTAssertTrue(migrated.usesLanguageCorrection)
+
+        // Saving macOS Vision languages takes precedence over legacy config on future loads.
+        MacOSOCRPreferences.savePreferredLanguages(
+            ["ja-JP", "en-US"],
+            in: defaults,
+            supportedLanguages: supported
+        )
+        XCTAssertTrue(MacOSOCRPreferences.hasExplicitLanguagePreference(in: defaults))
+        let afterCustom = MacOSOCRPreferences.load(
+            legacyOcrLanguage: "eng+chi_sim",
+            in: defaults,
+            supportedLanguages: supported
+        )
+        XCTAssertEqual(afterCustom.mode, .custom)
+        XCTAssertEqual(afterCustom.preferredLanguages, ["ja-JP", "en-US"])
+
+        // Switching to auto mode persists auto while preserving preferred languages list.
+        MacOSOCRPreferences.saveMode(
+            .auto,
+            preservingLanguages: afterCustom.preferredLanguages,
+            in: defaults,
+            supportedLanguages: supported
+        )
+        let afterAuto = MacOSOCRPreferences.load(
+            legacyOcrLanguage: "eng+chi_sim",
+            in: defaults,
+            supportedLanguages: supported
+        )
+        XCTAssertEqual(afterAuto.mode, .auto)
+        XCTAssertEqual(afterAuto.preferredLanguages, ["ja-JP", "en-US"])
+
+        // Language correction toggle round-trips cleanly.
         MacOSOCRPreferences.setUsesLanguageCorrection(false, in: defaults)
         XCTAssertFalse(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
         MacOSOCRPreferences.setUsesLanguageCorrection(true, in: defaults)
         XCTAssertTrue(MacOSOCRPreferences.usesLanguageCorrection(in: defaults))
+    }
+
+    @MainActor
+    func testImageOCRServiceRecognizesMixedChineseEnglishWhenEnglishIsListedFirst() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-ocr-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let imageURL = tempDir.appendingPathComponent("mixed.png")
+        try Self.writeTestTextImage(
+            "Hello World\n你好世界",
+            size: NSSize(width: 600, height: 180),
+            to: imageURL
+        )
+
+        let suiteName = "CrossPasteTests.OCRMixed.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Migrated Kotlin "eng+chi_sim" puts English before Chinese; Vision must still extract both lines.
+        let legacyText: String = try await withCheckedThrowingContinuation { continuation in
+            ImageOCRService.recognizeText(
+                atPath: imageURL.path,
+                legacyOcrLanguage: "eng+chi_sim",
+                defaults: defaults
+            ) { result in
+                continuation.resume(with: result)
+            }
+        }
+        XCTAssertTrue(legacyText.contains("Hello"), "Expected English line, got: \(legacyText)")
+        XCTAssertTrue(legacyText.contains("你好世界"), "Expected Chinese line, got: \(legacyText)")
+
+        // Multi-script custom selection (Chinese + Korean) falls back to auto-detect without losing either script.
+        let koreanChineseURL = tempDir.appendingPathComponent("zh-ko.png")
+        try Self.writeTestTextImage(
+            "안녕하세요\n你好世界",
+            size: NSSize(width: 600, height: 180),
+            to: koreanChineseURL
+        )
+        let multiText: String = try await withCheckedThrowingContinuation { continuation in
+            ImageOCRService.recognizeText(
+                atPath: koreanChineseURL.path,
+                config: MacOSOCRConfig(
+                    mode: .custom,
+                    preferredLanguages: ["zh-Hans", "ko-KR"],
+                    usesLanguageCorrection: true
+                )
+            ) { result in
+                continuation.resume(with: result)
+            }
+        }
+        XCTAssertTrue(multiText.contains("안녕하세요"), "Expected Korean line preserved, got: \(multiText)")
+        XCTAssertTrue(multiText.contains("你好世界"), "Expected Chinese line preserved, got: \(multiText)")
+    }
+
+    private static func writeTestTextImage(_ text: String, size: NSSize, to url: URL) throws {
+        let image = NSImage(size: size)
+        image.lockFocus()
+        NSColor.white.setFill()
+        NSRect(origin: .zero, size: size).fill()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 32, weight: .medium),
+            .foregroundColor: NSColor.black,
+        ]
+        (text as NSString).draw(at: NSPoint(x: 24, y: 40), withAttributes: attrs)
+        image.unlockFocus()
+
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:])
+        else {
+            throw NSError(domain: "CrossPasteTests", code: 1)
+        }
+        try png.write(to: url)
     }
 
     // MARK: - NotificationStore Saved Notifications State

@@ -88,6 +88,7 @@ ocr_language_correction_desc = 自动修正拼写错误；识别代码片段或�
 ocr_language_custom = 指定语言
 ocr_language_custom_desc = 按顺序优先识别选定语言，适合混排或短文本场景；未选择语言时将自动检测。
 ocr_macos_system_desc = 系统 OCR 识别语言与选项
+ocr_multiscript_auto_fallback_notice = 已选语言跨越多种文字体系，系统将自动启用多语言检测以避免漏识别。
 ocr_preferred_languages = 优先识别语言
 ocr_recognition_language = 识别语言
 ocr_settings = OCR

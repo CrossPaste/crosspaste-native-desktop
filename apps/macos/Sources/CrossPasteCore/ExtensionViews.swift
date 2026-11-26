@@ -312,17 +312,13 @@ private struct ProxySectionCard: View {
 
 // MARK: - Native macOS Vision OCR Settings
 
-private enum OCRLanguageSelectionMode: Hashable {
-    case auto
-    case custom
-}
-
 public struct OCRSettingsView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var selectionMode: OCRLanguageSelectionMode = .auto
+    @State private var selectionMode: MacOSOCRLanguageMode = .auto
+    @State private var selectedLanguages: [String] = []
     @State private var usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection()
 
     public init(localeStore: LocaleStore, settingsStore: SettingsStore) {
@@ -334,11 +330,19 @@ public struct OCRSettingsView: View {
         VisionOCRLanguageCatalog.systemSupportedLanguages()
     }
 
-    private var selectedLanguages: [String] {
-        VisionOCRLanguageCatalog.resolvePreferredLanguages(
-            from: settingsStore.snapshot.ocrLanguage,
+    private var requestStrategy: VisionOCRRequestStrategy {
+        VisionOCRLanguageCatalog.resolveRequestStrategy(
+            mode: selectionMode,
+            preferredLanguages: selectedLanguages,
             supportedLanguages: supportedLanguages
         )
+    }
+
+    private var usesMultiScriptAutoFallback: Bool {
+        if case .automaticMultiScriptFallback = requestStrategy {
+            return true
+        }
+        return false
     }
 
     private var availableLanguages: [String] {
@@ -363,7 +367,7 @@ public struct OCRSettingsView: View {
 
                 SettingSectionCard {
                     VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
-                        CrossPasteAnimatedSegmentedControl<OCRLanguageSelectionMode>(
+                        CrossPasteAnimatedSegmentedControl<MacOSOCRLanguageMode>(
                             items: [.auto, .custom],
                             selectedItem: selectionMode,
                             label: { mode in
@@ -376,9 +380,11 @@ public struct OCRSettingsView: View {
                             }
                         ) { next in
                             selectionMode = next
-                            if next == .auto, !settingsStore.snapshot.ocrLanguage.isEmpty {
-                                settingsStore.update(SettingsPatch(ocrLanguage: ""))
-                            }
+                            MacOSOCRPreferences.saveMode(
+                                next,
+                                preservingLanguages: selectedLanguages,
+                                supportedLanguages: supportedLanguages
+                            )
                         }
 
                         Text(
@@ -405,6 +411,23 @@ public struct OCRSettingsView: View {
                         usesLanguageCorrection = enabled
                         MacOSOCRPreferences.setUsesLanguageCorrection(enabled)
                     }
+                }
+
+                if usesMultiScriptAutoFallback {
+                    HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
+                        CrossPasteIconView(.infoFilled, size: 16)
+                            .foregroundStyle(theme.infoColor)
+                            .padding(.top, 1)
+                        Text(localeStore.t("ocr_multiscript_auto_fallback_notice"))
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(CrossPasteUISize.small2X)
+                    .background(theme.infoContainer)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .padding(.top, CrossPasteUISize.tiny3X)
                 }
 
                 if selectionMode == .custom {
@@ -449,14 +472,25 @@ public struct OCRSettingsView: View {
             .padding(.bottom, CrossPasteUISize.medium)
         }
         .onAppear {
-            usesLanguageCorrection = MacOSOCRPreferences.usesLanguageCorrection()
-            selectionMode = selectedLanguages.isEmpty ? .auto : .custom
+            loadFromPreferences()
         }
         .onChange(of: settingsStore.snapshot.ocrLanguage) { _, _ in
-            if !selectedLanguages.isEmpty, selectionMode != .custom {
-                selectionMode = .custom
+            // Only refresh from legacy Kotlin ocrLanguage if the user hasn't explicitly configured
+            // macOS Vision OCR preferences yet.
+            if !MacOSOCRPreferences.hasExplicitLanguagePreference() {
+                loadFromPreferences()
             }
         }
+    }
+
+    private func loadFromPreferences() {
+        let config = MacOSOCRPreferences.load(
+            legacyOcrLanguage: settingsStore.snapshot.ocrLanguage,
+            supportedLanguages: supportedLanguages
+        )
+        selectionMode = config.mode
+        selectedLanguages = config.preferredLanguages
+        usesLanguageCorrection = config.usesLanguageCorrection
     }
 
     private func selectedLanguageRow(index: Int, code: String, total: Int) -> some View {
@@ -577,23 +611,33 @@ public struct OCRSettingsView: View {
     }
 
     private func addLanguage(_ code: String) {
-        var next = selectedLanguages
-        guard !next.contains(code) else { return }
-        next.append(code)
-        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
+        guard !selectedLanguages.contains(code) else { return }
+        selectedLanguages.append(code)
+        MacOSOCRPreferences.savePreferredLanguages(
+            selectedLanguages,
+            supportedLanguages: supportedLanguages
+        )
     }
 
     private func removeLanguage(_ code: String) {
-        let next = selectedLanguages.filter { $0 != code }
-        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
+        selectedLanguages.removeAll { $0 == code }
+        MacOSOCRPreferences.savePreferredLanguages(
+            selectedLanguages,
+            supportedLanguages: supportedLanguages
+        )
     }
 
     private func moveLanguage(from: Int, to: Int) {
-        var next = selectedLanguages
-        guard from >= 0, from < next.count, to >= 0, to < next.count, from != to else { return }
-        let moved = next.remove(at: from)
-        next.insert(moved, at: to)
-        settingsStore.update(SettingsPatch(ocrLanguage: VisionOCRLanguageCatalog.serialize(next)))
+        guard from >= 0, from < selectedLanguages.count,
+              to >= 0, to < selectedLanguages.count,
+              from != to
+        else { return }
+        let moved = selectedLanguages.remove(at: from)
+        selectedLanguages.insert(moved, at: to)
+        MacOSOCRPreferences.savePreferredLanguages(
+            selectedLanguages,
+            supportedLanguages: supportedLanguages
+        )
     }
 }
 

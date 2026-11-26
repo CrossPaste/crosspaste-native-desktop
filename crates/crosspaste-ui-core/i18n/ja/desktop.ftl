@@ -88,6 +88,7 @@ ocr_language_correction_desc = スペルを自動補正します。コードや�
 ocr_language_custom = 言語を指定
 ocr_language_custom_desc = 選択した言語を優先順に認識します。未選択の場合は自動検出を使用します。
 ocr_macos_system_desc = システム OCR の認識言語とオプション
+ocr_multiscript_auto_fallback_notice = 選択された言語は複数の文字体系にまたがるため、認識漏れを防ぐ目的で自動言語検出を使用します。
 ocr_preferred_languages = 優先言語
 ocr_recognition_language = 認識言語
 ocr_settings = OCR

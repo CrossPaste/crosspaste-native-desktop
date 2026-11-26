@@ -88,6 +88,7 @@ ocr_language_correction_desc = Automatically corrects spelling. Turn off for cod
 ocr_language_custom = Custom
 ocr_language_custom_desc = Recognizes selected languages in priority order for mixed-script or short text. Uses auto-detect when empty.
 ocr_macos_system_desc = System OCR language and recognition options
+ocr_multiscript_auto_fallback_notice = Selected languages use different scripts, so macOS will use automatic language detection to avoid missing text.
 ocr_preferred_languages = Preferred languages
 ocr_recognition_language = Recognition language
 ocr_settings = OCR

@@ -189,8 +189,61 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 
 // MARK: - Image OCR Service (macOS Vision framework)
 
-/// macOS-local Apple Vision OCR preferences (platform-specific; not coupled to Tesseract).
+/// Language selection mode for macOS system Apple Vision OCR.
+public enum MacOSOCRLanguageMode: String, Hashable, Sendable {
+    case auto
+    case custom
+}
+
+/// Complete macOS-local Apple Vision OCR configuration.
+public struct MacOSOCRConfig: Equatable, Sendable {
+    public var mode: MacOSOCRLanguageMode
+    public var preferredLanguages: [String]
+    public var usesLanguageCorrection: Bool
+
+    public init(
+        mode: MacOSOCRLanguageMode = .auto,
+        preferredLanguages: [String] = [],
+        usesLanguageCorrection: Bool = true
+    ) {
+        self.mode = mode
+        self.preferredLanguages = preferredLanguages
+        self.usesLanguageCorrection = usesLanguageCorrection
+    }
+}
+
+/// Script compatibility buckets matching Apple Vision `VNRecognizeTextRequest` Revision 3 recognizers.
+public enum VisionOCRScriptFamily: Hashable, Sendable {
+    case english
+    case latinCyrillic
+    case chineseJapanese
+    case korean
+    case arabic
+    case thai
+    case devanagari
+    case other(String)
+}
+
+/// Resolved execution strategy for a macOS Apple Vision text recognition request.
+public enum VisionOCRRequestStrategy: Equatable, Sendable {
+    /// Automatic language detection (user chose Auto-detect or left Custom empty).
+    case automatic
+    /// Explicit recognition languages (`automaticallyDetectsLanguage = false`).
+    /// For a single non-Latin script paired with English, non-Latin languages are placed first so
+    /// Vision selects the script-capable recognizer (which also recognizes English).
+    case preferred([String])
+    /// Selected languages span incompatible Vision script families (e.g. Chinese + Korean, or
+    /// Chinese + German); falls back to automatic detection so no selected language is dropped.
+    case automaticMultiScriptFallback([String])
+}
+
+/// macOS-local Apple Vision OCR preferences stored in `UserDefaults`.
+/// Keeps macOS Vision configuration isolated from the cross-platform `appConfig.json` `ocrLanguage`
+/// field (which Kotlin Desktop uses for Tesseract `.traineddata` filenames), while transparently
+/// reading any legacy Kotlin `ocrLanguage` value until the user edits OCR preferences on macOS.
 public enum MacOSOCRPreferences {
+    public static let languageModeKey = "crosspaste.macos.ocr.languageMode"
+    public static let preferredLanguagesKey = "crosspaste.macos.ocr.preferredLanguages"
     public static let usesLanguageCorrectionKey = "crosspaste.macos.ocr.usesLanguageCorrection"
 
     public static func usesLanguageCorrection(in defaults: UserDefaults = .standard) -> Bool {
@@ -202,6 +255,71 @@ public enum MacOSOCRPreferences {
 
     public static func setUsesLanguageCorrection(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: usesLanguageCorrectionKey)
+    }
+
+    public static func hasExplicitLanguagePreference(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.string(forKey: languageModeKey) != nil
+    }
+
+    /// Loads effective macOS Vision OCR configuration from `UserDefaults`, falling back to a
+    /// read-only one-way migration of `legacyOcrLanguage` when no macOS preference has been saved.
+    public static func load(
+        legacyOcrLanguage: String = "",
+        in defaults: UserDefaults = .standard,
+        supportedLanguages: [String]? = nil
+    ) -> MacOSOCRConfig {
+        let correction = usesLanguageCorrection(in: defaults)
+        if let rawMode = defaults.string(forKey: languageModeKey),
+           let mode = MacOSOCRLanguageMode(rawValue: rawMode)
+        {
+            let stored = defaults.stringArray(forKey: preferredLanguagesKey) ?? []
+            let normalized = VisionOCRLanguageCatalog.normalizeLanguages(
+                stored,
+                supportedLanguages: supportedLanguages
+            )
+            return MacOSOCRConfig(
+                mode: mode,
+                preferredLanguages: normalized,
+                usesLanguageCorrection: correction
+            )
+        }
+
+        let migrated = VisionOCRLanguageCatalog.resolvePreferredLanguages(
+            from: legacyOcrLanguage,
+            supportedLanguages: supportedLanguages
+        )
+        return MacOSOCRConfig(
+            mode: migrated.isEmpty ? .auto : .custom,
+            preferredLanguages: migrated,
+            usesLanguageCorrection: correction
+        )
+    }
+
+    public static func saveMode(
+        _ mode: MacOSOCRLanguageMode,
+        preservingLanguages languages: [String],
+        in defaults: UserDefaults = .standard,
+        supportedLanguages: [String]? = nil
+    ) {
+        let normalized = VisionOCRLanguageCatalog.normalizeLanguages(
+            languages,
+            supportedLanguages: supportedLanguages
+        )
+        defaults.set(mode.rawValue, forKey: languageModeKey)
+        defaults.set(normalized, forKey: preferredLanguagesKey)
+    }
+
+    public static func savePreferredLanguages(
+        _ languages: [String],
+        in defaults: UserDefaults = .standard,
+        supportedLanguages: [String]? = nil
+    ) {
+        saveMode(
+            .custom,
+            preservingLanguages: languages,
+            in: defaults,
+            supportedLanguages: supportedLanguages
+        )
     }
 }
 
@@ -221,6 +339,11 @@ public enum VisionOCRLanguageCatalog {
         "chi_tra": "zh-Hant",
     ]
 
+    private static let latinCyrillicPrimaryCodes: Set<String> = [
+        "fr", "it", "de", "es", "pt", "ru", "uk", "vi", "tr", "id",
+        "cs", "da", "nl", "no", "nn", "nb", "ms", "pl", "ro", "sv", "fi",
+    ]
+
     private static let cachedSystemLanguages: [String] = {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
@@ -232,11 +355,35 @@ public enum VisionOCRLanguageCatalog {
         cachedSystemLanguages
     }
 
-    /// Resolves `+`-delimited `ocrLanguage` config into ordered, deduplicated Apple Vision
-    /// BCP-47 codes supported by the current macOS system. Returns `[]` when empty or when
-    /// no supported preferred languages are present (callers fall back to automatic detection).
-    public static func resolvePreferredLanguages(
-        from raw: String,
+    /// Classifies an Apple Vision BCP-47 code into its script recognizer compatibility bucket.
+    public static func scriptFamily(for languageCode: String) -> VisionOCRScriptFamily {
+        let primary = String(languageCode.split(whereSeparator: { $0 == "-" || $0 == "_" }).first ?? "")
+            .lowercased()
+        switch primary {
+        case "en":
+            return .english
+        case "zh", "yue", "ja":
+            return .chineseJapanese
+        case "ko":
+            return .korean
+        case "ar", "ars":
+            return .arabic
+        case "th":
+            return .thai
+        case "hi", "mr":
+            return .devanagari
+        default:
+            if latinCyrillicPrimaryCodes.contains(primary) {
+                return .latinCyrillic
+            }
+            return .other(primary)
+        }
+    }
+
+    /// Normalizes a list of language tokens (BCP-47 or legacy Tesseract codes) against system-supported
+    /// Apple Vision languages, preserving order and deduplicating.
+    public static func normalizeLanguages(
+        _ tokens: [String],
         supportedLanguages: [String]? = nil
     ) -> [String] {
         let supported = supportedLanguages ?? cachedSystemLanguages
@@ -247,7 +394,7 @@ public enum VisionOCRLanguageCatalog {
 
         var seen = Set<String>()
         var result: [String] = []
-        for token in raw.split(separator: "+") {
+        for token in tokens {
             let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
             let mapped = legacyCodeMap[trimmed.lowercased()] ?? trimmed
@@ -260,17 +407,69 @@ public enum VisionOCRLanguageCatalog {
         return result
     }
 
-    /// Serializes ordered BCP-47 codes into CrossPaste's `+`-delimited `ocrLanguage` string.
-    public static func serialize(_ codes: [String]) -> String {
-        var seen = Set<String>()
-        var ordered: [String] = []
-        for code in codes {
-            let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
-                ordered.append(trimmed)
+    /// Resolves `+`-delimited `ocrLanguage` config into ordered, deduplicated Apple Vision
+    /// BCP-47 codes supported by the current macOS system. Returns `[]` when empty or when
+    /// no supported preferred languages are present.
+    public static func resolvePreferredLanguages(
+        from raw: String,
+        supportedLanguages: [String]? = nil
+    ) -> [String] {
+        let tokens = raw.split(separator: "+").map(String.init)
+        return normalizeLanguages(tokens, supportedLanguages: supportedLanguages)
+    }
+
+    /// Computes the safe Apple Vision request strategy for the selected mode and preferred languages.
+    ///
+    /// Apple Vision locks `.accurate` recognition to the script family of `recognitionLanguages[0]`
+    /// whenever `automaticallyDetectsLanguage == false`. Putting English ahead of a non-Latin language
+    /// (e.g. `["en-US", "zh-Hans"]`) causes Vision to drop non-Latin text silently, while combining
+    /// incompatible script families (e.g. Chinese + Korean, or Chinese + German) cannot be covered
+    /// simultaneously without automatic detection.
+    public static func resolveRequestStrategy(
+        mode: MacOSOCRLanguageMode,
+        preferredLanguages: [String],
+        supportedLanguages: [String]? = nil
+    ) -> VisionOCRRequestStrategy {
+        guard mode == .custom else { return .automatic }
+        let normalized = normalizeLanguages(
+            preferredLanguages,
+            supportedLanguages: supportedLanguages
+        )
+        guard !normalized.isEmpty else { return .automatic }
+
+        var english: [String] = []
+        var latinCyrillic: [String] = []
+        var nonLatin: [String] = []
+        var nonLatinFamilies = Set<VisionOCRScriptFamily>()
+
+        for code in normalized {
+            let family = scriptFamily(for: code)
+            switch family {
+            case .english:
+                english.append(code)
+            case .latinCyrillic:
+                latinCyrillic.append(code)
+            default:
+                nonLatin.append(code)
+                nonLatinFamilies.insert(family)
             }
         }
-        return ordered.joined(separator: "+")
+
+        if nonLatin.isEmpty {
+            // Pure English / Latin / Cyrillic list: Vision handles them together in exact priority order.
+            return .preferred(normalized)
+        }
+
+        if latinCyrillic.isEmpty && nonLatinFamilies.count == 1 {
+            // Single non-Latin script family (optionally paired with English): place the non-Latin
+            // languages ahead of English so Vision activates the script-capable recognizer (which
+            // natively includes English) while preserving relative priority within each group.
+            return .preferred(nonLatin + english)
+        }
+
+        // Multiple incompatible script families (e.g. Chinese + Korean, or Chinese + German):
+        // fall back to system automatic language detection so none of the selected languages are lost.
+        return .automaticMultiScriptFallback(normalized)
     }
 
     /// Returns a human-readable localized name for an Apple Vision language code.
@@ -295,33 +494,46 @@ public enum VisionOCRLanguageCatalog {
 }
 
 public enum ImageOCRService {
-    /// Creates the system Apple Vision text recognition request.
-    /// Uses automatic language detection by default; applies ordered preferred languages when configured.
+    /// Creates the system Apple Vision text recognition request for `config`.
     public static func makeRecognitionRequest(
-        ocrLanguageConfig: String = "",
-        usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection(),
+        config: MacOSOCRConfig,
         supportedLanguages: [String]? = nil
     ) -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = usesLanguageCorrection
-        let preferred = VisionOCRLanguageCatalog.resolvePreferredLanguages(
-            from: ocrLanguageConfig,
+        request.usesLanguageCorrection = config.usesLanguageCorrection
+        let strategy = VisionOCRLanguageCatalog.resolveRequestStrategy(
+            mode: config.mode,
+            preferredLanguages: config.preferredLanguages,
             supportedLanguages: supportedLanguages
         )
-        if preferred.isEmpty {
+        switch strategy {
+        case .automatic, .automaticMultiScriptFallback:
             request.automaticallyDetectsLanguage = true
-        } else {
+        case let .preferred(languages):
             request.automaticallyDetectsLanguage = false
-            request.recognitionLanguages = preferred
+            request.recognitionLanguages = languages
         }
         return request
     }
 
+    /// Convenience overload reading macOS preferences (with read-only legacy Kotlin migration).
+    public static func makeRecognitionRequest(
+        legacyOcrLanguage: String = "",
+        defaults: UserDefaults = .standard,
+        supportedLanguages: [String]? = nil
+    ) -> VNRecognizeTextRequest {
+        let config = MacOSOCRPreferences.load(
+            legacyOcrLanguage: legacyOcrLanguage,
+            in: defaults,
+            supportedLanguages: supportedLanguages
+        )
+        return makeRecognitionRequest(config: config, supportedLanguages: supportedLanguages)
+    }
+
     public static func recognizeText(
         atPath path: String,
-        ocrLanguageConfig: String = "",
-        usesLanguageCorrection: Bool = MacOSOCRPreferences.usesLanguageCorrection(),
+        config: MacOSOCRConfig,
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -339,10 +551,7 @@ public enum ImageOCRService {
                 return
             }
 
-            let request = makeRecognitionRequest(
-                ocrLanguageConfig: ocrLanguageConfig,
-                usesLanguageCorrection: usesLanguageCorrection
-            )
+            let request = makeRecognitionRequest(config: config)
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
                 try handler.perform([request])
@@ -357,6 +566,19 @@ public enum ImageOCRService {
                 }
             }
         }
+    }
+
+    public static func recognizeText(
+        atPath path: String,
+        legacyOcrLanguage: String = "",
+        defaults: UserDefaults = .standard,
+        completion: @escaping @MainActor (Result<String, Error>) -> Void
+    ) {
+        let config = MacOSOCRPreferences.load(
+            legacyOcrLanguage: legacyOcrLanguage,
+            in: defaults
+        )
+        recognizeText(atPath: path, config: config, completion: completion)
     }
 }
 

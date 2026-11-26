@@ -88,6 +88,7 @@ ocr_language_correction_desc = Korrigiert Rechtschreibfehler automatisch. Für C
 ocr_language_custom = Benutzerdefiniert
 ocr_language_custom_desc = Erkennt ausgewählte Sprachen in Prioritätsreihenfolge. Ohne Auswahl wird automatisch erkannt.
 ocr_macos_system_desc = Sprache und Optionen für die System-OCR
+ocr_multiscript_auto_fallback_notice = Die gewählten Sprachen verwenden verschiedene Schriftsysteme; macOS nutzt daher die automatische Spracherkennung, damit kein Text verloren geht.
 ocr_preferred_languages = Bevorzugte Sprachen
 ocr_recognition_language = Erkennungssprache
 ocr_settings = OCR

@@ -88,6 +88,7 @@ ocr_language_correction_desc = 맞춤법을 자동으로 교정합니다. 코드
 ocr_language_custom = 직접 지정
 ocr_language_custom_desc = 선택한 언어를 우선순위에 따라 인식합니다. 비어 있으면 자동 감지를 사용합니다.
 ocr_macos_system_desc = 시스템 OCR 인식 언어 및 옵션
+ocr_multiscript_auto_fallback_notice = 선택한 언어가 서로 다른 문자 체계를 사용하므로 누락을 방지하기 위해 자동 언어 감지를 사용합니다.
 ocr_preferred_languages = 우선 인식 언어
 ocr_recognition_language = 인식 언어
 ocr_settings = OCR

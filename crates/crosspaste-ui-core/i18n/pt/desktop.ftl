@@ -88,6 +88,7 @@ ocr_language_correction_desc = Corrige a ortografia automaticamente. Desative pa
 ocr_language_custom = Personalizado
 ocr_language_custom_desc = Reconhece os idiomas selecionados por ordem de prioridade. Usa detecção automática quando vazio.
 ocr_macos_system_desc = Idiomas e opções de OCR do sistema
+ocr_multiscript_auto_fallback_notice = Os idiomas selecionados usam sistemas de escrita diferentes; o macOS usará a detecção automática para evitar perda de texto.
 ocr_preferred_languages = Idiomas preferidos
 ocr_recognition_language = Idioma de reconhecimento
 ocr_settings = OCR
