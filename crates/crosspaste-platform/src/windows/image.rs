@@ -11,9 +11,12 @@ use tracing::warn;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatGif,
     GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_ContainerFormatTiff,
-    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppRGBA,
-    IWICBitmapDecoder, IWICBitmapFrameDecode, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA,
+    GUID_WICPixelFormat32bppPRGBA, GUID_WICPixelFormat32bppRGBA, GUID_WICPixelFormat64bppBGRA,
+    GUID_WICPixelFormat64bppPBGRA, GUID_WICPixelFormat64bppPRGBA, GUID_WICPixelFormat64bppRGBA,
+    GUID_WICPixelFormat128bppPRGBAFloat, GUID_WICPixelFormat128bppRGBAFloat, IWICBitmapDecoder,
+    IWICBitmapFrameDecode, IWICBitmapSource, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeLinear, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, IStream, STATFLAG_NONAME,
@@ -74,6 +77,134 @@ impl ImageWriter for WindowsImageWriter {
     fn encode_rgba_png(&self, image: &RgbaImage) -> Option<Vec<u8>> {
         encode_rgba_to_png(image)
     }
+
+    fn encode_mcp_image(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        max_source_pixels: u64,
+        _jpeg_quality: f32,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        encode_mcp_image_windows(path, max_edge, max_source_pixels)
+    }
+}
+
+fn frame_has_alpha(factory: &IWICImagingFactory, frame: &IWICBitmapFrameDecode) -> bool {
+    // SAFETY: `frame` is a valid WIC COM pointer.
+    let Ok(pixel_format) = (unsafe { frame.GetPixelFormat() }) else {
+        return false;
+    };
+    if matches!(
+        pixel_format,
+        GUID_WICPixelFormat32bppBGRA
+            | GUID_WICPixelFormat32bppRGBA
+            | GUID_WICPixelFormat32bppPBGRA
+            | GUID_WICPixelFormat32bppPRGBA
+            | GUID_WICPixelFormat64bppBGRA
+            | GUID_WICPixelFormat64bppRGBA
+            | GUID_WICPixelFormat64bppPBGRA
+            | GUID_WICPixelFormat64bppPRGBA
+            | GUID_WICPixelFormat128bppRGBAFloat
+            | GUID_WICPixelFormat128bppPRGBAFloat
+    ) {
+        return true;
+    }
+    // Check palette transparency for indexed formats (GIF / indexed PNG).
+    // SAFETY: `factory` and `frame` are valid WIC COM pointers.
+    unsafe {
+        if let Ok(palette) = factory.CreatePalette()
+            && frame.CopyPalette(&palette).is_ok()
+            && let Ok(has_alpha) = palette.HasAlpha()
+        {
+            return has_alpha.as_bool();
+        }
+    }
+    false
+}
+
+fn bitmap_source_to_rgba(
+    factory: &IWICImagingFactory,
+    source: &IWICBitmapSource,
+    width: u32,
+    height: u32,
+) -> Option<RgbaImage> {
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    if pixel_count == 0 || pixel_count > MAX_PIXELS {
+        return None;
+    }
+    let stride = width.checked_mul(4)?;
+    let len = pixel_count.checked_mul(4)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0u8);
+
+    // SAFETY: `factory` and `source` are valid COM pointers; `pixels` holds `height * stride` bytes.
+    unsafe {
+        let converter = factory.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(
+                source,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+        converter
+            .CopyPixels(ptr::null(), stride, &mut pixels)
+            .ok()?;
+    }
+
+    Some(RgbaImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
+fn encode_mcp_image_windows(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+) -> Option<(Vec<u8>, &'static str)> {
+    let data = std::fs::read(path).ok()?;
+    let _com = ComGuard::init(COINIT_MULTITHREADED)?;
+    let factory = create_factory()?;
+    let frame = decode_first_frame(&factory, &data)?;
+
+    // Check header dimensions BEFORE decoding pixels (decompression-bomb guard).
+    let (mut src_w, mut src_h) = (0u32, 0u32);
+    // SAFETY: `frame` is a valid WIC COM pointer.
+    unsafe { frame.GetSize(&mut src_w, &mut src_h) }.ok()?;
+    let total_pixels = u64::from(src_w).saturating_mul(u64::from(src_h));
+    if src_w == 0 || src_h == 0 || total_pixels > max_source_pixels {
+        return None;
+    }
+
+    let has_alpha = frame_has_alpha(&factory, &frame);
+    let longest = src_w.max(src_h);
+    let scale = (f64::from(max_edge.max(1)) / f64::from(longest)).min(1.0);
+    let dst_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+
+    let rgba = if dst_w != src_w || dst_h != src_h {
+        // SAFETY: `factory` and `frame` are valid WIC COM pointers.
+        let scaler = unsafe { factory.CreateBitmapScaler() }.ok()?;
+        unsafe { scaler.Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeLinear) }
+            .ok()?;
+        bitmap_source_to_rgba(&factory, &scaler, dst_w, dst_h)?
+    } else {
+        frame_to_rgba(&factory, &frame)?
+    };
+
+    let (format, mime) = if has_alpha {
+        ("png", "image/png")
+    } else {
+        ("jpeg", "image/jpeg")
+    };
+    let encoded = encode_rgba_with_factory(&factory, &rgba, format)?;
+    Some((encoded, mime))
 }
 
 /// Checks whether WIC can decode the first frame of `data`.
@@ -386,6 +517,33 @@ mod tests {
         assert_eq!(
             WindowsImageWriter.encode_png(b"\x89PNG\r\n\x1a\ncorrupt"),
             None
+        );
+    }
+
+    #[test]
+    fn encodes_mcp_images_with_alpha_and_pixel_limit_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("alpha.png");
+        std::fs::write(&png_path, sample_png()).unwrap();
+        let (encoded, mime) = WindowsImageWriter
+            .encode_mcp_image(&png_path, 1568, 64_000_000, 0.85)
+            .expect("alpha png");
+        assert_eq!(mime, "image/png");
+        assert_eq!(&encoded[..4], b"\x89PNG");
+
+        let jpg_path = dir.path().join("opaque.jpg");
+        std::fs::write(&jpg_path, written("jpg")).unwrap();
+        let (encoded, mime) = WindowsImageWriter
+            .encode_mcp_image(&jpg_path, 1568, 64_000_000, 0.85)
+            .expect("opaque jpg");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(&encoded[..3], b"\xFF\xD8\xFF");
+
+        // Header pixel limit rejects oversized images before decoding.
+        assert!(
+            WindowsImageWriter
+                .encode_mcp_image(&png_path, 1568, 1, 0.85)
+                .is_none()
         );
     }
 }

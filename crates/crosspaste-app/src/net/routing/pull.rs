@@ -268,6 +268,7 @@ impl PullRouting {
             .filter(|paste| {
                 !paste.remote
                     && paste.app_instance_id == self.app_instance_id
+                    && paste.source.as_deref() != Some("MCP")
                     && paste.is_file_type()
             })
             .ok_or(Code::NOT_FOUND_FILES_INDEX)?;
@@ -313,9 +314,11 @@ impl PullRouting {
             }
         };
         // Kotlin applies the sender's sync policy after selecting the recent window.
-        let mut allowed = pastes
-            .iter()
-            .filter(|paste| self.live_paste_sync_config().allows_paste(paste));
+        // Local-only MCP items (`source == "MCP"`) are never shared with peers.
+        let mut allowed = pastes.iter().filter(|paste| {
+            paste.source.as_deref() != Some("MCP")
+                && self.live_paste_sync_config().allows_paste(paste)
+        });
         if matches!(window, PullWindow::Latest) {
             return match allowed.next() {
                 Some(paste) => success_json(paste),
@@ -1100,5 +1103,43 @@ mod tests {
                 assert_eq!(batch[0].id, id);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_items_are_excluded_from_pull_routes_and_file_chunks() {
+        let f = Fixture::new(PasteSyncConfig::default()).await;
+        let regular_id = f.insert(paste("regular local paste"));
+        let mcp_text_id = f.insert(PasteData {
+            source: Some("MCP".to_string()),
+            ..paste("local-only mcp text")
+        });
+        let mcp_file_id = f.insert(PasteData {
+            source: Some("MCP".to_string()),
+            paste_type: PasteType::FILE.code,
+            ..paste("local-only mcp file")
+        });
+        assert_ne!(mcp_text_id, regular_id);
+        assert_ne!(mcp_file_id, regular_id);
+
+        assert_eq!(
+            f.batch("/pull/pasteBatchById?afterId=0").await,
+            [regular_id]
+        );
+        assert_eq!(f.batch("/pull/pasteBatch").await, [regular_id]);
+
+        let (status, body) = f.get("/pull/paste").await;
+        assert_eq!(status, StatusCode::OK);
+        let latest: PasteData = serde_json::from_slice(&body).unwrap();
+        assert_eq!(latest.id, regular_id);
+
+        assert_eq!(
+            f.routing
+                .read_file_chunk(PullFileRequest {
+                    id: mcp_file_id,
+                    chunk_index: 0,
+                })
+                .unwrap_err(),
+            StandardErrorCode::NOT_FOUND_FILES_INDEX
+        );
     }
 }

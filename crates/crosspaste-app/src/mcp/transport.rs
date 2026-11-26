@@ -4,15 +4,16 @@
 //!   `mcp { server }`, plus `/sse` + `/message?sessionId=<id>` aliases for older clients
 //! - DNS-rebinding protection (`Origin` and `Host` loopback checks, matching `McpHttpTransportTest.kt`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::header::{ACCEPT, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -30,30 +31,78 @@ use super::protocol::{
 };
 
 const MCP_SESSION_ID_HEADER: &str = "Mcp-Session-Id";
+/// Maximum HTTP request body size (4 MiB, matching Kotlin MCP SDK 0.16.0).
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Default idle timeout before an abandoned Streamable HTTP session and its SSE streams are reaped.
+pub(crate) const DEFAULT_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Default upper bound on concurrent Streamable HTTP sessions (evicts oldest idle session first).
+pub(crate) const DEFAULT_MAX_STREAMABLE_SESSIONS: usize = 1024;
+
+struct StreamableSession {
+    last_active: Instant,
+    streams: HashMap<String, mpsc::UnboundedSender<String>>,
+}
 
 #[derive(Clone)]
 pub(crate) struct TransportState {
     dispatcher: Arc<McpDispatcher>,
-    streamable_sessions: Arc<Mutex<HashSet<String>>>,
+    streamable_sessions: Arc<Mutex<HashMap<String, StreamableSession>>>,
+    unscoped_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
     sse_sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
-    streamable_streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    session_idle_timeout: Duration,
+    max_streamable_sessions: usize,
 }
 
 impl TransportState {
     pub(crate) fn new(dispatcher: Arc<McpDispatcher>) -> Self {
+        Self::with_limits(
+            dispatcher,
+            DEFAULT_SESSION_IDLE_TIMEOUT,
+            DEFAULT_MAX_STREAMABLE_SESSIONS,
+        )
+    }
+
+    pub(crate) fn with_limits(
+        dispatcher: Arc<McpDispatcher>,
+        session_idle_timeout: Duration,
+        max_streamable_sessions: usize,
+    ) -> Self {
         Self {
             dispatcher,
-            streamable_sessions: Arc::new(Mutex::new(HashSet::new())),
+            streamable_sessions: Arc::new(Mutex::new(HashMap::new())),
+            unscoped_streams: Arc::new(Mutex::new(HashMap::new())),
             sse_sessions: Arc::new(Mutex::new(HashMap::new())),
-            streamable_streams: Arc::new(Mutex::new(HashMap::new())),
+            session_idle_timeout,
+            max_streamable_sessions: max_streamable_sessions.max(1),
         }
     }
 
     /// Closes all active SSE streams immediately by dropping every channel sender.
     pub(crate) fn close_all_streams(&self) {
         self.sse_sessions.lock().unwrap().clear();
-        self.streamable_streams.lock().unwrap().clear();
+        self.unscoped_streams.lock().unwrap().clear();
         self.streamable_sessions.lock().unwrap().clear();
+    }
+
+    fn prune_sessions(
+        sessions: &mut HashMap<String, StreamableSession>,
+        now: Instant,
+        idle_timeout: Duration,
+        max_sessions: usize,
+    ) {
+        sessions.retain(|_, session| now.duration_since(session.last_active) < idle_timeout);
+        while sessions.len() >= max_sessions {
+            let oldest_id = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.last_active)
+                .map(|(id, _)| id.clone());
+            match oldest_id {
+                Some(id) => {
+                    sessions.remove(&id);
+                }
+                None => break,
+            }
+        }
     }
 }
 
@@ -70,6 +119,7 @@ pub(crate) fn mcp_router(state: TransportState) -> Router {
         // Common legacy SSE aliases for clients configured with `/sse`
         .route("/sse", get(handle_legacy_sse_alias))
         .route("/message", post(handle_legacy_post))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(middleware::from_fn(validate_loopback_origin_and_host))
         .with_state(state)
 }
@@ -184,19 +234,31 @@ async fn handle_streamable_post(
 
     let is_initialize = parsed_requests.iter().any(|r| r.method == "initialize");
 
+    let now = Instant::now();
     let session_id = if is_initialize {
         let new_id = Uuid::new_v4().to_string();
-        state
-            .streamable_sessions
-            .lock()
-            .unwrap()
-            .insert(new_id.clone());
+        let mut sessions = state.streamable_sessions.lock().unwrap();
+        TransportState::prune_sessions(
+            &mut sessions,
+            now,
+            state.session_idle_timeout,
+            state.max_streamable_sessions,
+        );
+        sessions.insert(
+            new_id.clone(),
+            StreamableSession {
+                last_active: now,
+                streams: HashMap::new(),
+            },
+        );
         Some(new_id)
     } else if let Some(ref sid) = incoming_session_id {
-        let exists = state.streamable_sessions.lock().unwrap().contains(sid);
-        if !exists {
+        let mut sessions = state.streamable_sessions.lock().unwrap();
+        sessions.retain(|_, s| now.duration_since(s.last_active) < state.session_idle_timeout);
+        let Some(session) = sessions.get_mut(sid) else {
             return (StatusCode::NOT_FOUND, "Session not found").into_response();
-        }
+        };
+        session.last_active = now;
         Some(sid.clone())
     } else {
         None
@@ -270,30 +332,43 @@ async fn handle_streamable_get(
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
 
-    if let Some(sid) = headers
+    let incoming_session_id = headers
         .get(MCP_SESSION_ID_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !state.streamable_sessions.lock().unwrap().contains(sid)
-    {
-        return (StatusCode::NOT_FOUND, "Session not found").into_response();
-    }
+        .map(str::to_owned);
 
     let stream_id = Uuid::new_v4().to_string();
     let (tx, rx) = mpsc::unbounded_channel::<String>();
-    state
-        .streamable_streams
-        .lock()
-        .unwrap()
-        .insert(stream_id.clone(), tx);
-    let stream = SseChannelStream {
-        rx,
-        cleanup: Some(SessionCleanup {
-            session_id: stream_id,
-            sessions: state.streamable_streams.clone(),
-        }),
+
+    let cleanup = if let Some(sid) = incoming_session_id {
+        let now = Instant::now();
+        let mut sessions = state.streamable_sessions.lock().unwrap();
+        sessions.retain(|_, s| now.duration_since(s.last_active) < state.session_idle_timeout);
+        let Some(session) = sessions.get_mut(&sid) else {
+            return (StatusCode::NOT_FOUND, "Session not found").into_response();
+        };
+        session.last_active = now;
+        session.streams.insert(stream_id.clone(), tx);
+        Some(StreamCleanup::SessionStream {
+            session_id: sid,
+            stream_id,
+            sessions: state.streamable_sessions.clone(),
+        })
+    } else {
+        state
+            .unscoped_streams
+            .lock()
+            .unwrap()
+            .insert(stream_id.clone(), tx);
+        Some(StreamCleanup::FlatStream {
+            key: stream_id,
+            streams: state.unscoped_streams.clone(),
+        })
     };
+
+    let stream = SseChannelStream { rx, cleanup };
     sse_stream_response(stream)
 }
 
@@ -309,8 +384,9 @@ async fn handle_streamable_delete(
     else {
         return (StatusCode::BAD_REQUEST, "Missing Mcp-Session-Id header").into_response();
     };
+    // Removing the session drops all associated GET SSE senders so active streams close immediately.
     let removed = state.streamable_sessions.lock().unwrap().remove(sid);
-    if removed {
+    if removed.is_some() {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::NOT_FOUND, "Session not found").into_response()
@@ -345,9 +421,9 @@ fn start_legacy_sse(state: TransportState, post_base: &str) -> Response {
         .insert(session_id.clone(), tx);
 
     let sessions = state.sse_sessions.clone();
-    let cleanup = Some(SessionCleanup {
-        session_id,
-        sessions,
+    let cleanup = Some(StreamCleanup::FlatStream {
+        key: session_id,
+        streams: sessions,
     });
     let stream = SseChannelStream { rx, cleanup };
     sse_stream_response(stream)
@@ -410,21 +486,41 @@ fn sse_stream_response(stream: SseChannelStream) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-struct SessionCleanup {
-    session_id: String,
-    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+enum StreamCleanup {
+    FlatStream {
+        key: String,
+        streams: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>,
+    },
+    SessionStream {
+        session_id: String,
+        stream_id: String,
+        sessions: Arc<Mutex<HashMap<String, StreamableSession>>>,
+    },
 }
 
-impl Drop for SessionCleanup {
+impl Drop for StreamCleanup {
     fn drop(&mut self) {
-        self.sessions.lock().unwrap().remove(&self.session_id);
+        match self {
+            Self::FlatStream { key, streams } => {
+                streams.lock().unwrap().remove(key);
+            }
+            Self::SessionStream {
+                session_id,
+                stream_id,
+                sessions,
+            } => {
+                if let Some(session) = sessions.lock().unwrap().get_mut(session_id) {
+                    session.streams.remove(stream_id);
+                }
+            }
+        }
     }
 }
 
 struct SseChannelStream {
     rx: mpsc::UnboundedReceiver<String>,
     #[allow(dead_code)]
-    cleanup: Option<SessionCleanup>,
+    cleanup: Option<StreamCleanup>,
 }
 
 impl Stream for SseChannelStream {

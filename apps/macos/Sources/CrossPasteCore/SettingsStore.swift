@@ -203,7 +203,7 @@ public final class SettingsStore: ObservableObject {
             completion(false)
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 let next = try host.updateSettings(patch: patch)
                 Task { @MainActor [weak self] in

@@ -701,4 +701,309 @@ mod tests {
 
         fx.server.stop().await;
     }
+
+    #[tokio::test]
+    async fn mcp_created_items_are_excluded_from_outbound_device_pull() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        // Insert a regular local clipboard item first.
+        let normal_id = fx
+            .paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "mcp-test-instance".into(),
+                    paste_appear_item: Some(PasteItem::Text(create::text(
+                        vec!["text/plain".into()],
+                        "regular clipboard text".into(),
+                        None,
+                    ))),
+                    paste_collection: PasteCollection::default(),
+                    paste_type: PasteType::TEXT.code,
+                    source: Some("Notes".into()),
+                    size: 22,
+                    hash: "regular-hash".into(),
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                Some(paste_state::LOADED),
+            )
+            .unwrap();
+
+        // Add a text item and a file item via MCP `add_to_clipboard`.
+        let client = reqwest::Client::new();
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let add_text = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_to_clipboard",
+                    "arguments": {"content": "local-only mcp secret", "type": "text"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(add_text.status(), reqwest::StatusCode::OK);
+
+        // Both recent pull queries must return only the regular item, excluding the MCP item.
+        let recent = fx.paste_dao.get_recent_paste_data(None, 10).unwrap();
+        assert_eq!(
+            recent.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![normal_id]
+        );
+        let after_zero = fx.paste_dao.get_recent_paste_data_after_id(0, 10).unwrap();
+        assert_eq!(
+            after_zero.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![normal_id]
+        );
+        let after_normal = fx
+            .paste_dao
+            .get_recent_paste_data_after_id(normal_id, 10)
+            .unwrap();
+        assert!(after_normal.is_empty());
+
+        // Local search still sees both items.
+        let local_all = fx
+            .paste_dao
+            .search_paste_data(&crosspaste_storage::paste::PasteSearch::new(Vec::new(), 10))
+            .unwrap();
+        assert_eq!(local_all.len(), 2);
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_mcp_session_closes_associated_get_sse_stream_immediately() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+
+        let init_resp = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1.0.0"}
+                }
+            }),
+        )
+        .await;
+        let session_id = init_resp
+            .headers()
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        let mut get_stream = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &session_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_stream.status(), reqwest::StatusCode::OK);
+
+        let delete_resp = client
+            .delete(&mcp_url)
+            .header("Mcp-Session-Id", &session_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delete_resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+        // The open GET SSE stream must terminate with EOF promptly after DELETE.
+        let next = tokio::time::timeout(Duration::from_secs(1), get_stream.chunk())
+            .await
+            .expect("GET SSE stream did not close after DELETE")
+            .unwrap();
+        assert!(next.is_none());
+
+        // Subsequent requests with the deleted session ID get 404.
+        let after_delete = mcp_post(
+            &client,
+            &mcp_url,
+            Some(&session_id),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(after_delete.status(), reqwest::StatusCode::NOT_FOUND);
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn accepts_3_mib_payload_on_both_transports_and_rejects_above_4_mib() {
+        let fx = TestFixture::new();
+        let port = free_port().await;
+        fx.server.restart(i32::from(port)).await.unwrap();
+
+        let base = format!("http://127.0.0.1:{port}");
+        let mcp_url = format!("{base}/mcp");
+        let client = reqwest::Client::new();
+        let three_mib_text = "a".repeat(3 * 1024 * 1024);
+
+        // 1. Streamable HTTP accepts 3 MiB payload (exceeds Axum's 2 MiB default, within Kotlin's 4 MiB limit).
+        let streamable_resp = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_to_clipboard",
+                    "arguments": {"content": three_mib_text, "type": "text"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(streamable_resp.status(), reqwest::StatusCode::OK);
+        let streamable_json: Value = streamable_resp.json().await.unwrap();
+        assert!(streamable_json["result"]["isError"].is_null());
+
+        // 2. Legacy SSE POST accepts 3 MiB payload as well.
+        let mut sse = client
+            .get(format!("{base}/"))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .unwrap();
+        let endpoint_chunk = sse.chunk().await.unwrap().unwrap();
+        let endpoint = String::from_utf8(endpoint_chunk.to_vec())
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap()
+            .to_owned();
+        let legacy_resp = client
+            .post(format!("{base}{endpoint}"))
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_to_clipboard",
+                    "arguments": {"content": "b".repeat(3 * 1024 * 1024), "type": "text"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(legacy_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+        // 3. Payloads over 4 MiB are rejected with 413 Payload Too Large.
+        let oversized = mcp_post(
+            &client,
+            &mcp_url,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_to_clipboard",
+                    "arguments": {"content": "c".repeat(4 * 1024 * 1024 + 1024), "type": "text"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+        fx.server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn idle_and_capped_sessions_evict_and_close_streams() {
+        let fx = TestFixture::new();
+        let state =
+            TransportState::with_limits(fx.server.dispatcher.clone(), Duration::from_millis(50), 2);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = mcp_router(state.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let mcp_url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+        let init = |id: i64| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1.0.0"}
+                }
+            })
+        };
+
+        // Open session 1 + SSE stream, then open sessions 2 and 3 (cap = 2 -> session 1 evicted).
+        let s1 = mcp_post(&client, &mcp_url, None, init(1))
+            .await
+            .headers()
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut s1_stream = client
+            .get(&mcp_url)
+            .header("Accept", "text/event-stream")
+            .header("Mcp-Session-Id", &s1)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s1_stream.status(), reqwest::StatusCode::OK);
+
+        let _s2 = mcp_post(&client, &mcp_url, None, init(2)).await;
+        let s3 = mcp_post(&client, &mcp_url, None, init(3))
+            .await
+            .headers()
+            .get("Mcp-Session-Id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        // Session 1's SSE stream must close immediately upon cap eviction.
+        let evicted = tokio::time::timeout(Duration::from_secs(1), s1_stream.chunk())
+            .await
+            .expect("evicted session stream did not close")
+            .unwrap();
+        assert!(evicted.is_none());
+
+        // Session 3 expires after idle timeout (> 50ms).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let expired = mcp_post(
+            &client,
+            &mcp_url,
+            Some(&s3),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(expired.status(), reqwest::StatusCode::NOT_FOUND);
+
+        state.close_all_streams();
+        task.abort();
+    }
 }
