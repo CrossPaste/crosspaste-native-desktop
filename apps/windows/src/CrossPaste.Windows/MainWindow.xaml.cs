@@ -1695,8 +1695,12 @@ public sealed partial class MainWindow : Window
 
     private void ShowGlobalShortcutFeedback(string message, bool isError)
     {
-        var hasVisibleWindow = _isPanelVisible || (_managementWindow is { IsWindowVisible: true });
-        if (hasVisibleWindow)
+        var foreground = Win32Interop.GetForegroundWindow();
+        var isManagementForeground = _managementWindow is { IsWindowVisible: true } mgmt
+            && foreground == mgmt.Hwnd;
+
+        // Search Window is always-on-top; Management Window is only guaranteed unobscured when foreground.
+        if (_isPanelVisible || isManagementForeground)
         {
             _notificationStore.PushLocal(
                 title: message,
@@ -1710,6 +1714,12 @@ public sealed partial class MainWindow : Window
                 "CrossPaste",
                 message,
                 isError: isError);
+        }
+        else
+        {
+            _notificationStore.PushLocal(
+                title: message,
+                messageType: isError ? NotificationMessageType.Error : NotificationMessageType.Info);
         }
     }
 
