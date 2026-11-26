@@ -34,6 +34,7 @@ internal static unsafe partial class Win32Interop
     public const ushort VkRWin = 0x5C;
 
     public const uint WmNull = 0x0000;
+    public const uint WmSettingChange = 0x001A;
     public const uint WmKeyDown = 0x0100;
     public const uint WmKeyUp = 0x0101;
     public const uint WmSysKeyDown = 0x0104;

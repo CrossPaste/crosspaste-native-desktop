@@ -905,4 +905,248 @@ final class CrossPasteThemeTests: XCTestCase {
         let appliedColor = attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
         XCTAssertEqual(appliedColor, placeholderColor)
     }
+
+    @MainActor
+    func testSystemAppearanceObserverDetectsGlobalDomainWhenAppAppearanceIsOverridden() {
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+
+        app.appearance = NSAppearance(named: .aqua)
+        XCTAssertTrue(
+            SystemAppearanceObserver.detectSystemIsDark(
+                app: app,
+                globalDomainDefaults: ["AppleInterfaceStyle": "Dark"]
+            )
+        )
+        XCTAssertFalse(
+            SystemAppearanceObserver.detectSystemIsDark(
+                app: app,
+                globalDomainDefaults: [:]
+            )
+        )
+
+        app.appearance = NSAppearance(named: .darkAqua)
+        XCTAssertFalse(
+            SystemAppearanceObserver.detectSystemIsDark(
+                app: app,
+                globalDomainDefaults: [:]
+            )
+        )
+        XCTAssertTrue(
+            SystemAppearanceObserver.detectSystemIsDark(
+                app: app,
+                globalDomainDefaults: ["AppleInterfaceStyle": "Dark"]
+            )
+        )
+    }
+
+    @MainActor
+    func testMainWindowSwitchesFromLightToSystemImmediatelyWhenSystemIsDark() throws {
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        let devicesStore = DevicesStore()
+        let notificationStore = NotificationStore()
+        let router = MainWindowRouter(initialRoute: .appearanceSettings)
+        let systemAppearance = SystemAppearanceObserver(initialIsSystemDark: true, observeSystem: false)
+
+        // Start in Light mode while OS is Dark.
+        XCTAssertTrue(settingsStore.update(SettingsPatch(themeMode: .light)))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: MainWindowMetrics.defaultWidth, height: 480),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let hosting = NSHostingView(
+            rootView: MainWindowView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: devicesStore,
+                notificationStore: notificationStore,
+                router: router,
+                systemAppearance: systemAppearance,
+                alwaysOnTop: false,
+                onToggleAlwaysOnTop: {},
+                onPreviewSearchWindowHeight: { _ in },
+                onEndSearchWindowHeightPreview: {},
+                onQuit: {}
+            )
+        )
+        hosting.sizingOptions = []
+        hosting.frame = NSRect(origin: .zero, size: window.frame.size)
+        window.contentView = hosting
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(window.appearance?.name, .aqua)
+
+        // Switch from Light -> Follow System while OS is Dark: must immediately turn dark,
+        // never staying stuck on `.light` due to SwiftUI `.preferredColorScheme(nil)`.
+        XCTAssertTrue(settingsStore.update(SettingsPatch(themeMode: .system)))
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+
+        let bitmap = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+        hosting.cacheDisplay(in: hosting.bounds, to: bitmap)
+        // Sample inside the sidebar column near the top (free of rows/controls): dark sidebar is #171717.
+        let sampleX = Int((40.0 / hosting.bounds.width) * CGFloat(bitmap.pixelsWide))
+        let sampleY = Int((20.0 / hosting.bounds.height) * CGFloat(bitmap.pixelsHigh))
+        let pixel = try XCTUnwrap(bitmap.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB))
+        XCTAssertLessThan(
+            pixel.redComponent,
+            0.25,
+            "Expected dark sidebar pixel after Light -> System while OS is Dark, got r=\(pixel.redComponent)"
+        )
+
+        // Live OS toggle Dark -> Light while in `.system` must immediately switch back to light.
+        systemAppearance.setSystemDark(false)
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(window.appearance?.name, .aqua)
+
+        // Live OS toggle Light -> Dark while in `.system` must immediately switch back to dark.
+        systemAppearance.setSystemDark(true)
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        XCTAssertEqual(window.appearance?.name, .darkAqua)
+    }
+
+    @MainActor
+    func testSecondaryPanelsSwitchFromLightToSystemImmediatelyWhenSystemIsDark() {
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+
+        let systemAppearance = SystemAppearanceObserver(initialIsSystemDark: true, observeSystem: false)
+
+        // 1. Search Window (`HistoryPanelView`)
+        let historyStore = HistoryStore(pageSize: 10)
+        historyStore.updateThemeMode(.light)
+        let searchWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: SearchWindowMetrics.defaultHeight),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let searchHost = NSHostingView(
+            rootView: HistoryPanelView(
+                store: historyStore,
+                systemAppearance: systemAppearance,
+                focusToken: 1,
+                onSelectPaste: { _, _ in },
+                onClose: {}
+            )
+        )
+        searchHost.sizingOptions = []
+        searchWin.contentView = searchHost
+        searchWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(searchWin.appearance?.name, .aqua)
+
+        historyStore.updateThemeMode(.system)
+        searchWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(searchWin.appearance?.name, .darkAqua)
+
+        // 2. Bubble Editor (`BubbleEditorRootView`)
+        let bubbleState = BubbleEditorState()
+        bubbleState.themeMode = .light
+        let bubbleWin = NSWindow(
+            contentRect: NSRect(origin: .zero, size: BubbleWindowMetrics.windowSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let bubbleHost = NSHostingView(
+            rootView: BubbleEditorRootView(
+                state: bubbleState,
+                localeStore: LocaleStore(),
+                systemAppearance: systemAppearance,
+                onSaveText: { _, _, _, done in done(false) },
+                onSaveRichText: { _, _, _, done in done(false) },
+                onClose: {}
+            )
+        )
+        bubbleHost.sizingOptions = []
+        bubbleWin.contentView = bubbleHost
+        bubbleWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(bubbleWin.appearance?.name, .aqua)
+
+        bubbleState.themeMode = .system
+        bubbleWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(bubbleWin.appearance?.name, .darkAqua)
+
+        // 3. Quick Paste Panel (`PastePanelContentView`)
+        let pastePanelStore = PastePanelStore(
+            localeStore: LocaleStore(),
+            notificationStore: NotificationStore()
+        )
+        pastePanelStore.updateThemeMode(.light)
+        let pastePanelWin = NSWindow(
+            contentRect: NSRect(origin: .zero, size: PastePanelMetrics.panelSize),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let pastePanelHost = NSHostingView(
+            rootView: PastePanelContentView(
+                store: pastePanelStore,
+                localeStore: LocaleStore(),
+                notificationStore: NotificationStore(),
+                systemAppearance: systemAppearance
+            )
+        )
+        pastePanelHost.sizingOptions = []
+        pastePanelWin.contentView = pastePanelHost
+        pastePanelWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pastePanelWin.appearance?.name, .aqua)
+
+        pastePanelStore.updateThemeMode(.system)
+        pastePanelWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(pastePanelWin.appearance?.name, .darkAqua)
+
+        // 4. Type Filter Menu (`TypeFilterMenuContentView`)
+        historyStore.updateThemeMode(.light)
+        let menuWin = NSWindow(
+            contentRect: NSRect(origin: .zero, size: TypeFilterMenuPresenter.menuSize()),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        let menuHost = NSHostingView(
+            rootView: TypeFilterMenuContentView(
+                store: historyStore,
+                systemAppearance: systemAppearance,
+                onSelect: { _ in }
+            )
+        )
+        menuHost.sizingOptions = []
+        menuWin.contentView = menuHost
+        menuWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(menuWin.appearance?.name, .aqua)
+
+        historyStore.updateThemeMode(.system)
+        menuWin.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(menuWin.appearance?.name, .darkAqua)
+    }
 }

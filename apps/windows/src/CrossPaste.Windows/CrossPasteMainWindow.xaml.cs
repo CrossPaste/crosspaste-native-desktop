@@ -28,6 +28,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly DevicesStore _devicesStore;
     private readonly ShortcutsStore _shortcutsStore;
     private readonly NotificationStore _notificationStore;
+    private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
     private readonly Action _onEndSearchWindowHeightPreview;
@@ -55,12 +56,13 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _allowClose;
     private bool _isBackHeaderHovered;
 
-    public CrossPasteMainWindow(
+    internal CrossPasteMainWindow(
         LocaleStore localeStore,
         SettingsStore settingsStore,
         DevicesStore devicesStore,
         ShortcutsStore shortcutsStore,
         NotificationStore notificationStore,
+        WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
         Action onQuitApplication,
@@ -71,6 +73,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesStore = devicesStore;
         _shortcutsStore = shortcutsStore;
         _notificationStore = notificationStore;
+        _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
         _onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview;
@@ -113,6 +116,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
+        _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
 
         ConfigureWindow();
         ApplyVisualsAndRebuild();
@@ -220,6 +224,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
+        _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
 
         try
         {
@@ -311,8 +316,16 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private ThemePalette ResolveCurrentPalette()
     {
-        var isSystemDark = Application.Current.RequestedTheme == ApplicationTheme.Dark;
+        var isSystemDark = _systemThemeMonitor.QueryIsSystemDark();
         return ThemePaletteHelper.Resolve(_settingsStore.Snapshot.ThemeMode, isSystemDark);
+    }
+
+    private void OnSystemThemeChanged(bool _)
+    {
+        if (!_allowClose && _settingsStore.Snapshot.ThemeMode == ThemeMode.System)
+        {
+            ApplyVisualsAndRebuild();
+        }
     }
 
     private void SyncPairingLifecycle()
@@ -523,12 +536,10 @@ public sealed partial class CrossPasteMainWindow : Window
         _palette = ResolveCurrentPalette();
         var fontUri = _settingsStore.Snapshot.Font;
 
-        RootGrid.RequestedTheme = _settingsStore.Snapshot.ThemeMode switch
-        {
-            ThemeMode.Dark => ElementTheme.Dark,
-            ThemeMode.Light => ElementTheme.Light,
-            _ => ElementTheme.Default,
-        };
+        // Always set an explicit resolved ElementTheme instead of ElementTheme.Default so switching
+        // Light -> System immediately adopts Dark when Windows is in Dark mode (even if OS theme
+        // changed after startup, when Application.Current.RequestedTheme is stale).
+        RootGrid.RequestedTheme = _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light;
         RootGrid.FlowDirection = _localeStore.IsRightToLeft
             ? FlowDirection.RightToLeft
             : FlowDirection.LeftToRight;

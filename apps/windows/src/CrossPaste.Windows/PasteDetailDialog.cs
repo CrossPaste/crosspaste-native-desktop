@@ -15,7 +15,8 @@ internal static class PasteDetailDialog
         XamlRoot xamlRoot,
         PasteDetailViewModel detail,
         LocaleStore localeStore,
-        Action<long> onCopy)
+        Action<long> onCopy,
+        ElementTheme requestedTheme = ElementTheme.Default)
     {
         var stack = new StackPanel { Spacing = 10, MinWidth = 420 };
 
@@ -103,6 +104,7 @@ internal static class PasteDetailDialog
             PrimaryButtonText = localeStore.T("copy"),
             CloseButtonText = localeStore.T("cancel"),
             DefaultButton = ContentDialogButton.Close,
+            RequestedTheme = requestedTheme,
         };
 
         var result = await dialog.ShowAsync();

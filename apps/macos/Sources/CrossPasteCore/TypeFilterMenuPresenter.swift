@@ -33,27 +33,25 @@ public struct TypeFilterMenuContentView: View {
     @ObservedObject private var localeStore: LocaleStore
     public let onSelect: (PasteKind?) -> Void
 
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
     private var activeTheme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: store.themeMode,
-            isSystemDark: systemColorScheme == .dark
+            isSystemDark: systemAppearance.isSystemDark
         )
         return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
     }
 
-    private var preferredScheme: ColorScheme? {
-        switch store.themeMode {
-        case .light: return .light
-        case .dark: return .dark
-        case .system: return nil
-        }
-    }
-
-    public init(store: HistoryStore, onSelect: @escaping (PasteKind?) -> Void) {
+    @MainActor
+    public init(
+        store: HistoryStore,
+        systemAppearance: SystemAppearanceObserver? = nil,
+        onSelect: @escaping (PasteKind?) -> Void
+    ) {
         self.store = store
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.onSelect = onSelect
     }
 
@@ -82,7 +80,8 @@ public struct TypeFilterMenuContentView: View {
         .environment(\.crossPasteTheme, theme)
         .environment(\.crossPasteFontFamily, store.uiFontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
-        .preferredColorScheme(preferredScheme)
+        .environment(\.colorScheme, theme.colorScheme)
+        .preferredColorScheme(theme.colorScheme)
     }
 
     private func iconTint(for choice: PasteKind?, theme: CrossPasteTheme) -> Color {

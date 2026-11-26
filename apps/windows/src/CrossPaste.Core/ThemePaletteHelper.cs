@@ -14,9 +14,12 @@ public static class ThemePaletteHelper
         {
             return CrosspasteFfiMethods.ResolveThemePalette(mode, isSystemDark);
         }
-        catch (DllNotFoundException)
+        catch (Exception ex) when (
+            ex is DllNotFoundException
+            || (ex is TypeInitializationException tie
+                && tie.InnerException is DllNotFoundException or EntryPointNotFoundException))
         {
-            var isDark = mode == ThemeMode.Dark || (mode == ThemeMode.System && isSystemDark);
+            var isDark = ResolveIsDark(mode, isSystemDark);
             return CreateFallbackPalette(isDark);
         }
     }
@@ -27,6 +30,20 @@ public static class ThemePaletteHelper
         ThemeMode.Dark => true,
         _ => isSystemDark,
     };
+
+    /// <summary>
+    /// Microsoft's recommended luminance heuristic for Windows <c>UISettings.GetColorValue(UIColorType.Foreground)</c>:
+    /// a light foreground color indicates the OS is currently in Dark mode.
+    /// </summary>
+    public static bool IsLightForegroundRgb(byte r, byte g, byte b) =>
+        (5 * g + 2 * r + b) > (8 * 128);
+
+    /// <summary>
+    /// Interprets Windows registry <c>HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme</c>:
+    /// <c>0</c> means Dark mode, non-zero means Light mode, <c>null</c> means unknown.
+    /// </summary>
+    public static bool? IsAppsUseLightThemeDark(int? appsUseLightTheme) =>
+        appsUseLightTheme.HasValue ? appsUseLightTheme.Value == 0 : null;
 
     public static uint HeaderBackgroundArgb(ThemePalette palette, PasteKind kind) => kind switch
     {

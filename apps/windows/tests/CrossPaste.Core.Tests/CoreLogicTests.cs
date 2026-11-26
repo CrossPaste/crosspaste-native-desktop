@@ -1935,4 +1935,31 @@ public sealed class CoreLogicTests
             releaseSettleDelay: TimeSpan.Zero));
         Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await fallbackTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
+
+    [Fact]
+    public void ThemePaletteHelper_ResolvesLiveSystemDarkDetectionAndTransitions()
+    {
+        // UISettings Foreground luminance: white foreground => Dark OS mode; black foreground => Light OS mode.
+        Assert.True(ThemePaletteHelper.IsLightForegroundRgb(255, 255, 255));
+        Assert.True(ThemePaletteHelper.IsLightForegroundRgb(240, 240, 240));
+        Assert.False(ThemePaletteHelper.IsLightForegroundRgb(0, 0, 0));
+        Assert.False(ThemePaletteHelper.IsLightForegroundRgb(32, 32, 32));
+
+        // Registry HKCU\...\Personalize\AppsUseLightTheme: 0 => Dark, 1 => Light, null => unknown.
+        Assert.Equal(true, ThemePaletteHelper.IsAppsUseLightThemeDark(0));
+        Assert.Equal(false, ThemePaletteHelper.IsAppsUseLightThemeDark(1));
+        Assert.Null(ThemePaletteHelper.IsAppsUseLightThemeDark(null));
+
+        // Switching Light -> System while OS is Dark immediately resolves to Dark.
+        Assert.False(ThemePaletteHelper.ResolveIsDark(ThemeMode.Light, isSystemDark: true));
+        Assert.True(ThemePaletteHelper.ResolveIsDark(ThemeMode.System, isSystemDark: true));
+        Assert.False(ThemePaletteHelper.Resolve(ThemeMode.Light, isSystemDark: true).IsDark);
+        Assert.True(ThemePaletteHelper.Resolve(ThemeMode.System, isSystemDark: true).IsDark);
+
+        // Switching Dark -> System while OS is Light immediately resolves to Light.
+        Assert.True(ThemePaletteHelper.ResolveIsDark(ThemeMode.Dark, isSystemDark: false));
+        Assert.False(ThemePaletteHelper.ResolveIsDark(ThemeMode.System, isSystemDark: false));
+        Assert.True(ThemePaletteHelper.Resolve(ThemeMode.Dark, isSystemDark: false).IsDark);
+        Assert.False(ThemePaletteHelper.Resolve(ThemeMode.System, isSystemDark: false).IsDark);
+    }
 }

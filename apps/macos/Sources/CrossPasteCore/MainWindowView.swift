@@ -14,8 +14,8 @@ public struct MainWindowView: View {
     @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var updateStore: UpdateCheckStore
     @ObservedObject public var router: MainWindowRouter
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
-    @Environment(\.colorScheme) private var systemColorScheme
     @State private var isBackHeaderHovered = false
 
     public let alwaysOnTop: Bool
@@ -31,19 +31,12 @@ public struct MainWindowView: View {
     private var theme: CrossPasteTheme {
         CrossPasteTheme.resolve(
             themeMode: settingsStore.snapshot.themeMode,
-            systemColorScheme: systemColorScheme,
+            isSystemDark: systemAppearance.isSystemDark,
             fontURI: settingsStore.snapshot.font
         )
     }
 
-    private var preferredScheme: ColorScheme? {
-        switch settingsStore.snapshot.themeMode {
-        case .light: return .light
-        case .dark: return .dark
-        case .system: return nil
-        }
-    }
-
+    @MainActor
     public init(
         localeStore: LocaleStore,
         settingsStore: SettingsStore,
@@ -53,6 +46,7 @@ public struct MainWindowView: View {
         notificationStore: NotificationStore,
         updateStore: UpdateCheckStore? = nil,
         router: MainWindowRouter,
+        systemAppearance: SystemAppearanceObserver? = nil,
         alwaysOnTop: Bool,
         isWindowVisible: Bool = true,
         isWindowMiniaturized: Bool = false,
@@ -71,6 +65,7 @@ public struct MainWindowView: View {
         self.notificationStore = notificationStore
         self.updateStore = updateStore ?? UpdateCheckStore()
         self.router = router
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.alwaysOnTop = alwaysOnTop
         self.isWindowVisible = isWindowVisible
         self.isWindowMiniaturized = isWindowMiniaturized
@@ -134,7 +129,8 @@ public struct MainWindowView: View {
         .environment(\.crossPasteTheme, activeTheme)
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
-        .preferredColorScheme(preferredScheme)
+        .environment(\.colorScheme, activeTheme.colorScheme)
+        .preferredColorScheme(activeTheme.colorScheme)
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             handleDroppedArchiveProviders(providers)
         }
