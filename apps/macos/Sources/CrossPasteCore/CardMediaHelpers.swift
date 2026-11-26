@@ -222,6 +222,19 @@ public enum VisionOCRScriptFamily: Hashable, Sendable {
     case thai
     case devanagari
     case other(String)
+
+    /// Whether Apple Vision's recognizer for this non-Latin script family reliably preserves
+    /// English text when placed ahead of `en-*` with `automaticallyDetectsLanguage = false`.
+    /// Devanagari (`hi-IN`, `mr-IN`) drops or corrupts English in fixed mode, and unknown future
+    /// scripts conservatively fall back to automatic detection when paired with English.
+    public var supportsCoexistingEnglish: Bool {
+        switch self {
+        case .chineseJapanese, .korean, .arabic, .thai:
+            return true
+        case .english, .latinCyrillic, .devanagari, .other:
+            return false
+        }
+    }
 }
 
 /// Resolved execution strategy for a macOS Apple Vision text recognition request.
@@ -460,10 +473,14 @@ public enum VisionOCRLanguageCatalog {
             return .preferred(normalized)
         }
 
-        if latinCyrillic.isEmpty && nonLatinFamilies.count == 1 {
-            // Single non-Latin script family (optionally paired with English): place the non-Latin
-            // languages ahead of English so Vision activates the script-capable recognizer (which
-            // natively includes English) while preserving relative priority within each group.
+        if latinCyrillic.isEmpty,
+           nonLatinFamilies.count == 1,
+           let family = nonLatinFamilies.first,
+           english.isEmpty || family.supportsCoexistingEnglish
+        {
+            // Single non-Latin script family (alone, or paired with English when Vision's recognizer
+            // reliably co-recognizes English): place non-Latin languages ahead of English while
+            // preserving relative priority within each group.
             return .preferred(nonLatin + english)
         }
 

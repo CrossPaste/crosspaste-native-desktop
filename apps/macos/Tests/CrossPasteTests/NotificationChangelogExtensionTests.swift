@@ -115,7 +115,9 @@ final class NotificationChangelogExtensionTests: XCTestCase {
     }
 
     func testVisionOCRLanguageStrategyPreventsDroppingNonLatinAndMultiScriptLanguages() {
-        let supported = ["en-US", "de-DE", "zh-Hans", "ja-JP", "ko-KR", "ru-RU", "vi-VT"]
+        let supported = [
+            "en-US", "de-DE", "zh-Hans", "ja-JP", "ko-KR", "ru-RU", "vi-VT", "hi-IN", "mr-IN", "el-GR",
+        ]
 
         // English ahead of Simplified Chinese must reorder Chinese first so Vision does not drop CJK.
         XCTAssertEqual(
@@ -145,6 +147,41 @@ final class NotificationChangelogExtensionTests: XCTestCase {
                 supportedLanguages: supported
             ),
             .preferred(["de-DE", "en-US"])
+        )
+
+        // Pure Devanagari stays in explicit preferred mode, while Devanagari or unknown scripts
+        // paired with English fall back to automatic detection so English is never dropped.
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["hi-IN"],
+                supportedLanguages: supported
+            ),
+            .preferred(["hi-IN"])
+        )
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["en-US", "hi-IN"],
+                supportedLanguages: supported
+            ),
+            .automaticMultiScriptFallback(["en-US", "hi-IN"])
+        )
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["en-US", "mr-IN"],
+                supportedLanguages: supported
+            ),
+            .automaticMultiScriptFallback(["en-US", "mr-IN"])
+        )
+        XCTAssertEqual(
+            VisionOCRLanguageCatalog.resolveRequestStrategy(
+                mode: .custom,
+                preferredLanguages: ["en-US", "el-GR"],
+                supportedLanguages: supported
+            ),
+            .automaticMultiScriptFallback(["en-US", "el-GR"])
         )
 
         // Incompatible script families fall back to automatic detection instead of silently dropping text.
@@ -292,6 +329,28 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         }
         XCTAssertTrue(multiText.contains("안녕하세요"), "Expected Korean line preserved, got: \(multiText)")
         XCTAssertTrue(multiText.contains("你好世界"), "Expected Chinese line preserved, got: \(multiText)")
+
+        // English + Hindi falls back to auto-detect so neither English nor Hindi is dropped/corrupted.
+        let englishHindiURL = tempDir.appendingPathComponent("en-hi.png")
+        try Self.writeTestTextImage(
+            "Hello World\nनमस्ते दुनिया",
+            size: NSSize(width: 600, height: 180),
+            to: englishHindiURL
+        )
+        let enHiText: String = try await withCheckedThrowingContinuation { continuation in
+            ImageOCRService.recognizeText(
+                atPath: englishHindiURL.path,
+                config: MacOSOCRConfig(
+                    mode: .custom,
+                    preferredLanguages: ["en-US", "hi-IN"],
+                    usesLanguageCorrection: true
+                )
+            ) { result in
+                continuation.resume(with: result)
+            }
+        }
+        XCTAssertTrue(enHiText.contains("Hello World"), "Expected English line preserved, got: \(enHiText)")
+        XCTAssertTrue(enHiText.contains("नमस्ते"), "Expected Hindi line preserved, got: \(enHiText)")
     }
 
     private static func writeTestTextImage(_ text: String, size: NSSize, to url: URL) throws {
