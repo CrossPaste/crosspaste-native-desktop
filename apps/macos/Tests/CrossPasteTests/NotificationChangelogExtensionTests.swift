@@ -1,7 +1,9 @@
+import AppKit
 import CFNetwork
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
+import SwiftUI
 import XCTest
 
 final class NotificationChangelogExtensionTests: XCTestCase {
@@ -153,5 +155,56 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(status.commandName, "crosspaste")
         XCTAssertEqual(status.linkPath, "/usr/local/bin/crosspaste")
         XCTAssertTrue(status.shells.isEmpty)
+    }
+
+    // MARK: - Reusable Animated Segmented Control
+
+    func testAnimatedSegmentedControlMetricsMatchKotlinTokens() {
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.trackCornerRadius, 12)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.trackPadding, 4)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.indicatorCornerRadius, 8)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.itemHorizontalPadding, 16)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.itemVerticalPadding, 8)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.labelFontSize, 12)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.springDampingFraction, 0.8)
+        XCTAssertTrue(AnimatedSegmentedControlMetrics.usesGeometricSlide(reduceMotion: false))
+        XCTAssertFalse(AnimatedSegmentedControlMetrics.usesGeometricSlide(reduceMotion: true))
+    }
+
+    @MainActor
+    func testAnimatedSegmentedControlRendersCompactlyInLightAndDarkThemes() {
+        for mode in [ThemeMode.light, ThemeMode.dark] {
+            let theme = CrossPasteTheme.resolve(themeMode: mode, systemColorScheme: .light)
+            let view = CrossPasteAnimatedSegmentedControl(
+                items: ["HTTP", "SOCKS"],
+                selectedItem: "SOCKS",
+                label: { $0 },
+                onSelect: { _ in }
+            )
+            .environment(\.crossPasteTheme, theme)
+
+            let hosting = NSHostingView(rootView: view)
+            let fitting = hosting.fittingSize
+            XCTAssertGreaterThan(fitting.width, 80)
+            XCTAssertLessThan(fitting.width, 260)
+            XCTAssertGreaterThan(fitting.height, 24)
+        }
+    }
+
+    func testAnimatedSegmentedControlIndicatorAnimationRespectsReduceMotion() {
+        let standard = AnimatedSegmentedControlMetrics.indicatorAnimation(reduceMotion: false)
+        let reduced = AnimatedSegmentedControlMetrics.indicatorAnimation(reduceMotion: true)
+        XCTAssertNotEqual(standard, reduced)
+        XCTAssertEqual(
+            standard,
+            .spring(
+                response: AnimatedSegmentedControlMetrics.springResponse,
+                dampingFraction: AnimatedSegmentedControlMetrics.springDampingFraction
+            )
+        )
+        XCTAssertEqual(
+            reduced,
+            .easeInOut(duration: AnimatedSegmentedControlMetrics.reducedMotionDuration)
+        )
     }
 }

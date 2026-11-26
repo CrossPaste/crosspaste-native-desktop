@@ -582,21 +582,20 @@ struct AppearanceSettingsView: View {
                             .foregroundStyle(theme.onSurface)
                             .lineLimit(1)
                         Spacer(minLength: CrossPasteUISize.tiny)
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { settingsStore.snapshot.pastePanelButtonSize },
-                                set: { settingsStore.update(SettingsPatch(pastePanelButtonSize: $0)) }
-                            )
-                        ) {
-                            Text(localeStore.t("paste_panel_button_size_normal"))
-                                .tag(PastePanelButtonSize.normal)
-                            Text(localeStore.t("paste_panel_button_size_small"))
-                                .tag(PastePanelButtonSize.small)
+                        CrossPasteAnimatedSegmentedControl<PastePanelButtonSize>(
+                            items: [.normal, .small],
+                            selectedItem: settingsStore.snapshot.pastePanelButtonSize,
+                            itemHorizontalPadding: CrossPasteUISize.small2X,
+                            itemVerticalPadding: CrossPasteUISize.tiny2X,
+                            label: { size in
+                                switch size {
+                                case .normal: return localeStore.t("paste_panel_button_size_normal")
+                                case .small: return localeStore.t("paste_panel_button_size_small")
+                                }
+                            }
+                        ) { nextSize in
+                            settingsStore.update(SettingsPatch(pastePanelButtonSize: nextSize))
                         }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 144)
                     }
                     .padding(.horizontal, CrossPasteUISize.medium)
                     .padding(.vertical, 12)
