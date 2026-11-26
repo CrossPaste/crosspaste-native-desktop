@@ -124,6 +124,8 @@ pub struct SettingsSnapshot {
     pub proxy_host: String,
     pub proxy_port: String,
     pub show_install_cli_prompt: bool,
+    pub enable_mcp_server: bool,
+    pub mcp_server_port: u16,
 }
 
 /// Partial settings update applied through [`SettingsService::update`].
@@ -176,6 +178,8 @@ pub struct SettingsPatch {
     pub proxy_host: Option<String>,
     pub proxy_port: Option<String>,
     pub show_install_cli_prompt: Option<bool>,
+    pub enable_mcp_server: Option<bool>,
+    pub mcp_server_port: Option<u16>,
 }
 
 /// Callback receiving coalesced [`SettingsSnapshot`] updates.
@@ -445,6 +449,17 @@ impl SettingsService {
         if let Some(v) = patch.show_install_cli_prompt {
             updates.push(("showInstallCliPrompt", ConfigValue::Bool(v)));
         }
+        if let Some(v) = patch.enable_mcp_server {
+            updates.push(("enableMcpServer", ConfigValue::Bool(v)));
+        }
+        if let Some(v) = patch.mcp_server_port {
+            if v < 1024 {
+                return Err(UiError::InvalidInput(
+                    "mcp_server_port must be between 1024 and 65535".into(),
+                ));
+            }
+            updates.push(("mcpServerPort", ConfigValue::Int(i64::from(v))));
+        }
 
         if updates.is_empty() {
             return Ok(self.current_snapshot());
@@ -601,6 +616,11 @@ fn snapshot_from_config(
         proxy_host: cfg.proxy_host.clone(),
         proxy_port: cfg.proxy_port.clone(),
         show_install_cli_prompt: cfg.show_install_cli_prompt,
+        enable_mcp_server: cfg.enable_mcp_server,
+        mcp_server_port: u16::try_from(cfg.mcp_server_port)
+            .ok()
+            .filter(|&p| p >= 1024)
+            .unwrap_or(crosspaste_app::mcp::DEFAULT_PORT),
     }
 }
 

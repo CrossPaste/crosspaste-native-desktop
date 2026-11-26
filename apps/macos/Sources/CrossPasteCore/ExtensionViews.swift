@@ -875,48 +875,237 @@ public struct CliToolView: View {
 // MARK: - MCP & Plugins Extension Sub-Pages
 
 public struct McpExtensionView: View {
-    @ObservedObject public var localeStore: LocaleStore
-    @Environment(\.crossPasteTheme) private var theme
+    public static let defaultPort: UInt16 = 13130
+    public static let validPortRange: ClosedRange<Int> = 1024 ... 65535
+    public static let httpPath: String = "/mcp"
 
-    public init(localeStore: LocaleStore) {
+    @ObservedObject public var localeStore: LocaleStore
+    @ObservedObject public var settingsStore: SettingsStore
+    @ObservedObject public var notificationStore: NotificationStore
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var portText: String = ""
+    @State private var isUpdatingServer: Bool = false
+    @FocusState private var isPortFieldFocused: Bool
+
+    public init(
+        localeStore: LocaleStore,
+        settingsStore: SettingsStore,
+        notificationStore: NotificationStore
+    ) {
         self.localeStore = localeStore
+        self.settingsStore = settingsStore
+        self.notificationStore = notificationStore
+    }
+
+    public static func resolvedPort(from rawPort: UInt16) -> UInt16 {
+        rawPort >= 1024 ? rawPort : defaultPort
+    }
+
+    public static func mcpEndpointURL(port: UInt16) -> String {
+        "http://127.0.0.1:\(resolvedPort(from: port))\(httpPath)"
+    }
+
+    public static func claudeCommand(port: UInt16) -> String {
+        "claude mcp add --transport http crosspaste \(mcpEndpointURL(port: port))"
+    }
+
+    private var displayPort: UInt16 {
+        Self.resolvedPort(from: settingsStore.snapshot.mcpServerPort)
+    }
+
+    private var mcpCommand: String {
+        Self.claudeCommand(port: displayPort)
     }
 
     public var body: some View {
         MainWindowScrollView {
-            VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+            VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
                 SettingSectionCard {
+                    SettingSwitchRow(
+                        title: localeStore.t("mcp_server"),
+                        icon: .code,
+                        iconColor: theme.iconColors.indigo,
+                        isOn: settingsStore.snapshot.enableMcpServer
+                    ) { enabled in
+                        updateMcpEnabled(enabled)
+                    }
+                    .disabled(isUpdatingServer)
+
+                    SettingRowDivider(leadingInset: 56)
+
                     HStack(spacing: CrossPasteUISize.medium) {
                         SettingIconBadge(icon: .code, iconColor: theme.iconColors.indigo)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(localeStore.t("mcp_settings"))
-                                .font(theme.font(size: 14, weight: .medium))
-                                .foregroundStyle(theme.onSurface)
-                            Text(localeStore.t("mcp_settings_desc"))
-                                .font(theme.font(size: 12, weight: .regular))
-                                .foregroundStyle(theme.onSurfaceVariant)
-                        }
-                        Spacer(minLength: 0)
+                        Text(localeStore.t("mcp_server_port"))
+                            .font(theme.font(size: 14, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .lineLimit(1)
+                        Spacer(minLength: CrossPasteUISize.tiny)
+                        portCounterControl
                     }
-                    .padding(CrossPasteUISize.medium)
+                    .padding(.horizontal, CrossPasteUISize.medium)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
                 }
 
-                HStack(alignment: .top, spacing: CrossPasteUISize.small2X) {
-                    CrossPasteIconView(.infoFilled, size: 16)
-                        .foregroundStyle(theme.infoColor)
-                        .padding(.top, 1)
-                    Text("Built-in MCP server support for the native desktop rewrite is scheduled for a follow-up release.")
-                        .font(theme.font(size: 12, weight: .regular))
-                        .foregroundStyle(theme.onSurface)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
+                SettingSectionHeader(
+                    title: localeStore.t("mcp_claude_config_hint"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                SettingSectionCard {
+                    VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
+                        Text(mcpCommand)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(mcpCommand, forType: .string)
+                            notificationStore.pushLocal(
+                                title: localeStore.t("mcp_config_copied"),
+                                messageType: .success,
+                                durationMs: 2_500
+                            )
+                        } label: {
+                            Text(localeStore.t("mcp_copy_config"))
+                                .font(theme.font(size: 13, weight: .semibold))
+                                .foregroundStyle(theme.onPrimary)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(Capsule().fill(theme.primary))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(CrossPasteUISize.medium)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(CrossPasteUISize.small2X)
-                .background(theme.infoContainer)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
+        }
+        .onAppear {
+            portText = "\(displayPort)"
+        }
+        .onChange(of: settingsStore.snapshot.mcpServerPort) { _, _ in
+            if !isPortFieldFocused {
+                portText = "\(displayPort)"
+            }
+        }
+        .onChange(of: isPortFieldFocused) { _, focused in
+            if !focused {
+                commitPortText()
+            }
+        }
+    }
+
+    private var portCounterControl: some View {
+        HStack(spacing: 6) {
+            Button {
+                stepPort(by: -1)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.surfaceContainerHighest)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(isUpdatingServer || Int(displayPort) <= Self.validPortRange.lowerBound)
+
+            TextField("", text: $portText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                .foregroundStyle(theme.onSurface)
+                .multilineTextAlignment(.center)
+                .frame(width: 64)
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.surfaceContainerHighest)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(isPortFieldFocused ? theme.primary : theme.outlineVariant, lineWidth: 1)
+                )
+                .focused($isPortFieldFocused)
+                .disabled(isUpdatingServer)
+                .onSubmit {
+                    commitPortText()
+                }
+
+            Button {
+                stepPort(by: 1)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.surfaceContainerHighest)
+                    )
+            }
+            .buttonStyle(.plain)
+            .disabled(isUpdatingServer || Int(displayPort) >= Self.validPortRange.upperBound)
+        }
+    }
+
+    private func updateMcpEnabled(_ enabled: Bool) {
+        guard !isUpdatingServer else { return }
+        isUpdatingServer = true
+        settingsStore.updateAsync(SettingsPatch(enableMcpServer: enabled)) { ok in
+            isUpdatingServer = false
+            if !ok {
+                notificationStore.pushLocal(
+                    title: localeStore.t("mcp_server_update_failed"),
+                    message: settingsStore.lastErrorMessage,
+                    messageType: .error,
+                    durationMs: 3_500
+                )
+            }
+        }
+    }
+
+    private func stepPort(by delta: Int) {
+        let base = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? Int(displayPort)
+        let next = min(max(base + delta, Self.validPortRange.lowerBound), Self.validPortRange.upperBound)
+        portText = "\(next)"
+        commitPort(UInt16(next))
+    }
+
+    private func commitPortText() {
+        let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Int(trimmed), Self.validPortRange.contains(parsed) else {
+            portText = "\(displayPort)"
+            return
+        }
+        commitPort(UInt16(parsed))
+    }
+
+    private func commitPort(_ port: UInt16) {
+        guard port != displayPort, !isUpdatingServer else {
+            portText = "\(displayPort)"
+            return
+        }
+        isUpdatingServer = true
+        settingsStore.updateAsync(SettingsPatch(mcpServerPort: port)) { ok in
+            isUpdatingServer = false
+            portText = "\(displayPort)"
+            if !ok {
+                notificationStore.pushLocal(
+                    title: localeStore.t("mcp_server_update_failed"),
+                    message: settingsStore.lastErrorMessage,
+                    messageType: .error,
+                    durationMs: 3_500
+                )
+            }
         }
     }
 }

@@ -459,7 +459,11 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
         case .mcpSettings:
-            McpExtensionView(localeStore: localeStore)
+            McpExtensionView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                notificationStore: notificationStore
+            )
         case .plugins:
             PluginsExtensionView(
                 localeStore: localeStore,

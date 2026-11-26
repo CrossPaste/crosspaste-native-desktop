@@ -666,6 +666,63 @@ mod tests {
             assert_eq!(fs::read(&paths[0]).unwrap(), old_first);
             assert_eq!(fs::read(&paths[1]).unwrap(), old_tail);
 
+            // An MCP-sourced file paste stays excluded from automatic history pull, yet explicit
+            // send with push->pull fallback delivers its chunks to the targeted peer.
+            let mcp_bytes = b"mcp-explicit-pull-fallback".to_vec();
+            fs::write(remote_root.path().join("mcp-sent.bin"), &mcp_bytes).unwrap();
+            let mcp_item = create::files(
+                Vec::new(),
+                Some(remote_root.path().to_str().unwrap().into()),
+                vec!["mcp-sent.bin".into()],
+                [(
+                    "mcp-sent.bin".into(),
+                    FileInfoTree::File {
+                        size: mcp_bytes.len() as i64,
+                        hash: "mcp-sent.bin".into(),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                None,
+            );
+            let mut mcp_paste = PasteData {
+                app_instance_id: sender.id().into(),
+                source: Some("MCP".into()),
+                size: mcp_item.size,
+                hash: mcp_item.hash.clone(),
+                paste_type: PasteType::FILE.code,
+                paste_appear_item: Some(PasteItem::Files(mcp_item)),
+                ..PasteData::default()
+            };
+            mcp_paste.id = remote
+                .create_paste_data(&mcp_paste, Some(paste_state::LOADED))
+                .unwrap();
+            assert!(
+                remote
+                    .get_recent_paste_data_after_id(0, 50)
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.id != mcp_paste.id)
+            );
+            let mcp_hash = mcp_paste.hash.clone();
+            assert_eq!(
+                send.push_files(mcp_paste, desktop.id(), &receiver).await,
+                Ok(FileSendOutcome::PullAccepted),
+            );
+            wait_until(|| {
+                history()
+                    .iter()
+                    .any(|row| row.hash == mcp_hash && row.paste_state == paste_state::LOADED)
+            })
+            .await;
+            let rows = history();
+            let received_mcp = rows.iter().find(|row| row.hash == mcp_hash).unwrap();
+            let mcp_paths = get_file_paths(
+                received_mcp.paste_appear_item.as_ref().unwrap(),
+                local.user_data_path_provider(),
+            );
+            assert_eq!(fs::read(&mcp_paths[0]).unwrap(), mcp_bytes);
+
             drop(remote_server);
             manager
                 .get_sync_handler(sender.id())
