@@ -503,6 +503,43 @@ internal sealed class FakeHost : ICrossPasteHost
     public void PairingQrStart() => RecordedDeviceCommands.Enqueue("qr_start");
     public void PairingQrStop() => RecordedDeviceCommands.Enqueue("qr_stop");
 
+    public ShortcutKeyViewModel[] ShortcutsCatalog { get; set; } = WindowsShortcutKeyMapper.DefaultWindowsCatalog();
+    public ShortcutsSnapshot ShortcutsSnapshotValue { get; set; } = WindowsShortcutKeyMapper.DefaultWindowsSnapshot();
+    public ShortcutsListener? ActiveShortcutsListener { get; private set; }
+    public FakeShortcutsSubscription? LastShortcutsSubscription { get; private set; }
+    public Func<ShortcutAction, int[], ShortcutUpdateResult>? OnUpdateShortcut { get; set; }
+    public Func<ShortcutPasteKind, PasteWriteOutcome?>? OnPrepareShortcutPaste { get; set; }
+
+    public ShortcutKeyViewModel[] ShortcutKeyCatalog() => ShortcutsCatalog;
+    public ShortcutsSnapshot CurrentShortcuts() => ShortcutsSnapshotValue;
+
+    public ShortcutUpdateResult UpdateShortcut(ShortcutAction action, int[] keyCodes)
+    {
+        if (OnUpdateShortcut is not null)
+        {
+            return OnUpdateShortcut(action, keyCodes);
+        }
+
+        var normalized = WindowsShortcutKeyMapper.Normalize(keyCodes, ShortcutsCatalog);
+        var updatedBindings = ShortcutsSnapshotValue.Bindings
+            .Select(b => b.Action == action ? new ShortcutBindingViewModel(action, normalized, false) : b)
+            .ToArray();
+        ShortcutsSnapshotValue = new ShortcutsSnapshot(ShortcutsSnapshotValue.Revision + 1, updatedBindings);
+        return new ShortcutUpdateResult.Updated(ShortcutsSnapshotValue);
+    }
+
+    public IShortcutsSubscriptionHandle SubscribeShortcuts(ShortcutsListener listener)
+    {
+        ActiveShortcutsListener = listener;
+        LastShortcutsSubscription = new FakeShortcutsSubscription();
+        return LastShortcutsSubscription;
+    }
+
+    public PasteWriteOutcome? PrepareShortcutPaste(ShortcutPasteKind kind)
+        => OnPrepareShortcutPaste is not null
+            ? OnPrepareShortcutPaste(kind)
+            : new PasteWriteOutcome(PasteId: 1, WrittenToClipboard: true, ReadyToPaste: true);
+
     public void Shutdown()
     {
         ShutdownCount++;
@@ -515,13 +552,30 @@ internal sealed class FakeHost : ICrossPasteHost
     }
 }
 
+internal sealed class FakeShortcutsSubscription : IShortcutsSubscriptionHandle, IDisposable
+{
+    public bool IsCancelled { get; private set; }
+    public bool IsDisposed { get; private set; }
+    public void Cancel() => IsCancelled = true;
+    public void Dispose() => IsDisposed = true;
+}
+
 internal sealed class FakeKeystrokeDispatcher : IPasteKeystrokeDispatcher
 {
     public bool ShouldSucceed { get; set; } = true;
     public int CtrlVCount { get; private set; }
+    public List<WindowsPasteKeySpec> SentSpecs { get; } = new();
+
     public bool SendCtrlV()
     {
         CtrlVCount++;
+        return ShouldSucceed;
+    }
+
+    public bool SendPasteShortcut(WindowsPasteKeySpec spec)
+    {
+        CtrlVCount++;
+        SentSpecs.Add(spec);
         return ShouldSucceed;
     }
 }
@@ -1604,5 +1658,281 @@ public sealed class CoreLogicTests
         Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(secondAdd, firstAdd, AddDeviceOutcome.Added));
         Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(new DevicesDialog.CurrentDevice(), firstAdd, AddDeviceOutcome.Added));
         Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(null, firstAdd, AddDeviceOutcome.Added));
+    }
+
+    [Fact]
+    public void WindowsShortcutKeyMapper_CatalogAndDefaultsMatchKotlinWindowsSpec()
+    {
+        var catalog = WindowsShortcutKeyMapper.DefaultWindowsCatalog();
+        Assert.Equal(81, catalog.Length);
+        Assert.Equal(81, catalog.Select(k => k.Code).Distinct().Count());
+        Assert.Equal(4, catalog.Count(k => k.IsModifier));
+
+        var snapshot = WindowsShortcutKeyMapper.DefaultWindowsSnapshot(catalog);
+        Assert.Equal(11, snapshot.Bindings.Length);
+
+        var paste = snapshot.Bindings.Single(b => b.Action == ShortcutAction.Paste);
+        Assert.Equal(new[] { "Ctrl", "V" }, paste.Keys.Select(k => k.Label).ToArray());
+
+        var showMain = snapshot.Bindings.Single(b => b.Action == ShortcutAction.ShowMain);
+        Assert.Equal(new[] { "Shift", "Win", "," }, showMain.Keys.Select(k => k.Label).ToArray());
+
+        var showSearch = snapshot.Bindings.Single(b => b.Action == ShortcutAction.ShowSearch);
+        Assert.Equal(new[] { "Shift", "Win", "Space" }, showSearch.Keys.Select(k => k.Label).ToArray());
+
+        var hideWindow = snapshot.Bindings.Single(b => b.Action == ShortcutAction.HideWindow);
+        Assert.Equal(new[] { "Esc" }, hideWindow.Keys.Select(k => k.Label).ToArray());
+        Assert.True(WindowsShortcutKeyMapper.IsBareEscapeBinding(hideWindow));
+
+        var showPastePanel = snapshot.Bindings.Single(b => b.Action == ShortcutAction.ShowPastePanel);
+        Assert.Empty(showPastePanel.Keys);
+    }
+
+    [Fact]
+    public void WindowsShortcutKeyMapper_CaptureNormalizesAndValidatesRuntimeDispatchRules()
+    {
+        var catalog = WindowsShortcutKeyMapper.DefaultWindowsCatalog();
+
+        // Modifier-only press returns live sorted modifiers (Ctrl -> Alt -> Shift -> Win).
+        var mods = WindowsShortcutKeyMapper.CaptureOnKeyDown(
+            WindowsShortcutKeyMapper.VkRWin,
+            ctrl: true,
+            alt: false,
+            shift: true,
+            win: false,
+            catalog);
+        Assert.NotNull(mods);
+        Assert.Equal(new[] { "Ctrl", "Shift", "Win" }, mods!.Select(k => k.Label).ToArray());
+
+        // Non-modifier + modifiers normalizes to canonical order.
+        var combo = WindowsShortcutKeyMapper.CaptureOnKeyDown(
+            0x54, // VK_T
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: true,
+            catalog);
+        Assert.NotNull(combo);
+        Assert.Equal(new[] { "Ctrl", "Alt", "Win", "T" }, combo!.Select(k => k.Label).ToArray());
+
+        // Unsupported virtual key returns null so existing capture is preserved.
+        Assert.Null(WindowsShortcutKeyMapper.CaptureOnKeyDown(0xFF, false, false, false, false, catalog));
+
+        // Win32 RegisterHotKey spec checks.
+        var validBinding = new ShortcutBindingViewModel(ShortcutAction.PastePlainText, combo!, false);
+        var spec = WindowsShortcutKeyMapper.Win32HotKeySpec(validBinding);
+        Assert.Equal(
+            new WindowsHotKeySpec(
+                WindowsShortcutKeyMapper.ModControl | WindowsShortcutKeyMapper.ModAlt | WindowsShortcutKeyMapper.ModWin,
+                0x54),
+            spec);
+
+        // Reserved paste conflict or HideWindow/Paste actions never register a global Win32 hotkey.
+        Assert.Null(WindowsShortcutKeyMapper.Win32HotKeySpec(validBinding with { HasReservedPasteConflict = true }));
+        Assert.Null(WindowsShortcutKeyMapper.Win32HotKeySpec(validBinding with { Action = ShortcutAction.HideWindow }));
+        Assert.Null(WindowsShortcutKeyMapper.Win32HotKeySpec(validBinding with { Action = ShortcutAction.Paste }));
+
+        // Bare non-function key rejected for global hotkey actions, but F5 is accepted.
+        var bareA = WindowsShortcutKeyMapper.Normalize([30], catalog);
+        var bareF5 = WindowsShortcutKeyMapper.Normalize([63], catalog);
+        var bareEsc = WindowsShortcutKeyMapper.Normalize([WindowsShortcutKeyMapper.VcEscape], catalog);
+        Assert.False(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.ShowSearch, bareA));
+        Assert.False(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.ShowSearch, mods!));
+        Assert.True(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.ShowSearch, bareF5));
+        Assert.True(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.ShowSearch, Array.Empty<ShortcutKeyViewModel>()));
+
+        // HideWindow allows bare Esc or modified key, but rejects modifier-only.
+        Assert.True(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.HideWindow, bareEsc));
+        Assert.True(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.HideWindow, combo!));
+        Assert.False(WindowsShortcutKeyMapper.IsSupportedBinding(ShortcutAction.HideWindow, mods!));
+
+        // MatchesKeyDown matches exact chord for HideWindow.
+        var hideBinding = new ShortcutBindingViewModel(ShortcutAction.HideWindow, combo!, false);
+        Assert.True(WindowsShortcutKeyMapper.MatchesKeyDown(hideBinding, 0x54, ctrl: true, alt: true, shift: false, win: true, catalog));
+        Assert.False(WindowsShortcutKeyMapper.MatchesKeyDown(hideBinding, 0x54, ctrl: true, alt: false, shift: false, win: true, catalog));
+    }
+
+    [Fact]
+    public void ShortcutsStore_AttachMonotonicRevisionEditingAndValidationToastsWork()
+    {
+        var dispatcher = new ImmediateUiDispatcher();
+        var host = new FakeHost();
+        var localeStore = new LocaleStore(dispatcher);
+        var notificationStore = new NotificationStore(dispatcher);
+        using var store = new ShortcutsStore(dispatcher);
+
+        var editingModes = new List<bool>();
+        store.EditingModeChanged += editingModes.Add;
+
+        store.Attach(host);
+        Assert.True(store.IsAttached);
+        Assert.Equal("Ctrl+V", store.PasteShortcutDisplayString);
+
+        // Editing mode transitions suspend/resume hotkeys cleanly.
+        store.BeginEditing(ShortcutAction.PastePlainText);
+        store.BeginEditing(ShortcutAction.PastePrimaryType);
+        store.EndEditing();
+        Assert.Equal(new[] { true, false }, editingModes);
+
+        // Monotonic revision ignores stale callbacks from host listener.
+        var rev5 = host.ShortcutsSnapshotValue with { Revision = 5 };
+        var rev3 = host.ShortcutsSnapshotValue with { Revision = 3 };
+        host.ShortcutsSnapshotValue = rev5;
+        host.ActiveShortcutsListener!.OnSnapshot(rev5);
+        Assert.Equal(5UL, store.Snapshot.Revision);
+        host.ActiveShortcutsListener!.OnSnapshot(rev3);
+        Assert.Equal(5UL, store.Snapshot.Revision);
+
+        // Invalid bare typing key rejected with error toast without calling host.
+        var bareA = WindowsShortcutKeyMapper.Normalize([30], store.KeyCatalog);
+        Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, bareA, localeStore, notificationStore));
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Contains("modifier", notificationStore.ActiveToasts[0].Title, StringComparison.OrdinalIgnoreCase);
+
+        // Reserved paste conflict produces error toast.
+        host.OnUpdateShortcut = (_, _) => new ShortcutUpdateResult.ReservedForPaste();
+        var ctrlV = WindowsShortcutKeyMapper.Normalize([WindowsShortcutKeyMapper.VcControl, WindowsShortcutKeyMapper.VcV], store.KeyCatalog);
+        Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, ctrlV, localeStore, notificationStore));
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Contains("reserved", notificationStore.ActiveToasts[0].Title, StringComparison.OrdinalIgnoreCase);
+
+        // Already-assigned conflict names the conflicting action.
+        host.OnUpdateShortcut = (_, _) => new ShortcutUpdateResult.AlreadyAssigned(ShortcutAction.ShowSearch);
+        var shiftWinSpace = WindowsShortcutKeyMapper.Normalize(
+            [WindowsShortcutKeyMapper.VcShift, WindowsShortcutKeyMapper.VcMeta, WindowsShortcutKeyMapper.VcSpace],
+            store.KeyCatalog);
+        Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, shiftWinSpace, localeStore, notificationStore));
+        Assert.Contains("Show or hide search window", notificationStore.ActiveToasts[0].Title, StringComparison.Ordinal);
+
+        // OS-level registration probe rejects shortcuts already taken by Windows/other apps without persisting.
+        var updateCalls = 0;
+        host.OnUpdateShortcut = (_, _) =>
+        {
+            updateCalls++;
+            return new ShortcutUpdateResult.Updated(host.ShortcutsSnapshotValue);
+        };
+        store.CanRegisterGlobalShortcut = (_, _) => false;
+        var ctrlShiftT = WindowsShortcutKeyMapper.Normalize([WindowsShortcutKeyMapper.VcControl, WindowsShortcutKeyMapper.VcShift, 20], store.KeyCatalog);
+        Assert.False(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, ctrlShiftT, localeStore, notificationStore));
+        Assert.Equal(0, updateCalls);
+        Assert.Empty(store.Keys(ShortcutAction.PastePlainText));
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+        Assert.Contains("Ctrl+Shift+T", notificationStore.ActiveToasts[0].Title, StringComparison.Ordinal);
+
+        // Failed registration state tracking notifies listeners when startup/sync registration fails.
+        var regNotifications = 0;
+        store.RegistrationStateChanged += () => regNotifications++;
+        store.SetRegistrationFailedActions([ShortcutAction.ShowSearch]);
+        Assert.True(store.IsRegistrationFailed(ShortcutAction.ShowSearch));
+        Assert.False(store.IsRegistrationFailed(ShortcutAction.ShowMain));
+        Assert.Equal(1, regNotifications);
+        store.SetRegistrationFailedActions([]);
+        Assert.False(store.IsRegistrationFailed(ShortcutAction.ShowSearch));
+        Assert.Equal(2, regNotifications);
+
+        // Valid combination succeeds once OS probe accepts it.
+        store.CanRegisterGlobalShortcut = (_, _) => true;
+        host.OnUpdateShortcut = null;
+        Assert.True(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, ctrlShiftT, localeStore, notificationStore));
+        Assert.Equal(new[] { "Ctrl", "Shift", "T" }, store.Keys(ShortcutAction.PastePlainText).Select(k => k.Label).ToArray());
+
+        // Empty capture clears the binding.
+        Assert.True(store.SubmitCapturedKeys(ShortcutAction.PastePlainText, Array.Empty<ShortcutKeyViewModel>(), localeStore, notificationStore));
+        Assert.Empty(store.Keys(ShortcutAction.PastePlainText));
+
+        store.Detach();
+        Assert.True(host.LastShortcutsSubscription!.IsCancelled);
+        Assert.True(host.LastShortcutsSubscription.IsDisposed);
+    }
+
+    [Fact]
+    public async Task PasteActionController_GlobalShortcutPasteWaitsForModifierReleaseAndSendsConfiguredSpec()
+    {
+        var dispatcher = new ImmediateUiDispatcher();
+        var keystrokes = new FakeKeystrokeDispatcher();
+        var controller = new PasteActionController(dispatcher, keystrokes);
+        var host = new FakeHost();
+
+        // 1. No item available -> completes cleanly without injecting keystrokes.
+        host.OnPrepareShortcutPaste = _ => null;
+        var noItemTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.RemoteLast,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => false,
+            onBeforeSendKeystroke: null,
+            onComplete: r => noItemTcs.TrySetResult(r)));
+        Assert.IsType<ShortcutPasteDispatchResult.NoItemAvailable>(await noItemTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(0, keystrokes.CtrlVCount);
+
+        // 2. Waits until held modifiers release, checks foreground target, calls suppression hook, and sends custom paste chord.
+        host.OnPrepareShortcutPaste = _ => new PasteWriteOutcome(PasteId: 1, WrittenToClipboard: true, ReadyToPaste: true);
+        var pollCount = 0;
+        var suppressed = false;
+        var customSpec = new WindowsPasteKeySpec([WindowsShortcutKeyMapper.VkShift], 0x2D); // Shift+Insert
+        var pastedTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.PlainText,
+            host,
+            customSpec,
+            areShortcutModifiersDown: () => Interlocked.Increment(ref pollCount) < 3,
+            onBeforeSendKeystroke: () => suppressed = true,
+            onComplete: r => pastedTcs.TrySetResult(r),
+            isTargetForeground: () => true,
+            modifierReleaseTimeout: TimeSpan.FromMilliseconds(500),
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.FromMilliseconds(5)));
+
+        Assert.IsType<ShortcutPasteDispatchResult.PastedAutomatically>(await pastedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(pollCount >= 3);
+        Assert.True(suppressed);
+        Assert.Single(keystrokes.SentSpecs);
+        Assert.Equal(0x2D, keystrokes.SentSpecs[0].TriggerVirtualKey);
+
+        // 3. Modifiers still held after timeout -> skips SendInput and falls back to CopiedManualPasteRequired.
+        var countBeforeTimeout = keystrokes.SentSpecs.Count;
+        var heldTimeoutTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.PlainText,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => true,
+            onBeforeSendKeystroke: null,
+            onComplete: r => heldTimeoutTcs.TrySetResult(r),
+            isTargetForeground: () => true,
+            modifierReleaseTimeout: TimeSpan.FromMilliseconds(30),
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.Zero));
+        Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await heldTimeoutTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(countBeforeTimeout, keystrokes.SentSpecs.Count);
+
+        // 4. Foreground window changed before send -> skips SendInput and falls back to CopiedManualPasteRequired.
+        var focusChangedTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.PlainText,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => false,
+            onBeforeSendKeystroke: null,
+            onComplete: r => focusChangedTcs.TrySetResult(r),
+            isTargetForeground: () => false,
+            releaseSettleDelay: TimeSpan.Zero));
+        Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await focusChangedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(countBeforeTimeout, keystrokes.SentSpecs.Count);
+
+        // 5. Keystroke failure degrades to CopiedManualPasteRequired.
+        keystrokes.ShouldSucceed = false;
+        var fallbackTcs = new TaskCompletionSource<ShortcutPasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformGlobalShortcutPaste(
+            ShortcutPasteKind.LocalLast,
+            host,
+            WindowsPasteKeySpec.DefaultCtrlV,
+            areShortcutModifiersDown: () => false,
+            onBeforeSendKeystroke: null,
+            onComplete: r => fallbackTcs.TrySetResult(r),
+            isTargetForeground: () => true,
+            releaseSettleDelay: TimeSpan.Zero));
+        Assert.IsType<ShortcutPasteDispatchResult.CopiedManualPasteRequired>(await fallbackTcs.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 }

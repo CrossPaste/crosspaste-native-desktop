@@ -2,6 +2,7 @@ using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -9,6 +10,8 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
+using Windows.System;
+using Windows.UI.Core;
 using WinRT.Interop;
 
 namespace CrossPaste.Windows;
@@ -23,6 +26,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
+    private readonly ShortcutsStore _shortcutsStore;
     private readonly NotificationStore _notificationStore;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
@@ -32,6 +36,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly nint _hwnd;
     private readonly NotificationToastOverlay _toastOverlay;
     private readonly DevicesModalOverlay _devicesModalOverlay;
+    private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
@@ -54,6 +59,7 @@ public sealed partial class CrossPasteMainWindow : Window
         LocaleStore localeStore,
         SettingsStore settingsStore,
         DevicesStore devicesStore,
+        ShortcutsStore shortcutsStore,
         NotificationStore notificationStore,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
@@ -63,6 +69,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _localeStore = localeStore;
         _settingsStore = settingsStore;
         _devicesStore = devicesStore;
+        _shortcutsStore = shortcutsStore;
         _notificationStore = notificationStore;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
@@ -76,8 +83,18 @@ public sealed partial class CrossPasteMainWindow : Window
 
         var initialFontUri = _settingsStore.Snapshot.Font;
         _devicesModalOverlay = new DevicesModalOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
-        _devicesModalOverlay.ModalOpenChanged += OnDevicesModalOpenChanged;
+        _devicesModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         DevicesModalOverlayHost.Children.Add(_devicesModalOverlay);
+
+        _shortcutsModalOverlay = new ShortcutsModalOverlay(
+            _localeStore,
+            _shortcutsStore,
+            _notificationStore,
+            _hwnd,
+            _palette,
+            initialFontUri);
+        _shortcutsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        ShortcutsModalOverlayHost.Children.Add(_shortcutsModalOverlay);
         SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
@@ -91,6 +108,9 @@ public sealed partial class CrossPasteMainWindow : Window
         _settingsStore.ErrorChanged += OnSettingsErrorChanged;
         _devicesStore.DevicesChanged += OnDevicesChanged;
         _devicesStore.ActiveDialogChanged += OnActiveDialogChanged;
+        _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
+        _shortcutsStore.RegistrationStateChanged += OnShortcutsRegistrationStateChanged;
+        _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
 
@@ -98,7 +118,9 @@ public sealed partial class CrossPasteMainWindow : Window
         ApplyVisualsAndRebuild();
     }
 
+    public nint Hwnd => _hwnd;
     public bool IsWindowVisible => _isVisible;
+    public bool HasActiveModal => _devicesModalOverlay.IsModalOpen || _shortcutsModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
     public void ShowRoute(
@@ -140,6 +162,7 @@ public sealed partial class CrossPasteMainWindow : Window
             RebuildRouteContent();
         }
         _devicesModalOverlay.Refresh();
+        _shortcutsModalOverlay.Refresh();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
 
@@ -163,6 +186,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _isVisible = false;
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
+        _shortcutsStore.EndEditing();
         SyncPairingLifecycle();
         RunActiveRouteCleanups();
         _onEndSearchWindowHeightPreview();
@@ -175,11 +199,14 @@ public sealed partial class CrossPasteMainWindow : Window
         _isVisible = false;
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
+        _shortcutsStore.EndEditing();
         SyncPairingLifecycle();
         RunActiveRouteCleanups();
-        _devicesModalOverlay.ModalOpenChanged -= OnDevicesModalOpenChanged;
+        _devicesModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _shortcutsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
+        _shortcutsModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
@@ -188,6 +215,9 @@ public sealed partial class CrossPasteMainWindow : Window
         _settingsStore.ErrorChanged -= OnSettingsErrorChanged;
         _devicesStore.DevicesChanged -= OnDevicesChanged;
         _devicesStore.ActiveDialogChanged -= OnActiveDialogChanged;
+        _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
+        _shortcutsStore.RegistrationStateChanged -= OnShortcutsRegistrationStateChanged;
+        _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
 
@@ -362,18 +392,82 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.Refresh();
     }
 
-    private void OnDevicesModalOpenChanged(bool isOpen)
+    private void OnShortcutsChanged(ShortcutsSnapshot _)
     {
-        SplitGrid.IsHitTestVisible = !isOpen;
+        if (_isVisible && _router.CurrentRoute == MainWindowRoute.ShortcutKeys)
+        {
+            RebuildRouteContent();
+        }
+    }
+
+    private void OnShortcutsRegistrationStateChanged()
+    {
+        if (_isVisible && _router.CurrentRoute == MainWindowRoute.ShortcutKeys)
+        {
+            RebuildRouteContent();
+        }
+    }
+
+    private void OnShortcutEditingActionChanged(ShortcutAction? _)
+    {
+        _shortcutsModalOverlay.Refresh();
+    }
+
+    private void OnAnyModalOpenChanged(bool _)
+    {
+        SplitGrid.IsHitTestVisible = !HasActiveModal;
     }
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (_devicesModalOverlay.IsModalOpen)
+        if (_shortcutsModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _shortcutsModalOverlay.FocusActiveModal();
+        }
+        else if (_devicesModalOverlay.IsModalOpen)
         {
             args.TryCancel();
             _devicesModalOverlay.FocusActiveModal();
         }
+    }
+
+    private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (!_isVisible || HasActiveModal || _shortcutsStore.ActiveEditingAction is not null)
+        {
+            return;
+        }
+
+        var hideBinding = _shortcutsStore.Binding(ShortcutAction.HideWindow);
+        if (hideBinding is null)
+        {
+            return;
+        }
+
+        var ctrl = IsVirtualKeyDown(VirtualKey.Control);
+        var alt = IsVirtualKeyDown(VirtualKey.Menu);
+        var shift = IsVirtualKeyDown(VirtualKey.Shift);
+        var win = IsVirtualKeyDown(VirtualKey.LeftWindows) || IsVirtualKeyDown(VirtualKey.RightWindows);
+
+        if (WindowsShortcutKeyMapper.MatchesKeyDown(
+            hideBinding,
+            (uint)e.Key,
+            ctrl,
+            alt,
+            shift,
+            win,
+            _shortcutsStore.KeyCatalog))
+        {
+            e.Handled = true;
+            HideWindow();
+        }
+    }
+
+    private static bool IsVirtualKeyDown(VirtualKey key)
+    {
+        var state = InputKeyboardSource.GetKeyStateForCurrentThread(key);
+        return (state & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
     }
 
     private void OnSettingsChanged(SettingsSnapshot next)
@@ -467,6 +561,7 @@ public sealed partial class CrossPasteMainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(ErrorBannerText, fontUri);
         _toastOverlay.UpdateAppearance(_palette, fontUri);
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
+        _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
@@ -688,6 +783,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 LocaleStore: _localeStore,
                 SettingsStore: _settingsStore,
                 DevicesStore: _devicesStore,
+                ShortcutsStore: _shortcutsStore,
                 NotificationStore: _notificationStore,
                 Router: _router,
                 Palette: _palette,

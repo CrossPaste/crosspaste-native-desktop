@@ -65,6 +65,26 @@ public sealed class FfiSmokeTests
                 host.PairingQrStart();
                 host.PairingQrStop();
 
+                // Verify live Global Shortcuts FFI round-trip (catalog, validation, update, clear).
+                var catalog = host.ShortcutKeyCatalog();
+                Assert.Equal(81, catalog.Length);
+                var shortcuts = host.CurrentShortcuts();
+                Assert.Contains(shortcuts.Bindings, b => b.Action == ShortcutAction.ShowSearch && b.Keys.Length > 0);
+                var reserved = host.UpdateShortcut(
+                    ShortcutAction.PastePlainText,
+                    [WindowsShortcutKeyMapper.VcControl, WindowsShortcutKeyMapper.VcV]);
+                Assert.IsType<ShortcutUpdateResult.ReservedForPaste>(reserved);
+                var updated = host.UpdateShortcut(
+                    ShortcutAction.PastePlainText,
+                    [WindowsShortcutKeyMapper.VcControl, WindowsShortcutKeyMapper.VcShift, 20]);
+                var updatedOk = Assert.IsType<ShortcutUpdateResult.Updated>(updated);
+                Assert.Contains(
+                    updatedOk.Snapshot.Bindings,
+                    b => b.Action == ShortcutAction.PastePlainText
+                        && b.Keys.Select(k => k.Label).SequenceEqual(["Ctrl", "Shift", "T"]));
+                var cleared = host.UpdateShortcut(ShortcutAction.PastePlainText, Array.Empty<int>());
+                Assert.IsType<ShortcutUpdateResult.Updated>(cleared);
+
                 var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,
