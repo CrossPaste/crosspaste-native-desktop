@@ -27,4 +27,10 @@ pub trait ImageWriter: Send + Sync {
 
     /// Decodes `data` and encodes the first image as PNG bytes (for clipboard writes).
     fn encode_png(&self, data: &[u8]) -> Option<Vec<u8>>;
+
+    /// Encodes straight 8-bit RGBA pixels directly as PNG bytes (for clipboard writes when a
+    /// format such as WebP was decoded by a bundled codec rather than the platform codec).
+    fn encode_rgba_png(&self, _image: &RgbaImage) -> Option<Vec<u8>> {
+        None
+    }
 }

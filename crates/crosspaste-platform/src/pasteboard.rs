@@ -107,4 +107,17 @@ pub trait Pasteboard: Send + Sync {
     /// `None` when `contents` has nothing writable or the OS write failed. When `local_only` is
     /// true, marks the content as written by CrossPaste so the capture loop skips it.
     fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64>;
+
+    /// Subscribes to real-time OS clipboard change notifications (for example, Windows
+    /// `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`) when the platform supports push
+    /// delivery.
+    ///
+    /// Returns a RAII guard whose `Drop` stops the subscription, or `None` on polling-only
+    /// platforms (such as macOS).
+    fn subscribe_changes(
+        &self,
+        _on_change: Box<dyn Fn() + Send + Sync>,
+    ) -> Option<Box<dyn Send + Sync>> {
+        None
+    }
 }
