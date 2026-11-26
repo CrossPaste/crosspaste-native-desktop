@@ -9,6 +9,11 @@ public interface IPasteKeystrokeDispatcher
     /// Returns <c>true</c> only if the OS accepted all keystroke events.
     /// </summary>
     bool SendCtrlV();
+
+    /// <summary>
+    /// Attempts to inject the configured system paste shortcut chord into the active foreground window.
+    /// </summary>
+    bool SendPasteShortcut(WindowsPasteKeySpec spec) => SendCtrlV();
 }
 
 public abstract record PasteDispatchResult
@@ -16,6 +21,14 @@ public abstract record PasteDispatchResult
     public sealed record PastedAutomatically(long PasteId) : PasteDispatchResult;
     public sealed record CopiedManualPasteRequired(long PasteId) : PasteDispatchResult;
     public sealed record Failed(string Message) : PasteDispatchResult;
+}
+
+public abstract record ShortcutPasteDispatchResult
+{
+    public sealed record NoItemAvailable : ShortcutPasteDispatchResult;
+    public sealed record PastedAutomatically : ShortcutPasteDispatchResult;
+    public sealed record CopiedManualPasteRequired : ShortcutPasteDispatchResult;
+    public sealed record Failed(string Message) : ShortcutPasteDispatchResult;
 }
 
 /// <summary>
@@ -57,12 +70,16 @@ public sealed class PasteActionController
         Action onBeforeFocusRestore,
         Func<bool> restoreFocus,
         Func<bool> isTargetForeground,
-        Action<PasteDispatchResult> onComplete)
+        Action<PasteDispatchResult> onComplete,
+        WindowsPasteKeySpec? pasteSpec = null,
+        Action? onBeforeSendKeystroke = null)
     {
         if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
         {
             return false;
         }
+
+        var effectiveSpec = pasteSpec ?? WindowsPasteKeySpec.DefaultCtrlV;
 
         _ = Task.Run(async () =>
         {
@@ -119,7 +136,8 @@ public sealed class PasteActionController
                     return;
                 }
 
-                if (!_keystrokeDispatcher.SendCtrlV())
+                onBeforeSendKeystroke?.Invoke();
+                if (!_keystrokeDispatcher.SendPasteShortcut(effectiveSpec))
                 {
                     Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
                     return;
@@ -138,6 +156,102 @@ public sealed class PasteActionController
         });
 
         return true;
+    }
+
+    /// <summary>
+    /// Executes one of the 4 global shortcut paste actions (<see cref="ShortcutPasteKind"/>),
+    /// matching Kotlin <c>DesktopShortKeysAction.kt</c>: writes the resolved item to the clipboard,
+    /// waits for held shortcut modifiers to release so they do not merge into the synthetic paste
+    /// chord, temporarily suppresses hotkey re-entry, and injects the configured paste shortcut.
+    /// </summary>
+    public bool PerformGlobalShortcutPaste(
+        ShortcutPasteKind kind,
+        ICrossPasteHost host,
+        WindowsPasteKeySpec pasteSpec,
+        Func<bool> areShortcutModifiersDown,
+        Action? onBeforeSendKeystroke,
+        Action<ShortcutPasteDispatchResult> onComplete,
+        TimeSpan? modifierReleaseTimeout = null,
+        TimeSpan? modifierPollInterval = null)
+    {
+        if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
+        {
+            return false;
+        }
+
+        var timeout = modifierReleaseTimeout ?? TimeSpan.FromMilliseconds(800);
+        var poll = modifierPollInterval ?? TimeSpan.FromMilliseconds(15);
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var outcome = host.PrepareShortcutPaste(kind);
+                if (outcome is null)
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.NoItemAvailable());
+                    return;
+                }
+
+                if (!outcome.WrittenToClipboard)
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed("Failed to write item to clipboard."));
+                    return;
+                }
+
+                if (!outcome.ReadyToPaste)
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    return;
+                }
+
+                await WaitUntilModifiersReleasedAsync(areShortcutModifiersDown, timeout, poll).ConfigureAwait(false);
+
+                onBeforeSendKeystroke?.Invoke();
+                if (!_keystrokeDispatcher.SendPasteShortcut(pasteSpec))
+                {
+                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    return;
+                }
+
+                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.PastedAutomatically());
+            }
+            catch (CrossPasteException error)
+            {
+                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
+            }
+            catch (Exception ex)
+            {
+                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed(ex.Message));
+            }
+        });
+
+        return true;
+    }
+
+    private static async Task WaitUntilModifiersReleasedAsync(
+        Func<bool> areShortcutModifiersDown,
+        TimeSpan timeout,
+        TimeSpan pollInterval)
+    {
+        if (!areShortcutModifiersDown())
+        {
+            return;
+        }
+
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline && areShortcutModifiersDown())
+        {
+            await Task.Delay(pollInterval).ConfigureAwait(false);
+        }
+    }
+
+    private void CompleteShortcut(
+        Action<ShortcutPasteDispatchResult> onComplete,
+        ShortcutPasteDispatchResult result)
+    {
+        Interlocked.Exchange(ref _inFlight, 0);
+        _dispatcher.TryEnqueue(() => onComplete(result));
     }
 
     private async Task<bool> WaitForTargetFocusAsync(Func<bool> isTargetForeground)

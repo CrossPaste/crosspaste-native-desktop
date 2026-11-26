@@ -20,7 +20,6 @@ namespace CrossPaste.Windows;
 
 public sealed partial class MainWindow : Window
 {
-    private const int HotKeyId = 0x4350;
     private const uint TrayIconId = 1;
     private const uint MenuCmdDevices = 1001;
     private const uint MenuCmdSettings = 1002;
@@ -38,10 +37,12 @@ public sealed partial class MainWindow : Window
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
+    private readonly ShortcutsStore _shortcutsStore;
     private readonly NotificationStore _notificationStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
     private readonly NotificationToastOverlay _searchToastOverlay;
+    private readonly WindowsGlobalHotKeyManager _hotKeyManager;
 
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
@@ -56,7 +57,6 @@ public sealed partial class MainWindow : Window
     private bool _isShowingHeightPreview;
     private double? _previewWindowHeight;
     private bool _platformHooksInstalled;
-    private bool _hotKeyRegistered;
     private bool _trayIconAdded;
     private bool _isQuitting;
     private bool _suppressSearchTextChanged;
@@ -80,6 +80,7 @@ public sealed partial class MainWindow : Window
         _localeStore = new LocaleStore(_dispatcher);
         _settingsStore = new SettingsStore(_dispatcher);
         _devicesStore = new DevicesStore(_dispatcher);
+        _shortcutsStore = new ShortcutsStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
@@ -119,6 +120,10 @@ public sealed partial class MainWindow : Window
 
         _hwnd = WindowNative.GetWindowHandle(this);
         _taskbarCreatedMsg = Win32Interop.RegisterWindowMessage("TaskbarCreated");
+        _hotKeyManager = new WindowsGlobalHotKeyManager(_hwnd, action =>
+            _dispatcher.TryEnqueue(() => HandleGlobalShortcutAction(action)));
+        _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
+        _shortcutsStore.EditingModeChanged += OnShortcutEditingModeChanged;
 
         CardStripScrollViewer.AddHandler(
             UIElement.PointerWheelChangedEvent,
@@ -235,6 +240,10 @@ public sealed partial class MainWindow : Window
         _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _devicesStore.RequestShowMainWindow -= OnDevicesRequestShowMainWindow;
+        _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
+        _shortcutsStore.EditingModeChanged -= OnShortcutEditingModeChanged;
+        _hotKeyManager.Dispose();
+        _shortcutsStore.Dispose();
         _devicesStore.Dispose();
         _notificationStore.Dispose();
         _settingsStore.Dispose();
@@ -386,40 +395,13 @@ public sealed partial class MainWindow : Window
         }
         _platformHooksInstalled = true;
 
-        var hotKeyRegistered = Win32Interop.RegisterHotKey(
-            _hwnd,
-            HotKeyId,
-            Win32Interop.ModAlt | Win32Interop.ModShift | Win32Interop.ModNoRepeat,
-            Win32Interop.VkV);
-
-        if (hotKeyRegistered)
-        {
-            _hotKeyRegistered = true;
-        }
-        else if (Win32Interop.RegisterHotKey(
-            _hwnd,
-            HotKeyId,
-            Win32Interop.ModControl | Win32Interop.ModAlt | Win32Interop.ModShift | Win32Interop.ModNoRepeat,
-            Win32Interop.VkV))
-        {
-            _hotKeyRegistered = true;
-        }
-        else
-        {
-            _hotKeyRegistered = false;
-            ShowNotice("Global hotkey Alt+Shift+V (and fallback Ctrl+Alt+Shift+V) is already registered.", InfoBarSeverity.Warning);
-        }
-
+        _hotKeyManager.Apply(_shortcutsStore.Snapshot);
         _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
     }
 
     private void CleanupPlatformHooks()
     {
-        if (_hotKeyRegistered)
-        {
-            Win32Interop.UnregisterHotKey(_hwnd, HotKeyId);
-            _hotKeyRegistered = false;
-        }
+        _hotKeyManager.UnregisterAll();
         if (_trayIconAdded)
         {
             Win32Interop.RemoveTrayIcon(_hwnd, TrayIconId);
@@ -440,9 +422,8 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
-        if (msg == Win32Interop.WmHotkey && (int)wParam == HotKeyId)
+        if (msg == Win32Interop.WmHotkey && _hotKeyManager.HandleHotKeyMessage((int)wParam))
         {
-            _dispatcher.TryEnqueue(TogglePanel);
             return true;
         }
 
@@ -527,13 +508,13 @@ public sealed partial class MainWindow : Window
                 break;
 
             case HostLifecycleState.Running running:
-                InstallPlatformHooks();
                 ApplySyncStatus(running.SyncStatus);
                 if (_lifecycle.ActiveHost is ICrossPasteHost host)
                 {
                     _localeStore.Attach(host);
                     _settingsStore.Attach(host);
                     _devicesStore.Attach(host);
+                    _shortcutsStore.Attach(host);
                     _notificationStore.Attach(host);
                     if (_isPanelVisible)
                     {
@@ -541,6 +522,7 @@ public sealed partial class MainWindow : Window
                         PositionBottomDockedOnActiveMonitor();
                     }
                 }
+                InstallPlatformHooks();
                 ApplyThemeAndLocaleVisuals();
                 break;
 
@@ -1244,19 +1226,42 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var isWin = IsModifierPressed(VirtualKey.LeftWindows) || IsModifierPressed(VirtualKey.RightWindows);
+        var hideBinding = _shortcutsStore.Binding(ShortcutAction.HideWindow);
+        if (hideBinding is not null
+            && WindowsShortcutKeyMapper.MatchesKeyDown(
+                hideBinding,
+                (uint)e.Key,
+                isCtrl,
+                isAlt,
+                isShift,
+                isWin,
+                _shortcutsStore.KeyCatalog))
+        {
+            HandleGlobalShortcutAction(ShortcutAction.HideWindow);
+            e.Handled = true;
+            return;
+        }
+
         if (e.Key == VirtualKey.Escape)
         {
             if (_historyStore.IsTypeMenuOpen)
             {
                 _typeFilterFlyout?.Hide();
                 _historyStore.IsTypeMenuOpen = false;
+                e.Handled = true;
+                return;
             }
-            else
+
+            // If HideWindow is unassigned or mapped to Escape, bare Esc hides the Search Window.
+            if (hideBinding is null
+                || hideBinding.Keys.Length == 0
+                || WindowsShortcutKeyMapper.IsBareEscapeBinding(hideBinding))
             {
                 HidePanel(restorePreviousFocus: true);
+                e.Handled = true;
+                return;
             }
-            e.Handled = true;
-            return;
         }
 
         var keyCode = MapKeyCode(e.Key);
@@ -1493,7 +1498,9 @@ public sealed partial class MainWindow : Window
                 Volatile.Read(ref _panelSessionId) == sessionId
                 && targetHwnd != 0
                 && Win32Interop.GetForegroundWindow() == targetHwnd,
-            onComplete: OnPasteCompleted);
+            onComplete: OnPasteCompleted,
+            pasteSpec: _shortcutsStore.PasteKeySpec,
+            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily());
     }
 
     private void OnPasteCompleted(PasteDispatchResult result)
@@ -1505,13 +1512,153 @@ public sealed partial class MainWindow : Window
                 break;
 
             case PasteDispatchResult.CopiedManualPasteRequired:
-                ShowNotice("Copied to clipboard — press Ctrl+V to paste.", InfoBarSeverity.Informational);
+                ShowNotice(
+                    _localeStore.T("paste_manually_required", ("shortcut", _shortcutsStore.PasteShortcutDisplayString)),
+                    InfoBarSeverity.Informational);
                 break;
 
             case PasteDispatchResult.Failed failed:
                 ShowNotice(failed.Message, InfoBarSeverity.Error);
                 break;
         }
+    }
+
+    private void OnShortcutsChanged(ShortcutsSnapshot next)
+    {
+        if (_platformHooksInstalled)
+        {
+            _hotKeyManager.Apply(next);
+        }
+    }
+
+    private void OnShortcutEditingModeChanged(bool isEditing)
+    {
+        _hotKeyManager.SetSuspended(isEditing);
+    }
+
+    /// <summary>
+    /// Executes any of the 10 user-configurable global shortcut actions, mirroring Kotlin
+    /// <c>DesktopShortKeysAction.kt</c> and macOS <c>AppDelegate.handleGlobalShortcutAction</c>.
+    /// </summary>
+    private void HandleGlobalShortcutAction(ShortcutAction action)
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        switch (action)
+        {
+            case ShortcutAction.Paste:
+                break;
+
+            case ShortcutAction.ShowMain:
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: false);
+                }
+                OpenManagementWindow(route: null, trigger: MainWindowTrigger.User);
+                break;
+
+            case ShortcutAction.ShowSearch:
+                TogglePanel();
+                break;
+
+            case ShortcutAction.ShowPastePanel:
+                _settingsStore.Update(new SettingsPatch(
+                    ShowPastePanelButton: !_settingsStore.Snapshot.ShowPastePanelButton));
+                break;
+
+            case ShortcutAction.HideWindow:
+                if (_isPanelVisible && _historyStore.IsTypeMenuOpen)
+                {
+                    _typeFilterFlyout?.Hide();
+                    _historyStore.IsTypeMenuOpen = false;
+                    return;
+                }
+
+                if (_managementWindow is { IsWindowVisible: true, HasActiveModal: false })
+                {
+                    _managementWindow.HideWindow();
+                }
+
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: true);
+                }
+                break;
+
+            case ShortcutAction.TogglePasteboardMonitoring:
+                {
+                    var nextEnabled = !_settingsStore.Snapshot.EnablePasteboardListening;
+                    if (_settingsStore.Update(new SettingsPatch(EnablePasteboardListening: nextEnabled))
+                        && _settingsStore.Snapshot.EnableSoundEffect)
+                    {
+                        Win32Interop.PlayToggleSound(nextEnabled);
+                    }
+                }
+                break;
+
+            case ShortcutAction.ToggleEncrypt:
+                _settingsStore.Update(new SettingsPatch(
+                    EnableEncryptSync: !_settingsStore.Snapshot.EnableEncryptSync));
+                break;
+
+            case ShortcutAction.PastePlainText:
+                PerformGlobalShortcutPaste(ShortcutPasteKind.PlainText);
+                break;
+
+            case ShortcutAction.PastePrimaryType:
+                PerformGlobalShortcutPaste(ShortcutPasteKind.PrimaryType);
+                break;
+
+            case ShortcutAction.PasteLocalLast:
+                PerformGlobalShortcutPaste(ShortcutPasteKind.LocalLast);
+                break;
+
+            case ShortcutAction.PasteRemoteLast:
+                PerformGlobalShortcutPaste(ShortcutPasteKind.RemoteLast);
+                break;
+        }
+    }
+
+    private void PerformGlobalShortcutPaste(ShortcutPasteKind kind)
+    {
+        var host = _lifecycle.ActiveHost;
+        if (host is null)
+        {
+            return;
+        }
+
+        _pasteController.PerformGlobalShortcutPaste(
+            kind: kind,
+            host: host,
+            pasteSpec: _shortcutsStore.PasteKeySpec,
+            areShortcutModifiersDown: Win32Interop.AreAnyShortcutModifiersDown,
+            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily(),
+            onComplete: result =>
+            {
+                switch (result)
+                {
+                    case ShortcutPasteDispatchResult.NoItemAvailable:
+                    case ShortcutPasteDispatchResult.PastedAutomatically:
+                        break;
+
+                    case ShortcutPasteDispatchResult.CopiedManualPasteRequired:
+                        _notificationStore.PushLocal(
+                            title: _localeStore.T(
+                                "paste_manually_required",
+                                ("shortcut", _shortcutsStore.PasteShortcutDisplayString)),
+                            messageType: NotificationMessageType.Info);
+                        break;
+
+                    case ShortcutPasteDispatchResult.Failed:
+                        _notificationStore.PushLocal(
+                            title: _localeStore.T("copy_failed"),
+                            messageType: NotificationMessageType.Error);
+                        break;
+                }
+            });
     }
 
     private async Task HandleCopyPasteAsync(long pasteId)
@@ -1649,6 +1796,7 @@ public sealed partial class MainWindow : Window
             localeStore: _localeStore,
             settingsStore: _settingsStore,
             devicesStore: _devicesStore,
+            shortcutsStore: _shortcutsStore,
             notificationStore: _notificationStore,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,

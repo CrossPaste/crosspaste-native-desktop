@@ -81,6 +81,12 @@ public interface ICrossPasteHost : IDisposable
     void PairingQrStart();
     void PairingQrStop();
 
+    ShortcutKeyViewModel[] ShortcutKeyCatalog();
+    ShortcutsSnapshot CurrentShortcuts();
+    ShortcutUpdateResult UpdateShortcut(ShortcutAction action, int[] keyCodes);
+    IShortcutsSubscriptionHandle SubscribeShortcuts(ShortcutsListener listener);
+    PasteWriteOutcome? PrepareShortcutPaste(ShortcutPasteKind kind);
+
     void Shutdown();
 }
 
@@ -205,6 +211,15 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public void PairingV3CloseAcceptanceWindow() => _inner.PairingV3CloseAcceptanceWindow();
     public void PairingQrStart() => _inner.PairingQrStart();
     public void PairingQrStop() => _inner.PairingQrStop();
+
+    public ShortcutKeyViewModel[] ShortcutKeyCatalog() => _inner.ShortcutKeyCatalog();
+    public ShortcutsSnapshot CurrentShortcuts() => _inner.CurrentShortcuts();
+    public ShortcutUpdateResult UpdateShortcut(ShortcutAction action, int[] keyCodes)
+        => _inner.UpdateShortcut(action, keyCodes);
+    public IShortcutsSubscriptionHandle SubscribeShortcuts(ShortcutsListener listener)
+        => _inner.SubscribeShortcuts(listener);
+    public PasteWriteOutcome? PrepareShortcutPaste(ShortcutPasteKind kind)
+        => _inner.PrepareShortcutPaste(kind);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
