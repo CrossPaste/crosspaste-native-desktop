@@ -1,7 +1,9 @@
+import AppKit
 import CFNetwork
 import CrossPasteCore
 import CrossPasteFFI
 import Foundation
+import SwiftUI
 import XCTest
 
 final class NotificationChangelogExtensionTests: XCTestCase {
@@ -153,5 +155,37 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(status.commandName, "crosspaste")
         XCTAssertEqual(status.linkPath, "/usr/local/bin/crosspaste")
         XCTAssertTrue(status.shells.isEmpty)
+    }
+
+    // MARK: - Reusable Animated Segmented Control
+
+    func testAnimatedSegmentedControlMetricsMatchKotlinTokens() {
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.trackCornerRadius, 12)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.trackPadding, 4)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.indicatorCornerRadius, 8)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.itemHorizontalPadding, 16)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.itemVerticalPadding, 8)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.labelFontSize, 12)
+        XCTAssertEqual(AnimatedSegmentedControlMetrics.springDampingFraction, 0.8)
+    }
+
+    @MainActor
+    func testAnimatedSegmentedControlRendersCompactlyInLightAndDarkThemes() {
+        for mode in [ThemeMode.light, ThemeMode.dark] {
+            let theme = CrossPasteTheme.resolve(themeMode: mode, systemColorScheme: .light)
+            let view = CrossPasteAnimatedSegmentedControl(
+                items: ["HTTP", "SOCKS"],
+                selectedItem: "SOCKS",
+                label: { $0 },
+                onSelect: { _ in }
+            )
+            .environment(\.crossPasteTheme, theme)
+
+            let hosting = NSHostingView(rootView: view)
+            let fitting = hosting.fittingSize
+            XCTAssertGreaterThan(fitting.width, 80)
+            XCTAssertLessThan(fitting.width, 260)
+            XCTAssertGreaterThan(fitting.height, 24)
+        }
     }
 }

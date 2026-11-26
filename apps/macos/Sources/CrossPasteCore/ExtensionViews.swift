@@ -292,13 +292,14 @@ private struct ProxySectionCard: View {
                     }
 
                     if useManualProxy {
-                        VStack(alignment: .leading, spacing: CrossPasteUISize.small2X) {
-                            Picker("", selection: $proxyProtocol) {
-                                Text("HTTP").tag("HTTP")
-                                Text("SOCKS").tag("SOCKS")
+                        VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
+                            CrossPasteAnimatedSegmentedControl(
+                                items: ["HTTP", "SOCKS"],
+                                selectedItem: proxyProtocol,
+                                label: { $0 }
+                            ) { selected in
+                                proxyProtocol = selected
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
 
                             HStack(spacing: CrossPasteUISize.tiny) {
                                 CrossPasteDialogTextField(
