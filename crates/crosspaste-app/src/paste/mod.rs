@@ -31,7 +31,7 @@ use std::sync::Arc;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_platform::pasteboard::Pasteboard;
 
-/// This platform's clipboard, or `None` where no reader exists yet (Windows and Linux).
+/// This platform's clipboard, or `None` where no reader exists yet (Linux).
 pub fn system_pasteboard() -> Option<Arc<dyn Pasteboard>> {
     #[cfg(target_os = "macos")]
     {
@@ -39,7 +39,13 @@ pub fn system_pasteboard() -> Option<Arc<dyn Pasteboard>> {
             crosspaste_platform::macos::pasteboard::MacosPasteboard::general(),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Some(Arc::new(
+            crosspaste_platform::windows::pasteboard::WindowsPasteboard::system(),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         None
     }
@@ -51,7 +57,11 @@ pub fn system_image_writer() -> Arc<dyn ImageWriter> {
     {
         Arc::new(crosspaste_platform::macos::image::MacosImageWriter)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        Arc::new(crosspaste_platform::windows::image::WindowsImageWriter)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         struct NoImageWriter;
         impl ImageWriter for NoImageWriter {
