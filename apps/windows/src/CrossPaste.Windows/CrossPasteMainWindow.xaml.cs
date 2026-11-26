@@ -22,6 +22,7 @@ public sealed partial class CrossPasteMainWindow : Window
 {
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
+    private readonly DevicesStore _devicesStore;
     private readonly NotificationStore _notificationStore;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
@@ -30,29 +31,38 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private readonly nint _hwnd;
     private readonly NotificationToastOverlay _toastOverlay;
+    private readonly DevicesModalOverlay _devicesModalOverlay;
+    private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
     private ThemePalette _palette;
     private SettingsSnapshot? _lastAppliedSettings;
     private MainWindowRoute? _lastRenderedRoute;
+    private string? _lastRenderedParameter;
+    private PairingCodePageView? _activePairingCodeView;
     private bool _hasShownOnce;
     private PixelRect? _lastPixelRect;
     private bool _alwaysOnTop;
     private bool _isVisible;
+    private bool _isMinimized;
+    private bool _allowLocalPairingAcceptance;
+    private bool _inProgrammaticShowRoute;
     private bool _allowClose;
     private bool _isBackHeaderHovered;
 
     public CrossPasteMainWindow(
         LocaleStore localeStore,
         SettingsStore settingsStore,
+        DevicesStore devicesStore,
         NotificationStore notificationStore,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
         Action onQuitApplication,
-        MainWindowRoute initialRoute = MainWindowRoute.Settings)
+        MainWindowRoute initialRoute = MainWindowRoute.Devices)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
+        _devicesStore = devicesStore;
         _notificationStore = notificationStore;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
@@ -64,12 +74,23 @@ public sealed partial class CrossPasteMainWindow : Window
         _hwnd = WindowNative.GetWindowHandle(this);
         _palette = ResolveCurrentPalette();
 
+        var initialFontUri = _settingsStore.Snapshot.Font;
+        _devicesModalOverlay = new DevicesModalOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
+        _devicesModalOverlay.ModalOpenChanged += OnDevicesModalOpenChanged;
+        DevicesModalOverlayHost.Children.Add(_devicesModalOverlay);
+        SplitGrid.GettingFocus += OnSplitGridGettingFocus;
+
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
         NotificationOverlayHost.Children.Add(_toastOverlay);
+
+        _tokenPopupOverlay = new TokenPopupOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
+        TokenPopupOverlayHost.Children.Add(_tokenPopupOverlay);
 
         _router.RouteChanged += OnRouteChanged;
         _settingsStore.SettingsChanged += OnSettingsChanged;
         _settingsStore.ErrorChanged += OnSettingsErrorChanged;
+        _devicesStore.DevicesChanged += OnDevicesChanged;
+        _devicesStore.ActiveDialogChanged += OnActiveDialogChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _notificationStore.StateChanged += OnNotificationStateChanged;
 
@@ -80,22 +101,56 @@ public sealed partial class CrossPasteMainWindow : Window
     public bool IsWindowVisible => _isVisible;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
-    public void ShowRoute(MainWindowRoute? route = null)
+    public void ShowRoute(
+        MainWindowRoute? route = null,
+        string? parameter = null,
+        MainWindowTrigger trigger = MainWindowTrigger.User)
     {
-        if (route is MainWindowRoute target)
+        var previousRoute = _router.CurrentRoute;
+        var previousParam = _router.CurrentParameter;
+        if (trigger == MainWindowTrigger.User)
         {
-            _router.NavigateAndClearStack(target);
+            _allowLocalPairingAcceptance = true;
         }
+
+        _isVisible = true;
+        _isMinimized = false;
+
+        _inProgrammaticShowRoute = true;
+        try
+        {
+            if (route is MainWindowRoute target)
+            {
+                _router.NavigateAndClearStack(target, parameter);
+            }
+        }
+        finally
+        {
+            _inProgrammaticShowRoute = false;
+        }
+
+        var routeChanged = _router.CurrentRoute != previousRoute
+            || !string.Equals(_router.CurrentParameter, previousParam, StringComparison.Ordinal);
 
         PositionAndClampWindow();
         ApplyAlwaysOnTop();
         ApplyThemeAndChrome();
-        RebuildRouteContent();
+        if (!routeChanged)
+        {
+            RebuildRouteContent();
+        }
+        _devicesModalOverlay.Refresh();
+        _tokenPopupOverlay.Refresh();
+        SyncPairingLifecycle();
+
+        if (!routeChanged && _router.CurrentRoute == MainWindowRoute.Devices)
+        {
+            _devicesStore.RefreshAllDevices();
+        }
 
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
         Activate();
         Win32Interop.SetForegroundWindow(_hwnd);
-        _isVisible = true;
     }
 
     public void HideWindow()
@@ -105,21 +160,34 @@ public sealed partial class CrossPasteMainWindow : Window
             _lastPixelRect = rect;
         }
 
+        _isVisible = false;
+        _isMinimized = false;
+        _allowLocalPairingAcceptance = false;
+        SyncPairingLifecycle();
         RunActiveRouteCleanups();
         _onEndSearchWindowHeightPreview();
-        _isVisible = false;
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
     }
 
     public void CloseForShutdown()
     {
         _allowClose = true;
+        _isVisible = false;
+        _isMinimized = false;
+        _allowLocalPairingAcceptance = false;
+        SyncPairingLifecycle();
         RunActiveRouteCleanups();
+        _devicesModalOverlay.ModalOpenChanged -= OnDevicesModalOpenChanged;
+        SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
+        _devicesModalOverlay.Detach();
+        _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
         _router.RouteChanged -= OnRouteChanged;
         _settingsStore.SettingsChanged -= OnSettingsChanged;
         _settingsStore.ErrorChanged -= OnSettingsErrorChanged;
+        _devicesStore.DevicesChanged -= OnDevicesChanged;
+        _devicesStore.ActiveDialogChanged -= OnActiveDialogChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _notificationStore.StateChanged -= OnNotificationStateChanged;
 
@@ -165,6 +233,16 @@ public sealed partial class CrossPasteMainWindow : Window
             {
                 _lastPixelRect = rect;
             }
+
+            if (args.DidPresenterChange && appWindow.Presenter is OverlappedPresenter p)
+            {
+                var nextMinimized = p.State == OverlappedPresenterState.Minimized;
+                if (nextMinimized != _isMinimized)
+                {
+                    _isMinimized = nextMinimized;
+                    SyncPairingLifecycle();
+                }
+            }
         };
 
         PositionAndClampWindow();
@@ -207,11 +285,95 @@ public sealed partial class CrossPasteMainWindow : Window
         return ThemePaletteHelper.Resolve(_settingsStore.Snapshot.ThemeMode, isSystemDark);
     }
 
+    private void SyncPairingLifecycle()
+    {
+        var isPairingCode = _router.CurrentRoute == MainWindowRoute.PairingCode;
+        _devicesStore.SetLocalPairingAcceptanceActive(_isVisible && _allowLocalPairingAcceptance && isPairingCode);
+        _devicesStore.SetPairingQrActive(_isVisible && !_isMinimized && isPairingCode);
+    }
+
     private void OnRouteChanged()
     {
+        if (!_inProgrammaticShowRoute && _isVisible && !_allowLocalPairingAcceptance)
+        {
+            _allowLocalPairingAcceptance = true;
+        }
+
         UpdateTopDecorationBar();
         RebuildSidebar();
         RebuildRouteContent();
+        SyncPairingLifecycle();
+
+        if (_isVisible && _router.CurrentRoute == MainWindowRoute.Devices)
+        {
+            _devicesStore.RefreshAllDevices();
+        }
+    }
+
+    private void OnDevicesChanged(DevicesSnapshot next)
+    {
+        _tokenPopupOverlay.Refresh();
+        _devicesModalOverlay.Refresh();
+
+        if (!_isVisible)
+        {
+            return;
+        }
+
+        switch (_router.CurrentRoute)
+        {
+            case MainWindowRoute.PairingCode:
+                _activePairingCodeView?.UpdateFromDevicesSnapshot(next);
+                break;
+
+            case MainWindowRoute.DeviceDetail:
+                if (string.IsNullOrEmpty(_router.CurrentParameter)
+                    || _devicesStore.PairedDevice(_router.CurrentParameter) is null)
+                {
+                    _router.NavigateAndClearStack(MainWindowRoute.Devices);
+                }
+                else
+                {
+                    RebuildRouteContent();
+                }
+                break;
+
+            case MainWindowRoute.NearbyDeviceDetail:
+                if (string.IsNullOrEmpty(_router.CurrentParameter)
+                    || _devicesStore.NearbyDevice(_router.CurrentParameter) is null)
+                {
+                    _router.NavigateAndClearStack(MainWindowRoute.Devices);
+                }
+                else
+                {
+                    RebuildRouteContent();
+                }
+                break;
+
+            case MainWindowRoute.Devices:
+            case MainWindowRoute.NetworkSettings:
+                RebuildRouteContent();
+                break;
+        }
+    }
+
+    private void OnActiveDialogChanged(DevicesDialog? _)
+    {
+        _devicesModalOverlay.Refresh();
+    }
+
+    private void OnDevicesModalOpenChanged(bool isOpen)
+    {
+        SplitGrid.IsHitTestVisible = !isOpen;
+    }
+
+    private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
+    {
+        if (_devicesModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _devicesModalOverlay.FocusActiveModal();
+        }
     }
 
     private void OnSettingsChanged(SettingsSnapshot next)
@@ -304,6 +466,8 @@ public sealed partial class CrossPasteMainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(HeaderTitleText, fontUri);
         ThemeBrushHelper.ApplyFontFamily(ErrorBannerText, fontUri);
         _toastOverlay.UpdateAppearance(_palette, fontUri);
+        _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
+        _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
     private void UpdateTopDecorationBar()
@@ -394,7 +558,12 @@ public sealed partial class CrossPasteMainWindow : Window
             selected: selected,
             compact: compact,
             tintArgb: null,
-            onClick: () => _router.NavigateAndClearStack(route));
+            onClick: () =>
+            {
+                _allowLocalPairingAcceptance = true;
+                _router.NavigateAndClearStack(route);
+                SyncPairingLifecycle();
+            });
     }
 
     private Button BuildSidebarActionRow(
@@ -463,13 +632,27 @@ public sealed partial class CrossPasteMainWindow : Window
     private void RebuildRouteContent()
     {
         var currentRoute = _router.CurrentRoute;
-        var isSameRoute = _lastRenderedRoute == currentRoute;
+        var currentParameter = _router.CurrentParameter;
+        var isSameRoute = _lastRenderedRoute == currentRoute
+            && string.Equals(_lastRenderedParameter, currentParameter, StringComparison.Ordinal);
+
+        // Reuse PairingCodePageView in-place on theme/locale/settings updates so QR bitmap & timer survive cleanly.
+        if (currentRoute == MainWindowRoute.PairingCode
+            && isSameRoute
+            && _activePairingCodeView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activePairingCodeView))
+        {
+            _activePairingCodeView.UpdateVisuals(_palette);
+            _activePairingCodeView.UpdateFromDevicesSnapshot(_devicesStore.Snapshot);
+            return;
+        }
 
         double? savedScrollOffset = null;
         string? savedFocusTag = null;
         if (isSameRoute)
         {
-            if (RouteContentHost.Content is ScrollViewer existingScroll && existingScroll.VerticalOffset > 0)
+            if (FindPrimaryScrollViewer(RouteContentHost.Content) is ScrollViewer existingScroll
+                && existingScroll.VerticalOffset > 0)
             {
                 savedScrollOffset = existingScroll.VerticalOffset;
             }
@@ -484,21 +667,42 @@ public sealed partial class CrossPasteMainWindow : Window
 
         RunActiveRouteCleanups();
 
-        var ctx = new SettingsPageContext(
-            LocaleStore: _localeStore,
-            SettingsStore: _settingsStore,
-            NotificationStore: _notificationStore,
-            Router: _router,
-            Palette: _palette,
-            OwnerHwnd: _hwnd,
-            GetXamlRoot: () => RootGrid.XamlRoot,
-            OnPreviewSearchWindowHeight: _onPreviewSearchWindowHeight,
-            OnEndSearchWindowHeightPreview: _onEndSearchWindowHeightPreview,
-            OnRebuildCurrentPage: RebuildRouteContent,
-            RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup));
+        UIElement nextContent;
+        if (currentRoute == MainWindowRoute.PairingCode)
+        {
+            var pairingView = new PairingCodePageView(_localeStore, _settingsStore, _devicesStore, _palette);
+            _activePairingCodeView = pairingView;
+            _activeRouteCleanups.Add(() =>
+            {
+                pairingView.Detach();
+                if (ReferenceEquals(_activePairingCodeView, pairingView))
+                {
+                    _activePairingCodeView = null;
+                }
+            });
+            nextContent = pairingView;
+        }
+        else
+        {
+            var ctx = new SettingsPageContext(
+                LocaleStore: _localeStore,
+                SettingsStore: _settingsStore,
+                DevicesStore: _devicesStore,
+                NotificationStore: _notificationStore,
+                Router: _router,
+                Palette: _palette,
+                OwnerHwnd: _hwnd,
+                GetXamlRoot: () => RootGrid.XamlRoot,
+                OnPreviewSearchWindowHeight: _onPreviewSearchWindowHeight,
+                OnEndSearchWindowHeightPreview: _onEndSearchWindowHeightPreview,
+                OnRebuildCurrentPage: RebuildRouteContent,
+                RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup));
 
-        var nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
+            nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
+        }
+
         _lastRenderedRoute = currentRoute;
+        _lastRenderedParameter = currentParameter;
         RouteContentHost.Content = nextContent;
         RouteContentHost.IsHitTestVisible = _settingsStore.IsAttached || _settingsStore.AllowOfflineMutations;
         RouteContentHost.Opacity = (_settingsStore.IsAttached || _settingsStore.AllowOfflineMutations) ? 1.0 : 0.6;
@@ -525,7 +729,8 @@ public sealed partial class CrossPasteMainWindow : Window
                         _ = targetControl.Focus(FocusState.Programmatic);
                     }
 
-                    if (restoreOffset is double offset && nextContent is ScrollViewer nextScroll)
+                    if (restoreOffset is double offset
+                        && FindPrimaryScrollViewer(nextContent) is ScrollViewer nextScroll)
                     {
                         nextScroll.UpdateLayout();
                         nextScroll.ChangeView(null, offset, null, disableAnimation: true);
@@ -534,6 +739,21 @@ public sealed partial class CrossPasteMainWindow : Window
             };
             fe.Loaded += onLoaded;
         }
+    }
+
+    private static ScrollViewer? FindPrimaryScrollViewer(object? content)
+    {
+        if (content is ScrollViewer scroll)
+        {
+            return scroll;
+        }
+
+        if (content is Panel panel && panel.Children.Count > 0 && panel.Children[0] is ScrollViewer childScroll)
+        {
+            return childScroll;
+        }
+
+        return null;
     }
 
     private static Control? FindControlByTag(DependencyObject root, string targetTag)

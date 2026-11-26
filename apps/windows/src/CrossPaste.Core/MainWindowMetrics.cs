@@ -89,6 +89,17 @@ public static class MainWindowMetrics
 }
 
 /// <summary>
+/// Distinguishes local user opens from remote/system wakeups (such as <c>/sync/showPairingCode</c>
+/// or incoming Pairing v3 acceptor sessions) so only local user gestures arm the Pairing v3
+/// acceptance window.
+/// </summary>
+public enum MainWindowTrigger
+{
+    User,
+    System,
+}
+
+/// <summary>
 /// Routes rendered inside the <c>440 epx</c> Main Window content pane, mirroring Kotlin <c>DesktopRoute.kt</c>.
 /// </summary>
 public enum MainWindowRoute
@@ -107,6 +118,10 @@ public enum MainWindowRoute
     About,
     ChangeLog,
 
+    // Devices sub-pages
+    DeviceDetail,
+    NearbyDeviceDetail,
+
     // Settings sub-pages
     AppearanceSettings,
     PasteboardSettings,
@@ -114,6 +129,8 @@ public enum MainWindowRoute
     NetworkSettings,
     StorageSettings,
 }
+
+public readonly record struct MainWindowRouteEntry(MainWindowRoute Route, string? Parameter = null);
 
 public static class MainWindowRouteMetadata
 {
@@ -129,6 +146,8 @@ public static class MainWindowRouteMetadata
         MainWindowRoute.Share => "share",
         MainWindowRoute.About => "about",
         MainWindowRoute.ChangeLog => "change_log",
+        MainWindowRoute.DeviceDetail => "device_detail",
+        MainWindowRoute.NearbyDeviceDetail => "nearby_device_detail",
         MainWindowRoute.AppearanceSettings => "appearance_settings",
         MainWindowRoute.PasteboardSettings => "pasteboard_settings",
         MainWindowRoute.SourceControl => "source_control_settings",
@@ -142,6 +161,8 @@ public static class MainWindowRouteMetadata
     /// </summary>
     public static MainWindowRoute SidebarRoot(MainWindowRoute route) => route switch
     {
+        MainWindowRoute.DeviceDetail
+            or MainWindowRoute.NearbyDeviceDetail => MainWindowRoute.Devices,
         MainWindowRoute.AppearanceSettings
             or MainWindowRoute.PasteboardSettings
             or MainWindowRoute.SourceControl
@@ -156,40 +177,45 @@ public static class MainWindowRouteMetadata
 /// </summary>
 public sealed class MainWindowRouter
 {
-    private readonly List<MainWindowRoute> _stack = new();
+    private readonly List<MainWindowRouteEntry> _stack = new();
 
-    public MainWindowRouter(MainWindowRoute initialRoute = MainWindowRoute.Settings)
+    public MainWindowRouter(MainWindowRoute initialRoute = MainWindowRoute.Settings, string? initialParameter = null)
     {
-        _stack.Add(initialRoute);
+        _stack.Add(new MainWindowRouteEntry(initialRoute, initialParameter));
     }
 
     public event Action? RouteChanged;
 
-    public IReadOnlyList<MainWindowRoute> Stack => _stack;
-    public MainWindowRoute CurrentRoute => _stack.Count > 0 ? _stack[^1] : MainWindowRoute.Settings;
+    public IReadOnlyList<MainWindowRouteEntry> Entries => _stack;
+    public IReadOnlyList<MainWindowRoute> Stack => _stack.Select(static e => e.Route).ToArray();
+    public MainWindowRouteEntry CurrentEntry => _stack.Count > 0 ? _stack[^1] : new MainWindowRouteEntry(MainWindowRoute.Settings);
+    public MainWindowRoute CurrentRoute => CurrentEntry.Route;
+    public string? CurrentParameter => CurrentEntry.Parameter;
     public bool CanNavigateBack => _stack.Count > 1;
     public MainWindowRoute SidebarRoot => MainWindowRouteMetadata.SidebarRoot(CurrentRoute);
 
-    public void Navigate(MainWindowRoute route)
+    public void Navigate(MainWindowRoute route, string? parameter = null)
     {
-        if (CurrentRoute == route)
+        var next = new MainWindowRouteEntry(route, parameter);
+        if (CurrentEntry == next)
         {
             return;
         }
 
-        _stack.Add(route);
+        _stack.Add(next);
         RouteChanged?.Invoke();
     }
 
-    public void NavigateAndClearStack(MainWindowRoute route)
+    public void NavigateAndClearStack(MainWindowRoute route, string? parameter = null)
     {
-        if (_stack.Count == 1 && _stack[0] == route)
+        var next = new MainWindowRouteEntry(route, parameter);
+        if (_stack.Count == 1 && _stack[0] == next)
         {
             return;
         }
 
         _stack.Clear();
-        _stack.Add(route);
+        _stack.Add(next);
         RouteChanged?.Invoke();
     }
 

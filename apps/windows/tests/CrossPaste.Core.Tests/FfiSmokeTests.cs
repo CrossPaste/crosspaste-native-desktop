@@ -59,6 +59,12 @@ public sealed class FfiSmokeTests
                 var syncStatus = host.SyncStatus();
                 Assert.True(syncStatus is SyncStatus.Running or SyncStatus.Unavailable);
 
+                // Verify live Devices & Pairing QR FFI round-trip.
+                var devices = host.CurrentDevices();
+                Assert.Equal(host.AppInstanceId(), devices.LocalDevice.AppInstanceId);
+                host.PairingQrStart();
+                host.PairingQrStop();
+
                 var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,

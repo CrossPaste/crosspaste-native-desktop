@@ -68,4 +68,20 @@ internal static class ThemeBrushHelper
         PasteKind.Rtf => CrossPasteIcon.Article,
         _ => CrossPasteIcon.Title,
     };
+
+    /// <summary>
+    /// Exact Kotlin <c>PlatformExt.kt</c> / macOS <c>DevicePlatformKind.icon</c> icon mapping.
+    /// </summary>
+    public static CrossPasteIcon IconForPlatform(DevicePlatformKind kind) => kind switch
+    {
+        DevicePlatformKind.Windows => CrossPasteIcon.DeviceWindows,
+        DevicePlatformKind.Macos => CrossPasteIcon.DeviceMacos,
+        DevicePlatformKind.Linux => CrossPasteIcon.DeviceLinux,
+        DevicePlatformKind.Iphone => CrossPasteIcon.DeviceIphone,
+        DevicePlatformKind.Ipad => CrossPasteIcon.DeviceIpad,
+        DevicePlatformKind.Android => CrossPasteIcon.DeviceAndroid,
+        DevicePlatformKind.Harmony => CrossPasteIcon.DeviceHarmony,
+        DevicePlatformKind.ChromeExtension => CrossPasteIcon.ChromeExtension,
+        _ => CrossPasteIcon.Devices,
+    };
 }
