@@ -348,6 +348,27 @@ internal static unsafe partial class Win32Interop
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetOpenFileName(OpenFileNameW* lpofn);
 
+    [LibraryImport("ole32.dll")]
+    private static partial int CoInitializeEx(nint pvReserved, uint dwCoInit);
+
+    [LibraryImport("ole32.dll")]
+    private static partial void CoUninitialize();
+
+    [LibraryImport("ole32.dll")]
+    private static partial int CoCreateInstance(
+        ref Guid rclsid,
+        nint pUnkOuter,
+        uint dwClsContext,
+        ref Guid riid,
+        out nint ppv);
+
+    [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int SHCreateItemFromParsingName(
+        string pszPath,
+        nint pbc,
+        ref Guid riid,
+        out nint ppv);
+
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool OpenClipboard(nint hWndNewOwner);
@@ -618,13 +639,27 @@ internal static unsafe partial class Win32Interop
 
     public static string? PickExecutableFile(nint ownerHwnd)
     {
-        var fileBuffer = new char[1024];
-        var filter = "Applications (*.exe)\0*.exe\0\0";
-        var initialDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        return PickFile(
+            ownerHwnd,
+            filter: "Applications (*.exe)\0*.exe\0\0",
+            initialDir: Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
+    }
+
+    public static string? PickImportArchiveFile(nint ownerHwnd)
+    {
+        return PickFile(
+            ownerHwnd,
+            filter: "CrossPaste Archive (*.data)\0*.data\0All Files (*.*)\0*.*\0\0",
+            initialDir: null);
+    }
+
+    private static string? PickFile(nint ownerHwnd, string filter, string? initialDir)
+    {
+        var fileBuffer = new char[4096];
 
         fixed (char* pFile = fileBuffer)
         fixed (char* pFilter = filter)
-        fixed (char* pInitDir = initialDir)
+        fixed (char* pInitDir = initialDir ?? string.Empty)
         {
             var ofn = new OpenFileNameW
             {
@@ -645,6 +680,166 @@ internal static unsafe partial class Win32Interop
 
             var nullIndex = Array.IndexOf(fileBuffer, '\0');
             return nullIndex > 0 ? new string(fileBuffer, 0, nullIndex) : null;
+        }
+    }
+
+    /// <summary>
+    /// Opens the modern native Windows folder picker (<c>IFileOpenDialog</c> with
+    /// <c>FOS_PICKFOLDERS</c>) via direct COM vtable calls for full NativeAOT and elevated-process
+    /// compatibility.
+    /// </summary>
+    public static string? PickFolder(nint ownerHwnd, string? initialDirectory = null)
+    {
+        var clsidFileOpenDialog = new Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7");
+        var iidFileOpenDialog = new Guid("d57c7288-d4ad-4768-be02-9d969532d960");
+        var iidShellItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+        const uint clsctxInprocServer = 0x1;
+        const uint fosPickFolders = 0x00000020;
+        const uint fosForceFileSystem = 0x00000040;
+        const uint fosPathMustExist = 0x00000800;
+        const uint fosNoChangeDir = 0x00000008;
+        const uint sigdnFileSysPath = 0x80058000;
+        const int coENotInitialized = unchecked((int)0x800401F0);
+        const uint coinitApartmentThreaded = 0x2;
+
+        var uninitCom = false;
+        nint dialogPtr = 0;
+        var hr = CoCreateInstance(ref clsidFileOpenDialog, 0, clsctxInprocServer, ref iidFileOpenDialog, out dialogPtr);
+        if (hr == coENotInitialized)
+        {
+            if (CoInitializeEx(0, coinitApartmentThreaded) >= 0)
+            {
+                uninitCom = true;
+                hr = CoCreateInstance(ref clsidFileOpenDialog, 0, clsctxInprocServer, ref iidFileOpenDialog, out dialogPtr);
+            }
+        }
+
+        if (hr < 0 || dialogPtr == 0)
+        {
+            if (uninitCom)
+            {
+                CoUninitialize();
+            }
+            return null;
+        }
+
+        try
+        {
+            var vtbl = *(nint**)dialogPtr;
+
+            // IFileDialog::GetOptions (slot 10) / SetOptions (slot 9)
+            var getOptions = (delegate* unmanaged[Stdcall]<nint, uint*, int>)vtbl[10];
+            var setOptions = (delegate* unmanaged[Stdcall]<nint, uint, int>)vtbl[9];
+            uint options = 0;
+            if (getOptions(dialogPtr, &options) >= 0)
+            {
+                options |= fosPickFolders | fosForceFileSystem | fosPathMustExist | fosNoChangeDir;
+                _ = setOptions(dialogPtr, options);
+            }
+
+            // Optional initial folder via IFileDialog::SetFolder (slot 12)
+            if (!string.IsNullOrWhiteSpace(initialDirectory) && Directory.Exists(initialDirectory))
+            {
+                if (SHCreateItemFromParsingName(initialDirectory, 0, ref iidShellItem, out var folderItem) >= 0
+                    && folderItem != 0)
+                {
+                    try
+                    {
+                        var setFolder = (delegate* unmanaged[Stdcall]<nint, nint, int>)vtbl[12];
+                        _ = setFolder(dialogPtr, folderItem);
+                    }
+                    finally
+                    {
+                        ComRelease(folderItem);
+                    }
+                }
+            }
+
+            // IModalWindow::Show (slot 3)
+            var show = (delegate* unmanaged[Stdcall]<nint, nint, int>)vtbl[3];
+            if (show(dialogPtr, ownerHwnd) != 0)
+            {
+                return null;
+            }
+
+            // IFileDialog::GetResult (slot 20)
+            var getResult = (delegate* unmanaged[Stdcall]<nint, nint*, int>)vtbl[20];
+            nint resultItem = 0;
+            if (getResult(dialogPtr, &resultItem) < 0 || resultItem == 0)
+            {
+                return null;
+            }
+
+            try
+            {
+                var itemVtbl = *(nint**)resultItem;
+                // IShellItem::GetDisplayName (slot 5)
+                var getDisplayName = (delegate* unmanaged[Stdcall]<nint, uint, char**, int>)itemVtbl[5];
+                char* pszPath = null;
+                if (getDisplayName(resultItem, sigdnFileSysPath, &pszPath) < 0 || pszPath == null)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return new string(pszPath);
+                }
+                finally
+                {
+                    CoTaskMemFree((nint)pszPath);
+                }
+            }
+            finally
+            {
+                ComRelease(resultItem);
+            }
+        }
+        finally
+        {
+            ComRelease(dialogPtr);
+            if (uninitCom)
+            {
+                CoUninitialize();
+            }
+        }
+    }
+
+    private static void ComRelease(nint comPtr)
+    {
+        if (comPtr == 0)
+        {
+            return;
+        }
+        var vtbl = *(nint**)comPtr;
+        var release = (delegate* unmanaged[Stdcall]<nint, uint>)vtbl[2];
+        _ = release(comPtr);
+    }
+
+    /// <summary>
+    /// Launches a fresh instance of the currently running CrossPaste executable (used immediately
+    /// after storage migration has released <c>app.lock</c>).
+    /// </summary>
+    public static bool RelaunchCurrentProcess()
+    {
+        try
+        {
+            var exePath = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath))
+            {
+                return false;
+            }
+
+            Process.Start(new ProcessStartInfo(exePath)
+            {
+                UseShellExecute = false,
+                WorkingDirectory = Environment.CurrentDirectory,
+            });
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 

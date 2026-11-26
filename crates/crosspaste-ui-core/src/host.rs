@@ -67,7 +67,7 @@ pub struct AppHost {
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
-    devices: Arc<DevicesService>,
+    devices: Mutex<Option<Arc<DevicesService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
     /// storage directory migration: transfers hold a read guard so migration waits for any
@@ -221,7 +221,7 @@ impl AppHost {
             notification_center,
             settings,
             shortcuts,
-            devices,
+            devices: Mutex::new(Some(devices)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
             mcp_update_lock: Mutex::new(()),
@@ -408,12 +408,20 @@ impl AppHost {
 
     // MARK: - Devices & Pairing v3
 
-    /// Returns the current revisioned Devices page snapshot.
-    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+    fn devices_service(&self) -> Result<Arc<DevicesService>, UiError> {
         if !self.is_running() {
             return Err(UiError::HostStopped);
         }
-        Ok(self.devices.current_snapshot())
+        self.devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)
+    }
+
+    /// Returns the current revisioned Devices page snapshot.
+    pub fn current_devices(&self) -> Result<DevicesSnapshot, UiError> {
+        Ok(self.devices_service()?.current_snapshot())
     }
 
     /// Subscribes to live, watch-coalesced Devices page snapshots.
@@ -421,61 +429,37 @@ impl AppHost {
         &self,
         listener: Arc<dyn DevicesListener>,
     ) -> Result<DevicesSubscriptionHandle, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.subscribe(listener))
+        Ok(self.devices_service()?.subscribe(listener))
     }
 
     pub fn refresh_all_devices(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_all_devices();
+        self.devices_service()?.refresh_all_devices();
         Ok(())
     }
 
     pub fn refresh_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_device(app_instance_id)
+        self.devices_service()?.refresh_device(app_instance_id)
     }
 
     pub fn refresh_nearby_devices(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.refresh_nearby_devices();
+        self.devices_service()?.refresh_nearby_devices();
         Ok(())
     }
 
     pub fn pair_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pair_nearby_device(app_instance_id)
+        self.devices_service()?.pair_nearby_device(app_instance_id)
     }
 
     pub fn block_nearby_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.block_nearby_device(app_instance_id)
+        self.devices_service()?.block_nearby_device(app_instance_id)
     }
 
     pub fn unblock_device(&self, app_instance_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.unblock_device(app_instance_id)
+        self.devices_service()?.unblock_device(app_instance_id)
     }
 
     pub fn add_device_manually(&self, ip: &str, port: u16) -> Result<AddDeviceOutcome, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.add_device_manually(ip, port)
+        self.devices_service()?.add_device_manually(ip, port)
     }
 
     pub fn update_device_note_name(
@@ -483,10 +467,8 @@ impl AppHost {
         app_instance_id: &str,
         note_name: &str,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.update_note_name(app_instance_id, note_name);
+        self.devices_service()?
+            .update_note_name(app_instance_id, note_name);
         Ok(())
     }
 
@@ -495,10 +477,8 @@ impl AppHost {
         app_instance_id: &str,
         allow_send: bool,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.update_allow_send(app_instance_id, allow_send);
+        self.devices_service()?
+            .update_allow_send(app_instance_id, allow_send);
         Ok(())
     }
 
@@ -507,35 +487,24 @@ impl AppHost {
         app_instance_id: &str,
         allow_receive: bool,
     ) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices
+        self.devices_service()?
             .update_allow_receive(app_instance_id, allow_receive);
         Ok(())
     }
 
     pub fn remove_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.remove_device(app_instance_id);
+        self.devices_service()?.remove_device(app_instance_id);
         Ok(())
     }
 
     pub fn to_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.to_verify_device(app_instance_id);
+        self.devices_service()?.to_verify_device(app_instance_id);
         Ok(())
     }
 
     pub fn ignore_verify_device(&self, app_instance_id: &str) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.ignore_verify_device(app_instance_id);
+        self.devices_service()?
+            .ignore_verify_device(app_instance_id);
         Ok(())
     }
 
@@ -543,10 +512,9 @@ impl AppHost {
         &self,
         peer_app_instance_id: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_start(peer_app_instance_id))
+        Ok(self
+            .devices_service()?
+            .pairing_v3_start(peer_app_instance_id))
     }
 
     pub fn pairing_v3_submit_pin(
@@ -554,17 +522,13 @@ impl AppHost {
         session_id: &str,
         pin: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_submit_pin(session_id, pin))
+        Ok(self
+            .devices_service()?
+            .pairing_v3_submit_pin(session_id, pin))
     }
 
     pub fn pairing_v3_recover(&self, session_id: &str) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_recover(session_id))
+        Ok(self.devices_service()?.pairing_v3_recover(session_id))
     }
 
     pub fn pairing_v3_restart(
@@ -572,72 +536,45 @@ impl AppHost {
         session_id: &str,
         peer_app_instance_id: &str,
     ) -> Result<PairingV3UiResult, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
         Ok(self
-            .devices
+            .devices_service()?
             .pairing_v3_restart(session_id, peer_app_instance_id))
     }
 
     pub fn pairing_v3_cancel(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_cancel(session_id))
+        Ok(self.devices_service()?.pairing_v3_cancel(session_id))
     }
 
     pub fn pairing_v3_reject(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_reject(session_id))
+        Ok(self.devices_service()?.pairing_v3_reject(session_id))
     }
 
     pub fn pairing_v3_dismiss(&self, session_id: &str) -> Result<bool, UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        Ok(self.devices.pairing_v3_dismiss(session_id))
+        Ok(self.devices_service()?.pairing_v3_dismiss(session_id))
     }
 
     pub fn pairing_v3_open_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_open_acceptance_window();
+        self.devices_service()?.pairing_v3_open_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_v3_renew_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_renew_acceptance_window();
+        self.devices_service()?.pairing_v3_renew_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_v3_close_acceptance_window(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_v3_close_acceptance_window();
+        self.devices_service()?.pairing_v3_close_acceptance_window();
         Ok(())
     }
 
     pub fn pairing_qr_start(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_qr_start();
+        self.devices_service()?.pairing_qr_start();
         Ok(())
     }
 
     pub fn pairing_qr_stop(&self) -> Result<(), UiError> {
-        if !self.is_running() {
-            return Err(UiError::HostStopped);
-        }
-        self.devices.pairing_qr_stop();
+        self.devices_service()?.pairing_qr_stop();
         Ok(())
     }
 
@@ -1572,7 +1509,14 @@ impl AppHost {
         for handle in handles {
             handle.abort();
         }
-        self.devices.stop();
+        if let Some(devices) = self
+            .devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            devices.stop();
+        }
         self.localization.shutdown();
         if let Some(history) = self
             .history
