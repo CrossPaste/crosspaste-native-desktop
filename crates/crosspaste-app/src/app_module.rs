@@ -15,6 +15,7 @@ use crate::bootstrap::Bootstrap;
 use crate::clean::CleanScheduler;
 use crate::config::PasteSyncConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
+use crate::mcp::DesktopMcpServer;
 use crate::net::HostAndPort;
 use crate::net::client_api::pairing_v3::PairingV3ClientApi;
 use crate::net::client_api::pull::PullClientApi;
@@ -125,6 +126,7 @@ pub struct AppModule {
         tokio::task::JoinHandle<()>,
     )>,
     paste_server: PasteServer,
+    mcp_server: Arc<DesktopMcpServer>,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
     clean_scheduler: CleanScheduler,
@@ -378,7 +380,7 @@ impl AppModule {
         );
         let mut push_sessions = PushSessionManager::new(
             paste_dao.clone(),
-            user_data_path_provider,
+            user_data_path_provider.clone(),
             secure_store.secure_key_pair().clone(),
             &bootstrap.config,
         )
@@ -433,6 +435,14 @@ impl AppModule {
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
         let clean_scheduler =
             CleanScheduler::new(paste_dao.clone(), task_dao, config_manager.clone());
+        let mcp_server = Arc::new(DesktopMcpServer::new(
+            bootstrap.config.mcp_server_port,
+            app_info.clone(),
+            paste_dao.clone(),
+            paste_tag_dao.clone(),
+            user_data_path_provider.clone(),
+            system_image_writer(),
+        ));
 
         Ok(Self {
             pairing_protocol_v3_service,
@@ -461,6 +471,7 @@ impl AppModule {
             sync_worker: None,
             push_sweep: None,
             paste_server,
+            mcp_server,
             pasteboard_service,
             clean_scheduler,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
@@ -538,6 +549,10 @@ impl AppModule {
 
     pub fn pasteboard_service(&self) -> Option<&Arc<MacosPasteboardService>> {
         self.pasteboard_service.as_ref()
+    }
+
+    pub fn mcp_server(&self) -> &Arc<DesktopMcpServer> {
+        &self.mcp_server
     }
 
     pub fn clean_delete_drain_notifier(&self) -> Arc<tokio::sync::Notify> {
@@ -718,6 +733,11 @@ impl AppModule {
             Err(error) => return Err(error),
         };
         self.clean_scheduler.start();
+        if self.config_manager.current().enable_mcp_server
+            && let Err(error) = self.mcp_server.start().await
+        {
+            tracing::warn!(%error, "MCP server failed to start on launch");
+        }
         self.pid_file.start()?;
         Ok(sync_state)
     }
@@ -745,6 +765,7 @@ impl AppModule {
             discovery.stop().await;
         }
         self.paste_server.stop().await;
+        self.mcp_server.stop().await;
         self.paste_pull_service.stop_downloads().await;
         if let Some((stop, task)) = self.push_sweep.take() {
             let _ = stop.send(());

@@ -705,6 +705,8 @@ pub struct SettingsSnapshot {
     pub proxy_host: String,
     pub proxy_port: String,
     pub show_install_cli_prompt: bool,
+    pub enable_mcp_server: bool,
+    pub mcp_server_port: u16,
 }
 
 impl From<ui::SettingsSnapshot> for SettingsSnapshot {
@@ -765,6 +767,8 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             proxy_host: s.proxy_host,
             proxy_port: s.proxy_port,
             show_install_cli_prompt: s.show_install_cli_prompt,
+            enable_mcp_server: s.enable_mcp_server,
+            mcp_server_port: s.mcp_server_port,
         }
     }
 }
@@ -865,6 +869,10 @@ pub struct SettingsPatch {
     pub proxy_port: Option<String>,
     #[uniffi(default = None)]
     pub show_install_cli_prompt: Option<bool>,
+    #[uniffi(default = None)]
+    pub enable_mcp_server: Option<bool>,
+    #[uniffi(default = None)]
+    pub mcp_server_port: Option<u16>,
 }
 
 impl From<SettingsPatch> for ui::SettingsPatch {
@@ -917,6 +925,8 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             proxy_host: p.proxy_host,
             proxy_port: p.proxy_port,
             show_install_cli_prompt: p.show_install_cli_prompt,
+            enable_mcp_server: p.enable_mcp_server,
+            mcp_server_port: p.mcp_server_port,
         }
     }
 }

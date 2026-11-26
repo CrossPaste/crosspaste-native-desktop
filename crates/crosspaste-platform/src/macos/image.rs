@@ -12,12 +12,18 @@
 use std::ffi::c_void;
 use std::path::Path;
 
-use objc2_core_foundation::{CFData, CFMutableData, CFRetained, CFString, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{
+    CFData, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFURL, CFURLPathStyle,
+    CGPoint, CGRect, CGSize,
+};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGImageAlphaInfo, CGImageByteOrderInfo,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
 };
-use objc2_image_io::{CGImageDestination, CGImageSource};
+use objc2_image_io::{
+    CGImageDestination, CGImageSource, kCGImageDestinationLossyCompressionQuality,
+    kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth,
+};
 use tracing::warn;
 
 use crate::image::{ImageWriter, RgbaImage};
@@ -238,6 +244,147 @@ impl ImageWriter for MacosImageWriter {
             }
         }
     }
+
+    fn encode_mcp_image(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        max_source_pixels: u64,
+        jpeg_quality: f32,
+    ) -> Option<(Vec<u8>, &'static str)> {
+        objc2::rc::autoreleasepool(|_| {
+            encode_mcp_image_macos(path, max_edge, max_source_pixels, jpeg_quality)
+        })
+    }
+}
+
+fn cg_image_has_alpha(image: &CGImage) -> bool {
+    !matches!(
+        CGImage::alpha_info(Some(image)),
+        CGImageAlphaInfo::None | CGImageAlphaInfo::NoneSkipLast | CGImageAlphaInfo::NoneSkipFirst
+    )
+}
+
+fn cf_number_u64(dict: &CFDictionary, key: &CFString) -> Option<u64> {
+    let key_ptr: *const c_void = std::ptr::from_ref(key).cast();
+    // SAFETY: `dict` is a valid CFDictionary and `key` is a valid CFString.
+    let val_ptr = unsafe { dict.value(key_ptr) };
+    if val_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: ImageIO pixel width/height values are CFNumber instances.
+    let num: &CFNumber = unsafe { &*val_ptr.cast::<CFNumber>() };
+    num.as_i64().and_then(|v| u64::try_from(v).ok())
+}
+
+fn downscale_cg_image(image: &CGImage, max_edge: u32, opaque: bool) -> Option<CFRetained<CGImage>> {
+    let src_w = CGImage::width(Some(image));
+    let src_h = CGImage::height(Some(image));
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let longest = src_w.max(src_h) as f64;
+    let scale = (f64::from(max_edge) / longest).min(1.0);
+    let dst_w = ((src_w as f64 * scale).round() as usize).max(1);
+    let dst_h = ((src_h as f64 * scale).round() as usize).max(1);
+    let pixel_count = dst_w.checked_mul(dst_h)?;
+    if pixel_count > MAX_PIXELS {
+        return None;
+    }
+    let len = pixel_count.checked_mul(4)?;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0u8);
+    let alpha = if opaque {
+        CGImageAlphaInfo::NoneSkipLast
+    } else {
+        CGImageAlphaInfo::PremultipliedLast
+    };
+    let space = CGColorSpace::new_device_rgb()?;
+    // SAFETY: `pixels` holds `dst_h` rows of `dst_w * 4` bytes and outlives `context`.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            pixels.as_mut_ptr().cast::<c_void>(),
+            dst_w,
+            dst_h,
+            8,
+            dst_w * 4,
+            Some(&space),
+            alpha.0 | CGImageByteOrderInfo::Order32Big.0,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::Medium);
+    if opaque {
+        CGContext::set_rgb_fill_color(Some(&context), 0.0, 0.0, 0.0, 1.0);
+        CGContext::fill_rect(Some(&context), rect(dst_w, dst_h));
+    }
+    CGContext::draw_image(Some(&context), rect(dst_w, dst_h), Some(image));
+    CGBitmapContextCreateImage(Some(&context))
+}
+
+fn encode_mcp_image_macos(
+    path: &Path,
+    max_edge: u32,
+    max_source_pixels: u64,
+    jpeg_quality: f32,
+) -> Option<(Vec<u8>, &'static str)> {
+    let path_str = path.to_str()?;
+    let cf_path = CFString::from_str(path_str);
+    let url = CFURL::with_file_system_path(
+        None,
+        Some(&cf_path),
+        CFURLPathStyle::CFURLPOSIXPathStyle,
+        false,
+    )?;
+    // SAFETY: URL is valid; no options dictionary is passed.
+    let source = unsafe { CGImageSource::with_url(&url, None)? };
+    // SAFETY: source is valid.
+    if unsafe { source.count() } == 0 {
+        return None;
+    }
+    // Check pixel dimensions from the header BEFORE decoding pixels (decompression-bomb guard).
+    // SAFETY: source is valid; no options dictionary is passed.
+    let props = unsafe { source.properties_at_index(0, None)? };
+    // SAFETY: `kCGImagePropertyPixelWidth` / `Height` are static ImageIO CFStrings.
+    let (width, height) = unsafe {
+        (
+            cf_number_u64(&props, kCGImagePropertyPixelWidth)?,
+            cf_number_u64(&props, kCGImagePropertyPixelHeight)?,
+        )
+    };
+    if width == 0 || height == 0 || width.saturating_mul(height) > max_source_pixels {
+        return None;
+    }
+    // SAFETY: source is valid; header dimensions are within limit.
+    let image = unsafe { source.image_at_index(0, None)? };
+    let has_alpha = cg_image_has_alpha(&image);
+    let scaled = downscale_cg_image(&image, max_edge, !has_alpha)?;
+
+    let output = CFMutableData::new(None, 0)?;
+    let (uti, mime) = if has_alpha {
+        ("public.png", "image/png")
+    } else {
+        ("public.jpeg", "image/jpeg")
+    };
+    // SAFETY: destination and options are valid CoreFoundation objects.
+    unsafe {
+        let destination =
+            CGImageDestination::with_data(&output, &CFString::from_static_str(uti), 1, None)?;
+        if has_alpha {
+            destination.add_image(&scaled, None);
+        } else {
+            let quality_num = CFNumber::new_f32(jpeg_quality);
+            let opts = CFDictionary::from_slices(
+                &[kCGImageDestinationLossyCompressionQuality],
+                &[&*quality_num],
+            );
+            destination.add_image(&scaled, Some(opts.as_opaque()));
+        }
+        if !destination.finalize() {
+            return None;
+        }
+    }
+    Some((output.to_vec(), mime))
 }
 
 #[cfg(test)]

@@ -74,6 +74,7 @@ pub struct AppHost {
     /// in-flight writes to finish before shutting down SQLite and blocks new transfers while
     /// migration runs. Always acquired *before* `service_host` to maintain strict lock order.
     storage_lifecycle_lock: RwLock<()>,
+    mcp_update_lock: Mutex<()>,
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     universal_clipboard_task: Mutex<Option<tokio::task::AbortHandle>>,
@@ -223,6 +224,7 @@ impl AppHost {
             devices,
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
+            mcp_update_lock: Mutex::new(()),
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             universal_clipboard_task: Mutex::new(universal_clipboard_task),
@@ -257,11 +259,71 @@ impl AppHost {
 
     /// Applies a partial settings update through the abstracted [`ConfigManager`] / [`ConfigStore`]
     /// and notifies all settings subscribers.
+    ///
+    /// When `enable_mcp_server` or `mcp_server_port` changes, the live MCP server is started,
+    /// restarted, or stopped atomically *before* committing the config, so a bind failure leaves
+    /// both the running server and persisted config untouched.
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<SettingsSnapshot, UiError> {
         if !self.is_running() {
             return Err(UiError::HostStopped);
         }
-        self.settings.update(patch)
+        if patch.enable_mcp_server.is_none() && patch.mcp_server_port.is_none() {
+            return self.settings.update(patch);
+        }
+
+        if let Some(port) = patch.mcp_server_port
+            && port < 1024
+        {
+            return Err(UiError::InvalidInput(
+                "mcp_server_port must be between 1024 and 65535".into(),
+            ));
+        }
+
+        let _mcp_guard = self
+            .mcp_update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (mcp_server, runtime) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+            (app.mcp_server().clone(), runtime)
+        };
+
+        let prev = self.settings.current_snapshot();
+        let prev_running_port = mcp_server.port();
+        let next_enabled = patch.enable_mcp_server.unwrap_or(prev.enable_mcp_server);
+        let next_port = patch.mcp_server_port.unwrap_or(prev.mcp_server_port);
+
+        if next_enabled {
+            runtime
+                .block_on(mcp_server.restart(i32::from(next_port)))
+                .map_err(|e| {
+                    UiError::InvalidInput(format!(
+                        "MCP server failed to bind 127.0.0.1:{next_port}: {e}"
+                    ))
+                })?;
+        } else {
+            runtime.block_on(mcp_server.stop());
+        }
+
+        match self.settings.update(patch) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => {
+                // Roll back the live MCP server if persisting the config failed.
+                if prev_running_port != 0 {
+                    let _ = runtime.block_on(mcp_server.restart(i32::from(prev_running_port)));
+                } else {
+                    runtime.block_on(mcp_server.stop());
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Subscribes to live, watch-coalesced settings snapshots.
@@ -2845,6 +2907,94 @@ mod tests {
         std::thread::sleep(Duration::from_millis(350));
         assert!(host.load_saved_notifications().unwrap().entries.is_empty());
 
+        host.shutdown();
+    }
+
+    #[test]
+    fn mcp_server_settings_start_restart_preserve_on_busy_port_and_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app_lock = AppLock::new(dir.path());
+        let lock_state = app_lock.acquire_lock();
+        assert!(lock_state.acquired_lock);
+        let bootstrap = Bootstrap {
+            user_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+            app_instance_id: "ui-core-mcp-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                enable_pasteboard_listening: false,
+                enable_auto_start_up: false,
+                ..AppConfig::default()
+            },
+        };
+        let single =
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
+        let host = AppHost::start_with_single_instance(
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: false,
+            },
+        )
+        .unwrap();
+
+        let initial = host.current_settings().unwrap();
+        assert!(!initial.enable_mcp_server);
+        assert_eq!(initial.mcp_server_port, crosspaste_app::mcp::DEFAULT_PORT);
+
+        // Pick two free ephemeral ports >= 1024.
+        let listener1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        drop(listener1);
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        // Enable MCP server on port1.
+        let enabled = host
+            .update_settings(SettingsPatch {
+                enable_mcp_server: Some(true),
+                mcp_server_port: Some(port1),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert!(enabled.enable_mcp_server);
+        assert_eq!(enabled.mcp_server_port, port1);
+
+        // Attempting to move to a busy port fails without changing persisted port or stopping port1.
+        assert!(
+            host.update_settings(SettingsPatch {
+                mcp_server_port: Some(busy_port),
+                ..SettingsPatch::default()
+            })
+            .is_err()
+        );
+        let after_failed = host.current_settings().unwrap();
+        assert!(after_failed.enable_mcp_server);
+        assert_eq!(after_failed.mcp_server_port, port1);
+        {
+            let guard = host.service_host.read().unwrap();
+            let mcp = guard.as_ref().unwrap().app().unwrap().mcp_server();
+            assert_eq!(mcp.port(), port1);
+        }
+
+        // Disable MCP server stops it cleanly.
+        let disabled = host
+            .update_settings(SettingsPatch {
+                enable_mcp_server: Some(false),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert!(!disabled.enable_mcp_server);
+        {
+            let guard = host.service_host.read().unwrap();
+            let mcp = guard.as_ref().unwrap().app().unwrap().mcp_server();
+            assert!(!mcp.is_running());
+        }
+
+        drop(occupied);
         host.shutdown();
     }
 }
