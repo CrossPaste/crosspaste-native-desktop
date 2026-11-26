@@ -37,6 +37,7 @@ public sealed partial class MainWindow : Window
     private readonly HistoryStore _historyStore;
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
+    private readonly DevicesStore _devicesStore;
     private readonly NotificationStore _notificationStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
@@ -78,8 +79,10 @@ public sealed partial class MainWindow : Window
         _historyStore = new HistoryStore(_dispatcher);
         _localeStore = new LocaleStore(_dispatcher);
         _settingsStore = new SettingsStore(_dispatcher);
+        _devicesStore = new DevicesStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
+        _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: pasteId => _historyStore.SelectById(pasteId),
@@ -231,6 +234,8 @@ public sealed partial class MainWindow : Window
         _historyStore.SettingsChanged -= OnSettingsChanged;
         _settingsStore.SettingsChanged -= OnSharedSettingsChanged;
         _localeStore.LocaleChanged -= OnLocaleChanged;
+        _devicesStore.RequestShowMainWindow -= OnDevicesRequestShowMainWindow;
+        _devicesStore.Dispose();
         _notificationStore.Dispose();
         _settingsStore.Dispose();
         _localeStore.Dispose();
@@ -528,6 +533,7 @@ public sealed partial class MainWindow : Window
                 {
                     _localeStore.Attach(host);
                     _settingsStore.Attach(host);
+                    _devicesStore.Attach(host);
                     _notificationStore.Attach(host);
                     if (_isPanelVisible)
                     {
@@ -1620,18 +1626,36 @@ public sealed partial class MainWindow : Window
         OpenManagementWindow(MainWindowRoute.Settings);
     }
 
-    public void OpenManagementWindow(MainWindowRoute route)
+    private void OnDevicesRequestShowMainWindow()
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        if (_isPanelVisible)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
+
+        OpenManagementWindow(route: null, trigger: MainWindowTrigger.System);
+    }
+
+    public void OpenManagementWindow(
+        MainWindowRoute? route = MainWindowRoute.Devices,
+        MainWindowTrigger trigger = MainWindowTrigger.User)
     {
         _managementWindow ??= new CrossPasteMainWindow(
             localeStore: _localeStore,
             settingsStore: _settingsStore,
+            devicesStore: _devicesStore,
             notificationStore: _notificationStore,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
             onQuitApplication: QuitApplication,
-            initialRoute: route);
+            initialRoute: route ?? MainWindowRoute.Devices);
 
-        _managementWindow.ShowRoute(route);
+        _managementWindow.ShowRoute(route, trigger: trigger);
     }
 
     private void PreviewSearchWindowHeight(double height)
