@@ -190,9 +190,18 @@ public final class VideoThumbnailCache: @unchecked Sendable {
 // MARK: - Image OCR Service (macOS Vision framework)
 
 public enum ImageOCRService {
+    /// Creates the system Apple Vision text recognition request with automatic language detection.
+    /// macOS uses native Vision directly rather than Tesseract language packs.
+    public static func makeRecognitionRequest() -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.automaticallyDetectsLanguage = true
+        return request
+    }
+
     public static func recognizeText(
         atPath path: String,
-        ocrLanguageConfig: String = "",
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -210,20 +219,7 @@ public enum ImageOCRService {
                 return
             }
 
-            let request = VNRecognizeTextRequest()
-            request.recognitionLevel = .accurate
-            request.usesLanguageCorrection = true
-            let supportedCodes = Set((try? request.supportedRecognitionLanguages()) ?? [])
-            let preferredLanguages = OCRLanguageCatalog.visionRecognitionLanguages(
-                for: ocrLanguageConfig,
-                supportedVisionCodes: supportedCodes
-            )
-            if preferredLanguages.isEmpty {
-                request.automaticallyDetectsLanguage = true
-            } else {
-                request.automaticallyDetectsLanguage = false
-                request.recognitionLanguages = preferredLanguages
-            }
+            let request = makeRecognitionRequest()
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
                 try handler.perform([request])

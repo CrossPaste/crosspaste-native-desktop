@@ -4,6 +4,7 @@ import CrossPasteCore
 import CrossPasteFFI
 import Foundation
 import SwiftUI
+import Vision
 import XCTest
 
 final class NotificationChangelogExtensionTests: XCTestCase {
@@ -29,7 +30,7 @@ final class NotificationChangelogExtensionTests: XCTestCase {
     @MainActor
     func testExtensionSubRoutesHighlightExtensionSidebarRoot() {
         let router = MainWindowRouter(initialRoute: .extension)
-        for subRoute in [MainWindowRoute.ocrSettings, .cliTool, .mcpSettings, .plugins] {
+        for subRoute in [MainWindowRoute.cliTool, .mcpSettings, .plugins] {
             router.navigateAndClearStack(to: .extension)
             router.navigate(to: subRoute)
             XCTAssertEqual(router.sidebarRoot, .extension)
@@ -102,24 +103,13 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(socksProxy?[kCFNetworkProxiesSOCKSPort as String] as? Int, 1080)
     }
 
-    // MARK: - OCR Language Catalog & Vision Mapping
+    // MARK: - Native macOS Vision OCR
 
-    func testOCRLanguageCatalogSplitsJoinsAndMapsToAppleVisionCodes() {
-        let parsed = OCRLanguageCatalog.splitConfig("chi_sim + eng + chi_sim + ")
-        XCTAssertEqual(parsed, ["chi_sim", "eng"])
-        XCTAssertEqual(OCRLanguageCatalog.joinConfig(parsed), "chi_sim+eng")
-
-        let vision = OCRLanguageCatalog.visionRecognitionLanguages(for: "chi_sim+eng+jpn")
-        XCTAssertEqual(vision, ["zh-Hans", "en-US", "ja-JP"])
-
-        // Apple Vision does not support Persian (fa-IR): migrated `fas` configs must be flagged
-        // as unavailable and filtered out so Vision falls back to automatic detection when empty.
-        let persianOnly = OCRLanguageCatalog.visionRecognitionLanguages(for: "fas")
-        XCTAssertTrue(persianOnly.isEmpty)
-        let mixedWithPersian = OCRLanguageCatalog.visionRecognitionLanguages(for: "fas+eng+chi_sim")
-        XCTAssertEqual(mixedWithPersian, ["en-US", "zh-Hans"])
-        let unsupported = OCRLanguageCatalog.unsupportedLoadedOptions(for: "fas+eng")
-        XCTAssertEqual(unsupported.map(\.id), ["fas"])
+    func testImageOCRServiceUsesSystemAutomaticLanguageDetection() {
+        let request = ImageOCRService.makeRecognitionRequest()
+        XCTAssertEqual(request.recognitionLevel, .accurate)
+        XCTAssertTrue(request.usesLanguageCorrection)
+        XCTAssertTrue(request.automaticallyDetectsLanguage)
     }
 
     // MARK: - NotificationStore Saved Notifications State
@@ -132,10 +122,10 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         store.setSavedNotificationsForTesting([
             SavedNotificationViewModel(
                 id: "n-1",
-                titleKey: "ocr_no_language_loaded",
-                title: "No language pack loaded",
+                titleKey: "new_version_available",
+                title: "New version available",
                 message: nil,
-                messageType: .warning,
+                messageType: .info,
                 createdAtMs: 1_000,
                 relativeTime: "Just now"
             ),

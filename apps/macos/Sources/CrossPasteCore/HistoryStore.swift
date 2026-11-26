@@ -1164,14 +1164,8 @@ public final class HistoryStore: ObservableObject {
         }
     }
 
-    private var ocrLanguageConfig: String = ""
-
-    public func updateOCRLanguageConfig(_ config: String) {
-        ocrLanguageConfig = config
-    }
-
     public func extractTextFromImage(path: String) {
-        ImageOCRService.recognizeText(atPath: path, ocrLanguageConfig: ocrLanguageConfig) { [weak self] result in
+        ImageOCRService.recognizeText(atPath: path) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(text):

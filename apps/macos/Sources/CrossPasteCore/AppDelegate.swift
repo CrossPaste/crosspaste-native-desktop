@@ -170,7 +170,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.store.updateUIFontURI(next.font)
             self?.panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: next.font))
             self?.store.updateThemeMode(next.themeMode)
-            self?.store.updateOCRLanguageConfig(next.ocrLanguage)
             self?.panelController.updateThemeMode(next.themeMode)
             self?.mainWindowController.refreshDockPolicy()
             self?.pastePanelController.applySettings(
@@ -319,7 +318,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         let currentSettings = settingsStore.snapshot
         settingsStore.seedChangelogVersionIfNeeded()
         store.updateThemeMode(currentSettings.themeMode)
-        store.updateOCRLanguageConfig(currentSettings.ocrLanguage)
         panelController.updateThemeMode(currentSettings.themeMode)
         store.updateUIFontURI(currentSettings.font)
         panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
