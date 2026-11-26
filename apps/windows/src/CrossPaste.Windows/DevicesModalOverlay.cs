@@ -29,11 +29,14 @@ internal sealed partial class DevicesModalOverlay : Grid
     private string? _activePairingDeviceId;
     private PairingV3DialogController? _activePairingController;
     private DevicesDialog? _renderedActiveDialog;
-    private ulong _dialogSessionToken;
-    private bool _isNonPairingDialogBusy;
+    private DevicesDialog? _busyAddDeviceDialog;
     private Control? _previouslyFocusedControl;
     private bool _isModalOpen;
     private bool _detached;
+
+    private bool IsNonPairingDialogBusy =>
+        _busyAddDeviceDialog is not null
+        && ReferenceEquals(_devicesStore.ActiveDialog, _busyAddDeviceDialog);
 
     public DevicesModalOverlay(
         LocaleStore localeStore,
@@ -151,9 +154,11 @@ internal sealed partial class DevicesModalOverlay : Grid
         var unverified = _devicesStore.Snapshot.UnverifiedDevice;
         if (unverified is not null)
         {
+            // Keep `_devicesStore.ActiveDialog` and `_busyAddDeviceDialog` intact while the
+            // Pairing v3 verification dialog overlays the card so an in-flight AddDevice request
+            // that triggered this unverified device can still clear its own logical dialog on
+            // returning `Added`.
             _renderedActiveDialog = null;
-            _isNonPairingDialogBusy = false;
-            _dialogSessionToken++;
 
             if (string.Equals(_activePairingDeviceId, unverified.AppInstanceId, StringComparison.Ordinal)
                 && _activePairingController is not null)
@@ -189,24 +194,21 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (dialog is null)
         {
             _renderedActiveDialog = null;
-            _isNonPairingDialogBusy = false;
-            _dialogSessionToken++;
+            _busyAddDeviceDialog = null;
             _cardHost.Children.Clear();
             SetModalOpen(false);
             return;
         }
 
-        if (Equals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
+        if (ReferenceEquals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
         {
             SetModalOpen(true);
             return;
         }
 
         _renderedActiveDialog = dialog;
-        _isNonPairingDialogBusy = false;
-        var sessionToken = ++_dialogSessionToken;
         _cardHost.Children.Clear();
-        _cardHost.Children.Add(BuildDialogCard(dialog, sessionToken));
+        _cardHost.Children.Add(BuildDialogCard(dialog));
         SetModalOpen(true);
     }
 
@@ -220,8 +222,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         _detached = true;
         _cardHost.PreviewKeyDown -= OnCardHostPreviewKeyDown;
         TeardownPairingController(cancelActiveSession: true);
-        _isNonPairingDialogBusy = false;
-        _dialogSessionToken++;
+        _renderedActiveDialog = null;
+        _busyAddDeviceDialog = null;
         _cardHost.Children.Clear();
         _previouslyFocusedControl = null;
         SetModalOpen(false);
@@ -277,7 +279,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         if (e.Key == VirtualKey.Escape && _activePairingController is null)
         {
             e.Handled = true;
-            if (!_isNonPairingDialogBusy)
+            if (!IsNonPairingDialogBusy)
             {
                 _devicesStore.ActiveDialog = null;
             }
@@ -298,7 +300,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         }
 
         // Never tear down an actively submitting AddDevice form on theme/font change.
-        if (_isNonPairingDialogBusy)
+        if (IsNonPairingDialogBusy)
         {
             return;
         }
@@ -307,9 +309,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             var current = _renderedActiveDialog;
             _renderedActiveDialog = null;
-            var sessionToken = ++_dialogSessionToken;
             _cardHost.Children.Clear();
-            _cardHost.Children.Add(BuildDialogCard(current, sessionToken));
+            _cardHost.Children.Add(BuildDialogCard(current));
             _renderedActiveDialog = current;
             FocusActiveModal();
         }
@@ -323,7 +324,7 @@ internal sealed partial class DevicesModalOverlay : Grid
             return;
         }
 
-        if (_isNonPairingDialogBusy)
+        if (IsNonPairingDialogBusy)
         {
             return;
         }
@@ -346,10 +347,10 @@ internal sealed partial class DevicesModalOverlay : Grid
         _activePairingDeviceId = null;
     }
 
-    private UIElement BuildDialogCard(DevicesDialog dialog, ulong sessionToken) => dialog switch
+    private UIElement BuildDialogCard(DevicesDialog dialog) => dialog switch
     {
         DevicesDialog.CurrentDevice => BuildCurrentDeviceCard(),
-        DevicesDialog.AddDevice => BuildAddDeviceCard(sessionToken),
+        DevicesDialog.AddDevice add => BuildAddDeviceCard(add),
         DevicesDialog.EditNote edit => BuildEditNoteCard(edit.Device),
         DevicesDialog.RemoveDevice remove => BuildRemoveDeviceCard(remove.Device),
         _ => new Grid(),
@@ -456,7 +457,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     // AddDeviceDialog (`AddDeviceDialog.kt`)
     // =========================================================================
 
-    private Border BuildAddDeviceCard(ulong sessionToken)
+    private Border BuildAddDeviceCard(DevicesDialog.AddDevice ownerDialog)
     {
         var fontFamily = ThemeBrushHelper.ResolveFontFamily(_fontUri);
         var ipValue = string.Empty;
@@ -502,30 +503,41 @@ internal sealed partial class DevicesModalOverlay : Grid
             }
 
             isLoading = true;
-            _isNonPairingDialogBusy = true;
+            _busyAddDeviceDialog = ownerDialog;
             UpdateButtons();
             try
             {
                 var outcome = await _devicesStore.AddDeviceManuallyAsync(ipValue.Trim(), portNum);
-                if (_detached || _dialogSessionToken != sessionToken)
+                if (_detached)
                 {
                     return;
                 }
 
-                if (outcome == AddDeviceOutcome.Added
-                    && _devicesStore.ActiveDialog is DevicesDialog.AddDevice)
+                // Clear the originating logical dialog instance even if an UnverifiedDevice
+                // snapshot already overlaid this form before `AddDeviceManuallyAsync` returned.
+                if (DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(
+                    _devicesStore.ActiveDialog,
+                    ownerDialog,
+                    outcome))
                 {
-                    _isNonPairingDialogBusy = false;
+                    if (ReferenceEquals(_busyAddDeviceDialog, ownerDialog))
+                    {
+                        _busyAddDeviceDialog = null;
+                    }
                     _devicesStore.ActiveDialog = null;
                     return;
                 }
             }
             finally
             {
-                if (!_detached && _dialogSessionToken == sessionToken)
+                if (ReferenceEquals(_busyAddDeviceDialog, ownerDialog))
+                {
+                    _busyAddDeviceDialog = null;
+                }
+
+                if (!_detached && ReferenceEquals(_renderedActiveDialog, ownerDialog))
                 {
                     isLoading = false;
-                    _isNonPairingDialogBusy = false;
                     UpdateButtons();
                 }
             }

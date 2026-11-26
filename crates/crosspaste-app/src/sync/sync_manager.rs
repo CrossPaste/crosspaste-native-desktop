@@ -6,7 +6,7 @@
 //! Not ported yet: the unverified-device and pairing-credential state for the UI, and
 //! `refresh`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -94,17 +94,59 @@ impl SyncManager {
         self.started.store(true, Ordering::SeqCst);
         let resolver = self.sync_resolver.clone();
         let event_loop = tokio::spawn(async move {
-            // Each event runs in its own task. The resolver handles a device's events
-            // serially. Dropping the set aborts the events still running.
-            let mut running = JoinSet::new();
+            // Run at most one active task per device so events for the same device execute
+            // strictly in arrival (FIFO) order while different devices proceed concurrently.
+            // Dropping the set aborts any events still running on shutdown.
+            let mut running: JoinSet<String> = JoinSet::new();
+            let mut active_by_task: HashMap<tokio::task::Id, String> = HashMap::new();
+            let mut active_peers: HashSet<String> = HashSet::new();
+            let mut queued: HashMap<String, VecDeque<SyncEvent>> = HashMap::new();
             loop {
                 tokio::select! {
                     event = events.recv() => {
                         let Some(event) = event else { break };
-                        let resolver = resolver.clone();
-                        running.spawn(async move { resolver.emit_event(event).await });
+                        let peer_id = event.app_instance_id().to_owned();
+                        if active_peers.insert(peer_id.clone()) {
+                            let resolver = resolver.clone();
+                            let task_peer = peer_id.clone();
+                            let handle = running.spawn(async move {
+                                resolver.emit_event(event).await;
+                                task_peer
+                            });
+                            active_by_task.insert(handle.id(), peer_id);
+                        } else {
+                            queued.entry(peer_id).or_default().push_back(event);
+                        }
                     }
-                    Some(_) = running.join_next() => {}
+                    Some(done) = running.join_next() => {
+                        let peer_id = match done {
+                            Ok(peer_id) => {
+                                active_by_task.retain(|_, p| p != &peer_id);
+                                peer_id
+                            }
+                            Err(err) => {
+                                let Some(peer_id) = active_by_task.remove(&err.id()) else {
+                                    continue;
+                                };
+                                peer_id
+                            }
+                        };
+                        if let Some(next_event) = queued.get_mut(&peer_id).and_then(VecDeque::pop_front) {
+                            if queued.get(&peer_id).is_some_and(VecDeque::is_empty) {
+                                queued.remove(&peer_id);
+                            }
+                            let resolver = resolver.clone();
+                            let task_peer = peer_id.clone();
+                            let handle = running.spawn(async move {
+                                resolver.emit_event(next_event).await;
+                                task_peer
+                            });
+                            active_by_task.insert(handle.id(), peer_id);
+                        } else {
+                            queued.remove(&peer_id);
+                            active_peers.remove(&peer_id);
+                        }
+                    }
                 }
             }
         });
@@ -1124,6 +1166,49 @@ mod tests {
             .await;
             // A device with no handler is ignored.
             manager.update_allow_send("unknown", false);
+            manager.stop();
+        }
+
+        #[tokio::test]
+        async fn rapid_permission_toggles_preserve_fifo_order_in_database() {
+            let local = Device::new("local");
+            let peer = Device::new("peer");
+            let (manager, _served) = serving(&local, &peer).await;
+
+            // Start from disabled so toggling enable -> disable tests whether the last
+            // operation always wins in SQLite across many rapid iterations.
+            manager.update_allow_send(peer.id(), false);
+            manager.update_allow_receive(peer.id(), false);
+            wait_until(|| {
+                let stored = local.stored(peer.id());
+                !stored.allow_send && !stored.allow_receive
+            })
+            .await;
+
+            for round in 0..32 {
+                let sentinel = format!("round-{round}");
+                manager.update_allow_send(peer.id(), true);
+                manager.update_allow_send(peer.id(), false);
+                manager.update_allow_receive(peer.id(), true);
+                manager.update_allow_receive(peer.id(), false);
+                // Trailing note update acts as a per-device FIFO barrier so we assert the
+                // database only after every preceding permission write has committed.
+                manager.update_note_name(peer.id(), sentinel.clone());
+
+                wait_until(|| local.stored(peer.id()).note_name.as_deref() == Some(&sentinel))
+                    .await;
+
+                let stored = local.stored(peer.id());
+                assert!(
+                    !stored.allow_send,
+                    "round {round}: final allow_send must remain false"
+                );
+                assert!(
+                    !stored.allow_receive,
+                    "round {round}: final allow_receive must remain false"
+                );
+            }
+
             manager.stop();
         }
 

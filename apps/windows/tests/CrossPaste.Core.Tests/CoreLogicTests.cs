@@ -1586,4 +1586,21 @@ public sealed class CoreLogicTests
             ["allow_receive:peer-1:False", "allow_receive:peer-1:True"],
             receiveCommands);
     }
+
+    [Fact]
+    public void DevicesModalLogic_MatchesLogicalAddDeviceInstanceAcrossOverlayAndReplacement()
+    {
+        var firstAdd = new DevicesDialog.AddDevice();
+        var secondAdd = new DevicesDialog.AddDevice();
+
+        // Same logical instance (including while overlaid by UnverifiedDevice): clears on Added.
+        Assert.True(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, AddDeviceOutcome.Unreachable));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(firstAdd, firstAdd, null));
+
+        // Replaced by a newer AddDevice instance or another dialog: stale completion must not clear it.
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(secondAdd, firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(new DevicesDialog.CurrentDevice(), firstAdd, AddDeviceOutcome.Added));
+        Assert.False(DevicesModalLogic.ShouldClearActiveDialogOnAddSuccess(null, firstAdd, AddDeviceOutcome.Added));
+    }
 }

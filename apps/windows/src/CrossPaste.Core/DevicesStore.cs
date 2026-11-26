@@ -52,6 +52,20 @@ public abstract record DevicesDialog
 }
 
 /// <summary>
+/// Pure ownership rules for modal dialogs so async manual-add completions clear only the exact
+/// logical dialog instance that started the request—even if a Pairing v3 verification dialog
+/// temporarily overlaid it before the FFI call returned.
+/// </summary>
+public static class DevicesModalLogic
+{
+    public static bool ShouldClearActiveDialogOnAddSuccess(
+        DevicesDialog? currentActiveDialog,
+        DevicesDialog ownerDialog,
+        AddDeviceOutcome? outcome) =>
+        outcome == AddDeviceOutcome.Added && ReferenceEquals(currentActiveDialog, ownerDialog);
+}
+
+/// <summary>
 /// Exact metrics matching Kotlin <c>TokenView.kt</c> and <c>DesktopAppSize.kt</c>.
 /// </summary>
 public static class TokenViewMetrics
@@ -416,7 +430,7 @@ public sealed class DevicesStore : IDisposable
         get => _activeDialog;
         set
         {
-            if (!Equals(_activeDialog, value))
+            if (!ReferenceEquals(_activeDialog, value))
             {
                 _activeDialog = value;
                 ActiveDialogChanged?.Invoke(value);
