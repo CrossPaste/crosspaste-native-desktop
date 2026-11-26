@@ -2249,6 +2249,67 @@ public sealed class CoreLogicTests
         Assert.Equal(1, hosts[0].DisposeCount);
     }
 
+    [Fact]
+    public async Task StorageStore_DefersDefaultExportLimitUntilFirstExportOpenAndSkipsStatsDuringMigration()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var statsCalls = 0;
+        var migrationGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var migrationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var host = new FakeHost
+        {
+            OnGetStorageStatistics = _ =>
+            {
+                Interlocked.Increment(ref statsCalls);
+                return new StorageStatisticsViewModel(
+                    PasteCount: 1, PasteSizeBytes: 10, PasteSizeFormatted: "10 B",
+                    TextCount: 1, TextSizeBytes: 10, TextSizeFormatted: "10 B",
+                    ColorCount: 0, ColorSizeBytes: 0, ColorSizeFormatted: "0 B",
+                    UrlCount: 0, UrlSizeBytes: 0, UrlSizeFormatted: "0 B",
+                    HtmlCount: 0, HtmlSizeBytes: 0, HtmlSizeFormatted: "0 B",
+                    RtfCount: 0, RtfSizeBytes: 0, RtfSizeFormatted: "0 B",
+                    ImageCount: 0, ImageSizeBytes: 0, ImageSizeFormatted: "0 B",
+                    FileCount: 0, FileSizeBytes: 0, FileSizeFormatted: "0 B");
+            },
+            OnMigrateStorageAndShutdown = _ =>
+            {
+                migrationEntered.TrySetResult();
+                migrationGate.Task.GetAwaiter().GetResult();
+            },
+        };
+
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        using var store = new StorageStore(dispatcher, delayAsync: (_, _) => Task.CompletedTask);
+
+        // Attach without pinning defaultMaxSyncFileSizeMib so later sync-limit edits take effect on first Export open.
+        store.Attach(host);
+        store.SyncDefaultExportLimitIfUnset(2048);
+        Assert.Equal(2048, store.ExportMaxFileSizeMib);
+
+        // Subsequent sync calls and user edits keep the user's export limit intact.
+        store.SyncDefaultExportLimitIfUnset(128);
+        Assert.Equal(2048, store.ExportMaxFileSizeMib);
+        store.SetExportMaxFileSizeMib(768);
+        store.SyncDefaultExportLimitIfUnset(4096);
+        Assert.Equal(768, store.ExportMaxFileSizeMib);
+
+        // While migration is active, RefreshStatistics must be suppressed.
+        Assert.True(store.ValidateAndStageMigrationPath(@"D:\CrossPasteMigrated", localeStore, notificationStore));
+        store.ConfirmMigration(localeStore, notificationStore);
+        await migrationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(store.IsMigrating);
+
+        store.RefreshStatistics();
+        await Task.Delay(50);
+        dispatcher.DrainAll();
+        Assert.Equal(0, Volatile.Read(ref statsCalls));
+
+        migrationGate.TrySetResult();
+        await WaitUntilAsync(dispatcher, () => !store.IsMigrating);
+    }
+
     private static async Task WaitUntilAsync(ManualUiDispatcher dispatcher, Func<bool> condition, int timeoutMs = 3000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);

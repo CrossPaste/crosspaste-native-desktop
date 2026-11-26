@@ -79,11 +79,20 @@ internal sealed partial class StorageSettingsPageView : Grid
         {
             Interval = TimeSpan.FromSeconds(5),
         };
-        _refreshTimer.Tick += (_, _) => _storageStore.RefreshStatistics();
+        _refreshTimer.Tick += (_, _) =>
+        {
+            if (!_storageStore.IsMigrating)
+            {
+                _storageStore.RefreshStatistics();
+            }
+        };
 
         RebuildLayout();
-        _storageStore.RefreshStatistics();
-        _refreshTimer.Start();
+        if (!_storageStore.IsMigrating)
+        {
+            _storageStore.RefreshStatistics();
+            _refreshTimer.Start();
+        }
     }
 
     public void UpdateVisuals(ThemePalette palette)
@@ -115,6 +124,15 @@ internal sealed partial class StorageSettingsPageView : Grid
         if (_detached)
         {
             return;
+        }
+
+        if (_storageStore.IsMigrating)
+        {
+            _refreshTimer.Stop();
+        }
+        else if (!_refreshTimer.IsEnabled)
+        {
+            _refreshTimer.Start();
         }
 
         UpdateStatisticsInPlace();

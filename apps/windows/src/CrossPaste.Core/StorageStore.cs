@@ -256,7 +256,7 @@ public sealed class StorageStore : IDisposable
     public void RefreshStatistics()
     {
         var host = _host;
-        if (host is null)
+        if (host is null || _isMigrating)
         {
             return;
         }
@@ -678,6 +678,7 @@ public sealed class StorageStore : IDisposable
             return;
         }
 
+        _hasSyncedDefaultExportLimit = true;
         var clamped = Math.Clamp(value, 0, 100_000);
         if (_exportMaxFileSizeMib == clamped)
         {

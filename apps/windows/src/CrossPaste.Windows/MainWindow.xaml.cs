@@ -477,7 +477,7 @@ public sealed partial class MainWindow : Window
             new(MenuCmdCheckUpdates, _localeStore.T("check_for_updates")),
             new(MenuCmdFaq, _localeStore.T("faq")),
             TrayMenuEntry.Separator,
-            new(MenuCmdQuit, _localeStore.T("quit")),
+            new(MenuCmdQuit, _localeStore.T("quit"), IsEnabled: !_storageStore.IsMigrating),
         };
 
         var cmd = Win32Interop.ShowTrayContextMenu(_hwnd, entries);
@@ -557,9 +557,7 @@ public sealed partial class MainWindow : Window
             _devicesStore.Attach(host);
             _shortcutsStore.Attach(host);
             _notificationStore.Attach(host);
-            _storageStore.Attach(
-                host,
-                defaultMaxSyncFileSizeMib: (int)_settingsStore.Snapshot.MaxSyncFileSizeMib);
+            _storageStore.Attach(host);
             if (_isPanelVisible)
             {
                 _historyStore.Attach(host);
@@ -1980,7 +1978,7 @@ public sealed partial class MainWindow : Window
 
     private void QuitApplication()
     {
-        if (_isQuitting)
+        if (_isQuitting || _storageStore.IsMigrating)
         {
             return;
         }
