@@ -16,6 +16,7 @@ namespace CrossPaste.Windows;
 internal sealed record SettingsPageContext(
     LocaleStore LocaleStore,
     SettingsStore SettingsStore,
+    DevicesStore DevicesStore,
     NotificationStore NotificationStore,
     MainWindowRouter Router,
     ThemePalette Palette,
@@ -44,6 +45,9 @@ internal static class SettingsPagesBuilder
 
     public static UIElement BuildRouteContent(MainWindowRoute route, SettingsPageContext ctx) => route switch
     {
+        MainWindowRoute.Devices => DevicesPagesBuilder.BuildDevicesRootPage(ctx),
+        MainWindowRoute.DeviceDetail => DevicesPagesBuilder.BuildDeviceDetailPage(ctx, ctx.Router.CurrentParameter),
+        MainWindowRoute.NearbyDeviceDetail => DevicesPagesBuilder.BuildNearbyDeviceDetailPage(ctx, ctx.Router.CurrentParameter),
         MainWindowRoute.Settings => BuildSettingsRoot(ctx),
         MainWindowRoute.AppearanceSettings => BuildAppearanceSettings(ctx),
         MainWindowRoute.PasteboardSettings => BuildPasteboardSettings(ctx),
@@ -52,16 +56,6 @@ internal static class SettingsPagesBuilder
         MainWindowRoute.StorageSettings => BuildStorageSettings(ctx),
         MainWindowRoute.About => BuildAboutView(ctx),
         MainWindowRoute.Share => BuildShareView(ctx),
-        MainWindowRoute.Devices => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.Devices,
-            ctx.LocaleStore.T("devices"),
-            "Device management and Pairing v3 will arrive in the next Windows milestone."),
-        MainWindowRoute.PairingCode => BuildPlaceholder(
-            ctx,
-            CrossPasteIcon.VpnKey,
-            ctx.LocaleStore.T("pairing_code"),
-            "Pairing code QR and PIN acceptance will arrive in the next Windows milestone."),
         MainWindowRoute.ShortcutKeys => BuildPlaceholder(
             ctx,
             CrossPasteIcon.Keyboard,
@@ -1199,7 +1193,9 @@ internal static class SettingsPagesBuilder
 
         // Blocked devices section
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("blacklist"), topPadding: 16));
-        var blocked = ctx.SettingsStore.LoadBlockedDevices();
+        var blocked = ctx.DevicesStore.IsAttached
+            ? ctx.DevicesStore.Snapshot.BlockedDevices
+            : ctx.SettingsStore.LoadBlockedDevices();
         if (blocked.Length == 0)
         {
             var emptyRow = new TextBlock
@@ -1229,7 +1225,11 @@ internal static class SettingsPagesBuilder
                     enabled: true,
                     onClick: () =>
                     {
-                        if (ctx.SettingsStore.UnblockDevice(device.AppInstanceId))
+                        if (ctx.DevicesStore.IsAttached)
+                        {
+                            ctx.DevicesStore.UnblockDevice(device.AppInstanceId);
+                        }
+                        else if (ctx.SettingsStore.UnblockDevice(device.AppInstanceId))
                         {
                             ctx.OnRebuildCurrentPage();
                         }

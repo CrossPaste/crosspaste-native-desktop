@@ -53,7 +53,33 @@ public interface ICrossPasteHost : IDisposable
     void SendNotification(string title, string? message, NotificationMessageType messageType, ulong? durationMs);
 
     DevicesSnapshot CurrentDevices();
+    IDevicesSubscriptionHandle SubscribeDevices(DevicesListener listener);
+    void RefreshAllDevices();
+    void RefreshDevice(string appInstanceId);
+    void RefreshNearbyDevices();
+    void PairNearbyDevice(string appInstanceId);
+    void BlockNearbyDevice(string appInstanceId);
     bool UnblockDevice(string appInstanceId);
+    AddDeviceOutcome AddDeviceManually(string ip, ushort port);
+    void UpdateDeviceNoteName(string appInstanceId, string noteName);
+    void UpdateDeviceAllowSend(string appInstanceId, bool allowSend);
+    void UpdateDeviceAllowReceive(string appInstanceId, bool allowReceive);
+    void RemoveDevice(string appInstanceId);
+    void ToVerifyDevice(string appInstanceId);
+    void IgnoreVerifyDevice(string appInstanceId);
+
+    PairingV3UiResult PairingV3Start(string peerAppInstanceId);
+    PairingV3UiResult PairingV3SubmitPin(string sessionId, string pin);
+    PairingV3UiResult PairingV3Recover(string sessionId);
+    PairingV3UiResult PairingV3Restart(string sessionId, string peerAppInstanceId);
+    bool PairingV3Cancel(string sessionId);
+    bool PairingV3Reject(string sessionId);
+    bool PairingV3Dismiss(string sessionId);
+    void PairingV3OpenAcceptanceWindow();
+    void PairingV3RenewAcceptanceWindow();
+    void PairingV3CloseAcceptanceWindow();
+    void PairingQrStart();
+    void PairingQrStop();
 
     void Shutdown();
 }
@@ -143,7 +169,42 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public DevicesSnapshot CurrentDevices() => _inner.CurrentDevices();
 
+    public IDevicesSubscriptionHandle SubscribeDevices(DevicesListener listener)
+        => _inner.SubscribeDevices(listener);
+
+    public void RefreshAllDevices() => _inner.RefreshAllDevices();
+    public void RefreshDevice(string appInstanceId) => _inner.RefreshDevice(appInstanceId);
+    public void RefreshNearbyDevices() => _inner.RefreshNearbyDevices();
+    public void PairNearbyDevice(string appInstanceId) => _inner.PairNearbyDevice(appInstanceId);
+    public void BlockNearbyDevice(string appInstanceId) => _inner.BlockNearbyDevice(appInstanceId);
     public bool UnblockDevice(string appInstanceId) => _inner.UnblockDevice(appInstanceId);
+    public AddDeviceOutcome AddDeviceManually(string ip, ushort port) => _inner.AddDeviceManually(ip, port);
+    public void UpdateDeviceNoteName(string appInstanceId, string noteName)
+        => _inner.UpdateDeviceNoteName(appInstanceId, noteName);
+    public void UpdateDeviceAllowSend(string appInstanceId, bool allowSend)
+        => _inner.UpdateDeviceAllowSend(appInstanceId, allowSend);
+    public void UpdateDeviceAllowReceive(string appInstanceId, bool allowReceive)
+        => _inner.UpdateDeviceAllowReceive(appInstanceId, allowReceive);
+    public void RemoveDevice(string appInstanceId) => _inner.RemoveDevice(appInstanceId);
+    public void ToVerifyDevice(string appInstanceId) => _inner.ToVerifyDevice(appInstanceId);
+    public void IgnoreVerifyDevice(string appInstanceId) => _inner.IgnoreVerifyDevice(appInstanceId);
+
+    public PairingV3UiResult PairingV3Start(string peerAppInstanceId)
+        => _inner.PairingV3Start(peerAppInstanceId);
+    public PairingV3UiResult PairingV3SubmitPin(string sessionId, string pin)
+        => _inner.PairingV3SubmitPin(sessionId, pin);
+    public PairingV3UiResult PairingV3Recover(string sessionId)
+        => _inner.PairingV3Recover(sessionId);
+    public PairingV3UiResult PairingV3Restart(string sessionId, string peerAppInstanceId)
+        => _inner.PairingV3Restart(sessionId, peerAppInstanceId);
+    public bool PairingV3Cancel(string sessionId) => _inner.PairingV3Cancel(sessionId);
+    public bool PairingV3Reject(string sessionId) => _inner.PairingV3Reject(sessionId);
+    public bool PairingV3Dismiss(string sessionId) => _inner.PairingV3Dismiss(sessionId);
+    public void PairingV3OpenAcceptanceWindow() => _inner.PairingV3OpenAcceptanceWindow();
+    public void PairingV3RenewAcceptanceWindow() => _inner.PairingV3RenewAcceptanceWindow();
+    public void PairingV3CloseAcceptanceWindow() => _inner.PairingV3CloseAcceptanceWindow();
+    public void PairingQrStart() => _inner.PairingQrStart();
+    public void PairingQrStop() => _inner.PairingQrStop();
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
