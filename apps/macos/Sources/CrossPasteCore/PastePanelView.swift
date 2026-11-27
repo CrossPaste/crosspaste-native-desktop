@@ -19,17 +19,23 @@ public final class PastePanelButtonState: ObservableObject {
 public struct PastePanelButtonView: View {
     @ObservedObject public var state: PastePanelButtonState
     @ObservedObject public var localeStore: LocaleStore
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
-    public init(state: PastePanelButtonState, localeStore: LocaleStore) {
+    @MainActor
+    public init(
+        state: PastePanelButtonState,
+        localeStore: LocaleStore,
+        systemAppearance: SystemAppearanceObserver? = nil
+    ) {
         self.state = state
         self.localeStore = localeStore
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
     }
 
     private var theme: CrossPasteTheme {
         CrossPasteTheme.resolve(
             themeMode: state.themeMode,
-            systemColorScheme: systemColorScheme
+            isSystemDark: systemAppearance.isSystemDark
         )
     }
 
@@ -63,32 +69,27 @@ public struct PastePanelContentView: View {
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var notificationStore: NotificationStore
 
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
+    @MainActor
     public init(
         store: PastePanelStore,
         localeStore: LocaleStore,
-        notificationStore: NotificationStore
+        notificationStore: NotificationStore,
+        systemAppearance: SystemAppearanceObserver? = nil
     ) {
         self.store = store
         self.localeStore = localeStore
         self.notificationStore = notificationStore
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
     }
 
     private var theme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: store.themeMode,
-            isSystemDark: systemColorScheme == .dark
+            isSystemDark: systemAppearance.isSystemDark
         )
         return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
-    }
-
-    private var preferredScheme: ColorScheme? {
-        switch store.themeMode {
-        case .light: return .light
-        case .dark: return .dark
-        case .system: return nil
-        }
     }
 
     public var body: some View {
@@ -137,7 +138,8 @@ public struct PastePanelContentView: View {
         .environment(\.crossPasteTheme, activeTheme)
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
-        .preferredColorScheme(preferredScheme)
+        .environment(\.colorScheme, activeTheme.colorScheme)
+        .preferredColorScheme(activeTheme.colorScheme)
     }
 
     private func emptyState(theme: CrossPasteTheme) -> some View {

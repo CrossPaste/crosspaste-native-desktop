@@ -1,6 +1,108 @@
 import AppKit
+import Combine
 import CrossPasteFFI
 import SwiftUI
+
+/// Authoritative `@MainActor` tracker for macOS's true system appearance (Light vs. Dark),
+/// independent of per-window `.preferredColorScheme(...)` overrides and `NSApp.appearance`.
+///
+/// Why this exists:
+/// - SwiftUI's `@Environment(\.colorScheme)` reflects the view's own effective scheme, not the OS
+///   scheme, and resetting `.preferredColorScheme(.light)` back to `.preferredColorScheme(nil)` on
+///   macOS leaves `NSHostingView`'s SwiftUI `colorScheme` stuck at `.light` instead of re-rendering
+///   with the dark OS appearance.
+/// - Resolving against `SystemAppearanceObserver.isSystemDark` and passing an explicit resolved
+///   `ColorScheme` (`.light` or `.dark`, never `nil`) guarantees instant transitions when switching
+///   `Light -> System` (or `Dark -> System`) and when macOS toggles Dark Mode live.
+@MainActor
+public final class SystemAppearanceObserver: ObservableObject {
+    public static let shared = SystemAppearanceObserver()
+
+    @Published public private(set) var isSystemDark: Bool
+
+    private let observeSystem: Bool
+    private var distributedObserver: NSObjectProtocol?
+    private var appAppearanceObservation: NSKeyValueObservation?
+
+    public init(initialIsSystemDark: Bool? = nil, observeSystem: Bool = true) {
+        self.observeSystem = observeSystem
+        self.isSystemDark = initialIsSystemDark ?? Self.detectSystemIsDark()
+        if observeSystem {
+            installObservers()
+        }
+    }
+
+    deinit {
+        if let distributedObserver {
+            DistributedNotificationCenter.default().removeObserver(distributedObserver)
+        }
+        appAppearanceObservation?.invalidate()
+    }
+
+    /// Reads the host OS's current dark-mode state even if `NSApp.appearance` is temporarily
+    /// overridden to `.aqua` or `.darkAqua`.
+    public static func detectSystemIsDark(
+        app: NSApplication? = nil,
+        globalDomainDefaults: [String: Any]? = nil
+    ) -> Bool {
+        let targetApp = app ?? NSApp
+        if let targetApp, targetApp.appearance == nil {
+            return targetApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        let defaults = globalDomainDefaults
+            ?? UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)
+        if let style = defaults?["AppleInterfaceStyle"] as? String {
+            return style.caseInsensitiveCompare("Dark") == .orderedSame
+        }
+        return false
+    }
+
+    /// Re-queries the live OS appearance and publishes any change.
+    public func refresh() {
+        guard observeSystem else { return }
+        ensureAppAppearanceObservation()
+        let next = Self.detectSystemIsDark()
+        if isSystemDark != next {
+            isSystemDark = next
+        }
+    }
+
+    /// Updates `isSystemDark` deterministically in unit tests (only meaningful when
+    /// `observeSystem == false` or simulating a live OS theme toggle).
+    public func setSystemDark(_ isDark: Bool) {
+        if isSystemDark != isDark {
+            isSystemDark = isDark
+        }
+    }
+
+    private func installObservers() {
+        distributedObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refresh()
+                // Distributed notifications can arrive slightly before AppKit refreshes
+                // `NSApp.effectiveAppearance`; re-check on the next main-queue turn.
+                DispatchQueue.main.async { [weak self] in
+                    self?.refresh()
+                }
+            }
+        }
+        ensureAppAppearanceObservation()
+    }
+
+    private func ensureAppAppearanceObservation() {
+        guard appAppearanceObservation == nil, let app = NSApp else { return }
+        appAppearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, NSApp?.appearance == nil else { return }
+                self.refresh()
+            }
+        }
+    }
+}
 
 public extension Color {
     /// Creates a SwiftUI `Color` from a packed 32-bit sRGB ARGB value (`0xAARRGGBB`)
@@ -91,15 +193,27 @@ public struct CrossPasteTheme: Equatable, Sendable {
 
     public static func resolve(
         themeMode: ThemeMode,
-        systemColorScheme: ColorScheme,
+        isSystemDark: Bool,
         fontURI: String = ""
     ) -> CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: themeMode,
-            isSystemDark: systemColorScheme == .dark
+            isSystemDark: isSystemDark
         )
         let family = CrossPasteFontResolver.familyName(fromURI: fontURI)
         return resolve(isDark: isDark, fontFamily: family)
+    }
+
+    public static func resolve(
+        themeMode: ThemeMode,
+        systemColorScheme: ColorScheme,
+        fontURI: String = ""
+    ) -> CrossPasteTheme {
+        resolve(
+            themeMode: themeMode,
+            isSystemDark: systemColorScheme == .dark,
+            fontURI: fontURI
+        )
     }
 
     public func font(size: CGFloat, weight: Font.Weight = .regular) -> Font {
@@ -107,6 +221,7 @@ public struct CrossPasteTheme: Equatable, Sendable {
     }
 
     public var isDark: Bool { palette.isDark }
+    public var colorScheme: ColorScheme { isDark ? .dark : .light }
 
     // MARK: - Material 3 Color Scheme (`CrossPasteColor.kt`)
 

@@ -876,7 +876,7 @@ public struct HistoryPanelView: View {
     public let onCardCenterXMapChange: ([Int64: CGFloat]) -> Void
     public let onRequestBubbleAttention: () -> Void
 
-    @Environment(\.colorScheme) private var systemColorScheme
+    @ObservedObject private var systemAppearance: SystemAppearanceObserver
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
 
@@ -891,22 +891,16 @@ public struct HistoryPanelView: View {
     private var activeTheme: CrossPasteTheme {
         let isDark = CrossPasteFFI.resolveIsDark(
             themeMode: store.themeMode,
-            isSystemDark: systemColorScheme == .dark
+            isSystemDark: systemAppearance.isSystemDark
         )
         return CrossPasteTheme.resolve(isDark: isDark, fontFamily: store.uiFontFamily)
     }
 
-    private var preferredScheme: ColorScheme? {
-        switch store.themeMode {
-        case .light: return .light
-        case .dark: return .dark
-        case .system: return nil
-        }
-    }
-
+    @MainActor
     public init(
         store: HistoryStore,
         notificationStore: NotificationStore? = nil,
+        systemAppearance: SystemAppearanceObserver? = nil,
         focusToken: Int,
         previousAppName: String? = nil,
         isBubbleOpen: Bool = false,
@@ -922,6 +916,7 @@ public struct HistoryPanelView: View {
         self.store = store
         self.notificationStore = notificationStore
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
+        self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.focusToken = focusToken
         self.previousAppName = previousAppName
         self.isBubbleOpen = isBubbleOpen
@@ -959,7 +954,8 @@ public struct HistoryPanelView: View {
         .environment(\.crossPasteTheme, theme)
         .environment(\.crossPasteFontFamily, store.uiFontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
-        .preferredColorScheme(preferredScheme)
+        .environment(\.colorScheme, theme.colorScheme)
+        .preferredColorScheme(theme.colorScheme)
         .onPreferenceChange(SearchFieldFramePreferenceKey.self) { frame in
             searchFieldFrame = frame
             onSearchFieldFrameChange(frame)
@@ -1022,6 +1018,9 @@ public struct HistoryPanelView: View {
                         store.closeDetail()
                     }
                 )
+                .environment(\.crossPasteTheme, theme)
+                .environment(\.colorScheme, theme.colorScheme)
+                .preferredColorScheme(theme.colorScheme)
             }
         }
     }

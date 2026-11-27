@@ -279,15 +279,17 @@ public final class SettingsStore: ObservableObject {
     }
 
     public static func applyAppearance(for themeMode: ThemeMode) {
-        guard let app = NSApp else { return }
-        switch themeMode {
-        case .light:
-            app.appearance = NSAppearance(named: .aqua)
-        case .dark:
-            app.appearance = NSAppearance(named: .darkAqua)
-        case .system:
-            app.appearance = nil
+        if let app = NSApp {
+            switch themeMode {
+            case .light:
+                app.appearance = NSAppearance(named: .aqua)
+            case .dark:
+                app.appearance = NSAppearance(named: .darkAqua)
+            case .system:
+                app.appearance = nil
+            }
         }
+        SystemAppearanceObserver.shared.refresh()
     }
 
     private func applySnapshot(_ next: SettingsSnapshot, enforceMonotonicRevision: Bool = false) {
@@ -298,8 +300,11 @@ public final class SettingsStore: ObservableObject {
             appliedHostRevision = next.revision
         }
         let changed = next != snapshot
-        snapshot = next
+        // Update NSApp.appearance and refresh SystemAppearanceObserver before publishing `snapshot`
+        // so SwiftUI views and window controllers read the live OS appearance immediately when
+        // transitioning to `.system`.
         Self.applyAppearance(for: next.themeMode)
+        snapshot = next
         if changed {
             onSettingsChanged?(next)
         }
