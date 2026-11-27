@@ -127,6 +127,7 @@ pub struct AppModule {
     sync_runtime_info_dao: Arc<SqlSyncRuntimeInfoDao>,
     paste_sync_config: PasteSyncConfig,
     file_push_service: FilePushService,
+    network_interface_service: Arc<NetworkInterfaceService>,
     discovery: Option<Arc<MdnsDiscovery>>,
     paste_pull_trigger: PastePullTrigger,
     paste_pull_service: Arc<PastePullService>,
@@ -447,7 +448,7 @@ impl AppModule {
         let (show_pairing_code_tx, show_pairing_code_receiver) = tokio::sync::watch::channel(0u64);
         let sync_routing = Arc::new(SyncRouting {
             app_info: app_info.clone(),
-            network_interface_service,
+            network_interface_service: network_interface_service.clone(),
             secure_store: secure_store.clone(),
             sync_info_factory,
             sync_manager: sync_manager.clone(),
@@ -543,6 +544,7 @@ impl AppModule {
             sync_runtime_info_dao,
             paste_sync_config: bootstrap.config.paste_sync,
             file_push_service,
+            network_interface_service,
             discovery,
             paste_pull_trigger,
             paste_pull_service,
@@ -633,8 +635,31 @@ impl AppModule {
         &self.qr_token_service
     }
 
+    pub fn network_interface_service(&self) -> &Arc<NetworkInterfaceService> {
+        &self.network_interface_service
+    }
+
     pub fn discovery(&self) -> Option<&Arc<MdnsDiscovery>> {
         self.discovery.as_ref()
+    }
+
+    /// Signals an OS-reported network change (e.g. macOS `NWPathMonitor` update): notifies
+    /// `NetworkInterfaceService` subscribers (`MdnsDiscovery` and live Network Settings UI) and
+    /// clears backoff on disconnected paired peers so they reconnect immediately on the new link.
+    pub fn notify_network_change(&self) {
+        self.network_interface_service.notify_network_change();
+        self.sync_manager.fast_reconnect_disconnected();
+    }
+
+    /// Recovers discovery and peer connections after the host machine wakes from sleep:
+    /// refreshes live interfaces, forces a full mDNS daemon rebuild (replacing stale multicast
+    /// sockets even when the IP address is unchanged), and triggers immediate peer liveness/reconnect.
+    pub fn notify_system_wake(&self) {
+        self.network_interface_service.notify_network_change();
+        if let Some(discovery) = &self.discovery {
+            discovery.force_rebuild();
+        }
+        self.sync_manager.recover_after_wake();
     }
 
     pub fn sync_manager(&self) -> &Arc<SyncManager> {

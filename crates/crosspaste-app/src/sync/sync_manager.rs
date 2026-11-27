@@ -463,6 +463,35 @@ impl SyncManager {
         final_state != crosspaste_storage::sync::sync_state::DISCONNECTED
     }
 
+    /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer
+    /// when the host OS reports a network path change (e.g. Wi-Fi switch or VPN reconnect).
+    pub fn fast_reconnect_disconnected(&self) {
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        for handler in self.get_sync_handlers().values() {
+            let state = handler.current_sync_runtime_info().connect_state;
+            if state == crosspaste_storage::sync::sync_state::DISCONNECTED {
+                handler.fast_reconnect();
+            }
+        }
+    }
+
+    /// Recovers all paired peers after the host machine wakes from sleep: resets polling backoff
+    /// and forces an immediate heartbeat/resolve pass so both disconnected peers and half-open
+    /// connections settle quickly.
+    pub fn recover_after_wake(&self) {
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        for handler in self.get_sync_handlers().values() {
+            let state = handler.current_sync_runtime_info().connect_state;
+            if state != crosspaste_storage::sync::sync_state::UNVERIFIED {
+                handler.fast_reconnect();
+            }
+        }
+    }
+
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
         lock(&self.internal_sync_handlers).clone()
     }

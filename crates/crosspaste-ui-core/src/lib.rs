@@ -18,6 +18,7 @@ mod host;
 pub mod i18n;
 mod image_size;
 mod model;
+pub mod network_interfaces;
 pub mod notification_center;
 pub mod notifications;
 pub mod plugins;
@@ -62,6 +63,10 @@ pub use model::{
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteCardViewModel, PasteDetailViewModel,
     PasteKind, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+pub use network_interfaces::{
+    NetworkInterfaceViewModel, NetworkInterfacesListener, NetworkInterfacesService,
+    NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
 };
 pub use notification_center::{
     NOTIFICATION_CENTER_FILE_NAME, NotificationCenterListener, NotificationCenterService,

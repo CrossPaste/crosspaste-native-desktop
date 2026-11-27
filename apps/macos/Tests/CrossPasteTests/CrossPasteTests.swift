@@ -465,6 +465,18 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         throw CrossPasteError.HostStopped
     }
 
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func notifyNetworkChanged() throws {}
+
+    func notifySystemWake() throws {}
+
     func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
         throw CrossPasteError.HostStopped
     }
