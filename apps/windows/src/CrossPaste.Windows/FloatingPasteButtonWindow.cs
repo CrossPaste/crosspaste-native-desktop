@@ -317,15 +317,16 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
             return;
         }
 
-        if (!Win32Interop.IsPrimaryMouseButtonDown())
+        var hasCursor = Win32Interop.TryGetCursorPosition(out var cx, out var cy);
+        if (hasCursor)
         {
-            var releasedInside = Win32Interop.TryGetCursorPosition(out var rx, out var ry)
-                && IsPointInsideCurrentRect(rx, ry);
-            CompletePointerInteraction(releasedInside);
-            return;
+            UpdateDragFromCursor(cx, cy);
         }
 
-        UpdateDragFromGlobalCursor();
+        if (!Win32Interop.IsPrimaryMouseButtonDown())
+        {
+            CompletePointerInteraction(hasCursor && IsPointInsideCurrentRect(cx, cy));
+        }
     }
 
     private bool IsPointInsideCurrentRect(int x, int y) =>
@@ -426,6 +427,16 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
     private void UpdateDragFromGlobalCursor()
     {
         if (!_isPointerDown || !Win32Interop.TryGetCursorPosition(out var cx, out var cy))
+        {
+            return;
+        }
+
+        UpdateDragFromCursor(cx, cy);
+    }
+
+    private void UpdateDragFromCursor(int cx, int cy)
+    {
+        if (!_isPointerDown)
         {
             return;
         }
