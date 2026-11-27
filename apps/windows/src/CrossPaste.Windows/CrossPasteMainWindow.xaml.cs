@@ -1240,6 +1240,14 @@ public sealed partial class CrossPasteMainWindow : Window
         RouteContentHost.IsHitTestVisible = _settingsStore.IsAttached || _settingsStore.AllowOfflineMutations;
         RouteContentHost.Opacity = (_settingsStore.IsAttached || _settingsStore.AllowOfflineMutations) ? 1.0 : 0.6;
 
+        // Mark changelog as seen only after the page is mounted and registered in _activeChangeLogView
+        // so the synchronous SettingsChanged notification updates this instance in-place instead of
+        // re-entrantly constructing a second ChangeLogPageView.
+        if (nextContent is ChangeLogPageView mountedChangeLog)
+        {
+            mountedChangeLog.MarkChangelogSeenIfNeeded();
+        }
+
         if (isSameRoute && (savedScrollOffset.HasValue || savedFocusTag is not null) && nextContent is FrameworkElement fe)
         {
             var restoreOffset = savedScrollOffset;

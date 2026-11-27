@@ -2718,8 +2718,169 @@ public sealed class CoreLogicTests
         };
         Assert.Equal("socks5://[::1]:1080/", UpdateCheckStore.TryBuildManualProxyUri(socksIpv6)?.ToString());
 
+        var bracketedIpv6 = socksIpv6 with { ProxyHost = "[::1]" };
+        Assert.Equal("socks5://[::1]:1080/", UpdateCheckStore.TryBuildManualProxyUri(bracketedIpv6)?.ToString());
+
+        var dnsProxy = httpProxy with { ProxyHost = "proxy.internal.example" };
+        var dnsUri = UpdateCheckStore.TryBuildManualProxyUri(dnsProxy);
+        Assert.NotNull(dnsUri);
+        Assert.Equal("http://proxy.internal.example:7890/", dnsUri!.ToString());
+        Assert.Equal(7890, dnsUri.Port);
+
         var invalidPort = httpProxy with { ProxyPort = "99999" };
         Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(invalidPort));
+
+        string[] malformedHosts =
+        [
+            "127.0.0.1/admin",
+            "http://127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]:1080",
+            "user@127.0.0.1",
+            "127.0.0.1?a=1",
+            "127.0.0.1#frag",
+            "127.0.0.1 extra",
+            "[::1",
+            "fe80::1%eth0",
+        ];
+        foreach (var badHost in malformedHosts)
+        {
+            Assert.False(
+                ProxySettingsHelper.TryValidateManualProxy(badHost, "7890", out _, out _),
+                $"Expected malformed host '{badHost}' to be rejected.");
+            Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(httpProxy with { ProxyHost = badHost }));
+        }
+    }
+
+    [Fact]
+    public async Task UpdateCheckStore_StalledResponseBodyTimesOutFallsBackAndUnblocksNextCheck()
+    {
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        using var serverCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var fallbackHits = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            var stalledClients = new List<System.Net.Sockets.TcpClient>();
+            try
+            {
+                while (!serverCts.IsCancellationRequested)
+                {
+                    var client = await listener.AcceptTcpClientAsync(serverCts.Token);
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            var stream = client.GetStream();
+                            var reqBuf = new byte[1024];
+                            var n = await stream.ReadAsync(reqBuf, serverCts.Token);
+                            var reqText = System.Text.Encoding.ASCII.GetString(reqBuf, 0, n);
+                            if (reqText.Contains("/stalled", StringComparison.Ordinal))
+                            {
+                                // Send response headers + partial body, then stall open until test teardown.
+                                var partial = System.Text.Encoding.ASCII.GetBytes(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nContent-Type: text/plain\r\n\r\npartial");
+                                await stream.WriteAsync(partial, serverCts.Token);
+                                await stream.FlushAsync(serverCts.Token);
+                                lock (stalledClients)
+                                {
+                                    stalledClients.Add(client);
+                                }
+                                try
+                                {
+                                    await Task.Delay(Timeout.InfiniteTimeSpan, serverCts.Token);
+                                }
+                                catch (OperationCanceledException)
+                                {
+                                }
+                                client.Dispose();
+                                return;
+                            }
+
+                            Interlocked.Increment(ref fallbackHits);
+                            const string body = "{\"version\":\"3.2.0\",\"revision\":\"1\"}";
+                            var response = System.Text.Encoding.ASCII.GetBytes(
+                                $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n{body}");
+                            await stream.WriteAsync(response, serverCts.Token);
+                            await stream.FlushAsync(serverCts.Token);
+                            client.Dispose();
+                        }
+                        catch
+                        {
+                            client.Dispose();
+                        }
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            finally
+            {
+                lock (stalledClients)
+                {
+                    foreach (var c in stalledClients)
+                    {
+                        c.Dispose();
+                    }
+                }
+            }
+        });
+
+        try
+        {
+            var dispatcher = new ManualUiDispatcher();
+            var endpoints = new UpdateEndpoints(
+                MetadataPropertiesUrl: $"http://127.0.0.1:{port}/stalled",
+                VersionApiUrl: $"http://127.0.0.1:{port}/fallback",
+                ReleasesUrl: "https://example.test/releases");
+            var store = new UpdateCheckStore(
+                dispatcher,
+                _ => { },
+                getEndpoints: () => endpoints,
+                evalMetadataProperties: (_, _) => null,
+                evalVersionJson: (current, body) =>
+                    body.Contains("3.2.0", StringComparison.Ordinal)
+                        ? new UpdateCheckEvaluation(true, current, "3.2.0", "3.2.0.1", "https://example.test/releases/3.2.0.1")
+                        : null,
+                requestTimeout: TimeSpan.FromMilliseconds(350));
+
+            using var localeStore = new LocaleStore(dispatcher);
+            using var notificationStore = new NotificationStore(
+                dispatcher,
+                delayAsync: (_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct));
+            var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
+
+            await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            dispatcher.DrainAll();
+
+            Assert.False(store.IsChecking);
+            Assert.True(store.ShowUpdateDialog);
+            Assert.Equal("3.2.0", store.LatestEvaluation?.LatestVersion);
+            Assert.Equal(1, Volatile.Read(ref fallbackHits));
+
+            // Subsequent check must not be blocked by a stuck _isChecking flag.
+            store.DismissDialog();
+            await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: true)
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            dispatcher.DrainAll();
+
+            Assert.False(store.IsChecking);
+            Assert.True(store.ShowUpdateDialog);
+            Assert.Equal(2, Volatile.Read(ref fallbackHits));
+        }
+        finally
+        {
+            serverCts.Cancel();
+            listener.Stop();
+            await serverTask;
+        }
     }
 
     [Fact]

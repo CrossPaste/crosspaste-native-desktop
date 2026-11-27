@@ -34,4 +34,11 @@
     <Content Include="..\..\..\..\assets\icons\custom\*.svg" Link="Assets\Icons\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="..\..\..\..\assets\icons\material\LICENSE" Link="Assets\Icons\LICENSE-material-symbols.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <ItemGroup Condition="Exists('..\..\Generated\native\bin\crosspaste-cli.exe')">
+    <Content Include="..\..\Generated\native\bin\crosspaste-cli.exe" Link="bin\crosspaste-cli.exe">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
+  </ItemGroup>
 </Project>

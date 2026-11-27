@@ -15,7 +15,7 @@ namespace CrossPaste.Core;
 public sealed class UpdateCheckStore
 {
     private const int MaxResponseBytes = 256 * 1024;
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(12);
+    private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(12);
 
     private readonly IUiDispatcher _dispatcher;
     private readonly Action<string> _openUrl;
@@ -35,12 +35,17 @@ public sealed class UpdateCheckStore
         Func<UpdateEndpoints>? getEndpoints = null,
         Func<SettingsSnapshot, string, CancellationToken, Task<string?>>? fetchTextAsync = null,
         Func<string, string, UpdateCheckEvaluation?>? evalMetadataProperties = null,
-        Func<string, string, UpdateCheckEvaluation?>? evalVersionJson = null)
+        Func<string, string, UpdateCheckEvaluation?>? evalVersionJson = null,
+        TimeSpan? requestTimeout = null)
     {
         _dispatcher = dispatcher;
         _openUrl = openUrl;
         _getEndpoints = getEndpoints ?? DefaultEndpoints;
-        _fetchTextAsync = fetchTextAsync ?? FetchTextDefaultAsync;
+        var effectiveTimeout = requestTimeout is TimeSpan t && t > TimeSpan.Zero
+            ? t
+            : DefaultRequestTimeout;
+        _fetchTextAsync = fetchTextAsync
+            ?? ((settings, url, ct) => FetchTextDefaultAsync(settings, url, effectiveTimeout, ct));
         _evalMetadataProperties = evalMetadataProperties ?? CrosspasteFfiMethods.EvaluateUpdateMetadataProperties;
         _evalVersionJson = evalVersionJson ?? CrosspasteFfiMethods.EvaluateUpdateVersionJson;
     }
@@ -187,20 +192,11 @@ public sealed class UpdateCheckStore
             return null;
         }
 
-        if (!ProxySettingsHelper.TryValidateManualProxy(
+        return ProxySettingsHelper.TryBuildManualProxyUri(
+            settings.ProxyType,
             settings.ProxyHost,
             settings.ProxyPort,
-            out var host,
-            out var port))
-        {
-            return null;
-        }
-
-        var scheme = string.Equals(settings.ProxyType, ProxySettingsHelper.ProtocolSocks, StringComparison.OrdinalIgnoreCase)
-            ? "socks5"
-            : "http";
-        var formattedHost = host.Contains(':') && !host.StartsWith('[') ? $"[{host}]" : host;
-        return Uri.TryCreate($"{scheme}://{formattedHost}:{port}", UriKind.Absolute, out var uri)
+            out var uri)
             ? uri
             : null;
     }
@@ -254,6 +250,7 @@ public sealed class UpdateCheckStore
     private static async Task<string?> FetchTextDefaultAsync(
         SettingsSnapshot settings,
         string urlString,
+        TimeSpan requestTimeout,
         CancellationToken cancellationToken)
     {
         if (!Uri.TryCreate(urlString, UriKind.Absolute, out var uri))
@@ -261,9 +258,17 @@ public sealed class UpdateCheckStore
             return null;
         }
 
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestCts.CancelAfter(requestTimeout);
+        var effectiveToken = requestCts.Token;
+
+        var connectTimeout = requestTimeout < TimeSpan.FromSeconds(10)
+            ? requestTimeout
+            : TimeSpan.FromSeconds(10);
+
         using var handler = new SocketsHttpHandler
         {
-            ConnectTimeout = TimeSpan.FromSeconds(10),
+            ConnectTimeout = connectTimeout,
             AllowAutoRedirect = true,
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
         };
@@ -276,7 +281,8 @@ public sealed class UpdateCheckStore
 
         using var client = new HttpClient(handler, disposeHandler: false)
         {
-            Timeout = RequestTimeout,
+            // Enforce one end-to-end deadline (headers + body reads) through requestCts.
+            Timeout = Timeout.InfiniteTimeSpan,
         };
         client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue
         {
@@ -289,7 +295,7 @@ public sealed class UpdateCheckStore
             using var response = await client.GetAsync(
                 uri,
                 HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken).ConfigureAwait(false);
+                effectiveToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return null;
@@ -300,11 +306,11 @@ public sealed class UpdateCheckStore
                 return null;
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            await using var stream = await response.Content.ReadAsStreamAsync(effectiveToken).ConfigureAwait(false);
             using var memory = new MemoryStream();
             var buffer = new byte[4096];
             int read;
-            while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+            while ((read = await stream.ReadAsync(buffer, effectiveToken).ConfigureAwait(false)) > 0)
             {
                 if (memory.Length + read > MaxResponseBytes)
                 {

@@ -138,8 +138,10 @@ fn is_usable_cli_candidate(candidate: &Path, current_exe: Option<&Path>) -> bool
 }
 
 fn resolve_cli_binary_from_exe(current_exe: Option<&Path>) -> Option<PathBuf> {
+    // On Windows there is no renaming symlink: adding a folder to PATH exposes the file under its
+    // own filename, so only `crosspaste-cli.exe` (matching WINDOWS_COMMAND_NAME) can resolve.
     let cli_names: &[&str] = if cfg!(windows) {
-        &["crosspaste-cli.exe", "crosspaste.exe"]
+        &["crosspaste-cli.exe"]
     } else {
         &["crosspaste-cli", "crosspaste"]
     };

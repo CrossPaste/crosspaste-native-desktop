@@ -418,16 +418,17 @@ internal sealed partial class ExtensionHubPageView : Grid
 
     private void SaveManualProxy()
     {
-        if (!ProxySettingsHelper.TryValidateManualProxy(_proxyHost, _proxyPort, out var host, out var port))
+        var normalizedProto = ProxySettingsHelper.NormalizeProtocol(_proxyProtocol);
+        if (!ProxySettingsHelper.TryValidateManualProxy(_proxyHost, _proxyPort, out var host, out var port)
+            || !ProxySettingsHelper.TryBuildManualProxyUri(normalizedProto, host, port, out _))
         {
             _notificationStore.PushLocal(
-                title: _localeStore.T("invalid_port"),
+                title: _localeStore.T("add_device_check_address"),
                 messageType: NotificationMessageType.Error,
                 durationMs: 3_000);
             return;
         }
 
-        var normalizedProto = ProxySettingsHelper.NormalizeProtocol(_proxyProtocol);
         var ok = _settingsStore.Update(new SettingsPatch(
             UseManualProxy: true,
             ProxyType: normalizedProto,

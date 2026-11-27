@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -58,20 +60,135 @@ public static class ProxySettingsHelper
         out string trimmedHost,
         out string trimmedPort)
     {
-        trimmedHost = rawHost?.Trim() ?? string.Empty;
+        return TryValidateManualProxyCore(rawHost, rawPort, out trimmedHost, out trimmedPort, out _);
+    }
+
+    /// <summary>
+    /// Validates and builds a strict manual proxy URI using <see cref="UriBuilder"/> so malformed
+    /// hosts (paths, schemes, credentials, embedded ports, whitespace) can never alter the target
+    /// port or host.
+    /// </summary>
+    public static bool TryBuildManualProxyUri(
+        string? proxyType,
+        string? rawHost,
+        string? rawPort,
+        out Uri? proxyUri)
+    {
+        proxyUri = null;
+        if (!TryValidateManualProxyCore(rawHost, rawPort, out var cleanHost, out _, out var portNum))
+        {
+            return false;
+        }
+
+        var scheme = string.Equals(NormalizeProtocol(proxyType), ProtocolSocks, StringComparison.Ordinal)
+            ? "socks5"
+            : "http";
+
+        try
+        {
+            var builder = new UriBuilder(scheme, cleanHost, portNum);
+            var candidate = builder.Uri;
+            if (candidate.Port != portNum
+                || !string.Equals(candidate.AbsolutePath, "/", StringComparison.Ordinal)
+                || !string.IsNullOrEmpty(candidate.UserInfo)
+                || !string.IsNullOrEmpty(candidate.Query)
+                || !string.IsNullOrEmpty(candidate.Fragment))
+            {
+                return false;
+            }
+
+            proxyUri = candidate;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryValidateManualProxyCore(
+        string? rawHost,
+        string? rawPort,
+        out string normalizedHost,
+        out string trimmedPort,
+        out int portNum)
+    {
+        normalizedHost = string.Empty;
         trimmedPort = rawPort?.Trim() ?? string.Empty;
+        portNum = 0;
 
-        if (string.IsNullOrEmpty(trimmedHost))
+        var candidateHost = rawHost?.Trim() ?? string.Empty;
+        if (string.IsNullOrEmpty(candidateHost))
         {
             return false;
         }
 
-        if (!int.TryParse(trimmedPort, out var portNum) || portNum < 1 || portNum > 65535)
+        if (!int.TryParse(trimmedPort, out portNum) || portNum < 1 || portNum > 65535)
         {
             return false;
         }
 
-        return true;
+        foreach (var ch in candidateHost)
+        {
+            if (char.IsWhiteSpace(ch) || ch is '/' or '\\' or '?' or '#' or '@')
+            {
+                return false;
+            }
+        }
+
+        if (candidateHost.StartsWith('[') || candidateHost.EndsWith(']'))
+        {
+            if (!candidateHost.StartsWith('[') || !candidateHost.EndsWith(']') || candidateHost.Length <= 2)
+            {
+                return false;
+            }
+
+            var inner = candidateHost[1..^1];
+            if (inner.Contains('%')
+                || !IPAddress.TryParse(inner, out var bracketedIp)
+                || bracketedIp.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                return false;
+            }
+
+            normalizedHost = inner;
+            return true;
+        }
+
+        var hostType = Uri.CheckHostName(candidateHost);
+        switch (hostType)
+        {
+            case UriHostNameType.IPv6:
+                if (candidateHost.Contains('%')
+                    || !IPAddress.TryParse(candidateHost, out var ipv6)
+                    || ipv6.AddressFamily != AddressFamily.InterNetworkV6)
+                {
+                    return false;
+                }
+                normalizedHost = candidateHost;
+                return true;
+
+            case UriHostNameType.IPv4:
+                if (candidateHost.Contains(':')
+                    || !IPAddress.TryParse(candidateHost, out var ipv4)
+                    || ipv4.AddressFamily != AddressFamily.InterNetwork)
+                {
+                    return false;
+                }
+                normalizedHost = candidateHost;
+                return true;
+
+            case UriHostNameType.Dns:
+                if (candidateHost.Contains(':'))
+                {
+                    return false;
+                }
+                normalizedHost = candidateHost;
+                return true;
+
+            default:
+                return false;
+        }
     }
 }
 

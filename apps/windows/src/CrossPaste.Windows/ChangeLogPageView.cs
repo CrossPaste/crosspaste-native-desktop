@@ -46,7 +46,6 @@ internal sealed partial class ChangeLogPageView : Grid
 
         _updateStore.StateChanged += OnUpdateStateChanged;
 
-        MarkChangelogSeenIfNeeded();
         RebuildLayout();
     }
 
@@ -83,7 +82,7 @@ internal sealed partial class ChangeLogPageView : Grid
         RebuildLayout();
     }
 
-    private void MarkChangelogSeenIfNeeded()
+    public void MarkChangelogSeenIfNeeded()
     {
         var current = _settingsStore.Snapshot.AppVersion;
         if (!string.IsNullOrEmpty(current)
