@@ -270,6 +270,108 @@ async fn keepalive_requires_the_matching_pong_and_times_out_a_silent_peer() {
     assert_eq!(started.elapsed(), PING_INTERVAL * 2 + PONG_TIMEOUT);
 }
 
+#[tokio::test(start_paused = true)]
+async fn probe_all_sends_immediate_ping_and_closes_silent_session() {
+    use super::frames::{PING_INTERVAL, PONG_TIMEOUT};
+
+    struct ControlSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        sent: tokio::sync::mpsc::UnboundedSender<Message>,
+    }
+    impl Socket for ControlSocket {
+        async fn receive(&mut self) -> Result<Option<Message>> {
+            Ok(self.incoming.recv().await)
+        }
+
+        async fn send(&mut self, message: Message) -> Result<()> {
+            self.sent.send(message).unwrap();
+            Ok(())
+        }
+    }
+
+    let local = Device::new("local");
+    let peer = Device::new("peer");
+    local.pair(&peer);
+    let client = connector(&local);
+    let processor = local.secure_store.get_message_processor(peer.id()).unwrap();
+    let (connection, _stopped) = client.sessions.reserve(peer.id().to_owned(), true).unwrap();
+    let mut changes = client.sessions.subscribe();
+
+    let (incoming, messages) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    let client_for_task = client.clone();
+    let peer_id = peer.id().to_owned();
+    let session_task = tokio::spawn(async move {
+        let mut socket = ControlSocket {
+            incoming: messages,
+            sent,
+        };
+        let mut auth = WsAuthenticationContext::new(
+            "wake-probe-session".into(),
+            local.id().to_owned(),
+            peer_id.clone(),
+            processor,
+        );
+        let result = client_for_task
+            .run_session(
+                &mut socket,
+                &peer_id,
+                &connection,
+                &mut auth,
+                SessionStart {
+                    capabilities: SessionCapabilities::default(),
+                    replace_existing: true,
+                    buffered: Vec::new(),
+                },
+            )
+            .await;
+        drop(connection);
+        result
+    });
+
+    // Wait until the session is registered.
+    match changes.recv().await.unwrap() {
+        SessionChange::Opened(id) => assert_eq!(id, peer.id()),
+        SessionChange::Closed(_) => panic!("expected session opened"),
+    }
+    assert!(client.sessions.is_connected(peer.id()));
+
+    // Triggering wake probe sends a Ping immediately, well before the 30s PING_INTERVAL.
+    let started = Instant::now();
+    client.sessions.probe_all();
+    let Message::Ping(first) = outgoing.recv().await.unwrap() else {
+        panic!("expected immediate ping after probe_all");
+    };
+    assert!(started.elapsed() < PING_INTERVAL);
+
+    // Repeated probe_all while awaiting pong must not kill a live session or duplicate the ping.
+    client.sessions.probe_all();
+    tokio::task::yield_now().await;
+    assert!(outgoing.try_recv().is_err());
+
+    // Answering with matching Pong keeps the session alive.
+    incoming.send(Message::Pong(first)).unwrap();
+    tokio::task::yield_now().await;
+    assert!(client.sessions.is_connected(peer.id()));
+
+    // A second wake probe with an unresponsive peer times out after PONG_TIMEOUT and closes.
+    let second_probe_at = Instant::now();
+    client.sessions.probe_all();
+    let Message::Ping(_second) = outgoing.recv().await.unwrap() else {
+        panic!("expected second immediate ping");
+    };
+    assert!(second_probe_at.elapsed() < Duration::from_secs(1));
+
+    let err = session_task.await.unwrap();
+    assert!(matches!(err, Err(WsError::KeepAliveTimeout)));
+    assert_eq!(second_probe_at.elapsed(), PONG_TIMEOUT);
+    assert!(!client.sessions.is_connected(peer.id()));
+    match changes.recv().await.unwrap() {
+        SessionChange::Closed(id) => assert_eq!(id, peer.id()),
+        SessionChange::Opened(_) => panic!("expected session closed"),
+    }
+}
+
 #[tokio::test]
 async fn inbound_rejects_unpaired_identity_wrong_target_and_legacy_loopback() {
     let client = Device::new("client");

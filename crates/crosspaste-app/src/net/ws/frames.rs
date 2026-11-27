@@ -141,6 +141,16 @@ impl<S: Socket> KeepAlive<'_, S> {
         self.ping = Some(ping);
         Ok(())
     }
+
+    /// Sends an immediate keepalive ping unless one is already awaiting its pong
+    /// (used after system wake so half-open sockets fail promptly instead of waiting
+    /// for the 30 s idle ping interval).
+    pub(super) async fn probe_now(&mut self) -> Result<()> {
+        if self.ping.is_some() {
+            return Ok(());
+        }
+        self.probe().await
+    }
 }
 
 impl<S: Socket> Socket for KeepAlive<'_, S> {

@@ -205,21 +205,17 @@ impl NetworkInterfaceService {
             return Vec::new();
         }
         let all = self.get_all_network_interface_info();
-        let selected: Vec<_> = all
-            .iter()
-            .filter(|info| chosen.contains(&info.name))
-            .cloned()
-            .collect();
-        if selected.is_empty() {
-            return sort_addresses(all).into_iter().take(1).collect();
-        }
-        selected
+        select_interfaces(true, &chosen, all)
     }
 
     /// Kotlin `DesktopNetworkInterfaceService.resolveNetworkInterfaceInfos`: resolves the
     /// active discovery interfaces and, when discovery is enabled with an empty persisted
     /// `useNetworkInterfaces` list (fresh install or enabled while offline), persists the
     /// auto-selected preferred interface as the bootstrap default.
+    ///
+    /// Re-checks `enableDiscovery` and `useNetworkInterfaces` inside [`ConfigManager`]'s update
+    /// lock before persisting so a concurrent user edit (picking another interface or disabling
+    /// discovery while interfaces were being enumerated) is never overwritten.
     ///
     /// When the user has an explicit non-empty preference that is temporarily offline, this
     /// falls back to the preferred online interface **in memory only** so the preference
@@ -231,27 +227,36 @@ impl NetworkInterfaceService {
         }
         let all = self.get_all_network_interface_info();
         if chosen.is_empty() {
-            let Some(preferred) = sort_addresses(all).into_iter().next() else {
+            let Some(preferred) = sort_addresses(all.clone()).into_iter().next() else {
                 return Vec::new();
             };
             if let Some(config_manager) = &self.config_manager
                 && let Ok(encoded) = serde_json::to_string(&[&preferred.name])
-                && let Err(err) = config_manager
-                    .update_fields(&[("useNetworkInterfaces", ConfigValue::String(encoded))])
             {
-                tracing::warn!(%err, "Failed to persist auto-selected network interface");
+                match config_manager.update_fields_if(
+                    |cfg| {
+                        cfg.enable_discovery
+                            && parse_interface_names(&cfg.use_network_interfaces).is_empty()
+                    },
+                    &[("useNetworkInterfaces", ConfigValue::String(encoded))],
+                ) {
+                    Ok((true, _)) => return vec![preferred],
+                    Ok((false, latest)) => {
+                        return select_interfaces(
+                            latest.enable_discovery,
+                            &parse_interface_names(&latest.use_network_interfaces),
+                            all,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "Failed to persist auto-selected network interface");
+                        return vec![preferred];
+                    }
+                }
             }
             return vec![preferred];
         }
-        let selected: Vec<_> = all
-            .iter()
-            .filter(|info| chosen.contains(&info.name))
-            .cloned()
-            .collect();
-        if selected.is_empty() {
-            return sort_addresses(all).into_iter().take(1).collect();
-        }
-        selected
+        select_interfaces(true, &chosen, all)
     }
 
     /// Kotlin `SyncInfoAdvertiser.subnetMatchedHostInfo` (also `SyncResolver`'s copy): the
@@ -288,6 +293,25 @@ impl NetworkInterfaceService {
             host_info
         }
     }
+}
+
+fn select_interfaces(
+    enable_discovery: bool,
+    chosen: &[String],
+    all: Vec<NetworkInterfaceInfo>,
+) -> Vec<NetworkInterfaceInfo> {
+    if !enable_discovery {
+        return Vec::new();
+    }
+    let selected: Vec<_> = all
+        .iter()
+        .filter(|info| chosen.contains(&info.name))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return sort_addresses(all).into_iter().take(1).collect();
+    }
+    selected
 }
 
 fn parse_interface_names(raw: &str) -> Vec<String> {
@@ -756,6 +780,82 @@ mod tests {
         .unwrap();
         assert!(svc.resolve_network_interfaces().is_empty());
         assert_eq!(cm.current().use_network_interfaces, "[]");
+    }
+
+    #[test]
+    fn resolve_does_not_overwrite_concurrent_user_selection_or_disable_during_enumeration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::config::{AppConfig, ConfigManager, ConfigValue};
+
+        // Case 1: user selects ["en5"] while resolve_network_interfaces() is enumerating.
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: true,
+            use_network_interfaces: "[]".into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let cm_for_enum = cm.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_enum = calls.clone();
+        let svc = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: initial.enable_discovery,
+                use_network_interfaces: initial.use_network_interfaces,
+            },
+            Box::new(move || {
+                if calls_for_enum.fetch_add(1, Ordering::SeqCst) == 0 {
+                    cm_for_enum
+                        .update_fields(&[(
+                            "useNetworkInterfaces",
+                            ConfigValue::String(r#"["en5"]"#.into()),
+                        )])
+                        .unwrap();
+                }
+                vec![nic("en0", 24, "192.168.1.5"), nic("en5", 24, "10.0.0.5")]
+            }),
+        )
+        .with_config_manager(cm.clone());
+
+        assert_eq!(names(&svc.resolve_network_interfaces()), ["en5"]);
+        assert_eq!(cm.current().use_network_interfaces, r#"["en5"]"#);
+
+        // Case 2: user disables discovery while resolve_network_interfaces() is enumerating.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cm2 = Arc::new(ConfigManager::for_user_dir(
+            dir2.path(),
+            AppConfig {
+                enable_discovery: true,
+                use_network_interfaces: "[]".into(),
+                ..AppConfig::default()
+            },
+        ));
+        let cm2_for_enum = cm2.clone();
+        let calls2 = Arc::new(AtomicUsize::new(0));
+        let calls2_for_enum = calls2.clone();
+        let svc2 = NetworkInterfaceService::with_enumerate(
+            DiscoverySelection {
+                enable_discovery: true,
+                use_network_interfaces: "[]".into(),
+            },
+            Box::new(move || {
+                if calls2_for_enum.fetch_add(1, Ordering::SeqCst) == 0 {
+                    cm2_for_enum
+                        .update_fields(&[
+                            ("useNetworkInterfaces", ConfigValue::String("[]".into())),
+                            ("enableDiscovery", ConfigValue::Bool(false)),
+                        ])
+                        .unwrap();
+                }
+                vec![nic("en0", 24, "192.168.1.5")]
+            }),
+        )
+        .with_config_manager(cm2.clone());
+
+        assert!(svc2.resolve_network_interfaces().is_empty());
+        assert!(!cm2.current().enable_discovery);
+        assert_eq!(cm2.current().use_network_interfaces, "[]");
     }
 
     #[test]

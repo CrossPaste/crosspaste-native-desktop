@@ -4,6 +4,24 @@ import CrossPasteFFI
 import Foundation
 import XCTest
 
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+}
+
 final class NetworkMonitorAndSettingsTests: XCTestCase {
     func testWakeNotificationDispatchesAndStopsCleanly() {
         let center = NotificationCenter()
@@ -13,17 +31,12 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         )
 
         let wakeExpectation = expectation(description: "system wake callback fires")
-        let lock = NSLock()
-        var wakeCount = 0
+        let wakeCounter = LockedCounter()
 
         monitor.start(
             onNetworkChange: {},
             onSystemWake: {
-                lock.lock()
-                wakeCount += 1
-                let count = wakeCount
-                lock.unlock()
-                if count == 1 {
+                if wakeCounter.increment() == 1 {
                     wakeExpectation.fulfill()
                 }
             }
@@ -42,10 +55,7 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         }
         wait(for: [drain], timeout: 1.0)
 
-        lock.lock()
-        let finalCount = wakeCount
-        lock.unlock()
-        XCTAssertEqual(finalCount, 1)
+        XCTAssertEqual(wakeCounter.value, 1)
     }
 
     func testRepeatedStartReplacesPreviousWakeObserverWithoutDuplicatingCallbacks() {
@@ -55,27 +65,20 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
             enablePathMonitor: false
         )
 
-        let lock = NSLock()
-        var firstCount = 0
-        var secondCount = 0
+        let firstCounter = LockedCounter()
+        let secondCounter = LockedCounter()
         let secondFired = expectation(description: "second wake handler fires once")
 
         monitor.start(
             onNetworkChange: {},
             onSystemWake: {
-                lock.lock()
-                firstCount += 1
-                lock.unlock()
+                _ = firstCounter.increment()
             }
         )
         monitor.start(
             onNetworkChange: {},
             onSystemWake: {
-                lock.lock()
-                secondCount += 1
-                let c = secondCount
-                lock.unlock()
-                if c == 1 {
+                if secondCounter.increment() == 1 {
                     secondFired.fulfill()
                 }
             }
@@ -85,10 +88,8 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         wait(for: [secondFired], timeout: 2.0)
 
         monitor.stop()
-        lock.lock()
-        XCTAssertEqual(firstCount, 0)
-        XCTAssertEqual(secondCount, 1)
-        lock.unlock()
+        XCTAssertEqual(firstCounter.value, 0)
+        XCTAssertEqual(secondCounter.value, 1)
     }
 
     @MainActor

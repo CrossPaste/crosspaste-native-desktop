@@ -435,9 +435,21 @@ impl WsClientConnector {
         let mut reader = EnvelopeReader::default();
         let mut sending = None::<delivery::SendingPaste>;
         let mut responses = VecDeque::new();
+        let mut probe_rx = self.sessions.subscribe_probe();
+        probe_rx.borrow_and_update();
+        let mut probe_open = true;
         loop {
             let next = tokio::select! {
                 event = socket.next() => Some(event?),
+                changed = probe_rx.changed(), if probe_open => {
+                    if changed.is_ok() {
+                        probe_rx.borrow_and_update();
+                        socket.probe_now().await?;
+                    } else {
+                        probe_open = false;
+                    }
+                    continue;
+                }
                 // Drain the wire between frames even when both peers are sending
                 // a large paste. Only this task writes and assigns MAC sequences.
                 _ = tokio::task::yield_now(), if sending.is_some() => None,

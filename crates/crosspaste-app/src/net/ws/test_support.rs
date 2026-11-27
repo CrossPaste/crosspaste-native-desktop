@@ -88,6 +88,16 @@ impl ExtensionSession {
         assert_eq!(self.next().await.0.kind, message_type::HEARTBEAT_ACK);
     }
 
+    /// Reads the next raw tungstenite frame (including transport Ping/Pong control frames).
+    pub(crate) async fn next_raw(
+        &mut self,
+    ) -> Option<
+        Result<tokio_tungstenite::tungstenite::Message, tokio_tungstenite::tungstenite::Error>,
+    > {
+        use futures_util::StreamExt;
+        self.socket.next().await
+    }
+
     /// Reads the desktop's next message, which must be a file request, and answers it with
     /// `reply`'s message type and payload.
     pub(crate) async fn answer(
