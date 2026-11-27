@@ -259,6 +259,9 @@
         <!-- Storage Cleanup & Migration Modal Overlay (scrim + centered 360 epx modal card) -->
         <Grid x:Name="StorageModalOverlayHost" />
 
+        <!-- Update Available & Notification Center Clear Confirmation Modal Overlay -->
+        <Grid x:Name="UpdateModalOverlayHost" />
+
         <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
         <Grid x:Name="NotificationOverlayHost" />
 

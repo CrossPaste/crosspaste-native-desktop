@@ -91,10 +91,16 @@ $TotalBytes = (Get-ChildItem -Path $OutDir -Recurse -File | Measure-Object -Prop
 $TotalMb = [math]::Round($TotalBytes / 1MB, 2)
 $ExePath = Join-Path $OutDir "CrossPaste.Windows.exe"
 $DllPath = Join-Path $OutDir "crosspaste_ffi.dll"
+$CliPath = Join-Path $OutDir "bin\crosspaste-cli.exe"
+if (-not (Test-Path $CliPath)) {
+    throw "Expected bundled CLI executable at $CliPath"
+}
 $ExeMb = if (Test-Path $ExePath) { [math]::Round((Get-Item $ExePath).Length / 1MB, 2) } else { 0 }
 $DllMb = if (Test-Path $DllPath) { [math]::Round((Get-Item $DllPath).Length / 1MB, 2) } else { 0 }
+$CliMb = [math]::Round((Get-Item $CliPath).Length / 1MB, 2)
 
 Write-Host "==> Published to: $OutDir"
 Write-Host "    Total size:          $TotalMb MB"
 Write-Host "    CrossPaste.Windows:  $ExeMb MB"
 Write-Host "    crosspaste_ffi.dll:  $DllMb MB"
+Write-Host "    bin\crosspaste-cli:  $CliMb MB"

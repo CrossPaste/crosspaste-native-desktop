@@ -116,6 +116,37 @@ public sealed class FfiSmokeTests
                     listener: null);
                 Assert.IsType<ImportResult.Failed>(importMissing);
 
+                // Verify live Notification Center, Changelog, Update Check, Plugins dir & CLI tool FFI.
+                var initialNotices = host.LoadSavedNotifications();
+                Assert.True(initialNotices.Loaded);
+                Assert.True(host.SaveNotification(
+                    "update_available",
+                    null,
+                    NotificationMessageType.Info,
+                    "ffi-smoke-once",
+                    Array.Empty<string>()));
+                var afterSave = host.CurrentSavedNotifications();
+                Assert.True(afterSave.HasSavedNotifications);
+                var afterClear = host.ClearSavedNotifications();
+                Assert.False(afterClear.HasSavedNotifications);
+
+                var seededSettings = host.SeedChangelogVersionIfNeeded();
+                Assert.False(string.IsNullOrWhiteSpace(seededSettings.AppVersion));
+                var changelogEntries = host.LoadChangelogEntries();
+                Assert.NotEmpty(changelogEntries);
+                var pluginsDir = host.PluginsDirectory();
+                Assert.False(string.IsNullOrWhiteSpace(pluginsDir));
+
+                var endpoints = CrosspasteFfiMethods.UpdateEndpoints();
+                Assert.Contains("metadata.properties", endpoints.MetadataPropertiesUrl, StringComparison.Ordinal);
+                var eval = CrosspasteFfiMethods.EvaluateUpdateMetadataProperties(
+                    "1.0.0",
+                    "app.version=9.9.9\napp.revision=1\n");
+                Assert.NotNull(eval);
+                Assert.True(eval!.HasUpdate);
+                var cliStatus = CrosspasteFfiMethods.InspectCliTool(probeShells: false);
+                Assert.Equal("crosspaste-cli", cliStatus.CommandName);
+
                 var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,
