@@ -976,6 +976,7 @@ impl AppHost {
                 return Err(UiError::PasteNotFound { paste_id });
             };
             updated_item.set_user_edit_name(trimmed.to_owned());
+            crate::guide::strip_guide_index_from_item(&mut updated_item);
             let body_content = reader::get_search_content(&updated_item);
             let mut search_parts: Vec<&str> = vec![trimmed];
             if let Some(body) = body_content.as_deref() {
@@ -3468,7 +3469,24 @@ mod tests {
             Some(crate::guide::GUIDE_GITHUB_URL)
         );
 
-        // Switching language updates guide cards in-place.
+        // Edit guide card 0's body and guide card 1's title through real AppHost APIs:
+        // switching language must preserve both edits while refreshing unmodified guide cards.
+        let card0_id = en_page.items[0].id;
+        let card1_id = en_page.items[1].id;
+        let card1_en_preview = en_page.items[1].preview.clone();
+        let edit_session = host.load_paste_for_edit(card0_id).unwrap();
+        let edit_outcome = host
+            .update_paste_text_content(
+                card0_id,
+                "My custom guide note".into(),
+                edit_session.original_content_hash,
+            )
+            .unwrap();
+        assert!(matches!(edit_outcome, PasteEditOutcome::Updated));
+        host.update_paste_title(card1_id, "Pinned Guide Title".into())
+            .unwrap();
+
+        // Switching language updates unmodified guide cards in-place and preserves user edits.
         host.set_locale("zh").unwrap();
         let zh_page = host
             .query_history_page(HistoryQuery {
@@ -3478,7 +3496,13 @@ mod tests {
             })
             .unwrap();
         assert_eq!(zh_page.items.len(), 6);
-        assert!(zh_page.items[0].preview.contains("欢迎使用 CrossPaste"));
+        assert_eq!(zh_page.items[0].preview, "My custom guide note");
+        assert_eq!(
+            zh_page.items[1].title.as_deref(),
+            Some("Pinned Guide Title")
+        );
+        assert_eq!(zh_page.items[1].preview, card1_en_preview);
+        assert!(zh_page.items[2].preview.contains("复制的内容都会自动记录"));
         assert_eq!(
             zh_page.items[5].url_raw.as_deref(),
             Some(crate::guide::GUIDE_GITHUB_URL)

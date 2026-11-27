@@ -667,6 +667,14 @@ final class PastePanelAndTrayTests: XCTestCase {
             "https://crosspaste.com/en/FAQ"
         )
         XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "ja")?.absoluteString,
+            "https://crosspaste.com/ja/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "es")?.absoluteString,
+            "https://crosspaste.com/es/FAQ"
+        )
+        XCTAssertEqual(
             CrossPasteWebURLBuilder.faqURL(localeCode: "zh-Hant")?.absoluteString,
             "https://crosspaste.com/en/FAQ"
         )

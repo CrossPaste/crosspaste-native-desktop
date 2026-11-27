@@ -395,6 +395,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         isShowingHeightPreview = false
         if !panel.isVisible {
+            // Reopening the Search Window interrupts any still-pending items from an earlier
+            // sequential multi-paste batch so background pastes cannot overwrite the clipboard
+            // or block a new paste submission.
+            pasteController.cancelPendingSequence()
             capturePreviousApplication()
         }
 
@@ -672,7 +676,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         guard store.isSnapshotCurrent, !pasteIds.isEmpty, let host = lifecycle.activeHost else { return }
         let targetApp = previousApp
 
-        pasteController.performSequentialPaste(
+        let started = pasteController.performSequentialPaste(
             pasteIds: pasteIds,
             mode: mode,
             host: host,
@@ -705,6 +709,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
             }
         )
+        if !started {
+            let displayMessage = "Paste already in progress…"
+            store.bannerMessage = displayMessage
+            fallbackHUD.show(message: displayMessage)
+        }
     }
 
     private func installLocalKeyMonitors() {

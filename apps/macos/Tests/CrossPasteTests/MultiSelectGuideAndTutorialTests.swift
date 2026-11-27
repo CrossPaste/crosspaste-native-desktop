@@ -368,6 +368,87 @@ final class MultiSelectGuideAndTutorialTests: XCTestCase {
         XCTAssertEqual(finalResult, .pastedAutomatically(pasteId: 30))
     }
 
+    @MainActor
+    func testCancelPendingSequenceStopsQueuedItemsAndAllowsImmediateNewPaste() {
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(300)
+        )
+
+        let firstPasted = expectation(description: "first item pasted")
+        let replacementDone = expectation(description: "replacement paste completes")
+        var firstCompleted = false
+        var replacementResult: PasteDispatchResult?
+
+        dispatcher.onSendCommandV = { count in
+            if count == 1 {
+                firstPasted.fulfill()
+            }
+        }
+
+        XCTAssertTrue(
+            controller.performSequentialPaste(
+                pasteIds: [10, 20, 30],
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { _ in
+                    firstCompleted = true
+                }
+            )
+        )
+
+        wait(for: [firstPasted], timeout: 2.0)
+
+        // While the first batch is waiting between items, an overlapping submission is rejected.
+        XCTAssertTrue(controller.isPasteInFlight)
+        XCTAssertFalse(
+            controller.performSequentialPaste(
+                pasteIds: [99],
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { _ in }
+            )
+        )
+
+        // Reopening the Search Window cancels the pending sequence and frees the controller.
+        controller.cancelPendingSequence()
+        XCTAssertFalse(controller.isPasteInFlight)
+
+        XCTAssertTrue(
+            controller.performSequentialPaste(
+                pasteIds: [99],
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { result in
+                    replacementResult = result
+                    replacementDone.fulfill()
+                }
+            )
+        )
+
+        wait(for: [replacementDone], timeout: 2.0)
+
+        XCTAssertFalse(firstCompleted, "Cancelled sequence must not invoke stale completion callback")
+        XCTAssertEqual(host.pastedIds, [10, 99])
+        XCTAssertEqual(dispatcher.commandVCount, 2)
+        XCTAssertEqual(replacementResult, .pastedAutomatically(pasteId: 99))
+    }
+
     // MARK: - First Launch & TutorialButton (Kotlin CrossPasteWindowsTest + TutorialButton parity)
 
     func testFirstLaunchHandlerMatchesKotlinRules() {
@@ -428,6 +509,18 @@ final class MultiSelectGuideAndTutorialTests: XCTestCase {
         )
         XCTAssertEqual(
             CrossPasteWebURLBuilder.tutorialURL(localeCode: "ja")?.absoluteString,
+            "https://crosspaste.com/ja/tutorial/pasteboard"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "es")?.absoluteString,
+            "https://crosspaste.com/es/tutorial/pasteboard"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "zh-Hant")?.absoluteString,
+            "https://crosspaste.com/en/tutorial/pasteboard"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "fr")?.absoluteString,
             "https://crosspaste.com/en/tutorial/pasteboard"
         )
     }

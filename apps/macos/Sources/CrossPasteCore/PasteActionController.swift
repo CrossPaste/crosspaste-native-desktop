@@ -103,6 +103,8 @@ public final class PasteActionController {
     private let focusPollInterval: Duration
     private let focusRestoreTimeout: Duration
     private let sequentialPasteInterval: Duration
+    private var activePasteTask: Task<Void, Never>?
+    private var activePasteToken: UInt64 = 0
 
     public init(
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
@@ -141,6 +143,15 @@ public final class PasteActionController {
         )
     }
 
+    /// Cancels any in-flight sequential paste batch (for example when the user reopens the Search
+    /// Window to start a new selection/paste) so remaining queued items stop immediately.
+    public func cancelPendingSequence() {
+        activePasteToken &+= 1
+        activePasteTask?.cancel()
+        activePasteTask = nil
+        isPasteInFlight = false
+    }
+
     /// Pastes one or more selected items in order into the previously active application,
     /// matching Kotlin `MacAppWindowManager.hideSearchWindowAndPaste(size, preparePaste)`:
     /// writes item 0, hides the search window and activates the previous app, pastes item 0,
@@ -159,26 +170,36 @@ public final class PasteActionController {
             return false
         }
         isPasteInFlight = true
+        activePasteToken &+= 1
+        let token = activePasteToken
 
-        Task { @MainActor [weak self, permissionChecker, keystrokeDispatcher] in
+        activePasteTask = Task { @MainActor [weak self, permissionChecker, keystrokeDispatcher] in
             guard let self else { return }
 
+            @MainActor
+            func finish(_ result: PasteDispatchResult) {
+                guard self.activePasteToken == token else { return }
+                self.activePasteTask = nil
+                self.isPasteInFlight = false
+                onComplete(result)
+            }
+
             let firstResult = await self.writePasteOffMain(pasteId: firstId, mode: mode, host: host)
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
+
             let firstOutcome: PasteWriteOutcome
             switch firstResult {
             case let .success(outcome):
                 guard outcome.writtenToClipboard else {
-                    self.isPasteInFlight = false
-                    onComplete(.failed(message: "Failed to write item to clipboard."))
+                    finish(.failed(message: "Failed to write item to clipboard."))
                     return
                 }
                 firstOutcome = outcome
             case let .failure(error):
-                self.isPasteInFlight = false
                 if let cpError = error as? CrossPasteError {
-                    onComplete(.failed(message: AppLifecycleController.describe(cpError)))
+                    finish(.failed(message: AppLifecycleController.describe(cpError)))
                 } else {
-                    onComplete(.failed(message: error.localizedDescription))
+                    finish(.failed(message: error.localizedDescription))
                 }
                 return
             }
@@ -189,24 +210,23 @@ public final class PasteActionController {
             let activationRequested = restoreFocus()
 
             guard canAutoPaste, activationRequested else {
-                self.isPasteInFlight = false
-                onComplete(.copiedManualPasteRequired(pasteId: firstId))
+                finish(.copiedManualPasteRequired(pasteId: firstId))
                 return
             }
 
             let focused = await self.waitForTargetFocus(isTargetFrontmost: isTargetFrontmost)
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
             guard focused else {
-                self.isPasteInFlight = false
-                onComplete(.copiedManualPasteRequired(pasteId: firstId))
+                finish(.copiedManualPasteRequired(pasteId: firstId))
                 return
             }
 
             // Give the target app a brief settle moment, then re-verify it is still
             // frontmost right before posting the session-wide Cmd+V event.
             try? await Task.sleep(for: self.focusRestoreDelay)
+            guard self.activePasteToken == token, !Task.isCancelled else { return }
             guard isTargetFrontmost() else {
-                self.isPasteInFlight = false
-                onComplete(.copiedManualPasteRequired(pasteId: firstId))
+                finish(.copiedManualPasteRequired(pasteId: firstId))
                 return
             }
 
@@ -216,12 +236,13 @@ public final class PasteActionController {
             if pasteIds.count > 1 {
                 for nextId in pasteIds.dropFirst() {
                     try? await Task.sleep(for: self.sequentialPasteInterval)
+                    guard self.activePasteToken == token, !Task.isCancelled else { return }
                     guard isTargetFrontmost() else {
-                        self.isPasteInFlight = false
-                        onComplete(.pastedAutomatically(pasteId: lastPastedId))
+                        finish(.pastedAutomatically(pasteId: lastPastedId))
                         return
                     }
                     let nextResult = await self.writePasteOffMain(pasteId: nextId, mode: mode, host: host)
+                    guard self.activePasteToken == token, !Task.isCancelled else { return }
                     guard case let .success(outcome) = nextResult,
                           outcome.writtenToClipboard,
                           outcome.readyToPaste
@@ -229,8 +250,7 @@ public final class PasteActionController {
                         continue
                     }
                     guard isTargetFrontmost() else {
-                        self.isPasteInFlight = false
-                        onComplete(.copiedManualPasteRequired(pasteId: nextId))
+                        finish(.copiedManualPasteRequired(pasteId: nextId))
                         return
                     }
                     keystrokeDispatcher.sendCommandV()
@@ -238,8 +258,7 @@ public final class PasteActionController {
                 }
             }
 
-            self.isPasteInFlight = false
-            onComplete(.pastedAutomatically(pasteId: lastPastedId))
+            finish(.pastedAutomatically(pasteId: lastPastedId))
         }
 
         return true

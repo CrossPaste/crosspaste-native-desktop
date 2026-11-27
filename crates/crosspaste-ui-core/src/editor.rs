@@ -118,7 +118,7 @@ pub fn update_paste_text_content(
     let new_main = PasteItem::Text(create::text(
         text_item.identifiers.clone(),
         new_text,
-        text_item.extra_info.clone(),
+        crate::guide::strip_guide_index(text_item.extra_info.as_ref()),
     ));
     apply_edit(
         paste_dao,
@@ -156,7 +156,7 @@ pub fn update_paste_rich_text_content(
     let new_main = PasteItem::Html(create::html(
         html_item.identifiers.clone(),
         new_html,
-        html_item.extra_info.clone(),
+        crate::guide::strip_guide_index(html_item.extra_info.as_ref()),
     ));
     apply_edit(
         paste_dao,

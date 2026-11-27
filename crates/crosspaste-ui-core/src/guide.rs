@@ -98,6 +98,9 @@ impl DesktopGuidePasteDataService {
             let Some(old_item) = &paste_data.paste_appear_item else {
                 continue;
             };
+            if old_item.user_edit_name().is_some() {
+                continue;
+            }
             let old_size = old_item.size();
             let Some(extra_info) = old_item.extra_info() else {
                 continue;
@@ -184,6 +187,33 @@ fn guide_index_from_extra_info(extra_info: &ExtraInfo) -> Option<usize> {
     let value = extra_info.get(GUIDE_INDEX_KEY)?.as_i64()?;
     let index = usize::try_from(value).ok()?;
     (index <= GUIDE_MAX_INDEX).then_some(index)
+}
+
+/// Returns a cloned `ExtraInfo` with `guideIndex` stripped so user-edited guide cards are never
+/// overwritten by subsequent locale refreshes.
+pub(crate) fn strip_guide_index(extra_info: Option<&ExtraInfo>) -> Option<ExtraInfo> {
+    let mut map = extra_info?.clone();
+    map.remove(GUIDE_INDEX_KEY);
+    (!map.is_empty()).then_some(map)
+}
+
+/// Removes `guideIndex` in-place from a `PasteItem`'s `extraInfo` (clearing `extra_info` to `None`
+/// if no other keys remain).
+pub(crate) fn strip_guide_index_from_item(item: &mut PasteItem) {
+    let slot = match item {
+        PasteItem::Color(i) => &mut i.extra_info,
+        PasteItem::Files(i) | PasteItem::Images(i) => &mut i.extra_info,
+        PasteItem::Html(i) => &mut i.extra_info,
+        PasteItem::Rtf(i) => &mut i.extra_info,
+        PasteItem::Text(i) => &mut i.extra_info,
+        PasteItem::Url(i) => &mut i.extra_info,
+    };
+    if let Some(map) = slot.as_mut() {
+        map.remove(GUIDE_INDEX_KEY);
+        if map.is_empty() {
+            *slot = None;
+        }
+    }
 }
 
 #[cfg(test)]

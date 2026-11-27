@@ -287,11 +287,22 @@ public enum CrossPasteWebURLBuilder {
     public static let homeURL = "https://crosspaste.com"
     public static let releasesURL = "https://github.com/CrossPaste/crosspaste-desktop/releases"
 
-    /// Mirrors `CrossPasteWebService.resolveLocalePath`: Simplified Chinese (`zh`) maps to `/`,
-    /// all other locales map to `/en/`.
+    /// Mirrors `CrossPasteWebService.resolveLocalePath` against `https://crosspaste.com/api/meta.json`:
+    /// Simplified Chinese (`zh`) maps to `/`, Japanese (`ja`) to `/ja/`, Spanish (`es`) to `/es/`,
+    /// and all other locales fall back to `/en/`.
     public static func webURL(localeCode: String, path: String = "") -> URL? {
         let normalized = localeCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let localePath = normalized == "zh" ? "/" : "/en/"
+        let localePath: String
+        switch normalized {
+        case "zh":
+            localePath = "/"
+        case "ja":
+            localePath = "/ja/"
+        case "es":
+            localePath = "/es/"
+        default:
+            localePath = "/en/"
+        }
         return URL(string: "\(homeURL)\(localePath)\(path)")
     }
 
