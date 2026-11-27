@@ -6,6 +6,7 @@ pub mod mdns;
 pub mod network_interface;
 pub mod paste_client;
 pub mod plugin;
+pub mod resources_client;
 pub mod response;
 pub mod routing;
 pub mod server;

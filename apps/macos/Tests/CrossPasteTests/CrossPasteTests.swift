@@ -490,6 +490,7 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
     func loadChangelogEntries() -> [ChangelogEntry] { [] }
     func pluginsDirectory() throws -> String { "/tmp/plugins" }
+    func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
 
     func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
 

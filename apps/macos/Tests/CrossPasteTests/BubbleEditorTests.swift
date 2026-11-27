@@ -708,6 +708,7 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
     func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
     func loadChangelogEntries() -> [ChangelogEntry] { [] }
     func pluginsDirectory() throws -> String { "/tmp/plugins" }
+    func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "StaleSaveProbeHost", code: 0)
     }

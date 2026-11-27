@@ -597,26 +597,111 @@ pub fn clear_rendering_files(
     if item.marketing_path().is_some() {
         return;
     }
-    let content_addressed = generated_rendering_file_path(
-        coordinate,
-        provider,
-        &format!("openGraphImage-{}.png", item.hash()),
-    );
-    let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
     let root = provider.resolve(AppFileType::OpenGraph);
-    for path in [content_addressed, legacy] {
+    for path in [
+        generated_rendering_file_path(
+            coordinate,
+            provider,
+            &format!("openGraphImage-{}.png", item.hash()),
+        ),
+        generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE),
+    ]
+    .into_iter()
+    .flatten()
+    {
         delete_file_under(&path, &root);
     }
+}
+
+fn is_safe_single_path_segment(value: &str) -> bool {
+    if value.is_empty() || value == "." || value == ".." {
+        return false;
+    }
+    if value.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut components = Path::new(value).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Resolves symlinks on the nearest existing ancestor of `path` and re-attaches the remaining
+/// non-existent `Normal` segments. Returns `None` if any remaining segment is not `Normal`
+/// (such as `..` or a root/prefix component).
+fn canonicalize_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() && std::fs::symlink_metadata(cursor).is_err() {
+        let name = cursor.file_name()?;
+        suffix.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+    let mut base = std::fs::canonicalize(cursor).ok()?;
+    for segment in suffix.into_iter().rev() {
+        let seg_path = Path::new(&segment);
+        let mut components = seg_path.components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return None;
+        }
+        base.push(segment);
+    }
+    Some(base)
 }
 
 fn generated_rendering_file_path(
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
     file_name: &str,
-) -> PathBuf {
-    provider
-        .resolve(AppFileType::OpenGraph)
-        .join(create_paste_relative_path(coordinate, file_name))
+) -> Option<PathBuf> {
+    if !is_safe_single_path_segment(&coordinate.app_instance_id)
+        || !is_safe_single_path_segment(file_name)
+    {
+        return None;
+    }
+    let root = provider.resolve(AppFileType::OpenGraph);
+    let candidate = root.join(create_paste_relative_path(coordinate, file_name));
+    let normalized_root = canonicalize_with_existing_ancestor(&root)?;
+    let normalized_candidate = canonicalize_with_existing_ancestor(&candidate)?;
+    if !crate::path::is_inside(&normalized_candidate, &normalized_root) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Content-addressed target path (`opengraph/<app>/<date>/<id>/openGraphImage-<hash>.png`)
+/// for a URL item's rendered OpenGraph preview image. Returns `None` for non-URL items,
+/// bundled marketing items, or unsafe path segments that would escape the OpenGraph root.
+pub fn url_rendering_target_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
+        return None;
+    }
+    let hash = item.hash();
+    if !is_safe_single_path_segment(hash) {
+        return None;
+    }
+    generated_rendering_file_path(coordinate, provider, &format!("openGraphImage-{hash}.png"))
+}
+
+/// Legacy target path (`opengraph/<app>/<date>/<id>/openGraphImage.png`) written by older
+/// CrossPaste releases before content-addressed preview filenames.
+pub fn url_legacy_rendering_path(
+    item: &PasteItem,
+    coordinate: &PasteCoordinate,
+    provider: &UserDataPathProvider,
+) -> Option<PathBuf> {
+    if !matches!(item, PasteItem::Url(_)) || item.marketing_path().is_some() {
+        return None;
+    }
+    generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE)
 }
 
 /// Kotlin `UrlPasteItem.getRenderingFilePath`: returns the existing OpenGraph preview image path
@@ -627,18 +712,11 @@ pub fn url_rendering_file_path(
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
 ) -> Option<PathBuf> {
-    if !matches!(item, PasteItem::Url(_)) {
-        return None;
-    }
-    let content_addressed = generated_rendering_file_path(
-        coordinate,
-        provider,
-        &format!("openGraphImage-{}.png", item.hash()),
-    );
+    let content_addressed = url_rendering_target_path(item, coordinate, provider)?;
     if content_addressed.is_file() {
         return Some(content_addressed);
     }
-    let legacy = generated_rendering_file_path(coordinate, provider, OPEN_GRAPH_IMAGE);
+    let legacy = url_legacy_rendering_path(item, coordinate, provider)?;
     if legacy.is_file() {
         return Some(legacy);
     }
@@ -1088,5 +1166,66 @@ mod tests {
             &provider,
         );
         assert!(kept.exists());
+    }
+
+    #[test]
+    fn url_rendering_paths_reject_traversal_hash_and_device_id() {
+        let (_storage, provider) = setup();
+        let mut malicious_url = create::url(Vec::new(), "https://example.com", None);
+        malicious_url.hash = "../../../../outside".into();
+        let item = PasteItem::Url(malicious_url);
+        let normal_coord = paste_data(9, DAY, item.clone()).paste_coordinate();
+        assert_eq!(
+            url_rendering_target_path(&item, &normal_coord, &provider),
+            None
+        );
+
+        let clean_item = PasteItem::Url(create::url(Vec::new(), "https://example.com", None));
+        let mut malicious_coord = paste_data(10, DAY, clean_item.clone()).paste_coordinate();
+        malicious_coord.app_instance_id = "../escape".into();
+        assert_eq!(
+            url_rendering_target_path(&clean_item, &malicious_coord, &provider),
+            None
+        );
+        assert_eq!(
+            url_legacy_rendering_path(&clean_item, &malicious_coord, &provider),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn url_rendering_paths_allow_symlinked_storage_root_and_block_escaping_subdirs() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let real_storage = base.path().join("real-storage");
+        let opengraph_root = real_storage.join("opengraph");
+        fs::create_dir_all(&opengraph_root).unwrap();
+
+        let symlinked_storage = base.path().join("storage-link");
+        symlink(&real_storage, &symlinked_storage).unwrap();
+
+        let provider = UserDataPathProvider::new(symlinked_storage.clone());
+        let item = PasteItem::Url(create::url(Vec::new(), "https://example.com/symlink", None));
+        let coord = paste_data(11, DAY, item.clone()).paste_coordinate();
+
+        // Storage root traversed through a symlink with existing `opengraph/` must still allow
+        // non-existent target preview paths under that root.
+        let target = url_rendering_target_path(&item, &coord, &provider)
+            .expect("symlinked storage root should resolve valid OpenGraph target path");
+        assert!(target.starts_with(symlinked_storage.join("opengraph")));
+        assert!(url_legacy_rendering_path(&item, &coord, &provider).is_some());
+
+        // An intermediate symlink inside `opengraph/` pointing outside must still be rejected.
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let mut escaped_coord = coord;
+        escaped_coord.app_instance_id = "escaped-peer".into();
+        symlink(&outside, opengraph_root.join("escaped-peer")).unwrap();
+        assert_eq!(
+            url_rendering_target_path(&item, &escaped_coord, &provider),
+            None
+        );
     }
 }

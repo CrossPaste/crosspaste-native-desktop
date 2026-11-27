@@ -119,10 +119,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         label: "com.crosspaste.macos.shortcut-paste",
         qos: .userInitiated
     )
+    private let dropIngestQueue = DispatchQueue(
+        label: "com.crosspaste.macos.drop-ingest",
+        qos: .userInitiated
+    )
     private var isShortcutPasteInFlight = false
     private var hotKeyManager: GlobalHotKeyManager?
     private var localHideWindowMonitor: Any?
     private var globalHideWindowMonitor: Any?
+    private var mainMenuController: MainMenuController?
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var trayMenuItemsByEntry: [TrayMenuEntry: NSMenuItem] = [:]
@@ -207,6 +212,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 restoringHeight: CGFloat(self.settingsStore.snapshot.searchWindowHeight)
             )
         }
+        self.mainWindowController.onDropPastePayload = { [weak self] payload in
+            self?.handleDroppedPastePayload(payload)
+        }
+        self.notificationStore.isSoundEnabled = { [weak self] in
+            self?.settingsStore.snapshot.enableSoundEffect ?? false
+        }
+        self.notificationStore.isInAppOverlayVisible = { [weak self] in
+            guard let self else { return false }
+            return self.mainWindowController.isVisible
+                || self.panelController.isVisible
+                || self.pastePanelController.isPanelVisible
+        }
         self.mainWindowController.onQuitApplication = {
             NSApp.terminate(nil)
         }
@@ -251,6 +268,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         AppIconLoader.applyApplicationIcon()
         setupSignalHandlers()
+        setupMainMenu()
         setupStatusBarItem()
         setupHotKey()
 
@@ -460,6 +478,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         return menuItem
     }
 
+    private func setupMainMenu() {
+        let controller = MainMenuController(
+            localeStore: localeStore,
+            actions: MainMenuActions(
+                target: self,
+                about: #selector(openMainWindowAbout),
+                devices: #selector(openMainWindowDevices),
+                pairingCode: #selector(openMainWindowPairingCode),
+                settings: #selector(openMainWindowSettings),
+                extensions: #selector(openMainWindowExtension),
+                importData: #selector(openMainWindowImport),
+                exportData: #selector(openMainWindowExport),
+                shortcutKeys: #selector(openMainWindowShortcutKeys),
+                checkForUpdates: #selector(openCheckForUpdates),
+                faq: #selector(openFaq),
+                quit: #selector(quitApplication)
+            )
+        )
+        self.mainMenuController = controller
+        NSApp.mainMenu = controller.mainMenu
+    }
+
     private func refreshLocalizedMenuTitles() {
         for (entry, menuItem) in trayMenuItemsByEntry {
             if let key = entry.localizationKey {
@@ -467,6 +507,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             }
         }
         statusMenu?.userInterfaceLayoutDirection = localeStore.appKitLayoutDirection
+        mainMenuController?.refreshLocalization(localeStore: localeStore)
     }
 
     public func menuDidClose(_ menu: NSMenu) {
@@ -745,6 +786,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         openMainWindow(route: .devices)
     }
 
+    @objc private func openMainWindowPairingCode() {
+        openMainWindow(route: .pairingCode)
+    }
+
     @objc private func openMainWindowSettings() {
         openMainWindow(route: .settings)
     }
@@ -753,8 +798,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         openMainWindow(route: .extension)
     }
 
+    @objc private func openMainWindowImport() {
+        openMainWindow(route: .importData)
+    }
+
+    @objc private func openMainWindowExport() {
+        openMainWindow(route: .exportData)
+    }
+
     @objc private func openMainWindowShortcutKeys() {
         openMainWindow(route: .shortcutKeys)
+    }
+
+    private func handleDroppedPastePayload(_ payload: DroppedPastePayload) {
+        guard let host = lifecycle.activeHost else { return }
+        dropIngestQueue.async { [weak self] in
+            do {
+                _ = try host.consumeDroppedContent(payload: payload)
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.notificationStore.pushLocal(
+                        title: error.localizedDescription,
+                        messageType: .error
+                    )
+                }
+            }
+        }
     }
 
     @objc private func openMainWindowAbout() {

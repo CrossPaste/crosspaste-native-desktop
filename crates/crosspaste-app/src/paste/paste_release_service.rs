@@ -16,6 +16,7 @@ use crosspaste_storage::paste::files::{clear_paste_item, get_file_paths};
 use crosspaste_storage::path::UserDataPathProvider;
 use tracing::{debug, info};
 
+use crate::rendering::OpenGraphScheduler;
 use crate::sync::paste_sync_service::PasteSyncService;
 
 use super::plugin::process_plugin::PasteProcessPlugin;
@@ -34,6 +35,7 @@ pub struct PasteReleaseService {
     image_dedup_mutex: Vec<Mutex<()>>,
     hasher: RandomState,
     paste_sync: OnceLock<Weak<PasteSyncService>>,
+    open_graph: OnceLock<Weak<OpenGraphScheduler>>,
 }
 
 fn files(item: &PasteItem) -> Option<&crosspaste_core::paste::FilesPasteItem> {
@@ -56,11 +58,16 @@ impl PasteReleaseService {
             image_dedup_mutex: (0..IMAGE_DEDUP_STRIPES).map(|_| Mutex::new(())).collect(),
             hasher: RandomState::new(),
             paste_sync: OnceLock::new(),
+            open_graph: OnceLock::new(),
         }
     }
 
     pub fn attach_paste_sync(&self, sync: &Arc<PasteSyncService>) {
         let _ = self.paste_sync.set(Arc::downgrade(sync));
+    }
+
+    pub fn attach_open_graph(&self, open_graph: &Arc<OpenGraphScheduler>) {
+        let _ = self.open_graph.set(Arc::downgrade(open_graph));
     }
 
     /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the
@@ -133,6 +140,15 @@ impl PasteReleaseService {
         };
 
         if changed {
+            let has_url_item = matches!(first, PasteItem::Url(_))
+                || collection
+                    .paste_items
+                    .iter()
+                    .any(|item| matches!(item, PasteItem::Url(_)));
+            if has_url_item && let Some(open_graph) = self.open_graph.get().and_then(Weak::upgrade)
+            {
+                open_graph.enqueue(id);
+            }
             let has_valid_sync_targets = target_app_instance_ids
                 .as_ref()
                 .is_none_or(|targets| !targets.is_empty());

@@ -239,6 +239,12 @@ impl SqlPasteDao {
         self.database.subscribe_paste_changes()
     }
 
+    /// Notifies history subscribers of an out-of-band paste asset change (such as a newly
+    /// rendered OpenGraph preview image file on disk).
+    pub fn notify_paste_changed(&self) {
+        self.database.notify_paste_changed();
+    }
+
     /// Inserts the row and returns its id. `paste_state` overrides the paste's own state. The
     /// search text is made from the source app and the appear item.
     pub fn create_paste_data(

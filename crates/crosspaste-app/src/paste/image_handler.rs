@@ -62,6 +62,47 @@ impl DesktopImageHandler {
             self.writer.encode_rgba_png(&rgba)
         })
     }
+
+    /// Decodes encoded image bytes (PNG, JPEG, GIF, BMP, TIFF, WebP) and atomically writes a PNG
+    /// to `path`. Used for OpenGraph preview thumbnails where web servers commonly serve WebP or
+    /// JPEG and UI readers may observe the directory concurrently.
+    pub fn write_png_atomic(&self, data: &[u8], path: &Path) -> bool {
+        let Some(png) = self.writer.encode_png(data).or_else(|| {
+            let rgba = decode_webp(data)?;
+            self.writer.encode_rgba_png(&rgba)
+        }) else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            warn!("Failed to create {}: {e}", parent.display());
+            return false;
+        }
+        let mut temp = match tempfile::NamedTempFile::new_in(parent) {
+            Ok(temp) => temp,
+            Err(e) => {
+                warn!("Failed to create temp file in {}: {e}", parent.display());
+                return false;
+            }
+        };
+        if let Err(e) = std::io::Write::write_all(&mut temp, &png) {
+            warn!("Failed to write PNG preview {}: {e}", path.display());
+            return false;
+        }
+        match temp.persist(path) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!(
+                    "Failed to persist PNG preview {}: {}",
+                    path.display(),
+                    e.error
+                );
+                false
+            }
+        }
+    }
 }
 
 /// Maximum pixels decoded via bundled libwebp (16384 x 16384, matching the platform codecs).

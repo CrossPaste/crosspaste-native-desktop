@@ -616,6 +616,7 @@ impl MacosPasteboardService {
             source,
             remote: false,
             target_app_instance_ids,
+            drag_and_drop: false,
         };
         Some(tokio::task::spawn_blocking(move || {
             match consumer.consume(&contents, context) {

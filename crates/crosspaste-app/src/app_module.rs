@@ -25,6 +25,7 @@ use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::net::mdns::MdnsDiscovery;
 use crate::net::network_interface::{DiscoverySelection, NetworkInterfaceService};
 use crate::net::paste_client::PasteClient;
+use crate::net::resources_client::DesktopResourcesClient;
 use crate::net::routing::control_challenge_store::ControlChallengeStore;
 use crate::net::routing::paste::PasteRouting;
 use crate::net::routing::pull::PullRouting;
@@ -41,9 +42,10 @@ use crate::pairing::receipt_cache::PairingReceiptCache;
 use crate::pairing::session_store::PairingSessionStore;
 use crate::pairing::system_clock;
 use crate::pairing::version_coordinator::PairingVersionCoordinator;
+use crate::paste::image_handler::DesktopImageHandler;
 use crate::paste::macos_pasteboard_service::{MacosPasteboardService, PasteboardConfig};
 use crate::paste::paste_release_service::PasteReleaseService;
-use crate::paste::plugin::process_plugin::process_plugins_with_config;
+use crate::paste::plugin::process_plugin::process_plugins_with_hooks;
 use crate::paste::plugin::type_plugin::{
     FilePluginDependencies, PasteWriteScope, type_plugins_with_config,
 };
@@ -54,6 +56,7 @@ use crate::paste::{system_image_writer, system_pasteboard};
 use crate::paths;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
+use crate::rendering::{OpenGraphScheduler, OpenGraphService};
 use crate::secure::SecureStore;
 use crate::service_host::LaunchMode;
 use crate::sync::file_push_service::{FilePushService, FileSendOutcome};
@@ -127,6 +130,9 @@ pub struct AppModule {
     )>,
     paste_server: PasteServer,
     mcp_server: Arc<DesktopMcpServer>,
+    transferable_consumer: Arc<TransferableConsumer>,
+    oversized_paste_discarded_tx: tokio::sync::watch::Sender<u64>,
+    open_graph_scheduler: Arc<OpenGraphScheduler>,
     /// `None` on platforms without a clipboard reader yet.
     pasteboard_service: Option<Arc<MacosPasteboardService>>,
     clean_scheduler: CleanScheduler,
@@ -172,21 +178,33 @@ impl AppModule {
 
         // Paste component module: local clipboard capture
         let config = &bootstrap.config;
+        let (oversized_paste_discarded_tx, _) = tokio::sync::watch::channel(0u64);
         let paste_release_service = Arc::new(PasteReleaseService::new(
             paste_dao.clone(),
             user_data_path_provider.clone(),
-            process_plugins_with_config(
+            process_plugins_with_hooks(
                 non_file_limit_bytes(config.max_non_file_paste_size),
                 Some(config_manager.clone()),
                 user_data_path_provider.clone(),
+                Some(oversized_paste_discarded_tx.clone()),
             ),
         ));
+        let image_writer = system_image_writer();
+        let open_graph_service = Arc::new(OpenGraphService::new(
+            config_manager.clone(),
+            paste_dao.clone(),
+            user_data_path_provider.clone(),
+            Arc::new(DesktopImageHandler::new(image_writer.clone())),
+            Arc::new(DesktopResourcesClient::new(config_manager.clone())),
+        ));
+        let open_graph_scheduler = Arc::new(OpenGraphScheduler::new(open_graph_service));
+        paste_release_service.attach_open_graph(&open_graph_scheduler);
         let plugins = type_plugins_with_config(
             FilePluginDependencies {
                 app_instance_id: app_info.app_instance_id.clone(),
                 max_backup_file_size: config.max_backup_file_size,
                 user_data_path_provider: user_data_path_provider.clone(),
-                image_writer: system_image_writer(),
+                image_writer,
             },
             Some(config_manager.clone()),
         );
@@ -201,7 +219,7 @@ impl AppModule {
             Arc::new(
                 MacosPasteboardService::new(
                     pasteboard,
-                    transferable_consumer,
+                    transferable_consumer.clone(),
                     transferable_producer,
                     DesktopSourceExclusionService::new(
                         &config.source_exclusions,
@@ -289,6 +307,7 @@ impl AppModule {
         }
         let paste_sync = Arc::new(paste_sync);
         paste_sync.attach_config_manager(&config_manager);
+        paste_sync.attach_open_graph(&open_graph_scheduler);
         paste_release_service.attach_paste_sync(&paste_sync);
         let ws_connector =
             WsClientConnector::new(app_info.clone(), secure_store.clone(), ws_sessions.clone())
@@ -335,6 +354,7 @@ impl AppModule {
         }
         let paste_pull_service = Arc::new(paste_pull_service);
         paste_pull_service.attach_config_manager(&config_manager);
+        paste_pull_service.attach_open_graph(&open_graph_scheduler);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
@@ -472,6 +492,9 @@ impl AppModule {
             push_sweep: None,
             paste_server,
             mcp_server,
+            transferable_consumer,
+            oversized_paste_discarded_tx,
+            open_graph_scheduler,
             pasteboard_service,
             clean_scheduler,
             pid_file: DesktopPidFileService::new(&bootstrap.user_dir),
@@ -549,6 +572,40 @@ impl AppModule {
 
     pub fn pasteboard_service(&self) -> Option<&Arc<MacosPasteboardService>> {
         self.pasteboard_service.as_ref()
+    }
+
+    pub fn transferable_consumer(&self) -> &Arc<TransferableConsumer> {
+        &self.transferable_consumer
+    }
+
+    /// Consumes content dropped onto a native window (Kotlin `DragTargetContentView`), recording
+    /// it into history, scheduling OpenGraph preview fetching for URLs, and queueing auto-sync.
+    pub fn consume_dropped_content(
+        &self,
+        payload: crate::paste::DroppedPastePayload,
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
+        let source = payload.source.clone();
+        let contents = payload.into_pasteboard_contents();
+        if contents.representations.is_empty() {
+            return Ok(None);
+        }
+        self.transferable_consumer.consume(
+            &contents,
+            crate::paste::PasteSourceContext {
+                source,
+                remote: false,
+                target_app_instance_ids: None,
+                drag_and_drop: true,
+            },
+        )
+    }
+
+    pub fn subscribe_oversized_paste_discarded(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.oversized_paste_discarded_tx.subscribe()
+    }
+
+    pub fn open_graph_scheduler(&self) -> &Arc<OpenGraphScheduler> {
+        &self.open_graph_scheduler
     }
 
     pub fn mcp_server(&self) -> &Arc<DesktopMcpServer> {
@@ -732,6 +789,7 @@ impl AppModule {
             }
             Err(error) => return Err(error),
         };
+        self.open_graph_scheduler.start();
         self.clean_scheduler.start();
         if self.config_manager.current().enable_mcp_server
             && let Err(error) = self.mcp_server.start().await
@@ -748,6 +806,7 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        self.open_graph_scheduler.stop().await;
         self.clean_scheduler.stop().await;
         self.qr_token_service.stop();
         self.pid_file.stop();
