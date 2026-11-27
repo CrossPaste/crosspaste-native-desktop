@@ -1,6 +1,7 @@
 import AppKit
 import CrossPasteFFI
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import CrossPasteCore
@@ -151,6 +152,35 @@ final class MacOSUxParityTests: XCTestCase {
         wait(for: [expectation], timeout: 3.0)
         XCTAssertEqual(resultPayload?.source, "Finder")
         XCTAssertEqual(resultPayload?.filePaths, [fileA.path, fileB.path])
+    }
+
+    func testDropExtractorFallsBackToLaterProviderWhenFirstFails() {
+        let failingProvider = NSItemProvider()
+        failingProvider.registerItem(
+            forTypeIdentifier: UTType.utf8PlainText.identifier,
+            loadHandler: { completion, _, _ in
+                completion?(nil, NSError(domain: "DropTest", code: 1))
+            }
+        )
+        let validProvider = NSItemProvider(object: "recovered text" as NSString)
+        let laterProvider = NSItemProvider(object: "later text" as NSString)
+
+        let expectation = expectation(description: "fallback to second provider in order")
+        var resultPayload: DroppedPastePayload?
+
+        let started = MainWindowDropExtractor.startExtraction(
+            from: [failingProvider, validProvider, laterProvider],
+            source: "Safari"
+        ) { payload in
+            Task { @MainActor in
+                resultPayload = payload
+                expectation.fulfill()
+            }
+        }
+        XCTAssertTrue(started)
+
+        wait(for: [expectation], timeout: 3.0)
+        XCTAssertEqual(resultPayload?.text, "recovered text")
     }
 
     func testMainWindowDropExtractorIdentifiesSingleImportArchive() throws {

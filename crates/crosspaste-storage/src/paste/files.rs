@@ -627,6 +627,32 @@ fn is_safe_single_path_segment(value: &str) -> bool {
     )
 }
 
+/// Resolves symlinks on the nearest existing ancestor of `path` and re-attaches the remaining
+/// non-existent `Normal` segments. Returns `None` if any remaining segment is not `Normal`
+/// (such as `..` or a root/prefix component).
+fn canonicalize_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut suffix = Vec::new();
+    let mut cursor = path;
+    while !cursor.exists() && std::fs::symlink_metadata(cursor).is_err() {
+        let name = cursor.file_name()?;
+        suffix.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+    let mut base = std::fs::canonicalize(cursor).ok()?;
+    for segment in suffix.into_iter().rev() {
+        let seg_path = Path::new(&segment);
+        let mut components = seg_path.components();
+        if !matches!(
+            (components.next(), components.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return None;
+        }
+        base.push(segment);
+    }
+    Some(base)
+}
+
 fn generated_rendering_file_path(
     coordinate: &PasteCoordinate,
     provider: &UserDataPathProvider,
@@ -639,7 +665,9 @@ fn generated_rendering_file_path(
     }
     let root = provider.resolve(AppFileType::OpenGraph);
     let candidate = root.join(create_paste_relative_path(coordinate, file_name));
-    if !crate::path::is_inside(&candidate, &root) {
+    let normalized_root = canonicalize_with_existing_ancestor(&root)?;
+    let normalized_candidate = canonicalize_with_existing_ancestor(&candidate)?;
+    if !crate::path::is_inside(&normalized_candidate, &normalized_root) {
         return None;
     }
     Some(candidate)
@@ -1161,6 +1189,42 @@ mod tests {
         );
         assert_eq!(
             url_legacy_rendering_path(&clean_item, &malicious_coord, &provider),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn url_rendering_paths_allow_symlinked_storage_root_and_block_escaping_subdirs() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let real_storage = base.path().join("real-storage");
+        let opengraph_root = real_storage.join("opengraph");
+        fs::create_dir_all(&opengraph_root).unwrap();
+
+        let symlinked_storage = base.path().join("storage-link");
+        symlink(&real_storage, &symlinked_storage).unwrap();
+
+        let provider = UserDataPathProvider::new(symlinked_storage.clone());
+        let item = PasteItem::Url(create::url(Vec::new(), "https://example.com/symlink", None));
+        let coord = paste_data(11, DAY, item.clone()).paste_coordinate();
+
+        // Storage root traversed through a symlink with existing `opengraph/` must still allow
+        // non-existent target preview paths under that root.
+        let target = url_rendering_target_path(&item, &coord, &provider)
+            .expect("symlinked storage root should resolve valid OpenGraph target path");
+        assert!(target.starts_with(symlinked_storage.join("opengraph")));
+        assert!(url_legacy_rendering_path(&item, &coord, &provider).is_some());
+
+        // An intermediate symlink inside `opengraph/` pointing outside must still be rejected.
+        let outside = base.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let mut escaped_coord = coord;
+        escaped_coord.app_instance_id = "escaped-peer".into();
+        symlink(&outside, opengraph_root.join("escaped-peer")).unwrap();
+        assert_eq!(
+            url_rendering_target_path(&item, &escaped_coord, &provider),
             None
         );
     }

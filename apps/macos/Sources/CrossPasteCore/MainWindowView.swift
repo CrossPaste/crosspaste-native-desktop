@@ -645,12 +645,12 @@ public enum MainWindowDropExtractor {
         final class Collector: @unchecked Sendable {
             private let lock = NSLock()
             private var filePathsByIndex: [Int: String] = [:]
-            private var directImageBytes: Data?
-            private var fallbackImageBytes: Data?
-            private var html: String?
-            private var rtf: String?
-            private var urlString: String?
-            private var text: String?
+            private var directImageBytesByIndex: [Int: Data] = [:]
+            private var fallbackImageBytesByIndex: [Int: Data] = [:]
+            private var htmlByIndex: [Int: String] = [:]
+            private var rtfByIndex: [Int: String] = [:]
+            private var urlByIndex: [Int: String] = [:]
+            private var textByIndex: [Int: String] = [:]
 
             func setFilePath(_ path: String, index: Int) {
                 lock.lock()
@@ -658,39 +658,39 @@ public enum MainWindowDropExtractor {
                 lock.unlock()
             }
 
-            func setDirectImageBytes(_ data: Data) {
+            func setDirectImageBytes(_ data: Data, index: Int) {
                 lock.lock()
-                if directImageBytes == nil { directImageBytes = data }
+                directImageBytesByIndex[index] = data
                 lock.unlock()
             }
 
-            func setFallbackImageBytes(_ data: Data) {
+            func setFallbackImageBytes(_ data: Data, index: Int) {
                 lock.lock()
-                if fallbackImageBytes == nil { fallbackImageBytes = data }
+                fallbackImageBytesByIndex[index] = data
                 lock.unlock()
             }
 
-            func setHtml(_ value: String) {
+            func setHtml(_ value: String, index: Int) {
                 lock.lock()
-                if html == nil { html = value }
+                htmlByIndex[index] = value
                 lock.unlock()
             }
 
-            func setRtf(_ value: String) {
+            func setRtf(_ value: String, index: Int) {
                 lock.lock()
-                if rtf == nil { rtf = value }
+                rtfByIndex[index] = value
                 lock.unlock()
             }
 
-            func setUrl(_ value: String) {
+            func setUrl(_ value: String, index: Int) {
                 lock.lock()
-                if urlString == nil { urlString = value }
+                urlByIndex[index] = value
                 lock.unlock()
             }
 
-            func setText(_ value: String) {
+            func setText(_ value: String, index: Int) {
                 lock.lock()
-                if text == nil { text = value }
+                textByIndex[index] = value
                 lock.unlock()
             }
 
@@ -700,6 +700,16 @@ public enum MainWindowDropExtractor {
                 let orderedFiles = filePathsByIndex
                     .sorted { $0.key < $1.key }
                     .map(\.value)
+                let firstImageIndex = Set(directImageBytesByIndex.keys)
+                    .union(fallbackImageBytesByIndex.keys)
+                    .min()
+                let imageBytes = firstImageIndex.flatMap {
+                    directImageBytesByIndex[$0] ?? fallbackImageBytesByIndex[$0]
+                }
+                let html = htmlByIndex.keys.min().flatMap { htmlByIndex[$0] }
+                let rtf = rtfByIndex.keys.min().flatMap { rtfByIndex[$0] }
+                let urlString = urlByIndex.keys.min().flatMap { urlByIndex[$0] }
+                let text = textByIndex.keys.min().flatMap { textByIndex[$0] }
                 return DroppedPastePayload(
                     source: source,
                     filePaths: orderedFiles,
@@ -707,7 +717,7 @@ public enum MainWindowDropExtractor {
                     html: html,
                     rtf: rtf,
                     url: urlString,
-                    imageBytes: directImageBytes ?? fallbackImageBytes
+                    imageBytes: imageBytes
                 )
             }
         }
@@ -715,11 +725,6 @@ public enum MainWindowDropExtractor {
         let collector = Collector()
         let group = DispatchGroup()
         var startedAny = false
-        var startedImage = false
-        var startedHtml = false
-        var startedRtf = false
-        var startedUrl = false
-        var startedText = false
 
         for (index, provider) in providers.enumerated() {
             if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -733,74 +738,67 @@ public enum MainWindowDropExtractor {
                 }
                 continue
             }
-            if !startedImage, provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 startedAny = true
-                startedImage = true
                 group.enter()
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     defer { group.leave() }
                     if let data, !data.isEmpty {
-                        collector.setDirectImageBytes(data)
+                        collector.setDirectImageBytes(data, index: index)
                     }
                 }
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
                     defer { group.leave() }
                     if let data = item as? Data, !data.isEmpty {
-                        collector.setFallbackImageBytes(data)
+                        collector.setFallbackImageBytes(data, index: index)
                     } else if let image = item as? NSImage, let tiff = image.tiffRepresentation {
-                        collector.setFallbackImageBytes(tiff)
+                        collector.setFallbackImageBytes(tiff, index: index)
                     } else if let url = item as? URL, let data = try? Data(contentsOf: url), !data.isEmpty {
-                        collector.setFallbackImageBytes(data)
+                        collector.setFallbackImageBytes(data, index: index)
                     }
                 }
             }
-            if !startedHtml, provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
                 startedAny = true
-                startedHtml = true
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.html.identifier, options: nil) { item, _ in
                     defer { group.leave() }
                     if let value = decodeString(from: item), !value.isEmpty {
-                        collector.setHtml(value)
+                        collector.setHtml(value, index: index)
                     }
                 }
             }
-            if !startedRtf, provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier) {
                 startedAny = true
-                startedRtf = true
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.rtf.identifier, options: nil) { item, _ in
                     defer { group.leave() }
                     if let value = decodeString(from: item), !value.isEmpty {
-                        collector.setRtf(value)
+                        collector.setRtf(value, index: index)
                     }
                 }
             }
-            if !startedUrl, provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
                 startedAny = true
-                startedUrl = true
                 group.enter()
                 provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
                     defer { group.leave() }
                     if let droppedURL = decodeURL(from: item), !droppedURL.isFileURL {
-                        collector.setUrl(droppedURL.absoluteString)
+                        collector.setUrl(droppedURL.absoluteString, index: index)
                     }
                 }
             }
-            if !startedText {
-                let textType = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
-                    ? UTType.utf8PlainText.identifier
-                    : UTType.plainText.identifier
-                if provider.hasItemConformingToTypeIdentifier(textType) {
-                    startedAny = true
-                    startedText = true
-                    group.enter()
-                    provider.loadItem(forTypeIdentifier: textType, options: nil) { item, _ in
-                        defer { group.leave() }
-                        if let value = decodeString(from: item), !value.isEmpty {
-                            collector.setText(value)
-                        }
+            let textType = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                ? UTType.utf8PlainText.identifier
+                : UTType.plainText.identifier
+            if provider.hasItemConformingToTypeIdentifier(textType) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: textType, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setText(value, index: index)
                     }
                 }
             }
