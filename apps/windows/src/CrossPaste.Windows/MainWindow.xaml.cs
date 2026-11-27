@@ -46,6 +46,7 @@ public sealed partial class MainWindow : Window
     private readonly PasteCardCallbacks _cardCallbacks;
     private readonly NotificationToastOverlay _searchToastOverlay;
     private readonly WindowsGlobalHotKeyManager _hotKeyManager;
+    private readonly PastePanelWindowController _pastePanelController;
 
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
@@ -140,6 +141,46 @@ public sealed partial class MainWindow : Window
         _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
         _shortcutsStore.EditingModeChanged += OnShortcutEditingModeChanged;
 
+        _pastePanelController = new PastePanelWindowController(
+            dispatcherQueue: DispatcherQueue,
+            dispatcher: _dispatcher,
+            menuOwnerHwnd: _hwnd,
+            getActiveHost: () => _lifecycle.ActiveHost,
+            localeStore: _localeStore,
+            shortcutsStore: _shortcutsStore,
+            storageStore: _storageStore,
+            notificationStore: _notificationStore,
+            keystrokeDispatcher: new WindowsPasteKeystrokeDispatcher(),
+            initialPalette: _palette,
+            initialFontUri: _settingsStore.Snapshot.Font,
+            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily(),
+            onShowMainWindow: () =>
+            {
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: false);
+                }
+                OpenManagementWindow(route: null, trigger: MainWindowTrigger.User);
+            },
+            onOpenSettings: () =>
+            {
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: false);
+                }
+                OpenManagementWindow(MainWindowRoute.Settings);
+            },
+            onOpenShortcutKeys: () =>
+            {
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: false);
+                }
+                OpenManagementWindow(MainWindowRoute.ShortcutKeys);
+            },
+            onHideButtonRequested: () => _settingsStore.Update(new SettingsPatch(ShowPastePanelButton: false)),
+            onQuitApplication: QuitApplication);
+
         CardStripScrollViewer.AddHandler(
             UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(CardStripScrollViewer_PointerWheelChanged),
@@ -162,7 +203,9 @@ public sealed partial class MainWindow : Window
         _previewWindowHeight = null;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
-        if (currentForeground != 0 && currentForeground != _hwnd)
+        if (currentForeground != 0
+            && currentForeground != _hwnd
+            && !_pastePanelController.OwnsWindowHandle(currentForeground))
         {
             _previousForegroundHwnd = currentForeground;
             _previousForegroundAppName = Win32Interop.GetWindowAppName(currentForeground);
@@ -249,6 +292,7 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
+        _pastePanelController.Shutdown();
         _managementWindow?.CloseForShutdown();
         _managementWindow = null;
 
@@ -392,6 +436,7 @@ public sealed partial class MainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(PasteToLabel, fontUri);
         ThemeBrushHelper.ApplyFontFamily(EmptyStateText, fontUri);
         _searchToastOverlay.UpdateAppearance(_palette, fontUri);
+        _pastePanelController.ApplyAppearance(_palette, fontUri);
 
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
@@ -452,6 +497,12 @@ public sealed partial class MainWindow : Window
             {
                 _dispatcher.TryEnqueue(RestoreTrayIconAfterTaskbarCreated);
             }
+            return false;
+        }
+
+        if (msg == Win32Interop.WmDisplayChange)
+        {
+            _dispatcher.TryEnqueue(_pastePanelController.HandleDisplayChange);
             return false;
         }
 
@@ -597,6 +648,7 @@ public sealed partial class MainWindow : Window
             _shortcutsStore.Attach(host);
             _notificationStore.Attach(host);
             _storageStore.Attach(host);
+            SyncPastePanelSettings();
             if (_isPanelVisible)
             {
                 _historyStore.Attach(host);
@@ -607,6 +659,7 @@ public sealed partial class MainWindow : Window
 
     private void RecoverFromMigrationFailure(string errorMessage)
     {
+        _pastePanelController.HidePanel();
         if (_isPanelVisible)
         {
             HidePanel(restorePreviousFocus: false);
@@ -683,12 +736,29 @@ public sealed partial class MainWindow : Window
     {
         PositionBottomDockedOnActiveMonitor();
         ApplyThemeAndLocaleVisuals();
+        SyncPastePanelSettings();
     }
 
     private void OnSharedSettingsChanged(SettingsSnapshot _)
     {
         PositionBottomDockedOnActiveMonitor();
         ApplyThemeAndLocaleVisuals();
+        SyncPastePanelSettings();
+    }
+
+    private void SyncPastePanelSettings()
+    {
+        if (_isQuitting || !_settingsStore.IsAttached)
+        {
+            return;
+        }
+
+        var snap = _settingsStore.Snapshot;
+        _pastePanelController.ApplySettings(
+            showButton: snap.ShowPastePanelButton,
+            buttonSize: snap.PastePanelButtonSize,
+            palette: _palette,
+            fontUri: snap.Font);
     }
 
     private void OnLocaleChanged(LocaleSnapshot snapshot)
@@ -1687,8 +1757,11 @@ public sealed partial class MainWindow : Window
                 break;
 
             case ShortcutAction.ShowPastePanel:
-                _settingsStore.Update(new SettingsPatch(
-                    ShowPastePanelButton: !_settingsStore.Snapshot.ShowPastePanelButton));
+                if (!_pastePanelController.RevealButtonIfSuppressed())
+                {
+                    _settingsStore.Update(new SettingsPatch(
+                        ShowPastePanelButton: !_settingsStore.Snapshot.ShowPastePanelButton));
+                }
                 break;
 
             case ShortcutAction.HideWindow:
@@ -1756,6 +1829,7 @@ public sealed partial class MainWindow : Window
         var validTargetHwnd = triggerForegroundHwnd != 0
             && triggerForegroundHwnd != _hwnd
             && triggerForegroundHwnd != managementHwnd
+            && !_pastePanelController.OwnsWindowHandle(triggerForegroundHwnd)
             && Win32Interop.IsWindow(triggerForegroundHwnd)
                 ? triggerForegroundHwnd
                 : 0;
@@ -1800,8 +1874,8 @@ public sealed partial class MainWindow : Window
         var isManagementForeground = _managementWindow is { IsWindowVisible: true } mgmt
             && foreground == mgmt.Hwnd;
 
-        // Search Window is always-on-top; Management Window is only guaranteed unobscured when foreground.
-        if (_isPanelVisible || isManagementForeground)
+        // Search Window and Quick Paste Panel are always-on-top; Management Window is only guaranteed unobscured when foreground.
+        if (_isPanelVisible || _pastePanelController.IsPanelVisible || isManagementForeground)
         {
             _notificationStore.PushLocal(
                 title: message,
