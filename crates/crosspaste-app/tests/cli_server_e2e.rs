@@ -1196,7 +1196,7 @@ mod unix_pty_e2e {
         assert!(output.contains("\x1b[?1049h"));
         assert!(output.contains("\x1b[?1049l"));
 
-        // 2. Fuzzy filter "dock" + Enter copies matching paste and prints confirmation
+        // 2. Fuzzy filter "dock" + Enter copies matching paste (and 24-row terminal opens preview by default)
         let mut pty2 = PtyChild::spawn(
             bin,
             &["pick"],
@@ -1205,6 +1205,7 @@ mod unix_pty_e2e {
             24,
         );
         assert!(pty2.wait_for_output("docker compose up", Duration::from_secs(5)));
+        assert!(pty2.wait_for_output("─ preview ", Duration::from_secs(3)));
         pty2.send(b"dock");
         std::thread::sleep(Duration::from_millis(120));
         pty2.send(b"\r");

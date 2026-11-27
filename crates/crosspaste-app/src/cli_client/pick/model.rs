@@ -10,9 +10,6 @@ use super::super::format::{EDITABLE_PASTE_TYPES, collapse_preview_whitespace};
 use super::super::terminal::{KeyCode, KeyEvent};
 use super::fuzzy::{FuzzyMatch, fuzzy_match};
 
-/// Terminals at least this tall start with the preview panel open.
-pub const PREVIEW_AUTO_OPEN_MIN_HEIGHT: usize = 30;
-
 /// Type stages cycled by Ctrl-T + ←/→ (empty slice = all types).
 pub const TYPE_CYCLE: &[&[&str]] = &[
     &[],
@@ -163,7 +160,7 @@ impl PickState {
             query,
             filters,
             tag_names,
-            preview_open: false,
+            preview_open: true,
             help_open: false,
             filter_bar: None,
             searching: false,

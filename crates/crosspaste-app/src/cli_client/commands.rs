@@ -34,7 +34,7 @@ use super::format::{
     normalize_edited_content, print_paste_rows, read_line_no_echo, resolve_device_id,
     resolve_editor, run_editor, sanitize_terminal_text,
 };
-use super::pick::model::{PREVIEW_AUTO_OPEN_MIN_HEIGHT, PickFilters, PickState};
+use super::pick::model::{PickFilters, PickState};
 use super::pick::tui::{PickOutcome, PickTui};
 use super::terminal::{install_terminal_guard, terminal_size};
 use super::terminal_image::{
@@ -1249,7 +1249,7 @@ async fn create_pick_state(
             .unwrap_or_else(|| given.to_owned())
     });
 
-    let mut state = PickState::new(
+    PickState::new(
         sanitize_terminal_text(&query_words.join(" ")),
         PickFilters {
             types: types.iter().map(|t| t.to_ascii_lowercase()).collect(),
@@ -1257,9 +1257,7 @@ async fn create_pick_state(
             sort_newest: sort != Some(SortOrder::Oldest),
         },
         tag_names,
-    );
-    state.preview_open = terminal_size().height >= PREVIEW_AUTO_OPEN_MIN_HEIGHT;
-    state
+    )
 }
 
 async fn copy_paste_by_id(client: &CliClient, id: i64) -> Result<CliMessageDto, CliClientError> {
