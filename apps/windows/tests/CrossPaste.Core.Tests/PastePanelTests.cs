@@ -322,6 +322,164 @@ public sealed class PastePanelTests
     }
 
     [Fact]
+    public async Task PastePanelStore_SkipsKeystrokeAndDegradesWhenForegroundChangesDuringWrite()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var locale = new LocaleStore(dispatcher);
+        var notifications = new NotificationStore(dispatcher);
+        var keystrokes = new RecordingKeystrokeDispatcher { ReturnValue = true };
+        var writeStarted = new ManualResetEventSlim(false);
+        var releaseWrite = new ManualResetEventSlim(false);
+        var targetStillFocused = true;
+
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writeStarted.Set();
+                releaseWrite.Wait(TimeSpan.FromSeconds(2));
+                return new PasteWriteOutcome(PasteId: id, WrittenToClipboard: true, ReadyToPaste: true);
+            },
+        };
+
+        using var store = new PastePanelStore(
+            dispatcher,
+            locale,
+            notifications,
+            keystrokes,
+            repeatPressGuard: TimeSpan.Zero);
+        store.AttachHostForTesting(host);
+        store.ApplySnapshotForTesting(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: 1,
+            Items: [MakeCard(77, "Secret", createdAtMs: 500)],
+            NextCursor: null,
+            HasMore: false));
+
+        var done = new TaskCompletionSource<PastePanelPasteOutcome>();
+        store.Paste(
+            store.Items[0],
+            pasteShortcutDisplay: "Ctrl+V",
+            isTargetForeground: () => Volatile.Read(ref targetStillFocused),
+            onComplete: r => done.TrySetResult(r));
+
+        Assert.True(writeStarted.Wait(TimeSpan.FromSeconds(2)));
+        Volatile.Write(ref targetStillFocused, false);
+        releaseWrite.Set();
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (!done.Task.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(new PastePanelPasteOutcome.CopiedManualPasteRequired(77), await done.Task);
+        Assert.Empty(keystrokes.SentSpecs);
+        Assert.Single(notifications.ActiveToasts);
+    }
+
+    [Fact]
+    public async Task PastePanelStore_SkipsKeystrokeWhenPanelHiddenDuringWrite()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var locale = new LocaleStore(dispatcher);
+        var notifications = new NotificationStore(dispatcher);
+        var keystrokes = new RecordingKeystrokeDispatcher { ReturnValue = true };
+        var writeStarted = new ManualResetEventSlim(false);
+        var releaseWrite = new ManualResetEventSlim(false);
+
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writeStarted.Set();
+                releaseWrite.Wait(TimeSpan.FromSeconds(2));
+                return new PasteWriteOutcome(PasteId: id, WrittenToClipboard: true, ReadyToPaste: true);
+            },
+        };
+
+        using var store = new PastePanelStore(
+            dispatcher,
+            locale,
+            notifications,
+            keystrokes,
+            repeatPressGuard: TimeSpan.Zero);
+        store.AttachHostForTesting(host);
+        store.ApplySnapshotForTesting(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: 1,
+            Items: [MakeCard(88, "Payload", createdAtMs: 500)],
+            NextCursor: null,
+            HasMore: false));
+
+        var done = new TaskCompletionSource<PastePanelPasteOutcome>();
+        store.Paste(
+            store.Items[0],
+            isTargetForeground: () => true,
+            onComplete: r => done.TrySetResult(r));
+
+        Assert.True(writeStarted.Wait(TimeSpan.FromSeconds(2)));
+        store.OnHidden();
+        releaseWrite.Set();
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (!done.Task.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(new PastePanelPasteOutcome.CopiedManualPasteRequired(88), await done.Task);
+        Assert.Empty(keystrokes.SentSpecs);
+        Assert.Null(store.HighlightedPasteId);
+    }
+
+    [Fact]
+    public async Task PastePanelStore_ReportsFailureWithoutKeystrokeOrHighlightWhenWriteFails()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var locale = new LocaleStore(dispatcher);
+        var keystrokes = new RecordingKeystrokeDispatcher { ReturnValue = true };
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) => new PasteWriteOutcome(
+                PasteId: id,
+                WrittenToClipboard: false,
+                ReadyToPaste: false),
+        };
+
+        using var store = new PastePanelStore(
+            dispatcher,
+            locale,
+            notificationStore: null,
+            keystrokes,
+            repeatPressGuard: TimeSpan.Zero);
+        store.AttachHostForTesting(host);
+        store.ApplySnapshotForTesting(new HistorySnapshot(
+            Revision: 1,
+            QueryGeneration: 1,
+            Items: [MakeCard(99, "Locked", createdAtMs: 500)],
+            NextCursor: null,
+            HasMore: false));
+
+        var done = new TaskCompletionSource<PastePanelPasteOutcome>();
+        store.Paste(store.Items[0], onComplete: r => done.TrySetResult(r));
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        while (!done.Task.IsCompleted && DateTime.UtcNow < deadline)
+        {
+            dispatcher.DrainAll();
+            await Task.Delay(10);
+        }
+
+        var outcome = await done.Task;
+        Assert.IsType<PastePanelPasteOutcome.Failed>(outcome);
+        Assert.Empty(keystrokes.SentSpecs);
+        Assert.Null(store.HighlightedPasteId);
+    }
+
+    [Fact]
     public async Task PastePanelStore_PaginatesAndReconcilesLiveUpdates()
     {
         var dispatcher = new ManualUiDispatcher();

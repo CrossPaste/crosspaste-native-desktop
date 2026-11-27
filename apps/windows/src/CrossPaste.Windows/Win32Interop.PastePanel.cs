@@ -36,6 +36,9 @@ internal static unsafe partial class Win32Interop
 
     private const int DwmwaCloaked = 14;
     private const uint GwOwner = 4;
+    private const int SmSwapButton = 23;
+    private const int VkLButton = 0x01;
+    private const int VkRButton = 0x02;
     private const uint TmeLeave = 0x00000002;
     private const uint UlwAlpha = 0x00000002;
     private const byte AcSrcOver = 0x00;
@@ -183,6 +186,17 @@ internal static unsafe partial class Win32Interop
         x = 0;
         y = 0;
         return false;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> while the user's primary mouse button (respecting Windows left/right
+    /// button swap) is physically pressed. Used for dragging non-activating background windows
+    /// where Win32 <c>SetCapture</c> cannot track the pointer outside the window's visible rect.
+    /// </summary>
+    public static bool IsPrimaryMouseButtonDown()
+    {
+        var primaryVk = GetSystemMetrics(SmSwapButton) != 0 ? VkRButton : VkLButton;
+        return IsVirtualKeyDown(primaryVk);
     }
 
     public static void ReleaseMouseCapture()

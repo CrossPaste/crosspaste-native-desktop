@@ -572,10 +572,33 @@ internal sealed class PastePanelWindowController : IDisposable
             return;
         }
 
+        var triggerForegroundHwnd = Win32Interop.GetForegroundWindow();
+        var hasValidTarget = triggerForegroundHwnd != 0
+            && !OwnsWindowHandle(triggerForegroundHwnd)
+            && Win32Interop.IsWindow(triggerForegroundHwnd);
+
         _store.Paste(
             item: card,
             pasteSpec: _shortcutsStore.PasteKeySpec,
             pasteShortcutDisplay: _shortcutsStore.PasteShortcutDisplayString,
-            onBeforeSendKeystroke: _onBeforeSendKeystroke);
+            onBeforeSendKeystroke: _onBeforeSendKeystroke,
+            isTargetForeground: () =>
+                hasValidTarget && Win32Interop.GetForegroundWindow() == triggerForegroundHwnd,
+            onComplete: outcome =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (outcome is PastePanelPasteOutcome.Failed failed)
+                {
+                    _notificationStore.PushLocal(
+                        title: _localeStore.T("copy_failed"),
+                        message: string.IsNullOrWhiteSpace(failed.Message) ? null : failed.Message,
+                        messageType: NotificationMessageType.Error,
+                        durationMs: 3_000);
+                }
+            });
     }
 }

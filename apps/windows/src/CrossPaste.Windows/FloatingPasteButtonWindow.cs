@@ -30,6 +30,7 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
 
     private readonly DispatcherQueue _dispatcherQueue;
     private readonly DispatcherQueueTimer _opacityTimer;
+    private readonly DispatcherQueueTimer _dragPollTimer;
 
     private nint _hwnd;
     private nint _hBitmap;
@@ -63,6 +64,14 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
         _opacityTimer.Interval = TimeSpan.FromMilliseconds(16);
         _opacityTimer.IsRepeating = true;
         _opacityTimer.Tick += OnOpacityTimerTick;
+
+        // Win32 SetCapture on a non-activating background window only delivers mouse events while
+        // the cursor stays inside the window's visible rect. Poll global cursor & primary-button
+        // state only while a press is active so fast drags across the button edge never stall.
+        _dragPollTimer = _dispatcherQueue.CreateTimer();
+        _dragPollTimer.Interval = TimeSpan.FromMilliseconds(12);
+        _dragPollTimer.IsRepeating = true;
+        _dragPollTimer.Tick += OnDragPollTimerTick;
 
         EnsureWindowClassRegistered();
         CreateNativeWindow();
@@ -150,6 +159,8 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
         _disposed = true;
         _opacityTimer.Stop();
         _opacityTimer.Tick -= OnOpacityTimerTick;
+        _dragPollTimer.Stop();
+        _dragPollTimer.Tick -= OnDragPollTimerTick;
 
         if (_hwnd != 0)
         {
@@ -293,13 +304,35 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
 
     private void CancelPointerInteraction()
     {
-        if (_isPointerDown)
-        {
-            _isPointerDown = false;
-            _isDragging = false;
-            Win32Interop.ReleaseMouseCapture();
-        }
+        _dragPollTimer.Stop();
+        _isPointerDown = false;
+        _isDragging = false;
     }
+
+    private void OnDragPollTimerTick(DispatcherQueueTimer sender, object args)
+    {
+        if (_disposed || !_isPointerDown)
+        {
+            _dragPollTimer.Stop();
+            return;
+        }
+
+        if (!Win32Interop.IsPrimaryMouseButtonDown())
+        {
+            var releasedInside = Win32Interop.TryGetCursorPosition(out var rx, out var ry)
+                && IsPointInsideCurrentRect(rx, ry);
+            CompletePointerInteraction(releasedInside);
+            return;
+        }
+
+        UpdateDragFromGlobalCursor();
+    }
+
+    private bool IsPointInsideCurrentRect(int x, int y) =>
+        x >= _currentRect.X
+        && x < _currentRect.X + _currentRect.Width
+        && y >= _currentRect.Y
+        && y < _currentRect.Y + _currentRect.Height;
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static nint StaticWndProc(nint hWnd, uint msg, nuint wParam, nint lParam)
@@ -351,20 +384,6 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
                 HandleLeftButtonUp();
                 return 0;
 
-            case Win32Interop.WmCaptureChanged:
-                if (_isPointerDown)
-                {
-                    var wasDragging = _isDragging;
-                    _isPointerDown = false;
-                    _isDragging = false;
-                    if (wasDragging)
-                    {
-                        var movedRect = _currentRect;
-                        _dispatcherQueue.TryEnqueue(() => Moved?.Invoke(movedRect));
-                    }
-                }
-                return 0;
-
             case Win32Interop.WmRButtonDown:
                 return 0;
 
@@ -398,6 +417,14 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
             AnimateOpacityTo(TargetOpacity);
         }
 
+        if (_isPointerDown)
+        {
+            UpdateDragFromGlobalCursor();
+        }
+    }
+
+    private void UpdateDragFromGlobalCursor()
+    {
         if (!_isPointerDown || !Win32Interop.TryGetCursorPosition(out var cx, out var cy))
         {
             return;
@@ -424,7 +451,7 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
                 EnsureBitmapForSize(nextSizePx);
                 PresentCurrentBitmap();
             }
-            else
+            else if (nextX != _currentRect.X || nextY != _currentRect.Y)
             {
                 _currentRect = _currentRect with { X = nextX, Y = nextY };
                 _ = Win32Interop.SetWindowPos(
@@ -452,7 +479,10 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
         _dragStartCursorY = cy;
         _dragStartWindowX = _currentRect.X;
         _dragStartWindowY = _currentRect.Y;
-        _ = Win32Interop.SetCapture(_hwnd);
+        if (!_dragPollTimer.IsRunning)
+        {
+            _dragPollTimer.Start();
+        }
     }
 
     private void HandleLeftButtonUp()
@@ -462,17 +492,28 @@ internal sealed unsafe class FloatingPasteButtonWindow : IDisposable
             return;
         }
 
+        UpdateDragFromGlobalCursor();
+        CompletePointerInteraction(releasedInsideWindow: true);
+    }
+
+    private void CompletePointerInteraction(bool releasedInsideWindow)
+    {
+        if (!_isPointerDown)
+        {
+            return;
+        }
+
         var wasDragging = _isDragging;
         _isPointerDown = false;
         _isDragging = false;
-        Win32Interop.ReleaseMouseCapture();
+        _dragPollTimer.Stop();
 
         if (wasDragging)
         {
             var finalRect = _currentRect;
             _dispatcherQueue.TryEnqueue(() => Moved?.Invoke(finalRect));
         }
-        else
+        else if (releasedInsideWindow)
         {
             _dispatcherQueue.TryEnqueue(() => PrimaryClicked?.Invoke());
         }

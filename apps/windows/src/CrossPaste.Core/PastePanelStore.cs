@@ -36,7 +36,7 @@ public sealed class PastePanelStore : IDisposable
     private ISubscriptionHandle? _subscriptionHandle;
     private HistoryListenerBridge? _listenerBridge;
 
-    private ulong _subscriptionEpoch;
+    private long _subscriptionEpoch;
     private bool _isSubscribed;
     private ulong _lastAppliedRevision;
 
@@ -51,7 +51,7 @@ public sealed class PastePanelStore : IDisposable
     private bool _pendingLoadMore;
     private long? _highlightedPasteId;
     private bool _isPasteInFlight;
-    private bool _disposed;
+    private int _disposedFlag;
 
     public PastePanelStore(
         IUiDispatcher dispatcher,
@@ -76,6 +76,7 @@ public sealed class PastePanelStore : IDisposable
     public bool HasMore => _hasMore;
     public bool IsLoadingMore => _isLoadingMore;
     public bool IsSubscribed => _isSubscribed;
+    private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
 
     public int HighlightedIndex
     {
@@ -103,7 +104,7 @@ public sealed class PastePanelStore : IDisposable
     /// </summary>
     public void OnShown(ICrossPasteHost host)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             return;
         }
@@ -124,7 +125,7 @@ public sealed class PastePanelStore : IDisposable
         _isRefreshingTail = false;
         _pendingLoadMore = false;
 
-        var epoch = _subscriptionEpoch;
+        var epoch = Interlocked.Read(ref _subscriptionEpoch);
         var query = MakeQuery(after: null, limit: _pageSize);
         var bridge = new HistoryListenerBridge(_dispatcher, ApplySnapshot);
         _listenerBridge = bridge;
@@ -138,7 +139,10 @@ public sealed class PastePanelStore : IDisposable
                 var handle = host.SubscribeHistory(query, bridge);
                 if (!_dispatcher.TryEnqueue(() =>
                 {
-                    if (_disposed || !_isSubscribed || _subscriptionEpoch != epoch || !ReferenceEquals(_listenerBridge, bridge))
+                    if (IsDisposed
+                        || !_isSubscribed
+                        || Interlocked.Read(ref _subscriptionEpoch) != epoch
+                        || !ReferenceEquals(_listenerBridge, bridge))
                     {
                         SafeCancel(handle);
                         return;
@@ -158,7 +162,7 @@ public sealed class PastePanelStore : IDisposable
 
     public void OnHidden()
     {
-        _subscriptionEpoch++;
+        Interlocked.Increment(ref _subscriptionEpoch);
         _isSubscribed = false;
         _isLoadingMore = false;
         _isRefreshingTail = false;
@@ -183,7 +187,7 @@ public sealed class PastePanelStore : IDisposable
     /// </summary>
     public void LoadMore()
     {
-        if (_disposed || !_isSubscribed || _isLoadingMore || _host is null)
+        if (IsDisposed || !_isSubscribed || _isLoadingMore || _host is null)
         {
             return;
         }
@@ -201,7 +205,7 @@ public sealed class PastePanelStore : IDisposable
 
         _isLoadingMore = true;
         var host = _host;
-        var epoch = _subscriptionEpoch;
+        var epoch = Interlocked.Read(ref _subscriptionEpoch);
         var expectedRevision = _lastAppliedRevision;
         var expectedCursor = _nextCursor;
         var query = MakeQuery(after: expectedCursor, limit: _pageSize);
@@ -222,7 +226,7 @@ public sealed class PastePanelStore : IDisposable
 
             _dispatcher.TryEnqueue(() =>
             {
-                if (_disposed || !_isSubscribed || _subscriptionEpoch != epoch)
+                if (IsDisposed || !_isSubscribed || Interlocked.Read(ref _subscriptionEpoch) != epoch)
                 {
                     return;
                 }
@@ -235,16 +239,19 @@ public sealed class PastePanelStore : IDisposable
     /// Writes <paramref name="item"/> to the clipboard without disturbing history order and
     /// injects the configured paste shortcut directly into the focused target window.
     /// Duplicate clicks arriving while a paste or its <c>500 ms</c> repeat-press guard is active
-    /// are dropped.
+    /// are dropped. If <paramref name="isTargetForeground"/> returns <c>false</c> or the panel
+    /// closes before keystroke injection, the clipboard content is kept and the paste degrades to
+    /// <see cref="PastePanelPasteOutcome.CopiedManualPasteRequired"/>.
     /// </summary>
     public void Paste(
         PasteCardViewModel item,
         WindowsPasteKeySpec? pasteSpec = null,
         string? pasteShortcutDisplay = null,
         Action? onBeforeSendKeystroke = null,
+        Func<bool>? isTargetForeground = null,
         Action<PastePanelPasteOutcome>? onComplete = null)
     {
-        if (_disposed)
+        if (IsDisposed)
         {
             onComplete?.Invoke(new PastePanelPasteOutcome.Failed("Service unavailable."));
             return;
@@ -265,7 +272,7 @@ public sealed class PastePanelStore : IDisposable
 
         _isPasteInFlight = true;
         var pasteId = item.Id;
-        var pasteEpoch = _subscriptionEpoch;
+        var pasteEpoch = Interlocked.Read(ref _subscriptionEpoch);
         var effectiveSpec = pasteSpec ?? WindowsPasteKeySpec.DefaultCtrlV;
         var shortcutDisplay = string.IsNullOrWhiteSpace(pasteShortcutDisplay) ? "Ctrl+V" : pasteShortcutDisplay;
         var guardDuration = _repeatPressGuard;
@@ -285,8 +292,13 @@ public sealed class PastePanelStore : IDisposable
                     return;
                 }
 
+                var stillActive = !IsDisposed && Interlocked.Read(ref _subscriptionEpoch) == pasteEpoch;
+                var canAutoPaste = outcome.ReadyToPaste
+                    && stillActive
+                    && (isTargetForeground is null || isTargetForeground());
+
                 var autoPasted = false;
-                if (outcome.ReadyToPaste)
+                if (canAutoPaste)
                 {
                     onBeforeSendKeystroke?.Invoke();
                     autoPasted = _keystrokeDispatcher.SendPasteShortcut(effectiveSpec);
@@ -298,15 +310,15 @@ public sealed class PastePanelStore : IDisposable
 
                 _dispatcher.TryEnqueue(() =>
                 {
-                    if (!_disposed && _subscriptionEpoch == pasteEpoch)
+                    var panelStillOpen = !IsDisposed && Interlocked.Read(ref _subscriptionEpoch) == pasteEpoch;
+                    if (panelStillOpen)
                     {
                         _highlightedPasteId = pasteId;
                         RaiseStateChanged();
-                    }
-
-                    if (!autoPasted)
-                    {
-                        NotifyManualPasteRequired(shortcutDisplay);
+                        if (!autoPasted)
+                        {
+                            NotifyManualPasteRequired(shortcutDisplay);
+                        }
                     }
 
                     onComplete?.Invoke(result);
@@ -345,11 +357,10 @@ public sealed class PastePanelStore : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0)
         {
             return;
         }
-        _disposed = true;
         OnHidden();
     }
 
@@ -414,7 +425,7 @@ public sealed class PastePanelStore : IDisposable
 
     private void ApplySnapshot(HistorySnapshot snapshot)
     {
-        if (_disposed || !_isSubscribed)
+        if (IsDisposed || !_isSubscribed)
         {
             return;
         }
@@ -517,7 +528,7 @@ public sealed class PastePanelStore : IDisposable
 
         var host = _host;
         var targetExtraCount = _loadedExtraLimit;
-        var epoch = _subscriptionEpoch;
+        var epoch = Interlocked.Read(ref _subscriptionEpoch);
         var expectedRevision = snapshot.Revision;
         var pageLimit = _pageSize;
         var startCursor = snapshot.NextCursor;
@@ -563,9 +574,9 @@ public sealed class PastePanelStore : IDisposable
 
             _dispatcher.TryEnqueue(() =>
             {
-                if (_disposed
+                if (IsDisposed
                     || !_isSubscribed
-                    || _subscriptionEpoch != epoch
+                    || Interlocked.Read(ref _subscriptionEpoch) != epoch
                     || _lastAppliedRevision != expectedRevision)
                 {
                     return;
