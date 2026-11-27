@@ -14,7 +14,9 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::cli::CliEndpoint;
-use crate::cli::api::{CLI_API_VERSION, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER};
+use crate::cli::api::{
+    CLI_API_VERSION, CLI_AUTH_TOKEN_HEADER, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER,
+};
 use crate::cli::image_transcoder::{CliRawImage, MAX_BOX_PX};
 
 /// Default per-request timeout; long-running pair calls override per call.
@@ -204,7 +206,13 @@ impl CliClient {
             .await
             .map_err(|_| CliClientError::AppNotRunning)?
             .map_err(|_| CliClientError::AppNotRunning)?;
-            stream_lines_over_io(stream, path, &mut on_line).await
+            stream_lines_over_io(
+                stream,
+                path,
+                self.endpoint.auth_token.as_deref(),
+                &mut on_line,
+            )
+            .await
         } else {
             #[cfg(unix)]
             {
@@ -215,7 +223,13 @@ impl CliClient {
                 .await
                 .map_err(|_| CliClientError::AppNotRunning)?
                 .map_err(|_| CliClientError::AppNotRunning)?;
-                stream_lines_over_io(stream, path, &mut on_line).await
+                stream_lines_over_io(
+                    stream,
+                    path,
+                    self.endpoint.auth_token.as_deref(),
+                    &mut on_line,
+                )
+                .await
             }
             #[cfg(not(unix))]
             {
@@ -234,23 +248,24 @@ impl CliClient {
         body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> Result<(StatusCode, HeaderMap, Vec<u8>), CliClientError> {
+        let auth_token = self.endpoint.auth_token.as_deref();
         let fut = async {
             if let Some(addr) = self.endpoint.socket_path.strip_prefix("tcp://") {
                 let stream = tokio::net::TcpStream::connect(addr)
                     .await
                     .map_err(|_| CliClientError::AppNotRunning)?;
-                send_over_io(stream, method, path, body).await
+                send_over_io(stream, method, path, body, auth_token).await
             } else {
                 #[cfg(unix)]
                 {
                     let stream = tokio::net::UnixStream::connect(&self.endpoint.socket_path)
                         .await
                         .map_err(|_| CliClientError::AppNotRunning)?;
-                    send_over_io(stream, method, path, body).await
+                    send_over_io(stream, method, path, body, auth_token).await
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (method, path, body);
+                    let _ = (method, path, body, auth_token);
                     Err(CliClientError::Other(
                         "Unix domain sockets are not supported on this platform.".into(),
                     ))
@@ -269,6 +284,7 @@ async fn send_over_io<IO>(
     method: Method,
     path: &str,
     body: Option<Vec<u8>>,
+    auth_token: Option<&str>,
 ) -> Result<(StatusCode, HeaderMap, Vec<u8>), CliClientError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -286,6 +302,10 @@ where
         .uri(path)
         .header(header::HOST, "localhost")
         .header(header::CONNECTION, "close");
+
+    if let Some(token) = auth_token {
+        builder = builder.header(CLI_AUTH_TOKEN_HEADER, token);
+    }
 
     let payload = match body {
         Some(bytes) => {
@@ -319,6 +339,7 @@ where
 async fn stream_lines_over_io<IO, F>(
     io: IO,
     path: &str,
+    auth_token: Option<&str>,
     on_line: &mut F,
 ) -> Result<(), CliClientError>
 where
@@ -333,10 +354,14 @@ where
         let _ = conn.await;
     });
 
-    let req = Request::builder()
+    let mut builder = Request::builder()
         .method(Method::GET)
         .uri(path)
-        .header(header::HOST, "localhost")
+        .header(header::HOST, "localhost");
+    if let Some(token) = auth_token {
+        builder = builder.header(CLI_AUTH_TOKEN_HEADER, token);
+    }
+    let req = builder
         .body(Full::new(Bytes::new()))
         .map_err(|e| CliClientError::Other(format!("Failed to build request: {e}")))?;
 

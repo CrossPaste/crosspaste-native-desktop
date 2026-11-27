@@ -500,6 +500,7 @@ impl AppModule {
             cli_pairing_service,
             config_manager: config_manager.clone(),
             supports_paste_copy: Arc::new(AtomicBool::new(false)),
+            apply_launch_at_login: Arc::new(AtomicBool::new(false)),
             pasteboard_service: pasteboard_service.clone(),
             paste_dao: paste_dao.clone(),
             paste_release_service: paste_release_service.clone(),

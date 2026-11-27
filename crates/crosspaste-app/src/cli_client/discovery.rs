@@ -81,6 +81,11 @@ impl CliConfigReader {
     }
 
     pub fn resolve_user_data_path(&self) -> PathBuf {
+        // Explicit `CROSSPASTE_USER_DATA_DIR` overrides and debug builds keep storage and
+        // `cli-endpoint.json` inside `default_user_data_dir`, matching `paths::storage_root`.
+        if self.using_override || cfg!(debug_assertions) {
+            return self.default_user_data_dir.clone();
+        }
         let config_path = self.default_user_data_dir.join("appConfig.json");
         let cfg = fs::read_to_string(config_path)
             .ok()
@@ -217,9 +222,14 @@ pub fn is_gui_environment() -> bool {
 }
 
 /// Resolves the packaged desktop GUI application target relative to the running CLI binary.
+/// Never falls back to the CLI binary itself for GUI launches.
 pub fn resolve_gui_launch_target() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+    resolve_gui_launch_target_from_exe(&resolved_exe)
+}
+
+pub(crate) fn resolve_gui_launch_target_from_exe(resolved_exe: &Path) -> Option<PathBuf> {
     let bin_dir = resolved_exe.parent()?;
 
     if cfg!(target_os = "macos") {
@@ -242,49 +252,62 @@ pub fn resolve_gui_launch_target() -> Option<PathBuf> {
         }
         None
     } else if cfg!(windows) {
-        // <root>\app\bin\crosspaste-cli.exe or <root>\bin\crosspaste-cli.exe
+        // Packaged WinUI 3 layout: <root>\CrossPaste.Windows.exe alongside <root>\bin\crosspaste-cli.exe
+        // (also check legacy CrossPaste.exe fallback).
         for ancestor in [
-            bin_dir.parent().and_then(Path::parent),
             bin_dir.parent(),
+            bin_dir.parent().and_then(Path::parent),
             Some(bin_dir),
         ]
         .into_iter()
         .flatten()
         {
-            let candidate = ancestor.join("CrossPaste.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            let bin_candidate = ancestor.join("bin").join("CrossPaste.exe");
-            if bin_candidate.is_file() {
-                return Some(bin_candidate);
+            for exe_name in ["CrossPaste.Windows.exe", "CrossPaste.exe"] {
+                let candidate = ancestor.join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                let bin_candidate = ancestor.join("bin").join(exe_name);
+                if bin_candidate.is_file() {
+                    return Some(bin_candidate);
+                }
             }
         }
         None
     } else {
-        // Linux: try sibling/ancestor `crosspaste` GUI binary or fallback to self in headless mode
-        if let Some(root) = bin_dir
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
+        // Linux GUI shell binary is `crosspaste-linux`. Never fall back to the CLI binary itself.
+        for ancestor in [
+            Some(bin_dir),
+            bin_dir.parent(),
+            bin_dir.parent().and_then(Path::parent),
+            bin_dir
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent),
+        ]
+        .into_iter()
+        .flatten()
         {
-            let candidate = root.join("bin").join("crosspaste");
-            if candidate.is_file() {
-                return Some(candidate);
+            let direct = ancestor.join("crosspaste-linux");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let in_bin = ancestor.join("bin").join("crosspaste-linux");
+            if in_bin.is_file() {
+                return Some(in_bin);
             }
         }
-        Some(resolved_exe)
+        None
     }
 }
 
 pub fn launch_app(gui_environment: bool) -> bool {
-    let Some(target) = resolve_gui_launch_target() else {
-        return false;
-    };
-
     #[cfg(target_os = "macos")]
     {
         let _ = gui_environment;
+        let Some(target) = resolve_gui_launch_target() else {
+            return false;
+        };
         Command::new("/usr/bin/open")
             .arg(&target)
             .stdin(Stdio::null())
@@ -296,20 +319,36 @@ pub fn launch_app(gui_environment: bool) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        let mut cmd = Command::new(&target);
-        if !gui_environment {
-            cmd.arg("--headless");
+        if gui_environment {
+            let Some(target) = resolve_gui_launch_target() else {
+                return false;
+            };
+            Command::new(&target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+        } else {
+            let Ok(exe) = std::env::current_exe() else {
+                return false;
+            };
+            Command::new(&exe)
+                .arg("--headless")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
     }
 
     #[cfg(windows)]
     {
         let _ = gui_environment;
+        let Some(target) = resolve_gui_launch_target() else {
+            return false;
+        };
         Command::new(&target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -320,7 +359,78 @@ pub fn launch_app(gui_environment: bool) -> bool {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = (target, gui_environment);
+        let _ = gui_environment;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn override_user_data_dir_ignores_custom_storage_path_in_app_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_storage = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("appConfig.json"),
+            serde_json::json!({
+                "useDefaultStoragePath": false,
+                "storagePath": custom_storage.path().to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reader = CliConfigReader::new_with_dir(dir.path().to_path_buf(), true);
+        assert_eq!(reader.resolve_user_data_path(), dir.path());
+        assert_eq!(
+            reader.primary_endpoint_file_path(),
+            dir.path().join(CLI_ENDPOINT_FILE_NAME)
+        );
+    }
+
+    #[test]
+    fn gui_launch_target_never_falls_back_to_cli_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli_bin = dir.path().join("bin").join("crosspaste");
+        fs::create_dir_all(cli_bin.parent().unwrap()).unwrap();
+        fs::write(&cli_bin, b"cli").unwrap();
+
+        let resolved = resolve_gui_launch_target_from_exe(&cli_bin);
+        assert_ne!(resolved.as_deref(), Some(cli_bin.as_path()));
+
+        #[cfg(target_os = "macos")]
+        {
+            let bundle_cli = dir
+                .path()
+                .join("CrossPaste.app")
+                .join("Contents")
+                .join("Resources")
+                .join("bin")
+                .join("crosspaste-cli");
+            fs::create_dir_all(bundle_cli.parent().unwrap()).unwrap();
+            fs::write(&bundle_cli, b"cli").unwrap();
+            assert_eq!(
+                resolve_gui_launch_target_from_exe(&bundle_cli),
+                Some(dir.path().join("CrossPaste.app"))
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(resolved, None);
+            let gui_bin = dir.path().join("bin").join("crosspaste-linux");
+            fs::write(&gui_bin, b"gui").unwrap();
+            assert_eq!(resolve_gui_launch_target_from_exe(&cli_bin), Some(gui_bin));
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(resolved, None);
+            let gui_bin = dir.path().join("CrossPaste.Windows.exe");
+            fs::write(&gui_bin, b"gui").unwrap();
+            assert_eq!(resolve_gui_launch_target_from_exe(&cli_bin), Some(gui_bin));
+        }
     }
 }

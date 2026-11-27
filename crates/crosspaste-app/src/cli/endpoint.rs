@@ -19,6 +19,10 @@ pub struct CliEndpoint {
     pub socket_path: String,
     pub api_version: i32,
     pub app_instance_id: String,
+    /// Per-instance bearer secret required when serving over loopback TCP (Windows).
+    /// Omitted on Unix domain sockets where filesystem permissions enforce user isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
 }
 
 /// Resolves the secondary `cli-endpoint.dev.json` pointer path for development (debug) builds
@@ -140,6 +144,7 @@ mod tests {
             socket_path: "/tmp/crosspaste-test/cli.sock".into(),
             api_version: 3,
             app_instance_id: "inst-1".into(),
+            auth_token: None,
         };
 
         file.write(&endpoint).unwrap();
@@ -160,5 +165,39 @@ mod tests {
         file.delete();
         assert!(!file.path().exists());
         assert!(!dev_pointer.exists());
+    }
+
+    #[test]
+    fn auth_token_omitted_when_none_and_serialized_when_present() {
+        let unix_ep = CliEndpoint {
+            pid: 123,
+            socket_path: "/tmp/cli.sock".into(),
+            api_version: 3,
+            app_instance_id: "inst-unix".into(),
+            auth_token: None,
+        };
+        let unix_json = serde_json::to_string(&unix_ep).unwrap();
+        assert!(
+            !unix_json.contains("authToken"),
+            "Unix endpoint JSON must omit authToken for Kotlin wire compatibility: {unix_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<CliEndpoint>(&unix_json).unwrap(),
+            unix_ep
+        );
+
+        let tcp_ep = CliEndpoint {
+            pid: 456,
+            socket_path: "tcp://127.0.0.1:45678".into(),
+            api_version: 3,
+            app_instance_id: "inst-win".into(),
+            auth_token: Some("deadbeef".into()),
+        };
+        let tcp_json = serde_json::to_string(&tcp_ep).unwrap();
+        assert!(tcp_json.contains("\"authToken\":\"deadbeef\""));
+        assert_eq!(
+            serde_json::from_str::<CliEndpoint>(&tcp_json).unwrap(),
+            tcp_ep
+        );
     }
 }

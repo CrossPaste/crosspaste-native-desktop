@@ -449,7 +449,7 @@ impl CliPairingService {
     }
 
     async fn submit_v3_steps(&self, session: &PairSession, code: &str) -> SubmitOutcome {
-        let mut v3_session_id = session.v3_session_id.clone();
+        let v3_session_id = session.v3_session_id.clone();
 
         // If a previous attempt left a recovery action pending, execute it first.
         match session.next_action {
@@ -507,13 +507,19 @@ impl CliPairingService {
                     PairingV3StartResult::Started {
                         session_id: new_id, ..
                     } => {
-                        v3_session_id = new_id.clone();
                         if !self.update_session(&session.session_id, |s| {
                             s.v3_session_id = new_id;
                             s.next_action = V3Action::SubmitPin;
                         }) {
                             return SubmitOutcome::SessionNotFound;
                         }
+                        // A newly created session displays a fresh PIN on the peer; return a
+                        // retryable prompt so the user enters the new PIN instead of consuming
+                        // an attempt with the old session's PIN.
+                        return self.retryable_failure(
+                            &session.session_id,
+                            "The device now shows a new PIN; enter that one.".into(),
+                        );
                     }
                     PairingV3StartResult::Refused(err) => {
                         self.remove_session(&session.session_id);
@@ -560,18 +566,74 @@ impl CliPairingService {
             }
             PairingV3PinResult::Refused(err) => self.handle_refused(session, err).await,
             PairingV3PinResult::NetworkError { commit_pending, .. } => {
-                let next = if commit_pending {
-                    V3Action::RetryCommit
-                } else {
-                    V3Action::Restart
-                };
-                if !self.update_session(&session.session_id, |s| s.next_action = next) {
+                if commit_pending {
+                    if !self.update_session(&session.session_id, |s| {
+                        s.next_action = V3Action::RetryCommit;
+                    }) {
+                        return SubmitOutcome::SessionNotFound;
+                    }
+                    return self.retryable_failure(
+                        &session.session_id,
+                        "Network failure while pairing; check the connection and try again.".into(),
+                    );
+                }
+
+                // Proof response was lost so the old session cannot be proven again. Attempt an
+                // immediate bounded restart so the peer already shows a fresh PIN before we ask
+                // the user to enter it again.
+                if !self.update_session(&session.session_id, |s| {
+                    s.next_action = V3Action::Restart;
+                }) {
                     return SubmitOutcome::SessionNotFound;
                 }
-                self.retryable_failure(
-                    &session.session_id,
-                    "Network failure while pairing; check the connection and try again.".into(),
-                )
+                let restarted = tokio::time::timeout(RECOVERY_TIMEOUT, async {
+                    let _ = self
+                        .pairing_v3
+                        .cancel_session(&session.v3_session_id, Some(&session.target))
+                        .await;
+                    let _ = self
+                        .sync_client_api
+                        .show_pairing_code(&session.target)
+                        .await;
+                    self.pairing_v3
+                        .start_pairing(
+                            &session.app_instance_id,
+                            &session.device_name,
+                            &session.target,
+                        )
+                        .await
+                })
+                .await;
+
+                match restarted {
+                    Ok(PairingV3StartResult::Started {
+                        session_id: new_id, ..
+                    }) => {
+                        if !self.update_session(&session.session_id, |s| {
+                            s.v3_session_id = new_id;
+                            s.next_action = V3Action::SubmitPin;
+                        }) {
+                            return SubmitOutcome::SessionNotFound;
+                        }
+                        self.retryable_failure(
+                            &session.session_id,
+                            "Network failure while pairing. The device now shows a new PIN; enter that one."
+                                .into(),
+                        )
+                    }
+                    Ok(PairingV3StartResult::Refused(err)) => {
+                        self.remove_session(&session.session_id);
+                        SubmitOutcome::Completed(CliPairSubmitResultDto {
+                            paired: false,
+                            retryable: false,
+                            message: describe_v3_error(err).into(),
+                        })
+                    }
+                    Ok(PairingV3StartResult::NetworkError(_)) | Err(_) => self.retryable_failure(
+                        &session.session_id,
+                        "Network failure while pairing; check the connection and try again.".into(),
+                    ),
+                }
             }
         }
     }

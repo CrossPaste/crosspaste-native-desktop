@@ -3,15 +3,19 @@
 //! - On Unix (macOS / Linux): serves `/cli/*` over a Unix domain socket under
 //!   `$TMPDIR/crosspaste-<user>/cli.sock` (or `cli-development.sock` in debug builds) with
 //!   owner-verified `0700` directory and `0600` socket file permissions.
-//! - On Windows: binds a loopback TCP listener (`127.0.0.1:0`) and advertises `tcp://127.0.0.1:<port>`
-//!   in `cli-endpoint.json`.
+//! - On Windows: binds a loopback TCP listener (`127.0.0.1:0`), requires a random 256-bit
+//!   per-instance secret token on every request, and advertises `tcp://127.0.0.1:<port>` +
+//!   `authToken` inside the user-profile-ACL-protected `cli-endpoint.json`.
 
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
@@ -19,7 +23,7 @@ use tracing::{info, warn};
 
 use super::api::CLI_API_VERSION;
 use super::endpoint::{CliEndpoint, CliEndpointFile};
-use super::routing::{CliRouterState, cli_router};
+use super::routing::{CliRouterState, cli_router_with_auth};
 
 /// macOS limits `sun_path` to 104 bytes; keep headroom (matches Kotlin `MAX_SOCKET_PATH_BYTES`).
 pub const MAX_SOCKET_PATH_BYTES: usize = 100;
@@ -41,6 +45,7 @@ struct LifecycleState {
 pub struct CliServer {
     state: CliRouterState,
     endpoint_file: CliEndpointFile,
+    #[cfg(unix)]
     socket_base_dir: PathBuf,
     lifecycle: AsyncMutex<LifecycleState>,
 }
@@ -51,9 +56,12 @@ impl CliServer {
         endpoint_file: CliEndpointFile,
         socket_base_dir: Option<PathBuf>,
     ) -> Self {
+        #[cfg(not(unix))]
+        let _ = socket_base_dir;
         Self {
             state,
             endpoint_file,
+            #[cfg(unix)]
             socket_base_dir: socket_base_dir.unwrap_or_else(std::env::temp_dir),
             lifecycle: AsyncMutex::new(LifecycleState {
                 stop_requested: false,
@@ -66,10 +74,20 @@ impl CliServer {
         &self.endpoint_file
     }
 
+    pub fn router_state(&self) -> CliRouterState {
+        self.state.clone()
+    }
+
     pub fn set_supports_paste_copy(&self, supported: bool) {
         self.state
             .supports_paste_copy
             .store(supported, Ordering::Release);
+    }
+
+    pub fn set_apply_launch_at_login(&self, apply: bool) {
+        self.state
+            .apply_launch_at_login
+            .store(apply, Ordering::Release);
     }
 
     pub async fn start(&self) -> io::Result<CliEndpoint> {
@@ -120,10 +138,11 @@ impl CliServer {
             socket_path: socket_path.to_string_lossy().into_owned(),
             api_version: CLI_API_VERSION,
             app_instance_id: self.state.app_info.app_instance_id.clone(),
+            auth_token: None,
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let router = cli_router(self.state.clone());
+        let router = cli_router_with_auth(self.state.clone(), None);
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -148,15 +167,17 @@ impl CliServer {
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let bound_port = listener.local_addr()?.port();
+        let auth_token = generate_auth_token();
         let endpoint = CliEndpoint {
             pid: i64::from(std::process::id()),
             socket_path: format!("tcp://127.0.0.1:{bound_port}"),
             api_version: CLI_API_VERSION,
             app_instance_id: self.state.app_info.app_instance_id.clone(),
+            auth_token: Some(auth_token.clone()),
         };
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let router = cli_router(self.state.clone());
+        let router = cli_router_with_auth(self.state.clone(), Some(auth_token));
         let task = tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
@@ -173,6 +194,17 @@ impl CliServer {
             task,
         })
     }
+}
+
+#[cfg(any(not(unix), test))]
+pub(crate) fn generate_auth_token() -> String {
+    let bytes = crosspaste_crypto::random_bytes(32);
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 async fn stop_running(running: RunningCliServer, endpoint_file: &CliEndpointFile) {
@@ -273,4 +305,23 @@ pub fn new_cli_server(
     socket_base_dir: Option<PathBuf>,
 ) -> Arc<CliServer> {
     Arc::new(CliServer::new(state, endpoint_file, socket_base_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_auth_token_produces_unique_256_bit_hex_secrets() {
+        let first = generate_auth_token();
+        let second = generate_auth_token();
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(
+            first
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(first, second);
+    }
 }

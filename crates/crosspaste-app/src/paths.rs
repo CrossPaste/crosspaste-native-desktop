@@ -114,13 +114,13 @@ fn platform_user_dir(home: &Path) -> PathBuf {
 
 /// Root of stored paste data (`data`, `images`, `files`, ...).
 ///
-/// Debug builds ignore a custom storage path: the snapshot's config may point at the
-/// live data of the installed app, which development must never touch.
+/// Debug builds and explicit [`USER_DATA_DIR_ENV`] overrides ignore a custom `storagePath`:
+/// isolated dev/test runs must never silently target the installed app's live data.
 pub fn storage_root(user_dir: &Path, config: &AppConfig) -> PathBuf {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || user_data_dir_override().is_some() {
         if !config.use_default_storage_path {
             tracing::warn!(
-                "debug build: ignoring the configured storage path {} and using {}",
+                "isolated/debug run: ignoring the configured storage path {} and using {}",
                 config.storage_path,
                 user_dir.display()
             );

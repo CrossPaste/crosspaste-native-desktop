@@ -5,7 +5,7 @@ use crosspaste_core::net::url_validity::is_valid_url;
 use crosspaste_core::paste::properties;
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, UrlPasteItem, create, reader};
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
 /// Outcome of an in-place content update, matching Kotlin `PasteContentEditor.EditOutcome`.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,10 +42,37 @@ pub fn parse_color_hex(value: &str) -> Option<i32> {
     Some(((alpha << 24) | (red << 16) | (green << 8) | blue) as i32)
 }
 
+/// Updates a paste's content in place with full old-value CAS against the raw stored JSON columns
+/// captured in `snapshot`, preserving compatibility with legacy rows (e.g. string `extraInfo`).
+pub fn update_content_raw(
+    paste_dao: &SqlPasteDao,
+    snapshot: &RawPasteSnapshot,
+    new_content: &str,
+    expected_hash: &str,
+) -> Result<EditOutcome, crosspaste_storage::Error> {
+    update_content_inner(
+        paste_dao,
+        &snapshot.paste,
+        Some(snapshot),
+        new_content,
+        expected_hash,
+    )
+}
+
 /// Updates a paste's content in place with full old-value CAS and companion flavor rebuilding.
 pub fn update_content(
     paste_dao: &SqlPasteDao,
     paste_data: &PasteData,
+    new_content: &str,
+    expected_hash: &str,
+) -> Result<EditOutcome, crosspaste_storage::Error> {
+    update_content_inner(paste_dao, paste_data, None, new_content, expected_hash)
+}
+
+fn update_content_inner(
+    paste_dao: &SqlPasteDao,
+    paste_data: &PasteData,
+    raw_snapshot: Option<&RawPasteSnapshot>,
     new_content: &str,
     expected_hash: &str,
 ) -> Result<EditOutcome, crosspaste_storage::Error> {
@@ -150,16 +177,27 @@ pub fn update_content(
     let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
     let search_content = create_search_content(paste_data.source.as_deref(), search_refs);
 
-    let applied = paste_dao.update_paste_content(
-        paste_data,
-        &new_main_item,
-        &PasteCollection {
-            paste_items: new_companions,
-        },
-        &search_content,
-        added_size,
-        expected_hash,
-    )?;
+    let new_collection = PasteCollection {
+        paste_items: new_companions,
+    };
+    let applied = match raw_snapshot {
+        Some(snapshot) => paste_dao.update_paste_content_raw(
+            snapshot,
+            &new_main_item,
+            &new_collection,
+            &search_content,
+            added_size,
+            expected_hash,
+        )?,
+        None => paste_dao.update_paste_content(
+            paste_data,
+            &new_main_item,
+            &new_collection,
+            &search_content,
+            added_size,
+            expected_hash,
+        )?,
+    };
 
     if applied {
         Ok(EditOutcome::Updated {

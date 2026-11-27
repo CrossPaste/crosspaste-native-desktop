@@ -227,6 +227,8 @@ impl ServiceHost {
             }
         };
 
+        app.cli_server()
+            .set_apply_launch_at_login(options.apply_launch_at_login);
         let sync_state = match runtime.block_on(app.start_with_mode(mode)) {
             Ok(sync_state) => sync_state,
             Err(error) => {

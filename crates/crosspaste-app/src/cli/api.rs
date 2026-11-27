@@ -14,6 +14,9 @@ pub const CLI_API_VERSION: i32 = 3;
 pub const CLI_IMAGE_WIDTH_HEADER: &str = "X-Image-Width";
 pub const CLI_IMAGE_HEIGHT_HEADER: &str = "X-Image-Height";
 
+/// Request header carrying the per-instance secret token on loopback TCP transports (Windows).
+pub const CLI_AUTH_TOKEN_HEADER: &str = "X-CrossPaste-Cli-Token";
+
 pub const CLI_ENDPOINT_FILE_NAME: &str = "cli-endpoint.json";
 
 /// Secondary discovery pointer written by a debug/development app into the installed app's

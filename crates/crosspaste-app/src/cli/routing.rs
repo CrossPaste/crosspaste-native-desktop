@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::{Path, Query, RawQuery, State};
+use axum::body::{Body, to_bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -14,16 +15,20 @@ use crosspaste_core::app_info::AppInfo;
 use crosspaste_core::paste::properties;
 use crosspaste_core::paste::search_content::create_search_terms;
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType, create, paste_state, reader};
+use crosspaste_crypto::pairing::key_schedule::constant_time_equals;
 use crosspaste_platform::image::ImageWriter;
 use crosspaste_storage::paste::files::{clear_rendering_files, get_file_paths};
 use crosspaste_storage::paste::{PasteSearch, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
 use crosspaste_storage::sync::SqlSyncRuntimeInfoDao;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
+use crate::app_startup::DesktopAppStartUpService;
+use crate::clean::CLEAN_TIME_OPTIONS;
 use crate::config::{AppConfig, ConfigManager, ConfigValue};
 use crate::paste::macos_pasteboard_service::MacosPasteboardService;
 use crate::paste::paste_release_service::PasteReleaseService;
@@ -32,11 +37,11 @@ use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::sync_manager::SyncManager;
 
 use super::api::{
-    CLI_API_VERSION, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER, CliConfigSetRequest,
-    CliCopyRequest, CliCopyResponse, CliDeviceDto, CliMessageDto, CliPairCancelRequest,
-    CliPairInitiateRequest, CliPairSubmitRequest, CliPasteDetailDto, CliPasteListDto,
-    CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto, CliTagCreateRequest, CliTagDto,
-    CliTokenArm,
+    CLI_API_VERSION, CLI_AUTH_TOKEN_HEADER, CLI_IMAGE_HEIGHT_HEADER, CLI_IMAGE_WIDTH_HEADER,
+    CliConfigSetRequest, CliCopyRequest, CliCopyResponse, CliDeviceDto, CliMessageDto,
+    CliPairCancelRequest, CliPairInitiateRequest, CliPairSubmitRequest, CliPasteDetailDto,
+    CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto, CliTagCreateRequest,
+    CliTagDto, CliTokenArm,
 };
 use super::editor::{self, EditOutcome};
 use super::image_transcoder::{
@@ -51,6 +56,13 @@ const SORT_OLDEST: &str = "oldest";
 const WATCH_WINDOW_LIMIT: i64 = 100;
 const WATCH_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const CLI_TEXT_IDENTIFIER: &str = "text/plain";
+const MAX_CLI_JSON_BODY_BYTES: usize = 128 * 1024 * 1024;
+const JSON_BODY_METADATA_OVERHEAD_BYTES: usize = 64 * 1024;
+const MIN_STORAGE_MIB: i64 = 256;
+const MIN_CLEANUP_PERCENTAGE: i64 = 10;
+const MAX_CLEANUP_PERCENTAGE: i64 = 50;
+const MIN_SEARCH_WINDOW_HEIGHT: i64 = 250;
+const MAX_SEARCH_WINDOW_HEIGHT: i64 = 420;
 
 /// Kotlin `PasteTag.colors` palette for new tags created via CLI.
 const TAG_COLORS: [i64; 8] = [
@@ -96,6 +108,7 @@ pub struct CliRouterState {
     pub cli_pairing_service: Arc<CliPairingService>,
     pub config_manager: Arc<ConfigManager>,
     pub supports_paste_copy: Arc<AtomicBool>,
+    pub apply_launch_at_login: Arc<AtomicBool>,
     pub pasteboard_service: Option<Arc<MacosPasteboardService>>,
     pub paste_dao: Arc<SqlPasteDao>,
     pub paste_release_service: Arc<PasteReleaseService>,
@@ -109,14 +122,25 @@ pub struct CliRouterState {
 }
 
 pub fn cli_router(state: CliRouterState) -> Router {
-    Router::new()
+    cli_router_with_auth(state, None)
+}
+
+/// Builds the `/cli/*` Axum router. When `required_auth_token` is `Some(token)`, every request
+/// must present an exact (constant-time compared) `X-CrossPaste-Cli-Token` header, enforcing
+/// per-user access control on loopback TCP transports (Windows).
+pub fn cli_router_with_auth(state: CliRouterState, required_auth_token: Option<String>) -> Router {
+    // `/cli/copy` and `PUT /cli/paste/{id}` accept payloads up to `maxNonFilePasteSize` (default
+    // 8 MiB), exceeding Axum's 2 MiB default extractor limit; they enforce a bounded per-config
+    // body limit inside their handlers.
+    let router = Router::new()
         .route("/cli/status", get(handle_status))
         .route("/cli/paste/latest", get(handle_paste_latest))
         .route(
             "/cli/paste/{id}",
             get(handle_paste_by_id)
                 .put(handle_paste_update)
-                .delete(handle_paste_delete),
+                .delete(handle_paste_delete)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route("/cli/paste/{id}/image", get(handle_paste_image))
         .route("/cli/paste/{id}/copy", post(handle_paste_copy))
@@ -131,13 +155,68 @@ pub fn cli_router(state: CliRouterState) -> Router {
         .route("/cli/tags", get(handle_tag_list).post(handle_tag_create))
         .route("/cli/tags/{id}", delete(handle_tag_delete))
         .route("/cli/config", get(handle_config_get).put(handle_config_set))
-        .route("/cli/copy", post(handle_copy))
+        .route(
+            "/cli/copy",
+            post(handle_copy).layer(DefaultBodyLimit::disable()),
+        )
         .route("/cli/pair/nearby", get(handle_pair_nearby))
         .route("/cli/pair/token", get(handle_pair_token))
         .route("/cli/pair/initiate", post(handle_pair_initiate))
         .route("/cli/pair/submit", post(handle_pair_submit))
         .route("/cli/pair/cancel", post(handle_pair_cancel))
-        .with_state(state)
+        .with_state(state);
+
+    match required_auth_token {
+        Some(token) => router.layer(middleware::from_fn_with_state(
+            Arc::new(token),
+            require_auth_token,
+        )),
+        None => router,
+    }
+}
+
+async fn require_auth_token(
+    State(expected): State<Arc<String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let provided = req
+        .headers()
+        .get(CLI_AUTH_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok());
+    match provided {
+        Some(value) if constant_time_equals(value.as_bytes(), expected.as_bytes()) => {
+            next.run(req).await
+        }
+        _ => msg(StatusCode::UNAUTHORIZED, "Unauthorized CLI request."),
+    }
+}
+
+fn json_body_limit_for_non_file_mb(max_mb: i64) -> usize {
+    let content_limit = usize::try_from(non_file_limit_bytes(max_mb).max(0)).unwrap_or(usize::MAX);
+    // Worst-case JSON string escape expansion (6x for `\uXXXX`) plus JSON envelope overhead.
+    content_limit
+        .saturating_mul(6)
+        .saturating_add(JSON_BODY_METADATA_OVERHEAD_BYTES)
+        .min(MAX_CLI_JSON_BODY_BYTES)
+}
+
+async fn read_bounded_json<T: DeserializeOwned>(
+    body: Body,
+    max_mb: i64,
+    subject: &str,
+) -> Result<T, (StatusCode, String)> {
+    let limit = json_body_limit_for_non_file_mb(max_mb);
+    let bytes = to_bytes(body, limit).await.map_err(|_| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "{subject} exceeds the configured non-file paste limit of {max_mb} MB (maxNonFilePasteSize)."
+            ),
+        )
+    })?;
+    serde_json::from_slice::<T>(&bytes)
+        .map_err(|err| (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {err}")))
 }
 
 fn msg(status: StatusCode, message: impl Into<String>) -> Response {
@@ -392,31 +471,36 @@ async fn handle_paste_copy(
 async fn handle_paste_update(
     State(state): State<CliRouterState>,
     Path(raw_id): Path<String>,
-    Json(request): Json<CliPasteUpdateRequest>,
+    body: Body,
 ) -> Response {
     let id = match parse_id(&raw_id, "Invalid paste id.") {
         Ok(id) => id,
+        Err((status, message)) => return msg(status, message),
+    };
+    let max_mb = state.config_manager.current().max_non_file_paste_size;
+    let request: CliPasteUpdateRequest = match read_bounded_json(body, max_mb, "Content").await {
+        Ok(req) => req,
         Err((status, message)) => return msg(status, message),
     };
     if request.content.is_empty() {
         return msg(StatusCode::BAD_REQUEST, "Content must not be empty.");
     }
     let dao = state.paste_dao.clone();
-    let paste = match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_data(id)).await {
-        Ok(Ok(Some(paste))) => paste,
-        Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
-        Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-        Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-    };
+    let snapshot =
+        match tokio::task::spawn_blocking(move || dao.get_no_delete_paste_snapshot(id)).await {
+            Ok(Ok(Some(snapshot))) => snapshot,
+            Ok(Ok(None)) => return msg(StatusCode::NOT_FOUND, format!("Paste #{id} not found.")),
+            Ok(Err(err)) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Err(err) => return msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
 
-    if paste.paste_state != paste_state::LOADED {
+    if snapshot.paste.paste_state != paste_state::LOADED {
         return msg(
             StatusCode::CONFLICT,
             format!("Paste #{id} is still loading; try again shortly."),
         );
     }
 
-    let max_mb = state.config_manager.current().max_non_file_paste_size;
     let content_size = request.content.len() as i64;
     if content_size > non_file_limit_bytes(max_mb) {
         return msg(
@@ -427,19 +511,18 @@ async fn handle_paste_update(
         );
     }
 
-    let old_url_item = match &paste.paste_appear_item {
+    let old_url_item = match &snapshot.paste.paste_appear_item {
         Some(PasteItem::Url(url_item)) => Some(url_item.clone()),
         _ => None,
     };
-    let type_name = paste.paste_type().name.to_owned();
-    let coordinate = paste.paste_coordinate();
+    let type_name = snapshot.paste.paste_type().name.to_owned();
+    let coordinate = snapshot.paste.paste_coordinate();
     let dao = state.paste_dao.clone();
     let new_content = request.content;
     let expected_hash = request.expected_hash;
-    let paste_for_edit = paste.clone();
 
     let outcome = tokio::task::spawn_blocking(move || {
-        editor::update_content(&dao, &paste_for_edit, &new_content, &expected_hash)
+        editor::update_content_raw(&dao, &snapshot, &new_content, &expected_hash)
     })
     .await;
 
@@ -502,10 +585,12 @@ async fn handle_paste_delete(
     }
 }
 
-async fn handle_copy(
-    State(state): State<CliRouterState>,
-    Json(request): Json<CliCopyRequest>,
-) -> Response {
+async fn handle_copy(State(state): State<CliRouterState>, body: Body) -> Response {
+    let max_mb = state.config_manager.current().max_non_file_paste_size;
+    let request: CliCopyRequest = match read_bounded_json(body, max_mb, "Text").await {
+        Ok(req) => req,
+        Err((status, message)) => return msg(status, message),
+    };
     if request.text.is_empty() {
         return msg(StatusCode::BAD_REQUEST, "Text must not be empty.");
     }
@@ -514,7 +599,6 @@ async fn handle_copy(
         request.text,
         None,
     ));
-    let max_mb = state.config_manager.current().max_non_file_paste_size;
     if paste_item.size() > non_file_limit_bytes(max_mb) {
         return msg(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -981,6 +1065,13 @@ async fn handle_config_set(
         );
     }
 
+    if request.key == "enableAutoStartUp" && !state.supports_paste_copy.load(Ordering::Acquire) {
+        return msg(
+            StatusCode::BAD_REQUEST,
+            "Config key 'enableAutoStartUp' cannot be changed via the CLI in headless mode; use the desktop app settings instead.",
+        );
+    }
+
     let current = state.config_manager.current();
     let Ok(Value::Object(current_map)) = serde_json::to_value(&current) else {
         return msg(
@@ -1004,6 +1095,11 @@ async fn handle_config_set(
                 request.value, request.key
             ),
         );
+    };
+
+    let parsed = match validate_config_value(&request.key, parsed) {
+        Ok(validated) => validated,
+        Err(reason) => return msg(StatusCode::BAD_REQUEST, reason),
     };
 
     // Validate the candidate deserializes cleanly into AppConfig before persisting.
@@ -1052,6 +1148,20 @@ async fn handle_config_set(
                     format!("Config '{}' was not applied.", request.key),
                 );
             }
+            if request.key == "enableAutoStartUp"
+                && state.apply_launch_at_login.load(Ordering::Acquire)
+                && let ConfigValue::Bool(enabled) = parsed
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    match DesktopAppStartUpService::for_current_app() {
+                        Ok(startup) => startup.follow_config(enabled),
+                        Err(err) => {
+                            warn!(%err, "Failed to update launch-at-login registration from CLI");
+                        }
+                    }
+                })
+                .await;
+            }
             msg(
                 StatusCode::OK,
                 format!("Config '{}' set to '{}'.", request.key, request.value),
@@ -1059,6 +1169,54 @@ async fn handle_config_set(
         }
         Ok(Err(err)) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
         Err(err) => msg(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+fn validate_config_value(key: &str, value: ConfigValue) -> Result<ConfigValue, String> {
+    match (key, &value) {
+        ("maxStorage", ConfigValue::Int(v)) if *v < MIN_STORAGE_MIB => Err(format!(
+            "Config 'maxStorage' must be at least {MIN_STORAGE_MIB} MiB (set 'enableThresholdCleanup' to false to disable threshold cleanup)."
+        )),
+        ("cleanupPercentage", ConfigValue::Int(v))
+            if !(MIN_CLEANUP_PERCENTAGE..=MAX_CLEANUP_PERCENTAGE).contains(v) =>
+        {
+            Err(format!(
+                "Config 'cleanupPercentage' must be between {MIN_CLEANUP_PERCENTAGE} and {MAX_CLEANUP_PERCENTAGE}."
+            ))
+        }
+        ("searchWindowHeight", ConfigValue::Int(v))
+            if !(MIN_SEARCH_WINDOW_HEIGHT..=MAX_SEARCH_WINDOW_HEIGHT).contains(v) =>
+        {
+            Err(format!(
+                "Config 'searchWindowHeight' must be between {MIN_SEARCH_WINDOW_HEIGHT} and {MAX_SEARCH_WINDOW_HEIGHT}."
+            ))
+        }
+        ("imageCleanTimeIndex" | "fileCleanTimeIndex", ConfigValue::Int(v))
+            if *v < 0 || *v >= CLEAN_TIME_OPTIONS.len() as i64 =>
+        {
+            Err(format!(
+                "Config '{key}' must be between 0 and {}.",
+                CLEAN_TIME_OPTIONS.len() - 1
+            ))
+        }
+        ("maxNonFilePasteSize" | "maxBackupFileSize" | "maxSyncFileSize", ConfigValue::Int(v))
+            if *v < 1 =>
+        {
+            Err(format!("Config '{key}' must be at least 1 MiB."))
+        }
+        ("pastePanelButtonSize", ConfigValue::String(s)) => {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "normal" => Ok(ConfigValue::String("normal".into())),
+                "small" => Ok(ConfigValue::String("small".into())),
+                _ => Err("Config 'pastePanelButtonSize' must be 'normal' or 'small'.".into()),
+            }
+        }
+        ("proxyType", ConfigValue::String(s)) => match s.trim().to_ascii_uppercase().as_str() {
+            "HTTP" => Ok(ConfigValue::String("HTTP".into())),
+            "SOCKS" => Ok(ConfigValue::String("SOCKS".into())),
+            _ => Err("Config 'proxyType' must be 'HTTP' or 'SOCKS'.".into()),
+        },
+        _ => Ok(value),
     }
 }
 

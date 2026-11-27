@@ -2,6 +2,7 @@
 //! input, and `$EDITOR` round-trip helpers (1:1 port of Kotlin CLI helpers).
 
 use std::env;
+#[cfg(unix)]
 use std::fs;
 use std::io::{self, BufRead, IsTerminal};
 use std::path::Path;
@@ -228,6 +229,7 @@ pub fn resolve_device_id(input: &str, ids: &[String]) -> DeviceIdResolution {
 }
 
 /// Reads a single line from stdin with terminal echo disabled (for pairing PIN entry).
+/// Returns `None` if hidden input cannot be guaranteed on an interactive terminal.
 pub fn read_line_no_echo() -> Option<String> {
     #[cfg(unix)]
     {
@@ -246,18 +248,18 @@ pub fn read_line_no_echo() -> Option<String> {
         let _guard = if io::stdin().is_terminal() {
             let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
             let fd = libc::STDIN_FILENO;
-            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } == 0 {
-                let orig = unsafe { termios.assume_init() };
-                let mut hidden = orig;
-                hidden.c_lflag &= !libc::ECHO;
-                if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } == 0 {
-                    Some(EchoGuard { fd, orig })
-                } else {
-                    None
-                }
-            } else {
-                None
+            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+                return None;
             }
+            let orig = unsafe { termios.assume_init() };
+            let mut hidden = orig;
+            hidden.c_lflag &= !libc::ECHO;
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &hidden) } != 0 {
+                eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+                return None;
+            }
+            Some(EchoGuard { fd, orig })
         } else {
             None
         };
@@ -269,14 +271,56 @@ pub fn read_line_no_echo() -> Option<String> {
             Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+
+        struct ConsoleEchoGuard {
+            handle: HANDLE,
+            orig_mode: u32,
+        }
+        impl Drop for ConsoleEchoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = SetConsoleMode(self.handle, self.orig_mode);
+                }
+            }
+        }
+
+        let _guard = if io::stdin().is_terminal() {
+            let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                eprintln!("Error: unable to access console handle for hidden PIN input.");
+                return None;
+            }
+            let mut orig_mode: u32 = 0;
+            if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
+                eprintln!("Error: unable to disable console echo for hidden PIN input.");
+                return None;
+            }
+            if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+                eprintln!("Error: unable to disable console echo for hidden PIN input.");
+                return None;
+            }
+            Some(ConsoleEchoGuard { handle, orig_mode })
+        } else {
+            None
+        };
+
         let mut line = String::new();
         let stdin = io::stdin();
         match stdin.lock().read_line(&mut line) {
             Ok(0) | Err(_) => None,
             Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
         }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        eprintln!("Error: hidden PIN input is not supported on this platform.");
+        None
     }
 }
 

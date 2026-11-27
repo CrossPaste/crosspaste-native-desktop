@@ -479,3 +479,309 @@ fn cli_binary_commands_work_against_running_host_and_stopped_status_exits_3() {
 
     host.shutdown();
 }
+
+#[test]
+fn tcp_loopback_auth_token_is_enforced_by_server_and_sent_by_client() {
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::routing::cli_router_with_auth;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let router_state = host.app().unwrap().cli_server().router_state();
+    let secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+
+    host.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = cli_router_with_auth(router_state, Some(secret.clone()));
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let make_endpoint = |auth_token: Option<String>| CliEndpoint {
+            pid: i64::from(std::process::id()),
+            socket_path: format!("tcp://127.0.0.1:{port}"),
+            api_version: CLI_API_VERSION,
+            app_instance_id: "cli-e2e-instance".into(),
+            auth_token,
+        };
+
+        // Missing token -> 401.
+        let unauth = CliClient::new(make_endpoint(None));
+        let err = unauth
+            .get_json::<CliStatusDto>("/cli/status", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 401, .. }));
+
+        // Wrong token -> 401 (both unary and streaming watch).
+        let wrong = CliClient::new(make_endpoint(Some("wrong-token".into())));
+        let err = wrong
+            .get_json::<CliStatusDto>("/cli/status", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CliClientError::Http { status: 401, .. }));
+        let watch_err = wrong.stream_lines("/cli/watch", |_| {}).await.unwrap_err();
+        assert!(matches!(
+            watch_err,
+            CliClientError::Http { status: 401, .. }
+        ));
+
+        // Valid token -> 200 OK.
+        let authed = CliClient::new(make_endpoint(Some(secret)));
+        let status: CliStatusDto = authed.get_json("/cli/status", None).await.unwrap();
+        assert_eq!(status.app_instance_id, "cli-e2e-instance");
+
+        server_task.abort();
+    });
+
+    host.shutdown();
+}
+
+#[test]
+fn copy_and_edit_accept_payloads_above_2mib_and_reject_oversized_with_413() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+    let client = CliClient::new(endpoint);
+
+    host.block_on(async {
+        // 3 MiB exceeds Axum's 2 MiB default extractor limit, but is within default 8 MiB config.
+        let big_text = "a".repeat(3 * 1024 * 1024);
+        let copy_body = serde_json::to_string(&CliCopyRequest {
+            text: big_text.clone(),
+        })
+        .unwrap();
+        let created: CliCopyResponse = client
+            .post_json("/cli/copy", &copy_body, Some(Duration::from_secs(15)))
+            .await
+            .expect("3 MiB copy should succeed under default 8 MiB limit");
+
+        let detail: CliPasteDetailDto = client
+            .get_json(
+                &format!("/cli/paste/{}?includeRaw=true", created.id),
+                Some(Duration::from_secs(15)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.raw_content.as_deref(), Some(big_text.as_str()));
+
+        // Edit to another 3 MiB payload must also bypass the 2 MiB default body limit.
+        let big_edited = "b".repeat(3 * 1024 * 1024);
+        let edit_body = serde_json::to_string(&CliPasteUpdateRequest {
+            content: big_edited,
+            expected_hash: detail.hash,
+        })
+        .unwrap();
+        let updated: CliMessageDto = client
+            .put_json(
+                &format!("/cli/paste/{}", created.id),
+                &edit_body,
+                Some(Duration::from_secs(15)),
+            )
+            .await
+            .expect("3 MiB edit should succeed under default 8 MiB limit");
+        assert!(updated.message.contains("updated"));
+
+        // 9 MiB exceeds the default 8 MiB non-file limit and must return 413.
+        let too_big = "x".repeat(9 * 1024 * 1024);
+        let too_big_body = serde_json::to_string(&CliCopyRequest { text: too_big }).unwrap();
+        let err = client
+            .post_json::<CliCopyResponse>("/cli/copy", &too_big_body, Some(Duration::from_secs(15)))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, CliClientError::Http { status: 413, .. }),
+            "expected 413 for 9 MiB copy, got {err:?}"
+        );
+    });
+
+    host.shutdown();
+}
+
+#[test]
+fn config_set_validates_ranges_and_rejects_headless_autostart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+    let client = CliClient::new(endpoint);
+
+    host.block_on(async {
+        let invalid_cases = [
+            ("maxStorage", "0"),
+            ("maxStorage", "-1"),
+            ("maxStorage", "100"),
+            ("cleanupPercentage", "5"),
+            ("cleanupPercentage", "80"),
+            ("searchWindowHeight", "100"),
+            ("searchWindowHeight", "600"),
+            ("imageCleanTimeIndex", "-1"),
+            ("imageCleanTimeIndex", "99"),
+            ("fileCleanTimeIndex", "99"),
+            ("maxNonFilePasteSize", "0"),
+            ("maxBackupFileSize", "-5"),
+            ("pastePanelButtonSize", "huge"),
+            ("proxyType", "FTP"),
+            ("enableAutoStartUp", "true"),
+        ];
+
+        for (key, value) in invalid_cases {
+            let body = serde_json::to_string(&CliConfigSetRequest {
+                key: key.into(),
+                value: value.into(),
+            })
+            .unwrap();
+            let err = client
+                .put_json::<CliMessageDto>("/cli/config", &body, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, CliClientError::Http { status: 400, .. }),
+                "expected 400 for {key}={value}, got {err:?}"
+            );
+            if key == "maxStorage" {
+                assert!(
+                    err.to_string().contains("enableThresholdCleanup"),
+                    "maxStorage error should mention enableThresholdCleanup: {err}"
+                );
+            }
+        }
+
+        // Valid values within range succeed.
+        for (key, value) in [
+            ("maxStorage", "512"),
+            ("cleanupPercentage", "25"),
+            ("searchWindowHeight", "360"),
+            ("pastePanelButtonSize", "small"),
+            ("proxyType", "socks"),
+        ] {
+            let body = serde_json::to_string(&CliConfigSetRequest {
+                key: key.into(),
+                value: value.into(),
+            })
+            .unwrap();
+            let resp: CliMessageDto = client.put_json("/cli/config", &body, None).await.unwrap();
+            assert!(resp.message.contains(key));
+        }
+
+        let cfg: HashMap<String, serde_json::Value> =
+            client.get_json("/cli/config", None).await.unwrap();
+        assert_eq!(cfg["maxStorage"], serde_json::json!(512));
+        assert_eq!(cfg["proxyType"], serde_json::json!("SOCKS"));
+    });
+
+    host.shutdown();
+}
+
+#[test]
+fn paste_edit_succeeds_on_legacy_row_with_string_encoded_extra_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+    let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+    let client = CliClient::new(endpoint);
+
+    let created_id = host
+        .block_on(async {
+            let copy_body = serde_json::to_string(&CliCopyRequest {
+                text: "legacy row content".into(),
+            })
+            .unwrap();
+            let created: CliCopyResponse = client
+                .post_json("/cli/copy", &copy_body, None)
+                .await
+                .unwrap();
+            created.id
+        })
+        .unwrap();
+
+    // Rewrite pasteAppearItem in SQLite into Kotlin's legacy representation where `extraInfo`
+    // is a JSON-encoded string rather than an object, with non-compact whitespace so re-serialized
+    // canonical JSON would never match the stored column text.
+    {
+        let db = host.app().unwrap().database();
+        let conn = db.connection();
+        let raw_json: String = conn
+            .query_row(
+                &format!("SELECT pasteAppearItem FROM PasteDataEntity WHERE id = {created_id}"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        parsed.as_object_mut().unwrap().insert(
+            "extraInfo".into(),
+            serde_json::Value::String(r#"{"userEditName":"Legacy Label"}"#.into()),
+        );
+        let legacy_appear_json = serde_json::to_string_pretty(&parsed).unwrap();
+        let sql = format!(
+            "UPDATE PasteDataEntity SET pasteAppearItem = '{}' WHERE id = {created_id}",
+            legacy_appear_json.replace('\'', "''")
+        );
+        let changed = conn.execute(&sql, []).unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    host.block_on(async {
+        let detail: CliPasteDetailDto = client
+            .get_json(&format!("/cli/paste/{created_id}?includeRaw=true"), None)
+            .await
+            .unwrap();
+        assert_eq!(detail.raw_content.as_deref(), Some("legacy row content"));
+
+        let update_body = serde_json::to_string(&CliPasteUpdateRequest {
+            content: "updated legacy content".into(),
+            expected_hash: detail.hash.clone(),
+        })
+        .unwrap();
+        let resp: CliMessageDto = client
+            .put_json(&format!("/cli/paste/{created_id}"), &update_body, None)
+            .await
+            .expect("raw-column CAS must succeed on legacy string-encoded extraInfo row");
+        assert!(resp.message.contains("updated"));
+
+        // Re-sending with the stale hash must still return 409 Conflict.
+        let conflict = client
+            .put_json::<CliMessageDto>(&format!("/cli/paste/{created_id}"), &update_body, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, CliClientError::Http { status: 409, .. }));
+    });
+
+    host.shutdown();
+}
+
+#[test]
+fn cli_binary_discovers_isolated_instance_despite_custom_storage_path() {
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+    let external_storage = tempfile::tempdir().unwrap();
+
+    // Pre-populate appConfig.json with a custom storagePath outside `dir`.
+    std::fs::write(
+        dir.path().join("appConfig.json"),
+        serde_json::json!({
+            "useDefaultStoragePath": false,
+            "storagePath": external_storage.path().to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+
+    let running = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        running.status.success(),
+        "isolated CLI should discover running host even when appConfig.json has custom storagePath; stderr: {}",
+        String::from_utf8_lossy(&running.stderr)
+    );
+    let running_json: serde_json::Value = serde_json::from_slice(&running.stdout).unwrap();
+    assert_eq!(running_json["running"], true);
+    assert_eq!(running_json["appInstanceId"], "cli-e2e-instance");
+
+    host.shutdown();
+}
