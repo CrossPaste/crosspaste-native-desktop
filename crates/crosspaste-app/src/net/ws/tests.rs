@@ -372,6 +372,103 @@ async fn probe_all_sends_immediate_ping_and_closes_silent_session() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn probe_all_during_buffered_startup_reply_is_not_lost() {
+    use super::frames::PONG_TIMEOUT;
+
+    struct GatedSocket {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
+        sent: tokio::sync::mpsc::UnboundedSender<Message>,
+        first_send_gate: Option<oneshot::Receiver<()>>,
+        first_send_entered: Option<oneshot::Sender<()>>,
+    }
+    impl Socket for GatedSocket {
+        async fn receive(&mut self) -> Result<Option<Message>> {
+            Ok(self.incoming.recv().await)
+        }
+
+        async fn send(&mut self, message: Message) -> Result<()> {
+            if let Some(entered) = self.first_send_entered.take() {
+                let _ = entered.send(());
+            }
+            if let Some(gate) = self.first_send_gate.take() {
+                let _ = gate.await;
+            }
+            self.sent.send(message).unwrap();
+            Ok(())
+        }
+    }
+
+    let local = Device::new("local-buf");
+    let peer = Device::new("peer-buf");
+    local.pair(&peer);
+    let client = connector(&local);
+    let processor = local.secure_store.get_message_processor(peer.id()).unwrap();
+    let (connection, _stopped) = client.sessions.reserve(peer.id().to_owned(), true).unwrap();
+    let mut changes = client.sessions.subscribe();
+
+    let (_incoming, messages) = tokio::sync::mpsc::unbounded_channel();
+    let (sent, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
+    let (enter_tx, enter_rx) = oneshot::channel();
+    let (gate_tx, gate_rx) = oneshot::channel();
+    let client_for_task = client.clone();
+    let peer_id = peer.id().to_owned();
+    let session_task = tokio::spawn(async move {
+        let mut socket = GatedSocket {
+            incoming: messages,
+            sent,
+            first_send_gate: Some(gate_rx),
+            first_send_entered: Some(enter_tx),
+        };
+        let mut auth = WsAuthenticationContext::new(
+            "wake-buffered-session".into(),
+            local.id().to_owned(),
+            peer_id.clone(),
+            processor,
+        );
+        let result = client_for_task
+            .run_session(
+                &mut socket,
+                &peer_id,
+                &connection,
+                &mut auth,
+                SessionStart {
+                    capabilities: SessionCapabilities::default(),
+                    replace_existing: true,
+                    buffered: vec![(WsEnvelopeHeader::new(message_type::HEARTBEAT), Vec::new())],
+                },
+            )
+            .await;
+        drop(connection);
+        result
+    });
+
+    match changes.recv().await.unwrap() {
+        SessionChange::Opened(id) => assert_eq!(id, peer.id()),
+        SessionChange::Closed(_) => panic!("expected session opened"),
+    }
+    // Wait until run_session is paused while sending the buffered heartbeat reply.
+    enter_rx.await.unwrap();
+
+    // Wake happens before run_session enters its main select loop.
+    client.sessions.probe_all();
+    let _ = gate_tx.send(());
+
+    // Drain the buffered heartbeat_ack text frame, then confirm the wake Ping arrives promptly.
+    let Message::Text(_) = outgoing.recv().await.unwrap() else {
+        panic!("expected buffered heartbeat_ack frame");
+    };
+    let after_ack = Instant::now();
+    let Message::Ping(_) = outgoing.recv().await.unwrap() else {
+        panic!("expected wake ping immediately after buffered reply");
+    };
+    assert!(after_ack.elapsed() < Duration::from_secs(1));
+
+    let err = session_task.await.unwrap();
+    assert!(matches!(err, Err(WsError::KeepAliveTimeout)));
+    assert_eq!(after_ack.elapsed(), PONG_TIMEOUT);
+}
+
 #[tokio::test]
 async fn inbound_rejects_unpaired_identity_wrong_target_and_legacy_loopback() {
     let client = Device::new("client");
