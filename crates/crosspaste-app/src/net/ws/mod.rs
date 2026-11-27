@@ -419,6 +419,10 @@ impl WsClientConnector {
     ) -> Result<()> {
         let mut pending = PendingRequests::default();
         let (outgoing, mut commands) = mpsc::channel(OUTGOING_CAPACITY);
+        // Subscribe before registering so a wake probe triggered after `Opened` (including
+        // while buffered handshake messages are being dispatched) is never missed.
+        let mut probe_rx = self.sessions.subscribe_probe();
+        probe_rx.borrow_and_update();
         // Discovery must preserve a normal session that connected during its probe.
         if !connection.register(start.capabilities, outgoing, start.replace_existing) {
             return Ok(());
@@ -435,9 +439,19 @@ impl WsClientConnector {
         let mut reader = EnvelopeReader::default();
         let mut sending = None::<delivery::SendingPaste>;
         let mut responses = VecDeque::new();
+        let mut probe_open = true;
         loop {
             let next = tokio::select! {
                 event = socket.next() => Some(event?),
+                changed = probe_rx.changed(), if probe_open => {
+                    if changed.is_ok() {
+                        probe_rx.borrow_and_update();
+                        socket.probe_now().await?;
+                    } else {
+                        probe_open = false;
+                    }
+                    continue;
+                }
                 // Drain the wire between frames even when both peers are sending
                 // a large paste. Only this task writes and assigns MAC sequences.
                 _ = tokio::task::yield_now(), if sending.is_some() => None,

@@ -115,6 +115,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let mainWindowController: MainWindowController
     private let pastePanelController: PastePanelWindowController
     private let fallbackHUD: FallbackHUD
+    private let networkMonitor = MacOSNetworkStateMonitor()
     private let pasteKeystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher()
     private let shortcutPasteQueue = DispatchQueue(
         label: "com.crosspaste.macos.shortcut-paste",
@@ -282,6 +283,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        networkMonitor.stop()
         removeHideWindowMonitors()
         hotKeyManager?.unregisterAll()
         pastePanelController.shutdown()
@@ -335,6 +337,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 host: host,
                 defaultMaxSyncFileSizeMib: Int(settingsStore.snapshot.maxSyncFileSizeMib)
             )
+            networkMonitor.start(
+                onNetworkChange: { [weak host] in
+                    try? host?.notifyNetworkChanged()
+                },
+                onSystemWake: { [weak host] in
+                    try? host?.notifySystemWake()
+                }
+            )
         }
         hotKeyManager?.apply(
             snapshot: shortcutsStore.snapshot,
@@ -358,6 +368,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     private func recoverFromMigrationFailure(errorMessage: String) {
+        networkMonitor.stop()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
         pluginsStore.detach()

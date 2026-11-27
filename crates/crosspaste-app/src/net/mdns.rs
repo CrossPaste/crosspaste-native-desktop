@@ -22,6 +22,8 @@ use crate::sync::sync_manager::SyncManager;
 const SERVICE_TYPE: &str = "_crosspasteService._tcp.local.";
 const SERVICE_LABEL_LEN: u8 = "crosspasteService".len() as u8;
 const INTERFACE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
+/// Matches Kotlin `DesktopNetworkInterfaceService.NETWORK_CHANGE_DEBOUNCE`.
+const NETWORK_CHANGE_DEBOUNCE: Duration = Duration::from_millis(500);
 const MANUAL_SEARCH_DURATION: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -32,10 +34,13 @@ pub struct MdnsDiscovery {
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
     config_manager: Option<Arc<ConfigManager>>,
+    network_change_debounce: Duration,
     nearby: watch::Sender<NearbySnapshot>,
     searching: watch::Sender<bool>,
     active: watch::Sender<bool>,
+    generation: watch::Sender<u64>,
     refresh_notify: Arc<Notify>,
+    rebuild_notify: Arc<Notify>,
     task: Mutex<Option<(oneshot::Sender<()>, JoinHandle<()>)>>,
 }
 
@@ -50,12 +55,26 @@ impl MdnsDiscovery {
             interfaces,
             sync_info,
             config_manager: None,
+            network_change_debounce: NETWORK_CHANGE_DEBOUNCE,
             nearby: watch::Sender::default(),
             searching: watch::Sender::new(false),
             active: watch::Sender::new(false),
+            generation: watch::Sender::new(0),
             refresh_notify: Arc::new(Notify::new()),
+            rebuild_notify: Arc::new(Notify::new()),
             task: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_network_change_debounce(mut self, debounce: Duration) -> Self {
+        self.network_change_debounce = debounce;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscribe_generation(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
     }
 
     /// Attaches a live [`ConfigManager`] so toggling `enableDiscovery` or changing
@@ -97,6 +116,12 @@ impl MdnsDiscovery {
         self.refresh_notify.notify_one();
     }
 
+    /// Forces a full mDNS daemon teardown and rebuild even if the selected interface list looks
+    /// identical (for example after macOS wakes from sleep with stale multicast sockets).
+    pub fn force_rebuild(&self) {
+        self.rebuild_notify.notify_one();
+    }
+
     /// Called after the paste server publishes its bound port.
     pub fn start(&self, sync_manager: Arc<SyncManager>) {
         let mut guard = self.task.lock().unwrap_or_else(|e| e.into_inner());
@@ -109,10 +134,13 @@ impl MdnsDiscovery {
             self.interfaces.clone(),
             self.sync_info.clone(),
             self.config_manager.clone(),
+            self.network_change_debounce,
             self.nearby.clone(),
             self.searching.clone(),
             self.active.clone(),
+            self.generation.clone(),
             self.refresh_notify.clone(),
+            self.rebuild_notify.clone(),
             sync_manager,
             stopped,
         ));
@@ -139,10 +167,13 @@ async fn run(
     interfaces: Arc<NetworkInterfaceService>,
     sync_info: Arc<SyncInfoFactory>,
     config_manager: Option<Arc<ConfigManager>>,
+    network_change_debounce: Duration,
     nearby: watch::Sender<NearbySnapshot>,
     searching: watch::Sender<bool>,
     active_tx: watch::Sender<bool>,
+    generation_tx: watch::Sender<u64>,
     refresh_notify: Arc<Notify>,
+    rebuild_notify: Arc<Notify>,
     sync_manager: Arc<SyncManager>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -153,6 +184,10 @@ async fn run(
         rx.borrow_and_update();
         rx
     });
+    let mut network_rx = interfaces.subscribe_network_changes();
+    network_rx.borrow_and_update();
+    let mut network_rx_open = true;
+    let mut network_debounce_deadline: Option<tokio::time::Instant> = None;
     let mut presence = Presence::new(local_id, nearby);
     let mut active: Option<ActiveDiscovery> = None;
     let mut search_deadline: Option<tokio::time::Instant> = None;
@@ -161,18 +196,63 @@ async fn run(
             _ = &mut stopped => break,
             changed = wait_config_change(config_rx.as_mut()) => {
                 if changed {
+                    network_debounce_deadline = None;
                     reconcile_discovery(
                         &interfaces,
                         &sync_info,
                         &mut presence,
                         &mut active,
                         &active_tx,
+                        &generation_tx,
                         &searching,
                         &mut search_deadline,
+                        false,
                     ).await;
                 } else {
                     config_rx = None;
                 }
+            }
+            changed = wait_network_change(&mut network_rx, network_rx_open) => {
+                if changed {
+                    network_debounce_deadline =
+                        Some(tokio::time::Instant::now() + network_change_debounce);
+                } else {
+                    network_rx_open = false;
+                }
+            }
+            _ = async {
+                if let Some(deadline) = network_debounce_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                network_debounce_deadline = None;
+                reconcile_discovery(
+                    &interfaces,
+                    &sync_info,
+                    &mut presence,
+                    &mut active,
+                    &active_tx,
+                    &generation_tx,
+                    &searching,
+                    &mut search_deadline,
+                    false,
+                ).await;
+            }
+            _ = rebuild_notify.notified() => {
+                network_debounce_deadline = None;
+                reconcile_discovery(
+                    &interfaces,
+                    &sync_info,
+                    &mut presence,
+                    &mut active,
+                    &active_tx,
+                    &generation_tx,
+                    &searching,
+                    &mut search_deadline,
+                    true,
+                ).await;
             }
             _ = refresh_notify.notified() => {
                 reconcile_discovery(
@@ -181,8 +261,10 @@ async fn run(
                     &mut presence,
                     &mut active,
                     &active_tx,
+                    &generation_tx,
                     &searching,
                     &mut search_deadline,
+                    false,
                 ).await;
                 // Re-browse on the active daemon without clearing `presence`, so devices
                 // already on screen stay visible during a manual refresh.
@@ -211,8 +293,10 @@ async fn run(
                     &mut presence,
                     &mut active,
                     &active_tx,
+                    &generation_tx,
                     &searching,
                     &mut search_deadline,
+                    false,
                 ).await;
             }
             event = next_event(active.as_ref()) => {
@@ -249,20 +333,36 @@ async fn wait_config_change(rx: Option<&mut watch::Receiver<(u64, AppConfig)>>) 
     }
 }
 
+async fn wait_network_change(rx: &mut watch::Receiver<u64>, open: bool) -> bool {
+    if !open {
+        return std::future::pending().await;
+    }
+    if rx.changed().await.is_ok() {
+        rx.borrow_and_update();
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_discovery(
     interfaces: &NetworkInterfaceService,
     sync_info: &SyncInfoFactory,
     presence: &mut Presence,
     active: &mut Option<ActiveDiscovery>,
     active_tx: &watch::Sender<bool>,
+    generation_tx: &watch::Sender<u64>,
     searching: &watch::Sender<bool>,
     search_deadline: &mut Option<tokio::time::Instant>,
+    force_rebuild: bool,
 ) {
-    let mut selected = interfaces.get_current_use_network_interfaces();
+    let mut selected = interfaces.resolve_network_interfaces();
     selected.sort_unstable_by(|a, b| (&a.name, &a.host_address).cmp(&(&b.name, &b.host_address)));
-    if active
-        .as_ref()
-        .is_some_and(|current| current.interfaces == selected)
+    if !force_rebuild
+        && active
+            .as_ref()
+            .is_some_and(|current| current.interfaces == selected)
     {
         return;
     }
@@ -288,6 +388,7 @@ async fn reconcile_discovery(
             Ok(started) => {
                 *active = Some(started);
                 active_tx.send_replace(true);
+                generation_tx.send_modify(|g| *g = g.wrapping_add(1));
             }
             Err(error) => tracing::warn!(%error, "Could not start Bonjour discovery"),
         }
@@ -713,6 +814,89 @@ mod tests {
         .await
         .expect("discovery should deactivate immediately when enableDiscovery becomes false");
         assert!(!discovery.is_active());
+
+        discovery.stop().await;
+        sync_manager.stop();
+    }
+
+    #[tokio::test]
+    async fn heals_on_network_change_event_and_rebuilds_on_force_rebuild() {
+        use std::sync::Mutex as StdMutex;
+
+        use crate::config::{AppConfig, ConfigManager};
+        use crate::endpoint_info_factory::EndpointInfoFactory;
+        use crate::net::network_interface::DiscoverySelection;
+        use crate::platform_utils::platform;
+        use crate::sync::test_support::{Device, LOOPBACK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let initial = AppConfig {
+            enable_discovery: true,
+            use_network_interfaces: "[]".into(),
+            ..AppConfig::default()
+        };
+        let cm = Arc::new(ConfigManager::for_user_dir(dir.path(), initial.clone()));
+        let live = Arc::new(StdMutex::new(Vec::<NetworkInterfaceInfo>::new()));
+        let live_reader = live.clone();
+        let interfaces = Arc::new(
+            NetworkInterfaceService::with_enumerate(
+                DiscoverySelection {
+                    enable_discovery: initial.enable_discovery,
+                    use_network_interfaces: initial.use_network_interfaces,
+                },
+                Box::new(move || live_reader.lock().unwrap().clone()),
+            )
+            .with_config_manager(cm.clone()),
+        );
+        let device = Device::new("mdns-network-event");
+        let (_port_tx, port_rx) = watch::channel(14568u16);
+        let sync_info_factory = Arc::new(SyncInfoFactory::new(
+            device.app_info.clone(),
+            EndpointInfoFactory::new(port_rx, platform().clone()),
+        ));
+        let discovery =
+            MdnsDiscovery::new(device.id().into(), interfaces.clone(), sync_info_factory)
+                .with_config_manager(cm.clone())
+                .with_network_change_debounce(Duration::from_millis(30));
+        let mut active_rx = discovery.subscribe_active();
+        let mut gen_rx = discovery.subscribe_generation();
+        let sync_manager = device.sync_manager();
+
+        discovery.start(sync_manager.clone());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!discovery.is_active());
+
+        // Interface comes up: a native network-change signal heals discovery right after the
+        // 30 ms debounce (far faster than the 5 s fallback scan interval).
+        *live.lock().unwrap() = vec![NetworkInterfaceInfo {
+            name: "lo0".into(),
+            network_prefix_length: 8,
+            host_address: LOOPBACK.into(),
+            is_likely_virtual: false,
+        }];
+        interfaces.notify_network_change();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*active_rx.borrow() {
+                active_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("discovery should activate promptly after network change event");
+        assert!(discovery.is_active());
+        assert_eq!(cm.current().use_network_interfaces, r#"["lo0"]"#);
+        let first_gen = *gen_rx.borrow_and_update();
+        assert!(first_gen >= 1);
+
+        // System wake recovery: force_rebuild recreates the daemon even with identical interfaces.
+        discovery.force_rebuild();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *gen_rx.borrow() <= first_gen {
+                gen_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("force_rebuild should start a fresh mDNS daemon generation");
+        assert!(discovery.is_active());
 
         discovery.stop().await;
         sync_manager.stop();
