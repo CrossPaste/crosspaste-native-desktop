@@ -17,6 +17,7 @@ public struct MainWindowView: View {
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
     @State private var isBackHeaderHovered = false
+    @State private var isDropTargeted = false
 
     public let alwaysOnTop: Bool
     public let isWindowVisible: Bool
@@ -26,6 +27,7 @@ public struct MainWindowView: View {
     public let onToggleAlwaysOnTop: () -> Void
     public let onPreviewSearchWindowHeight: (CGFloat) -> Void
     public let onEndSearchWindowHeightPreview: () -> Void
+    public let onDropPastePayload: (DroppedPastePayload) -> Void
     public let onQuit: () -> Void
 
     private var theme: CrossPasteTheme {
@@ -55,6 +57,7 @@ public struct MainWindowView: View {
         onToggleAlwaysOnTop: @escaping () -> Void,
         onPreviewSearchWindowHeight: @escaping (CGFloat) -> Void,
         onEndSearchWindowHeightPreview: @escaping () -> Void,
+        onDropPastePayload: @escaping (DroppedPastePayload) -> Void = { _ in },
         onQuit: @escaping () -> Void
     ) {
         self.localeStore = localeStore
@@ -74,6 +77,7 @@ public struct MainWindowView: View {
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
         self.onPreviewSearchWindowHeight = onPreviewSearchWindowHeight
         self.onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview
+        self.onDropPastePayload = onDropPastePayload
         self.onQuit = onQuit
     }
 
@@ -124,15 +128,27 @@ public struct MainWindowView: View {
                 localeStore: localeStore,
                 devicesStore: devicesStore
             )
+
+            if isDropTargeted {
+                DragTargetOverlayView(
+                    localeStore: localeStore,
+                    onImportPage: router.currentRoute == .importData
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.94)))
+            }
         }
+        .animation(.easeInOut(duration: 0.22), value: isDropTargeted)
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.crossPasteTheme, activeTheme)
         .environment(\.crossPasteFontFamily, activeTheme.fontFamily)
         .environment(\.layoutDirection, localeStore.swiftUILayoutDirection)
         .environment(\.colorScheme, activeTheme.colorScheme)
         .preferredColorScheme(activeTheme.colorScheme)
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
-            handleDroppedArchiveProviders(providers)
+        .onDrop(
+            of: Self.supportedDropTypes,
+            isTargeted: $isDropTargeted
+        ) { providers in
+            handleDroppedProviders(providers)
         }
         .onChange(of: router.currentRoute) { oldRoute, nextRoute in
             if isWindowVisible && !allowLocalPairingAcceptance && oldRoute != nextRoute {
@@ -494,28 +510,324 @@ public struct MainWindowView: View {
         }
     }
 
-    private func handleDroppedArchiveProviders(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            let url: URL?
-            if let data = item as? Data {
-                url = URL(dataRepresentation: data, relativeTo: nil)
-            } else if let direct = item as? URL {
-                url = direct
-            } else {
-                url = nil
-            }
-            guard let url, url.pathExtension.caseInsensitiveCompare("data") == .orderedSame else {
+    private static let supportedDropTypes: [UTType] = [
+        .fileURL,
+        .image,
+        .url,
+        .html,
+        .rtf,
+        .plainText,
+        .utf8PlainText,
+    ]
+
+    /// Routes dropped providers matching Kotlin `DragTargetContentView.kt`:
+    /// - Starts every `NSItemProvider` load synchronously BEFORE returning from `onDrop` so
+    ///   SwiftUI/AppKit keeps drag data and security-scoped URL promises alive until read.
+    /// - On the Import route, a single regular `.data` file populates the import picker.
+    /// - Otherwise forwards the extracted `DroppedPastePayload` to Rust to store and sync.
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let onImportPage = router.currentRoute == .importData
+        let source = NSWorkspace.shared.frontmostApplication?.localizedName
+        let storageStore = self.storageStore
+        let onDropPastePayload = self.onDropPastePayload
+
+        return MainWindowDropExtractor.startExtraction(from: providers, source: source) { extracted in
+            if onImportPage, let singleArchive = MainWindowDropExtractor.singleImportArchiveURL(from: extracted) {
+                Task { @MainActor in
+                    storageStore.selectImportFile(singleArchive)
+                }
                 return
             }
+            guard !MainWindowDropExtractor.isEmpty(extracted) else { return }
             Task { @MainActor in
-                storageStore.selectImportFile(url)
-                router.navigateAndClearStack(to: .importData)
+                onDropPastePayload(extracted)
             }
         }
+    }
+}
+
+/// 1:1 macOS visual port of Kotlin `DragTargetContentView.kt` drop overlay.
+private struct DragTargetOverlayView: View {
+    @ObservedObject var localeStore: LocaleStore
+    let onImportPage: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        ZStack {
+            theme.contentBackground.opacity(0.85)
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 32, style: .continuous)
+                        .fill(theme.primaryContainer)
+                        .frame(width: 64, height: 64)
+                    CrossPasteIconView(
+                        onImportPage ? .uploadFile : .contentPaste,
+                        size: 32
+                    )
+                    .foregroundStyle(theme.onPrimaryContainer)
+                }
+
+                Spacer().frame(height: 16)
+
+                Text(localeStore.t(onImportPage ? "drop_to_import" : "drop_to_clipboard_and_sync"))
+                    .font(theme.font(size: 16, weight: .medium))
+                    .foregroundStyle(theme.onSurface)
+                    .multilineTextAlignment(.center)
+
+                Spacer().frame(height: 8)
+
+                Text(localeStore.t(onImportPage ? "drop_import_hint" : "drop_hint"))
+                    .font(theme.font(size: 12, weight: .regular))
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 32)
+            .padding(.horizontal, 16)
+            .background(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .fill(theme.sectionCardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        theme.primary.opacity(0.8),
+                        style: StrokeStyle(lineWidth: 2, dash: [10, 10])
+                    )
+            )
+            .padding(.horizontal, 24)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// Pure extraction helper converting dropped `NSItemProvider`s into a `DroppedPastePayload`.
+public enum MainWindowDropExtractor {
+    public static func singleImportArchiveURL(from payload: DroppedPastePayload) -> URL? {
+        guard payload.filePaths.count == 1 else { return nil }
+        let url = URL(fileURLWithPath: payload.filePaths[0])
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue,
+              url.pathExtension.caseInsensitiveCompare("data") == .orderedSame
+        else {
+            return nil
+        }
+        return url
+    }
+
+    public static func isEmpty(_ payload: DroppedPastePayload) -> Bool {
+        payload.filePaths.isEmpty
+            && (payload.text?.isEmpty ?? true)
+            && (payload.html?.isEmpty ?? true)
+            && (payload.rtf?.isEmpty ?? true)
+            && (payload.url?.isEmpty ?? true)
+            && (payload.imageBytes?.isEmpty ?? true)
+    }
+
+    /// Synchronously initiates all `NSItemProvider` load requests before returning so SwiftUI's
+    /// `onDrop` callback never ends data access before reads begin, then delivers the merged
+    /// `DroppedPastePayload` once every started load completes.
+    @discardableResult
+    public static func startExtraction(
+        from providers: [NSItemProvider],
+        source: String?,
+        completion: @escaping @Sendable (DroppedPastePayload) -> Void
+    ) -> Bool {
+        final class Collector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var filePathsByIndex: [Int: String] = [:]
+            private var directImageBytesByIndex: [Int: Data] = [:]
+            private var fallbackImageBytesByIndex: [Int: Data] = [:]
+            private var htmlByIndex: [Int: String] = [:]
+            private var rtfByIndex: [Int: String] = [:]
+            private var urlByIndex: [Int: String] = [:]
+            private var textByIndex: [Int: String] = [:]
+
+            func setFilePath(_ path: String, index: Int) {
+                lock.lock()
+                filePathsByIndex[index] = path
+                lock.unlock()
+            }
+
+            func setDirectImageBytes(_ data: Data, index: Int) {
+                lock.lock()
+                directImageBytesByIndex[index] = data
+                lock.unlock()
+            }
+
+            func setFallbackImageBytes(_ data: Data, index: Int) {
+                lock.lock()
+                fallbackImageBytesByIndex[index] = data
+                lock.unlock()
+            }
+
+            func setHtml(_ value: String, index: Int) {
+                lock.lock()
+                htmlByIndex[index] = value
+                lock.unlock()
+            }
+
+            func setRtf(_ value: String, index: Int) {
+                lock.lock()
+                rtfByIndex[index] = value
+                lock.unlock()
+            }
+
+            func setUrl(_ value: String, index: Int) {
+                lock.lock()
+                urlByIndex[index] = value
+                lock.unlock()
+            }
+
+            func setText(_ value: String, index: Int) {
+                lock.lock()
+                textByIndex[index] = value
+                lock.unlock()
+            }
+
+            func build(source: String?) -> DroppedPastePayload {
+                lock.lock()
+                defer { lock.unlock() }
+                let orderedFiles = filePathsByIndex
+                    .sorted { $0.key < $1.key }
+                    .map(\.value)
+                let firstImageIndex = Set(directImageBytesByIndex.keys)
+                    .union(fallbackImageBytesByIndex.keys)
+                    .min()
+                let imageBytes = firstImageIndex.flatMap {
+                    directImageBytesByIndex[$0] ?? fallbackImageBytesByIndex[$0]
+                }
+                let html = htmlByIndex.keys.min().flatMap { htmlByIndex[$0] }
+                let rtf = rtfByIndex.keys.min().flatMap { rtfByIndex[$0] }
+                let urlString = urlByIndex.keys.min().flatMap { urlByIndex[$0] }
+                let text = textByIndex.keys.min().flatMap { textByIndex[$0] }
+                return DroppedPastePayload(
+                    source: source,
+                    filePaths: orderedFiles,
+                    text: text,
+                    html: html,
+                    rtf: rtf,
+                    url: urlString,
+                    imageBytes: imageBytes
+                )
+            }
+        }
+
+        let collector = Collector()
+        let group = DispatchGroup()
+        var startedAny = false
+
+        for (index, provider) in providers.enumerated() {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let fileURL = decodeURL(from: item), fileURL.isFileURL {
+                        collector.setFilePath(fileURL.path, index: index)
+                    }
+                }
+                continue
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    defer { group.leave() }
+                    if let data, !data.isEmpty {
+                        collector.setDirectImageBytes(data, index: index)
+                    }
+                }
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let data = item as? Data, !data.isEmpty {
+                        collector.setFallbackImageBytes(data, index: index)
+                    } else if let image = item as? NSImage, let tiff = image.tiffRepresentation {
+                        collector.setFallbackImageBytes(tiff, index: index)
+                    } else if let url = item as? URL, let data = try? Data(contentsOf: url), !data.isEmpty {
+                        collector.setFallbackImageBytes(data, index: index)
+                    }
+                }
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.html.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setHtml(value, index: index)
+                    }
+                }
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.rtf.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.rtf.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setRtf(value, index: index)
+                    }
+                }
+            }
+            if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let droppedURL = decodeURL(from: item), !droppedURL.isFileURL {
+                        collector.setUrl(droppedURL.absoluteString, index: index)
+                    }
+                }
+            }
+            let textType = provider.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                ? UTType.utf8PlainText.identifier
+                : UTType.plainText.identifier
+            if provider.hasItemConformingToTypeIdentifier(textType) {
+                startedAny = true
+                group.enter()
+                provider.loadItem(forTypeIdentifier: textType, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let value = decodeString(from: item), !value.isEmpty {
+                        collector.setText(value, index: index)
+                    }
+                }
+            }
+        }
+
+        guard startedAny else { return false }
+        group.notify(queue: .global(qos: .userInitiated)) {
+            completion(collector.build(source: source))
+        }
         return true
+    }
+
+    private static func decodeURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL {
+            return url
+        }
+        if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+            return url
+        }
+        if let str = item as? String, let url = URL(string: str) {
+            return url
+        }
+        return nil
+    }
+
+    private static func decodeString(from item: NSSecureCoding?) -> String? {
+        if let str = item as? String {
+            return str
+        }
+        if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return nil
     }
 }
 

@@ -36,6 +36,7 @@ pub use cli_tool::{
     CliInstallResult, CliSymlinkState, CliToolStatus, DEFAULT_MACOS_LINK_PATH, ShellAvailability,
     inspect_cli_tool, install_cli_tool, probe_shell_availability,
 };
+pub use crosspaste_app::paste::DroppedPastePayload;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use devices::{
     AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,

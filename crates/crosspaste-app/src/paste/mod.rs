@@ -89,4 +89,57 @@ pub struct PasteSourceContext {
     pub source: Option<String>,
     pub remote: bool,
     pub target_app_instance_ids: Option<HashSet<String>>,
+    /// Matches Kotlin `PasteSourceContext.dragAndDrop`: marks dropped file/image items with
+    /// `extraInfo.syncToDownload = true` so paired peers save them to the Downloads destination.
+    pub drag_and_drop: bool,
+}
+
+/// Content dropped onto a native shell window (`DragTargetContentView`) to be recorded into
+/// clipboard history and synced to paired devices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DroppedPastePayload {
+    pub source: Option<String>,
+    pub file_paths: Vec<std::path::PathBuf>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub url: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+}
+
+impl DroppedPastePayload {
+    pub fn into_pasteboard_contents(self) -> crosspaste_platform::pasteboard::PasteboardContents {
+        use crosspaste_platform::pasteboard::{PasteboardContents, Representation};
+
+        let mut representations = Vec::new();
+        if !self.file_paths.is_empty() {
+            representations.push(Representation::Files(self.file_paths));
+        }
+        if let Some(bytes) = self.image_bytes
+            && !bytes.is_empty()
+        {
+            representations.push(Representation::Image(bytes));
+        }
+        if let Some(html) = self.html
+            && !html.is_empty()
+        {
+            representations.push(Representation::Html(html));
+        }
+        if let Some(rtf) = self.rtf
+            && !rtf.is_empty()
+        {
+            representations.push(Representation::Rtf(rtf));
+        }
+        if let Some(url) = self.url
+            && !url.is_empty()
+        {
+            representations.push(Representation::Url(url));
+        }
+        if let Some(text) = self.text
+            && !text.is_empty()
+        {
+            representations.push(Representation::Text(text));
+        }
+        PasteboardContents { representations }
+    }
 }

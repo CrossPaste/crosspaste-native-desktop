@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use crosspaste_app::paste::DroppedPastePayload;
 use crosspaste_app::paste::plugin::type_plugin::PasteWriteScope;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
 use crosspaste_core::paste::search_content::create_search_content;
@@ -32,8 +33,8 @@ use crate::notification_center::{
     NotificationCenterSubscriptionHandle, handle_universal_clipboard_hint,
 };
 use crate::notifications::{
-    NotificationListener, NotificationMessageType, NotificationService,
-    NotificationSubscriptionHandle,
+    DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
+    NotificationService, NotificationSubscriptionHandle,
 };
 use crate::relative_time::RelativeTime;
 use crate::rich_text::RichTextDocument;
@@ -78,6 +79,7 @@ pub struct AppHost {
     history: Mutex<Option<Arc<HistoryService>>>,
     pending_cut_tasks: Arc<Mutex<HashMap<i64, Vec<tokio::task::AbortHandle>>>>,
     universal_clipboard_task: Mutex<Option<tokio::task::AbortHandle>>,
+    oversized_paste_task: Mutex<Option<tokio::task::AbortHandle>>,
     service_host: RwLock<Option<ServiceHost>>,
 }
 
@@ -211,6 +213,35 @@ impl AppHost {
                 .abort_handle()
         });
 
+        let oversized_paste_task = {
+            let mut rx = app.subscribe_oversized_paste_discarded();
+            let toasts = notifications.clone();
+            let i18n = localization.clone();
+            Some(
+                runtime
+                    .spawn(async move {
+                        let emit = || {
+                            let title = i18n.translate("non_file_paste_discarded_too_large", &[]);
+                            toasts.send(
+                                title,
+                                None,
+                                NotificationMessageType::Warning,
+                                Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                            );
+                        };
+                        if *rx.borrow_and_update() > 0 {
+                            emit();
+                        }
+                        while rx.changed().await.is_ok() {
+                            if *rx.borrow_and_update() > 0 {
+                                emit();
+                            }
+                        }
+                    })
+                    .abort_handle(),
+            )
+        };
+
         Ok(Self {
             sync_status,
             app_instance_id,
@@ -228,6 +259,7 @@ impl AppHost {
             history: Mutex::new(Some(history)),
             pending_cut_tasks,
             universal_clipboard_task: Mutex::new(universal_clipboard_task),
+            oversized_paste_task: Mutex::new(oversized_paste_task),
             service_host: RwLock::new(Some(service_host)),
         })
     }
@@ -1494,7 +1526,34 @@ impl AppHost {
         Ok(dir.to_string_lossy().into_owned())
     }
 
+    /// Consumes files, images, URLs, or text dropped onto a native window (matching Kotlin
+    /// `DragTargetContentView`), recording a new history item and queueing auto-sync.
+    pub fn consume_dropped_content(
+        &self,
+        payload: DroppedPastePayload,
+    ) -> Result<Option<i64>, UiError> {
+        let _lifecycle = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        Ok(app.consume_dropped_content(payload)?)
+    }
+
     fn stop_presentation_services(&self) {
+        if let Some(handle) = self
+            .oversized_paste_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         if let Some(handle) = self
             .universal_clipboard_task
             .lock()
@@ -2854,6 +2913,99 @@ mod tests {
         pasteboard.trigger_universal_clipboard();
         std::thread::sleep(Duration::from_millis(350));
         assert!(host.load_saved_notifications().unwrap().entries.is_empty());
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn consume_dropped_content_records_paste_and_warns_when_oversized() {
+        use crosspaste_app::app_lock::AppLock;
+        use crosspaste_app::bootstrap::Bootstrap;
+        use crosspaste_app::config::AppConfig;
+        use crosspaste_crypto::SecureKeyPair;
+
+        struct ToastCollector(Mutex<Vec<crate::notifications::UiNotification>>);
+        impl NotificationListener for ToastCollector {
+            fn on_notification(&self, notification: crate::notifications::UiNotification) {
+                self.0.lock().unwrap().push(notification);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app_lock = AppLock::new(dir.path());
+        let lock_state = app_lock.acquire_lock();
+        assert!(lock_state.acquired_lock);
+        let bootstrap = Bootstrap {
+            user_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+            app_instance_id: "ui-core-drop-test".into(),
+            secure_key_pair: SecureKeyPair::generate(),
+            config: AppConfig {
+                port: 0,
+                enable_discovery: false,
+                enable_pasteboard_listening: false,
+                enable_auto_start_up: false,
+                ..AppConfig::default()
+            },
+        };
+        let single =
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, lock_state.first_launch);
+        let host = AppHost::start_with_single_instance(
+            single,
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: None,
+                allow_storage_migration: false,
+            },
+        )
+        .unwrap();
+
+        let toasts = Arc::new(ToastCollector(Mutex::new(Vec::new())));
+        let _toast_sub = host.subscribe_notifications(toasts.clone()).unwrap();
+
+        // Normal dropped text is stored and appears in history.
+        let inserted = host
+            .consume_dropped_content(DroppedPastePayload {
+                source: Some("Finder".into()),
+                text: Some("dropped hello world".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(inserted.is_some());
+        let page = host.query_history_page(HistoryQuery::default()).unwrap();
+        assert!(page.items.iter().any(|item| item.id == inserted.unwrap()));
+
+        // Oversized non-file drop (above default 8 MiB limit) is discarded and emits the
+        // localized `non_file_paste_discarded_too_large` warning notification.
+        let oversized = "x".repeat(9 * 1024 * 1024);
+        let discarded = host
+            .consume_dropped_content(DroppedPastePayload {
+                source: Some("Finder".into()),
+                text: Some(oversized),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(discarded.is_none());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut received_warning = false;
+        while std::time::Instant::now() < deadline {
+            if toasts
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.message_type == NotificationMessageType::Warning && !n.title.is_empty())
+            {
+                received_warning = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            received_warning,
+            "expected Warning toast when every dropped non-file item exceeds maxNonFilePasteSize"
+        );
 
         host.shutdown();
     }

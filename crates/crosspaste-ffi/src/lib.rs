@@ -2048,8 +2048,44 @@ impl AppHost {
         Ok(self.inner.plugins_directory()?)
     }
 
+    pub fn consume_dropped_content(
+        &self,
+        payload: DroppedPastePayload,
+    ) -> Result<Option<i64>, CrossPasteError> {
+        Ok(self.inner.consume_dropped_content(payload.into())?)
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct DroppedPastePayload {
+    pub source: Option<String>,
+    pub file_paths: Vec<String>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub rtf: Option<String>,
+    pub url: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+}
+
+impl From<DroppedPastePayload> for ui::DroppedPastePayload {
+    fn from(payload: DroppedPastePayload) -> Self {
+        Self {
+            source: payload.source,
+            file_paths: payload
+                .file_paths
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
+            text: payload.text,
+            html: payload.html,
+            rtf: payload.rtf,
+            url: payload.url,
+            image_bytes: payload.image_bytes,
+        }
     }
 }
 

@@ -51,6 +51,7 @@ pub struct PasteSyncService {
     recent: Arc<Mutex<RecentReceipts>>,
     sync_manager: OnceLock<Weak<SyncManager>>,
     paste_pull: OnceLock<Weak<PastePullService>>,
+    open_graph: OnceLock<Weak<crate::rendering::OpenGraphScheduler>>,
     config_manager: OnceLock<Arc<crate::config::ConfigManager>>,
     pasteboard: Option<Arc<crate::paste::macos_pasteboard_service::MacosPasteboardService>>,
     auto_sync_enabled: AtomicBool,
@@ -137,6 +138,7 @@ impl PasteSyncService {
                 recent: Arc::default(),
                 sync_manager: OnceLock::new(),
                 paste_pull: OnceLock::new(),
+                open_graph: OnceLock::new(),
                 config_manager: OnceLock::new(),
                 pasteboard: None,
                 auto_sync_enabled: AtomicBool::new(true),
@@ -165,6 +167,10 @@ impl PasteSyncService {
 
     pub fn attach_paste_pull(&self, pull: &Arc<PastePullService>) {
         let _ = self.paste_pull.set(Arc::downgrade(pull));
+    }
+
+    pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
+        let _ = self.open_graph.set(Arc::downgrade(open_graph));
     }
 
     pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
@@ -235,6 +241,9 @@ impl PasteSyncService {
     ) -> Result<(), Code> {
         let source = paste.app_instance_id.clone();
         let icon_source = paste.source.clone();
+        let has_url_item = paste
+            .appear_items()
+            .any(|item| matches!(item, crosspaste_core::paste::PasteItem::Url(_)));
         let seen: BTreeSet<_> = seen
             .map(str::trim)
             .filter(|id| !id.is_empty())
@@ -255,6 +264,7 @@ impl PasteSyncService {
         let locks = self.receive_locks.clone();
         let pasteboard = self.pasteboard.clone();
         let paste_pull = self.paste_pull.get().cloned();
+        let open_graph = self.open_graph.get().cloned();
         // A dropped HTTP or WebSocket request can leave a blocking SQLite write
         // running. Keep the lock, receipt bookkeeping and relay handoff together.
         tokio::spawn(async move {
@@ -281,6 +291,10 @@ impl PasteSyncService {
                 lock(&recent).insert(receipt);
             }
             if let Some(local_paste_id) = local_id {
+                if has_url_item && let Some(open_graph) = open_graph.and_then(|weak| weak.upgrade())
+                {
+                    open_graph.enqueue(local_paste_id);
+                }
                 if let Some(icon_source) = icon_source
                     && let Some(pull) = paste_pull.and_then(|weak| weak.upgrade())
                 {

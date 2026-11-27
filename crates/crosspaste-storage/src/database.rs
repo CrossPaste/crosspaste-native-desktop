@@ -62,6 +62,13 @@ impl Database {
     pub fn paste_change_revision(&self) -> u64 {
         *self.paste_changes.borrow()
     }
+
+    /// Manually advances the paste history revision counter (for example, after writing a
+    /// rendered OpenGraph preview image to disk without modifying SQLite rows).
+    pub fn notify_paste_changed(&self) {
+        self.paste_changes
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
 }
 
 fn install_paste_change_hooks(

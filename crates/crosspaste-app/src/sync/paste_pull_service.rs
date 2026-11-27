@@ -47,6 +47,7 @@ pub struct PastePullService {
     live_downloads: Mutex<Option<JoinSet<()>>>,
     /// Retry the ID route when a legacy peer changes version or endpoint.
     legacy_peers: Mutex<HashMap<String, (String, HostAndPort)>>,
+    open_graph: std::sync::OnceLock<std::sync::Weak<crate::rendering::OpenGraphScheduler>>,
 }
 
 impl PastePullService {
@@ -75,6 +76,7 @@ impl PastePullService {
             ws_sessions: None,
             live_downloads: Mutex::new(Some(JoinSet::new())),
             legacy_peers: Mutex::default(),
+            open_graph: std::sync::OnceLock::new(),
         }
     }
 
@@ -91,6 +93,10 @@ impl PastePullService {
     pub fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
         let _ = self.config_manager.set(manager.clone());
         self.file_pull.attach_config_manager(manager);
+    }
+
+    pub fn attach_open_graph(&self, open_graph: &Arc<crate::rendering::OpenGraphScheduler>) {
+        let _ = self.open_graph.set(Arc::downgrade(open_graph));
     }
 
     fn live_max_non_file_paste_bytes(&self) -> i64 {
@@ -353,6 +359,11 @@ impl PastePullService {
                 return;
             }
         };
+        if let Some(open_graph) = self.open_graph.get().and_then(std::sync::Weak::upgrade) {
+            for paste_id in received.url_paste_ids {
+                open_graph.enqueue(paste_id);
+            }
+        }
         for icon_source in received.icon_sources {
             self.icon_pull.schedule(
                 peer,
@@ -408,6 +419,8 @@ struct ReceivedBatch {
     downloads: Vec<(PasteData, bool)>,
     /// Source app names of stored non-file pastes whose icons should be pulled if missing.
     icon_sources: Vec<String>,
+    /// Local IDs of stored URL pastes whose OpenGraph previews should be fetched in the background.
+    url_paste_ids: Vec<i64>,
     /// The newest item when it is a stored non-file paste (candidate for clipboard writeback).
     clipboard_paste: Option<PasteData>,
 }
@@ -430,6 +443,7 @@ fn receive_batch(
     let first_time = now_epoch_millis() - len as i64 + 1;
     let mut downloads = Vec::new();
     let mut icon_sources = Vec::new();
+    let mut url_paste_ids = Vec::new();
     let mut clipboard_paste = None;
     for (index, mut paste) in pastes.into_iter().enumerate() {
         let is_newest = index + 1 == len;
@@ -453,6 +467,12 @@ fn receive_batch(
         }
         let local_id = dao.complete_pull_receipt(&paste, disposition == PasteDisposition::Store)?;
         if let Some(local_id) = local_id {
+            if paste
+                .appear_items()
+                .any(|item| matches!(item, crosspaste_core::paste::PasteItem::Url(_)))
+            {
+                url_paste_ids.push(local_id);
+            }
             if let Some(source) = &paste.source {
                 icon_sources.push(source.clone());
             }
@@ -465,6 +485,7 @@ fn receive_batch(
     Ok(ReceivedBatch {
         downloads,
         icon_sources,
+        url_paste_ids,
         clipboard_paste,
     })
 }

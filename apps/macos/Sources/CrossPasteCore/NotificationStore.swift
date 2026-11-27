@@ -1,6 +1,80 @@
+import AppKit
 import CrossPasteFFI
 import Foundation
 import SwiftUI
+import UserNotifications
+
+/// Plays native macOS system sounds matching Kotlin `DesktopSoundService.kt`:
+/// - `Basso` on error notifications
+/// - `Blow` on success notifications
+/// - `Glass` / `Pop` when enabling/disabling clipboard listening
+public enum CrossPasteSoundPlayer {
+    public static func play(for messageType: NotificationMessageType) {
+        switch messageType {
+        case .error:
+            NSSound(named: NSSound.Name("Basso"))?.play()
+        case .success:
+            NSSound(named: NSSound.Name("Blow"))?.play()
+        case .info, .warning:
+            break
+        }
+    }
+}
+
+/// Posts macOS Notification Center alerts when the app is running inside a bundled `.app`
+/// (matching Kotlin `DesktopNotificationManager.postMacosNotification`). Safely returns `false`
+/// under `swift test` or unbundled binaries so callers fall back to in-app toasts without crashing.
+public enum MacOSUserNotifier {
+    public static var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension.caseInsensitiveCompare("app") == .orderedSame
+            && Bundle.main.bundleIdentifier != nil
+    }
+
+    public static func post(
+        _ notification: UiNotification,
+        completion: @escaping @Sendable (Bool) -> Void
+    ) {
+        guard isBundledApp else {
+            completion(false)
+            return
+        }
+        let center = UNUserNotificationCenter.current()
+        let title = notification.title
+        let body = notification.message ?? ""
+        let identifier = "crosspaste-\(notification.id)-\(UUID().uuidString)"
+        center.getNotificationSettings { settings in
+            let deliver = {
+                let content = UNMutableNotificationContent()
+                content.title = title
+                if !body.isEmpty {
+                    content.body = body
+                }
+                let request = UNNotificationRequest(
+                    identifier: identifier,
+                    content: content,
+                    trigger: nil
+                )
+                center.add(request) { error in
+                    completion(error == nil)
+                }
+            }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert]) { granted, error in
+                    if granted && error == nil {
+                        deliver()
+                    } else {
+                        completion(false)
+                    }
+                }
+            default:
+                completion(false)
+            }
+        }
+    }
+}
 
 /// Thread-safe bridge from Rust's background `NotificationListener` callback onto `@MainActor`.
 final class NotificationListenerBridge: NotificationListener, @unchecked Sendable {
@@ -86,6 +160,18 @@ public final class NotificationStore: ObservableObject {
     @Published public private(set) var isClearingSavedNotifications: Bool = false
     @Published public private(set) var notificationCenterClearFailed: Bool = false
     @Published public var hasSavedNotifications: Bool = false
+
+    /// Whether sound effects are currently enabled (wired to `SettingsStore.snapshot.enableSoundEffect`).
+    public var isSoundEnabled: () -> Bool = { false }
+    /// Whether an in-app toast host (Main Window or Search Window) is currently visible on screen.
+    public var isInAppOverlayVisible: () -> Bool = { true }
+    /// Sound playback hook (overridable in unit tests).
+    public var soundPlayer: (NotificationMessageType) -> Void = CrossPasteSoundPlayer.play(for:)
+    /// Async OS notification delivery hook (overridable in unit tests). Invokes `completion(true)`
+    /// only after macOS accepts the notification request; `completion(false)` triggers in-app toast
+    /// fallback.
+    public var systemNotifier: (UiNotification, @escaping @Sendable (Bool) -> Void) -> Void =
+        MacOSUserNotifier.post
 
     private var host: AppHostProtocol?
     private var subscription: NotificationSubscriptionHandle?
@@ -252,6 +338,24 @@ public final class NotificationStore: ObservableObject {
     }
 
     public func enqueue(_ notification: UiNotification) {
+        if isSoundEnabled() {
+            soundPlayer(notification.messageType)
+        }
+        let needsSystemAlert =
+            notification.messageType == .error || notification.messageType == .warning
+        if needsSystemAlert && !isInAppOverlayVisible() {
+            systemNotifier(notification) { [weak self] delivered in
+                guard !delivered else { return }
+                Task { @MainActor [weak self] in
+                    self?.enqueueInAppToast(notification)
+                }
+            }
+            return
+        }
+        enqueueInAppToast(notification)
+    }
+
+    private func enqueueInAppToast(_ notification: UiNotification) {
         withAnimation(.easeInOut(duration: 0.2)) {
             activeToasts.insert(notification, at: 0)
             if activeToasts.count > 5 {

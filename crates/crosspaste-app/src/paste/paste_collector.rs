@@ -7,9 +7,11 @@
 
 use std::collections::HashSet;
 
+use crosspaste_core::paste::properties::SYNC_TO_DOWNLOAD;
 use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, PasteType, paste_state};
 use crosspaste_storage::paste::SqlPasteDao;
 use indexmap::IndexMap;
+use serde_json::Value;
 use tracing::error;
 
 use super::PasteSourceContext;
@@ -124,9 +126,18 @@ impl<'a> PasteCollector<'a> {
             self.mark_delete_paste_data(id);
             return None;
         }
+        let mut items = self.items();
+        if self.source_context.drag_and_drop {
+            for item in &mut items {
+                if let PasteItem::Files(files) | PasteItem::Images(files) = item {
+                    let extra = files.extra_info.get_or_insert_with(Default::default);
+                    extra.insert(SYNC_TO_DOWNLOAD.to_owned(), Value::Bool(true));
+                }
+            }
+        }
         match self.release_service.release_local_paste_data(
             id,
-            self.items(),
+            items,
             self.source_context.target_app_instance_ids.clone(),
         ) {
             Ok(released_id) => released_id,
@@ -252,6 +263,7 @@ mod tests {
                 source: Some("source".into()),
                 remote: false,
                 target_app_instance_ids: None,
+                drag_and_drop: false,
             },
         );
         collector.pre_collect_item(0, PLUGIN, text("test"));
@@ -308,5 +320,94 @@ mod tests {
         let row = fixture.dao.get_loaded_paste_data(id).unwrap().unwrap();
         assert_eq!(row.paste_appear_item, Some(text("test0")));
         assert_eq!(row.paste_collection.paste_items, vec![text("test1")]);
+    }
+
+    #[test]
+    fn drag_and_drop_sets_sync_to_download_on_files_and_images_only() {
+        let fixture = fixture();
+        let make_files = || {
+            PasteItem::Files(create::files(
+                vec!["files".into()],
+                None,
+                vec!["test-instance/2026-11-26/1/a.txt".into()],
+                IndexMap::new(),
+                None,
+            ))
+        };
+        let make_images = || {
+            PasteItem::Images(create::files(
+                vec!["images".into()],
+                None,
+                vec!["test-instance/2026-11-26/1/a.png".into()],
+                IndexMap::new(),
+                None,
+            ))
+        };
+
+        // 1. Drag-and-drop sets `syncToDownload = true` on Files & Images, leaving Text untouched.
+        let mut dropped = PasteCollector::new(
+            3,
+            "test-instance",
+            &fixture.dao,
+            &fixture.release,
+            PasteSourceContext {
+                source: Some("Finder".into()),
+                remote: false,
+                target_app_instance_ids: None,
+                drag_and_drop: true,
+            },
+        );
+        dropped.pre_collect_item(0, PLUGIN, make_files());
+        dropped.pre_collect_item(1, PLUGIN, make_images());
+        dropped.pre_collect_item(2, PLUGIN, text("note"));
+        let drop_id = dropped.create_pre_paste_data().unwrap().unwrap();
+        dropped.complete_collect(drop_id);
+
+        let drop_row = fixture.dao.get_loaded_paste_data(drop_id).unwrap().unwrap();
+        let PasteItem::Files(files) = drop_row.paste_appear_item.as_ref().unwrap() else {
+            panic!("expected Files appear item");
+        };
+        assert_eq!(
+            files
+                .extra_info
+                .as_ref()
+                .and_then(|m| m.get(SYNC_TO_DOWNLOAD)),
+            Some(&Value::Bool(true))
+        );
+        let PasteItem::Images(ref images) = drop_row.paste_collection.paste_items[0] else {
+            panic!("expected Images collection item");
+        };
+        assert_eq!(
+            images
+                .extra_info
+                .as_ref()
+                .and_then(|m| m.get(SYNC_TO_DOWNLOAD)),
+            Some(&Value::Bool(true))
+        );
+        let PasteItem::Text(ref txt) = drop_row.paste_collection.paste_items[1] else {
+            panic!("expected Text collection item");
+        };
+        assert!(txt.extra_info.is_none());
+
+        // 2. Ordinary clipboard capture does NOT set `syncToDownload`.
+        let mut normal = collector(&fixture, 1);
+        normal.pre_collect_item(0, PLUGIN, make_files());
+        let normal_id = normal.create_pre_paste_data().unwrap().unwrap();
+        normal.complete_collect(normal_id);
+        let normal_row = fixture
+            .dao
+            .get_loaded_paste_data(normal_id)
+            .unwrap()
+            .unwrap();
+        let PasteItem::Files(normal_files) = normal_row.paste_appear_item.as_ref().unwrap() else {
+            panic!("expected Files appear item");
+        };
+        assert!(
+            normal_files
+                .extra_info
+                .as_ref()
+                .and_then(|m| m.get(SYNC_TO_DOWNLOAD))
+                .is_none()
+        );
     }
 }
