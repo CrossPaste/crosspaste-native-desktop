@@ -821,3 +821,524 @@ fn cli_binary_discovers_isolated_instance_despite_custom_storage_path() {
     host.shutdown();
     other_host.shutdown();
 }
+
+#[test]
+fn token_cli_subcommand_handles_empty_json_and_wait_timeout() {
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+
+    // One-shot `token` without active pairing -> exit 1 with guidance on stderr, empty stdout.
+    let one_shot = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["token"])
+        .output()
+        .unwrap();
+    assert_eq!(one_shot.status.code(), Some(1));
+    assert!(one_shot.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&one_shot.stderr).contains("No pairing in progress"),
+        "stderr: {}",
+        String::from_utf8_lossy(&one_shot.stderr)
+    );
+
+    // `--json token` emits empty snapshot on stdout with exit code 1.
+    let json_empty = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "token"])
+        .output()
+        .unwrap();
+    assert_eq!(json_empty.status.code(), Some(1));
+    let parsed: CliPairTokenDto = serde_json::from_slice(&json_empty.stdout).unwrap();
+    assert!(parsed.requests.is_empty());
+
+    // `token --wait --timeout 1` waits, arms v3 acceptance window, and exits 1 with timeout wording.
+    let waited = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["token", "--wait", "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(waited.status.code(), Some(1));
+    assert!(waited.stdout.is_empty());
+    let wait_stderr = String::from_utf8_lossy(&waited.stderr);
+    assert!(wait_stderr.contains("Waiting for a pairing request"));
+    assert!(wait_stderr.contains("No pairing request arrived within 1s."));
+    assert!(
+        host.app()
+            .unwrap()
+            .pairing_protocol_v3_service
+            .acceptance_window()
+            .is_open(),
+        "token --wait must open the v3 acceptance window"
+    );
+
+    // `--timeout 0` is rejected with exit 2.
+    let invalid_timeout = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["token", "--timeout", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid_timeout.status.code(), Some(2));
+
+    host.shutdown();
+}
+
+#[test]
+fn token_wait_honors_user_timeout_beyond_default_5s_transport_timeout() {
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::{CliPairRequestDto, pair_credential};
+
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let (port, server_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/cli/status",
+                axum::routing::get(|| async {
+                    axum::Json(CliStatusDto {
+                        app_version: "3.0.0".into(),
+                        app_instance_id: "slow-token-server".into(),
+                        api_version: CLI_API_VERSION,
+                        port: 0,
+                        pasteboard_listening: false,
+                        device_count: 0,
+                        paste_count: 0,
+                    })
+                }),
+            )
+            .route(
+                "/cli/pair/token",
+                axum::routing::get(|| async {
+                    // Delay 6s (> 5s default HTTP transport timeout).
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    axum::Json(CliPairTokenDto {
+                        requests: vec![CliPairRequestDto {
+                            app_instance_id: "peer-slow".into(),
+                            device_name: Some("SlowPeer".into()),
+                            token: "654321".into(),
+                            credential_type: pair_credential::V3_PIN.into(),
+                            pin_expires_at: Some(9_999),
+                            token_generation: Some(1),
+                        }],
+                    })
+                }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+
+    let endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{port}"),
+        api_version: CLI_API_VERSION,
+        app_instance_id: "slow-token-server".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&endpoint).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Timeout 1s < 6s delay: must exit 1 and still print an empty JSON snapshot on stdout.
+    let timed_out = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "token", "--wait", "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(timed_out.status.code(), Some(1));
+    let empty_snap: CliPairTokenDto = serde_json::from_slice(&timed_out.stdout)
+        .expect("timed-out --json token --wait must still print an empty snapshot to stdout");
+    assert!(empty_snap.requests.is_empty());
+
+    // 2. Timeout 8s > 6s delay (> 5s default HTTP timeout): must wait and return the token.
+    let succeeded = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "token", "--wait", "--timeout", "8"])
+        .output()
+        .unwrap();
+    assert!(
+        succeeded.status.success(),
+        "expected success within 8s budget; stderr: {}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    let snap: CliPairTokenDto = serde_json::from_slice(&succeeded.stdout).unwrap();
+    assert_eq!(snap.requests.len(), 1);
+    assert_eq!(snap.requests[0].token, "654321");
+
+    server_task.abort();
+}
+
+#[test]
+fn pick_cli_rejects_non_interactive_streams_with_fzf_hint() {
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["pick"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("pick requires an interactive terminal"));
+    assert!(stderr.contains("fzf"));
+}
+
+#[cfg(unix)]
+mod unix_pty_e2e {
+    use super::*;
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::time::Instant;
+
+    use crosspaste_core::paste::FilesPasteItem;
+
+    struct PtyChild {
+        master: OwnedFd,
+        child: std::process::Child,
+        output: Vec<u8>,
+    }
+
+    impl PtyChild {
+        fn spawn(bin: &str, args: &[&str], envs: &[(&str, &str)], cols: u16, rows: u16) -> Self {
+            let mut master_fd: libc::c_int = -1;
+            let mut slave_fd: libc::c_int = -1;
+            #[cfg(target_os = "linux")]
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mut ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            let rc = unsafe {
+                libc::openpty(
+                    &mut master_fd,
+                    &mut slave_fd,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    #[cfg(target_os = "linux")]
+                    &raw const ws,
+                    #[cfg(not(target_os = "linux"))]
+                    &raw mut ws,
+                )
+            };
+            assert_eq!(rc, 0, "openpty failed");
+            let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+            let slave_in = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+            let slave_out = slave_in.try_clone().unwrap();
+            let slave_err = slave_in.try_clone().unwrap();
+
+            let mut cmd = Command::new(bin);
+            cmd.args(args)
+                .stdin(Stdio::from(slave_in))
+                .stdout(Stdio::from(slave_out))
+                .stderr(Stdio::from(slave_err))
+                .env_remove("TMUX")
+                .env_remove("KITTY_WINDOW_ID")
+                .env_remove("TERM_PROGRAM")
+                .env_remove("WT_SESSION")
+                .env("TERM", "xterm-256color");
+            for (k, v) in envs {
+                cmd.env(k, v);
+            }
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().expect("spawn pty child");
+            Self {
+                master,
+                child,
+                output: Vec::new(),
+            }
+        }
+
+        fn send(&self, bytes: &[u8]) {
+            let mut written = 0;
+            while written < bytes.len() {
+                let n = unsafe {
+                    libc::write(
+                        std::os::fd::AsRawFd::as_raw_fd(&self.master),
+                        bytes[written..].as_ptr().cast(),
+                        bytes.len() - written,
+                    )
+                };
+                assert!(n > 0, "pty write failed");
+                written += n as usize;
+            }
+        }
+
+        fn read_available(&mut self, timeout: Duration) {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&self.master);
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                let mut buf = [0u8; 4096];
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    self.output.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+
+        fn wait_for_output(&mut self, needle: &str, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if String::from_utf8_lossy(&self.output).contains(needle) {
+                    return true;
+                }
+                self.read_available(Duration::from_millis(25));
+            }
+            String::from_utf8_lossy(&self.output).contains(needle)
+        }
+
+        fn wait_exit(mut self, timeout: Duration) -> (Option<i32>, String) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                self.read_available(Duration::from_millis(20));
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    // Drain any trailing output written right before exit.
+                    for _ in 0..5 {
+                        self.read_available(Duration::from_millis(10));
+                    }
+                    return (
+                        status.code(),
+                        String::from_utf8_lossy(&self.output).into_owned(),
+                    );
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    panic!(
+                        "pty child timed out; output so far:\n{}",
+                        String::from_utf8_lossy(&self.output)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pick_cli_interactive_pty_supports_help_filters_fuzzy_copy_cancel_and_editor() {
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let dir = tempfile::tempdir().unwrap();
+        let mock_pb = Arc::new(MockPasteboard::new());
+        let mut host = start_isolated_host(dir.path(), LaunchMode::Gui, Some(mock_pb.clone()));
+        let endpoint = read_endpoint_file(&dir.path().join(CLI_ENDPOINT_FILE_NAME)).unwrap();
+        let client = CliClient::new(endpoint);
+
+        let hello_id = host
+            .block_on(async {
+                for text in ["docker compose up", "hello world"] {
+                    let body =
+                        serde_json::to_string(&CliCopyRequest { text: text.into() }).unwrap();
+                    let _: CliCopyResponse =
+                        client.post_json("/cli/copy", &body, None).await.unwrap();
+                }
+                let list: CliPasteListDto = client
+                    .get_json("/cli/history?limit=10", None)
+                    .await
+                    .unwrap();
+                list.items
+                    .iter()
+                    .find(|i| i.preview == "hello world")
+                    .unwrap()
+                    .id
+            })
+            .unwrap();
+
+        let user_dir = dir.path().to_string_lossy().into_owned();
+
+        // 1. Open pick -> ? help -> Esc closes help -> Ctrl-T type bar -> Esc closes bar -> Esc cancels (130)
+        let mut pty = PtyChild::spawn(
+            bin,
+            &["pick"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            80,
+            32,
+        );
+        assert!(pty.wait_for_output("docker compose up", Duration::from_secs(5)));
+        pty.send(b"?");
+        assert!(pty.wait_for_output("ctrl-e", Duration::from_secs(3)));
+        pty.send(b"\x1b");
+        std::thread::sleep(Duration::from_millis(80));
+        pty.send(b"\x14"); // Ctrl-T
+        assert!(pty.wait_for_output("type ▸", Duration::from_secs(3)));
+        pty.send(b"\x1b");
+        std::thread::sleep(Duration::from_millis(80));
+        pty.send(b"\x1b"); // Cancel
+        let (code, output) = pty.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(130));
+        assert!(output.contains("\x1b[?1049h"));
+        assert!(output.contains("\x1b[?1049l"));
+
+        // 2. Fuzzy filter "dock" + Enter copies matching paste (and 24-row terminal opens preview by default)
+        let mut pty2 = PtyChild::spawn(
+            bin,
+            &["pick"],
+            &[("CROSSPASTE_USER_DATA_DIR", &user_dir), ("NO_COLOR", "1")],
+            80,
+            24,
+        );
+        assert!(pty2.wait_for_output("docker compose up", Duration::from_secs(5)));
+        assert!(pty2.wait_for_output("─ preview ", Duration::from_secs(3)));
+        pty2.send(b"dock");
+        std::thread::sleep(Duration::from_millis(120));
+        pty2.send(b"\r");
+        let (code, output) = pty2.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0));
+        assert!(output.contains("Copied #"), "output: {output}");
+
+        // 3. Ctrl-E editor round-trip edits in place and returns to pick
+        let editor_script = dir.path().join("fake-editor.sh");
+        {
+            let mut f = std::fs::File::create(&editor_script).unwrap();
+            writeln!(f, "#!/bin/sh\nprintf ' edited' >> \"$1\"").unwrap();
+        }
+        std::fs::set_permissions(&editor_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let editor_str = editor_script.to_string_lossy().into_owned();
+
+        let mut pty3 = PtyChild::spawn(
+            bin,
+            &["pick", "hello"],
+            &[
+                ("CROSSPASTE_USER_DATA_DIR", &user_dir),
+                ("NO_COLOR", "1"),
+                ("EDITOR", &editor_str),
+                ("VISUAL", ""),
+            ],
+            80,
+            24,
+        );
+        assert!(pty3.wait_for_output("hello world", Duration::from_secs(5)));
+        pty3.send(b"\x05"); // Ctrl-E
+        assert!(pty3.wait_for_output("hello world edited", Duration::from_secs(5)));
+        pty3.send(b"\x03"); // Ctrl-C exits 130
+        let (code, _) = pty3.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(130));
+
+        let edited_detail: CliPasteDetailDto = host
+            .block_on(async {
+                client
+                    .get_json(&format!("/cli/paste/{hello_id}?includeRaw=true"), None)
+                    .await
+                    .unwrap()
+            })
+            .unwrap();
+        assert_eq!(
+            edited_detail.raw_content.as_deref(),
+            Some("hello world edited")
+        );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn paste_cli_renders_inline_images_for_iterm_and_kitty_in_pty() {
+        let bin = env!("CARGO_BIN_EXE_crosspaste");
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
+
+        // Write a valid 1x1 PNG file and seed an Images paste pointing to it.
+        let img_dir = dir.path().join("img-fixture");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99,
+            0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(img_dir.join("shot.png"), png_bytes).unwrap();
+
+        let item = PasteItem::Images(FilesPasteItem {
+            identifiers: vec!["public.png".into()],
+            count: 1,
+            hash: "img-e2e-hash".into(),
+            size: png_bytes.len() as i64,
+            base_path: Some(img_dir.to_string_lossy().into_owned()),
+            file_info_tree_map: Default::default(),
+            relative_path_list: vec!["shot.png".into()],
+            extra_info: None,
+        });
+        let dao = host.app().unwrap().paste_dao().clone();
+        dao.create_paste_data(
+            &PasteData {
+                app_instance_id: "cli-e2e-instance".into(),
+                paste_type: PasteType::IMAGE.code,
+                paste_appear_item: Some(item),
+                paste_collection: PasteCollection::default(),
+                hash: "img-e2e-hash".into(),
+                size: png_bytes.len() as i64,
+                paste_state: paste_state::LOADED,
+                ..PasteData::default()
+            },
+            Some(paste_state::LOADED),
+        )
+        .unwrap();
+
+        let user_dir = dir.path().to_string_lossy().into_owned();
+
+        // iTerm2 inline image
+        let pty_iterm = PtyChild::spawn(
+            bin,
+            &["paste"],
+            &[
+                ("CROSSPASTE_USER_DATA_DIR", &user_dir),
+                ("TERM_PROGRAM", "iTerm.app"),
+            ],
+            80,
+            24,
+        );
+        let (code, iterm_out) = pty_iterm.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0));
+        assert!(
+            iterm_out.contains("\x1b]1337;File=inline=1;"),
+            "iterm output: {iterm_out:?}"
+        );
+
+        // Kitty inline image
+        let pty_kitty = PtyChild::spawn(
+            bin,
+            &["paste"],
+            &[
+                ("CROSSPASTE_USER_DATA_DIR", &user_dir),
+                ("TERM", "xterm-kitty"),
+            ],
+            80,
+            24,
+        );
+        let (code, kitty_out) = pty_kitty.wait_exit(Duration::from_secs(5));
+        assert_eq!(code, Some(0));
+        assert!(
+            kitty_out.contains("\x1b_Ga=T,f=100,m=0;"),
+            "kitty output: {kitty_out:?}"
+        );
+
+        host.shutdown();
+    }
+}

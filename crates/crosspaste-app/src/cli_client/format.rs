@@ -45,23 +45,49 @@ pub fn collapse_preview_whitespace(text: &str) -> String {
     out
 }
 
-/// Truncates `text` to fit within `max_cells` terminal columns using Unicode display width.
+/// Approximate terminal cell width of a single Unicode scalar value (matches Kotlin
+/// `approxCellWidth`: VS16 counts 1 so emoji-widened glyphs never overflow a row).
+pub fn char_cell_width(ch: char) -> usize {
+    match ch as u32 {
+        0xFE0F => 1,
+        _ => ch.width().unwrap_or(0),
+    }
+}
+
+/// Total display cell width of `text`.
+pub fn display_cells(text: &str) -> usize {
+    text.chars().map(char_cell_width).sum()
+}
+
+fn is_cluster_continuation(ch: char) -> bool {
+    ch == '\u{FE0F}' || char_cell_width(ch) == 0
+}
+
+/// Truncates `text` to fit within `max_cells` terminal columns using Unicode display width,
+/// keeping combining marks, joiners, and variation selectors attached to their base character.
 pub fn truncate_to_cell_width(text: &str, max_cells: usize) -> String {
     if max_cells == 0 {
         return String::new();
     }
+    let chars: Vec<char> = text.chars().collect();
     let mut cells = 0usize;
+    let mut i = 0usize;
     let mut out = String::new();
-    for ch in text.chars() {
-        let w = match ch as u32 {
-            0xFE0F => 1, // VS16 emoji presentation may widen its base char
-            _ => ch.width().unwrap_or(0),
-        };
-        if cells + w > max_cells {
+    while i < chars.len() {
+        let mut j = i + 1;
+        let mut cluster_cells = char_cell_width(chars[i]);
+        while j < chars.len() && is_cluster_continuation(chars[j]) {
+            cluster_cells += char_cell_width(chars[j]);
+            j += 1;
+        }
+        if cells + cluster_cells > max_cells {
             break;
         }
-        cells += w;
-        out.push(ch);
+        cells += cluster_cells;
+        for &c in &chars[i..j] {
+            out.push(c);
+        }
+        i = j;
     }
     out
 }
@@ -101,11 +127,11 @@ pub fn format_size(bytes: i64) -> String {
 }
 
 pub fn row_width_budget() -> usize {
-    if io::stdout().is_terminal()
-        && let Some(cols) = detect_terminal_columns()
-        && cols > 0
-    {
-        return cols;
+    if io::stdout().is_terminal() {
+        let cols = super::terminal::terminal_size().width;
+        if cols > 0 {
+            return cols;
+        }
     }
     if let Ok(raw) = env::var("COLUMNS")
         && let Ok(cols) = raw.trim().parse::<usize>()
@@ -114,27 +140,6 @@ pub fn row_width_budget() -> usize {
         return cols;
     }
     80
-}
-
-#[cfg(unix)]
-fn detect_terminal_columns() -> Option<usize> {
-    let mut ws = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col > 0 {
-        Some(usize::from(ws.ws_col))
-    } else {
-        None
-    }
-}
-
-#[cfg(not(unix))]
-fn detect_terminal_columns() -> Option<usize> {
-    None
 }
 
 pub fn print_paste_rows(items: &[CliPasteSummaryDto], show_remote: bool, show_size: bool) {
