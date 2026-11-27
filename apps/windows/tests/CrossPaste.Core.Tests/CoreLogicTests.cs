@@ -119,6 +119,9 @@ internal sealed class FakeHost : ICrossPasteHost
     public List<UiNotification> SentNotifications { get; } = new();
     public Func<HistoryQuery, HistorySnapshot>? OnQueryPage { get; set; }
     public Func<long, PasteWriteMode, PasteWriteOutcome>? OnPasteSelected { get; set; }
+    public Func<long, PasteEditSession>? OnLoadPasteForEdit { get; set; }
+    public Func<long, string, string, PasteEditOutcome>? OnUpdatePasteTextContent { get; set; }
+    public Func<long, RichTextDocument, string, PasteEditOutcome>? OnUpdatePasteRichTextContent { get; set; }
 
     public string AppInstanceId() => InstanceId;
     public string AppVersion() => Version;
@@ -168,6 +171,39 @@ internal sealed class FakeHost : ICrossPasteHost
         Favorite: false,
         IsRemote: false,
         TagIds: Array.Empty<long>());
+
+    public PasteEditSession LoadPasteForEdit(long pasteId)
+    {
+        if (OnLoadPasteForEdit is not null)
+        {
+            return OnLoadPasteForEdit(pasteId);
+        }
+        return new PasteEditSession(
+            PasteId: pasteId,
+            Kind: PasteKind.Text,
+            OriginalContentHash: $"hash-{pasteId}",
+            Text: $"Full text {pasteId}",
+            RichDocument: null,
+            HtmlBackgroundArgb: null);
+    }
+
+    public PasteEditOutcome UpdatePasteTextContent(long pasteId, string text, string originalContentHash)
+    {
+        if (OnUpdatePasteTextContent is not null)
+        {
+            return OnUpdatePasteTextContent(pasteId, text, originalContentHash);
+        }
+        return new PasteEditOutcome.Updated();
+    }
+
+    public PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash)
+    {
+        if (OnUpdatePasteRichTextContent is not null)
+        {
+            return OnUpdatePasteRichTextContent(pasteId, document, originalContentHash);
+        }
+        return new PasteEditOutcome.Updated();
+    }
 
     public void UpdatePasteTitle(long pasteId, string title) { }
     public void DeletePaste(long pasteId) => DeletedPasteIds.Add(pasteId);

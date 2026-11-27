@@ -17,6 +17,9 @@ public interface ICrossPasteHost : IDisposable
     ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener);
     RelativeTime[] FormatRelativeTimes(long[] timestampsMs);
     PasteDetailViewModel GetPasteDetail(long pasteId);
+    PasteEditSession LoadPasteForEdit(long pasteId);
+    PasteEditOutcome UpdatePasteTextContent(long pasteId, string text, string originalContentHash);
+    PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash);
     void UpdatePasteTitle(long pasteId, string title);
     void DeletePaste(long pasteId);
 
@@ -140,6 +143,11 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public RelativeTime[] FormatRelativeTimes(long[] timestampsMs) => _inner.FormatRelativeTimes(timestampsMs);
     public PasteDetailViewModel GetPasteDetail(long pasteId) => _inner.GetPasteDetail(pasteId);
+    public PasteEditSession LoadPasteForEdit(long pasteId) => _inner.LoadPasteForEdit(pasteId);
+    public PasteEditOutcome UpdatePasteTextContent(long pasteId, string text, string originalContentHash)
+        => _inner.UpdatePasteTextContent(pasteId, text, originalContentHash);
+    public PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash)
+        => _inner.UpdatePasteRichTextContent(pasteId, document, originalContentHash);
     public void UpdatePasteTitle(long pasteId, string title) => _inner.UpdatePasteTitle(pasteId, title);
     public void DeletePaste(long pasteId) => _inner.DeletePaste(pasteId);
 

@@ -147,6 +147,24 @@ public sealed class FfiSmokeTests
                 var cliStatus = CrosspasteFfiMethods.InspectCliTool(probeShells: false);
                 Assert.Equal("crosspaste-cli", cliStatus.CommandName);
 
+                // Verify live RichTextDocument conversion and Bubble Editor FFI contracts.
+                var richHtml = "<p><span style=\"color: #1A73E8;\"><b>免费核心功能</b></span>：🎉👨‍👩‍👧‍👦 <i><u>日本語</u></i></p><p><br></p><p>Use &lt;b&gt;literal&lt;/b&gt;</p>";
+                var parsedDoc = CrosspasteFfiMethods.ParseHtmlToRichText(richHtml);
+                var normalizedDoc = CrosspasteFfiMethods.NormalizeRichTextDocument(parsedDoc);
+                Assert.True(RichTextDocumentComparer.Instance.Equals(parsedDoc, normalizedDoc));
+                Assert.Equal(
+                    "免费核心功能：🎉👨‍👩‍👧‍👦 日本語\n\nUse <b>literal</b>",
+                    CrosspasteFfiMethods.RichTextToPlainText(normalizedDoc));
+                var flattened = RichTextDocumentHelpers.FlattenForRichEdit(normalizedDoc);
+                var rebuilt = RichTextDocumentHelpers.BuildFromStyledSegments(
+                    ReconstructSegmentsWithTrailingEop(flattened),
+                    stripTrailingRichEditEop: true);
+                Assert.True(RichTextDocumentComparer.Instance.Equals(normalizedDoc, rebuilt));
+                Assert.Equal(
+                    CrosspasteFfiMethods.RichTextToHtml(normalizedDoc),
+                    CrosspasteFfiMethods.RichTextToHtml(rebuilt));
+                Assert.Throws<CrossPasteException.PasteNotFound>(() => host.LoadPasteForEdit(999_999));
+
                 var page = host.QueryHistoryPage(new HistoryQuery(
                     Generation: 1,
                     SearchText: string.Empty,
@@ -220,5 +238,32 @@ public sealed class FfiSmokeTests
                 // Best-effort cleanup of isolated temp home.
             }
         }
+    }
+
+    private static List<StyledTextSegment> ReconstructSegmentsWithTrailingEop(FlattenedRichTextDocument flattened)
+    {
+        var segments = new List<StyledTextSegment>();
+        var cursor = 0;
+        foreach (var span in flattened.Spans)
+        {
+            if (span.Start > cursor)
+            {
+                segments.Add(new StyledTextSegment(
+                    flattened.TextWithCr.Substring(cursor, span.Start - cursor),
+                    RichTextDocumentHelpers.PlainStyle));
+            }
+            segments.Add(new StyledTextSegment(
+                flattened.TextWithCr.Substring(span.Start, span.Length),
+                span.Style));
+            cursor = span.Start + span.Length;
+        }
+        if (cursor < flattened.TextWithCr.Length)
+        {
+            segments.Add(new StyledTextSegment(
+                flattened.TextWithCr.Substring(cursor),
+                RichTextDocumentHelpers.PlainStyle));
+        }
+        segments.Add(new StyledTextSegment("\r", RichTextDocumentHelpers.PlainStyle));
+        return segments;
     }
 }

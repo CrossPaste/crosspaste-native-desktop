@@ -1,0 +1,318 @@
+using CrossPaste.FFI;
+
+namespace CrossPaste.Core;
+
+/// <summary>
+/// Computed physical-pixel screen placement and tail alignment fraction for the Bubble Editor
+/// (<c>CrossPaste Editor</c>).
+/// </summary>
+public readonly record struct BubblePlacement(
+    PixelRect WindowRect,
+    double TailCenterFraction);
+
+/// <summary>
+/// Exact 1:1 geometry, placement, and timing constants ported from Kotlin <c>DesktopAppSize.kt</c>
+/// and <c>BubbleWindow.kt</c> (<c>480 × 360</c> body, <c>12 epx</c> corner radius,
+/// <c>24 × 12</c> bottom tail).
+/// </summary>
+public static class BubbleWindowMetrics
+{
+    public const string WindowTitle = "CrossPaste Editor";
+
+    public const double BodyWidth = 480.0;
+    public const double BodyHeight = 360.0;
+    public const double CornerRadius = 12.0;
+    public const double TailWidth = 24.0;
+    public const double TailHeight = 12.0;
+    public const double WindowWidth = BodyWidth;
+    public const double WindowHeight = BodyHeight + TailHeight;
+
+    /// <summary>Gap between the tip of the bubble tail and the top edge of the paste card strip (<c>4 dp</c>).</summary>
+    public const double GapAboveCards = 4.0;
+
+    /// <summary>Inner margin inside the bubble body (<c>8 dp</c> in <c>BubbleWindow.kt</c>).</summary>
+    public const double BodyContentPadding = 8.0;
+
+    /// <summary>Editor container horizontal and top margins (<c>small2X = 12 dp</c>).</summary>
+    public const double EditorHorizontalPadding = 12.0;
+    public const double EditorTopPadding = 12.0;
+
+    /// <summary>Bottom clearance inside the editor for the floating toolbar (<c>85 dp</c> in Kotlin).</summary>
+    public const double EditorBottomPadding = 85.0;
+
+    /// <summary>Rounded corner radius of the editor container (<c>mediumRoundedCornerShape = 16 dp</c>).</summary>
+    public const double EditorCornerRadius = 16.0;
+
+    /// <summary>Duration of one attention flash half-cycle (<c>ATTENTION_FLASH_MS = 90</c> in <c>BubbleWindow.kt</c>).</summary>
+    public const int AttentionFlashMs = 90;
+
+    /// <summary>Number of attention flash pulse cycles.</summary>
+    public const int AttentionFlashCycles = 2;
+
+    /// <summary>Visible attention flash stroke width (<c>tiny4X = 2 dp</c>; drawn at 2× width under clip).</summary>
+    public const double AttentionFlashStrokeWidth = 2.0;
+
+    /// <summary>Startup focus-loss grace period in milliseconds so initial activation never self-dismisses.</summary>
+    public const int FocusLossGracePeriodMs = 350;
+
+    /// <summary>Rich-text typing debounce before pushing an undo snapshot (<c>300 ms</c> in Kotlin).</summary>
+    public const int RichTextHistoryDebounceMs = 300;
+
+    /// <summary>Minimum and maximum clamped horizontal fraction for the bottom tail tip.</summary>
+    public const double MinTailFraction = 0.1;
+    public const double MaxTailFraction = 0.9;
+
+    /// <summary>
+    /// Exact port of Kotlin <c>bubblePositionX</c> (<c>BubbleWindow.kt</c> &amp;
+    /// <c>BubbleWindowPlacementTest.kt</c>).
+    /// </summary>
+    public static double BubblePositionX(
+        double searchX,
+        double searchWidth,
+        double bubbleWidth = BodyWidth,
+        double? itemCenterX = null)
+    {
+        var idealX = searchX + (itemCenterX ?? (searchWidth / 2.0)) - bubbleWidth / 2.0;
+        // An oversized bubble is left-aligned instead of producing an empty clamp range.
+        var maxX = Math.Max(searchX, searchX + searchWidth - bubbleWidth);
+        return Math.Clamp(idealX, searchX, maxX);
+    }
+
+    /// <summary>
+    /// Computes horizontal fraction (<c>0.1..0.9</c>) of the tail tip within the bubble width so
+    /// the tail stays pointed at the edited card even when the bubble clamps to a screen edge.
+    /// </summary>
+    public static double TailCenterFraction(
+        double searchX,
+        double bubbleX,
+        double bubbleWidth = BodyWidth,
+        double? itemCenterX = null)
+    {
+        if (itemCenterX is not double centerX || bubbleWidth <= 0)
+        {
+            return 0.5;
+        }
+
+        var itemScreenX = searchX + centerX;
+        var fraction = (itemScreenX - bubbleX) / bubbleWidth;
+        return Math.Clamp(fraction, MinTailFraction, MaxTailFraction);
+    }
+
+    /// <summary>
+    /// Computes the horizontal center X of the triangular tail inside a bubble of <paramref name="width"/>,
+    /// clamped away from the rounded corners (1:1 with Kotlin <c>BubbleShape.createOutline</c>).
+    /// </summary>
+    public static double ComputeTailCenterX(
+        double width,
+        double cornerRadius,
+        double tailWidth,
+        double tailCenterFraction)
+    {
+        var halfTail = tailWidth / 2.0;
+        var minCx = cornerRadius + halfTail;
+        var maxCx = Math.Max(minCx, width - cornerRadius - halfTail);
+        return Math.Clamp(width * tailCenterFraction, minCx, maxCx);
+    }
+
+    /// <summary>
+    /// Computes the Win32 physical-pixel rectangle (top-left origin, Y pointing down) and tail
+    /// alignment fraction for the Bubble Editor anchored above <paramref name="searchWindowPixelRect"/>.
+    ///
+    /// Matches Kotlin <c>BubbleWindow.kt</c>:
+    /// <c>bubbleY = searchPos.y - windowSize.height - gap + sideSearchTopBarHeight</c>,
+    /// placing the tail tip <c>4 epx</c> above the top edge of the paste card strip.
+    /// </summary>
+    public static BubblePlacement ComputePlacement(
+        PixelRect searchWindowPixelRect,
+        double dpiScale,
+        double? itemCenterXDip,
+        PixelRect? workAreaPixelRect = null)
+    {
+        var scale = dpiScale > 0 ? dpiScale : 1.0;
+        var bubbleWidthPx = Math.Max(1, (int)Math.Round(WindowWidth * scale));
+        var bubbleHeightPx = Math.Max(1, (int)Math.Round(WindowHeight * scale));
+        var topBarHeightPx = (int)Math.Round(SearchWindowMetrics.TopBarHeight * scale);
+        var gapPx = (int)Math.Round(GapAboveCards * scale);
+
+        double? itemCenterXPx = itemCenterXDip is double centerDip ? centerDip * scale : null;
+        var xDouble = BubblePositionX(
+            searchX: searchWindowPixelRect.X,
+            searchWidth: searchWindowPixelRect.Width,
+            bubbleWidth: bubbleWidthPx,
+            itemCenterX: itemCenterXPx);
+        var x = (int)Math.Round(xDouble);
+
+        var tailFraction = TailCenterFraction(
+            searchX: searchWindowPixelRect.X,
+            bubbleX: x,
+            bubbleWidth: bubbleWidthPx,
+            itemCenterX: itemCenterXPx);
+
+        var idealY = searchWindowPixelRect.Y - bubbleHeightPx - gapPx + topBarHeightPx;
+        int y;
+        if (workAreaPixelRect is PixelRect work && work.Height >= bubbleHeightPx)
+        {
+            var maxY = work.Y + work.Height - bubbleHeightPx;
+            y = Math.Clamp(idealY, work.Y, maxY);
+        }
+        else
+        {
+            y = idealY;
+        }
+
+        return new BubblePlacement(
+            WindowRect: new PixelRect(x, y, bubbleWidthPx, bubbleHeightPx),
+            TailCenterFraction: tailFraction);
+    }
+}
+
+/// <summary>
+/// Bounded 50-entry undo/redo history ported 1:1 from Kotlin <c>TextEditHistory.kt</c>.
+/// Accepts an explicit <see cref="IEqualityComparer{T}"/> so value-based comparers such as
+/// <see cref="RichTextDocumentComparer"/> avoid reference-equality bugs on C# record arrays.
+/// </summary>
+public sealed class EditHistoryStack<T>
+{
+    public const int DefaultMaxSize = 50;
+
+    private readonly List<T> _entries;
+    private readonly IEqualityComparer<T> _comparer;
+    private int _index;
+
+    public EditHistoryStack(
+        T initial,
+        int maxSize = DefaultMaxSize,
+        IEqualityComparer<T>? comparer = null)
+    {
+        MaxSize = Math.Max(1, maxSize);
+        _comparer = comparer ?? EqualityComparer<T>.Default;
+        _entries = new List<T> { initial };
+        _index = 0;
+    }
+
+    public int MaxSize { get; }
+    public T Current => _entries[_index];
+    public bool CanUndo => _index > 0;
+    public bool CanRedo => _index < _entries.Count - 1;
+    public int Count => _entries.Count;
+
+    public bool Push(T next)
+    {
+        if (_comparer.Equals(next, Current))
+        {
+            return false;
+        }
+
+        if (_index < _entries.Count - 1)
+        {
+            _entries.RemoveRange(_index + 1, _entries.Count - (_index + 1));
+        }
+
+        _entries.Add(next);
+        if (_entries.Count > MaxSize)
+        {
+            _entries.RemoveRange(0, _entries.Count - MaxSize);
+        }
+
+        _index = _entries.Count - 1;
+        return true;
+    }
+
+    public bool TryUndo(out T previous)
+    {
+        if (!CanUndo)
+        {
+            previous = Current;
+            return false;
+        }
+
+        _index--;
+        previous = Current;
+        return true;
+    }
+
+    public bool TryRedo(out T next)
+    {
+        if (!CanRedo)
+        {
+            next = Current;
+            return false;
+        }
+
+        _index++;
+        next = Current;
+        return true;
+    }
+
+    public void ClearRedo()
+    {
+        if (_index < _entries.Count - 1)
+        {
+            _entries.RemoveRange(_index + 1, _entries.Count - (_index + 1));
+        }
+    }
+
+    public void Reset(T state)
+    {
+        _entries.Clear();
+        _entries.Add(state);
+        _index = 0;
+    }
+}
+
+/// <summary>
+/// Contrast helper matching Kotlin <c>PasteHtmlEditContentView.kt</c>
+/// (<c>ColorAccessibility.isDarkColor</c>).
+/// </summary>
+public static class BubbleColorAccessibility
+{
+    public static bool IsDarkColor(uint argb)
+    {
+        var r = ((argb >> 16) & 0xFF) / 255.0;
+        var g = ((argb >> 8) & 0xFF) / 255.0;
+        var b = (argb & 0xFF) / 255.0;
+        var luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+        return luminance < 0.5;
+    }
+
+    /// <summary>
+    /// Resolves the HTML editor's effective background and default ink color.
+    /// When the paste has no explicit opaque HTML background, falls back to
+    /// <see cref="UiPalette.SectionCardBackground"/> so the editor container contrasts cleanly
+    /// with the bubble window shell (<see cref="UiPalette.ContentBackground"/>).
+    /// </summary>
+    public static (uint BackgroundArgb, uint DefaultTextArgb) ResolveHtmlEditorColors(
+        int? htmlBackgroundArgb,
+        ThemePalette palette)
+    {
+        uint finalBg;
+        if (htmlBackgroundArgb is int raw && ((unchecked((uint)raw) >> 24) & 0xFF) > 0)
+        {
+            finalBg = unchecked((uint)raw);
+        }
+        else
+        {
+            finalBg = palette.Ui.SectionCardBackground;
+        }
+
+        var isBgDark = IsDarkColor(finalBg);
+        var finalText = isBgDark == palette.IsDark
+            ? palette.Scheme.OnBackground
+            : palette.Scheme.Background;
+        return (finalBg, finalText);
+    }
+
+    /// <summary>
+    /// Normalizes Windows CR/CRLF line endings produced by WinUI <c>TextBox</c> into canonical LF
+    /// so plain-text change detection and saved clipboard content stay consistent across platforms.
+    /// </summary>
+    public static string NormalizeLineEndingsToLf(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
+    }
+}
