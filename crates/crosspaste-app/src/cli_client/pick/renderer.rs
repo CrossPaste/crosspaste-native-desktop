@@ -366,14 +366,9 @@ fn list_block(
         } else {
             "No matches — esc clears the query."
         };
+        let line = style.dim(&truncate_to_cell_width(&format!("  {message}"), width));
         return (0..list_height)
-            .map(|i| {
-                if i == 0 {
-                    style.dim(&format!("  {message}"))
-                } else {
-                    String::new()
-                }
-            })
+            .map(|i| if i == 0 { line.clone() } else { String::new() })
             .collect();
     }
     let first = scroll_offset(data.selected, data.rows.len(), list_height);
@@ -550,7 +545,7 @@ pub fn highlight_matches(text: &str, positions: &HashSet<usize>, style: StylePal
     out
 }
 
-/// Parses a `#?RRGGBB` color token and returns a swatch (`██    `).
+/// Parses a `#?RRGGBB` or `#?RRGGBBAA` color token and returns an RGB swatch (`██    `).
 pub fn color_swatch(preview_text: &str, style: StylePalette) -> Option<String> {
     let hex = find_hex_rgb(preview_text)?;
     let value = u32::from_str_radix(hex, 16).ok()?;
@@ -564,15 +559,17 @@ fn find_hex_rgb(text: &str) -> Option<&str> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        let start = if bytes[i] == b'#' { i + 1 } else { i };
-        if start + 6 <= bytes.len()
-            && bytes[start..start + 6]
-                .iter()
-                .all(|b| b.is_ascii_hexdigit())
-        {
-            let before_ok = i == 0 || bytes[i] == b'#' || !bytes[i - 1].is_ascii_alphanumeric();
-            let after_ok = start + 6 == bytes.len() || !bytes[start + 6].is_ascii_alphanumeric();
-            if before_ok && after_ok {
+        let has_hash = bytes[i] == b'#';
+        let start = if has_hash { i + 1 } else { i };
+        let before_ok = i == 0 || has_hash || !bytes[i - 1].is_ascii_alphanumeric();
+        if before_ok && start + 6 <= bytes.len() {
+            let mut hex_len = 0usize;
+            while start + hex_len < bytes.len() && bytes[start + hex_len].is_ascii_hexdigit() {
+                hex_len += 1;
+            }
+            let end = start + hex_len;
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if (hex_len == 6 || hex_len == 8) && after_ok {
                 return std::str::from_utf8(&bytes[start..start + 6]).ok();
             }
         }
@@ -653,16 +650,29 @@ fn help_block(list_height: usize, width: usize, style: StylePalette) -> Vec<Stri
         ),
         ("?", "toggle this help (when the query is empty)"),
     ];
-    let desc_budget = width.saturating_sub(24).max(1);
+    let key_col = if width >= 26 {
+        20
+    } else {
+        width.saturating_sub(4).min(12)
+    };
     let mut lines = Vec::with_capacity(ENTRIES.len() + 2);
     lines.push(String::new());
-    lines.push(style.accent_bold("  Keys"));
+    lines.push(style.accent_bold(&truncate_to_cell_width("  Keys", width)));
     for &(key, desc) in ENTRIES {
-        let padded_key = format!("{key:<20}");
-        let trimmed_desc = truncate_to_cell_width(desc, desc_budget);
+        let prefix = truncate_to_cell_width("  ", width);
+        let mut remaining = width.saturating_sub(display_cells(&prefix));
+        let key_text = truncate_to_cell_width(&format!("{key:<key_col$}"), remaining);
+        remaining = remaining.saturating_sub(display_cells(&key_text));
+        let sep = if remaining > 0 && !key_text.ends_with(' ') {
+            remaining = remaining.saturating_sub(1);
+            " "
+        } else {
+            ""
+        };
+        let trimmed_desc = truncate_to_cell_width(desc, remaining);
         lines.push(format!(
-            "  {}{}",
-            style.highlight(&padded_key),
+            "{prefix}{}{sep}{}",
+            style.highlight(&key_text),
             style.dim(&trimmed_desc)
         ));
     }
@@ -922,5 +932,118 @@ mod tests {
             .lines
             .join("\n");
         assert!(styled.contains('\x1b'));
+    }
+
+    #[test]
+    fn color_swatch_accepts_6_digit_rgb_and_8_digit_server_rrggbbaa() {
+        let tc = StylePalette::new(AnsiLevel::Truecolor);
+        let swatch6 = color_swatch("#1E80FF", tc).expect("6-digit #RRGGBB");
+        assert!(swatch6.contains("\x1b[38;2;30;128;255m██\x1b[0m"));
+
+        // Server `reader::to_hex_string` outputs uppercase `#RRGGBBAA`.
+        let swatch8 = color_swatch("#FF800080", tc).expect("8-digit #RRGGBBAA");
+        assert!(swatch8.contains("\x1b[38;2;255;128;0m██\x1b[0m"));
+
+        assert_eq!(color_swatch("#1234567", tc), None);
+        assert_eq!(color_swatch("#123456789", tc), None);
+        assert_eq!(color_swatch("not a color", tc), None);
+    }
+
+    #[test]
+    fn narrow_supported_widths_never_overflow_any_line() {
+        let filters = default_filters();
+        let rows = vec![make_row(1, "a long paste preview text", "text")];
+        let preview = vec!["long preview line content here".to_owned()];
+
+        for width in [20usize, 24, 30] {
+            for (label, data) in [
+                (
+                    "empty_no_query",
+                    PickFrameData {
+                        query: "",
+                        rows: &[],
+                        selected: 0,
+                        total: 0,
+                        filters: &filters,
+                        searching: false,
+                        spinner_frame: 0,
+                        preview_open: false,
+                        help_open: false,
+                        filter_bar: None,
+                        tag_names: &[],
+                        preview_lines: &[],
+                        preview_link: None,
+                        flash_selected: false,
+                    },
+                ),
+                (
+                    "empty_with_query",
+                    PickFrameData {
+                        query: "zzz",
+                        rows: &[],
+                        selected: 0,
+                        total: 5,
+                        filters: &filters,
+                        searching: false,
+                        spinner_frame: 0,
+                        preview_open: false,
+                        help_open: false,
+                        filter_bar: None,
+                        tag_names: &[],
+                        preview_lines: &[],
+                        preview_link: None,
+                        flash_selected: false,
+                    },
+                ),
+                (
+                    "help_open",
+                    PickFrameData {
+                        query: "",
+                        rows: &rows,
+                        selected: 0,
+                        total: 1,
+                        filters: &filters,
+                        searching: false,
+                        spinner_frame: 0,
+                        preview_open: false,
+                        help_open: true,
+                        filter_bar: None,
+                        tag_names: &[],
+                        preview_lines: &[],
+                        preview_link: None,
+                        flash_selected: false,
+                    },
+                ),
+                (
+                    "preview_and_filter_bar",
+                    PickFrameData {
+                        query: "long",
+                        rows: &rows,
+                        selected: 0,
+                        total: 1,
+                        filters: &filters,
+                        searching: true,
+                        spinner_frame: 0,
+                        preview_open: true,
+                        help_open: false,
+                        filter_bar: Some(FilterBarKind::Type),
+                        tag_names: &[],
+                        preview_lines: &preview,
+                        preview_link: None,
+                        flash_selected: false,
+                    },
+                ),
+            ] {
+                let frame = render_pick_frame(&data, width, 20, AnsiLevel::None);
+                assert_eq!(frame.lines.len(), 20);
+                for (row_idx, line) in frame.lines.iter().enumerate() {
+                    let cells = display_cells(line);
+                    assert!(
+                        cells <= width,
+                        "width={width} case={label} row={row_idx} overflowed: {cells} > {width} ({line:?})"
+                    );
+                }
+            }
+        }
     }
 }

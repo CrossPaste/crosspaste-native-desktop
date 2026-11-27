@@ -884,6 +884,98 @@ fn token_cli_subcommand_handles_empty_json_and_wait_timeout() {
 }
 
 #[test]
+fn token_wait_honors_user_timeout_beyond_default_5s_transport_timeout() {
+    use crosspaste_app::cli::CliEndpoint;
+    use crosspaste_app::cli::api::{CliPairRequestDto, pair_credential};
+
+    let bin = env!("CARGO_BIN_EXE_crosspaste");
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    let (port, server_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = axum::Router::new()
+            .route(
+                "/cli/status",
+                axum::routing::get(|| async {
+                    axum::Json(CliStatusDto {
+                        app_version: "3.0.0".into(),
+                        app_instance_id: "slow-token-server".into(),
+                        api_version: CLI_API_VERSION,
+                        port: 0,
+                        pasteboard_listening: false,
+                        device_count: 0,
+                        paste_count: 0,
+                    })
+                }),
+            )
+            .route(
+                "/cli/pair/token",
+                axum::routing::get(|| async {
+                    // Delay 6s (> 5s default HTTP transport timeout).
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    axum::Json(CliPairTokenDto {
+                        requests: vec![CliPairRequestDto {
+                            app_instance_id: "peer-slow".into(),
+                            device_name: Some("SlowPeer".into()),
+                            token: "654321".into(),
+                            credential_type: pair_credential::V3_PIN.into(),
+                            pin_expires_at: Some(9_999),
+                            token_generation: Some(1),
+                        }],
+                    })
+                }),
+            );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (port, task)
+    });
+
+    let endpoint = CliEndpoint {
+        pid: i64::from(std::process::id()),
+        socket_path: format!("tcp://127.0.0.1:{port}"),
+        api_version: CLI_API_VERSION,
+        app_instance_id: "slow-token-server".into(),
+        auth_token: None,
+    };
+    std::fs::write(
+        dir.path().join(CLI_ENDPOINT_FILE_NAME),
+        serde_json::to_string(&endpoint).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Timeout 1s < 6s delay: must exit 1 and still print an empty JSON snapshot on stdout.
+    let timed_out = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "token", "--wait", "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(timed_out.status.code(), Some(1));
+    let empty_snap: CliPairTokenDto = serde_json::from_slice(&timed_out.stdout)
+        .expect("timed-out --json token --wait must still print an empty snapshot to stdout");
+    assert!(empty_snap.requests.is_empty());
+
+    // 2. Timeout 8s > 6s delay (> 5s default HTTP timeout): must wait and return the token.
+    let succeeded = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "token", "--wait", "--timeout", "8"])
+        .output()
+        .unwrap();
+    assert!(
+        succeeded.status.success(),
+        "expected success within 8s budget; stderr: {}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    let snap: CliPairTokenDto = serde_json::from_slice(&succeeded.stdout).unwrap();
+    assert_eq!(snap.requests.len(), 1);
+    assert_eq!(snap.requests[0].token, "654321");
+
+    server_task.abort();
+}
+
+#[test]
 fn pick_cli_rejects_non_interactive_streams_with_fzf_hint() {
     let bin = env!("CARGO_BIN_EXE_crosspaste");
     let dir = tempfile::tempdir().unwrap();
@@ -922,6 +1014,14 @@ mod unix_pty_e2e {
         fn spawn(bin: &str, args: &[&str], envs: &[(&str, &str)], cols: u16, rows: u16) -> Self {
             let mut master_fd: libc::c_int = -1;
             let mut slave_fd: libc::c_int = -1;
+            #[cfg(target_os = "linux")]
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            #[cfg(not(target_os = "linux"))]
             let mut ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
@@ -934,7 +1034,10 @@ mod unix_pty_e2e {
                     &mut slave_fd,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut ws,
+                    #[cfg(target_os = "linux")]
+                    &raw const ws,
+                    #[cfg(not(target_os = "linux"))]
+                    &raw mut ws,
                 )
             };
             assert_eq!(rc, 0, "openpty failed");

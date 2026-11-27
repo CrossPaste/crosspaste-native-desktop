@@ -117,12 +117,13 @@ impl<'a> PickTui<'a> {
     }
 
     pub async fn run(&mut self) -> Result<PickOutcome, CliClientError> {
-        raw_print(&format!("{ALT_SCREEN_ENTER}{CURSOR_HIDE}"));
+        // Enter raw mode first so Windows enables ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        // before the alternate-screen enter sequence is written.
         let mut raw = RawTerminalSession::enter().map_err(|e| {
-            raw_print(&format!("{CURSOR_SHOW}{ALT_SCREEN_EXIT}"));
             restore_console_modes();
             CliClientError::Other(format!("Failed to enter terminal raw mode: {e}"))
         })?;
+        raw_print(&format!("{ALT_SCREEN_ENTER}{CURSOR_HIDE}"));
 
         let mut session = Session::new(
             self.client.clone(),
@@ -133,7 +134,8 @@ impl<'a> PickTui<'a> {
 
         let result = session.run_loop(self.state, &mut raw).await;
 
-        // Deterministic teardown on every exit path (Enter, Ctrl-E, Esc, Ctrl-C, or error).
+        // Deterministic teardown on every exit path (Enter, Ctrl-E, Esc, Ctrl-C, or error):
+        // emit cursor-show and alt-screen exit while VT output is still enabled, then restore.
         session.abort_tasks();
         session.delete_drawn_kitty_image();
         raw_print(&format!("{CURSOR_SHOW}{ALT_SCREEN_EXIT}"));
@@ -776,9 +778,7 @@ impl Session {
 
         let selected = state.selected_item();
         let preview_lines = self.preview_lines(selected);
-        let preview_link = selected
-            .filter(|it| it.type_name == "link")
-            .map(|it| it.preview.trim());
+        let preview_link = resolve_preview_link(selected, self.preview_detail.as_ref());
         let selected_idx = selected
             .and_then(|sel| state.rows.iter().position(|r| r.item.id == sel.id))
             .unwrap_or(0);
@@ -868,5 +868,75 @@ impl Session {
                     .collect()
             }
         }
+    }
+}
+
+/// Resolves the OSC 8 hyperlink URL for the preview panel.
+///
+/// Uses the fetched detail `content` (which always carries the real URL even when a link paste
+/// was renamed via `userEditName` and its summary `preview` is a display title). Returns `None`
+/// before detail arrives so the panel renders plain text instead of linking a title.
+fn resolve_preview_link<'a>(
+    selected: Option<&CliPasteSummaryDto>,
+    detail: Option<&'a CliPasteDetailDto>,
+) -> Option<&'a str> {
+    let item = selected.filter(|it| it.type_name == "link")?;
+    detail
+        .filter(|d| d.id == item.id)
+        .and_then(|d| d.content.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link_summary(id: i64, preview: &str) -> CliPasteSummaryDto {
+        CliPasteSummaryDto {
+            id,
+            type_name: "link".into(),
+            source: None,
+            size: preview.len() as i64,
+            tagged: false,
+            create_time: 0,
+            preview: preview.into(),
+            remote: false,
+        }
+    }
+
+    fn link_detail(id: i64, url: &str) -> CliPasteDetailDto {
+        CliPasteDetailDto {
+            id,
+            type_name: "link".into(),
+            source: None,
+            size: url.len() as i64,
+            tagged: false,
+            create_time: 0,
+            remote: false,
+            hash: "h".into(),
+            content: Some(url.into()),
+            raw_content: None,
+            file_paths: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preview_link_uses_fetched_detail_url_not_renamed_summary_title() {
+        let renamed = link_summary(42, "Release notes");
+        // Before detail arrives, never hyperlink the display title.
+        assert_eq!(resolve_preview_link(Some(&renamed), None), None);
+        // Stale detail from another paste is ignored.
+        let other_detail = link_detail(99, "https://wrong.example/");
+        assert_eq!(
+            resolve_preview_link(Some(&renamed), Some(&other_detail)),
+            None
+        );
+        // Matching detail supplies the true URL.
+        let detail = link_detail(42, "https://example.org/releases ");
+        assert_eq!(
+            resolve_preview_link(Some(&renamed), Some(&detail)),
+            Some("https://example.org/releases")
+        );
     }
 }

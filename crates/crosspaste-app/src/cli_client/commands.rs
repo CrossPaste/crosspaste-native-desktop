@@ -1909,7 +1909,20 @@ async fn cmd_token(ctx: CliRunContext, args: TokenArgs) -> u8 {
             |arm| {
                 let client = client.clone();
                 let path = arm.request_path();
-                async move { client.get_json::<CliPairTokenDto>(&path, None).await }
+                // In --wait mode let the shared wall-clock `deadline` in `execute_token` govern
+                // timeout rather than cutting off slow requests at the 5s transport default; add
+                // a small margin so the outer deadline always wins cleanly and falls through to
+                // the empty snapshot instead of surfacing a transport timeout error.
+                let request_timeout = args.wait.then(|| {
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .saturating_add(Duration::from_secs(1))
+                });
+                async move {
+                    client
+                        .get_json::<CliPairTokenDto>(&path, request_timeout)
+                        .await
+                }
             },
         )
         .await

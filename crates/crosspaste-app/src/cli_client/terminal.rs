@@ -751,7 +751,8 @@ mod platform {
     }
 
     unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> i32 {
-        restore_console_modes();
+        // Emit cursor-show and alt-screen exit while VT output processing is still active,
+        // then restore the original console modes.
         let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
         if !stdout.is_null() && stdout != INVALID_HANDLE_VALUE {
             let mut written: u32 = 0;
@@ -765,6 +766,7 @@ mod platform {
                 );
             }
         }
+        restore_console_modes();
         // Return FALSE (0) so the default termination handler proceeds after cleanup.
         0
     }
