@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using CrossPaste.FFI;
@@ -144,9 +145,7 @@ public static class ProxySettingsHelper
             }
 
             var inner = candidateHost[1..^1];
-            if (inner.Contains('%')
-                || !IPAddress.TryParse(inner, out var bracketedIp)
-                || bracketedIp.AddressFamily != AddressFamily.InterNetworkV6)
+            if (!IsValidIpv6WithOptionalNumericScope(inner))
             {
                 return false;
             }
@@ -155,19 +154,20 @@ public static class ProxySettingsHelper
             return true;
         }
 
+        if (IsValidIpv6WithOptionalNumericScope(candidateHost))
+        {
+            normalizedHost = candidateHost;
+            return true;
+        }
+
+        if (candidateHost.Contains('%'))
+        {
+            return false;
+        }
+
         var hostType = Uri.CheckHostName(candidateHost);
         switch (hostType)
         {
-            case UriHostNameType.IPv6:
-                if (candidateHost.Contains('%')
-                    || !IPAddress.TryParse(candidateHost, out var ipv6)
-                    || ipv6.AddressFamily != AddressFamily.InterNetworkV6)
-                {
-                    return false;
-                }
-                normalizedHost = candidateHost;
-                return true;
-
             case UriHostNameType.IPv4:
                 if (candidateHost.Contains(':')
                     || !IPAddress.TryParse(candidateHost, out var ipv4)
@@ -189,6 +189,41 @@ public static class ProxySettingsHelper
             default:
                 return false;
         }
+    }
+
+    /// <summary>
+    /// Validates an IPv6 address literal with an optional Windows numeric interface scope ID
+    /// (e.g. <c>fe80::1%12</c>), rejecting non-numeric zone names and malformed suffixes.
+    /// </summary>
+    private static bool IsValidIpv6WithOptionalNumericScope(string value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return false;
+        }
+
+        var percentIndex = value.IndexOf('%');
+        if (percentIndex >= 0)
+        {
+            var baseAddress = value[..percentIndex];
+            var scopePart = value[(percentIndex + 1)..];
+            if (string.IsNullOrEmpty(baseAddress)
+                || string.IsNullOrEmpty(scopePart)
+                || baseAddress.Contains('%')
+                || !uint.TryParse(scopePart, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+
+            if (!IPAddress.TryParse(baseAddress, out var baseIp)
+                || baseIp.AddressFamily != AddressFamily.InterNetworkV6)
+            {
+                return false;
+            }
+        }
+
+        return IPAddress.TryParse(value, out var ip)
+            && ip.AddressFamily == AddressFamily.InterNetworkV6;
     }
 }
 

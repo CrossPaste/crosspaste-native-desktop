@@ -95,6 +95,7 @@ public sealed partial class MainWindow : Window
         _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
         _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
         _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
+        _updateStore.OnUserCheckError = OnUserCheckError;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: pasteId => _historyStore.SelectById(pasteId),
@@ -1977,6 +1978,20 @@ public sealed partial class MainWindow : Window
         if (!mainVisible && !_isPanelVisible)
         {
             Win32Interop.ShowInfoMessageBox(0, "CrossPaste", message);
+        }
+    }
+
+    private void OnUserCheckError(string message)
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        var mainVisible = _managementWindow?.IsWindowVisible == true;
+        if (!mainVisible && !_isPanelVisible)
+        {
+            Win32Interop.ShowErrorMessageBox(0, "CrossPaste", message);
         }
     }
 

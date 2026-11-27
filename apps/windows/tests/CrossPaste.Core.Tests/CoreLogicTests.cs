@@ -2721,14 +2721,34 @@ public sealed class CoreLogicTests
         var bracketedIpv6 = socksIpv6 with { ProxyHost = "[::1]" };
         Assert.Equal("socks5://[::1]:1080/", UpdateCheckStore.TryBuildManualProxyUri(bracketedIpv6)?.ToString());
 
+        var scopedIpv6 = httpProxy with { ProxyHost = "fe80::1%12", ProxyPort = "7890" };
+        Assert.True(ProxySettingsHelper.TryValidateManualProxy("fe80::1%12", "7890", out var scopedHost, out var scopedPort));
+        Assert.Equal("fe80::1%12", scopedHost);
+        Assert.Equal("7890", scopedPort);
+        var scopedUri = UpdateCheckStore.TryBuildManualProxyUri(scopedIpv6);
+        Assert.NotNull(scopedUri);
+        Assert.Equal(7890, scopedUri!.Port);
+        Assert.Equal("fe80::1%12", scopedUri.DnsSafeHost);
+
+        var bracketedScopedIpv6 = socksIpv6 with { ProxyHost = "[fe80::1%12]", ProxyPort = "1080" };
+        var bracketedScopedUri = UpdateCheckStore.TryBuildManualProxyUri(bracketedScopedIpv6);
+        Assert.NotNull(bracketedScopedUri);
+        Assert.Equal("socks5", bracketedScopedUri!.Scheme);
+        Assert.Equal(1080, bracketedScopedUri.Port);
+        Assert.Equal("fe80::1%12", bracketedScopedUri.DnsSafeHost);
+
         var dnsProxy = httpProxy with { ProxyHost = "proxy.internal.example" };
         var dnsUri = UpdateCheckStore.TryBuildManualProxyUri(dnsProxy);
         Assert.NotNull(dnsUri);
         Assert.Equal("http://proxy.internal.example:7890/", dnsUri!.ToString());
         Assert.Equal(7890, dnsUri.Port);
 
+        Assert.Equal(ManualProxyResolutionStatus.Disabled, UpdateCheckStore.ResolveManualProxy(baseSettings).Status);
+        Assert.Equal(ManualProxyResolutionStatus.Valid, UpdateCheckStore.ResolveManualProxy(httpProxy).Status);
+
         var invalidPort = httpProxy with { ProxyPort = "99999" };
         Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(invalidPort));
+        Assert.Equal(ManualProxyResolutionStatus.Invalid, UpdateCheckStore.ResolveManualProxy(invalidPort).Status);
 
         string[] malformedHosts =
         [
@@ -2742,14 +2762,75 @@ public sealed class CoreLogicTests
             "127.0.0.1 extra",
             "[::1",
             "fe80::1%eth0",
+            "fe80::1%",
+            "fe80::1%12%3",
+            "127.0.0.1%12",
         ];
         foreach (var badHost in malformedHosts)
         {
             Assert.False(
                 ProxySettingsHelper.TryValidateManualProxy(badHost, "7890", out _, out _),
                 $"Expected malformed host '{badHost}' to be rejected.");
-            Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(httpProxy with { ProxyHost = badHost }));
+            var badSettings = httpProxy with { ProxyHost = badHost };
+            Assert.Null(UpdateCheckStore.TryBuildManualProxyUri(badSettings));
+            Assert.Equal(ManualProxyResolutionStatus.Invalid, UpdateCheckStore.ResolveManualProxy(badSettings).Status);
         }
+    }
+
+    [Fact]
+    public async Task UpdateCheckStore_InvalidSavedManualProxyAbortsWithoutNetworkRequest()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var fetchCalls = 0;
+        var openedUrls = new List<string>();
+        var userErrors = new List<string>();
+        var endpoints = new UpdateEndpoints(
+            MetadataPropertiesUrl: "https://example.test/metadata.properties",
+            VersionApiUrl: "https://example.test/desktop.json",
+            ReleasesUrl: "https://example.test/releases");
+
+        var store = new UpdateCheckStore(
+            dispatcher,
+            url => openedUrls.Add(url),
+            getEndpoints: () => endpoints,
+            fetchTextAsync: (_, _, _) =>
+            {
+                Interlocked.Increment(ref fetchCalls);
+                return Task.FromResult<string?>("app.version=9.9.9\napp.revision=1");
+            },
+            evalMetadataProperties: (_, _) =>
+                new UpdateCheckEvaluation(true, "3.0.0", "9.9.9", "9.9.9.1", endpoints.ReleasesUrl),
+            evalVersionJson: (_, _) => null);
+        store.OnUserCheckError = msg => userErrors.Add(msg);
+
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(
+            dispatcher,
+            delayAsync: (_, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct));
+        var badProxySettings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0") with
+        {
+            UseManualProxy = true,
+            ProxyType = "HTTP",
+            ProxyHost = "127.0.0.1/admin",
+            ProxyPort = "7890",
+        };
+
+        // User-initiated check aborts before any request, surfaces an error toast, and notifies error hook.
+        await store.CheckForUpdatesAsync(badProxySettings, localeStore, notificationStore, userInitiated: true);
+        dispatcher.DrainAll();
+        Assert.Equal(0, Volatile.Read(ref fetchCalls));
+        Assert.Empty(openedUrls);
+        Assert.False(store.IsChecking);
+        Assert.False(store.ShowUpdateDialog);
+        Assert.Single(userErrors);
+        Assert.Single(notificationStore.ActiveToasts);
+        Assert.Equal(NotificationMessageType.Error, notificationStore.ActiveToasts[0].MessageType);
+
+        // Background check also aborts silently without bypassing the manual proxy.
+        await store.CheckForUpdatesAsync(badProxySettings, localeStore, notificationStore, userInitiated: false);
+        dispatcher.DrainAll();
+        Assert.Equal(0, Volatile.Read(ref fetchCalls));
+        Assert.Single(userErrors);
     }
 
     [Fact]

@@ -3,6 +3,17 @@ using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
+public enum ManualProxyResolutionStatus
+{
+    Disabled,
+    Valid,
+    Invalid,
+}
+
+public readonly record struct ManualProxyResolution(
+    ManualProxyResolutionStatus Status,
+    Uri? ProxyUri);
+
 /// <summary>
 /// Native Windows update checker matching Kotlin <c>UpdateMetadataFetcher.kt</c>,
 /// <c>DesktopAppUpdateService.kt</c>, and macOS <c>UpdateCheckStore.swift</c>.
@@ -62,6 +73,11 @@ public sealed class UpdateCheckStore
     /// </summary>
     public Action<string>? OnUserCheckUpToDate { get; set; }
 
+    /// <summary>
+    /// Called when a user-initiated check cannot proceed due to an invalid manual proxy configuration.
+    /// </summary>
+    public Action<string>? OnUserCheckError { get; set; }
+
     public bool IsChecking => _isChecking;
     public UpdateCheckEvaluation? LatestEvaluation => _latestEvaluation;
     public bool ShowUpdateDialog => _showUpdateDialog;
@@ -113,6 +129,22 @@ public sealed class UpdateCheckStore
     {
         if (_isChecking)
         {
+            return Task.CompletedTask;
+        }
+
+        // Never bypass an explicitly enabled manual proxy when saved settings are malformed.
+        var proxyResolution = ResolveManualProxy(settings);
+        if (proxyResolution.Status == ManualProxyResolutionStatus.Invalid)
+        {
+            if (userInitiated)
+            {
+                var errorText = localeStore.T("add_device_check_address");
+                notificationStore.PushLocal(
+                    title: errorText,
+                    messageType: NotificationMessageType.Error,
+                    durationMs: 4_000);
+                OnUserCheckError?.Invoke(errorText);
+            }
             return Task.CompletedTask;
         }
 
@@ -182,14 +214,14 @@ public sealed class UpdateCheckStore
     }
 
     /// <summary>
-    /// Builds a proxy URI when manual proxy settings are enabled and valid, or <c>null</c> to use
-    /// the OS default proxy configuration.
+    /// Distinguishes manual proxy disabled, valid, and invalid configurations so callers never
+    /// silently fall back to direct/system connections when manual proxy is enabled with bad data.
     /// </summary>
-    public static Uri? TryBuildManualProxyUri(SettingsSnapshot settings)
+    public static ManualProxyResolution ResolveManualProxy(SettingsSnapshot settings)
     {
         if (!settings.UseManualProxy)
         {
-            return null;
+            return new ManualProxyResolution(ManualProxyResolutionStatus.Disabled, null);
         }
 
         return ProxySettingsHelper.TryBuildManualProxyUri(
@@ -197,9 +229,15 @@ public sealed class UpdateCheckStore
             settings.ProxyHost,
             settings.ProxyPort,
             out var uri)
-            ? uri
-            : null;
+            ? new ManualProxyResolution(ManualProxyResolutionStatus.Valid, uri)
+            : new ManualProxyResolution(ManualProxyResolutionStatus.Invalid, null);
     }
+
+    /// <summary>
+    /// Builds a proxy URI when manual proxy settings are enabled and valid, or <c>null</c> otherwise.
+    /// </summary>
+    public static Uri? TryBuildManualProxyUri(SettingsSnapshot settings) =>
+        ResolveManualProxy(settings).ProxyUri;
 
     private static UpdateEndpoints DefaultEndpoints()
     {
@@ -266,6 +304,12 @@ public sealed class UpdateCheckStore
             ? requestTimeout
             : TimeSpan.FromSeconds(10);
 
+        var proxyResolution = ResolveManualProxy(settings);
+        if (proxyResolution.Status == ManualProxyResolutionStatus.Invalid)
+        {
+            return null;
+        }
+
         using var handler = new SocketsHttpHandler
         {
             ConnectTimeout = connectTimeout,
@@ -273,7 +317,7 @@ public sealed class UpdateCheckStore
             AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
         };
 
-        if (TryBuildManualProxyUri(settings) is Uri proxyUri)
+        if (proxyResolution.Status == ManualProxyResolutionStatus.Valid && proxyResolution.ProxyUri is Uri proxyUri)
         {
             handler.UseProxy = true;
             handler.Proxy = new WebProxy(proxyUri);
