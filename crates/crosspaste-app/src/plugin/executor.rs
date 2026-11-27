@@ -202,9 +202,11 @@ impl ProcessPluginExecutor {
                     if let Some(task) = stdout_task.as_mut() {
                         let _ = task.await;
                     }
+                    stdout_task = None;
                     if let Some(task) = stderr_task.as_mut() {
                         let _ = task.await;
                     }
+                    stderr_task = None;
                 })
                 .await;
                 if drain_result.is_err() {
@@ -631,6 +633,42 @@ mod tests {
         assert!(
             !marker.exists(),
             "grandchild should see broken pipe after drain timeout aborts reader task"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_drains_stdout_and_aborts_open_stderr_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("wrote-stderr-after-close");
+        // Grandchild closes stdout immediately (`>/dev/null`) so stdout reaches EOF while
+        // stderr stays open past `pipe_drain_timeout`.
+        let script = format!(
+            "printf 'hello\\n'; (sleep 0.35; (printf 'late-err\\n' >&2) && : > '{}') >/dev/null &",
+            marker.display()
+        );
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_secs(5),
+            pipe_drain_timeout: Duration::from_millis(120),
+            ..ProcessPluginExecutor::default()
+        };
+        let result = executor
+            .execute(
+                dir.path(),
+                &["/bin/sh".into(), "-c".into(), script],
+                "",
+                "en",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "hello\n");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !marker.exists(),
+            "stderr reader task must be aborted on timeout without repolling finished stdout task"
         );
     }
 
