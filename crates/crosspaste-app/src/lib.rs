@@ -9,6 +9,8 @@ pub mod app_module;
 pub mod app_startup;
 pub mod bootstrap;
 pub mod clean;
+pub mod cli;
+pub mod cli_client;
 pub mod config;
 pub mod device;
 mod endpoint_info_factory;

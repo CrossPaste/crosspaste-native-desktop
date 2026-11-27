@@ -8,11 +8,38 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crosspaste_core::app_info::APP_NAME;
 
+use crate::config::ConfigManager;
 use crate::paths;
 use crate::persist::OneFilePersist;
+
+static LAUNCH_AT_LOGIN_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Serializes OS launch-at-login registration updates and always reads the latest committed
+/// `enable_auto_start_up` value inside the lock so neither startup initialization nor concurrent
+/// CLI/UI writes can overwrite a newer setting with a stale boolean.
+pub fn sync_launch_at_login_from_config(config_manager: &ConfigManager) {
+    sync_launch_at_login_with(config_manager, |enabled| {
+        match DesktopAppStartUpService::for_current_app() {
+            Ok(startup) => startup.follow_config(enabled),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to update launch-at-login registration");
+            }
+        }
+    });
+}
+
+fn sync_launch_at_login_with(config_manager: &ConfigManager, apply: impl FnOnce(bool)) {
+    let _guard = LAUNCH_AT_LOGIN_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let enabled = config_manager.current().enable_auto_start_up;
+    apply(enabled);
+}
 
 /// macOS bundle identifier used by Kotlin (`-Dmac.bundleID=com.crosspaste.mac`).
 /// The packaged macOS app's `CFBundleIdentifier` must match this value (or read it from
@@ -728,6 +755,58 @@ mod tests {
         dev.remove_auto_start_up();
         assert!(!dev.is_auto_start_up());
         assert_eq!(fs::read_to_string(&plist_path).unwrap(), "existing");
+    }
+
+    #[test]
+    fn sync_launch_at_login_reads_latest_committed_config_under_lock() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+
+        use crate::config::{AppConfig, ConfigValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(ConfigManager::for_user_dir(
+            dir.path(),
+            AppConfig {
+                enable_auto_start_up: true,
+                ..AppConfig::default()
+            },
+        ));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let applied = Arc::new(Mutex::new(Vec::<bool>::new()));
+
+        let mgr_a = mgr.clone();
+        let applied_a = applied.clone();
+        let t1 = std::thread::spawn(move || {
+            sync_launch_at_login_with(&mgr_a, |enabled| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                applied_a.lock().unwrap().push(enabled);
+            });
+        });
+
+        // Wait until first sync holds the lock, then commit `false` and start a second sync.
+        entered_rx.recv().unwrap();
+        mgr.update_fields(&[("enableAutoStartUp", ConfigValue::Bool(false))])
+            .unwrap();
+
+        let mgr_b = mgr.clone();
+        let applied_b = applied.clone();
+        let t2 = std::thread::spawn(move || {
+            sync_launch_at_login_with(&mgr_b, |enabled| {
+                applied_b.lock().unwrap().push(enabled);
+            });
+        });
+
+        release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Final applied state must match the latest committed config (`false`), never the older
+        // `true` value out of order.
+        assert_eq!(*applied.lock().unwrap(), vec![true, false]);
     }
 
     #[test]
