@@ -77,6 +77,15 @@ fn start_isolated_host(
     mode: LaunchMode,
     pasteboard: Option<Arc<dyn Pasteboard>>,
 ) -> ServiceHost {
+    start_isolated_host_with_id(dir, mode, pasteboard, "cli-e2e-instance")
+}
+
+fn start_isolated_host_with_id(
+    dir: &Path,
+    mode: LaunchMode,
+    pasteboard: Option<Arc<dyn Pasteboard>>,
+    app_instance_id: &str,
+) -> ServiceHost {
     let mut app_lock = AppLock::new(dir);
     let state = app_lock.acquire_lock();
     assert!(state.acquired_lock);
@@ -91,7 +100,7 @@ fn start_isolated_host(
     let bootstrap = Bootstrap {
         user_dir: dir.to_path_buf(),
         data_dir: dir.to_path_buf(),
-        app_instance_id: "cli-e2e-instance".into(),
+        app_instance_id: app_instance_id.into(),
         secure_key_pair: SecureKeyPair::generate(),
         config,
     };
@@ -758,7 +767,15 @@ fn cli_binary_discovers_isolated_instance_despite_custom_storage_path() {
     let dir = tempfile::tempdir().unwrap();
     let external_storage = tempfile::tempdir().unwrap();
 
-    // Pre-populate appConfig.json with a custom storagePath outside `dir`.
+    // Start a separate live instance in `external_storage` and point `dir/appConfig.json`
+    // at `external_storage` as a custom `storagePath`.
+    let mut other_host = start_isolated_host_with_id(
+        external_storage.path(),
+        LaunchMode::Headless,
+        None,
+        "other-live-instance",
+    );
+
     std::fs::write(
         dir.path().join("appConfig.json"),
         serde_json::json!({
@@ -769,6 +786,22 @@ fn cli_binary_discovers_isolated_instance_despite_custom_storage_path() {
     )
     .unwrap();
 
+    // Before starting the isolated host in `dir`, CLI with `CROSSPASTE_USER_DATA_DIR=dir` must
+    // report not_running (exit 3) rather than misrouting to `other-live-instance`.
+    let stopped = Command::new(bin)
+        .env("CROSSPASTE_USER_DATA_DIR", dir.path())
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stopped.status.code(),
+        Some(3),
+        "isolated CLI must not connect to another instance at custom storagePath; stdout: {}",
+        String::from_utf8_lossy(&stopped.stdout)
+    );
+
+    // Once the isolated host starts in `dir`, CLI must connect specifically to it in both debug
+    // and release builds.
     let mut host = start_isolated_host(dir.path(), LaunchMode::Headless, None);
 
     let running = Command::new(bin)
@@ -786,4 +819,5 @@ fn cli_binary_discovers_isolated_instance_despite_custom_storage_path() {
     assert_eq!(running_json["appInstanceId"], "cli-e2e-instance");
 
     host.shutdown();
+    other_host.shutdown();
 }

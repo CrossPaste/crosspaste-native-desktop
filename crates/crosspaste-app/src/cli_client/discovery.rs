@@ -42,6 +42,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone)]
 pub struct CliConfigReader {
     default_user_data_dir: PathBuf,
+    active_endpoint_path: Option<PathBuf>,
     dev_endpoint_active: bool,
     using_override: bool,
 }
@@ -51,6 +52,7 @@ impl CliConfigReader {
         if let Some(override_dir) = user_data_dir_override() {
             return Ok(Self {
                 default_user_data_dir: override_dir,
+                active_endpoint_path: None,
                 dev_endpoint_active: false,
                 using_override: true,
             });
@@ -59,6 +61,7 @@ impl CliConfigReader {
             .map_err(|e| format!("Failed to resolve user data directory: {e}"))?;
         Ok(Self {
             default_user_data_dir: default_dir,
+            active_endpoint_path: None,
             dev_endpoint_active: false,
             using_override: false,
         })
@@ -67,6 +70,7 @@ impl CliConfigReader {
     pub fn new_with_dir(default_user_data_dir: PathBuf, using_override: bool) -> Self {
         Self {
             default_user_data_dir,
+            active_endpoint_path: None,
             dev_endpoint_active: false,
             using_override,
         }
@@ -78,20 +82,32 @@ impl CliConfigReader {
 
     pub fn set_dev_endpoint_active(&mut self, active: bool) {
         self.dev_endpoint_active = active;
+        if active {
+            self.active_endpoint_path = Some(self.dev_endpoint_file_path());
+        } else if self.active_endpoint_path.as_deref()
+            == Some(self.dev_endpoint_file_path().as_path())
+        {
+            self.active_endpoint_path = None;
+        }
     }
 
-    pub fn resolve_user_data_path(&self) -> PathBuf {
-        self.resolve_user_data_path_for(cfg!(debug_assertions), cfg!(windows))
+    /// Primary endpoint path inside the instance's own user directory (`app.lock` / `appConfig.json`).
+    /// Independent of custom `storagePath` and build mode (debug vs release).
+    pub fn primary_endpoint_file_path(&self) -> PathBuf {
+        self.default_user_data_dir.join(CLI_ENDPOINT_FILE_NAME)
     }
 
-    fn resolve_user_data_path_for(&self, is_debug: bool, is_windows: bool) -> PathBuf {
-        // - On Windows, `cli-endpoint.json` carries the loopback TCP bearer token and is always
-        //   written inside `user_dir` (never into a custom `storagePath`).
-        // - In debug builds, `paths::storage_root` ignores `storagePath` and stays in `user_dir`.
-        // - In release Unix builds (including under `CROSSPASTE_USER_DATA_DIR`), `storage_root`
-        //   honors `appConfig.json`'s `storagePath`, so follow it here as well.
-        if is_windows || is_debug {
-            return self.default_user_data_dir.clone();
+    /// Optional fallback endpoint path inside a custom `storagePath` configured in `appConfig.json`,
+    /// used only on non-Windows default installs (without `CROSSPASTE_USER_DATA_DIR`) to retain
+    /// compatibility with legacy Kotlin desktop builds that published `cli-endpoint.json` in the
+    /// custom storage directory.
+    pub fn legacy_storage_endpoint_file_path(&self) -> Option<PathBuf> {
+        self.legacy_storage_endpoint_file_path_for(cfg!(windows))
+    }
+
+    fn legacy_storage_endpoint_file_path_for(&self, is_windows: bool) -> Option<PathBuf> {
+        if self.using_override || is_windows {
+            return None;
         }
         let config_path = self.default_user_data_dir.join("appConfig.json");
         let cfg = fs::read_to_string(config_path)
@@ -99,14 +115,14 @@ impl CliConfigReader {
             .and_then(|raw| serde_json::from_str::<MinimalAppConfig>(&raw).ok())
             .unwrap_or_default();
         if cfg.use_default_storage_path || cfg.storage_path.trim().is_empty() {
-            self.default_user_data_dir.clone()
-        } else {
-            PathBuf::from(cfg.storage_path)
+            return None;
         }
-    }
-
-    pub fn primary_endpoint_file_path(&self) -> PathBuf {
-        self.resolve_user_data_path().join(CLI_ENDPOINT_FILE_NAME)
+        let candidate = PathBuf::from(cfg.storage_path).join(CLI_ENDPOINT_FILE_NAME);
+        if candidate == self.primary_endpoint_file_path() {
+            None
+        } else {
+            Some(candidate)
+        }
     }
 
     pub fn dev_endpoint_file_path(&self) -> PathBuf {
@@ -114,7 +130,9 @@ impl CliConfigReader {
     }
 
     pub fn resolve_endpoint_file_path(&self) -> PathBuf {
-        if self.dev_endpoint_active {
+        if let Some(active) = &self.active_endpoint_path {
+            active.clone()
+        } else if self.dev_endpoint_active {
             self.dev_endpoint_file_path()
         } else {
             self.primary_endpoint_file_path()
@@ -132,28 +150,57 @@ pub fn read_endpoint_file(path: &Path) -> Option<CliEndpoint> {
 }
 
 pub async fn probe_liveness(config_reader: &mut CliConfigReader) -> AppLiveness {
-    config_reader.set_dev_endpoint_active(false);
-    let primary = read_endpoint_file(&config_reader.primary_endpoint_file_path());
+    config_reader.active_endpoint_path = None;
+    config_reader.dev_endpoint_active = false;
+
+    let primary_path = config_reader.primary_endpoint_file_path();
+    let primary = read_endpoint_file(&primary_path);
     if let Some(ref ep) = primary
         && probe_endpoint(ep).await
     {
+        config_reader.active_endpoint_path = Some(primary_path);
         return AppLiveness::Running;
     }
-    if !config_reader.using_override
-        && let Some(dev_ep) = read_endpoint_file(&config_reader.dev_endpoint_file_path())
-        && probe_endpoint(&dev_ep).await
-    {
-        config_reader.set_dev_endpoint_active(true);
-        return AppLiveness::Running;
-    }
-    let Some(primary) = primary else {
-        return AppLiveness::NotRunning;
-    };
-    if is_process_alive(primary.pid) {
-        AppLiveness::Starting
+
+    let legacy_endpoint = if !config_reader.using_override {
+        if let Some(legacy_path) = config_reader.legacy_storage_endpoint_file_path() {
+            let legacy_ep = read_endpoint_file(&legacy_path);
+            if let Some(ref ep) = legacy_ep
+                && probe_endpoint(ep).await
+            {
+                config_reader.active_endpoint_path = Some(legacy_path);
+                return AppLiveness::Running;
+            }
+            legacy_ep
+        } else {
+            None
+        }
     } else {
-        AppLiveness::NotRunning
+        None
+    };
+
+    if !config_reader.using_override {
+        let dev_path = config_reader.dev_endpoint_file_path();
+        if let Some(dev_ep) = read_endpoint_file(&dev_path)
+            && probe_endpoint(&dev_ep).await
+        {
+            config_reader.dev_endpoint_active = true;
+            config_reader.active_endpoint_path = Some(dev_path);
+            return AppLiveness::Running;
+        }
     }
+
+    if let Some(primary) = primary
+        && is_process_alive(primary.pid)
+    {
+        return AppLiveness::Starting;
+    }
+    if let Some(legacy) = legacy_endpoint
+        && is_process_alive(legacy.pid)
+    {
+        return AppLiveness::Starting;
+    }
+    AppLiveness::NotRunning
 }
 
 pub async fn wait_for_app_ready(config_reader: &mut CliConfigReader) -> bool {
@@ -376,7 +423,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_user_data_path_matches_platform_and_build_mode_semantics() {
+    fn endpoint_paths_stay_in_user_dir_with_legacy_unix_fallback_only_without_override() {
         let dir = tempfile::tempdir().unwrap();
         let custom_storage = tempfile::tempdir().unwrap();
         fs::write(
@@ -389,20 +436,36 @@ mod tests {
         )
         .unwrap();
 
-        let reader = CliConfigReader::new_with_dir(dir.path().to_path_buf(), true);
-        // Debug builds always stay inside `default_user_data_dir`, matching `paths::storage_root`.
-        assert_eq!(reader.resolve_user_data_path_for(true, false), dir.path());
-        // Release Unix builds follow custom `storagePath` even under `CROSSPASTE_USER_DATA_DIR`.
+        // Explicit CROSSPASTE_USER_DATA_DIR override: always targets `dir/cli-endpoint.json`
+        // and never falls back to a custom `storagePath` (prevents cross-instance misrouting).
+        let override_reader = CliConfigReader::new_with_dir(dir.path().to_path_buf(), true);
         assert_eq!(
-            reader.resolve_user_data_path_for(false, false),
-            custom_storage.path()
-        );
-        // Windows always keeps `cli-endpoint.json` inside the private `user_dir`, never in a
-        // custom storage root.
-        assert_eq!(reader.resolve_user_data_path_for(false, true), dir.path());
-        assert_eq!(
-            reader.primary_endpoint_file_path(),
+            override_reader.primary_endpoint_file_path(),
             dir.path().join(CLI_ENDPOINT_FILE_NAME)
+        );
+        assert_eq!(
+            override_reader.legacy_storage_endpoint_file_path_for(false),
+            None
+        );
+        assert_eq!(
+            override_reader.legacy_storage_endpoint_file_path_for(true),
+            None
+        );
+
+        // Default install without override: primary is still `dir/cli-endpoint.json`, while Unix
+        // retains a fallback to `storagePath/cli-endpoint.json` for legacy Kotlin desktop builds.
+        let default_reader = CliConfigReader::new_with_dir(dir.path().to_path_buf(), false);
+        assert_eq!(
+            default_reader.primary_endpoint_file_path(),
+            dir.path().join(CLI_ENDPOINT_FILE_NAME)
+        );
+        assert_eq!(
+            default_reader.legacy_storage_endpoint_file_path_for(false),
+            Some(custom_storage.path().join(CLI_ENDPOINT_FILE_NAME))
+        );
+        assert_eq!(
+            default_reader.legacy_storage_endpoint_file_path_for(true),
+            None
         );
     }
 
