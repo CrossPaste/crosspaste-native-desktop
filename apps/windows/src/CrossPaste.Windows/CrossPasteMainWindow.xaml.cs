@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage;
@@ -31,6 +32,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly ShortcutsStore _shortcutsStore;
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
+    private readonly UpdateCheckStore _updateStore;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
@@ -42,6 +44,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly DevicesModalOverlay _devicesModalOverlay;
     private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
     private readonly StorageModalOverlay _storageModalOverlay;
+    private readonly UpdateAndNotificationModalOverlay _updateAndNotificationModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
@@ -53,6 +56,12 @@ public sealed partial class CrossPasteMainWindow : Window
     private StorageSettingsPageView? _activeStorageSettingsView;
     private ExportRoutePageView? _activeExportRouteView;
     private ImportRoutePageView? _activeImportRouteView;
+    private NotificationCenterPageView? _activeNotificationCenterView;
+    private ChangeLogPageView? _activeChangeLogView;
+    private ExtensionHubPageView? _activeExtensionHubView;
+    private McpSettingsPageView? _activeMcpSettingsView;
+    private CliToolPageView? _activeCliToolView;
+    private PluginsPageView? _activePluginsView;
     private bool _hasShownOnce;
     private PixelRect? _lastPixelRect;
     private bool _alwaysOnTop;
@@ -70,6 +79,7 @@ public sealed partial class CrossPasteMainWindow : Window
         ShortcutsStore shortcutsStore,
         StorageStore storageStore,
         NotificationStore notificationStore,
+        UpdateCheckStore updateStore,
         WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
@@ -82,6 +92,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore = shortcutsStore;
         _storageStore = storageStore;
         _notificationStore = notificationStore;
+        _updateStore = updateStore;
         _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
@@ -117,6 +128,15 @@ public sealed partial class CrossPasteMainWindow : Window
         _storageModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         StorageModalOverlayHost.Children.Add(_storageModalOverlay);
 
+        _updateAndNotificationModalOverlay = new UpdateAndNotificationModalOverlay(
+            _localeStore,
+            _notificationStore,
+            _updateStore,
+            _palette,
+            initialFontUri);
+        _updateAndNotificationModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        UpdateModalOverlayHost.Children.Add(_updateAndNotificationModalOverlay);
+
         SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
@@ -146,7 +166,8 @@ public sealed partial class CrossPasteMainWindow : Window
     public bool HasActiveModal =>
         _devicesModalOverlay.IsModalOpen
         || _shortcutsModalOverlay.IsModalOpen
-        || _storageModalOverlay.IsModalOpen;
+        || _storageModalOverlay.IsModalOpen
+        || _updateAndNotificationModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
     public void ShowRoute(
@@ -190,6 +211,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.Refresh();
         _shortcutsModalOverlay.Refresh();
         _storageModalOverlay.Refresh();
+        _updateAndNotificationModalOverlay.Refresh();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
 
@@ -232,10 +254,12 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _shortcutsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _storageModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _updateAndNotificationModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _shortcutsModalOverlay.Detach();
         _storageModalOverlay.Detach();
+        _updateAndNotificationModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
@@ -458,7 +482,12 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (_storageModalOverlay.IsModalOpen)
+        if (_updateAndNotificationModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _updateAndNotificationModalOverlay.FocusActiveModal();
+        }
+        else if (_storageModalOverlay.IsModalOpen)
         {
             args.TryCancel();
             _storageModalOverlay.FocusActiveModal();
@@ -602,9 +631,21 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnNotificationStateChanged()
     {
-        NotificationBadgeDot.Visibility = _notificationStore.HasSavedNotifications
+        UpdateNotificationBellVisualState();
+    }
+
+    private void UpdateNotificationBellVisualState()
+    {
+        var notificationCenterOpen = _router.CurrentRoute == MainWindowRoute.NotificationCenter;
+        NotificationBellButton.IsEnabled = !notificationCenterOpen;
+        NotificationBellIcon.Foreground = notificationCenterOpen
+            ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant, 0.45)
+            : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        NotificationBadgeDot.Fill = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        NotificationBadgeDot.Visibility = (_notificationStore.HasSavedNotifications && !notificationCenterOpen)
             ? Visibility.Visible
             : Visibility.Collapsed;
+        ToolTipService.SetToolTip(NotificationBellButton, _localeStore.T("notification_center"));
     }
 
     private void ApplyVisualsAndRebuild()
@@ -636,12 +677,7 @@ public sealed partial class CrossPasteMainWindow : Window
         ColumnDivider.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant);
         ContentColumn.Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ContentBackground);
 
-        NotificationBellIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
-        NotificationBadgeDot.Fill = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        NotificationBadgeDot.Visibility = _notificationStore.HasSavedNotifications
-            ? Visibility.Visible
-            : Visibility.Collapsed;
-        ToolTipService.SetToolTip(NotificationBellButton, _localeStore.T("notification_center"));
+        UpdateNotificationBellVisualState();
 
         PinTopIcon.Icon = _alwaysOnTop ? CrossPasteIcon.PushPinFilled : CrossPasteIcon.PushPin;
         PinTopIcon.Foreground = ThemeBrushHelper.BrushFromArgb(
@@ -660,6 +696,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
         _storageModalOverlay.UpdateAppearance(_palette, fontUri);
+        _updateAndNotificationModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
@@ -671,6 +708,7 @@ public sealed partial class CrossPasteMainWindow : Window
         HeaderTitleText.Text = _localeStore.T(MainWindowRouteMetadata.TitleKey(_router.CurrentRoute));
         HeaderTitleText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         UpdateBackHeaderVisualState();
+        UpdateNotificationBellVisualState();
     }
 
     private void UpdateBackHeaderVisualState()
@@ -723,7 +761,11 @@ public sealed partial class CrossPasteMainWindow : Window
         SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.ShortcutKeys, CrossPasteIcon.Keyboard, compact: true));
         SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Share, CrossPasteIcon.Share, compact: true));
         SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.About, CrossPasteIcon.Info, compact: true));
-        SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.ChangeLog, CrossPasteIcon.AutoAwesome, compact: true));
+        SecondaryNavStack.Children.Add(BuildSidebarRouteRow(
+            MainWindowRoute.ChangeLog,
+            CrossPasteIcon.AutoAwesome,
+            compact: true,
+            showBadge: _settingsStore.Snapshot.ShowChangelogBadge));
 
         SecondaryNavStack.Children.Add(BuildSidebarActionRow(
             title: _localeStore.T("check_for_updates"),
@@ -731,7 +773,11 @@ public sealed partial class CrossPasteMainWindow : Window
             selected: false,
             compact: true,
             tintArgb: null,
-            onClick: () => Win32Interop.OpenShellTarget("https://github.com/CrossPaste/crosspaste-desktop/releases")));
+            onClick: () => _updateStore.CheckForUpdates(
+                _settingsStore.Snapshot,
+                _localeStore,
+                _notificationStore,
+                userInitiated: true)));
 
         SecondaryNavStack.Children.Add(BuildSidebarActionRow(
             title: _localeStore.T("quit"),
@@ -742,7 +788,11 @@ public sealed partial class CrossPasteMainWindow : Window
             onClick: _onQuitApplication));
     }
 
-    private UIElement BuildSidebarRouteRow(MainWindowRoute route, CrossPasteIcon icon, bool compact)
+    private UIElement BuildSidebarRouteRow(
+        MainWindowRoute route,
+        CrossPasteIcon icon,
+        bool compact,
+        bool showBadge = false)
     {
         var selected = _router.SidebarRoot == route;
         return BuildSidebarActionRow(
@@ -756,7 +806,8 @@ public sealed partial class CrossPasteMainWindow : Window
                 _allowLocalPairingAcceptance = true;
                 _router.NavigateAndClearStack(route);
                 SyncPairingLifecycle();
-            });
+            },
+            showBadge: showBadge);
     }
 
     private Button BuildSidebarActionRow(
@@ -765,12 +816,21 @@ public sealed partial class CrossPasteMainWindow : Window
         bool selected,
         bool compact,
         uint? tintArgb,
-        Action onClick)
+        Action onClick,
+        bool showBadge = false)
     {
         var rowHeight = compact ? 34.0 : 36.0;
         var iconSize = compact ? 16.0 : 18.0;
         var fontSize = compact ? 13.0 : 14.0;
         var fgArgb = tintArgb ?? (selected ? _palette.Scheme.OnPrimaryContainer : _palette.Scheme.OnSurfaceVariant);
+
+        var rowGrid = new Grid
+        {
+            ColumnSpacing = 6,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var row = new StackPanel
         {
@@ -795,6 +855,21 @@ public sealed partial class CrossPasteMainWindow : Window
             MaxLines = 1,
             VerticalAlignment = VerticalAlignment.Center,
         });
+        Grid.SetColumn(row, 0);
+        rowGrid.Children.Add(row);
+
+        if (showBadge)
+        {
+            var badgeDot = new Ellipse
+            {
+                Width = 6,
+                Height = 6,
+                Fill = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(badgeDot, 1);
+            rowGrid.Children.Add(badgeDot);
+        }
 
         var baseBg = selected
             ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer)
@@ -807,14 +882,14 @@ public sealed partial class CrossPasteMainWindow : Window
         var btn = new Button
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             Height = rowHeight,
             MinHeight = rowHeight,
             Padding = new Thickness(12, 0, 12, 0),
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(0),
             Background = baseBg,
-            Content = row,
+            Content = rowGrid,
         };
         btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
         btn.Resources["ButtonBackgroundPressed"] = hoverBg;
@@ -864,6 +939,60 @@ public sealed partial class CrossPasteMainWindow : Window
             && ReferenceEquals(RouteContentHost.Content, _activeImportRouteView))
         {
             _activeImportRouteView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.NotificationCenter
+            && isSameRoute
+            && _activeNotificationCenterView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeNotificationCenterView))
+        {
+            _activeNotificationCenterView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.ChangeLog
+            && isSameRoute
+            && _activeChangeLogView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeChangeLogView))
+        {
+            _activeChangeLogView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.Extension
+            && isSameRoute
+            && _activeExtensionHubView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeExtensionHubView))
+        {
+            _activeExtensionHubView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.McpSettings
+            && isSameRoute
+            && _activeMcpSettingsView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeMcpSettingsView))
+        {
+            _activeMcpSettingsView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.CliTool
+            && isSameRoute
+            && _activeCliToolView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeCliToolView))
+        {
+            _activeCliToolView.UpdateVisuals(_palette);
+            return;
+        }
+
+        if (currentRoute == MainWindowRoute.Plugins
+            && isSameRoute
+            && _activePluginsView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activePluginsView))
+        {
+            _activePluginsView.UpdateVisuals(_palette);
             return;
         }
 
@@ -974,6 +1103,115 @@ public sealed partial class CrossPasteMainWindow : Window
             });
             nextContent = importView;
         }
+        else if (currentRoute == MainWindowRoute.NotificationCenter)
+        {
+            var notificationCenterView = new NotificationCenterPageView(
+                _localeStore,
+                _settingsStore,
+                _notificationStore,
+                () => _updateAndNotificationModalOverlay.ShowClearNotificationsConfirm(),
+                _palette);
+            _activeNotificationCenterView = notificationCenterView;
+            _activeRouteCleanups.Add(() =>
+            {
+                notificationCenterView.Detach();
+                if (ReferenceEquals(_activeNotificationCenterView, notificationCenterView))
+                {
+                    _activeNotificationCenterView = null;
+                }
+            });
+            nextContent = notificationCenterView;
+        }
+        else if (currentRoute == MainWindowRoute.ChangeLog)
+        {
+            var changeLogView = new ChangeLogPageView(
+                _localeStore,
+                _settingsStore,
+                _updateStore,
+                _palette);
+            _activeChangeLogView = changeLogView;
+            _activeRouteCleanups.Add(() =>
+            {
+                changeLogView.Detach();
+                if (ReferenceEquals(_activeChangeLogView, changeLogView))
+                {
+                    _activeChangeLogView = null;
+                }
+            });
+            nextContent = changeLogView;
+        }
+        else if (currentRoute == MainWindowRoute.Extension)
+        {
+            var extensionHubView = new ExtensionHubPageView(
+                _localeStore,
+                _settingsStore,
+                _notificationStore,
+                _router,
+                _palette);
+            _activeExtensionHubView = extensionHubView;
+            _activeRouteCleanups.Add(() =>
+            {
+                extensionHubView.Detach();
+                if (ReferenceEquals(_activeExtensionHubView, extensionHubView))
+                {
+                    _activeExtensionHubView = null;
+                }
+            });
+            nextContent = extensionHubView;
+        }
+        else if (currentRoute == MainWindowRoute.McpSettings)
+        {
+            var mcpView = new McpSettingsPageView(
+                _localeStore,
+                _settingsStore,
+                _notificationStore,
+                _palette);
+            _activeMcpSettingsView = mcpView;
+            _activeRouteCleanups.Add(() =>
+            {
+                mcpView.Detach();
+                if (ReferenceEquals(_activeMcpSettingsView, mcpView))
+                {
+                    _activeMcpSettingsView = null;
+                }
+            });
+            nextContent = mcpView;
+        }
+        else if (currentRoute == MainWindowRoute.CliTool)
+        {
+            var cliToolView = new CliToolPageView(
+                _localeStore,
+                _settingsStore,
+                _notificationStore,
+                _palette);
+            _activeCliToolView = cliToolView;
+            _activeRouteCleanups.Add(() =>
+            {
+                cliToolView.Detach();
+                if (ReferenceEquals(_activeCliToolView, cliToolView))
+                {
+                    _activeCliToolView = null;
+                }
+            });
+            nextContent = cliToolView;
+        }
+        else if (currentRoute == MainWindowRoute.Plugins)
+        {
+            var pluginsView = new PluginsPageView(
+                _localeStore,
+                _settingsStore,
+                _palette);
+            _activePluginsView = pluginsView;
+            _activeRouteCleanups.Add(() =>
+            {
+                pluginsView.Detach();
+                if (ReferenceEquals(_activePluginsView, pluginsView))
+                {
+                    _activePluginsView = null;
+                }
+            });
+            nextContent = pluginsView;
+        }
         else
         {
             var ctx = new SettingsPageContext(
@@ -1001,6 +1239,14 @@ public sealed partial class CrossPasteMainWindow : Window
         RouteContentHost.Content = nextContent;
         RouteContentHost.IsHitTestVisible = _settingsStore.IsAttached || _settingsStore.AllowOfflineMutations;
         RouteContentHost.Opacity = (_settingsStore.IsAttached || _settingsStore.AllowOfflineMutations) ? 1.0 : 0.6;
+
+        // Mark changelog as seen only after the page is mounted and registered in _activeChangeLogView
+        // so the synchronous SettingsChanged notification updates this instance in-place instead of
+        // re-entrantly constructing a second ChangeLogPageView.
+        if (nextContent is ChangeLogPageView mountedChangeLog)
+        {
+            mountedChangeLog.MarkChangelogSeenIfNeeded();
+        }
 
         if (isSameRoute && (savedScrollOffset.HasValue || savedFocusTag is not null) && nextContent is FrameworkElement fe)
         {
@@ -1167,10 +1413,14 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void NotificationBellButton_Click(object sender, RoutedEventArgs e)
     {
-        _notificationStore.PushLocal(
-            title: _localeStore.T("notification_center"),
-            message: _localeStore.T("notification_center_empty"),
-            messageType: NotificationMessageType.Info);
+        if (_router.CurrentRoute == MainWindowRoute.NotificationCenter)
+        {
+            return;
+        }
+
+        _allowLocalPairingAcceptance = true;
+        _router.Navigate(MainWindowRoute.NotificationCenter);
+        SyncPairingLifecycle();
     }
 
     private void PinTopButton_Click(object sender, RoutedEventArgs e)

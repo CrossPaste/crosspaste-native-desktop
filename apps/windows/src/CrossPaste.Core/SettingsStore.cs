@@ -197,6 +197,133 @@ public sealed class SettingsStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Runs a settings update off the UI thread (used for operations that perform socket bind/stop,
+    /// such as toggling or rebinding the local MCP server) and publishes the result on the UI dispatcher.
+    /// </summary>
+    public Task<bool> UpdateAsync(SettingsPatch patch, Action<bool>? completion = null)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            if (_allowOfflineMutations)
+            {
+                ApplyOfflinePatch(patch);
+                completion?.Invoke(true);
+                return Task.FromResult(true);
+            }
+
+            LastErrorMessage = "CrossPaste is still starting...";
+            completion?.Invoke(false);
+            return Task.FromResult(false);
+        }
+
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() =>
+        {
+            SettingsSnapshot? next = null;
+            string? error = null;
+            try
+            {
+                next = host.UpdateSettings(patch);
+            }
+            catch (CrossPasteException ex)
+            {
+                error = FfiErrorFormatter.Describe(ex);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (next is not null)
+                {
+                    LastErrorMessage = null;
+                    ApplySnapshot(next, enforceMonotonicRevision: true);
+                    completion?.Invoke(true);
+                    tcs.TrySetResult(true);
+                }
+                else
+                {
+                    LastErrorMessage = error ?? "Settings update failed.";
+                    completion?.Invoke(false);
+                    tcs.TrySetResult(false);
+                }
+            });
+        });
+
+        return tcs.Task;
+    }
+
+    public void SeedChangelogVersionIfNeeded()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var updated = host.SeedChangelogVersionIfNeeded();
+            ApplySnapshot(updated, enforceMonotonicRevision: true);
+        }
+        catch
+        {
+            // Keep current snapshot if seeding fails.
+        }
+    }
+
+    public string? PluginsDirectory()
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return host.PluginsDirectory();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public ChangelogEntry[] LoadChangelogEntries(string? localeFallback = null)
+    {
+        var host = _host;
+        if (host is not null)
+        {
+            try
+            {
+                return host.LoadChangelogEntries();
+            }
+            catch
+            {
+                // Fall back to locale-based lookup below.
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(localeFallback))
+        {
+            try
+            {
+                return CrosspasteFfiMethods.LoadChangelogEntriesForLocale(localeFallback);
+            }
+            catch
+            {
+                // Ignore if native library is unavailable in offline unit tests.
+            }
+        }
+
+        return Array.Empty<ChangelogEntry>();
+    }
+
     public string[] DistinctPasteSources()
     {
         if (_host is null)
@@ -400,6 +527,9 @@ public sealed class SettingsStore : IDisposable
             CleanupPercentage = patch.CleanupPercentage ?? _snapshot.CleanupPercentage,
             ShowTutorial = patch.ShowTutorial ?? _snapshot.ShowTutorial,
             LastSeenChangelogVersion = patch.LastSeenChangelogVersion ?? _snapshot.LastSeenChangelogVersion,
+            ShowChangelogBadge = patch.LastSeenChangelogVersion is not null
+                ? !string.Equals(patch.LastSeenChangelogVersion, _snapshot.AppVersion, StringComparison.Ordinal)
+                : _snapshot.ShowChangelogBadge,
             OcrLanguage = patch.OcrLanguage ?? _snapshot.OcrLanguage,
             UseManualProxy = patch.UseManualProxy ?? _snapshot.UseManualProxy,
             ProxyType = patch.ProxyType ?? _snapshot.ProxyType,

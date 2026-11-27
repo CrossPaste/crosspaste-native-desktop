@@ -77,12 +77,35 @@ if (-not (Test-Path $DllPath)) {
     throw "Expected dynamic library at $DllPath"
 }
 
+$CliCargoArgs = @(
+    "build",
+    "--manifest-path", (Join-Path $RepoRoot "Cargo.toml"),
+    "-p", "crosspaste-app",
+    "--bin", "crosspaste",
+    "--target", $RustTarget
+)
+if ($Profile -eq "release") {
+    $CliCargoArgs += "--release"
+}
+
+Write-Host "==> Building crosspaste CLI ($Profile | $RustTarget)..."
+& cargo @CliCargoArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "cargo build -p crosspaste-app --bin crosspaste --target $RustTarget failed."
+}
+
+$CliExePath = Join-Path $RepoRoot "target\$RustTarget\$Profile\crosspaste.exe"
+if (-not (Test-Path $CliExePath)) {
+    throw "Expected CLI executable at $CliExePath"
+}
+
 $GenDir = Join-Path $WindowsDir "Generated"
 $NativeDir = Join-Path $GenDir "native"
+$NativeBinDir = Join-Path $NativeDir "bin"
 if (Test-Path $GenDir) {
     Remove-Item -Recurse -Force $GenDir
 }
-New-Item -ItemType Directory -Force -Path $NativeDir | Out-Null
+New-Item -ItemType Directory -Force -Path $NativeBinDir | Out-Null
 
 $ConfigPath = Join-Path $WindowsDir "uniffi.toml"
 Write-Host "==> Generating UniFFI C# bindings ($PinnedTag)..."
@@ -92,10 +115,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Copy-Item -Force $DllPath (Join-Path $NativeDir "crosspaste_ffi.dll")
+Copy-Item -Force $CliExePath (Join-Path $NativeBinDir "crosspaste-cli.exe")
 
 $BindingsFile = Join-Path $GenDir "crosspaste_ffi.cs"
 if (-not (Test-Path $BindingsFile)) {
     throw "Expected generated bindings at $BindingsFile"
 }
 
-Write-Host "==> Generated $BindingsFile and staged $NativeDir\crosspaste_ffi.dll"
+Write-Host "==> Generated $BindingsFile and staged $NativeDir\crosspaste_ffi.dll + $NativeBinDir\crosspaste-cli.exe"

@@ -95,6 +95,21 @@ public interface ICrossPasteHost : IDisposable
     ExportResult ExportPastes(ExportRequest request, TransferProgressListener? listener);
     ImportResult ImportPastes(string archivePath, TransferProgressListener? listener);
 
+    NotificationCenterSnapshot LoadSavedNotifications();
+    NotificationCenterSnapshot CurrentSavedNotifications();
+    bool SaveNotification(
+        string titleKey,
+        string? messageKey,
+        NotificationMessageType messageType,
+        string? onceKey,
+        string[] messageArgs);
+    NotificationCenterSnapshot ClearSavedNotifications();
+    INotificationCenterSubscriptionHandle SubscribeSavedNotifications(NotificationCenterListener listener);
+
+    SettingsSnapshot SeedChangelogVersionIfNeeded();
+    ChangelogEntry[] LoadChangelogEntries();
+    string PluginsDirectory();
+
     void Shutdown();
 }
 
@@ -242,6 +257,23 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.ExportPastes(request, listener);
     public ImportResult ImportPastes(string archivePath, TransferProgressListener? listener)
         => _inner.ImportPastes(archivePath, listener);
+
+    public NotificationCenterSnapshot LoadSavedNotifications() => _inner.LoadSavedNotifications();
+    public NotificationCenterSnapshot CurrentSavedNotifications() => _inner.CurrentSavedNotifications();
+    public bool SaveNotification(
+        string titleKey,
+        string? messageKey,
+        NotificationMessageType messageType,
+        string? onceKey,
+        string[] messageArgs)
+        => _inner.SaveNotification(titleKey, messageKey, messageType, onceKey, messageArgs);
+    public NotificationCenterSnapshot ClearSavedNotifications() => _inner.ClearSavedNotifications();
+    public INotificationCenterSubscriptionHandle SubscribeSavedNotifications(NotificationCenterListener listener)
+        => _inner.SubscribeSavedNotifications(listener);
+
+    public SettingsSnapshot SeedChangelogVersionIfNeeded() => _inner.SeedChangelogVersionIfNeeded();
+    public ChangelogEntry[] LoadChangelogEntries() => _inner.LoadChangelogEntries();
+    public string PluginsDirectory() => _inner.PluginsDirectory();
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
