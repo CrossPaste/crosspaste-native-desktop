@@ -18,16 +18,23 @@ internal sealed partial class NotificationToastOverlay : Grid
 {
     private readonly NotificationStore _store;
     private readonly StackPanel _toastStack;
+    private readonly double _minWidth;
+    private readonly double _maxWidth;
     private ThemePalette _palette;
     private string? _fontUri;
 
     public NotificationToastOverlay(
         NotificationStore store,
         ThemePalette palette,
-        double topPadding = 16.0)
+        double topPadding = 16.0,
+        double horizontalMargin = 16.0,
+        double? minWidth = null,
+        double? maxWidth = null)
     {
         _store = store;
         _palette = palette;
+        _minWidth = minWidth ?? MainWindowMetrics.NotificationMinWidth;
+        _maxWidth = maxWidth ?? MainWindowMetrics.NotificationMaxWidth;
 
         HorizontalAlignment = HorizontalAlignment.Stretch;
         VerticalAlignment = VerticalAlignment.Top;
@@ -39,9 +46,9 @@ internal sealed partial class NotificationToastOverlay : Grid
             Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(16, topPadding, 16, 0),
-            MinWidth = MainWindowMetrics.NotificationMinWidth,
-            MaxWidth = MainWindowMetrics.NotificationMaxWidth,
+            Margin = new Thickness(horizontalMargin, topPadding, horizontalMargin, 0),
+            MinWidth = _minWidth,
+            MaxWidth = _maxWidth,
         };
 
         Children.Add(_toastStack);
@@ -173,8 +180,8 @@ internal sealed partial class NotificationToastOverlay : Grid
 
         return new Border
         {
-            MinWidth = MainWindowMetrics.NotificationMinWidth,
-            MaxWidth = MainWindowMetrics.NotificationMaxWidth,
+            MinWidth = _minWidth,
+            MaxWidth = _maxWidth,
             Padding = new Thickness(14, 10, 14, 10),
             CornerRadius = new CornerRadius(12),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBackground),
