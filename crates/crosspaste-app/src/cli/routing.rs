@@ -27,7 +27,7 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::warn;
 
-use crate::app_startup::DesktopAppStartUpService;
+use crate::app_startup::sync_launch_at_login_from_config;
 use crate::clean::CLEAN_TIME_OPTIONS;
 use crate::config::{AppConfig, ConfigManager, ConfigValue};
 use crate::paste::macos_pasteboard_service::MacosPasteboardService;
@@ -1150,15 +1150,10 @@ async fn handle_config_set(
             }
             if request.key == "enableAutoStartUp"
                 && state.apply_launch_at_login.load(Ordering::Acquire)
-                && let ConfigValue::Bool(enabled) = parsed
             {
+                let config_manager = state.config_manager.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    match DesktopAppStartUpService::for_current_app() {
-                        Ok(startup) => startup.follow_config(enabled),
-                        Err(err) => {
-                            warn!(%err, "Failed to update launch-at-login registration from CLI");
-                        }
-                    }
+                    sync_launch_at_login_from_config(&config_manager);
                 })
                 .await;
             }
@@ -1199,10 +1194,11 @@ fn validate_config_value(key: &str, value: ConfigValue) -> Result<ConfigValue, S
                 CLEAN_TIME_OPTIONS.len() - 1
             ))
         }
-        ("maxNonFilePasteSize" | "maxBackupFileSize" | "maxSyncFileSize", ConfigValue::Int(v))
-            if *v < 1 =>
-        {
+        ("maxNonFilePasteSize" | "maxSyncFileSize", ConfigValue::Int(v)) if *v < 1 => {
             Err(format!("Config '{key}' must be at least 1 MiB."))
+        }
+        ("maxBackupFileSize", ConfigValue::Int(v)) if *v < 0 => {
+            Err("Config 'maxBackupFileSize' must be at least 0 MiB.".into())
         }
         ("pastePanelButtonSize", ConfigValue::String(s)) => {
             match s.trim().to_ascii_lowercase().as_str() {

@@ -647,11 +647,12 @@ fn config_set_validates_ranges_and_rejects_headless_autostart() {
             }
         }
 
-        // Valid values within range succeed.
+        // Valid values within range succeed (including maxBackupFileSize = 0 for reference-only).
         for (key, value) in [
             ("maxStorage", "512"),
             ("cleanupPercentage", "25"),
             ("searchWindowHeight", "360"),
+            ("maxBackupFileSize", "0"),
             ("pastePanelButtonSize", "small"),
             ("proxyType", "socks"),
         ] {
@@ -667,6 +668,7 @@ fn config_set_validates_ranges_and_rejects_headless_autostart() {
         let cfg: HashMap<String, serde_json::Value> =
             client.get_json("/cli/config", None).await.unwrap();
         assert_eq!(cfg["maxStorage"], serde_json::json!(512));
+        assert_eq!(cfg["maxBackupFileSize"], serde_json::json!(0));
         assert_eq!(cfg["proxyType"], serde_json::json!("SOCKS"));
     });
 

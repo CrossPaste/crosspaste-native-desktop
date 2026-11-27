@@ -512,9 +512,17 @@ impl AppModule {
             image_writer: mcp_image_writer,
             image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         };
+        // On Windows, `cli-endpoint.json` carries the loopback TCP bearer token, so keep it
+        // inside the user's private profile directory (`bootstrap.user_dir`) rather than a
+        // user-configured custom storage root (which may be a shared or non-NTFS volume).
+        let cli_endpoint_dir = if cfg!(windows) {
+            &bootstrap.user_dir
+        } else {
+            &effective_storage_root
+        };
         let cli_endpoint_file = CliEndpointFile::new(
-            &effective_storage_root,
-            dev_cli_endpoint_pointer_path(&effective_storage_root),
+            cli_endpoint_dir,
+            dev_cli_endpoint_pointer_path(cli_endpoint_dir),
         );
         let cli_server = Arc::new(CliServer::new(cli_router_state, cli_endpoint_file, None));
 

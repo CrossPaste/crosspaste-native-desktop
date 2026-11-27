@@ -273,39 +273,132 @@ pub fn read_line_no_echo() -> Option<String> {
     }
     #[cfg(windows)]
     {
+        use std::process::Stdio;
+        use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
         use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Console::{
-            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+            SetConsoleCtrlHandler, SetConsoleMode,
         };
 
-        struct ConsoleEchoGuard {
-            handle: HANDLE,
-            orig_mode: u32,
-        }
-        impl Drop for ConsoleEchoGuard {
-            fn drop(&mut self) {
+        // Lock-free state used by the Windows console control handler so Ctrl+C / Ctrl+Break
+        // restores the shared parent console mode before `ExitProcess` skips Rust `Drop`.
+        static ACTIVE_CONSOLE_RESTORE: AtomicBool = AtomicBool::new(false);
+        static ACTIVE_CONSOLE_HANDLE: AtomicIsize = AtomicIsize::new(0);
+        static ACTIVE_CONSOLE_ORIG_MODE: AtomicU32 = AtomicU32::new(0);
+        static ACTIVE_STTY_RESTORE: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "system" fn restore_console_echo_on_ctrl(_ctrl_type: u32) -> i32 {
+            if ACTIVE_CONSOLE_RESTORE.swap(false, Ordering::AcqRel) {
+                let handle = ACTIVE_CONSOLE_HANDLE.load(Ordering::Acquire) as HANDLE;
+                let orig_mode = ACTIVE_CONSOLE_ORIG_MODE.load(Ordering::Acquire);
                 unsafe {
-                    let _ = SetConsoleMode(self.handle, self.orig_mode);
+                    let _ = SetConsoleMode(handle, orig_mode);
+                }
+            }
+            // Return FALSE (0) so the default termination handler proceeds after restoring echo.
+            0
+        }
+
+        unsafe extern "system" fn restore_stty_echo_on_ctrl(_ctrl_type: u32) -> i32 {
+            if ACTIVE_STTY_RESTORE.swap(false, Ordering::AcqRel) {
+                let _ = Command::new("stty")
+                    .arg("echo")
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            0
+        }
+
+        enum WindowsEchoGuard {
+            NativeConsole { handle: HANDLE, orig_mode: u32 },
+            SttyPty,
+        }
+
+        impl Drop for WindowsEchoGuard {
+            fn drop(&mut self) {
+                match self {
+                    Self::NativeConsole { handle, orig_mode } => {
+                        unsafe {
+                            let _ = SetConsoleCtrlHandler(Some(restore_console_echo_on_ctrl), 0);
+                        }
+                        if ACTIVE_CONSOLE_RESTORE.swap(false, Ordering::AcqRel) {
+                            unsafe {
+                                let _ = SetConsoleMode(*handle, *orig_mode);
+                            }
+                        }
+                    }
+                    Self::SttyPty => {
+                        unsafe {
+                            let _ = SetConsoleCtrlHandler(Some(restore_stty_echo_on_ctrl), 0);
+                        }
+                        if ACTIVE_STTY_RESTORE.swap(false, Ordering::AcqRel) {
+                            let _ = Command::new("stty")
+                                .arg("echo")
+                                .stdin(Stdio::inherit())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
                 }
             }
         }
 
         let _guard = if io::stdin().is_terminal() {
             let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                eprintln!("Error: unable to access console handle for hidden PIN input.");
-                return None;
-            }
             let mut orig_mode: u32 = 0;
-            if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
-                eprintln!("Error: unable to disable console echo for hidden PIN input.");
-                return None;
+            let is_native_console = !handle.is_null()
+                && handle != INVALID_HANDLE_VALUE
+                && unsafe { GetConsoleMode(handle, &mut orig_mode) } != 0;
+
+            if is_native_console {
+                ACTIVE_CONSOLE_HANDLE.store(handle as isize, Ordering::Release);
+                ACTIVE_CONSOLE_ORIG_MODE.store(orig_mode, Ordering::Release);
+                ACTIVE_CONSOLE_RESTORE.store(true, Ordering::Release);
+                if unsafe { SetConsoleCtrlHandler(Some(restore_console_echo_on_ctrl), 1) } == 0 {
+                    ACTIVE_CONSOLE_RESTORE.store(false, Ordering::Release);
+                    eprintln!("Error: unable to protect console echo restore handler.");
+                    return None;
+                }
+                if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+                    ACTIVE_CONSOLE_RESTORE.store(false, Ordering::Release);
+                    unsafe {
+                        let _ = SetConsoleCtrlHandler(Some(restore_console_echo_on_ctrl), 0);
+                    }
+                    eprintln!("Error: unable to disable console echo for hidden PIN input.");
+                    return None;
+                }
+                Some(WindowsEchoGuard::NativeConsole { handle, orig_mode })
+            } else {
+                // MSYS2 / Git Bash / Cygwin named-pipe PTYs report `is_terminal() == true` even
+                // though `GetConsoleMode` fails; hide input via `stty -echo` and fail closed if
+                // `stty` is unavailable or returns an error.
+                ACTIVE_STTY_RESTORE.store(true, Ordering::Release);
+                let ctrl_registered =
+                    unsafe { SetConsoleCtrlHandler(Some(restore_stty_echo_on_ctrl), 1) } != 0;
+                let stty_ok = Command::new("stty")
+                    .arg("-echo")
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !stty_ok {
+                    ACTIVE_STTY_RESTORE.store(false, Ordering::Release);
+                    if ctrl_registered {
+                        unsafe {
+                            let _ = SetConsoleCtrlHandler(Some(restore_stty_echo_on_ctrl), 0);
+                        }
+                    }
+                    eprintln!("Error: unable to disable terminal echo for hidden PIN input.");
+                    return None;
+                }
+                Some(WindowsEchoGuard::SttyPty)
             }
-            if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
-                eprintln!("Error: unable to disable console echo for hidden PIN input.");
-                return None;
-            }
-            Some(ConsoleEchoGuard { handle, orig_mode })
         } else {
             None
         };

@@ -25,7 +25,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::app_lock::AppLock;
 use crate::app_module::{AppModule, SyncStartupState};
-use crate::app_startup::DesktopAppStartUpService;
+use crate::app_startup::sync_launch_at_login_from_config;
 use crate::bootstrap::{self, BootstrapError, SingleInstanceBootstrap};
 
 /// Maximum time [`ServiceHost::shutdown`] waits for background runtime threads after
@@ -195,7 +195,6 @@ impl ServiceHost {
         let user_dir = bootstrap.user_dir.clone();
         let data_dir = bootstrap.data_dir.clone();
         let app_instance_id = bootstrap.app_instance_id.clone();
-        let enable_auto_start_up = bootstrap.config.enable_auto_start_up;
 
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
@@ -227,6 +226,12 @@ impl ServiceHost {
             }
         };
 
+        // Sync launch-at-login before starting services and publishing `cli-endpoint.json`,
+        // reading the latest committed config under the shared launch-at-login sync lock.
+        if options.apply_launch_at_login {
+            sync_launch_at_login_from_config(app.config_manager());
+        }
+
         app.cli_server()
             .set_apply_launch_at_login(options.apply_launch_at_login);
         let sync_state = match runtime.block_on(app.start_with_mode(mode)) {
@@ -239,15 +244,6 @@ impl ServiceHost {
                 return Err(ServiceHostError::Startup(error));
             }
         };
-
-        if options.apply_launch_at_login {
-            match DesktopAppStartUpService::for_current_app() {
-                Ok(startup) => startup.follow_config(enable_auto_start_up),
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to initialize launch-at-login service");
-                }
-            }
-        }
 
         Ok(Self {
             mode,

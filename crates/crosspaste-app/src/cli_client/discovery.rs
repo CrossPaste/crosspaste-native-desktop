@@ -81,9 +81,16 @@ impl CliConfigReader {
     }
 
     pub fn resolve_user_data_path(&self) -> PathBuf {
-        // Explicit `CROSSPASTE_USER_DATA_DIR` overrides and debug builds keep storage and
-        // `cli-endpoint.json` inside `default_user_data_dir`, matching `paths::storage_root`.
-        if self.using_override || cfg!(debug_assertions) {
+        self.resolve_user_data_path_for(cfg!(debug_assertions), cfg!(windows))
+    }
+
+    fn resolve_user_data_path_for(&self, is_debug: bool, is_windows: bool) -> PathBuf {
+        // - On Windows, `cli-endpoint.json` carries the loopback TCP bearer token and is always
+        //   written inside `user_dir` (never into a custom `storagePath`).
+        // - In debug builds, `paths::storage_root` ignores `storagePath` and stays in `user_dir`.
+        // - In release Unix builds (including under `CROSSPASTE_USER_DATA_DIR`), `storage_root`
+        //   honors `appConfig.json`'s `storagePath`, so follow it here as well.
+        if is_windows || is_debug {
             return self.default_user_data_dir.clone();
         }
         let config_path = self.default_user_data_dir.join("appConfig.json");
@@ -369,7 +376,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn override_user_data_dir_ignores_custom_storage_path_in_app_config() {
+    fn resolve_user_data_path_matches_platform_and_build_mode_semantics() {
         let dir = tempfile::tempdir().unwrap();
         let custom_storage = tempfile::tempdir().unwrap();
         fs::write(
@@ -383,7 +390,16 @@ mod tests {
         .unwrap();
 
         let reader = CliConfigReader::new_with_dir(dir.path().to_path_buf(), true);
-        assert_eq!(reader.resolve_user_data_path(), dir.path());
+        // Debug builds always stay inside `default_user_data_dir`, matching `paths::storage_root`.
+        assert_eq!(reader.resolve_user_data_path_for(true, false), dir.path());
+        // Release Unix builds follow custom `storagePath` even under `CROSSPASTE_USER_DATA_DIR`.
+        assert_eq!(
+            reader.resolve_user_data_path_for(false, false),
+            custom_storage.path()
+        );
+        // Windows always keeps `cli-endpoint.json` inside the private `user_dir`, never in a
+        // custom storage root.
+        assert_eq!(reader.resolve_user_data_path_for(false, true), dir.path());
         assert_eq!(
             reader.primary_endpoint_file_path(),
             dir.path().join(CLI_ENDPOINT_FILE_NAME)
