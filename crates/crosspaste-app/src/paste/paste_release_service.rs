@@ -70,6 +70,32 @@ impl PasteReleaseService {
         let _ = self.open_graph.set(Arc::downgrade(open_graph));
     }
 
+    /// Kotlin `PasteReleaseService.createLocalPasteData`: inserts a LOADING row for a single local
+    /// item attributed to `source` and immediately runs it through [`Self::release_local_paste_data`].
+    pub fn create_local_paste_data(
+        &self,
+        app_instance_id: &str,
+        paste_item: PasteItem,
+        source: &str,
+    ) -> Result<i64, crosspaste_storage::Error> {
+        let paste = PasteData {
+            app_instance_id: app_instance_id.to_owned(),
+            paste_collection: PasteCollection {
+                paste_items: vec![paste_item.clone()],
+            },
+            paste_type: crosspaste_core::paste::PasteType::INVALID.code,
+            source: Some(source.to_owned()),
+            size: 0,
+            hash: String::new(),
+            paste_state: crosspaste_core::paste::paste_state::LOADING,
+            create_time: crosspaste_core::time::now_epoch_millis(),
+            ..PasteData::default()
+        };
+        let id = self.dao.create_paste_data(&paste, None)?;
+        let released_id = self.release_local_paste_data(id, vec![paste_item], None)?;
+        Ok(released_id.unwrap_or(id))
+    }
+
     /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the
     /// files the items copied are deleted; an empty result after the plugins deletes the row.
     /// `target_app_instance_ids`: `None` syncs to all eligible peers; `Some(empty)` skips syncing

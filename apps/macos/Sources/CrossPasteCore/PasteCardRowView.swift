@@ -126,6 +126,7 @@ public struct PasteCardRowView: View {
     public let tags: [PasteTagViewModel]
     public let pasteTagsState: PasteTagsLoadState
     public let connectedDevices: [ConnectedDeviceViewModel]
+    public let pluginMenuItems: [PluginContributedMenuItem]
     public let isEditingTitle: Bool
     @ObservedObject private var localeStore: LocaleStore
     public let onSelect: () -> Void
@@ -140,6 +141,7 @@ public struct PasteCardRowView: View {
     public let onEndTitleEdit: () -> Void
     public let onCommitTitle: (String, @escaping @MainActor (Bool) -> Void) -> Void
     public let onExtractText: (String) -> Void
+    public let onRunPlugin: (String, String?) -> Void
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
     public let onSyncToDevice: (ConnectedDeviceViewModel) -> Void
@@ -169,6 +171,7 @@ public struct PasteCardRowView: View {
         tags: [PasteTagViewModel],
         pasteTagsState: PasteTagsLoadState = .loaded([]),
         connectedDevices: [ConnectedDeviceViewModel] = [],
+        pluginMenuItems: [PluginContributedMenuItem] = [],
         isEditingTitle: Bool = false,
         localeStore: LocaleStore? = nil,
         onSelect: @escaping () -> Void,
@@ -185,6 +188,7 @@ public struct PasteCardRowView: View {
             Task { @MainActor in done(false) }
         },
         onExtractText: @escaping (String) -> Void = { _ in },
+        onRunPlugin: @escaping (String, String?) -> Void = { _, _ in },
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
         onSyncToDevice: @escaping (ConnectedDeviceViewModel) -> Void = { _ in },
@@ -200,6 +204,7 @@ public struct PasteCardRowView: View {
         self.tags = tags
         self.pasteTagsState = pasteTagsState
         self.connectedDevices = connectedDevices
+        self.pluginMenuItems = pluginMenuItems
         self.isEditingTitle = isEditingTitle
         self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
         self.onSelect = onSelect
@@ -214,6 +219,7 @@ public struct PasteCardRowView: View {
         self.onEndTitleEdit = onEndTitleEdit
         self.onCommitTitle = onCommitTitle
         self.onExtractText = onExtractText
+        self.onRunPlugin = onRunPlugin
         self.onToggleTag = onToggleTag
         self.onRetryLoadTags = onRetryLoadTags
         self.onSyncToDevice = onSyncToDevice
@@ -424,6 +430,22 @@ public struct PasteCardRowView: View {
             if card.kind == .image, let imagePath = card.thumbnailPath {
                 Button(localeStore.t("extract_text")) {
                     onExtractText(imagePath)
+                }
+            }
+
+            ForEach(pluginMenuItems) { pluginItem in
+                if pluginItem.actions.isEmpty {
+                    Button(pluginItem.label) {
+                        onRunPlugin(pluginItem.directoryPath, nil)
+                    }
+                } else {
+                    Menu(pluginItem.label) {
+                        ForEach(pluginItem.actions, id: \.id) { action in
+                            Button(action.label) {
+                                onRunPlugin(pluginItem.directoryPath, action.id)
+                            }
+                        }
+                    }
                 }
             }
 

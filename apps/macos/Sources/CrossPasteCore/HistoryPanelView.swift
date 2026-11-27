@@ -877,6 +877,7 @@ public struct HistoryPanelView: View {
     public let onRequestBubbleAttention: () -> Void
 
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
+    @ObservedObject private var pluginsStore: PluginsStore
     @State private var tagDragState = TagDragReorderState<PasteTagViewModel>(initial: [])
     @State private var tagFramesById: [Int64: CGRect] = [:]
 
@@ -900,6 +901,7 @@ public struct HistoryPanelView: View {
     public init(
         store: HistoryStore,
         notificationStore: NotificationStore? = nil,
+        pluginsStore: PluginsStore? = nil,
         systemAppearance: SystemAppearanceObserver? = nil,
         focusToken: Int,
         previousAppName: String? = nil,
@@ -915,6 +917,7 @@ public struct HistoryPanelView: View {
     ) {
         self.store = store
         self.notificationStore = notificationStore
+        self._pluginsStore = ObservedObject(wrappedValue: pluginsStore ?? PluginsStore())
         self._localeStore = ObservedObject(wrappedValue: store.localeStore)
         self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.focusToken = focusToken
@@ -1432,6 +1435,7 @@ public struct HistoryPanelView: View {
                                             tags: store.tags,
                                             pasteTagsState: store.pasteTagsState(for: card.id),
                                             connectedDevices: store.connectedDevices,
+                                            pluginMenuItems: pluginsStore.contributedMenuItems(for: card.kind),
                                             isEditingTitle: store.editingCardTitlePasteId == card.id,
                                             localeStore: localeStore,
                                             onSelect: {
@@ -1476,6 +1480,13 @@ public struct HistoryPanelView: View {
                                             },
                                             onExtractText: { path in
                                                 store.extractTextFromImage(path: path)
+                                            },
+                                            onRunPlugin: { directoryPath, actionId in
+                                                pluginsStore.runPlugin(
+                                                    directoryPath: directoryPath,
+                                                    pasteId: card.id,
+                                                    actionId: actionId
+                                                )
                                             },
                                             onToggleTag: { tagId in
                                                 store.togglePasteTag(pasteId: card.id, tagId: tagId)

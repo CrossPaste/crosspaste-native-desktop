@@ -676,6 +676,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "indexmap",
+ "libc",
  "mdns-sd",
  "reqwest",
  "scraper",

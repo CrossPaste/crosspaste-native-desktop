@@ -23,6 +23,7 @@ pub mod persist;
 pub mod pid_file;
 pub mod pin_display;
 pub mod platform_utils;
+pub mod plugin;
 pub mod rendering;
 mod secure;
 mod secure_store;

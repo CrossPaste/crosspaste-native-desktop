@@ -20,6 +20,7 @@ mod image_size;
 mod model;
 pub mod notification_center;
 pub mod notifications;
+pub mod plugins;
 mod relative_time;
 pub mod rich_text;
 pub mod settings;
@@ -69,6 +70,10 @@ pub use notification_center::{
 pub use notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
     NotificationService, NotificationSubscriptionHandle, UiNotification,
+};
+pub use plugins::{
+    PluginActionViewModel, PluginItemViewModel, PluginListSnapshot, PluginRunResult,
+    PluginsListener, PluginsService, PluginsSubscriptionHandle, normalize_open_url,
 };
 pub use relative_time::{
     RelativeTime, RelativeTimeUnit, format_relative_time, format_relative_times_now,

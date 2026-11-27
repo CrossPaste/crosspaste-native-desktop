@@ -109,6 +109,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let updateStore: UpdateCheckStore
+    private let pluginsStore: PluginsStore
     private let store: HistoryStore
     private let panelController: FloatingPanelController
     private let mainWindowController: MainWindowController
@@ -143,11 +144,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         self.storageStore = StorageStore()
         self.notificationStore = NotificationStore()
         self.updateStore = UpdateCheckStore()
+        self.pluginsStore = PluginsStore()
         self.store = HistoryStore(localeStore: localeStore)
         self.panelController = FloatingPanelController(
             store: store,
             lifecycle: lifecycle,
-            notificationStore: notificationStore
+            notificationStore: notificationStore,
+            pluginsStore: pluginsStore
         )
         self.mainWindowController = MainWindowController(
             localeStore: localeStore,
@@ -156,7 +159,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             devicesStore: devicesStore,
             storageStore: storageStore,
             notificationStore: notificationStore,
-            updateStore: updateStore
+            updateStore: updateStore,
+            pluginsStore: pluginsStore
         )
         self.pastePanelController = PastePanelWindowController(
             lifecycle: lifecycle,
@@ -284,6 +288,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         mainWindowController.hide()
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
+        pluginsStore.detach()
         storageStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()
@@ -324,6 +329,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             settingsStore.attach(host: host)
             shortcutsStore.attach(host: host)
             notificationStore.attach(host: host)
+            pluginsStore.attach(host: host)
             devicesStore.attach(host: host)
             storageStore.attach(
                 host: host,
@@ -354,6 +360,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func recoverFromMigrationFailure(errorMessage: String) {
         panelController.hidePanel(restoreFocus: false)
         notificationStore.detach()
+        pluginsStore.detach()
         storageStore.detach()
         devicesStore.detach()
         shortcutsStore.detach()

@@ -36,6 +36,9 @@ use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationListener, NotificationMessageType,
     NotificationService, NotificationSubscriptionHandle,
 };
+use crate::plugins::{
+    PluginListSnapshot, PluginRunResult, PluginsListener, PluginsService, PluginsSubscriptionHandle,
+};
 use crate::relative_time::RelativeTime;
 use crate::rich_text::RichTextDocument;
 use crate::settings::{
@@ -61,7 +64,6 @@ use crate::storage::{
 pub struct AppHost {
     sync_status: SyncStatus,
     app_instance_id: String,
-    user_dir: std::path::PathBuf,
     first_launch: bool,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
@@ -69,6 +71,7 @@ pub struct AppHost {
     settings: Arc<SettingsService>,
     shortcuts: Arc<ShortcutsService>,
     devices: Mutex<Option<Arc<DevicesService>>>,
+    plugins: Mutex<Option<Arc<PluginsService>>>,
     storage_transfer: Arc<StorageTransferCoordinator>,
     /// Coordinates long-running storage operations (import, export, clear-untagged) against
     /// storage directory migration: transfers hold a read guard so migration waits for any
@@ -144,6 +147,18 @@ impl AppHost {
             app.sync_client_api.clone(),
             app.pairing_protocol_v3_service.clone(),
             app.qr_token_service().clone(),
+            localization.clone(),
+            notifications.clone(),
+            runtime.clone(),
+        );
+        let plugins = PluginsService::new(
+            app_instance_id.clone(),
+            app.plugin_repository().clone(),
+            paste_dao.clone(),
+            app.paste_tag_dao().clone(),
+            app.paste_release_service().clone(),
+            app.pasteboard_service().cloned(),
+            app.user_data_path_provider().clone(),
             localization.clone(),
             notifications.clone(),
             runtime.clone(),
@@ -245,7 +260,6 @@ impl AppHost {
         Ok(Self {
             sync_status,
             app_instance_id,
-            user_dir,
             first_launch,
             localization,
             notifications,
@@ -253,6 +267,7 @@ impl AppHost {
             settings,
             shortcuts,
             devices: Mutex::new(Some(devices)),
+            plugins: Mutex::new(Some(plugins)),
             storage_transfer,
             storage_lifecycle_lock: RwLock::new(()),
             mcp_update_lock: Mutex::new(()),
@@ -1519,11 +1534,82 @@ impl AppHost {
         load_changelog_entries(&self.localization.current_locale().locale)
     }
 
-    /// Returns the user plugins folder path (`<user_dir>/plugins`), creating it if needed.
+    /// Returns the user plugins folder path (`<storage_root>/plugins`), creating it if needed.
     pub fn plugins_directory(&self) -> Result<String, UiError> {
-        let dir = self.user_dir.join("plugins");
-        let _ = std::fs::create_dir_all(&dir);
-        Ok(dir.to_string_lossy().into_owned())
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(plugins.plugins_directory())
+    }
+
+    /// Returns the latest cached plugin list snapshot localized in the active UI language.
+    pub fn current_plugins(&self) -> Result<PluginListSnapshot, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(plugins.current_snapshot())
+    }
+
+    /// Rescans the plugins directory and rechecks executable dependencies.
+    pub fn reload_plugins(&self) -> Result<PluginListSnapshot, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(plugins.reload())
+    }
+
+    /// Persists the user's enable/disable decision for the plugin at `directory_path`.
+    pub fn set_plugin_enabled(
+        &self,
+        directory_path: String,
+        enabled: bool,
+    ) -> Result<PluginListSnapshot, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(plugins.set_enabled(&directory_path, enabled))
+    }
+
+    /// Subscribes `listener` to plugin list and localization updates.
+    pub fn subscribe_plugins(
+        &self,
+        listener: Arc<dyn PluginsListener>,
+    ) -> Result<PluginsSubscriptionHandle, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        Ok(plugins.subscribe(listener))
+    }
+
+    /// Executes a runnable plugin on `paste_id` (optionally with submenu `action_id`).
+    pub fn run_plugin_on_paste(
+        &self,
+        directory_path: String,
+        paste_id: i64,
+        action_id: Option<String>,
+    ) -> Result<PluginRunResult, UiError> {
+        let plugins = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)?;
+        plugins.run_on_paste(&directory_path, paste_id, action_id.as_deref())
     }
 
     /// Consumes files, images, URLs, or text dropped onto a native window (matching Kotlin
@@ -1571,6 +1657,14 @@ impl AppHost {
             .collect();
         for handle in handles {
             handle.abort();
+        }
+        if let Some(plugins) = self
+            .plugins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            plugins.shutdown();
         }
         if let Some(devices) = self
             .devices

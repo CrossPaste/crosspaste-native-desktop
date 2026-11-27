@@ -1,0 +1,526 @@
+//! Port of Kotlin `com.crosspaste.plugin.ProcessPluginExecutor`.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub const MAX_STDOUT_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Result of one plugin process execution.
+///
+/// `exit_code` is `None` when the run hit the timeout and the process tree was killed.
+/// `stdout_truncated` means stdout went past the size limit, so `stdout` holds only its prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginProcessResult {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+}
+
+/// Runs one plugin command per call: argv without a shell, the plugin directory as working
+/// directory, `input` as UTF-8 on stdin, stdout decoded as UTF-8. On timeout or cancellation the
+/// process group is killed.
+#[derive(Debug, Clone)]
+pub struct ProcessPluginExecutor {
+    pub extra_path_dirs: Vec<String>,
+    pub timeout: Duration,
+    pub pipe_drain_timeout: Duration,
+}
+
+impl Default for ProcessPluginExecutor {
+    fn default() -> Self {
+        Self {
+            extra_path_dirs: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+            pipe_drain_timeout: DEFAULT_PIPE_DRAIN_TIMEOUT,
+        }
+    }
+}
+
+impl ProcessPluginExecutor {
+    pub fn new(extra_path_dirs: Vec<String>) -> Self {
+        Self {
+            extra_path_dirs,
+            ..Self::default()
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        directory: &Path,
+        command: &[String],
+        input: &str,
+        language: &str,
+        cli_binary_path: Option<&str>,
+        action: Option<&str>,
+    ) -> std::io::Result<PluginProcessResult> {
+        let resolved = resolve_plugin_command(directory, command);
+        let Some((program, args)) = resolved.split_first() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "plugin command is empty",
+            ));
+        };
+
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        configure_plugin_environment(
+            &mut env,
+            cli_binary_path,
+            language,
+            action,
+            &self.extra_path_dirs,
+        );
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(directory)
+            .env_clear()
+            .envs(env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        #[cfg(unix)]
+        {
+            // Place the plugin in its own process group so timeout/cancellation kills the entire
+            // process tree, matching Kotlin `killProcessTree`.
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+
+        let stdout_capture = Arc::new(PipeCapture::new(MAX_STDOUT_BYTES));
+        let stderr_capture = Arc::new(PipeCapture::new(MAX_STDERR_BYTES));
+
+        let stdout_task = stdout_pipe.map(|pipe| {
+            let capture = stdout_capture.clone();
+            tokio::spawn(async move {
+                let _ = capture.drain_async(pipe).await;
+            })
+        });
+        let stderr_task = stderr_pipe.map(|pipe| {
+            let capture = stderr_capture.clone();
+            tokio::spawn(async move {
+                let _ = capture.drain_async(pipe).await;
+            })
+        });
+        let input_bytes = input.as_bytes().to_vec();
+        let stdin_task = stdin_pipe.map(|mut pipe| {
+            tokio::spawn(async move {
+                // A plugin may exit without reading its input; broken pipe is expected.
+                let _ = pipe.write_all(&input_bytes).await;
+                let _ = pipe.shutdown().await;
+            })
+        });
+
+        let wait_result = tokio::time::timeout(self.timeout, child.wait()).await;
+
+        match wait_result {
+            Ok(Ok(status)) => {
+                // A grandchild that inherited the pipes can keep them open after the plugin exits;
+                // keep whatever arrived instead of waiting indefinitely for EOF.
+                let drain = async {
+                    if let Some(task) = stdout_task {
+                        let _ = task.await;
+                    }
+                    if let Some(task) = stderr_task {
+                        let _ = task.await;
+                    }
+                };
+                let _ = tokio::time::timeout(self.pipe_drain_timeout, drain).await;
+                if let Some(task) = stdin_task {
+                    task.abort();
+                }
+                Ok(PluginProcessResult {
+                    exit_code: Some(status.code().unwrap_or(-1)),
+                    stdout: decode_plugin_output(&stdout_capture.bytes()),
+                    stderr: decode_plugin_output(&stderr_capture.bytes()),
+                    stdout_truncated: stdout_capture.is_truncated(),
+                })
+            }
+            Ok(Err(error)) => {
+                kill_process_tree(&mut child, pid).await;
+                if let Some(task) = stdout_task {
+                    task.abort();
+                }
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                if let Some(task) = stdin_task {
+                    task.abort();
+                }
+                Err(error)
+            }
+            Err(_) => {
+                kill_process_tree(&mut child, pid).await;
+                if let Some(task) = stdout_task {
+                    task.abort();
+                }
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
+                if let Some(task) = stdin_task {
+                    task.abort();
+                }
+                Ok(PluginProcessResult {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                })
+            }
+        }
+    }
+}
+
+async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid
+        && let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: Sending SIGKILL to the dedicated process group we created with `process_group(0)`.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
+/// Reads a pipe to EOF, keeping at most `limit` bytes. Reading continues past the limit so a
+/// chatty plugin never blocks on a full pipe, and what was kept stays readable while draining.
+pub struct PipeCapture {
+    limit: usize,
+    buffer: Mutex<Vec<u8>>,
+    truncated: AtomicBool,
+}
+
+impl PipeCapture {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            buffer: Mutex::new(Vec::new()),
+            truncated: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Acquire)
+    }
+
+    pub fn push_chunk(&self, chunk: &[u8]) {
+        let mut buf = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let remaining = self.limit.saturating_sub(buf.len());
+        let kept = chunk.len().min(remaining);
+        if kept > 0 {
+            buf.extend_from_slice(&chunk[..kept]);
+        }
+        if kept < chunk.len() {
+            self.truncated.store(true, Ordering::Release);
+        }
+    }
+
+    pub async fn drain_async<R: AsyncRead + Unpin>(&self, mut reader: R) -> std::io::Result<()> {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            self.push_chunk(&chunk[..read]);
+        }
+        Ok(())
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        self.buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// A relative executable containing a path separator (`./tool`, `bin\tool.exe`) resolves against the
+/// plugin directory; bare names (`powershell`) keep the PATH lookup, and arguments resolve through
+/// the working directory.
+pub fn resolve_plugin_command(directory: &Path, command: &[String]) -> Vec<String> {
+    let Some((executable, rest)) = command.split_first() else {
+        return Vec::new();
+    };
+    let is_relative_path = !Path::new(executable).is_absolute()
+        && (executable.contains('/') || executable.contains('\\'));
+    let resolved = if is_relative_path {
+        directory.join(executable).to_string_lossy().into_owned()
+    } else {
+        executable.clone()
+    };
+    let mut out = Vec::with_capacity(command.len());
+    out.push(resolved);
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Drops JVM launcher variables (for parity with Kotlin), appends `extra_path_dirs` once after
+/// inherited `PATH`, sets `PYTHONIOENCODING=utf-8` and `CROSSPASTE_LANGUAGE`, and sets or removes
+/// `CROSSPASTE_ACTION` and `CROSSPASTE_CLI`.
+pub fn configure_plugin_environment(
+    env: &mut HashMap<String, String>,
+    cli_binary_path: Option<&str>,
+    language: &str,
+    action: Option<&str>,
+    extra_path_dirs: &[String],
+) {
+    env.retain(|k, _| {
+        !k.starts_with("JAVA_MAIN_CLASS_") && !k.starts_with("JAVA_STARTED_ON_FIRST_THREAD_")
+    });
+    if !extra_path_dirs.is_empty() {
+        let path_key = env
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .unwrap_or_else(|| "PATH".to_owned());
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let mut path_dirs: Vec<String> = env
+            .get(&path_key)
+            .map(|value| {
+                value
+                    .split(sep)
+                    .filter(|segment| !segment.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for dir in extra_path_dirs {
+            if !path_dirs.iter().any(|existing| existing == dir) {
+                path_dirs.push(dir.clone());
+            }
+        }
+        let sep_str = sep.to_string();
+        env.insert(path_key, path_dirs.join(&sep_str));
+    }
+    env.insert("PYTHONIOENCODING".to_owned(), "utf-8".to_owned());
+    env.insert("CROSSPASTE_LANGUAGE".to_owned(), language.to_owned());
+    if let Some(action) = action {
+        env.insert("CROSSPASTE_ACTION".to_owned(), action.to_owned());
+    } else {
+        env.remove("CROSSPASTE_ACTION");
+    }
+    if let Some(cli) = cli_binary_path {
+        env.insert("CROSSPASTE_CLI".to_owned(), cli.to_owned());
+    } else {
+        env.remove("CROSSPASTE_CLI");
+    }
+}
+
+/// UTF-8 without the BOM Windows PowerShell likes to emit, with CRLF normalized to LF.
+pub fn decode_plugin_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.strip_prefix('\u{FEFF}')
+        .unwrap_or(text.as_ref())
+        .replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn relative_executables_with_separator_resolve_against_plugin_directory() {
+        let plugin_dir = PathBuf::from("/tmp/plugins/demo");
+        assert_eq!(
+            resolve_plugin_command(&plugin_dir, &["bin/tool".into(), "run.sh".into()]),
+            vec![
+                plugin_dir.join("bin/tool").to_string_lossy().into_owned(),
+                "run.sh".to_owned()
+            ]
+        );
+        assert_eq!(
+            resolve_plugin_command(&plugin_dir, &["./tool".into()]),
+            vec![plugin_dir.join("./tool").to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn bare_and_absolute_executables_are_left_for_os_to_resolve() {
+        let plugin_dir = PathBuf::from("/tmp/plugins/demo");
+        assert_eq!(
+            resolve_plugin_command(
+                &plugin_dir,
+                &["powershell".into(), "-File".into(), "run.ps1".into()]
+            ),
+            vec!["powershell", "-File", "run.ps1"]
+        );
+        assert_eq!(
+            resolve_plugin_command(&plugin_dir, &["/bin/sh".into(), "run.sh".into()]),
+            vec!["/bin/sh", "run.sh"]
+        );
+    }
+
+    #[test]
+    fn empty_command_returns_empty_vec() {
+        assert!(resolve_plugin_command(Path::new("/tmp"), &[]).is_empty());
+    }
+
+    #[test]
+    fn environment_drops_launcher_variables_and_injects_plugin_variables() {
+        let mut env = HashMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            (
+                "JAVA_MAIN_CLASS_123".to_owned(),
+                "com.crosspaste.CrossPaste".to_owned(),
+            ),
+            (
+                "JAVA_STARTED_ON_FIRST_THREAD_123".to_owned(),
+                "1".to_owned(),
+            ),
+            ("CROSSPASTE_CLI".to_owned(), "stale".to_owned()),
+        ]);
+
+        configure_plugin_environment(
+            &mut env,
+            Some("/Applications/CrossPaste.app/Contents/bin/crosspaste"),
+            "zh_hant",
+            None,
+            &[],
+        );
+
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            env.get("PYTHONIOENCODING").map(String::as_str),
+            Some("utf-8")
+        );
+        assert_eq!(
+            env.get("CROSSPASTE_CLI").map(String::as_str),
+            Some("/Applications/CrossPaste.app/Contents/bin/crosspaste")
+        );
+        assert_eq!(
+            env.get("CROSSPASTE_LANGUAGE").map(String::as_str),
+            Some("zh_hant")
+        );
+        assert!(!env.keys().any(|k| k.starts_with("JAVA_")));
+        assert!(!env.contains_key("CROSSPASTE_ACTION"));
+
+        configure_plugin_environment(&mut env, None, "en", Some("zh-CN"), &[]);
+        assert_eq!(
+            env.get("CROSSPASTE_ACTION").map(String::as_str),
+            Some("zh-CN")
+        );
+
+        configure_plugin_environment(&mut env, None, "en", None, &[]);
+        assert!(!env.contains_key("CROSSPASTE_CLI"));
+        assert!(!env.contains_key("CROSSPASTE_ACTION"));
+    }
+
+    #[test]
+    fn extra_path_dirs_are_appended_once_after_inherited_path() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let mut env = HashMap::from([("PATH".to_owned(), format!("/usr/bin{sep}/usr/local/bin"))]);
+        configure_plugin_environment(
+            &mut env,
+            None,
+            "en",
+            None,
+            &["/opt/homebrew/bin".into(), "/usr/local/bin".into()],
+        );
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(format!("/usr/bin{sep}/usr/local/bin{sep}/opt/homebrew/bin").as_str())
+        );
+    }
+
+    #[test]
+    fn output_decoding_strips_bom_and_normalizes_crlf() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("你好\r\nworld\r\n".as_bytes());
+        assert_eq!(decode_plugin_output(&bytes), "你好\nworld\n");
+    }
+
+    #[test]
+    fn pipe_capture_keeps_output_up_to_limit_and_flags_rest() {
+        let capture = PipeCapture::new(4);
+        capture.push_chunk(b"hello world");
+        assert_eq!(String::from_utf8(capture.bytes()).unwrap(), "hell");
+        assert!(capture.is_truncated());
+    }
+
+    #[test]
+    fn pipe_capture_within_limit_is_not_truncated() {
+        let capture = PipeCapture::new(64);
+        capture.push_chunk(b"hello");
+        assert_eq!(String::from_utf8(capture.bytes()).unwrap(), "hello");
+        assert!(!capture.is_truncated());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_passes_stdin_env_and_captures_stdout_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ProcessPluginExecutor::default();
+        let result = executor
+            .execute(
+                dir.path(),
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "cat; printf '|%s|%s' \"$CROSSPASTE_LANGUAGE\" \"$CROSSPASTE_ACTION\"; echo err >&2".into(),
+                ],
+                "hello",
+                "zh",
+                None,
+                Some("ja"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "hello|zh|ja");
+        assert_eq!(result.stderr.trim(), "err");
+        assert!(!result.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_kills_process_tree_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_millis(150),
+            ..ProcessPluginExecutor::default()
+        };
+        let result = executor
+            .execute(
+                dir.path(),
+                &["/bin/sh".into(), "-c".into(), "sleep 10".into()],
+                "",
+                "en",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, None);
+    }
+}

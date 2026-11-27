@@ -195,6 +195,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let storageStore: StorageStore
     private let notificationStore: NotificationStore
     private let updateStore: UpdateCheckStore
+    private let pluginsStore: PluginsStore
     public let router: MainWindowRouter
 
     private var window: NSWindow?
@@ -219,6 +220,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore? = nil,
         updateStore: UpdateCheckStore? = nil,
+        pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter? = nil
     ) {
         self.localeStore = localeStore
@@ -228,6 +230,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore ?? NotificationStore()
         self.updateStore = updateStore ?? UpdateCheckStore()
+        self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
         super.init()
     }
@@ -414,6 +417,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             storageStore: storageStore,
             notificationStore: notificationStore,
             updateStore: updateStore,
+            pluginsStore: pluginsStore,
             router: router,
             alwaysOnTop: alwaysOnTop,
             isWindowVisible: isWindowVisible,

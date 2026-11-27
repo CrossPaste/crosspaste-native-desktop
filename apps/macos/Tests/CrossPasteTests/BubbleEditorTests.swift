@@ -708,6 +708,21 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
     func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
     func loadChangelogEntries() -> [ChangelogEntry] { [] }
     func pluginsDirectory() throws -> String { "/tmp/plugins" }
+    func currentPlugins() throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func reloadPlugins() throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 2, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func setPluginEnabled(directoryPath: String, enabled: Bool) throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 3, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func subscribePlugins(listener: PluginsListener) throws -> PluginsSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
+    func runPluginOnPaste(directoryPath: String, pasteId: Int64, actionId: String?) throws -> PluginRunResult {
+        PluginRunResult(openedUrl: nil)
+    }
     func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "StaleSaveProbeHost", code: 0)
