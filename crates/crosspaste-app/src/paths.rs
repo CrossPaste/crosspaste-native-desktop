@@ -6,14 +6,39 @@ use std::path::{Path, PathBuf};
 
 use crate::config::AppConfig;
 
+/// Environment variable overriding the user data directory (matches Kotlin
+/// `NativePlatformPathProvider.USER_DATA_DIR_ENV`).
+pub const USER_DATA_DIR_ENV: &str = "CROSSPASTE_USER_DATA_DIR";
+
+/// Returns the non-blank value of [`USER_DATA_DIR_ENV`], if set.
+pub fn user_data_dir_override() -> Option<PathBuf> {
+    std::env::var_os(USER_DATA_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|path| !path.to_string_lossy().trim().is_empty())
+}
+
 /// The user directory: config, identity, logs, keys.
 ///
-/// Debug builds always use `<repo>/.dev-data`, a copy of real Kotlin data, so
-/// development never touches the installed app's data.
+/// If [`USER_DATA_DIR_ENV`] is set, it overrides the default location (useful for isolated dev and
+/// test instances). Otherwise debug builds always use `<repo>/.dev-data`, a copy of real Kotlin
+/// data, so development never touches the installed app's data.
 pub fn user_dir() -> io::Result<PathBuf> {
+    if let Some(override_dir) = user_data_dir_override() {
+        return Ok(override_dir);
+    }
     if cfg!(debug_assertions) {
         return Ok(dev_data_dir());
     }
+    Ok(platform_user_dir(&home_dir()?))
+}
+
+/// The installed application's default user-data directory on the current platform, ignoring
+/// debug-build `.dev-data` redirection and [`USER_DATA_DIR_ENV`].
+///
+/// Used by development builds to advertise their `cli-endpoint.dev.json` pointer so a
+/// PATH-installed `crosspaste` CLI can discover a running dev instance (matches Kotlin
+/// `installedAppDefaultUserDataDir`).
+pub fn installed_default_user_dir() -> io::Result<PathBuf> {
     Ok(platform_user_dir(&home_dir()?))
 }
 
@@ -60,6 +85,11 @@ pub fn home_dir_name() -> io::Result<String> {
     home.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "home directory has no name"))
+}
+
+/// Default development data directory (`<repo>/.dev-data`).
+pub fn default_dev_data_dir() -> PathBuf {
+    dev_data_dir()
 }
 
 fn dev_data_dir() -> PathBuf {

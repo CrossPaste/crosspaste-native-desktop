@@ -6,6 +6,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crosspaste_core::exception::StandardErrorCode as Code;
 use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
@@ -13,6 +14,9 @@ use crosspaste_crypto::pairing::{PROTOCOL_VERSION, Spake2PakeProvider};
 use crate::app_info_factory::{PAIRING_VERSION, create_app_info};
 use crate::bootstrap::Bootstrap;
 use crate::clean::CleanScheduler;
+use crate::cli::{
+    CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
+};
 use crate::config::PasteSyncConfig;
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::mcp::DesktopMcpServer;
@@ -136,6 +140,7 @@ pub struct AppModule {
         tokio::task::JoinHandle<()>,
     )>,
     paste_server: PasteServer,
+    cli_server: Arc<CliServer>,
     mcp_server: Arc<DesktopMcpServer>,
     transferable_consumer: Arc<TransferableConsumer>,
     oversized_paste_discarded_tx: tokio::sync::watch::Sender<u64>,
@@ -473,14 +478,44 @@ impl AppModule {
         let task_dao = Arc::new(SqlTaskDao::new(database.clone()));
         let clean_scheduler =
             CleanScheduler::new(paste_dao.clone(), task_dao, config_manager.clone());
+        let mcp_image_writer = system_image_writer();
         let mcp_server = Arc::new(DesktopMcpServer::new(
             bootstrap.config.mcp_server_port,
             app_info.clone(),
             paste_dao.clone(),
             paste_tag_dao.clone(),
             user_data_path_provider.clone(),
-            system_image_writer(),
+            mcp_image_writer.clone(),
         ));
+        let cli_pairing_service = Arc::new(CliPairingService::new(
+            app_info.app_instance_id.clone(),
+            config_manager.clone(),
+            discovery.clone(),
+            pairing_protocol_v3_service.clone(),
+            sync_client_api.clone(),
+            sync_manager.clone(),
+        ));
+        let cli_router_state = CliRouterState {
+            app_info: app_info.clone(),
+            cli_pairing_service,
+            config_manager: config_manager.clone(),
+            supports_paste_copy: Arc::new(AtomicBool::new(false)),
+            pasteboard_service: pasteboard_service.clone(),
+            paste_dao: paste_dao.clone(),
+            paste_release_service: paste_release_service.clone(),
+            paste_tag_dao: paste_tag_dao.clone(),
+            open_graph_scheduler: open_graph_scheduler.clone(),
+            sync_manager: sync_manager.clone(),
+            sync_runtime_info_dao: sync_runtime_info_dao.clone(),
+            user_data_path_provider: user_data_path_provider.clone(),
+            image_writer: mcp_image_writer,
+            image_transcode_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let cli_endpoint_file = CliEndpointFile::new(
+            &effective_storage_root,
+            dev_cli_endpoint_pointer_path(&effective_storage_root),
+        );
+        let cli_server = Arc::new(CliServer::new(cli_router_state, cli_endpoint_file, None));
 
         Ok(Self {
             pairing_protocol_v3_service,
@@ -514,6 +549,7 @@ impl AppModule {
             sync_worker: None,
             push_sweep: None,
             paste_server,
+            cli_server,
             mcp_server,
             transferable_consumer,
             oversized_paste_discarded_tx,
@@ -645,6 +681,10 @@ impl AppModule {
 
     pub fn mcp_server(&self) -> &Arc<DesktopMcpServer> {
         &self.mcp_server
+    }
+
+    pub fn cli_server(&self) -> &Arc<CliServer> {
+        &self.cli_server
     }
 
     pub fn clean_delete_drain_notifier(&self) -> Arc<tokio::sync::Notify> {
@@ -824,6 +864,14 @@ impl AppModule {
             }
             Err(error) => return Err(error),
         };
+        self.cli_server
+            .set_supports_paste_copy(mode == LaunchMode::Gui && self.pasteboard_service.is_some());
+        if let Err(error) = self.cli_server.start().await {
+            if mode == LaunchMode::Headless {
+                return Err(error);
+            }
+            tracing::warn!(%error, "CLI server failed to start in GUI mode; continuing without local CLI socket");
+        }
         self.open_graph_scheduler.start();
         self.clean_scheduler.start();
         let bundled_installer = self.bundled_plugin_installer.clone();
@@ -869,6 +917,7 @@ impl AppModule {
             discovery.stop().await;
         }
         self.paste_server.stop().await;
+        self.cli_server.stop().await;
         self.mcp_server.stop().await;
         self.paste_pull_service.stop_downloads().await;
         if let Some((stop, task)) = self.push_sweep.take() {
