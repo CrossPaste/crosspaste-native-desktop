@@ -589,6 +589,10 @@ impl LocalizationService {
             .clone()
     }
 
+    pub(crate) fn subscribe_watch(&self) -> watch::Receiver<LocaleSnapshot> {
+        self.tx.subscribe()
+    }
+
     pub fn supported_locales(&self) -> Vec<LocaleInfo> {
         self.catalog.supported_locales()
     }

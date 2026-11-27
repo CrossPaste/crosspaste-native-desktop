@@ -2048,6 +2048,47 @@ impl AppHost {
         Ok(self.inner.plugins_directory()?)
     }
 
+    pub fn current_plugins(&self) -> Result<PluginListSnapshot, CrossPasteError> {
+        Ok(self.inner.current_plugins()?.into())
+    }
+
+    pub fn reload_plugins(&self) -> Result<PluginListSnapshot, CrossPasteError> {
+        Ok(self.inner.reload_plugins()?.into())
+    }
+
+    pub fn set_plugin_enabled(
+        &self,
+        directory_path: String,
+        enabled: bool,
+        approval: Option<PluginEnableApproval>,
+    ) -> Result<PluginListSnapshot, CrossPasteError> {
+        Ok(self
+            .inner
+            .set_plugin_enabled(directory_path, enabled, approval.map(Into::into))?
+            .into())
+    }
+
+    pub fn subscribe_plugins(
+        &self,
+        listener: Arc<dyn PluginsListener>,
+    ) -> Result<Arc<PluginsSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(PluginsListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_plugins(bridge)?;
+        Ok(Arc::new(PluginsSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn run_plugin_on_paste(
+        &self,
+        directory_path: String,
+        paste_id: i64,
+        action_id: Option<String>,
+    ) -> Result<PluginRunResult, CrossPasteError> {
+        Ok(self
+            .inner
+            .run_plugin_on_paste(directory_path, paste_id, action_id)?
+            .into())
+    }
+
     pub fn consume_dropped_content(
         &self,
         payload: DroppedPastePayload,
@@ -2057,6 +2098,136 @@ impl AppHost {
 
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginEnableApproval {
+    pub id: String,
+    pub version: String,
+    pub paste_types: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+impl From<PluginEnableApproval> for ui::PluginEnableApproval {
+    fn from(a: PluginEnableApproval) -> Self {
+        Self {
+            id: a.id,
+            version: a.version,
+            paste_types: a.paste_types,
+            hosts: a.hosts,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginActionViewModel {
+    pub id: String,
+    pub label: String,
+}
+
+impl From<ui::PluginActionViewModel> for PluginActionViewModel {
+    fn from(a: ui::PluginActionViewModel) -> Self {
+        Self {
+            id: a.id,
+            label: a.label,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginItemViewModel {
+    pub directory_path: String,
+    pub directory_name: String,
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub display_name: String,
+    pub status_text: String,
+    pub has_error_status: bool,
+    pub paste_types: Vec<String>,
+    pub supported_kinds: Vec<PasteKind>,
+    pub hosts: Vec<String>,
+    pub actions: Vec<PluginActionViewModel>,
+    pub enabled: bool,
+    pub toggleable: bool,
+    pub runnable: bool,
+}
+
+impl From<ui::PluginItemViewModel> for PluginItemViewModel {
+    fn from(p: ui::PluginItemViewModel) -> Self {
+        Self {
+            directory_path: p.directory_path,
+            directory_name: p.directory_name,
+            id: p.id,
+            version: p.version,
+            display_name: p.display_name,
+            status_text: p.status_text,
+            has_error_status: p.has_error_status,
+            paste_types: p.paste_types,
+            supported_kinds: p.supported_kinds.into_iter().map(Into::into).collect(),
+            hosts: p.hosts,
+            actions: p.actions.into_iter().map(Into::into).collect(),
+            enabled: p.enabled,
+            toggleable: p.toggleable,
+            runnable: p.runnable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginListSnapshot {
+    pub revision: u64,
+    pub plugins_directory: String,
+    pub plugins: Vec<PluginItemViewModel>,
+}
+
+impl From<ui::PluginListSnapshot> for PluginListSnapshot {
+    fn from(s: ui::PluginListSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            plugins_directory: s.plugins_directory,
+            plugins: s.plugins.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginRunResult {
+    pub opened_url: Option<String>,
+}
+
+impl From<ui::PluginRunResult> for PluginRunResult {
+    fn from(r: ui::PluginRunResult) -> Self {
+        Self {
+            opened_url: r.opened_url,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait PluginsListener: Send + Sync {
+    fn on_plugins_changed(&self, snapshot: PluginListSnapshot);
+}
+
+struct PluginsListenerBridge {
+    foreign: Arc<dyn PluginsListener>,
+}
+
+impl ui::PluginsListener for PluginsListenerBridge {
+    fn on_plugins_changed(&self, snapshot: ui::PluginListSnapshot) {
+        self.foreign.on_plugins_changed(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct PluginsSubscriptionHandle {
+    inner: ui::PluginsSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl PluginsSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
     }
 }
 

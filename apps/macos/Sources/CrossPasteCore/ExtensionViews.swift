@@ -1111,69 +1111,308 @@ public struct McpExtensionView: View {
 }
 
 public struct PluginsExtensionView: View {
+    private static let disabledContentAlpha: Double = 0.38
+
     @ObservedObject public var localeStore: LocaleStore
     @ObservedObject public var settingsStore: SettingsStore
+    @ObservedObject public var pluginsStore: PluginsStore
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var pluginsDir: String = ""
+    @State private var pendingEnablePlugin: PluginItemViewModel?
 
-    public init(localeStore: LocaleStore, settingsStore: SettingsStore) {
+    public init(
+        localeStore: LocaleStore,
+        settingsStore: SettingsStore,
+        pluginsStore: PluginsStore? = nil
+    ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
+        self.pluginsStore = pluginsStore ?? PluginsStore()
+    }
+
+    private var resolvedPluginsDir: String {
+        if !pluginsStore.pluginsDirectory.isEmpty {
+            return pluginsStore.pluginsDirectory
+        }
+        return settingsStore.pluginsDirectory() ?? ""
     }
 
     public var body: some View {
-        MainWindowScrollView {
-            VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
-                SettingSectionCard {
-                    Button {
-                        if !pluginsDir.isEmpty {
-                            NSWorkspace.shared.open(URL(fileURLWithPath: pluginsDir))
-                        }
-                    } label: {
-                        HStack(spacing: CrossPasteUISize.medium) {
-                            SettingIconBadge(icon: .folder, iconColor: theme.iconColors.amber)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(localeStore.t("plugin_directory"))
-                                    .font(theme.font(size: 14, weight: .regular))
-                                    .foregroundStyle(theme.onSurface)
-                                Text(pluginsDir.isEmpty ? "—" : pluginsDir)
-                                    .font(theme.font(size: 12, weight: .regular))
-                                    .foregroundStyle(theme.onSurfaceVariant)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+        ZStack {
+            MainWindowScrollView {
+                VStack(alignment: .leading, spacing: CrossPasteUISize.tiny) {
+                    SettingSectionCard {
+                        Button {
+                            let dir = resolvedPluginsDir
+                            if !dir.isEmpty {
+                                NSWorkspace.shared.open(URL(fileURLWithPath: dir))
                             }
-                            Spacer(minLength: CrossPasteUISize.tiny)
-                            CrossPasteIconView(.chevronRight, size: 20)
-                                .foregroundStyle(theme.onSurfaceVariant)
+                        } label: {
+                            HStack(spacing: CrossPasteUISize.medium) {
+                                SettingIconBadge(icon: .folder, iconColor: theme.iconColors.amber)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(localeStore.t("plugin_directory"))
+                                        .font(theme.font(size: 14, weight: .regular))
+                                        .foregroundStyle(theme.onSurface)
+                                    Text(resolvedPluginsDir.isEmpty ? "—" : resolvedPluginsDir)
+                                        .font(theme.font(size: 12, weight: .regular))
+                                        .foregroundStyle(theme.onSurfaceVariant)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                Spacer(minLength: CrossPasteUISize.tiny)
+                                CrossPasteIconView(.chevronRight, size: 20)
+                                    .foregroundStyle(theme.onSurfaceVariant)
+                            }
+                            .padding(.horizontal, CrossPasteUISize.medium)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, CrossPasteUISize.medium)
-                        .padding(.vertical, 12)
-                        .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        SettingRowDivider()
+
+                        Button {
+                            pluginsStore.reload()
+                        } label: {
+                            HStack(spacing: CrossPasteUISize.medium) {
+                                SettingIconBadge(icon: .refresh, iconColor: theme.iconColors.blue)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(localeStore.t("plugin_reload"))
+                                        .font(theme.font(size: 14, weight: .regular))
+                                        .foregroundStyle(theme.onSurface)
+                                    Text(localeStore.t("plugin_reload_desc"))
+                                        .font(theme.font(size: 12, weight: .regular))
+                                        .foregroundStyle(theme.onSurfaceVariant)
+                                        .lineLimit(2)
+                                }
+                                Spacer(minLength: CrossPasteUISize.tiny)
+                                if pluginsStore.isReloading {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, CrossPasteUISize.medium)
+                            .padding(.vertical, 12)
+                            .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
-                }
 
-                SettingSectionHeader(
-                    title: localeStore.t("installed_plugins"),
-                    topPadding: CrossPasteUISize.medium
-                )
+                    SettingSectionHeader(
+                        title: localeStore.t("installed_plugins"),
+                        topPadding: CrossPasteUISize.medium
+                    )
 
-                SettingSectionCard {
-                    Text(localeStore.t("no_plugins_found"))
-                        .font(theme.font(size: 13, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(CrossPasteUISize.medium)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    SettingSectionCard {
+                        if pluginsStore.plugins.isEmpty {
+                            Text(localeStore.t("no_plugins_found"))
+                                .font(theme.font(size: 13, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(CrossPasteUISize.medium)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ForEach(Array(pluginsStore.plugins.enumerated()), id: \.element.directoryPath) { index, plugin in
+                                if index > 0 {
+                                    SettingRowDivider()
+                                }
+                                pluginRow(plugin)
+                            }
+                        }
+                    }
                 }
+                .padding(.horizontal, CrossPasteUISize.medium)
+                .padding(.bottom, CrossPasteUISize.medium)
             }
-            .padding(.horizontal, CrossPasteUISize.medium)
-            .padding(.bottom, CrossPasteUISize.medium)
+
+            if let plugin = pendingEnablePlugin {
+                enablePluginDialog(for: plugin)
+            }
         }
         .onAppear {
-            pluginsDir = settingsStore.pluginsDirectory() ?? ""
+            // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
+            pluginsStore.reload()
+        }
+        .onChange(of: pluginsStore.plugins) { _, updatedPlugins in
+            guard let pending = pendingEnablePlugin else { return }
+            guard let latest = updatedPlugins.first(where: { $0.directoryPath == pending.directoryPath }),
+                  latest.id == pending.id,
+                  latest.version == pending.version,
+                  latest.pasteTypes == pending.pasteTypes,
+                  latest.hosts == pending.hosts,
+                  latest.toggleable
+            else {
+                pendingEnablePlugin = nil
+                return
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pluginRow(_ plugin: PluginItemViewModel) -> some View {
+        let titleColor = plugin.toggleable
+            ? theme.onSurface
+            : theme.onSurface.opacity(Self.disabledContentAlpha)
+        let subtitleColor: Color = if plugin.hasErrorStatus {
+            theme.error
+        } else if plugin.toggleable {
+            theme.onSurfaceVariant
+        } else {
+            theme.onSurface.opacity(Self.disabledContentAlpha)
+        }
+
+        HStack(spacing: CrossPasteUISize.medium) {
+            SettingIconBadge(icon: .`extension`, iconColor: theme.iconColors.purple)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(plugin.displayName)
+                    .font(theme.font(size: 14, weight: .regular))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Text(plugin.statusText)
+                    .font(theme.font(size: 12, weight: .regular))
+                    .foregroundStyle(subtitleColor)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: CrossPasteUISize.tiny)
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { plugin.enabled },
+                    set: { newValue in
+                        handleToggle(plugin: plugin, enabled: newValue)
+                    }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!plugin.toggleable)
+        }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 10)
+        .frame(minHeight: 60)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard plugin.toggleable else { return }
+            handleToggle(plugin: plugin, enabled: !plugin.enabled)
+        }
+    }
+
+    private func handleToggle(plugin: PluginItemViewModel, enabled: Bool) {
+        guard plugin.toggleable else { return }
+        if enabled {
+            pendingEnablePlugin = plugin
+        } else {
+            pluginsStore.setEnabled(directoryPath: plugin.directoryPath, enabled: false)
+        }
+    }
+
+    @ViewBuilder
+    private func enablePluginDialog(for plugin: PluginItemViewModel) -> some View {
+        let hostsText: String = if plugin.hosts.isEmpty {
+            localeStore.t("plugin_no_declared_hosts")
+        } else {
+            localeStore.t(
+                "plugin_declared_hosts",
+                ["hosts": plugin.hosts.joined(separator: ", ")]
+            )
+        }
+        let metadataLine: String = {
+            let idPart = plugin.id ?? plugin.directoryName
+            let versionPart = plugin.version.map { " \($0)" } ?? ""
+            let typesPart = plugin.pasteTypes.joined(separator: ", ")
+            return "\(idPart)\(versionPart) · \(typesPart)"
+        }()
+
+        ZStack {
+            Color.black.opacity(theme.isDark ? 0.45 : 0.25)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    pendingEnablePlugin = nil
+                }
+
+            VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
+                Text(
+                    localeStore.t(
+                        "enable_plugin_title",
+                        ["name": plugin.displayName]
+                    )
+                )
+                .font(theme.font(size: 17, weight: .semibold))
+                .foregroundStyle(theme.onSurface)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: CrossPasteUISize.medium) {
+                        Text(localeStore.t("enable_plugin_warning"))
+                            .font(theme.font(size: 13, weight: .regular))
+                            .foregroundStyle(theme.onSurfaceVariant)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(metadataLine)
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(hostsText)
+                            .font(theme.font(size: 12, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 220)
+
+                HStack(spacing: CrossPasteUISize.tiny) {
+                    Spacer()
+                    CrossPasteDialogButton(
+                        title: localeStore.t("cancel"),
+                        type: .text
+                    ) {
+                        pendingEnablePlugin = nil
+                    }
+                    CrossPasteDialogButton(
+                        title: localeStore.t("enable"),
+                        type: .filled
+                    ) {
+                        let dir = plugin.directoryPath
+                        let approval: PluginEnableApproval? = {
+                            guard let id = plugin.id, let version = plugin.version else {
+                                return nil
+                            }
+                            return PluginEnableApproval(
+                                id: id,
+                                version: version,
+                                pasteTypes: plugin.pasteTypes,
+                                hosts: plugin.hosts
+                            )
+                        }()
+                        pendingEnablePlugin = nil
+                        pluginsStore.setEnabled(
+                            directoryPath: dir,
+                            enabled: true,
+                            approval: approval
+                        )
+                    }
+                }
+            }
+            .padding(CrossPasteUISize.xLarge)
+            .frame(width: 360)
+            .background(theme.sectionCardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(theme.outlineVariant, lineWidth: 1)
+            )
+            .shadow(color: Color.black.opacity(theme.isDark ? 0.5 : 0.18), radius: 20, x: 0, y: 8)
         }
     }
 }
