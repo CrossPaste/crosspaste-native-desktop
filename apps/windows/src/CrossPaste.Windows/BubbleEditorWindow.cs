@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.System;
 using Windows.UI.Core;
@@ -51,6 +52,8 @@ internal sealed class BubbleEditorWindow : Window
     private bool _isClosing;
     private bool _isClosingForShutdown;
     private bool _ignoreFocusLoss;
+    private bool _pendingFocusLossCheck;
+    private nint _pendingNextActiveHwnd;
     private CancellationTokenSource? _gracePeriodCts;
     private CancellationTokenSource? _attentionCts;
     private CancellationTokenSource? _richDebounceCts;
@@ -66,9 +69,7 @@ internal sealed class BubbleEditorWindow : Window
     private RichTextDocument? _richSavedDocument;
     private RichTextDocument? _richCurrentDocument;
     private EditHistoryStack<RichTextDocument>? _richHistory;
-    private uint _richDefaultTextArgb;
-    private uint _richEditorBackgroundArgb;
-    private uint _richTomDefaultBackgroundArgb;
+    private bool _richHasPendingReadback;
     private bool _suppressRichTextChanged;
 
     // Shared toolbar button references for live enable/active updates
@@ -143,10 +144,14 @@ internal sealed class BubbleEditorWindow : Window
             VerticalAlignment = VerticalAlignment.Stretch,
         };
 
+        // Keep the outer bubble shell in physical left-to-right coordinates so the XAML bubble
+        // silhouette and Win32 GDI SetWindowRgn stay aligned in RTL locales; RTL is applied only
+        // to the inner editor host (_bodyHost).
         _rootGrid = new Grid
         {
             Width = BubbleWindowMetrics.WindowWidth,
             Height = BubbleWindowMetrics.WindowHeight,
+            FlowDirection = FlowDirection.LeftToRight,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
         };
@@ -258,6 +263,8 @@ internal sealed class BubbleEditorWindow : Window
         CancelAttentionAnimation();
         CancelRichDebounce();
         _ignoreFocusLoss = false;
+        _pendingFocusLossCheck = false;
+        _pendingNextActiveHwnd = 0;
         _attentionFlashPath.Opacity = 0.0;
 
         _store.Close();
@@ -298,7 +305,8 @@ internal sealed class BubbleEditorWindow : Window
         _fontUri = fontUri;
 
         _rootGrid.RequestedTheme = palette.IsDark ? ElementTheme.Dark : ElementTheme.Light;
-        _rootGrid.FlowDirection = _localeStore.IsRightToLeft
+        _rootGrid.FlowDirection = FlowDirection.LeftToRight;
+        _bodyHost.FlowDirection = _localeStore.IsRightToLeft
             ? FlowDirection.RightToLeft
             : FlowDirection.LeftToRight;
 
@@ -310,8 +318,6 @@ internal sealed class BubbleEditorWindow : Window
 
         if (_store.IsOpen)
         {
-            // Preserve live edits across theme/locale updates by re-rendering only when not editing
-            // or updating container colors in place.
             if (_store.Session is not null)
             {
                 RefreshMountedEditorVisuals();
@@ -388,8 +394,15 @@ internal sealed class BubbleEditorWindow : Window
 
     private void HandleDeactivated(nint nextActiveHwnd)
     {
-        if (!_isVisible || _isClosing || _ignoreFocusLoss || _isClosingForShutdown)
+        if (!_isVisible || _isClosing || _isClosingForShutdown)
         {
+            return;
+        }
+
+        if (_ignoreFocusLoss)
+        {
+            _pendingFocusLossCheck = true;
+            _pendingNextActiveHwnd = nextActiveHwnd;
             return;
         }
 
@@ -410,6 +423,8 @@ internal sealed class BubbleEditorWindow : Window
     {
         CancelGracePeriod();
         _ignoreFocusLoss = true;
+        _pendingFocusLossCheck = false;
+        _pendingNextActiveHwnd = 0;
         var cts = new CancellationTokenSource();
         _gracePeriodCts = cts;
         _ = ClearGracePeriodAsync(cts.Token);
@@ -420,9 +435,18 @@ internal sealed class BubbleEditorWindow : Window
         try
         {
             await Task.Delay(BubbleWindowMetrics.FocusLossGracePeriodMs, token);
-            if (!token.IsCancellationRequested)
+            if (token.IsCancellationRequested)
             {
-                _ignoreFocusLoss = false;
+                return;
+            }
+
+            _ignoreFocusLoss = false;
+            if (_pendingFocusLossCheck)
+            {
+                var pendingHwnd = _pendingNextActiveHwnd;
+                _pendingFocusLossCheck = false;
+                _pendingNextActiveHwnd = 0;
+                HandleDeactivated(pendingHwnd);
             }
         }
         catch (TaskCanceledException)
@@ -629,12 +653,26 @@ internal sealed class BubbleEditorWindow : Window
             }
             else
             {
+                ApplySavingLock(_store.IsSaving);
                 UpdateToolbarButtonStates();
             }
             return;
         }
 
         RenderNonSessionState();
+    }
+
+    private void ApplySavingLock(bool isSaving)
+    {
+        if (_plainTextBox is not null)
+        {
+            _plainTextBox.IsReadOnly = isSaving;
+        }
+
+        if (_richEditBox is not null)
+        {
+            _richEditBox.IsReadOnly = isSaving;
+        }
     }
 
     private void RenderNonSessionState()
@@ -725,6 +763,7 @@ internal sealed class BubbleEditorWindow : Window
         _richSavedDocument = null;
         _richCurrentDocument = null;
         _richHistory = null;
+        _richHasPendingReadback = false;
         _toolbarPill = null;
         _boldButton = null;
         _italicButton = null;
@@ -747,7 +786,12 @@ internal sealed class BubbleEditorWindow : Window
     private void MountPlainTextEditor(PasteEditSession session)
     {
         _plainOriginalText = BubbleColorAccessibility.NormalizeLineEndingsToLf(session.Text);
-        _plainHistory = new EditHistoryStack<string>(_plainOriginalText, comparer: StringComparer.Ordinal);
+        _plainHistory = new EditHistoryStack<string>(
+            _plainOriginalText,
+            maxSize: EditHistoryStack<string>.DefaultMaxSize,
+            comparer: StringComparer.Ordinal,
+            maxTotalWeight: EditHistoryStack<string>.DefaultMaxMemoryBytes,
+            weightSelector: RichTextDocumentHelpers.EstimatePlainTextBytes);
 
         var textBox = new TextBox
         {
@@ -766,6 +810,10 @@ internal sealed class BubbleEditorWindow : Window
         ScrollViewer.SetHorizontalScrollBarVisibility(textBox, ScrollBarVisibility.Disabled);
         ThemeBrushHelper.ApplyFontFamily(textBox, _fontUri);
         ApplyBorderlessTextInputResources(textBox, _palette.Scheme.OnSurface);
+
+        // Replace WinUI's default TextCommandBarFlyout so context-menu Undo/Redo share
+        // `_plainHistory` instead of mutating TextBox's separate native undo stack.
+        textBox.ContextFlyout = BuildPlainTextContextFlyout(textBox);
 
         textBox.TextChanged += PlainTextBox_TextChanged;
         textBox.PreviewKeyDown += PlainTextBox_PreviewKeyDown;
@@ -801,12 +849,130 @@ internal sealed class BubbleEditorWindow : Window
         container.Children.Add(BuildFloatingToolbar(isRichText: false));
 
         _bodyHost.Children.Add(container);
+        ApplySavingLock(_store.IsSaving);
         UpdateToolbarButtonStates();
+    }
+
+    private MenuFlyout BuildPlainTextContextFlyout(TextBox textBox)
+    {
+        var undoItem = new MenuFlyoutItem { Text = "Undo" };
+        undoItem.Click += (_, _) => PerformPlainUndo();
+
+        var redoItem = new MenuFlyoutItem { Text = "Redo" };
+        redoItem.Click += (_, _) => PerformPlainRedo();
+
+        var cutItem = new MenuFlyoutItem { Text = _localeStore.T("cut") };
+        cutItem.Click += (_, _) => CutPlainSelection(textBox);
+
+        var copyItem = new MenuFlyoutItem { Text = _localeStore.T("copy") };
+        copyItem.Click += (_, _) => CopyPlainSelection(textBox);
+
+        var pasteItem = new MenuFlyoutItem { Text = _localeStore.T("paste") };
+        pasteItem.Click += (_, _) => _ = PastePlainIntoSelectionAsync(textBox);
+
+        var selectAllItem = new MenuFlyoutItem { Text = "Select All" };
+        selectAllItem.Click += (_, _) => textBox.SelectAll();
+
+        var flyout = new MenuFlyout();
+        flyout.Items.Add(undoItem);
+        flyout.Items.Add(redoItem);
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(cutItem);
+        flyout.Items.Add(copyItem);
+        flyout.Items.Add(pasteItem);
+        flyout.Items.Add(new MenuFlyoutSeparator());
+        flyout.Items.Add(selectAllItem);
+
+        flyout.Opening += (_, _) =>
+        {
+            var canEdit = !_store.IsSaving && !textBox.IsReadOnly;
+            var hasSelection = textBox.SelectionLength > 0;
+            undoItem.IsEnabled = canEdit && (_plainHistory?.CanUndo ?? false);
+            redoItem.IsEnabled = canEdit && (_plainHistory?.CanRedo ?? false);
+            cutItem.IsEnabled = canEdit && hasSelection;
+            copyItem.IsEnabled = hasSelection;
+            pasteItem.IsEnabled = canEdit;
+            selectAllItem.IsEnabled = (textBox.Text?.Length ?? 0) > 0;
+            cutItem.Text = _localeStore.T("cut");
+            copyItem.Text = _localeStore.T("copy");
+            pasteItem.Text = _localeStore.T("paste");
+        };
+
+        return flyout;
+    }
+
+    private void CopyPlainSelection(TextBox textBox)
+    {
+        if (textBox.SelectionLength <= 0 || string.IsNullOrEmpty(textBox.SelectedText))
+        {
+            return;
+        }
+
+        _ = Win32Interop.CopyPlainTextToClipboard(_hwnd, textBox.SelectedText);
+    }
+
+    private void CutPlainSelection(TextBox textBox)
+    {
+        if (_store.IsSaving || textBox.IsReadOnly || textBox.SelectionLength <= 0)
+        {
+            return;
+        }
+
+        var selected = textBox.SelectedText;
+        if (!string.IsNullOrEmpty(selected))
+        {
+            _ = Win32Interop.CopyPlainTextToClipboard(_hwnd, selected);
+        }
+
+        ReplacePlainSelection(textBox, string.Empty);
+    }
+
+    private async Task PastePlainIntoSelectionAsync(TextBox textBox)
+    {
+        if (_store.IsSaving || textBox.IsReadOnly)
+        {
+            return;
+        }
+
+        try
+        {
+            var content = Clipboard.GetContent();
+            if (content is null || !content.Contains(StandardDataFormats.Text))
+            {
+                return;
+            }
+
+            var pasted = await content.GetTextAsync();
+            if (_store.IsSaving || textBox.IsReadOnly || _plainTextBox != textBox)
+            {
+                return;
+            }
+
+            if (pasted is not null)
+            {
+                ReplacePlainSelection(textBox, BubbleColorAccessibility.NormalizeLineEndingsToLf(pasted));
+            }
+        }
+        catch
+        {
+            // Ignore transient clipboard access errors from competing apps.
+        }
+    }
+
+    private static void ReplacePlainSelection(TextBox textBox, string replacement)
+    {
+        var current = textBox.Text ?? string.Empty;
+        var start = Math.Clamp(textBox.SelectionStart, 0, current.Length);
+        var length = Math.Clamp(textBox.SelectionLength, 0, current.Length - start);
+        var updated = string.Concat(current.AsSpan(0, start), replacement, current.AsSpan(start + length));
+        textBox.Text = updated;
+        textBox.SelectionStart = start + replacement.Length;
+        textBox.SelectionLength = 0;
     }
 
     private void PlainTextBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_suppressPlainTextChanged || _plainTextBox is null || _plainHistory is null)
+        if (_suppressPlainTextChanged || _store.IsSaving || _plainTextBox is null || _plainHistory is null)
         {
             return;
         }
@@ -825,9 +991,25 @@ internal sealed class BubbleEditorWindow : Window
             return;
         }
 
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            HideBubble(restoreSearchFocus: true);
+            return;
+        }
+
         var isCtrl = IsModifierDown(VirtualKey.Control);
         var isShift = IsModifierDown(VirtualKey.Shift);
         var isAlt = IsModifierDown(VirtualKey.Menu);
+
+        if (_store.IsSaving)
+        {
+            if (isCtrl && !isAlt && e.Key is VirtualKey.S or VirtualKey.Z or VirtualKey.Y or VirtualKey.X or VirtualKey.V)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
 
         if (isCtrl && !isAlt && !isShift && e.Key == VirtualKey.S)
         {
@@ -847,13 +1029,6 @@ internal sealed class BubbleEditorWindow : Window
         {
             e.Handled = true;
             PerformPlainRedo();
-            return;
-        }
-
-        if (e.Key == VirtualKey.Escape)
-        {
-            e.Handled = true;
-            HideBubble(restoreSearchFocus: true);
         }
     }
 
@@ -864,7 +1039,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformPlainUndo()
     {
-        if (_plainHistory is null || _plainTextBox is null || !_plainHistory.TryUndo(out var previous))
+        if (_store.IsSaving || _plainHistory is null || _plainTextBox is null || !_plainHistory.TryUndo(out var previous))
         {
             return;
         }
@@ -875,7 +1050,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformPlainRedo()
     {
-        if (_plainHistory is null || _plainTextBox is null || !_plainHistory.TryRedo(out var next))
+        if (_store.IsSaving || _plainHistory is null || _plainTextBox is null || !_plainHistory.TryRedo(out var next))
         {
             return;
         }
@@ -913,6 +1088,7 @@ internal sealed class BubbleEditorWindow : Window
         }
 
         var textToSave = _plainHistory.Current;
+        ApplySavingLock(true);
         _store.SaveText(session.PasteId, textToSave, session.OriginalContentHash, saved =>
         {
             if (saved)
@@ -920,6 +1096,11 @@ internal sealed class BubbleEditorWindow : Window
                 _plainOriginalText = textToSave;
                 _plainHistory?.Reset(textToSave);
                 HideBubble(restoreSearchFocus: true);
+            }
+            else
+            {
+                ApplySavingLock(false);
+                UpdateToolbarButtonStates();
             }
         });
     }
@@ -933,13 +1114,17 @@ internal sealed class BubbleEditorWindow : Window
         var initialDoc = RichTextDocumentHelpers.Normalize(session.RichDocument);
         _richSavedDocument = initialDoc;
         _richCurrentDocument = initialDoc;
-        _richHistory = new EditHistoryStack<RichTextDocument>(initialDoc, comparer: RichTextDocumentComparer.Instance);
+        _richHasPendingReadback = false;
+        _richHistory = new EditHistoryStack<RichTextDocument>(
+            initialDoc,
+            maxSize: EditHistoryStack<RichTextDocument>.DefaultMaxSize,
+            comparer: RichTextDocumentComparer.Instance,
+            maxTotalWeight: EditHistoryStack<RichTextDocument>.DefaultMaxMemoryBytes,
+            weightSelector: RichTextDocumentHelpers.EstimateRichTextBytes);
 
         var (bgArgb, textArgb) = BubbleColorAccessibility.ResolveHtmlEditorColors(
             session.HtmlBackgroundArgb,
             _palette);
-        _richEditorBackgroundArgb = bgArgb;
-        _richDefaultTextArgb = textArgb;
 
         var defaultTextColor = ThemeBrushHelper.ColorFromArgb(textArgb);
         var fontFamilyName = FontUriHelper.FamilyNameFromUri(_fontUri);
@@ -961,18 +1146,14 @@ internal sealed class BubbleEditorWindow : Window
         ThemeBrushHelper.ApplyFontFamily(richEdit, _fontUri);
         ApplyBorderlessTextInputResources(richEdit, textArgb);
 
-        // Disable TOM's built-in undo stack so our bounded 50-entry EditHistoryStack is the sole
-        // source of truth across both typing and formatting toggles (matching macOS allowsUndo=false).
+        // Disable TOM's built-in undo stack so our bounded EditHistoryStack is the sole source of
+        // truth across both typing and formatting toggles (matching macOS allowsUndo=false).
         richEdit.Document.UndoLimit = 0;
 
         _suppressRichTextChanged = true;
         try
         {
-            _richTomDefaultBackgroundArgb = RichEditDocumentAdapter.LoadDocument(
-                richEdit,
-                initialDoc,
-                defaultTextColor,
-                fontFamilyName);
+            RichEditDocumentAdapter.LoadDocument(richEdit, initialDoc, fontFamilyName);
         }
         finally
         {
@@ -1014,23 +1195,23 @@ internal sealed class BubbleEditorWindow : Window
         container.Children.Add(BuildFloatingToolbar(isRichText: true));
 
         _bodyHost.Children.Add(container);
+        ApplySavingLock(_store.IsSaving);
         UpdateToolbarButtonStates();
     }
 
     private void RichEditBox_TextChanged(object sender, RoutedEventArgs e)
     {
-        if (_suppressRichTextChanged || _richEditBox is null)
+        if (_suppressRichTextChanged || _store.IsSaving || _richEditBox is null)
         {
             return;
         }
 
-        var updated = RichEditDocumentAdapter.ReadDocument(
-            _richEditBox,
-            _richDefaultTextArgb,
-            _richEditorBackgroundArgb,
-            _richTomDefaultBackgroundArgb);
-
-        OnRichDocumentEdited(updated, immediate: false);
+        // Defer full RTF readback until typing pauses (300 ms debounce), matching Kotlin
+        // `PasteHtmlEditContentView.kt` so keystrokes never block the UI thread on large documents.
+        _richHasPendingReadback = true;
+        _richHistory?.ClearRedo();
+        ScheduleRichHistoryDebounce();
+        UpdateToolbarButtonStates();
     }
 
     private void RichEditBox_SelectionChanged(object sender, RoutedEventArgs e)
@@ -1048,9 +1229,28 @@ internal sealed class BubbleEditorWindow : Window
             return;
         }
 
+        if (e.Key == VirtualKey.Escape)
+        {
+            e.Handled = true;
+            HideBubble(restoreSearchFocus: true);
+            return;
+        }
+
         var isCtrl = IsModifierDown(VirtualKey.Control);
         var isShift = IsModifierDown(VirtualKey.Shift);
         var isAlt = IsModifierDown(VirtualKey.Menu);
+
+        if (_store.IsSaving)
+        {
+            if (isCtrl && !isAlt
+                && e.Key is VirtualKey.S or VirtualKey.Z or VirtualKey.Y
+                    or VirtualKey.B or VirtualKey.I or VirtualKey.U
+                    or VirtualKey.X or VirtualKey.V)
+            {
+                e.Handled = true;
+            }
+            return;
+        }
 
         if (isCtrl && !isAlt && !isShift)
         {
@@ -1086,77 +1286,45 @@ internal sealed class BubbleEditorWindow : Window
         {
             e.Handled = true;
             PerformRichRedo();
-            return;
-        }
-
-        if (e.Key == VirtualKey.Escape)
-        {
-            e.Handled = true;
-            HideBubble(restoreSearchFocus: true);
         }
     }
 
     private bool RichHasChanges =>
-        _richCurrentDocument is not null
-        && _richSavedDocument is not null
-        && !RichTextDocumentComparer.Instance.Equals(_richCurrentDocument, _richSavedDocument);
+        _richHasPendingReadback
+        || (_richCurrentDocument is not null
+            && _richSavedDocument is not null
+            && !RichTextDocumentComparer.Instance.Equals(_richCurrentDocument, _richSavedDocument));
 
     private bool RichCanUndo =>
         _richHistory is not null
-        && (_richHistory.CanUndo
+        && (_richHasPendingReadback
+            || _richHistory.CanUndo
             || (_richCurrentDocument is not null
                 && !RichTextDocumentComparer.Instance.Equals(_richCurrentDocument, _richHistory.Current)));
 
     private bool RichCanRedo =>
-        _richHistory is not null
+        !_richHasPendingReadback
+        && _richHistory is not null
         && _richHistory.CanRedo
         && _richCurrentDocument is not null
         && RichTextDocumentComparer.Instance.Equals(_richCurrentDocument, _richHistory.Current);
 
-    private void OnRichDocumentEdited(RichTextDocument updated, bool immediate)
-    {
-        if (_richHistory is null)
-        {
-            return;
-        }
-
-        if (_richCurrentDocument is null
-            || !RichTextDocumentComparer.Instance.Equals(updated, _richCurrentDocument))
-        {
-            _richHistory.ClearRedo();
-        }
-
-        _richCurrentDocument = updated;
-
-        if (immediate)
-        {
-            CancelRichDebounce();
-            _richHistory.Push(updated);
-        }
-        else
-        {
-            ScheduleRichHistoryPush(updated);
-        }
-
-        UpdateToolbarButtonStates();
-    }
-
-    private void ScheduleRichHistoryPush(RichTextDocument doc)
+    private void ScheduleRichHistoryDebounce()
     {
         CancelRichDebounce();
         var cts = new CancellationTokenSource();
         _richDebounceCts = cts;
-        _ = DebounceRichHistoryAsync(doc, cts.Token);
+        _ = DebounceRichHistoryAsync(cts.Token);
     }
 
-    private async Task DebounceRichHistoryAsync(RichTextDocument doc, CancellationToken token)
+    private async Task DebounceRichHistoryAsync(CancellationToken token)
     {
         try
         {
             await Task.Delay(BubbleWindowMetrics.RichTextHistoryDebounceMs, token);
-            if (!token.IsCancellationRequested && _richHistory is not null)
+            if (!token.IsCancellationRequested)
             {
-                _richHistory.Push(doc);
+                FlushPendingRichReadback(pushToHistory: true);
                 UpdateToolbarButtonStates();
             }
         }
@@ -1165,11 +1333,42 @@ internal sealed class BubbleEditorWindow : Window
         }
     }
 
-    private void ToggleRichFormat(RichTextFormatToggle toggle)
+    private void FlushPendingRichReadback(bool pushToHistory)
     {
-        if (_richEditBox is null)
+        if (!_richHasPendingReadback || _richEditBox is null)
         {
             return;
+        }
+
+        CancelRichDebounce();
+        _richHasPendingReadback = false;
+
+        var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+        if (_richCurrentDocument is null
+            || !RichTextDocumentComparer.Instance.Equals(updated, _richCurrentDocument))
+        {
+            _richHistory?.ClearRedo();
+            _richCurrentDocument = updated;
+        }
+
+        if (pushToHistory && _richCurrentDocument is not null)
+        {
+            _richHistory?.Push(_richCurrentDocument);
+        }
+    }
+
+    private void ToggleRichFormat(RichTextFormatToggle toggle)
+    {
+        if (_store.IsSaving || _richEditBox is null)
+        {
+            return;
+        }
+
+        // Capture any pending typed text into the current snapshot before applying formatting so
+        // Undo steps cleanly back to the pre-format text.
+        if (_richHasPendingReadback)
+        {
+            FlushPendingRichReadback(pushToHistory: true);
         }
 
         bool modified;
@@ -1185,24 +1384,28 @@ internal sealed class BubbleEditorWindow : Window
 
         if (modified)
         {
-            var updated = RichEditDocumentAdapter.ReadDocument(
-                _richEditBox,
-                _richDefaultTextArgb,
-                _richEditorBackgroundArgb,
-                _richTomDefaultBackgroundArgb);
-            OnRichDocumentEdited(updated, immediate: true);
+            CancelRichDebounce();
+            _richHasPendingReadback = false;
+            var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+            _richHistory?.ClearRedo();
+            _richCurrentDocument = updated;
+            _richHistory?.Push(updated);
+            UpdateToolbarButtonStates();
         }
-
-        UpdateRichFormatButtonHighlights();
+        else
+        {
+            UpdateRichFormatButtonHighlights();
+        }
     }
 
     private void PerformRichUndo()
     {
-        if (_richHistory is null || _richEditBox is null)
+        if (_store.IsSaving || _richHistory is null || _richEditBox is null)
         {
             return;
         }
 
+        FlushPendingRichReadback(pushToHistory: false);
         CancelRichDebounce();
         if (_richCurrentDocument is not null
             && !RichTextDocumentComparer.Instance.Equals(_richCurrentDocument, _richHistory.Current))
@@ -1222,7 +1425,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformRichRedo()
     {
-        if (!RichCanRedo || _richHistory is null || _richEditBox is null)
+        if (_store.IsSaving || !RichCanRedo || _richHistory is null || _richEditBox is null)
         {
             return;
         }
@@ -1249,10 +1452,9 @@ internal sealed class BubbleEditorWindow : Window
         try
         {
             var prevStart = _richEditBox.Document.Selection.StartPosition;
-            _richTomDefaultBackgroundArgb = RichEditDocumentAdapter.LoadDocument(
+            RichEditDocumentAdapter.LoadDocument(
                 _richEditBox,
                 doc,
-                ThemeBrushHelper.ColorFromArgb(_richDefaultTextArgb),
                 FontUriHelper.FamilyNameFromUri(_fontUri));
             _richEditBox.Document.GetText(TextGetOptions.None, out var fullText);
             var maxPos = Math.Max(0, (fullText?.Length ?? 1) - 1);
@@ -1267,13 +1469,21 @@ internal sealed class BubbleEditorWindow : Window
 
     private void TriggerRichSave()
     {
-        if (!RichHasChanges || _store.IsSaving || _store.Session is not PasteEditSession session || _richCurrentDocument is null)
+        if (_store.IsSaving || _store.Session is not PasteEditSession session)
         {
+            return;
+        }
+
+        FlushPendingRichReadback(pushToHistory: false);
+        if (!RichHasChanges || _richCurrentDocument is null)
+        {
+            UpdateToolbarButtonStates();
             return;
         }
 
         CancelRichDebounce();
         var docToSave = _richCurrentDocument;
+        ApplySavingLock(true);
         _store.SaveRichText(session.PasteId, docToSave, session.OriginalContentHash, saved =>
         {
             if (saved)
@@ -1281,6 +1491,11 @@ internal sealed class BubbleEditorWindow : Window
                 _richSavedDocument = docToSave;
                 _richHistory?.Reset(docToSave);
                 HideBubble(restoreSearchFocus: true);
+            }
+            else
+            {
+                ApplySavingLock(false);
+                UpdateToolbarButtonStates();
             }
         });
     }
@@ -1449,9 +1664,15 @@ internal sealed class BubbleEditorWindow : Window
 
     private void UpdateToolbarButtonStates()
     {
+        var isSaving = _store.IsSaving;
         var isRich = _richEditBox is not null;
-        var canUndo = isRich ? RichCanUndo : (_plainHistory?.CanUndo ?? false);
-        var canRedo = isRich ? RichCanRedo : (_plainHistory?.CanRedo ?? false);
+        var canUndo = !isSaving && (isRich ? RichCanUndo : (_plainHistory?.CanUndo ?? false));
+        var canRedo = !isSaving && (isRich ? RichCanRedo : (_plainHistory?.CanRedo ?? false));
+
+        if (_boldButton is not null) _boldButton.IsEnabled = !isSaving;
+        if (_italicButton is not null) _italicButton.IsEnabled = !isSaving;
+        if (_underlineButton is not null) _underlineButton.IsEnabled = !isSaving;
+        if (_strikeButton is not null) _strikeButton.IsEnabled = !isSaving;
 
         if (_undoButton is not null && _undoIcon is not null)
         {
@@ -1508,27 +1729,30 @@ internal sealed class BubbleEditorWindow : Window
         }
 
         var state = RichEditDocumentAdapter.GetActiveFormattingState(_richEditBox);
-        ApplyFormatToggleButtonVisual(_boldButton, state.Bold);
-        ApplyFormatToggleButtonVisual(_italicButton, state.Italic);
-        ApplyFormatToggleButtonVisual(_underlineButton, state.Underline);
-        ApplyFormatToggleButtonVisual(_strikeButton, state.Strikethrough);
+        var isSaving = _store.IsSaving;
+        ApplyFormatToggleButtonVisual(_boldButton, state.Bold, isSaving);
+        ApplyFormatToggleButtonVisual(_italicButton, state.Italic, isSaving);
+        ApplyFormatToggleButtonVisual(_underlineButton, state.Underline, isSaving);
+        ApplyFormatToggleButtonVisual(_strikeButton, state.Strikethrough, isSaving);
     }
 
-    private void ApplyFormatToggleButtonVisual(Button? button, bool active)
+    private void ApplyFormatToggleButtonVisual(Button? button, bool active, bool isSaving)
     {
         if (button is null)
         {
             return;
         }
 
-        button.Background = active
+        button.Background = active && !isSaving
             ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.PrimaryContainer)
             : new SolidColorBrush(Colors.Transparent);
 
         if (button.Content is CrossPasteIconView iconView)
         {
-            iconView.Foreground = ThemeBrushHelper.BrushFromArgb(
-                active ? _palette.Scheme.OnPrimaryContainer : _palette.Scheme.OnSurface);
+            iconView.Foreground = isSaving
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant, 0.35)
+                : ThemeBrushHelper.BrushFromArgb(
+                    active ? _palette.Scheme.OnPrimaryContainer : _palette.Scheme.OnSurface);
         }
     }
 
@@ -1550,8 +1774,6 @@ internal sealed class BubbleEditorWindow : Window
             var (bgArgb, textArgb) = BubbleColorAccessibility.ResolveHtmlEditorColors(
                 session.HtmlBackgroundArgb,
                 _palette);
-            _richEditorBackgroundArgb = bgArgb;
-            _richDefaultTextArgb = textArgb;
 
             ThemeBrushHelper.ApplyFontFamily(_richEditBox, _fontUri);
             _richEditBox.Foreground = ThemeBrushHelper.BrushFromArgb(textArgb);
@@ -1560,10 +1782,6 @@ internal sealed class BubbleEditorWindow : Window
             {
                 richBorder.Background = ThemeBrushHelper.BrushFromArgb(bgArgb);
                 richBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBorder);
-            }
-            if (_richCurrentDocument is not null)
-            {
-                ApplyRichProgrammaticDocument(_richCurrentDocument);
             }
         }
 
@@ -1584,6 +1802,7 @@ internal sealed class BubbleEditorWindow : Window
             ToolTipService.SetToolTip(_saveFab, $"{_localeStore.T("save")} (Ctrl+S)");
         }
 
+        ApplySavingLock(_store.IsSaving);
         UpdateToolbarButtonStates();
     }
 

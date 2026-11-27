@@ -7,14 +7,15 @@
 //!   dropped when the new content has no plain-text representation).
 //! - Other text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped rather than left stale.
 //! - Non-text companions (`Files`, `Images`) are preserved.
-//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content`) keyed by
-//!   `(paste_id, original_content_hash)` and the full stored snapshot, surfacing concurrent edits
-//!   or deletions as [`PasteEditOutcome::Conflict`].
+//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content_raw`)
+//!   keyed by `(paste_id, original_content_hash)` and the exact raw stored row snapshot, keeping
+//!   CAS working on legacy Kotlin rows (e.g. string-encoded `extraInfo`) while still surfacing
+//!   concurrent edits or deletions as [`PasteEditOutcome::Conflict`].
 
 use crosspaste_core::paste::{
-    PasteCollection, PasteData, PasteItem, create, reader, search_content::create_search_content,
+    PasteCollection, PasteItem, create, paste_state, reader, search_content::create_search_content,
 };
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
 
 use crate::error::UiError;
 use crate::model::PasteKind;
@@ -102,13 +103,15 @@ pub fn update_paste_text_content(
             reason: "text content cannot be empty".into(),
         });
     }
-    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
         return Ok(PasteEditOutcome::Conflict);
     };
-    if paste.hash != original_content_hash {
+    if snapshot.paste.paste_state != paste_state::LOADED
+        || snapshot.paste.hash != original_content_hash
+    {
         return Ok(PasteEditOutcome::Conflict);
     }
-    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
         return Ok(PasteEditOutcome::NotEditable);
     };
     let PasteItem::Text(text_item) = main_item else {
@@ -122,7 +125,7 @@ pub fn update_paste_text_content(
     ));
     apply_edit(
         paste_dao,
-        &paste,
+        &snapshot,
         main_item,
         new_main,
         None,
@@ -138,13 +141,15 @@ pub fn update_paste_rich_text_content(
     document: &RichTextDocument,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, UiError> {
-    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
         return Ok(PasteEditOutcome::Conflict);
     };
-    if paste.hash != original_content_hash {
+    if snapshot.paste.paste_state != paste_state::LOADED
+        || snapshot.paste.hash != original_content_hash
+    {
         return Ok(PasteEditOutcome::Conflict);
     }
-    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
         return Ok(PasteEditOutcome::NotEditable);
     };
     let PasteItem::Html(html_item) = main_item else {
@@ -160,7 +165,7 @@ pub fn update_paste_rich_text_content(
     ));
     apply_edit(
         paste_dao,
-        &paste,
+        &snapshot,
         main_item,
         new_main,
         Some(plain_text_companion),
@@ -170,12 +175,13 @@ pub fn update_paste_rich_text_content(
 
 fn apply_edit(
     paste_dao: &SqlPasteDao,
-    paste: &PasteData,
+    snapshot: &RawPasteSnapshot,
     main_item: &PasteItem,
     new_main: PasteItem,
     derived_text_override: Option<String>,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, UiError> {
+    let paste = &snapshot.paste;
     let old_companions = &paste.paste_collection.paste_items;
     let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
 
@@ -218,8 +224,8 @@ fn apply_edit(
     let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
     let search_content = create_search_content(paste.source.as_deref(), search_refs);
 
-    let applied = paste_dao.update_paste_content(
-        paste,
+    let applied = paste_dao.update_paste_content_raw(
+        snapshot,
         &new_main,
         &PasteCollection {
             paste_items: new_companions,
@@ -252,6 +258,7 @@ mod tests {
 
     struct TestDb {
         _dir: tempfile::TempDir,
+        db: Arc<Database>,
         dao: SqlPasteDao,
     }
 
@@ -266,8 +273,8 @@ mod tests {
             user_name: "tester".into(),
             pairing_version: Some(3),
         };
-        let dao = SqlPasteDao::new(app_info, db, paths);
-        TestDb { _dir: dir, dao }
+        let dao = SqlPasteDao::new(app_info, Arc::clone(&db), paths);
+        TestDb { _dir: dir, db, dao }
     }
 
     fn insert_paste(
@@ -508,5 +515,135 @@ mod tests {
         let outcome =
             update_paste_text_content(&f.dao, paste.id, String::new(), &paste.hash).unwrap();
         assert!(matches!(outcome, PasteEditOutcome::InvalidContent { .. }));
+    }
+
+    #[test]
+    fn text_and_html_edits_succeed_on_legacy_kotlin_rows_with_string_encoded_extra_info() {
+        let f = fixture();
+        let text_paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "legacy text".into(),
+                json!({ "userEditName": "Legacy Note" })
+                    .as_object()
+                    .cloned(),
+            )),
+            vec![],
+            PasteType::TEXT,
+        );
+        let html_paste = insert_paste(
+            &f.dao,
+            PasteItem::Html(create::html(
+                vec!["text/html".into()],
+                "<p>legacy html</p>".into(),
+                json!({ "backgroundColor": -1 }).as_object().cloned(),
+            )),
+            vec![PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "legacy html".into(),
+                json!({ "userEditName": "Legacy Companion" })
+                    .as_object()
+                    .cloned(),
+            ))],
+            PasteType::HTML,
+        );
+
+        // Rewrite stored JSON into Kotlin's legacy string-encoded `extraInfo` format so
+        // re-serialization differs from the stored raw column text.
+        let legacy_text_appear = text_paste
+            .paste_appear_item
+            .as_ref()
+            .unwrap()
+            .to_stored_json()
+            .replace(
+                r#""extraInfo":{"userEditName":"Legacy Note"}"#,
+                r#""extraInfo":"{\"userEditName\":\"Legacy Note\"}""#,
+            );
+        assert_ne!(
+            legacy_text_appear,
+            text_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .to_stored_json()
+        );
+        let legacy_html_appear = html_paste
+            .paste_appear_item
+            .as_ref()
+            .unwrap()
+            .to_stored_json()
+            .replace(
+                r#""extraInfo":{"backgroundColor":-1}"#,
+                r#""extraInfo":"{\"backgroundColor\":-1}""#,
+            );
+        assert_ne!(
+            legacy_html_appear,
+            html_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .to_stored_json()
+        );
+        let mut collection_entries: Vec<String> =
+            serde_json::from_str(&html_paste.paste_collection.to_stored_json()).unwrap();
+        collection_entries[0] = collection_entries[0].replace(
+            r#""extraInfo":{"userEditName":"Legacy Companion"}"#,
+            r#""extraInfo":"{\"userEditName\":\"Legacy Companion\"}""#,
+        );
+        let legacy_html_collection = serde_json::to_string(&collection_entries).unwrap();
+        assert_ne!(
+            legacy_html_collection,
+            html_paste.paste_collection.to_stored_json()
+        );
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1 WHERE id = ?2",
+                (legacy_text_appear, text_paste.id),
+            )
+            .unwrap();
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1, pasteCollection = ?2 WHERE id = ?3",
+                (legacy_html_appear, legacy_html_collection, html_paste.id),
+            )
+            .unwrap();
+
+        let text_outcome = update_paste_text_content(
+            &f.dao,
+            text_paste.id,
+            "updated legacy text".into(),
+            &text_paste.hash,
+        )
+        .unwrap();
+        assert_eq!(text_outcome, PasteEditOutcome::Updated);
+
+        let updated_text = f.dao.get_loaded_paste_data(text_paste.id).unwrap().unwrap();
+        assert_eq!(
+            updated_text
+                .paste_appear_item
+                .as_ref()
+                .map(reader::get_text),
+            Some("updated legacy text".to_owned())
+        );
+
+        let edited_doc = RichTextDocument {
+            paragraphs: vec![RichTextParagraph::new(vec![RichTextRun::plain(
+                "updated legacy html",
+            )])],
+        };
+        let html_outcome =
+            update_paste_rich_text_content(&f.dao, html_paste.id, &edited_doc, &html_paste.hash)
+                .unwrap();
+        assert_eq!(html_outcome, PasteEditOutcome::Updated);
+
+        let updated_html = f.dao.get_loaded_paste_data(html_paste.id).unwrap().unwrap();
+        assert_eq!(
+            updated_html
+                .paste_appear_item
+                .as_ref()
+                .map(reader::get_text),
+            Some("updated legacy html".to_owned())
+        );
     }
 }

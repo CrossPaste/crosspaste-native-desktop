@@ -2049,13 +2049,16 @@ public sealed partial class MainWindow : Window
 
     private double? ResolveCardCenterXDip(long pasteId)
     {
+        var isRtl = _localeStore.IsRightToLeft;
+        var rootWidth = RootGrid.ActualWidth;
+
         if (_cardControlsById.TryGetValue(pasteId, out var control) && control.ActualWidth > 0)
         {
             try
             {
                 var transform = control.TransformToVisual(RootGrid);
                 var pt = transform.TransformPoint(new global::Windows.Foundation.Point(control.ActualWidth / 2.0, 0));
-                return pt.X;
+                return BubbleWindowMetrics.ToPhysicalLeftX(pt.X, rootWidth, isRtl);
             }
             catch
             {
@@ -2071,7 +2074,9 @@ public sealed partial class MainWindow : Window
 
         var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var stride = metrics.CardSize + SearchWindowMetrics.Padding;
-        return SearchWindowMetrics.Padding + idx * stride + metrics.CardSize / 2.0 - CardStripScrollViewer.HorizontalOffset;
+        var logicalCenterX = SearchWindowMetrics.Padding + idx * stride + metrics.CardSize / 2.0 - CardStripScrollViewer.HorizontalOffset;
+        var viewportWidth = rootWidth > 0 ? rootWidth : CardStripScrollViewer.ViewportWidth;
+        return BubbleWindowMetrics.ToPhysicalLeftX(logicalCenterX, viewportWidth, isRtl);
     }
 
     private void BubbleModalBarrier_PointerPressed(object sender, PointerRoutedEventArgs e)

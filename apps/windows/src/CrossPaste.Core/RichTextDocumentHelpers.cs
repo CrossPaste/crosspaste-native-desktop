@@ -131,6 +131,34 @@ public static class RichTextDocumentHelpers
         new([new RichTextParagraph(Array.Empty<RichTextRun>())]);
 
     /// <summary>
+    /// Estimates managed memory weight in bytes for a UTF-16 plain-text snapshot.
+    /// </summary>
+    public static long EstimatePlainTextBytes(string? text) =>
+        64L + (text is not null ? (long)text.Length * 2L : 0L);
+
+    /// <summary>
+    /// Estimates managed memory weight in bytes for a <see cref="RichTextDocument"/> snapshot.
+    /// </summary>
+    public static long EstimateRichTextBytes(RichTextDocument? document)
+    {
+        if (document is null)
+        {
+            return 64L;
+        }
+
+        var bytes = 64L;
+        foreach (var paragraph in document.Paragraphs)
+        {
+            bytes += 32L;
+            foreach (var run in paragraph.Runs)
+            {
+                bytes += 48L + (long)run.Text.Length * 2L;
+            }
+        }
+        return bytes;
+    }
+
+    /// <summary>
     /// Normalizes a <see cref="RichTextDocument"/> via the Rust FFI canonicalizer when
     /// <c>crosspaste_ffi.dll</c> is present, falling back to an identical managed implementation
     /// for offline unit tests.

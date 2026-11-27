@@ -115,6 +115,21 @@ public static class BubbleWindowMetrics
     }
 
     /// <summary>
+    /// Converts a horizontal coordinate from a container's logical coordinate space into a
+    /// physical left-edge coordinate (<c>0</c> = left edge of the container). In RTL layouts,
+    /// XAML logical X grows from right to left and must be mirrored before Win32 placement.
+    /// </summary>
+    public static double ToPhysicalLeftX(double logicalX, double containerWidth, bool isRightToLeft)
+    {
+        if (!isRightToLeft || containerWidth <= 0)
+        {
+            return logicalX;
+        }
+
+        return containerWidth - logicalX;
+    }
+
+    /// <summary>
     /// Computes the Win32 physical-pixel rectangle (top-left origin, Y pointing down) and tail
     /// alignment fraction for the Bubble Editor anchored above <paramref name="searchWindowPixelRect"/>.
     ///
@@ -167,26 +182,41 @@ public static class BubbleWindowMetrics
 }
 
 /// <summary>
-/// Bounded 50-entry undo/redo history ported 1:1 from Kotlin <c>TextEditHistory.kt</c>.
-/// Accepts an explicit <see cref="IEqualityComparer{T}"/> so value-based comparers such as
-/// <see cref="RichTextDocumentComparer"/> avoid reference-equality bugs on C# record arrays.
+/// Bounded undo/redo history ported 1:1 from Kotlin <c>TextEditHistory.kt</c>, with an optional
+/// total memory-weight budget so large pastes (e.g. multi-megabyte logs) cannot retain hundreds
+/// of megabytes of duplicate full snapshots.
 /// </summary>
 public sealed class EditHistoryStack<T>
 {
     public const int DefaultMaxSize = 50;
 
+    /// <summary>Default total snapshot byte budget (<c>32 MiB</c>) across retained undo entries.</summary>
+    public const long DefaultMaxMemoryBytes = 32L * 1024 * 1024;
+
     private readonly List<T> _entries;
+    private readonly List<long> _weights;
     private readonly IEqualityComparer<T> _comparer;
+    private readonly Func<T, long>? _weightSelector;
+    private readonly long? _maxTotalWeight;
+    private long _totalWeight;
     private int _index;
 
     public EditHistoryStack(
         T initial,
         int maxSize = DefaultMaxSize,
-        IEqualityComparer<T>? comparer = null)
+        IEqualityComparer<T>? comparer = null,
+        long? maxTotalWeight = null,
+        Func<T, long>? weightSelector = null)
     {
         MaxSize = Math.Max(1, maxSize);
         _comparer = comparer ?? EqualityComparer<T>.Default;
+        _maxTotalWeight = maxTotalWeight is long limit && limit > 0 ? limit : null;
+        _weightSelector = _maxTotalWeight.HasValue ? weightSelector : null;
+
+        var initialWeight = MeasureWeight(initial);
         _entries = new List<T> { initial };
+        _weights = new List<long> { initialWeight };
+        _totalWeight = initialWeight;
         _index = 0;
     }
 
@@ -195,6 +225,7 @@ public sealed class EditHistoryStack<T>
     public bool CanUndo => _index > 0;
     public bool CanRedo => _index < _entries.Count - 1;
     public int Count => _entries.Count;
+    public long TotalWeight => _totalWeight;
 
     public bool Push(T next)
     {
@@ -205,13 +236,47 @@ public sealed class EditHistoryStack<T>
 
         if (_index < _entries.Count - 1)
         {
-            _entries.RemoveRange(_index + 1, _entries.Count - (_index + 1));
+            for (var i = _index + 1; i < _weights.Count; i++)
+            {
+                _totalWeight -= _weights[i];
+            }
+            var removeCount = _entries.Count - (_index + 1);
+            _entries.RemoveRange(_index + 1, removeCount);
+            _weights.RemoveRange(_index + 1, removeCount);
         }
 
+        var nextWeight = MeasureWeight(next);
         _entries.Add(next);
+        _weights.Add(nextWeight);
+        _totalWeight += nextWeight;
+
         if (_entries.Count > MaxSize)
         {
-            _entries.RemoveRange(0, _entries.Count - MaxSize);
+            var overflow = _entries.Count - MaxSize;
+            for (var i = 0; i < overflow; i++)
+            {
+                _totalWeight -= _weights[i];
+            }
+            _entries.RemoveRange(0, overflow);
+            _weights.RemoveRange(0, overflow);
+        }
+
+        if (_maxTotalWeight is long budget)
+        {
+            // Evict oldest entries until total retained bytes fit within budget (always keeping
+            // the current snapshot so the stack is never empty).
+            var evictCount = 0;
+            while (_entries.Count - evictCount > 1 && _totalWeight > budget)
+            {
+                _totalWeight -= _weights[evictCount];
+                evictCount++;
+            }
+
+            if (evictCount > 0)
+            {
+                _entries.RemoveRange(0, evictCount);
+                _weights.RemoveRange(0, evictCount);
+            }
         }
 
         _index = _entries.Count - 1;
@@ -248,16 +313,29 @@ public sealed class EditHistoryStack<T>
     {
         if (_index < _entries.Count - 1)
         {
-            _entries.RemoveRange(_index + 1, _entries.Count - (_index + 1));
+            for (var i = _index + 1; i < _weights.Count; i++)
+            {
+                _totalWeight -= _weights[i];
+            }
+            var removeCount = _entries.Count - (_index + 1);
+            _entries.RemoveRange(_index + 1, removeCount);
+            _weights.RemoveRange(_index + 1, removeCount);
         }
     }
 
     public void Reset(T state)
     {
+        var weight = MeasureWeight(state);
         _entries.Clear();
+        _weights.Clear();
         _entries.Add(state);
+        _weights.Add(weight);
+        _totalWeight = weight;
         _index = 0;
     }
+
+    private long MeasureWeight(T value) =>
+        _weightSelector is not null ? Math.Max(0L, _weightSelector(value)) : 0L;
 }
 
 /// <summary>

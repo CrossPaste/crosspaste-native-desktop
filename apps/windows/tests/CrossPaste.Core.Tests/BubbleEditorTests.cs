@@ -92,9 +92,48 @@ public sealed class BubbleEditorTests
         Assert.Equal(456.0, BubbleWindowMetrics.ComputeTailCenterX(480, 12, 24, 1.0));
     }
 
+    [Fact]
+    public void ToPhysicalLeftX_MirrorsRtlCardAnchorCoordinates()
+    {
+        Assert.Equal(120.0, BubbleWindowMetrics.ToPhysicalLeftX(120.0, 1920.0, isRightToLeft: false));
+        // In RTL, logical X = 120 from the right edge corresponds to physical X = 1800 from the left edge.
+        Assert.Equal(1800.0, BubbleWindowMetrics.ToPhysicalLeftX(120.0, 1920.0, isRightToLeft: true));
+
+        var searchRect = new PixelRect(0, 748, 1920, 332);
+        var workArea = new PixelRect(0, 0, 1920, 1040);
+        var physicalX = BubbleWindowMetrics.ToPhysicalLeftX(120.0, 1920.0, isRightToLeft: true);
+        var placement = BubbleWindowMetrics.ComputePlacement(searchRect, dpiScale: 1.0, itemCenterXDip: physicalX, workArea);
+        // Clamped to physical right edge with tail pointing right toward the RTL card.
+        Assert.Equal(1440, placement.WindowRect.X);
+        Assert.True(placement.TailCenterFraction > 0.7);
+    }
+
     // =========================================================================
-    // EditHistoryStack (1:1 with Kotlin TextEditHistoryTest.kt)
+    // EditHistoryStack (1:1 with Kotlin TextEditHistoryTest.kt + memory budget)
     // =========================================================================
+
+    [Fact]
+    public void EditHistoryStack_EnforcesMemoryBudgetForLargeSnapshots()
+    {
+        var history = new EditHistoryStack<string>(
+            "aaaa",
+            maxSize: 50,
+            comparer: StringComparer.Ordinal,
+            maxTotalWeight: 200,
+            weightSelector: RichTextDocumentHelpers.EstimatePlainTextBytes);
+
+        // Each 10-char string weighs 64 + 20 = 84 bytes, so at most 2 entries fit within 200 bytes.
+        history.Push("0123456789");
+        history.Push("abcdefghij");
+        history.Push("klmnopqrst");
+
+        Assert.Equal("klmnopqrst", history.Current);
+        Assert.True(history.TotalWeight <= 200);
+        Assert.Equal(2, history.Count);
+        Assert.True(history.TryUndo(out var prev));
+        Assert.Equal("abcdefghij", prev);
+        Assert.False(history.CanUndo);
+    }
 
     [Fact]
     public void EditHistoryStack_UndoRedoBoundedCapacityAndClearRedo()
@@ -291,6 +330,121 @@ public sealed class BubbleEditorTests
             defaultInk,
             editorBg);
         Assert.Equal(unchecked((int)0xFFFF_EB3Bu), bgHighlight);
+    }
+
+    // =========================================================================
+    // RTF 1.x Bulk Codec (Explicit Colors, Surrogate Pairs, msftedit Output)
+    // =========================================================================
+
+    [Fact]
+    public void RichTextRtfCodec_PreservesExplicitColorsMatchingThemeDefault()
+    {
+        var explicitWhiteBg = RichTextDocumentHelpers.PlainStyle with
+        {
+            BackgroundArgb = unchecked((int)0xFFFF_FFFFu),
+        };
+        var explicitDarkInk = RichTextDocumentHelpers.PlainStyle with
+        {
+            ForegroundArgb = unchecked((int)0xFF1F_1F1Fu),
+            Bold = true,
+        };
+        var doc = new RichTextDocument(
+        [
+            new RichTextParagraph(
+            [
+                new RichTextRun("auto ", RichTextDocumentHelpers.PlainStyle),
+                new RichTextRun("white-bg", explicitWhiteBg),
+                new RichTextRun(" ", RichTextDocumentHelpers.PlainStyle),
+                new RichTextRun("dark-ink", explicitDarkInk),
+            ]),
+        ]);
+
+        var rtf = RichTextRtfCodec.ToRtf(doc, "Segoe UI");
+        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+
+        Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
+        var runs = decoded.Paragraphs[0].Runs;
+        Assert.Null(runs[0].Style.ForegroundArgb);
+        Assert.Null(runs[0].Style.BackgroundArgb);
+        Assert.Equal(unchecked((int)0xFFFF_FFFFu), runs[1].Style.BackgroundArgb);
+        Assert.Equal(unchecked((int)0xFF1F_1F1Fu), runs[3].Style.ForegroundArgb);
+        Assert.True(runs[3].Style.Bold);
+    }
+
+    [Fact]
+    public void RichTextRtfCodec_RoundTripsEmojiCjkEscapesSpacesAndMsfteditTrailingPar()
+    {
+        var accent = new RichTextStyle(true, true, true, true, unchecked((int)0xFF1A_73E8u), unchecked((int)0xFFFF_EB3Bu));
+        var doc = new RichTextDocument(
+        [
+            new RichTextParagraph(
+            [
+                new RichTextRun("免费核心功能", accent),
+                new RichTextRun(@" : {braces} \slash\ 🎉👨‍👩‍👧‍👦 ", RichTextDocumentHelpers.PlainStyle),
+                new RichTextRun("日本語\tテスト", RichTextDocumentHelpers.PlainStyle with { Italic = true }),
+            ]),
+            new RichTextParagraph(Array.Empty<RichTextRun>()),
+            new RichTextParagraph(
+            [
+                new RichTextRun("  leading & trailing spaces  ", RichTextDocumentHelpers.PlainStyle),
+            ]),
+        ]);
+
+        var rtf = RichTextRtfCodec.ToRtf(doc, "Consolas");
+        // Simulate msftedit trailing NUL/whitespace after the closing root brace.
+        var msfteditRtf = rtf + "\r\n\0 ";
+        var decoded = RichTextRtfCodec.FromRtf(msfteditRtf, stripTrailingRichEditPar: true);
+
+        Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
+
+        // Simulate msftedit's \uc2 + \'hh double-byte ANSI fallback and ignorable destinations.
+        const string msfteditChinese =
+            @"{\rtf1\ansi\ansicpg936\deff0{\fonttbl{\f0\fnil SimSun;}}{\*\generator Msftedit 5.41.21.2510;}{\colortbl ;\red255\green255\blue255;}\pard\uc2\highlight1 \u20013\'d6\'d0\u25991\'ce\'c4\highlight0  ok\par}";
+        var parsedChinese = RichTextRtfCodec.FromRtf(msfteditChinese, stripTrailingRichEditPar: true);
+        Assert.Single(parsedChinese.Paragraphs);
+        Assert.Equal(2, parsedChinese.Paragraphs[0].Runs.Length);
+        Assert.Equal("中文", parsedChinese.Paragraphs[0].Runs[0].Text);
+        Assert.Equal(unchecked((int)0xFFFF_FFFFu), parsedChinese.Paragraphs[0].Runs[0].Style.BackgroundArgb);
+        Assert.Equal(" ok", parsedChinese.Paragraphs[0].Runs[1].Text);
+        Assert.Null(parsedChinese.Paragraphs[0].Runs[1].Style.BackgroundArgb);
+
+        // Simulate msftedit exporting GBK hex bytes under \f1\fcharset134 when document ansicpg is 1252.
+        if (OperatingSystem.IsWindows())
+        {
+            const string msfteditFcharset134 =
+                @"{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil Segoe UI;}{\f1\froman\fcharset134 \'ce\'a2\'c8\'ed\'d1\'c5\'ba\'da;}}\pard\f0 ok \f1\'c3\'e2\'b7\'d1\par}";
+            var parsedGbk = RichTextRtfCodec.FromRtf(msfteditFcharset134, stripTrailingRichEditPar: true);
+            Assert.Single(parsedGbk.Paragraphs);
+            Assert.Equal("ok 免费", parsedGbk.Paragraphs[0].Runs[0].Text);
+        }
+
+        // Trailing blank paragraph preserved when msftedit emits two \par markers.
+        const string trailingBlank = @"{\rtf1\ansi\pard Line 1\par\par}";
+        var parsedBlank = RichTextRtfCodec.FromRtf(trailingBlank, stripTrailingRichEditPar: true);
+        Assert.Equal(2, parsedBlank.Paragraphs.Length);
+        Assert.Equal("Line 1", parsedBlank.Paragraphs[0].Runs[0].Text);
+        Assert.Empty(parsedBlank.Paragraphs[1].Runs);
+    }
+
+    [Fact]
+    public void RichTextRtfCodec_HandlesThreeThousandStyledRunsQuickly()
+    {
+        var runs = new RichTextRun[3000];
+        for (var i = 0; i < runs.Length; i++)
+        {
+            var style = (i % 3) switch
+            {
+                0 => RichTextDocumentHelpers.PlainStyle with { Bold = true, ForegroundArgb = unchecked((int)0xFF00_55CCu) },
+                1 => RichTextDocumentHelpers.PlainStyle with { Italic = true, BackgroundArgb = unchecked((int)0xFFEE_EEAAu) },
+                _ => RichTextDocumentHelpers.PlainStyle,
+            };
+            runs[i] = new RichTextRun($"tok{i} ", style);
+        }
+
+        var doc = new RichTextDocument([new RichTextParagraph(runs)]);
+        var rtf = RichTextRtfCodec.ToRtf(doc, "Cascadia Code");
+        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+        Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
     }
 
     // =========================================================================
