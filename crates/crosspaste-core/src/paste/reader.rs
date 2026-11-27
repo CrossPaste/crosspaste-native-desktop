@@ -41,6 +41,16 @@ pub fn get_summary(item: &PasteItem) -> String {
     get_text(item)
 }
 
+/// Content exactly as stored: HTML and RTF keep their source markup, all other types return
+/// [`get_summary`] (Kotlin `PasteItemReader.getRaw`).
+pub fn get_raw(item: &PasteItem) -> String {
+    match item {
+        PasteItem::Html(item) => item.html.clone(),
+        PasteItem::Rtf(item) => item.rtf.clone(),
+        _ => get_summary(item),
+    }
+}
+
 /// Kotlin `PasteColor.toHexString`: `#RRGGBBAA`, uppercase.
 pub fn to_hex_string(item: &ColorPasteItem) -> String {
     let [alpha, red, green, blue] = item.color.to_be_bytes();
@@ -71,5 +81,20 @@ mod tests {
         let item = PasteItem::Text(create::text(Vec::new(), "Hello World".into(), None));
         assert_eq!(get_search_content(&item).as_deref(), Some("hello world"));
         assert_eq!(get_summary(&item), "Hello World");
+        assert_eq!(get_raw(&item), "Hello World");
+    }
+
+    #[test]
+    fn raw_preserves_html_and_rtf_markup() {
+        let html = PasteItem::Html(create::html(
+            Vec::new(),
+            "<p>Hello <b>World</b></p>".into(),
+            None,
+        ));
+        assert_eq!(get_raw(&html), "<p>Hello <b>World</b></p>");
+        assert_eq!(get_summary(&html), "Hello World");
+
+        let rtf = PasteItem::Rtf(create::rtf(Vec::new(), r"{\rtf1 Hello}".into(), None));
+        assert_eq!(get_raw(&rtf), r"{\rtf1 Hello}");
     }
 }

@@ -191,6 +191,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
     private let lifecycle: AppLifecycleController
     private let notificationStore: NotificationStore?
+    private let pluginsStore: PluginsStore?
     private let pasteController: PasteActionController
     private let permissionChecker: AccessibilityPermissionChecking
     private let fallbackHUD: FallbackHUD
@@ -266,6 +267,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         store: HistoryStore,
         lifecycle: AppLifecycleController,
         notificationStore: NotificationStore? = nil,
+        pluginsStore: PluginsStore? = nil,
         pasteController: PasteActionController? = nil,
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
         fallbackHUD: FallbackHUD? = nil
@@ -273,6 +275,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         self.store = store
         self.lifecycle = lifecycle
         self.notificationStore = notificationStore
+        self.pluginsStore = pluginsStore
         self.pasteController = pasteController ?? PasteActionController()
         self.permissionChecker = permissionChecker
         self.fallbackHUD = fallbackHUD ?? FallbackHUD()
@@ -558,6 +561,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         let rootView = HistoryPanelView(
             store: store,
             notificationStore: notificationStore,
+            pluginsStore: pluginsStore,
             focusToken: focusToken,
             previousAppName: previousApp?.localizedName,
             isBubbleOpen: activeBubblePasteId != nil,

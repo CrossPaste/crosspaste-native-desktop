@@ -13,6 +13,7 @@ public struct MainWindowView: View {
     @ObservedObject public var storageStore: StorageStore
     @ObservedObject public var notificationStore: NotificationStore
     @ObservedObject public var updateStore: UpdateCheckStore
+    @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
 
@@ -47,6 +48,7 @@ public struct MainWindowView: View {
         storageStore: StorageStore? = nil,
         notificationStore: NotificationStore,
         updateStore: UpdateCheckStore? = nil,
+        pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter,
         systemAppearance: SystemAppearanceObserver? = nil,
         alwaysOnTop: Bool,
@@ -67,6 +69,7 @@ public struct MainWindowView: View {
         self.storageStore = storageStore ?? StorageStore()
         self.notificationStore = notificationStore
         self.updateStore = updateStore ?? UpdateCheckStore()
+        self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router
         self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.alwaysOnTop = alwaysOnTop
@@ -479,7 +482,8 @@ public struct MainWindowView: View {
         case .plugins:
             PluginsExtensionView(
                 localeStore: localeStore,
-                settingsStore: settingsStore
+                settingsStore: settingsStore,
+                pluginsStore: pluginsStore
             )
         case .notificationCenter:
             NotificationCenterView(

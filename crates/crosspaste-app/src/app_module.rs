@@ -56,6 +56,7 @@ use crate::paste::{system_image_writer, system_pasteboard};
 use crate::paths;
 use crate::pid_file::DesktopPidFileService;
 use crate::platform_utils::platform;
+use crate::plugin::{BundledPluginInstaller, PluginEnvironment, PluginRepository};
 use crate::rendering::{OpenGraphScheduler, OpenGraphService};
 use crate::secure::SecureStore;
 use crate::service_host::LaunchMode;
@@ -70,6 +71,7 @@ use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
 use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
+use crosspaste_storage::plugin::PluginStateDao;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
 use crosspaste_storage::task::SqlTaskDao;
@@ -110,6 +112,11 @@ pub struct AppModule {
     sync_manager: Arc<SyncManager>,
     paste_dao: Arc<SqlPasteDao>,
     paste_tag_dao: Arc<SqlPasteTagDao>,
+    user_data_path_provider: Arc<UserDataPathProvider>,
+    paste_release_service: Arc<PasteReleaseService>,
+    plugin_repository: Arc<PluginRepository>,
+    bundled_plugin_installer: Arc<BundledPluginInstaller>,
+    plugin_init_task: Option<tokio::task::JoinHandle<()>>,
     config_manager: Arc<crate::config::ConfigManager>,
     shortcut_keys_manager: Arc<crate::shortcut_keys::ShortcutKeysManager>,
     effective_storage_root: std::path::PathBuf,
@@ -167,6 +174,17 @@ impl AppModule {
             user_data_path_provider.clone(),
         ));
         let paste_tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let plugin_state_dao = Arc::new(PluginStateDao::new(database.clone()));
+        let plugin_environment =
+            PluginEnvironment::desktop_default(platform().clone(), app_info.app_version.clone());
+        let plugin_repository = Arc::new(PluginRepository::new(
+            plugin_environment,
+            plugin_state_dao,
+            user_data_path_provider.clone(),
+        ));
+        let bundled_plugin_installer = Arc::new(BundledPluginInstaller::new(
+            plugin_repository.plugins_directory(),
+        ));
         let effective_storage_root = paths::storage_root(&bootstrap.user_dir, &bootstrap.config);
         let config_manager = Arc::new(crate::config::ConfigManager::for_user_dir(
             &bootstrap.user_dir,
@@ -475,6 +493,11 @@ impl AppModule {
             sync_manager,
             paste_dao,
             paste_tag_dao,
+            user_data_path_provider,
+            paste_release_service,
+            plugin_repository,
+            bundled_plugin_installer,
+            plugin_init_task: None,
             config_manager,
             shortcut_keys_manager,
             effective_storage_root,
@@ -511,6 +534,18 @@ impl AppModule {
 
     pub fn paste_tag_dao(&self) -> &Arc<SqlPasteTagDao> {
         &self.paste_tag_dao
+    }
+
+    pub fn user_data_path_provider(&self) -> &Arc<UserDataPathProvider> {
+        &self.user_data_path_provider
+    }
+
+    pub fn paste_release_service(&self) -> &Arc<PasteReleaseService> {
+        &self.paste_release_service
+    }
+
+    pub fn plugin_repository(&self) -> &Arc<PluginRepository> {
+        &self.plugin_repository
     }
 
     pub fn config_manager(&self) -> &Arc<crate::config::ConfigManager> {
@@ -791,6 +826,12 @@ impl AppModule {
         };
         self.open_graph_scheduler.start();
         self.clean_scheduler.start();
+        let bundled_installer = self.bundled_plugin_installer.clone();
+        let plugin_repository = self.plugin_repository.clone();
+        self.plugin_init_task = Some(tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || bundled_installer.install()).await;
+            plugin_repository.reload().await;
+        }));
         if self.config_manager.current().enable_mcp_server
             && let Err(error) = self.mcp_server.start().await
         {
@@ -806,6 +847,10 @@ impl AppModule {
     /// closes the sessions near the start of shutdown, so the exit notices are sent before
     /// anything else, while the sessions and the server are still up.
     pub async fn shutdown(&mut self) {
+        if let Some(task) = self.plugin_init_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
         self.open_graph_scheduler.stop().await;
         self.clean_scheduler.stop().await;
         self.qr_token_service.stop();
