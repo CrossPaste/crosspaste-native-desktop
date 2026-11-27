@@ -15,10 +15,11 @@ use crate::bootstrap;
 use crate::cli::api::{
     CLI_API_VERSION, CliConfigSetRequest, CliCopyRequest, CliCopyResponse, CliDeviceDto,
     CliMessageDto, CliNearbyDeviceDto, CliPairCancelRequest, CliPairInitiateRequest,
-    CliPairRequestDto, CliPairSessionDto, CliPairSubmitRequest, CliPairSubmitResultDto,
-    CliPairTokenDto, CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest,
-    CliStatusDto, CliTagCreateRequest, CliTagDto, CliTokenArm, pair_credential,
+    CliPairSessionDto, CliPairSubmitRequest, CliPairSubmitResultDto, CliPairTokenDto,
+    CliPasteDetailDto, CliPasteListDto, CliPasteSummaryDto, CliPasteUpdateRequest, CliStatusDto,
+    CliTagCreateRequest, CliTagDto,
 };
+use crate::cli::image_transcoder::MAX_BOX_PX;
 use crate::net::HostAndPort;
 use crate::paths::{USER_DATA_DIR_ENV, user_data_dir_override};
 use crate::{LaunchMode, ServiceHost, ServiceHostError, pair_command, pin_display, send_command};
@@ -33,6 +34,14 @@ use super::format::{
     normalize_edited_content, print_paste_rows, read_line_no_echo, resolve_device_id,
     resolve_editor, run_editor, sanitize_terminal_text,
 };
+use super::pick::model::{PickFilters, PickState};
+use super::pick::tui::{PickOutcome, PickTui};
+use super::terminal::{install_terminal_guard, terminal_size};
+use super::terminal_image::{
+    InlineImageRenderer, SixelFetchOutcome, TerminalImageDisplay, resolve_terminal_image_display,
+    sixel_pixel_box,
+};
+use super::token::{StdTokenIo, TOKEN_POLL_INTERVAL, execute_token};
 use super::transport::{CliClient, CliClientError};
 
 pub const EXIT_OK: u8 = 0;
@@ -42,7 +51,6 @@ pub const EXIT_APP_NOT_RUNNING: u8 = 3;
 pub const EXIT_CANCELLED: u8 = 130;
 
 const RETRY_BUDGET_RESET_THRESHOLD: Duration = Duration::from_secs(30);
-const TOKEN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const NEARBY_TIMEOUT: Duration = Duration::from_secs(20);
 const INITIATE_TIMEOUT: Duration = Duration::from_secs(30);
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -102,6 +110,8 @@ pub enum CliSubcommand {
     /// List or search paste history
     #[command(alias = "h")]
     History(HistoryArgs),
+    /// Interactively search paste history and copy the selected paste
+    Pick(PickArgs),
     /// Stream new pastes as they arrive, including entries synced from other devices
     Watch(WatchArgs),
     /// Edit a paste in $EDITOR and update it in place (omit ID for the most recent)
@@ -195,6 +205,28 @@ pub struct HistoryArgs {
     /// Output format: table (default), json, or id
     #[arg(long, value_enum)]
     pub format: Option<ListFormat>,
+}
+
+#[derive(Args, Debug)]
+pub struct PickArgs {
+    /// Initial search words (same as typing them in the picker)
+    pub query: Vec<String>,
+
+    /// Size of the fetched history window
+    #[arg(long, short = 'n', default_value_t = 100)]
+    pub limit: i64,
+
+    /// Initial type filter (text, link, image, file, html, rtf, color); repeat for several
+    #[arg(long = "type", short = 't')]
+    pub types: Vec<String>,
+
+    /// Initial tag filter
+    #[arg(long, short = 'g')]
+    pub tag: Option<String>,
+
+    /// Sort by creation time: newest (default) or oldest first
+    #[arg(long, short = 's', value_enum)]
+    pub sort: Option<SortOrder>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -402,6 +434,19 @@ where
         Some(CliSubcommand::History(args)) => {
             run_with_runtime(|rt| rt.block_on(cmd_history(ctx, args)))
         }
+        Some(CliSubcommand::Pick(args)) => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                eprintln!(
+                    "Error: pick requires an interactive terminal; for pipes use: crosspaste history --format id | fzf"
+                );
+                return ExitCode::from(EXIT_USAGE);
+            }
+            if args.limit < 1 {
+                eprintln!("Error: --limit must be at least 1");
+                return ExitCode::from(EXIT_USAGE);
+            }
+            run_with_multi_thread_runtime(|rt| rt.block_on(cmd_pick(ctx, args)))
+        }
         Some(CliSubcommand::Watch(args)) => {
             run_with_runtime(|rt| rt.block_on(cmd_watch(ctx, args)))
         }
@@ -450,6 +495,24 @@ where
     F: FnOnce(&tokio::runtime::Runtime) -> u8,
 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Error: failed to initialize async runtime: {err}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    ExitCode::from(f(&runtime))
+}
+
+fn run_with_multi_thread_runtime<F>(f: F) -> ExitCode
+where
+    F: FnOnce(&tokio::runtime::Runtime) -> u8,
+{
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
     {
@@ -876,10 +939,48 @@ async fn cmd_paste(ctx: CliRunContext, args: PasteArgs) -> u8 {
                     println!("    {line}");
                 }
             }
+            if detail.type_name == "image" && io::stdout().is_terminal() {
+                render_paste_inline_images(&client, &detail).await;
+            }
             Ok(EXIT_OK)
         }
     })
     .await
+}
+
+async fn render_paste_inline_images(client: &CliClient, detail: &CliPasteDetailDto) {
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
+    let Some(display) = resolve_terminal_image_display(stdin_tty, stdout_tty) else {
+        return;
+    };
+    let term_width = terminal_size().width as i64;
+    let (sixel_w, sixel_h) = sixel_pixel_box(term_width, i64::from(MAX_BOX_PX), display);
+    let mut renderer = InlineImageRenderer::new(
+        Some(display.protocol),
+        |chunk| {
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(chunk.as_bytes());
+            let _ = stdout.flush();
+        },
+        |note| println!("  {note}"),
+    );
+    renderer
+        .render(&detail.file_paths, |index| async move {
+            match client
+                .get_raw_image(detail.id, index, sixel_w, sixel_h)
+                .await
+            {
+                Ok(img) => SixelFetchOutcome::Image(img),
+                Err(CliClientError::Http {
+                    status: 503,
+                    has_server_message: true,
+                    message,
+                }) => SixelFetchOutcome::Unavailable(message),
+                Err(_) => SixelFetchOutcome::Skip,
+            }
+        })
+        .await;
 }
 
 fn print_content_only(detail: &CliPasteDetailDto, content: Option<&str>, no_newline: bool) -> u8 {
@@ -1031,6 +1132,164 @@ async fn cmd_history(ctx: CliRunContext, args: HistoryArgs) -> u8 {
         }
     })
     .await
+}
+
+async fn cmd_pick(ctx: CliRunContext, args: PickArgs) -> u8 {
+    // External SIGTERM/SIGHUP/SIGINT/console-close must never strand the shell in raw mode on the
+    // alternate screen (in-band Ctrl-C arrives as a key event).
+    install_terminal_guard();
+
+    // Probe once before entering raw mode: the Sixel DA1 probe runs its own raw-mode transaction,
+    // and Ctrl-E editor round-trips reuse the cached result.
+    let image_display =
+        resolve_terminal_image_display(io::stdin().is_terminal(), io::stdout().is_terminal());
+
+    let mut session_state: Option<PickState> = None;
+    loop {
+        match run_pick_session(ctx, &args, &mut session_state, image_display).await {
+            PickSessionResult::Done(code) => return code,
+            PickSessionResult::Edit(paste_id) => {
+                let edit_code = cmd_edit(ctx, Some(paste_id)).await;
+                if edit_code != EXIT_OK {
+                    return edit_code;
+                }
+            }
+        }
+    }
+}
+
+enum PickSessionResult {
+    Done(u8),
+    Edit(i64),
+}
+
+async fn run_pick_session(
+    ctx: CliRunContext,
+    args: &PickArgs,
+    session_state: &mut Option<PickState>,
+    image_display: Option<TerminalImageDisplay>,
+) -> PickSessionResult {
+    let state_slot = std::sync::Arc::new(std::sync::Mutex::new(session_state.take()));
+    let outcome_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<PickOutcome>));
+
+    let exit_code = run_cli(ctx, false, |client| {
+        let state_slot = state_slot.clone();
+        let outcome_slot = outcome_slot.clone();
+        let initial_query = args.query.clone();
+        let initial_types = args.types.clone();
+        let initial_tag = args.tag.clone();
+        let initial_sort = args.sort;
+        let limit = args.limit;
+        async move {
+            let existing = state_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let mut state = match existing {
+                Some(existing) => existing,
+                None => {
+                    create_pick_state(
+                        &client,
+                        &initial_query,
+                        &initial_types,
+                        initial_tag.as_deref(),
+                        initial_sort,
+                    )
+                    .await
+                }
+            };
+
+            let mut tui = PickTui::new(client.clone(), &mut state, limit, image_display);
+            let run_result = tui.run().await;
+            *state_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+
+            let outcome = run_result?;
+            if let PickOutcome::Copied(ref item) = outcome {
+                let response = copy_paste_by_id(&client, item.id).await?;
+                report_picked_copy(ctx, item, &response);
+            }
+            *outcome_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            Ok(EXIT_OK)
+        }
+    })
+    .await;
+
+    *session_state = state_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if exit_code != EXIT_OK {
+        return PickSessionResult::Done(exit_code);
+    }
+
+    match outcome_slot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        Some(PickOutcome::Copied(_)) => PickSessionResult::Done(EXIT_OK),
+        Some(PickOutcome::Edit(item)) => PickSessionResult::Edit(item.id),
+        Some(PickOutcome::Cancelled) => PickSessionResult::Done(EXIT_CANCELLED),
+        None => PickSessionResult::Done(EXIT_OK),
+    }
+}
+
+async fn create_pick_state(
+    client: &CliClient,
+    query_words: &[String],
+    types: &[String],
+    tag: Option<&str>,
+    sort: Option<SortOrder>,
+) -> PickState {
+    let tag_names: Vec<String> = client
+        .get_json::<Vec<CliTagDto>>("/cli/tags", None)
+        .await
+        .map(|tags| tags.into_iter().map(|t| t.name).collect())
+        .unwrap_or_default();
+
+    let resolved_tag = tag.map(|given| {
+        tag_names
+            .iter()
+            .find(|t| t.eq_ignore_ascii_case(given))
+            .cloned()
+            .unwrap_or_else(|| given.to_owned())
+    });
+
+    PickState::new(
+        sanitize_terminal_text(&query_words.join(" ")),
+        PickFilters {
+            types: types.iter().map(|t| t.to_ascii_lowercase()).collect(),
+            tag: resolved_tag,
+            sort_newest: sort != Some(SortOrder::Oldest),
+        },
+        tag_names,
+    )
+}
+
+async fn copy_paste_by_id(client: &CliClient, id: i64) -> Result<CliMessageDto, CliClientError> {
+    match client
+        .post_json::<CliMessageDto>(&format!("/cli/paste/{id}/copy"), "", None)
+        .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(CliClientError::Http {
+            status: 404,
+            has_server_message: false,
+            ..
+        }) => Err(CliClientError::Other(
+            "the running CrossPaste app does not support pick's copy yet; update (or restart) the app."
+                .to_owned(),
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+fn report_picked_copy(ctx: CliRunContext, item: &CliPasteSummaryDto, response: &CliMessageDto) {
+    if ctx.json {
+        print_json(response);
+        return;
+    }
+    let check = colorize("✔", "\x1b[32m");
+    println!(
+        "{check} Copied #{} ({}, {})",
+        item.id,
+        item.type_name,
+        format_size(item.size)
+    );
 }
 
 async fn cmd_watch(ctx: CliRunContext, args: WatchArgs) -> u8 {
@@ -1634,111 +1893,39 @@ async fn select_pair_device(client: &CliClient) -> Result<Option<String>, CliCli
 }
 
 async fn cmd_token(ctx: CliRunContext, args: TokenArgs) -> u8 {
-    let deadline = Instant::now() + Duration::from_secs(args.timeout);
+    // Fix the wall-clock deadline before `run_cli` so a restart retry shares the same budget.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.timeout);
     run_cli(ctx, false, |client| async move {
-        let mut snapshot = match fetch_token(&client, if args.wait { Some(CliTokenArm::Start) } else { None }, args.wait.then_some(deadline)).await {
-            Ok(snap) => snap,
-            Err(CliClientError::Http {
-                status: 404,
-                has_server_message: false,
-                ..
-            }) => {
-                eprintln!(
-                    "Error: The running CrossPaste app is too old for this command; update it first."
-                );
-                return Ok(EXIT_ERROR);
-            }
-            Err(err) => return Err(err),
-        };
-
-        if args.wait && snapshot.requests.is_empty() && Instant::now() < deadline {
-            eprintln!("Waiting for a pairing request... (Ctrl-C to stop)");
-            while Instant::now() < deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let sleep_dur = remaining.min(TOKEN_POLL_INTERVAL);
-                tokio::time::sleep(sleep_dur).await;
-                if Instant::now() >= deadline {
-                    break;
+        let mut io = StdTokenIo;
+        execute_token(
+            args.wait,
+            args.timeout,
+            deadline,
+            ctx.json,
+            TOKEN_POLL_INTERVAL,
+            &mut io,
+            |arm| {
+                let client = client.clone();
+                let path = arm.request_path();
+                // In --wait mode let the shared wall-clock `deadline` in `execute_token` govern
+                // timeout rather than cutting off slow requests at the 5s transport default; add
+                // a small margin so the outer deadline always wins cleanly and falls through to
+                // the empty snapshot instead of surfacing a transport timeout error.
+                let request_timeout = args.wait.then(|| {
+                    deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .saturating_add(Duration::from_secs(1))
+                });
+                async move {
+                    client
+                        .get_json::<CliPairTokenDto>(&path, request_timeout)
+                        .await
                 }
-                snapshot = fetch_token(&client, Some(CliTokenArm::Renew), Some(deadline)).await?;
-                if !snapshot.requests.is_empty() {
-                    break;
-                }
-            }
-        }
-
-        if ctx.json {
-            print_json(&snapshot);
-            return Ok(if snapshot.requests.is_empty() {
-                EXIT_ERROR
-            } else {
-                EXIT_OK
-            });
-        }
-
-        if snapshot.requests.is_empty() {
-            if args.wait {
-                eprintln!("Error: No pairing request arrived within {}s.", args.timeout);
-            } else {
-                eprintln!(
-                    "Error: No pairing in progress. Start pairing from the other device (crosspaste pair), or rerun with --wait."
-                );
-            }
-            return Ok(EXIT_ERROR);
-        }
-
-        for req in &snapshot.requests {
-            eprintln!("Pairing request from '{}':", requester_label(req));
-            println!("{}", req.token);
-        }
-        if snapshot.requests.len() == 1 {
-            eprintln!("Enter this code on the initiating device.");
-        } else {
-            eprintln!("Enter each code on its initiating device.");
-        }
-        if snapshot
-            .requests
-            .iter()
-            .any(|r| r.credential_type == pair_credential::V3_PIN)
-        {
-            eprintln!("Codes rotate every 30 seconds; rerun token for the current code.");
-        }
-        Ok(EXIT_OK)
+            },
+        )
+        .await
     })
     .await
-}
-
-async fn fetch_token(
-    client: &CliClient,
-    arm: Option<CliTokenArm>,
-    deadline: Option<Instant>,
-) -> Result<CliPairTokenDto, CliClientError> {
-    let path = match arm {
-        Some(a) => format!("/cli/pair/token?arm={}", a.as_query()),
-        None => "/cli/pair/token".to_owned(),
-    };
-    let timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    if let Some(rem) = timeout
-        && rem.is_zero()
-    {
-        return Ok(CliPairTokenDto::default());
-    }
-    client.get_json(&path, timeout).await
-}
-
-fn requester_label(request: &CliPairRequestDto) -> String {
-    if let Some(name) = &request.device_name {
-        let sanitized = sanitize_terminal_text(name);
-        if !sanitized.trim().is_empty() {
-            return sanitized;
-        }
-    }
-    let fallback = sanitize_terminal_text(&request.app_instance_id);
-    if fallback.trim().is_empty() {
-        "unknown device".to_owned()
-    } else {
-        fallback
-    }
 }
 
 fn run_direct_pair(target: &str) -> ExitCode {
