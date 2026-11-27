@@ -23,7 +23,7 @@ pub use executor::{
     resolve_plugin_command,
 };
 pub use manifest::{PluginAction, PluginManifest, PluginOutput, PluginPlatform};
-pub use repository::{LocalPlugin, MANIFEST_FILE_NAME, PluginRepository};
+pub use repository::{LocalPlugin, MANIFEST_FILE_NAME, PluginEnableApproval, PluginRepository};
 pub use requirements::{find_missing_executables, plugin_extra_path_dirs};
 pub use runner::{
     PluginExecutionOutcome, PluginFailureKind, PluginPasteInputDto, PluginRunContext,

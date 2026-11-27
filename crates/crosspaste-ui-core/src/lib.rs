@@ -38,6 +38,7 @@ pub use cli_tool::{
     inspect_cli_tool, install_cli_tool, probe_shell_availability,
 };
 pub use crosspaste_app::paste::DroppedPastePayload;
+pub use crosspaste_app::plugin::PluginEnableApproval;
 pub use crosspaste_app::{ServiceHostOptions, SingleInstanceBootstrap};
 pub use devices::{
     AddDeviceOutcome, DeviceConnectState, DevicePlatformKind, DeviceVersionRelation,

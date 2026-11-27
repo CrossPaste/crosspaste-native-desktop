@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crosspaste_app::paste::DroppedPastePayload;
 use crosspaste_app::paste::plugin::type_plugin::PasteWriteScope;
+use crosspaste_app::plugin::PluginEnableApproval;
 use crosspaste_app::{LaunchMode, ServiceHost, ServiceHostOptions, SingleInstanceBootstrap};
 use crosspaste_core::paste::search_content::create_search_content;
 use crosspaste_core::paste::{PasteItem, PasteType, reader};
@@ -1564,14 +1565,16 @@ impl AppHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        Ok(plugins.reload())
+        plugins.reload()
     }
 
     /// Persists the user's enable/disable decision for the plugin at `directory_path`.
+    /// Enabling requires `approval` matching the manifest currently loaded for `directory_path`.
     pub fn set_plugin_enabled(
         &self,
         directory_path: String,
         enabled: bool,
+        approval: Option<PluginEnableApproval>,
     ) -> Result<PluginListSnapshot, UiError> {
         let plugins = self
             .plugins
@@ -1579,7 +1582,7 @@ impl AppHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or(UiError::HostStopped)?;
-        Ok(plugins.set_enabled(&directory_path, enabled))
+        plugins.set_enabled(&directory_path, enabled, approval.as_ref())
     }
 
     /// Subscribes `listener` to plugin list and localization updates.

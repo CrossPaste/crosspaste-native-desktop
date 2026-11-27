@@ -382,7 +382,7 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     func reloadPlugins() throws -> PluginListSnapshot {
         PluginListSnapshot(revision: 2, pluginsDirectory: "/tmp/plugins", plugins: [])
     }
-    func setPluginEnabled(directoryPath: String, enabled: Bool) throws -> PluginListSnapshot {
+    func setPluginEnabled(directoryPath: String, enabled: Bool, approval: PluginEnableApproval?) throws -> PluginListSnapshot {
         PluginListSnapshot(revision: 3, pluginsDirectory: "/tmp/plugins", plugins: [])
     }
     func subscribePlugins(listener: PluginsListener) throws -> PluginsSubscriptionHandle {

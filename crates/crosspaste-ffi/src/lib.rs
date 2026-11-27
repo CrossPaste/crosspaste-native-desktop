@@ -2060,10 +2060,11 @@ impl AppHost {
         &self,
         directory_path: String,
         enabled: bool,
+        approval: Option<PluginEnableApproval>,
     ) -> Result<PluginListSnapshot, CrossPasteError> {
         Ok(self
             .inner
-            .set_plugin_enabled(directory_path, enabled)?
+            .set_plugin_enabled(directory_path, enabled, approval.map(Into::into))?
             .into())
     }
 
@@ -2097,6 +2098,25 @@ impl AppHost {
 
     pub fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PluginEnableApproval {
+    pub id: String,
+    pub version: String,
+    pub paste_types: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+impl From<PluginEnableApproval> for ui::PluginEnableApproval {
+    fn from(a: PluginEnableApproval) -> Self {
+        Self {
+            id: a.id,
+            version: a.version,
+            paste_types: a.paste_types,
+            hosts: a.hosts,
+        }
     }
 }
 

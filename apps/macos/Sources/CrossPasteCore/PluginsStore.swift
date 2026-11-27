@@ -113,10 +113,20 @@ public final class PluginsStore: ObservableObject {
     }
 
     /// Persists the enable/disable decision for `directoryPath`.
-    public func setEnabled(directoryPath: String, enabled: Bool) {
+    /// Enabling passes the exact manifest fields (`approval`) shown in the confirmation dialog so
+    /// a background reload cannot authorize an unreviewed version or permission set.
+    public func setEnabled(
+        directoryPath: String,
+        enabled: Bool,
+        approval: PluginEnableApproval? = nil
+    ) {
         guard let host else { return }
         managementQueue.async { [weak self] in
-            let snapshot = try? host.setPluginEnabled(directoryPath: directoryPath, enabled: enabled)
+            let snapshot = try? host.setPluginEnabled(
+                directoryPath: directoryPath,
+                enabled: enabled,
+                approval: approval
+            )
             Task { @MainActor [weak self] in
                 guard let self, let snapshot else { return }
                 self.apply(snapshot: snapshot)

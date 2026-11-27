@@ -72,12 +72,15 @@ impl PasteReleaseService {
 
     /// Kotlin `PasteReleaseService.createLocalPasteData`: inserts a LOADING row for a single local
     /// item attributed to `source` and immediately runs it through [`Self::release_local_paste_data`].
+    ///
+    /// Returns `Ok(None)` when the release pipeline discarded all items (for example, an oversized
+    /// non-file item dropped by `DiscardOversizedNonFilePlugin`).
     pub fn create_local_paste_data(
         &self,
         app_instance_id: &str,
         paste_item: PasteItem,
         source: &str,
-    ) -> Result<i64, crosspaste_storage::Error> {
+    ) -> Result<Option<i64>, crosspaste_storage::Error> {
         let paste = PasteData {
             app_instance_id: app_instance_id.to_owned(),
             paste_collection: PasteCollection {
@@ -92,8 +95,7 @@ impl PasteReleaseService {
             ..PasteData::default()
         };
         let id = self.dao.create_paste_data(&paste, None)?;
-        let released_id = self.release_local_paste_data(id, vec![paste_item], None)?;
-        Ok(released_id.unwrap_or(id))
+        self.release_local_paste_data(id, vec![paste_item], None)
     }
 
     /// Finishes the LOADING row `id` with `items`. When the row was deleted meanwhile, the

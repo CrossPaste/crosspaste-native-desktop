@@ -81,9 +81,12 @@ pub fn find_missing_executables(
             };
 
             let extensions: Vec<&str> = if is_windows {
+                let name_bytes = name.as_bytes();
                 let has_exec_ext = windows_extensions.iter().any(|ext| {
-                    name.len() >= ext.len()
-                        && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+                    let ext_bytes = ext.as_bytes();
+                    name_bytes.len() >= ext_bytes.len()
+                        && name_bytes[name_bytes.len() - ext_bytes.len()..]
+                            .eq_ignore_ascii_case(ext_bytes)
                 });
                 if has_exec_ext {
                     vec![""]
@@ -231,5 +234,18 @@ mod tests {
             &[dir.path().to_string_lossy().into_owned()],
         );
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn windows_lookup_handles_multibyte_unicode_names_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        create_file(dir.path(), "工具.EXE", false);
+        let env = HashMap::from([
+            ("Path".to_owned(), dir.path().to_string_lossy().into_owned()),
+            ("PATHEXT".to_owned(), ".COM;.EXE".to_owned()),
+        ]);
+        let missing =
+            find_missing_executables(&["工具".to_owned(), "不存在".to_owned()], &env, true, &[]);
+        assert_eq!(missing, vec!["不存在"]);
     }
 }

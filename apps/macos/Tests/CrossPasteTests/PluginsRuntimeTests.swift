@@ -155,8 +155,18 @@ final class PluginsRuntimeTests: XCTestCase {
         }
         wait(for: [reloadExpectation], timeout: 2.0)
 
+        let approval = PluginEnableApproval(
+            id: "com.example.translate",
+            version: "1.0.0",
+            pasteTypes: ["text"],
+            hosts: ["api.example.com"]
+        )
         let toggleExpectation = expectation(description: "setEnabled applies snapshot")
-        store.setEnabled(directoryPath: "/tmp/plugins/translate", enabled: true)
+        store.setEnabled(
+            directoryPath: "/tmp/plugins/translate",
+            enabled: true,
+            approval: approval
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             if store.plugins.first?.enabled == true {
                 toggleExpectation.fulfill()
@@ -165,6 +175,7 @@ final class PluginsRuntimeTests: XCTestCase {
         wait(for: [toggleExpectation], timeout: 2.0)
         XCTAssertEqual(host.lastEnabledPath, "/tmp/plugins/translate")
         XCTAssertEqual(host.lastEnabledValue, true)
+        XCTAssertEqual(host.lastEnabledApproval, approval)
 
         store.runPlugin(directoryPath: "/tmp/plugins/translate", pasteId: 42, actionId: "zh-CN")
         wait(for: [urlExpectation], timeout: 2.0)
@@ -186,6 +197,7 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
 
     var lastEnabledPath: String?
     var lastEnabledValue: Bool?
+    var lastEnabledApproval: PluginEnableApproval?
     var lastRunPath: String?
     var lastRunPasteId: Int64?
     var lastRunActionId: String?
@@ -201,11 +213,16 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         defer { lock.unlock() }
         return reloadedSnapshot
     }
-    func setPluginEnabled(directoryPath: String, enabled: Bool) throws -> PluginListSnapshot {
+    func setPluginEnabled(
+        directoryPath: String,
+        enabled: Bool,
+        approval: PluginEnableApproval?
+    ) throws -> PluginListSnapshot {
         lock.lock()
         defer { lock.unlock() }
         lastEnabledPath = directoryPath
         lastEnabledValue = enabled
+        lastEnabledApproval = approval
         return toggledSnapshot
     }
     func subscribePlugins(listener: PluginsListener) throws -> PluginsSubscriptionHandle {

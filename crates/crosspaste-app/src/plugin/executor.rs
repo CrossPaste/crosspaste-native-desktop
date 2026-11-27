@@ -17,14 +17,16 @@ pub const MAX_STDERR_BYTES: usize = 64 * 1024;
 
 /// Result of one plugin process execution.
 ///
-/// `exit_code` is `None` when the run hit the timeout and the process tree was killed.
-/// `stdout_truncated` means stdout went past the size limit, so `stdout` holds only its prefix.
+/// `exit_code` is `None` when the run hit the timeout (or was cancelled on shutdown) and the
+/// process tree was killed. `stdout_truncated` means stdout went past the size limit, so `stdout`
+/// holds only its prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginProcessResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
+    pub cancelled: bool,
 }
 
 /// Runs one plugin command per call: argv without a shell, the plugin directory as working
@@ -64,6 +66,39 @@ impl ProcessPluginExecutor {
         cli_binary_path: Option<&str>,
         action: Option<&str>,
     ) -> std::io::Result<PluginProcessResult> {
+        self.execute_cancellable(
+            directory,
+            command,
+            input,
+            language,
+            cli_binary_path,
+            action,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_cancellable(
+        &self,
+        directory: &Path,
+        command: &[String],
+        input: &str,
+        language: &str,
+        cli_binary_path: Option<&str>,
+        action: Option<&str>,
+        mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> std::io::Result<PluginProcessResult> {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return Ok(PluginProcessResult {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                cancelled: true,
+            });
+        }
+
         let resolved = resolve_plugin_command(directory, command);
         let Some((program, args)) = resolved.split_first() else {
             return Err(std::io::Error::new(
@@ -108,20 +143,20 @@ impl ProcessPluginExecutor {
         let stdout_capture = Arc::new(PipeCapture::new(MAX_STDOUT_BYTES));
         let stderr_capture = Arc::new(PipeCapture::new(MAX_STDERR_BYTES));
 
-        let stdout_task = stdout_pipe.map(|pipe| {
+        let mut stdout_task = stdout_pipe.map(|pipe| {
             let capture = stdout_capture.clone();
             tokio::spawn(async move {
                 let _ = capture.drain_async(pipe).await;
             })
         });
-        let stderr_task = stderr_pipe.map(|pipe| {
+        let mut stderr_task = stderr_pipe.map(|pipe| {
             let capture = stderr_capture.clone();
             tokio::spawn(async move {
                 let _ = capture.drain_async(pipe).await;
             })
         });
         let input_bytes = input.as_bytes().to_vec();
-        let stdin_task = stdin_pipe.map(|mut pipe| {
+        let mut stdin_task = stdin_pipe.map(|mut pipe| {
             tokio::spawn(async move {
                 // A plugin may exit without reading its input; broken pipe is expected.
                 let _ = pipe.write_all(&input_bytes).await;
@@ -129,63 +164,103 @@ impl ProcessPluginExecutor {
             })
         });
 
-        let wait_result = tokio::time::timeout(self.timeout, child.wait()).await;
+        enum WaitOutcome {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Cancelled,
+        }
 
-        match wait_result {
-            Ok(Ok(status)) => {
-                // A grandchild that inherited the pipes can keep them open after the plugin exits;
-                // keep whatever arrived instead of waiting indefinitely for EOF.
-                let drain = async {
-                    if let Some(task) = stdout_task {
-                        let _ = task.await;
+        let wait_outcome = tokio::select! {
+            biased;
+            _ = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => {
+                        loop {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            if rx.changed().await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        }
                     }
-                    if let Some(task) = stderr_task {
-                        let _ = task.await;
-                    }
-                };
-                let _ = tokio::time::timeout(self.pipe_drain_timeout, drain).await;
-                if let Some(task) = stdin_task {
-                    task.abort();
+                    None => std::future::pending::<()>().await,
                 }
+            } => WaitOutcome::Cancelled,
+            res = tokio::time::timeout(self.timeout, child.wait()) => match res {
+                Ok(status) => WaitOutcome::Exited(status),
+                Err(_) => WaitOutcome::TimedOut,
+            },
+        };
+
+        match wait_outcome {
+            WaitOutcome::Exited(Ok(status)) => {
+                // A grandchild that inherited the pipes can keep them open after the plugin exits;
+                // wait up to `pipe_drain_timeout`, then abort any still-open drain tasks so they
+                // release their pipe file descriptors and capture buffers immediately.
+                let drain_result = tokio::time::timeout(self.pipe_drain_timeout, async {
+                    if let Some(task) = stdout_task.as_mut() {
+                        let _ = task.await;
+                    }
+                    if let Some(task) = stderr_task.as_mut() {
+                        let _ = task.await;
+                    }
+                })
+                .await;
+                if drain_result.is_err() {
+                    abort_and_reap(stdout_task.take()).await;
+                    abort_and_reap(stderr_task.take()).await;
+                }
+                abort_and_reap(stdin_task.take()).await;
                 Ok(PluginProcessResult {
                     exit_code: Some(status.code().unwrap_or(-1)),
                     stdout: decode_plugin_output(&stdout_capture.bytes()),
                     stderr: decode_plugin_output(&stderr_capture.bytes()),
                     stdout_truncated: stdout_capture.is_truncated(),
+                    cancelled: false,
                 })
             }
-            Ok(Err(error)) => {
+            WaitOutcome::Exited(Err(error)) => {
                 kill_process_tree(&mut child, pid).await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                if let Some(task) = stdin_task {
-                    task.abort();
-                }
+                abort_and_reap(stdout_task.take()).await;
+                abort_and_reap(stderr_task.take()).await;
+                abort_and_reap(stdin_task.take()).await;
                 Err(error)
             }
-            Err(_) => {
+            WaitOutcome::TimedOut => {
                 kill_process_tree(&mut child, pid).await;
-                if let Some(task) = stdout_task {
-                    task.abort();
-                }
-                if let Some(task) = stderr_task {
-                    task.abort();
-                }
-                if let Some(task) = stdin_task {
-                    task.abort();
-                }
+                abort_and_reap(stdout_task.take()).await;
+                abort_and_reap(stderr_task.take()).await;
+                abort_and_reap(stdin_task.take()).await;
                 Ok(PluginProcessResult {
                     exit_code: None,
                     stdout: String::new(),
                     stderr: String::new(),
                     stdout_truncated: false,
+                    cancelled: false,
+                })
+            }
+            WaitOutcome::Cancelled => {
+                kill_process_tree(&mut child, pid).await;
+                abort_and_reap(stdout_task.take()).await;
+                abort_and_reap(stderr_task.take()).await;
+                abort_and_reap(stdin_task.take()).await;
+                Ok(PluginProcessResult {
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_truncated: false,
+                    cancelled: true,
                 })
             }
         }
+    }
+}
+
+async fn abort_and_reap(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
     }
 }
 
@@ -522,5 +597,77 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.exit_code, None);
+        assert!(!result.cancelled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_aborts_pipe_drain_tasks_after_timeout_closing_read_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("wrote-after-close");
+        let script = format!(
+            "printf 'first\\n'; (sleep 0.35; if printf 'late\\n' 2>/dev/null; then : > '{}'; fi) &",
+            marker.display()
+        );
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_secs(5),
+            pipe_drain_timeout: Duration::from_millis(120),
+            ..ProcessPluginExecutor::default()
+        };
+        let result = executor
+            .execute(
+                dir.path(),
+                &["/bin/sh".into(), "-c".into(), script],
+                "",
+                "en",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "first\n");
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild should see broken pipe after drain timeout aborts reader task"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn executor_cancels_and_kills_process_tree_on_shutdown_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived-cancel");
+        let script = format!("(sleep 0.4; : > '{}') & wait", marker.display());
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_secs(10),
+            ..ProcessPluginExecutor::default()
+        };
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = cancel_tx.send(true);
+        });
+        let result = executor
+            .execute_cancellable(
+                dir.path(),
+                &["/bin/sh".into(), "-c".into(), script],
+                "",
+                "en",
+                None,
+                None,
+                Some(cancel_rx),
+            )
+            .await
+            .unwrap();
+        cancel_trigger.await.unwrap();
+        assert_eq!(result.exit_code, None);
+        assert!(result.cancelled);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            !marker.exists(),
+            "child process tree must be killed when cancel signal fires"
+        );
     }
 }

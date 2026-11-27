@@ -15,6 +15,37 @@ use super::requirements::{find_missing_executables, plugin_extra_path_dirs};
 
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 
+/// Exact manifest properties the user reviewed and confirmed in the enable dialog.
+///
+/// Checked under the repository lock before persisting `enabled = true` so a background reload
+/// that replaced the directory with a newer version or changed permissions cannot be silently
+/// authorized by a stale dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginEnableApproval {
+    pub id: String,
+    pub version: String,
+    pub paste_types: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+impl PluginEnableApproval {
+    pub fn from_manifest(manifest: &PluginManifest) -> Self {
+        Self {
+            id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            paste_types: manifest.paste_types.clone(),
+            hosts: manifest.hosts.clone(),
+        }
+    }
+
+    pub fn matches(&self, manifest: &PluginManifest) -> bool {
+        self.id == manifest.id
+            && self.version == manifest.version
+            && self.paste_types == manifest.paste_types
+            && self.hosts == manifest.hosts
+    }
+}
+
 /// A plugin directory as found on disk, with everything the UI and the menu need to know about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPlugin {
@@ -145,9 +176,15 @@ impl PluginRepository {
         scanned
     }
 
-    /// Records the user's decision. Enabling binds consent to the current manifest version: a
-    /// plugin replaced by another version shows as disabled until the user confirms again.
-    pub async fn set_enabled(&self, directory: &Path, enabled: bool) -> Vec<LocalPlugin> {
+    /// Records the user's decision. Enabling binds consent to the approved manifest identity,
+    /// version, paste types, and network hosts: a plugin replaced by another version or changed
+    /// permissions stays disabled until the user confirms again.
+    pub async fn set_enabled(
+        &self,
+        directory: &Path,
+        enabled: bool,
+        approval: Option<&PluginEnableApproval>,
+    ) -> Vec<LocalPlugin> {
         let _guard = self.reload_mutex.lock().await;
         let current = self.plugins_tx.borrow().clone();
         let Some(plugin) = current.iter().find(|p| p.directory == directory) else {
@@ -161,8 +198,27 @@ impl PluginRepository {
             return current;
         }
         // Disabling stays possible so a plugin that broke after being enabled can still be turned off.
-        if enabled && plugin.problem.is_some() {
-            return current;
+        if enabled {
+            if plugin.problem.is_some() {
+                return current;
+            }
+            let Some(approval) = approval else {
+                tracing::warn!(
+                    plugin_id = %manifest.id,
+                    "Refusing to enable plugin without explicit manifest approval"
+                );
+                return current;
+            };
+            if !approval.matches(manifest) {
+                tracing::warn!(
+                    plugin_id = %manifest.id,
+                    current_version = %manifest.version,
+                    approved_id = %approval.id,
+                    approved_version = %approval.version,
+                    "Refusing to enable plugin because manifest changed after dialog opened"
+                );
+                return current;
+            }
         }
 
         let state = PluginState {
@@ -416,7 +472,10 @@ mod tests {
         );
         repo.reload().await;
         let plugin = repo.current_plugins().pop().unwrap();
-        let updated = repo.set_enabled(&plugin.directory, true).await;
+        let approval = PluginEnableApproval::from_manifest(plugin.manifest.as_ref().unwrap());
+        let updated = repo
+            .set_enabled(&plugin.directory, true, Some(&approval))
+            .await;
 
         assert_eq!(updated[0].missing_requirements, vec!["jq"]);
         assert!(updated[0].enabled);
@@ -434,8 +493,10 @@ mod tests {
         )));
         let repo = make_repo(dir.path(), dao.clone(), Arc::new(|_| Vec::new()));
         repo.reload().await;
-        let p_dir = repo.current_plugins()[0].directory.clone();
-        repo.set_enabled(&p_dir, true).await;
+        let p = repo.current_plugins()[0].clone();
+        let approval_v1 = PluginEnableApproval::from_manifest(p.manifest.as_ref().unwrap());
+        repo.set_enabled(&p.directory, true, Some(&approval_v1))
+            .await;
         assert!(repo.current_plugins()[0].is_runnable());
 
         let reopened = make_repo(dir.path(), dao.clone(), Arc::new(|_| Vec::new()));
@@ -449,9 +510,45 @@ mod tests {
             "a new version needs a new confirmation"
         );
 
-        reopened.set_enabled(&p_dir, true).await;
+        let p_v2 = reopened.current_plugins()[0].clone();
+        let approval_v2 = PluginEnableApproval::from_manifest(p_v2.manifest.as_ref().unwrap());
+        reopened
+            .set_enabled(&p_v2.directory, true, Some(&approval_v2))
+            .await;
         reopened.reload().await;
         assert!(reopened.current_plugins()[0].is_runnable());
+    }
+
+    #[tokio::test]
+    async fn stale_approval_cannot_enable_updated_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins");
+        write_plugin(&plugins_dir, "p", "com.example.p", "1.0.0", &[], "macos");
+
+        let dao = Arc::new(PluginStateDao::new(Arc::new(
+            Database::open_in_memory().unwrap(),
+        )));
+        let repo = make_repo(dir.path(), dao.clone(), Arc::new(|_| Vec::new()));
+        repo.reload().await;
+        let initial = repo.current_plugins()[0].clone();
+        let stale_approval =
+            PluginEnableApproval::from_manifest(initial.manifest.as_ref().unwrap());
+
+        // Replace on disk with a newer version and reload before the user confirms the stale dialog.
+        write_plugin(&plugins_dir, "p", "com.example.p", "2.0.0", &[], "macos");
+        repo.reload().await;
+
+        let after = repo
+            .set_enabled(&initial.directory, true, Some(&stale_approval))
+            .await;
+        assert!(!after[0].enabled);
+        assert!(!after[0].is_runnable());
+        assert!(dao.get_all().unwrap().is_empty());
+
+        // Missing approval is also refused.
+        let after_none = repo.set_enabled(&initial.directory, true, None).await;
+        assert!(!after_none[0].enabled);
+        assert!(dao.get_all().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -468,11 +565,13 @@ mod tests {
         repo.reload().await;
 
         let dup = repo.current_plugins()[1].clone();
+        let approval = PluginEnableApproval::from_manifest(dup.manifest.as_ref().unwrap());
         assert_eq!(
             dup.problem,
             Some(PluginProblem::DuplicateId("com.example.same".to_owned()))
         );
-        repo.set_enabled(&dup.directory, true).await;
+        repo.set_enabled(&dup.directory, true, Some(&approval))
+            .await;
         assert!(!repo.current_plugins()[1].enabled);
         assert!(dao.get_all().unwrap().is_empty());
     }
@@ -488,8 +587,9 @@ mod tests {
         )));
         let repo = make_repo(dir.path(), dao.clone(), Arc::new(|_| Vec::new()));
         repo.reload().await;
-        let p_dir = repo.current_plugins()[0].directory.clone();
-        repo.set_enabled(&p_dir, true).await;
+        let p = repo.current_plugins()[0].clone();
+        let approval = PluginEnableApproval::from_manifest(p.manifest.as_ref().unwrap());
+        repo.set_enabled(&p.directory, true, Some(&approval)).await;
 
         write_plugin(&plugins_dir, "p", "com.example.p", "1.0.0", &[], "linux");
         repo.reload().await;
@@ -500,7 +600,7 @@ mod tests {
         ));
         assert!(broken.enabled);
 
-        repo.set_enabled(&broken.directory, false).await;
+        repo.set_enabled(&broken.directory, false, None).await;
         assert!(!repo.current_plugins()[0].enabled);
         assert!(!dao.get_all().unwrap()[0].enabled);
     }
@@ -516,13 +616,14 @@ mod tests {
         )));
         let repo = make_repo(dir.path(), dao.clone(), Arc::new(|_| Vec::new()));
         repo.reload().await;
-        let a_dir = repo.current_plugins()[0].directory.clone();
-        repo.set_enabled(&a_dir, true).await;
+        let a = repo.current_plugins()[0].clone();
+        let approval = PluginEnableApproval::from_manifest(a.manifest.as_ref().unwrap());
+        repo.set_enabled(&a.directory, true, Some(&approval)).await;
 
         write_plugin(&plugins_dir, "b", "com.example.same", "1.0.0", &[], "macos");
         repo.reload().await;
         let b_dir = repo.current_plugins()[1].directory.clone();
-        repo.set_enabled(&b_dir, false).await;
+        repo.set_enabled(&b_dir, false, None).await;
 
         assert!(repo.current_plugins()[0].is_runnable());
         assert!(dao.get_all().unwrap()[0].enabled);

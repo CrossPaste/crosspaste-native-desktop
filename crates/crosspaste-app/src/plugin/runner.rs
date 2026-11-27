@@ -99,6 +99,8 @@ pub enum PluginFailureKind {
 pub enum PluginExecutionOutcome {
     /// No-op (e.g., plugin has no manifest, no command for current platform, or unknown output).
     Ignored,
+    /// Execution was cancelled because the host is shutting down.
+    Cancelled,
     /// `replaceClipboard`: created a local history item and wrote it to the system clipboard.
     ReplacedClipboard { plugin_name: String, paste_id: i64 },
     /// `newPaste`: created a local history item without overwriting the clipboard.
@@ -158,6 +160,21 @@ impl ProcessPluginRunner {
         action: Option<&str>,
         context: &PluginRunContext,
     ) -> PluginExecutionOutcome {
+        self.run_cancellable(plugin, paste_data, action, context, None)
+            .await
+    }
+
+    pub async fn run_cancellable(
+        &self,
+        plugin: &LocalPlugin,
+        paste_data: &PasteData,
+        action: Option<&str>,
+        context: &PluginRunContext,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> PluginExecutionOutcome {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            return PluginExecutionOutcome::Cancelled;
+        }
         let Some(manifest) = &plugin.manifest else {
             return PluginExecutionOutcome::Ignored;
         };
@@ -193,13 +210,14 @@ impl ProcessPluginRunner {
 
         let result = match self
             .executor
-            .execute(
+            .execute_cancellable(
                 &plugin.directory,
                 &platform.command,
                 &input_json,
                 &context.language,
                 context.cli_binary_path.as_deref(),
                 action,
+                cancel_rx,
             )
             .await
         {
@@ -224,6 +242,10 @@ impl ProcessPluginRunner {
         output: PluginOutput,
         result: PluginProcessResult,
     ) -> PluginExecutionOutcome {
+        if result.cancelled {
+            tracing::info!(plugin_id, "Plugin cancelled during shutdown");
+            return PluginExecutionOutcome::Cancelled;
+        }
         if !result.stderr.trim().is_empty() {
             tracing::info!(plugin_id, stderr = %result.stderr, "Plugin stderr");
         }
@@ -279,7 +301,13 @@ impl ProcessPluginRunner {
             PluginOutput::ReplaceClipboard => {
                 let paste_item = text_paste_item(text);
                 let paste_id = match self.create_local_paste(paste_item.clone()).await {
-                    Ok(id) => id,
+                    Ok(Some(id)) => id,
+                    Ok(None) => {
+                        return PluginExecutionOutcome::Failed {
+                            plugin_name,
+                            kind: PluginFailureKind::OutputTooLarge,
+                        };
+                    }
                     Err(error) => {
                         return PluginExecutionOutcome::Failed {
                             plugin_name,
@@ -309,9 +337,13 @@ impl ProcessPluginRunner {
                 }
             }
             PluginOutput::NewPaste => match self.create_local_paste(text_paste_item(text)).await {
-                Ok(paste_id) => PluginExecutionOutcome::CreatedPaste {
+                Ok(Some(paste_id)) => PluginExecutionOutcome::CreatedPaste {
                     plugin_name,
                     paste_id,
+                },
+                Ok(None) => PluginExecutionOutcome::Failed {
+                    plugin_name,
+                    kind: PluginFailureKind::OutputTooLarge,
                 },
                 Err(error) => PluginExecutionOutcome::Failed {
                     plugin_name,
@@ -329,7 +361,7 @@ impl ProcessPluginRunner {
         }
     }
 
-    async fn create_local_paste(&self, paste_item: PasteItem) -> Result<i64, String> {
+    async fn create_local_paste(&self, paste_item: PasteItem) -> Result<Option<i64>, String> {
         let release = self.paste_release_service.clone();
         let app_instance_id = self.app_instance_id.clone();
         tokio::task::spawn_blocking(move || {
@@ -360,113 +392,7 @@ fn take_last_chars(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-    use std::path::PathBuf;
-
-    use crosspaste_core::app_info::AppInfo;
-    use crosspaste_core::paste::{PasteCollection, paste_state};
-    use crosspaste_core::platform::Platform;
-    use crosspaste_storage::Database;
-    use crosspaste_storage::paste::SqlPasteDao;
-    use indexmap::IndexMap;
-
     use super::*;
-    use crate::paste::plugin::process_plugin::process_plugins;
-    use crate::plugin::compatibility::RUNTIME_PROCESS;
-    use crate::plugin::manifest::{PluginManifest, PluginPlatform};
-
-    fn test_paste_data() -> PasteData {
-        let item = PasteItem::Text(create::text(
-            vec![DesktopTextTypePlugin::UNICODE_STRING.to_owned()],
-            "hello".to_owned(),
-            None,
-        ));
-        PasteData {
-            id: 7,
-            app_instance_id: "app".to_owned(),
-            paste_appear_item: Some(item.clone()),
-            paste_collection: PasteCollection::default(),
-            paste_type: PasteType::TEXT.code,
-            source: None,
-            size: item.size(),
-            hash: item.hash().to_owned(),
-            paste_state: paste_state::LOADED,
-            create_time: 0,
-            ..PasteData::default()
-        }
-    }
-
-    fn test_plugin(dir: PathBuf, command: Vec<String>, output: &str) -> LocalPlugin {
-        LocalPlugin {
-            directory: dir,
-            manifest: Some(PluginManifest {
-                id: "com.example.upper".to_owned(),
-                version: "1.0.0".to_owned(),
-                min_app_version: None,
-                name: IndexMap::from([("en".to_owned(), "Upper".to_owned())]),
-                paste_types: vec!["text".to_owned()],
-                runtime: RUNTIME_PROCESS.to_owned(),
-                headless: false,
-                hosts: Vec::new(),
-                platforms: HashMap::from([(
-                    "macos".to_owned(),
-                    PluginPlatform {
-                        arch: None,
-                        command,
-                        requires: Vec::new(),
-                    },
-                )]),
-                output: output.to_owned(),
-                actions: Vec::new(),
-            }),
-            problem: None,
-            missing_requirements: Vec::new(),
-            enabled: true,
-        }
-    }
-
-    fn setup_runner(storage_root: PathBuf) -> (ProcessPluginRunner, Arc<SqlPasteDao>) {
-        let database = Arc::new(Database::open_in_memory().unwrap());
-        let provider = Arc::new(UserDataPathProvider::new(storage_root));
-        let app_info = AppInfo {
-            app_instance_id: "app".to_owned(),
-            app_version: "3.0.0".to_owned(),
-            app_revision: "rev".to_owned(),
-            user_name: "user".to_owned(),
-            pairing_version: None,
-        };
-        let paste_dao = Arc::new(SqlPasteDao::new(
-            app_info,
-            database.clone(),
-            provider.clone(),
-        ));
-        let tag_dao = Arc::new(SqlPasteTagDao::new(database));
-        let release = Arc::new(PasteReleaseService::new(
-            paste_dao.clone(),
-            provider.clone(),
-            process_plugins(1 << 20, provider.clone()),
-        ));
-        let env = PluginEnvironment {
-            platform: Platform {
-                name: Platform::MACOS.to_owned(),
-                arch: "aarch64".to_owned(),
-                bit_mode: 64,
-                version: "15".to_owned(),
-            },
-            app_version: "3.0.0".to_owned(),
-            runtimes: HashSet::from([RUNTIME_PROCESS.to_owned()]),
-        };
-        let runner = ProcessPluginRunner::new(
-            "app".to_owned(),
-            env,
-            ProcessPluginExecutor::default(),
-            None,
-            release,
-            tag_dao,
-            provider,
-        );
-        (runner, paste_dao)
-    }
 
     #[test]
     fn paste_input_dto_matches_kotlin_cli_json_shape() {
@@ -501,119 +427,268 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn new_paste_records_history_entry_attributed_to_crosspaste() {
-        let dir = tempfile::tempdir().unwrap();
-        let (runner, dao) = setup_runner(dir.path().to_path_buf());
-        let plugin = test_plugin(
-            dir.path().to_path_buf(),
-            vec!["/bin/sh".into(), "-c".into(), "printf 'HELLO\\n\\n'".into()],
-            "newPaste",
-        );
-        let context = PluginRunContext {
-            language: "en".to_owned(),
-            cli_binary_path: None,
-        };
-        let outcome = runner
-            .run(&plugin, &test_paste_data(), None, &context)
-            .await;
-        let PluginExecutionOutcome::CreatedPaste {
-            plugin_name,
-            paste_id,
-        } = outcome
-        else {
-            panic!("unexpected outcome: {outcome:?}");
-        };
-        assert_eq!(plugin_name, "Upper");
-        let saved = dao.get_loaded_paste_data(paste_id).unwrap().unwrap();
-        assert_eq!(saved.source.as_deref(), Some(APP_SOURCE_NAME));
-        assert_eq!(
-            saved.paste_appear_item.as_ref().map(reader::get_summary),
-            Some("HELLO".to_owned())
-        );
-    }
+    mod unix_tests {
+        use std::collections::{HashMap, HashSet};
+        use std::path::PathBuf;
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn non_zero_exit_and_empty_output_report_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let (runner, _) = setup_runner(dir.path().to_path_buf());
-        let context = PluginRunContext {
-            language: "en".to_owned(),
-            cli_binary_path: None,
-        };
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::paste::{PasteCollection, paste_state};
+        use crosspaste_core::platform::Platform;
+        use crosspaste_storage::Database;
+        use crosspaste_storage::paste::SqlPasteDao;
+        use indexmap::IndexMap;
 
-        let failing = test_plugin(
-            dir.path().to_path_buf(),
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "echo boom >&2; exit 2".into(),
-            ],
-            "newPaste",
-        );
-        assert_eq!(
-            runner
-                .run(&failing, &test_paste_data(), None, &context)
-                .await,
-            PluginExecutionOutcome::Failed {
-                plugin_name: "Upper".to_owned(),
-                kind: PluginFailureKind::Message("boom".to_owned()),
+        use super::*;
+        use crate::paste::plugin::process_plugin::process_plugins;
+        use crate::plugin::compatibility::RUNTIME_PROCESS;
+        use crate::plugin::manifest::{PluginManifest, PluginPlatform};
+
+        fn test_paste_data() -> PasteData {
+            let item = PasteItem::Text(create::text(
+                vec![DesktopTextTypePlugin::UNICODE_STRING.to_owned()],
+                "hello".to_owned(),
+                None,
+            ));
+            PasteData {
+                id: 7,
+                app_instance_id: "app".to_owned(),
+                paste_appear_item: Some(item.clone()),
+                paste_collection: PasteCollection::default(),
+                paste_type: PasteType::TEXT.code,
+                source: None,
+                size: item.size(),
+                hash: item.hash().to_owned(),
+                paste_state: paste_state::LOADED,
+                create_time: 0,
+                ..PasteData::default()
             }
-        );
+        }
 
-        let empty = test_plugin(
-            dir.path().to_path_buf(),
-            vec!["/bin/sh".into(), "-c".into(), "printf '\\n'".into()],
-            "newPaste",
-        );
-        assert_eq!(
-            runner.run(&empty, &test_paste_data(), None, &context).await,
-            PluginExecutionOutcome::Failed {
-                plugin_name: "Upper".to_owned(),
-                kind: PluginFailureKind::NoOutput,
+        fn test_plugin(dir: PathBuf, command: Vec<String>, output: &str) -> LocalPlugin {
+            LocalPlugin {
+                directory: dir,
+                manifest: Some(PluginManifest {
+                    id: "com.example.upper".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    min_app_version: None,
+                    name: IndexMap::from([("en".to_owned(), "Upper".to_owned())]),
+                    paste_types: vec!["text".to_owned()],
+                    runtime: RUNTIME_PROCESS.to_owned(),
+                    headless: false,
+                    hosts: Vec::new(),
+                    platforms: HashMap::from([(
+                        "macos".to_owned(),
+                        PluginPlatform {
+                            arch: None,
+                            command,
+                            requires: Vec::new(),
+                        },
+                    )]),
+                    output: output.to_owned(),
+                    actions: Vec::new(),
+                }),
+                problem: None,
+                missing_requirements: Vec::new(),
+                enabled: true,
             }
-        );
-    }
+        }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn notification_and_open_url_outputs_return_structured_outcomes() {
-        let dir = tempfile::tempdir().unwrap();
-        let (runner, _) = setup_runner(dir.path().to_path_buf());
-        let context = PluginRunContext {
-            language: "en".to_owned(),
-            cli_binary_path: None,
-        };
+        fn setup_runner_with_limit(
+            storage_root: PathBuf,
+            max_non_file_bytes: i64,
+        ) -> (ProcessPluginRunner, Arc<SqlPasteDao>) {
+            let database = Arc::new(Database::open_in_memory().unwrap());
+            let provider = Arc::new(UserDataPathProvider::new(storage_root));
+            let app_info = AppInfo {
+                app_instance_id: "app".to_owned(),
+                app_version: "3.0.0".to_owned(),
+                app_revision: "rev".to_owned(),
+                user_name: "user".to_owned(),
+                pairing_version: None,
+            };
+            let paste_dao = Arc::new(SqlPasteDao::new(
+                app_info,
+                database.clone(),
+                provider.clone(),
+            ));
+            let tag_dao = Arc::new(SqlPasteTagDao::new(database));
+            let release = Arc::new(PasteReleaseService::new(
+                paste_dao.clone(),
+                provider.clone(),
+                process_plugins(max_non_file_bytes, provider.clone()),
+            ));
+            let env = PluginEnvironment {
+                platform: Platform {
+                    name: Platform::MACOS.to_owned(),
+                    arch: "aarch64".to_owned(),
+                    bit_mode: 64,
+                    version: "15".to_owned(),
+                },
+                app_version: "3.0.0".to_owned(),
+                runtimes: HashSet::from([RUNTIME_PROCESS.to_owned()]),
+            };
+            let runner = ProcessPluginRunner::new(
+                "app".to_owned(),
+                env,
+                ProcessPluginExecutor::default(),
+                None,
+                release,
+                tag_dao,
+                provider,
+            );
+            (runner, paste_dao)
+        }
 
-        let notif = test_plugin(
-            dir.path().to_path_buf(),
-            vec!["/bin/sh".into(), "-c".into(), "printf 'done\\n'".into()],
-            "notification",
-        );
-        assert_eq!(
-            runner.run(&notif, &test_paste_data(), None, &context).await,
-            PluginExecutionOutcome::ShowNotification {
-                plugin_name: "Upper".to_owned(),
-                message: "done".to_owned(),
+        fn setup_runner(storage_root: PathBuf) -> (ProcessPluginRunner, Arc<SqlPasteDao>) {
+            setup_runner_with_limit(storage_root, 1 << 20)
+        }
+
+        #[tokio::test]
+        async fn new_paste_records_history_entry_attributed_to_crosspaste() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, dao) = setup_runner(dir.path().to_path_buf());
+            let plugin = test_plugin(
+                dir.path().to_path_buf(),
+                vec!["/bin/sh".into(), "-c".into(), "printf 'HELLO\\n\\n'".into()],
+                "newPaste",
+            );
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+            let outcome = runner
+                .run(&plugin, &test_paste_data(), None, &context)
+                .await;
+            let PluginExecutionOutcome::CreatedPaste {
+                plugin_name,
+                paste_id,
+            } = outcome
+            else {
+                panic!("unexpected outcome: {outcome:?}");
+            };
+            assert_eq!(plugin_name, "Upper");
+            let saved = dao.get_loaded_paste_data(paste_id).unwrap().unwrap();
+            assert_eq!(saved.source.as_deref(), Some(APP_SOURCE_NAME));
+            assert_eq!(
+                saved.paste_appear_item.as_ref().map(reader::get_summary),
+                Some("HELLO".to_owned())
+            );
+        }
+
+        #[tokio::test]
+        async fn oversized_output_discarded_by_release_pipeline_reports_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, dao) = setup_runner_with_limit(dir.path().to_path_buf(), 8);
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+            for output in ["newPaste", "replaceClipboard"] {
+                let plugin = test_plugin(
+                    dir.path().to_path_buf(),
+                    vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "printf 'this output is definitely larger than eight bytes'".into(),
+                    ],
+                    output,
+                );
+                let outcome = runner
+                    .run(&plugin, &test_paste_data(), None, &context)
+                    .await;
+                assert_eq!(
+                    outcome,
+                    PluginExecutionOutcome::Failed {
+                        plugin_name: "Upper".to_owned(),
+                        kind: PluginFailureKind::OutputTooLarge,
+                    },
+                    "output={output}"
+                );
             }
-        );
+            assert!(dao.get_loaded_paste_data(1).unwrap().is_none());
+            assert!(dao.get_loaded_paste_data(2).unwrap().is_none());
+        }
 
-        let open = test_plugin(
-            dir.path().to_path_buf(),
-            vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf ' https://crosspaste.com \\n'".into(),
-            ],
-            "openUrl",
-        );
-        assert_eq!(
-            runner.run(&open, &test_paste_data(), None, &context).await,
-            PluginExecutionOutcome::OpenUrl {
-                plugin_name: "Upper".to_owned(),
-                url: "https://crosspaste.com".to_owned(),
-            }
-        );
+        #[tokio::test]
+        async fn non_zero_exit_and_empty_output_report_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, _) = setup_runner(dir.path().to_path_buf());
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+
+            let failing = test_plugin(
+                dir.path().to_path_buf(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "echo boom >&2; exit 2".into(),
+                ],
+                "newPaste",
+            );
+            assert_eq!(
+                runner
+                    .run(&failing, &test_paste_data(), None, &context)
+                    .await,
+                PluginExecutionOutcome::Failed {
+                    plugin_name: "Upper".to_owned(),
+                    kind: PluginFailureKind::Message("boom".to_owned()),
+                }
+            );
+
+            let empty = test_plugin(
+                dir.path().to_path_buf(),
+                vec!["/bin/sh".into(), "-c".into(), "printf '\\n'".into()],
+                "newPaste",
+            );
+            assert_eq!(
+                runner.run(&empty, &test_paste_data(), None, &context).await,
+                PluginExecutionOutcome::Failed {
+                    plugin_name: "Upper".to_owned(),
+                    kind: PluginFailureKind::NoOutput,
+                }
+            );
+        }
+
+        #[tokio::test]
+        async fn notification_and_open_url_outputs_return_structured_outcomes() {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, _) = setup_runner(dir.path().to_path_buf());
+            let context = PluginRunContext {
+                language: "en".to_owned(),
+                cli_binary_path: None,
+            };
+
+            let notif = test_plugin(
+                dir.path().to_path_buf(),
+                vec!["/bin/sh".into(), "-c".into(), "printf 'done\\n'".into()],
+                "notification",
+            );
+            assert_eq!(
+                runner.run(&notif, &test_paste_data(), None, &context).await,
+                PluginExecutionOutcome::ShowNotification {
+                    plugin_name: "Upper".to_owned(),
+                    message: "done".to_owned(),
+                }
+            );
+
+            let open = test_plugin(
+                dir.path().to_path_buf(),
+                vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf ' https://crosspaste.com \\n'".into(),
+                ],
+                "openUrl",
+            );
+            assert_eq!(
+                runner.run(&open, &test_paste_data(), None, &context).await,
+                PluginExecutionOutcome::OpenUrl {
+                    plugin_name: "Upper".to_owned(),
+                    url: "https://crosspaste.com".to_owned(),
+                }
+            );
+        }
     }
 }

@@ -8,11 +8,12 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crosspaste_app::plugin::{
-    LocalPlugin, PluginExecutionOutcome, PluginFailureKind, PluginProblem, PluginRepository,
-    PluginRunContext, ProcessPluginExecutor, ProcessPluginRunner, plugin_extra_path_dirs,
+    LocalPlugin, PluginEnableApproval, PluginExecutionOutcome, PluginFailureKind, PluginProblem,
+    PluginRepository, PluginRunContext, ProcessPluginExecutor, ProcessPluginRunner,
+    plugin_extra_path_dirs,
 };
 use crosspaste_core::paste::PasteType;
 use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
@@ -122,6 +123,10 @@ pub struct PluginsService {
     snapshot_tx: watch::Sender<PluginListSnapshot>,
     next_revision: Arc<AtomicU64>,
     host_cancel_tx: watch::Sender<bool>,
+    /// Read-locked by every blocking Tokio call (`reload`, `set_enabled`, `run_on_paste`) and
+    /// write-locked by [`Self::shutdown`] after signalling `host_cancel_tx`, guaranteeing no
+    /// `Handle::block_on` or child process outlives the Tokio runtime during shutdown.
+    lifecycle_gate: RwLock<bool>,
     watcher_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -174,6 +179,7 @@ impl PluginsService {
             snapshot_tx,
             next_revision,
             host_cancel_tx,
+            lifecycle_gate: RwLock::new(true),
             watcher_task: Mutex::new(None),
         });
 
@@ -233,6 +239,13 @@ impl PluginsService {
         {
             task.abort();
         }
+        // Wait for all in-flight `Handle::block_on` plugin executions (which have been signalled
+        // to cancel and kill their process groups) to exit before the Tokio runtime shuts down.
+        let mut active = self
+            .lifecycle_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = false;
     }
 
     pub fn plugins_directory(&self) -> String {
@@ -245,17 +258,38 @@ impl PluginsService {
         self.snapshot_tx.borrow().clone()
     }
 
-    pub fn reload(&self) -> PluginListSnapshot {
+    pub fn reload(&self) -> Result<PluginListSnapshot, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         let repo = self.repository.clone();
         let plugins = self.runtime.block_on(repo.reload());
-        self.publish_plugins(&plugins)
+        Ok(self.publish_plugins(&plugins))
     }
 
-    pub fn set_enabled(&self, directory_path: &str, enabled: bool) -> PluginListSnapshot {
+    pub fn set_enabled(
+        &self,
+        directory_path: &str,
+        enabled: bool,
+        approval: Option<&PluginEnableApproval>,
+    ) -> Result<PluginListSnapshot, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         let repo = self.repository.clone();
         let path = Path::new(directory_path);
-        let plugins = self.runtime.block_on(repo.set_enabled(path, enabled));
-        self.publish_plugins(&plugins)
+        let plugins = self
+            .runtime
+            .block_on(repo.set_enabled(path, enabled, approval));
+        Ok(self.publish_plugins(&plugins))
     }
 
     pub fn subscribe(&self, listener: Arc<dyn PluginsListener>) -> PluginsSubscriptionHandle {
@@ -302,6 +336,13 @@ impl PluginsService {
         paste_id: i64,
         action_id: Option<&str>,
     ) -> Result<PluginRunResult, UiError> {
+        let active = self
+            .lifecycle_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*active {
+            return Err(UiError::HostStopped);
+        }
         let plugin = self
             .repository
             .current_plugins()
@@ -328,9 +369,16 @@ impl PluginsService {
 
         let runner = self.runner.clone();
         let action_owned = action_id.map(str::to_owned);
+        let cancel_rx = self.host_cancel_tx.subscribe();
         let outcome = self.runtime.block_on(async move {
             runner
-                .run(&plugin, &paste_data, action_owned.as_deref(), &context)
+                .run_cancellable(
+                    &plugin,
+                    &paste_data,
+                    action_owned.as_deref(),
+                    &context,
+                    Some(cancel_rx),
+                )
                 .await
         });
 
@@ -339,7 +387,9 @@ impl PluginsService {
 
     fn apply_outcome_notifications(&self, outcome: PluginExecutionOutcome) -> PluginRunResult {
         match outcome {
-            PluginExecutionOutcome::Ignored => PluginRunResult { opened_url: None },
+            PluginExecutionOutcome::Ignored | PluginExecutionOutcome::Cancelled => {
+                PluginRunResult { opened_url: None }
+            }
             PluginExecutionOutcome::ReplacedClipboard { plugin_name, .. } => {
                 let message = self.localization.translate("copy_successful", &[]);
                 self.notifications.send(
@@ -706,5 +756,151 @@ mod tests {
             "3.0.0",
         );
         assert_eq!(env.runtimes, HashSet::from([RUNTIME_PROCESS.to_owned()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_cancels_in_flight_plugin_and_drains_before_runtime_stops() {
+        use std::time::Duration;
+
+        use crosspaste_app::paste::paste_release_service::PasteReleaseService;
+        use crosspaste_app::paste::plugin::process_plugin::process_plugins;
+        use crosspaste_app::plugin::MANIFEST_FILE_NAME;
+        use crosspaste_core::app_info::AppInfo;
+        use crosspaste_core::paste::{PasteCollection, PasteData, PasteItem, create, paste_state};
+        use crosspaste_storage::Database;
+        use crosspaste_storage::plugin::PluginStateDao;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("survived-host-shutdown");
+        let plugin_dir = dir.path().join("plugins").join("slow");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = format!("(sleep 0.5; : > '{}') & wait", marker.display());
+        let manifest_json = serde_json::json!({
+            "id": "com.example.slow",
+            "version": "1.0.0",
+            "name": { "en": "Slow" },
+            "pasteTypes": ["text"],
+            "runtime": "process",
+            "platforms": {
+                "macos": { "command": ["/bin/sh", "-c", script] },
+                "linux": { "command": ["/bin/sh", "-c", script] }
+            },
+            "output": "notification"
+        });
+        std::fs::write(
+            plugin_dir.join(MANIFEST_FILE_NAME),
+            serde_json::to_string(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let database = Arc::new(Database::open_in_memory().unwrap());
+        let provider = Arc::new(UserDataPathProvider::new(dir.path().to_path_buf()));
+        let app_info = AppInfo {
+            app_instance_id: "app".into(),
+            app_version: "3.0.0".into(),
+            app_revision: "rev".into(),
+            user_name: "user".into(),
+            pairing_version: None,
+        };
+        let paste_dao = Arc::new(SqlPasteDao::new(
+            app_info,
+            database.clone(),
+            provider.clone(),
+        ));
+        let tag_dao = Arc::new(SqlPasteTagDao::new(database.clone()));
+        let state_dao = Arc::new(PluginStateDao::new(database));
+        let release = Arc::new(PasteReleaseService::new(
+            paste_dao.clone(),
+            provider.clone(),
+            process_plugins(1 << 20, provider.clone()),
+        ));
+
+        let item = PasteItem::Text(create::text(
+            vec!["Unicode String".into()],
+            "hi".into(),
+            None,
+        ));
+        let paste_id = paste_dao
+            .create_paste_data(
+                &PasteData {
+                    app_instance_id: "app".into(),
+                    paste_appear_item: Some(item.clone()),
+                    paste_collection: PasteCollection::default(),
+                    paste_type: PasteType::TEXT.code,
+                    size: item.size(),
+                    hash: item.hash().to_owned(),
+                    paste_state: paste_state::LOADED,
+                    ..PasteData::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let env = PluginEnvironment::desktop_default(
+            crosspaste_app::platform_utils::platform().clone(),
+            "3.0.0",
+        );
+        let repo = Arc::new(PluginRepository::with_requirement_checker(
+            env,
+            state_dao,
+            provider.clone(),
+            Arc::new(|_| Vec::new()),
+        ));
+        let localization = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let notifications = Arc::new(NotificationService::new(rt.handle().clone()));
+        let service = PluginsService::new(
+            "app".into(),
+            repo,
+            paste_dao,
+            tag_dao,
+            release,
+            None,
+            provider,
+            localization,
+            notifications,
+            rt.handle().clone(),
+        );
+
+        let loaded = service.reload().unwrap();
+        let plugin_path = loaded.plugins[0].directory_path.clone();
+        let approval = PluginEnableApproval {
+            id: "com.example.slow".into(),
+            version: "1.0.0".into(),
+            paste_types: vec!["text".into()],
+            hosts: Vec::new(),
+        };
+        let enabled = service
+            .set_enabled(&plugin_path, true, Some(&approval))
+            .unwrap();
+        assert!(enabled.plugins[0].runnable);
+
+        let service_for_worker = service.clone();
+        let path_for_worker = plugin_path.clone();
+        let worker = std::thread::spawn(move || {
+            service_for_worker.run_on_paste(&path_for_worker, paste_id, None)
+        });
+
+        std::thread::sleep(Duration::from_millis(120));
+        service.shutdown();
+        // Shutting down the Tokio runtime immediately after `PluginsService::shutdown()` must not
+        // panic any in-flight `run_on_paste` thread.
+        rt.shutdown_timeout(Duration::from_secs(2));
+
+        let run_result = worker
+            .join()
+            .expect("in-flight plugin thread must not panic");
+        assert!(run_result.is_ok(), "{run_result:?}");
+        assert!(matches!(
+            service.run_on_paste(&plugin_path, paste_id, None),
+            Err(UiError::HostStopped)
+        ));
+
+        std::thread::sleep(Duration::from_millis(550));
+        assert!(
+            !marker.exists(),
+            "child process tree must be killed when host shuts down"
+        );
     }
 }

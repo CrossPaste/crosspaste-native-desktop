@@ -1236,6 +1236,19 @@ public struct PluginsExtensionView: View {
             // Opening the page picks up plugins copied in since the last scan (Kotlin PluginsContentView.kt).
             pluginsStore.reload()
         }
+        .onChange(of: pluginsStore.plugins) { _, updatedPlugins in
+            guard let pending = pendingEnablePlugin else { return }
+            guard let latest = updatedPlugins.first(where: { $0.directoryPath == pending.directoryPath }),
+                  latest.id == pending.id,
+                  latest.version == pending.version,
+                  latest.pasteTypes == pending.pasteTypes,
+                  latest.hosts == pending.hosts,
+                  latest.toggleable
+            else {
+                pendingEnablePlugin = nil
+                return
+            }
+        }
     }
 
     @ViewBuilder
@@ -1371,8 +1384,23 @@ public struct PluginsExtensionView: View {
                         type: .filled
                     ) {
                         let dir = plugin.directoryPath
+                        let approval: PluginEnableApproval? = {
+                            guard let id = plugin.id, let version = plugin.version else {
+                                return nil
+                            }
+                            return PluginEnableApproval(
+                                id: id,
+                                version: version,
+                                pasteTypes: plugin.pasteTypes,
+                                hosts: plugin.hosts
+                            )
+                        }()
                         pendingEnablePlugin = nil
-                        pluginsStore.setEnabled(directoryPath: dir, enabled: true)
+                        pluginsStore.setEnabled(
+                            directoryPath: dir,
+                            enabled: true,
+                            approval: approval
+                        )
                     }
                 }
             }
