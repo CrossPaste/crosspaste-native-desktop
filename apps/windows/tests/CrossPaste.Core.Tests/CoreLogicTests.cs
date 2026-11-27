@@ -73,6 +73,7 @@ internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
     public string Version { get; set; } = "3.0.0";
+    public bool FirstLaunch { get; set; } = false;
     public uint WindowHeight { get; set; } = 332;
     public SyncStatus CurrentSyncStatus { get; set; } = new SyncStatus.Running(Port: 14567);
     public bool Running { get; set; } = true;
@@ -122,6 +123,7 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public string AppInstanceId() => InstanceId;
     public string AppVersion() => Version;
+    public bool IsFirstLaunch() => FirstLaunch;
     public SyncStatus SyncStatus() => CurrentSyncStatus;
     public bool IsRunning() => Running;
     public uint SearchWindowHeight() => WindowHeight;

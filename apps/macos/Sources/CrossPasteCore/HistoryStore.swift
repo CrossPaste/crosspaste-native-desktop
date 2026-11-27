@@ -269,6 +269,9 @@ public final class HistoryStore: ObservableObject {
     }
     @Published public private(set) var items: [PasteCardViewModel] = []
     @Published public private(set) var selectedPasteId: Int64?
+    /// Ordered multi-selection of paste IDs matching Kotlin `PasteSelectionViewModel._selectedIds`.
+    /// Empty means no selection (or falls back to the first row when `items` is non-empty).
+    @Published public private(set) var selectedPasteIds: [Int64] = []
     @Published public private(set) var hasMore: Bool = false
     @Published public private(set) var isLoadingMore: Bool = false
     @Published public private(set) var isSubscribed: Bool = false
@@ -355,10 +358,37 @@ public final class HistoryStore: ObservableObject {
         return items.firstIndex(where: { $0.id == selectedPasteId })
     }
 
+    /// Ordered indices of the currently selected cards in `items`, matching Kotlin
+    /// `PasteSelectionViewModel.selectedIndexes` (falls back to `[0]` when `items` is non-empty).
+    public var selectedIndices: [Int] {
+        guard !items.isEmpty else { return [] }
+        let resolved = selectedPasteIds.compactMap { id in
+            items.firstIndex(where: { $0.id == id })
+        }
+        return resolved.isEmpty ? [0] : resolved
+    }
+
+    /// Ordered selected cards to paste on Enter / QuickPasteView, matching Kotlin
+    /// `PasteSelectionViewModel.currentPasteDataList`.
+    public var selectedCards: [PasteCardViewModel] {
+        guard isSnapshotCurrent, !items.isEmpty else { return [] }
+        let byId = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let resolved = selectedPasteIds.compactMap { byId[$0] }
+        if !resolved.isEmpty {
+            return resolved
+        }
+        return items.first.map { [$0] } ?? []
+    }
+
     public var selectedCard: PasteCardViewModel? {
-        guard isSnapshotCurrent else { return nil }
-        guard let selectedPasteId else { return items.first }
-        return items.first(where: { $0.id == selectedPasteId }) ?? items.first
+        selectedCards.first
+    }
+
+    public func isCardSelected(_ pasteId: Int64) -> Bool {
+        if !selectedPasteIds.isEmpty {
+            return selectedPasteIds.contains(pasteId)
+        }
+        return items.first?.id == pasteId
     }
 
     public func updateSyncStatus(_ status: SyncStatus) {
@@ -506,18 +536,18 @@ public final class HistoryStore: ObservableObject {
         if hadFilters || !isSubscribed {
             // Clear selection so the first snapshot of the unfiltered query selects index 0
             // instead of preserving an item ID left over from the previous filtered snapshot.
-            selectedPasteId = nil
+            applySelectedIds([])
             if hadFilters && isSubscribed {
                 submitCurrentQuery()
             }
         } else {
-            selectedPasteId = items.first?.id
+            applySelectedIds(items.first.map { [$0.id] } ?? [])
         }
     }
 
     public func scrollToStart() {
         if let first = items.first {
-            selectedPasteId = first.id
+            applySelectedIds([first.id])
         }
         scrollToTopToken &+= 1
     }
@@ -1331,6 +1361,7 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         tailRefreshExecutor.cancelAll()
+        applySelectedIds([])
 
         guard isSubscribed, let handle = subscriptionHandle else { return }
         let query = makeQuery(generation: currentGeneration, after: nil)
@@ -1526,20 +1557,53 @@ public final class HistoryStore: ObservableObject {
         reconcileSelection()
     }
 
-    public func select(pasteId: Int64) {
-        guard selectedPasteId != pasteId else { return }
+    /// Selects a card matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`:
+    /// - Without `Shift`: replaces selection with `[pasteId]`.
+    /// - With `Shift`: toggles `pasteId` in ordered selection, preserving click order and never
+    ///   removing the last remaining selected card.
+    public func select(pasteId: Int64, isShiftPressed: Bool = false) {
         guard items.contains(where: { $0.id == pasteId }) else { return }
-        selectedPasteId = pasteId
-    }
-
-    public func moveSelection(delta: Int) {
-        guard !items.isEmpty else {
-            selectedPasteId = nil
+        if !isShiftPressed {
+            applySelectedIds([pasteId])
             return
         }
-        let current = selectedIndex ?? 0
-        let next = min(max(current + delta, 0), items.count - 1)
-        selectedPasteId = items[next].id
+
+        let current = effectiveSelectedIds()
+        if current.contains(pasteId) {
+            if current.count > 1 {
+                applySelectedIds(current.filter { $0 != pasteId })
+            } else {
+                applySelectedIds(current)
+            }
+        } else {
+            applySelectedIds(current + [pasteId])
+        }
+    }
+
+    /// Resets multi-selection back to the first item after pasting (matching Kotlin
+    /// `PasteSelectionViewModel.toPaste()`).
+    public func clearSelectionAfterPaste() {
+        applySelectedIds(items.first.map { [$0.id] } ?? [])
+    }
+
+    /// Moves selection by `delta` matching Kotlin `selectPrev` / `selectNext`:
+    /// when multiple items are selected, stepping backward starts from `minIndex - 1` and stepping
+    /// forward starts from `maxIndex + 1`, collapsing to a single selection.
+    public func moveSelection(delta: Int) {
+        guard !items.isEmpty else {
+            applySelectedIds([])
+            return
+        }
+        let indices = selectedIndices
+        let next: Int
+        if delta < 0 {
+            next = max((indices.min() ?? 0) + delta, 0)
+        } else if delta > 0 {
+            next = min((indices.max() ?? 0) + delta, items.count - 1)
+        } else {
+            next = indices.first ?? 0
+        }
+        applySelectedIds([items[next].id])
     }
 
     private func startTailRefresh(request: TailRefreshRequest, host: AppHostProtocol) {
@@ -1592,16 +1656,41 @@ public final class HistoryStore: ObservableObject {
         return lhs.id < rhs.id
     }
 
+    private func effectiveSelectedIds() -> [Int64] {
+        guard !items.isEmpty else { return [] }
+        let validIds = Set(items.map(\.id))
+        let existing = selectedPasteIds.filter { validIds.contains($0) }
+        if !existing.isEmpty {
+            return existing
+        }
+        return [items[0].id]
+    }
+
+    private func applySelectedIds(_ ids: [Int64]) {
+        var seen = Set<Int64>()
+        let deduped = ids.filter { seen.insert($0).inserted }
+        if selectedPasteIds != deduped {
+            selectedPasteIds = deduped
+        }
+        let primary = deduped.first
+        if selectedPasteId != primary {
+            selectedPasteId = primary
+        }
+    }
+
     private func reconcileSelection() {
         refreshRelativeTimes()
         guard !items.isEmpty else {
-            selectedPasteId = nil
+            applySelectedIds([])
             return
         }
-        if let current = selectedPasteId, items.contains(where: { $0.id == current }) {
-            return
+        let validIds = Set(items.map(\.id))
+        let preserved = selectedPasteIds.filter { validIds.contains($0) }
+        if !preserved.isEmpty {
+            applySelectedIds(preserved)
+        } else {
+            applySelectedIds([items[0].id])
         }
-        selectedPasteId = items[0].id
     }
 
     private func makeQuery(generation: UInt64, after: HistoryCursor?) -> HistoryQuery {

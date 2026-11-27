@@ -20,6 +20,7 @@ use crate::devices::{
 };
 use crate::editor::{self, PasteEditOutcome, PasteEditSession};
 use crate::error::UiError;
+use crate::guide::DesktopGuidePasteDataService;
 use crate::history::{HistoryListener, HistoryService, SubscriptionHandle};
 use crate::i18n::{
     LocaleInfo, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle, LocalizationService,
@@ -71,6 +72,7 @@ pub struct AppHost {
     app_instance_id: String,
     first_launch: bool,
     localization: Arc<LocalizationService>,
+    guide: Arc<DesktopGuidePasteDataService>,
     notifications: Arc<NotificationService>,
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
@@ -125,6 +127,13 @@ impl AppHost {
             initial_language.as_deref(),
             runtime.clone(),
         ));
+        let guide = Arc::new(DesktopGuidePasteDataService::new(
+            app_instance_id.clone(),
+            first_launch,
+            localization.clone(),
+            paste_dao.clone(),
+        ));
+        guide.init_data();
         let notifications = Arc::new(NotificationService::new(runtime.clone()));
         let notification_center = Arc::new(NotificationCenterService::for_user_dir(
             &user_dir,
@@ -272,6 +281,7 @@ impl AppHost {
             app_instance_id,
             first_launch,
             localization,
+            guide,
             notifications,
             notification_center,
             settings,
@@ -300,6 +310,11 @@ impl AppHost {
 
     pub fn app_version(&self) -> &str {
         self.settings.app_version()
+    }
+
+    /// Whether this startup created `app.lock` for the first time (Kotlin `AppLaunchState.firstLaunch`).
+    pub fn is_first_launch(&self) -> bool {
+        self.first_launch
     }
 
     /// Configured bottom search window height in logical units (dp/pt), clamped to `250..=420`.
@@ -1328,7 +1343,11 @@ impl AppHost {
                 UiError::InvalidInput(format!("failed to persist language setting: {e}"))
             })?;
         }
-        self.localization.set_locale(&info.code)
+        let snapshot = self.localization.set_locale(&info.code)?;
+        if let Err(error) = self.guide.update_data() {
+            tracing::warn!(%error, locale = %info.code, "Failed to update guide cards for new locale");
+        }
+        Ok(snapshot)
     }
 
     /// Subscribes to active-locale and layout-direction changes.
@@ -1846,6 +1865,14 @@ mod tests {
     }
 
     fn single_instance_for(dir: &Path, port: i32) -> SingleInstanceBootstrap {
+        single_instance_for_launch(dir, port, false)
+    }
+
+    fn single_instance_for_launch(
+        dir: &Path,
+        port: i32,
+        first_launch: bool,
+    ) -> SingleInstanceBootstrap {
         let mut app_lock = AppLock::new(dir);
         let state = app_lock.acquire_lock();
         assert!(state.acquired_lock, "expected to acquire test app.lock");
@@ -1862,7 +1889,7 @@ mod tests {
                 ..AppConfig::default()
             },
         };
-        SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
+        SingleInstanceBootstrap::from_parts(bootstrap, app_lock, first_launch)
     }
 
     fn start_test_host(dir: &Path, port: i32) -> AppHost {
@@ -2800,7 +2827,7 @@ mod tests {
                     ..AppConfig::default()
                 },
             };
-            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, false)
         };
         let host = Arc::new(
             AppHost::start_with_single_instance(
@@ -3287,7 +3314,7 @@ mod tests {
                     ..AppConfig::default()
                 },
             };
-            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, state.first_launch)
+            SingleInstanceBootstrap::from_parts(bootstrap, app_lock, false)
         };
         let host = Arc::new(
             AppHost::start_with_single_instance(
@@ -3404,5 +3431,59 @@ mod tests {
             count, 1,
             "committed WAL record must be preserved in migrated target database"
         );
+    }
+
+    #[test]
+    fn first_launch_seeds_guide_cards_and_locale_switch_updates_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = AppHost::start_with_single_instance(
+            single_instance_for_launch(dir.path(), 0, true),
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
+                allow_storage_migration: false,
+            },
+        )
+        .expect("first-launch AppHost should start");
+
+        assert!(host.is_first_launch());
+
+        // Ensure deterministic starting locale.
+        host.set_locale("en").unwrap();
+        let en_page = host
+            .query_history_page(HistoryQuery {
+                generation: 1,
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(en_page.items.len(), 6);
+        assert_eq!(
+            en_page.items[0].source_app.as_deref(),
+            Some(crate::guide::CROSSPASTE_GUIDE)
+        );
+        assert!(en_page.items[0].preview.contains("Welcome to CrossPaste"));
+        assert_eq!(
+            en_page.items[5].url_raw.as_deref(),
+            Some(crate::guide::GUIDE_GITHUB_URL)
+        );
+
+        // Switching language updates guide cards in-place.
+        host.set_locale("zh").unwrap();
+        let zh_page = host
+            .query_history_page(HistoryQuery {
+                generation: 2,
+                limit: 20,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(zh_page.items.len(), 6);
+        assert!(zh_page.items[0].preview.contains("欢迎使用 CrossPaste"));
+        assert_eq!(
+            zh_page.items[5].url_raw.as_deref(),
+            Some(crate::guide::GUIDE_GITHUB_URL)
+        );
+
+        host.shutdown();
     }
 }

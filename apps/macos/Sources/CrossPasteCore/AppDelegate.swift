@@ -126,6 +126,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         qos: .userInitiated
     )
     private var isShortcutPasteInFlight = false
+    private var firstLaunchCompleted = false
     private var hotKeyManager: GlobalHotKeyManager?
     private var localHideWindowMonitor: Any?
     private var globalHideWindowMonitor: Any?
@@ -182,6 +183,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             self?.store.updateThemeMode(next.themeMode)
             self?.store.updateOCRLanguageConfig(next.ocrLanguage)
             self?.panelController.updateThemeMode(next.themeMode)
+            self?.panelController.updateShowTutorialButton(
+                FirstLaunchHandler.shouldShowTutorialButton(
+                    firstLaunchCompleted: self?.firstLaunchCompleted ?? false,
+                    showTutorialConfig: next.showTutorial
+                )
+            )
             self?.mainWindowController.refreshDockPolicy()
             self?.pastePanelController.applySettings(
                 showButton: next.showPastePanelButton,
@@ -207,6 +214,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         }
         self.panelController.onOpenSettings = { [weak self] in
             self?.mainWindowController.show(route: .settings)
+        }
+        self.panelController.onOpenTutorial = { [weak self] in
+            self?.openTutorialAndDismiss()
+        }
+        self.mainWindowController.onOpenTutorial = { [weak self] in
+            self?.openTutorialAndDismiss()
         }
         self.mainWindowController.onPreviewSearchWindowHeight = { [weak self] height in
             self?.panelController.showHeightPreview(height: height)
@@ -303,8 +316,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         switch state {
         case let .running(syncStatus, _):
             attachStoresToActiveHost(syncStatus: syncStatus)
+            let isFirstLaunch = lifecycle.activeHost?.isFirstLaunch() ?? false
             if !launchOptions.startMinimized {
-                panelController.showPanel()
+                FirstLaunchHandler.handleFirstLaunch(
+                    firstLaunch: isFirstLaunch,
+                    firstLaunchCompleted: firstLaunchCompleted,
+                    showMainWindow: {
+                        self.mainWindowController.show(trigger: .system)
+                    },
+                    markFirstLaunchCompleted: {
+                        self.markFirstLaunchCompleted()
+                    }
+                )
+                if !isFirstLaunch {
+                    panelController.showPanel()
+                }
             }
 
         case let .alreadyRunning(runningPid):
@@ -355,6 +381,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         store.updateThemeMode(currentSettings.themeMode)
         store.updateOCRLanguageConfig(currentSettings.ocrLanguage)
         panelController.updateThemeMode(currentSettings.themeMode)
+        panelController.updateShowTutorialButton(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: firstLaunchCompleted,
+                showTutorialConfig: currentSettings.showTutorial
+            )
+        )
         store.updateUIFontURI(currentSettings.font)
         panelController.updateUIFontFamily(CrossPasteFontResolver.familyName(fromURI: currentSettings.font))
         store.updateSyncStatus(syncStatus)
@@ -798,6 +830,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private func openMainWindow(route: MainWindowRoute) {
         panelController.hidePanel(restoreFocus: false)
         mainWindowController.show(route: route)
+    }
+
+    private func markFirstLaunchCompleted() {
+        firstLaunchCompleted = true
+        mainWindowController.setFirstLaunchCompleted(true)
+        panelController.updateShowTutorialButton(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: true,
+                showTutorialConfig: settingsStore.snapshot.showTutorial
+            )
+        )
+    }
+
+    private func openTutorialAndDismiss() {
+        TutorialButton.openTutorialAndDismiss(
+            localeStore: localeStore,
+            settingsStore: settingsStore
+        )
     }
 
     @objc private func openMainWindowDevices() {

@@ -206,10 +206,12 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private var isWindowVisible = false
     private var isWindowMiniaturized = false
     private var allowLocalPairingAcceptance = false
+    private var firstLaunchCompleted = false
 
     public var onPreviewSearchWindowHeight: ((CGFloat) -> Void)?
     public var onEndSearchWindowHeightPreview: (() -> Void)?
     public var onDropPastePayload: ((DroppedPastePayload) -> Void)?
+    public var onOpenTutorial: (() -> Void)?
     public var onQuitApplication: (() -> Void)?
 
     public init(
@@ -330,6 +332,12 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         applyDockPolicy(mainWindowVisible: isVisible)
     }
 
+    public func setFirstLaunchCompleted(_ completed: Bool) {
+        guard firstLaunchCompleted != completed else { return }
+        firstLaunchCompleted = completed
+        rebuildRootView()
+    }
+
     // MARK: - NSWindowDelegate
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -423,6 +431,10 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             isWindowVisible: isWindowVisible,
             isWindowMiniaturized: isWindowMiniaturized,
             allowLocalPairingAcceptance: allowLocalPairingAcceptance,
+            firstLaunchCompleted: firstLaunchCompleted,
+            onOpenTutorial: { [weak self] in
+                self?.onOpenTutorial?()
+            },
             onUserNavigation: { [weak self] in
                 guard let self, self.isWindowVisible, !self.allowLocalPairingAcceptance else { return }
                 self.allowLocalPairingAcceptance = true

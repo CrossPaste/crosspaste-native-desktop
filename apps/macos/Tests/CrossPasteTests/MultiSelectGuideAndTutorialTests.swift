@@ -1,0 +1,725 @@
+import AppKit
+import CrossPasteFFI
+import SwiftUI
+import XCTest
+@testable import CrossPasteCore
+
+final class MultiSelectGuideAndTutorialTests: XCTestCase {
+    private func makeCard(id: Int64, createdAtMs: Int64 = 1_700_000_000_000) -> PasteCardViewModel {
+        PasteCardViewModel(
+            id: id,
+            createdAtMs: createdAtMs,
+            kind: .text,
+            preview: "Item \(id)",
+            title: nil,
+            sourceApp: "Notes",
+            sourceIconPath: nil,
+            thumbnailPath: nil,
+            colorArgb: nil,
+            fileCount: nil,
+            charCount: 6,
+            urlTitle: nil,
+            urlRaw: nil,
+            primaryFileName: nil,
+            primaryFilePath: nil,
+            externalFolderName: nil,
+            isRefFiles: false,
+            imageWidth: nil,
+            imageHeight: nil,
+            richBackgroundArgb: nil,
+            richPreviewHtml: nil,
+            richPreviewRtf: nil,
+            sizeBytes: 6,
+            favorite: false,
+            isRemote: false,
+            isLoading: false
+        )
+    }
+
+    @MainActor
+    private func applyTestSnapshot(_ store: HistoryStore, items: [PasteCardViewModel], revision: UInt64 = 1) {
+        if store.currentGeneration == 0 {
+            store.submitCurrentQuery()
+        }
+        store.applySnapshot(
+            HistorySnapshot(
+                revision: revision,
+                queryGeneration: store.currentGeneration,
+                items: items,
+                nextCursor: nil,
+                hasMore: false
+            )
+        )
+    }
+
+    // MARK: - Shift+Click Ordered Multi-Selection (Kotlin PasteSelectionViewModelTest parity)
+
+    @MainActor
+    func testShiftClickTogglesOrderedMultiSelectionAndKeepsAtLeastOne() {
+        let store = HistoryStore()
+        let cards = (1...5).map { makeCard(id: Int64($0), createdAtMs: Int64(1000 - $0)) }
+        applyTestSnapshot(store, items: cards)
+
+        // Initial selection is row 0.
+        XCTAssertEqual(store.selectedIndices, [0])
+        XCTAssertEqual(store.selectedPasteIds, [1])
+        XCTAssertTrue(store.isCardSelected(1))
+
+        // Plain click replaces selection.
+        store.select(pasteId: 2, isShiftPressed: false)
+        XCTAssertEqual(store.selectedIndices, [1])
+        XCTAssertEqual(store.selectedPasteIds, [2])
+
+        // Shift+click appends in click order (not sorted by index).
+        store.select(pasteId: 4, isShiftPressed: true)
+        store.select(pasteId: 1, isShiftPressed: true)
+        XCTAssertEqual(store.selectedIndices, [1, 3, 0])
+        XCTAssertEqual(store.selectedCards.map(\.id), [2, 4, 1])
+        XCTAssertTrue(store.isCardSelected(2))
+        XCTAssertTrue(store.isCardSelected(4))
+        XCTAssertTrue(store.isCardSelected(1))
+        XCTAssertFalse(store.isCardSelected(3))
+
+        // Shift+click on already-selected item removes it while preserving order.
+        store.select(pasteId: 2, isShiftPressed: true)
+        XCTAssertEqual(store.selectedIndices, [3, 0])
+        XCTAssertEqual(store.selectedCards.map(\.id), [4, 1])
+
+        // Remove down to one item, then Shift+click on the last item keeps it selected.
+        store.select(pasteId: 1, isShiftPressed: true)
+        XCTAssertEqual(store.selectedPasteIds, [4])
+        store.select(pasteId: 4, isShiftPressed: true)
+        XCTAssertEqual(store.selectedPasteIds, [4])
+
+        // Plain click collapses back to single item.
+        store.select(pasteId: 5, isShiftPressed: false)
+        XCTAssertEqual(store.selectedPasteIds, [5])
+    }
+
+    @MainActor
+    func testMoveSelectionWithMultiSelectionStepsFromMinAndMax() {
+        let store = HistoryStore()
+        let cards = (0..<5).map { makeCard(id: Int64($0 + 10), createdAtMs: Int64(2000 - $0)) }
+        applyTestSnapshot(store, items: cards)
+
+        // Select indices [2, 4] -> moveSelection(-1) uses min (2) - 1 = 1 and collapses.
+        store.select(pasteId: 12, isShiftPressed: false)
+        store.select(pasteId: 14, isShiftPressed: true)
+        XCTAssertEqual(store.selectedIndices, [2, 4])
+
+        store.moveSelection(delta: -1)
+        XCTAssertEqual(store.selectedIndices, [1])
+        XCTAssertEqual(store.selectedPasteIds, [11])
+
+        // Select indices [1, 3] -> moveSelection(+1) uses max (3) + 1 = 4 and collapses.
+        store.select(pasteId: 13, isShiftPressed: true)
+        XCTAssertEqual(store.selectedIndices, [1, 3])
+
+        store.moveSelection(delta: 1)
+        XCTAssertEqual(store.selectedIndices, [4])
+        XCTAssertEqual(store.selectedPasteIds, [14])
+    }
+
+    @MainActor
+    func testMultiSelectionFollowsIdsWhenNewPastePrependsAndFallsBackOnRemoval() {
+        let store = HistoryStore()
+        let initial = [
+            makeCard(id: 1, createdAtMs: 300),
+            makeCard(id: 2, createdAtMs: 200),
+            makeCard(id: 3, createdAtMs: 100),
+        ]
+        applyTestSnapshot(store, items: initial, revision: 1)
+
+        store.select(pasteId: 1, isShiftPressed: false)
+        store.select(pasteId: 3, isShiftPressed: true)
+        XCTAssertEqual(store.selectedIndices, [0, 2])
+
+        // New paste arrives on top -> indices shift to [1, 3] while IDs remain [1, 3].
+        let prepended = [makeCard(id: 100, createdAtMs: 400)] + initial
+        applyTestSnapshot(store, items: prepended, revision: 2)
+        XCTAssertEqual(store.selectedPasteIds, [1, 3])
+        XCTAssertEqual(store.selectedIndices, [1, 3])
+
+        // Remove one selected item (id 1) -> keeps [3].
+        applyTestSnapshot(store, items: [prepended[0], prepended[2], prepended[3]], revision: 3)
+        XCTAssertEqual(store.selectedPasteIds, [3])
+
+        // Remove last selected item (id 3) -> falls back to first row (id 100).
+        applyTestSnapshot(store, items: [prepended[0], prepended[2]], revision: 4)
+        XCTAssertEqual(store.selectedPasteIds, [100])
+
+        // Clearing selection after paste resets to first row.
+        store.select(pasteId: 2, isShiftPressed: true)
+        XCTAssertEqual(store.selectedPasteIds, [100, 2])
+        store.clearSelectionAfterPaste()
+        XCTAssertEqual(store.selectedPasteIds, [100])
+    }
+
+    @MainActor
+    func testCardInteractionNSViewShiftDoubleClickDoesNotTriggerDoubleTap() {
+        let view = CardInteractionNSView(frame: NSRect(x: 0, y: 0, width: 200, height: 200))
+        var selectEvents: [Bool] = []
+        var doubleTapCount = 0
+        view.onSelectWithShift = { shift in selectEvents.append(shift) }
+        view.onDoubleTap = { doubleTapCount += 1 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = view
+
+        func makeEvent(
+            _ type: NSEvent.EventType,
+            clickCount: Int,
+            timestamp: TimeInterval,
+            modifiers: NSEvent.ModifierFlags
+        ) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type,
+                location: NSPoint(x: 100, y: 100),
+                modifierFlags: modifiers,
+                timestamp: timestamp,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: clickCount,
+                pressure: type == .leftMouseDown ? 1.0 : 0.0
+            )!
+        }
+
+        // Shift+click twice rapidly within doubleClickInterval -> toggles selection twice, never double-taps.
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 1, timestamp: 10.0, modifiers: [.shift]))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 1, timestamp: 10.02, modifiers: [.shift]))
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 2, timestamp: 10.10, modifiers: [.shift]))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 2, timestamp: 10.12, modifiers: [.shift]))
+
+        XCTAssertEqual(selectEvents, [true, true])
+        XCTAssertEqual(doubleTapCount, 0, "Shift+double-click must never trigger quick-paste double-tap")
+
+        // Regular double-click without Shift triggers double-tap once.
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 1, timestamp: 20.0, modifiers: []))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 1, timestamp: 20.02, modifiers: []))
+        view.mouseDown(with: makeEvent(.leftMouseDown, clickCount: 2, timestamp: 20.10, modifiers: []))
+        view.mouseUp(with: makeEvent(.leftMouseUp, clickCount: 2, timestamp: 20.12, modifiers: []))
+
+        XCTAssertEqual(selectEvents, [true, true, false, false])
+        XCTAssertEqual(doubleTapCount, 1)
+    }
+
+    // MARK: - Sequential Multi-Paste (PasteActionController)
+
+    @MainActor
+    func testPerformSequentialPasteDispatchesItemsInSelectionOrder() {
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(15)
+        )
+
+        let exp = expectation(description: "sequential paste finishes")
+        var finalResult: PasteDispatchResult?
+        var hideCount = 0
+
+        let started = controller.performSequentialPaste(
+            pasteIds: [10, 30, 20],
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: { hideCount += 1 },
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                finalResult = result
+                exp.fulfill()
+            }
+        )
+
+        XCTAssertTrue(started)
+        wait(for: [exp], timeout: 3.0)
+
+        XCTAssertFalse(controller.isPasteInFlight)
+        XCTAssertEqual(hideCount, 1)
+        XCTAssertEqual(host.pastedIds, [10, 30, 20])
+        XCTAssertEqual(dispatcher.commandVCount, 3)
+        XCTAssertEqual(finalResult, .pastedAutomatically(pasteId: 20))
+    }
+
+    @MainActor
+    func testPerformSequentialPasteStopsAfterFirstItemWhenAccessibilityDenied() {
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: false),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(10)
+        )
+
+        let exp = expectation(description: "manual paste fallback")
+        var finalResult: PasteDispatchResult?
+
+        controller.performSequentialPaste(
+            pasteIds: [10, 20, 30],
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                finalResult = result
+                exp.fulfill()
+            }
+        )
+
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(host.pastedIds, [10])
+        XCTAssertEqual(dispatcher.commandVCount, 0)
+        XCTAssertEqual(finalResult, .copiedManualPasteRequired(pasteId: 10))
+    }
+
+    @MainActor
+    func testPerformSequentialPasteStopsSafelyWhenTargetLosesFocusMidSequence() {
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(15)
+        )
+
+        var targetStillFrontmost = true
+        dispatcher.onSendCommandV = { count in
+            // After pasting the first item, simulate the user switching to another app.
+            if count == 1 {
+                targetStillFrontmost = false
+            }
+        }
+
+        let exp = expectation(description: "stops after focus loss")
+        var finalResult: PasteDispatchResult?
+
+        controller.performSequentialPaste(
+            pasteIds: [10, 20, 30],
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { targetStillFrontmost },
+            onComplete: { result in
+                finalResult = result
+                exp.fulfill()
+            }
+        )
+
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(host.pastedIds, [10])
+        XCTAssertEqual(dispatcher.commandVCount, 1)
+        XCTAssertEqual(finalResult, .pastedAutomatically(pasteId: 10))
+    }
+
+    @MainActor
+    func testPerformSequentialPasteSkipsFailedIntermediateItemAndContinues() {
+        let host = SequentialPasteProbeHost()
+        host.failingPasteIds = [20]
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(10)
+        )
+
+        let exp = expectation(description: "skips failed item")
+        var finalResult: PasteDispatchResult?
+
+        controller.performSequentialPaste(
+            pasteIds: [10, 20, 30],
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                finalResult = result
+                exp.fulfill()
+            }
+        )
+
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(host.pastedIds, [10, 20, 30])
+        XCTAssertEqual(dispatcher.commandVCount, 2)
+        XCTAssertEqual(finalResult, .pastedAutomatically(pasteId: 30))
+    }
+
+    // MARK: - First Launch & TutorialButton (Kotlin CrossPasteWindowsTest + TutorialButton parity)
+
+    func testFirstLaunchHandlerMatchesKotlinRules() {
+        var actions: [String] = []
+        FirstLaunchHandler.handleFirstLaunch(
+            firstLaunch: true,
+            firstLaunchCompleted: false,
+            showMainWindow: { actions.append("show") },
+            markFirstLaunchCompleted: { actions.append("complete") }
+        )
+        XCTAssertEqual(actions, ["show", "complete"])
+
+        actions.removeAll()
+        FirstLaunchHandler.handleFirstLaunch(
+            firstLaunch: false,
+            firstLaunchCompleted: false,
+            showMainWindow: { actions.append("show") },
+            markFirstLaunchCompleted: { actions.append("complete") }
+        )
+        XCTAssertTrue(actions.isEmpty)
+
+        FirstLaunchHandler.handleFirstLaunch(
+            firstLaunch: true,
+            firstLaunchCompleted: true,
+            showMainWindow: { actions.append("show") },
+            markFirstLaunchCompleted: { actions.append("complete") }
+        )
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testTutorialVisibilityAndLocalizedURLs() {
+        XCTAssertTrue(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: true,
+                showTutorialConfig: true
+            )
+        )
+        XCTAssertFalse(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: false,
+                showTutorialConfig: true
+            )
+        )
+        XCTAssertFalse(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: true,
+                showTutorialConfig: false
+            )
+        )
+
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "zh")?.absoluteString,
+            "https://crosspaste.com/tutorial/pasteboard"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "en")?.absoluteString,
+            "https://crosspaste.com/en/tutorial/pasteboard"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.tutorialURL(localeCode: "ja")?.absoluteString,
+            "https://crosspaste.com/en/tutorial/pasteboard"
+        )
+    }
+
+    @MainActor
+    func testOpenTutorialAndDismissOpensLocalizedURLAndPersistsShowTutorialFalse() {
+        let localeStore = LocaleStore(initialLocale: "zh")
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        XCTAssertTrue(settingsStore.snapshot.showTutorial)
+
+        var openedURLs: [URL] = []
+        TutorialButton.openTutorialAndDismiss(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            openURL: { openedURLs.append($0) }
+        )
+
+        XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://crosspaste.com/tutorial/pasteboard"])
+        XCTAssertFalse(settingsStore.snapshot.showTutorial)
+        XCTAssertFalse(
+            FirstLaunchHandler.shouldShowTutorialButton(
+                firstLaunchCompleted: true,
+                showTutorialConfig: settingsStore.snapshot.showTutorial
+            )
+        )
+    }
+
+    @MainActor
+    func testHistoryPanelAndMainWindowRenderWithTutorialButtonEnabled() {
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore(allowOfflineMutations: true)
+        let historyStore = HistoryStore(localeStore: localeStore)
+        let router = MainWindowRouter(initialRoute: .devices)
+
+        let searchHost = NSHostingView(
+            rootView: HistoryPanelView(
+                store: historyStore,
+                focusToken: 1,
+                previousAppName: "Notes",
+                showTutorialButton: true,
+                onSelectPaste: { _, _ in },
+                onPasteSelected: { _, _ in },
+                onOpenTutorial: {},
+                onClose: {}
+            )
+        )
+        searchHost.frame = NSRect(x: 0, y: 0, width: 1280, height: 332)
+        searchHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(searchHost.frame.width, 0)
+
+        let mainHost = NSHostingView(
+            rootView: MainWindowView(
+                localeStore: localeStore,
+                settingsStore: settingsStore,
+                devicesStore: DevicesStore(),
+                notificationStore: NotificationStore(),
+                router: router,
+                alwaysOnTop: false,
+                firstLaunchCompleted: true,
+                onOpenTutorial: {},
+                onToggleAlwaysOnTop: {},
+                onPreviewSearchWindowHeight: { _ in },
+                onEndSearchWindowHeightPreview: {},
+                onQuit: {}
+            )
+        )
+        mainHost.frame = NSRect(x: 0, y: 0, width: 600, height: 700)
+        mainHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(mainHost.frame.height, 0)
+    }
+}
+
+private struct StaticAccessibilityChecker: AccessibilityPermissionChecking {
+    let trusted: Bool
+    func isAccessibilityTrusted() -> Bool { trusted }
+}
+
+private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var onSendCommandV: ((Int) -> Void)?
+
+    var commandVCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    func sendCommandV() {
+        let next: Int = {
+            lock.lock()
+            defer { lock.unlock() }
+            count += 1
+            return count
+        }()
+        onSendCommandV?(next)
+    }
+}
+
+private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedIds: [Int64] = []
+    var failingPasteIds: Set<Int64> = []
+
+    var pastedIds: [Int64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedIds
+    }
+
+    func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
+        lock.lock()
+        recordedIds.append(pasteId)
+        let shouldFail = failingPasteIds.contains(pasteId)
+        lock.unlock()
+        if shouldFail {
+            return PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: false, readyToPaste: false)
+        }
+        return PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+
+    // Minimal stubs for unused AppHostProtocol members
+    func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func appInstanceId() -> String { "probe" }
+    func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
+    func blockNearbyDevice(appInstanceId: String) throws {}
+    func cancelCut(pasteId: Int64) throws {}
+    func checkStorageMigrationPath(path: String) throws -> String? { nil }
+    func clearSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func clearUntaggedPastes() throws -> UInt64 { 0 }
+    func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
+    func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+    }
+    func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
+        PasteTagViewModel(id: 1, name: name, color: color, sortOrder: 1)
+    }
+    func currentDevices() throws -> DevicesSnapshot { DevicesStore.defaultSnapshot() }
+    func currentLocale() -> LocaleSnapshot {
+        LocaleSnapshot(locale: "en", legacyCode: "en", displayName: "English", layoutDirection: .leftToRight, revision: 1)
+    }
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+    func currentPlugins() throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func currentSavedNotifications() -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func currentSettings() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func currentShortcuts() throws -> ShortcutsSnapshot { CrossPasteFFI.defaultShortcutsSnapshot() }
+    func cutPaste(pasteId: Int64, undoDelayMs: Int64) throws -> PasteWriteOutcome {
+        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: false)
+    }
+    func deletePaste(pasteId: Int64) throws {}
+    func deleteTag(tagId: Int64) throws {}
+    func distinctPasteSources() throws -> [String] { [] }
+    func exportPastes(request: ExportRequest, listener: TransferProgressListener?) throws -> ExportResult { .empty }
+    func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] { [] }
+    func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }
+    func getStorageStatistics(taggedOnly: Bool) throws -> StorageStatisticsViewModel {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func ignoreVerifyDevice(appInstanceId: String) throws {}
+    func importPastes(archivePath: String, listener: TransferProgressListener?) throws -> ImportResult {
+        .failed(message: "unused")
+    }
+    func isRunning() -> Bool { true }
+    func listConnectedDevices() throws -> [ConnectedDeviceViewModel] { [] }
+    func listTags() throws -> [PasteTagViewModel] { [] }
+    func loadChangelogEntries() -> [ChangelogEntry] { [] }
+    func loadPasteForEdit(pasteId: Int64) throws -> PasteEditSession {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func loadSavedNotifications() throws -> NotificationCenterSnapshot {
+        NotificationCenterSnapshot(revision: 1, loaded: true, entries: [], hasSavedNotifications: false)
+    }
+    func migrateStorageAndShutdown(targetPath: String) throws {}
+    func notifyNetworkChanged() throws {}
+    func notifySystemWake() throws {}
+    func pairNearbyDevice(appInstanceId: String) throws {}
+    func pairingQrStart() throws {}
+    func pairingQrStop() throws {}
+    func pairingV3Cancel(sessionId: String) throws -> Bool { false }
+    func pairingV3CloseAcceptanceWindow() throws {}
+    func pairingV3Dismiss(sessionId: String) throws -> Bool { false }
+    func pairingV3OpenAcceptanceWindow() throws {}
+    func pairingV3Recover(sessionId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func pairingV3Reject(sessionId: String) throws -> Bool { false }
+    func pairingV3RenewAcceptanceWindow() throws {}
+    func pairingV3Restart(sessionId: String, peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func pairingV3Start(peerAppInstanceId: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func pairingV3SubmitPin(sessionId: String, pin: String) throws -> PairingV3UiResult {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func pluginsDirectory() throws -> String { "/tmp/plugins" }
+    func prepareShortcutPaste(kind: ShortcutPasteKind) throws -> PasteWriteOutcome? { nil }
+    func queryHistoryPage(query: HistoryQuery) throws -> HistorySnapshot {
+        HistorySnapshot(revision: 1, queryGeneration: query.generation, items: [], nextCursor: nil, hasMore: false)
+    }
+    func refreshAllDevices() throws {}
+    func refreshDevice(appInstanceId: String) throws {}
+    func refreshNearbyDevices() throws {}
+    func reloadPlugins() throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func removeDevice(appInstanceId: String) throws {}
+    func renameTag(tagId: Int64, name: String) throws {}
+    func reorderTags(orderedIds: [Int64]) throws {}
+    func resolveSourceIconPath(source: String) throws -> String? { nil }
+    func runPluginOnPaste(directoryPath: String, pasteId: Int64, actionId: String?) throws -> PluginRunResult {
+        PluginRunResult(openedUrl: nil)
+    }
+    func saveNotification(
+        titleKey: String,
+        messageKey: String?,
+        messageType: NotificationMessageType,
+        onceKey: String?,
+        messageArgs: [String]
+    ) throws -> Bool { false }
+    func searchWindowHeight() -> UInt32 { 332 }
+    func seedChangelogVersionIfNeeded() throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func sendNotification(title: String, message: String?, messageType: NotificationMessageType, durationMs: UInt64?) throws {}
+    func setLocale(locale: String) throws -> LocaleSnapshot { currentLocale() }
+    func setPluginEnabled(directoryPath: String, enabled: Bool, approval: PluginEnableApproval?) throws -> PluginListSnapshot {
+        PluginListSnapshot(revision: 1, pluginsDirectory: "/tmp/plugins", plugins: [])
+    }
+    func shortcutKeyCatalog() -> [ShortcutKeyViewModel] { CrossPasteFFI.shortcutKeyCatalog() }
+    func shutdown() {}
+    func subscribeDevices(listener: DevicesListener) throws -> DevicesSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeHistory(initialQuery: HistoryQuery, listener: HistoryListener) throws -> SubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeLocale(listener: LocaleListener) throws -> LocaleSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribePlugins(listener: PluginsListener) throws -> PluginsSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeSavedNotifications(listener: NotificationCenterListener) throws -> NotificationCenterSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func supportedLocales() -> [LocaleInfo] { CrossPasteFFI.supportedLocales() }
+    func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
+    func syncStatus() -> SyncStatus { .running(port: 13129) }
+    func toVerifyDevice(appInstanceId: String) throws {}
+    func togglePasteTag(pasteId: Int64, tagId: Int64) throws -> [Int64] { [] }
+    func translate(key: String, args: [TextArg]) -> String { key }
+    func unblockDevice(appInstanceId: String) throws -> Bool { false }
+    func updateDeviceAllowReceive(appInstanceId: String, allowReceive: Bool) throws {}
+    func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
+    func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
+    func updatePasteRichTextContent(pasteId: Int64, document: RichTextDocument, originalContentHash: String) throws -> PasteEditOutcome {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func updatePasteTitle(pasteId: Int64, title: String) throws {}
+    func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }
+    func updateShortcut(action: ShortcutAction, keyCodes: [Int32]) throws -> ShortcutUpdateResult {
+        .updated(snapshot: CrossPasteFFI.defaultShortcutsSnapshot())
+    }
+    func updateTagColor(tagId: Int64, color: Int64) throws {}
+    func validateLargeFileDestination(path: String) -> String? { nil }
+}

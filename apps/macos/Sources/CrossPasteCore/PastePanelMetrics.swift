@@ -298,4 +298,8 @@ public enum CrossPasteWebURLBuilder {
     public static func faqURL(localeCode: String) -> URL? {
         webURL(localeCode: localeCode, path: "FAQ")
     }
+
+    public static func tutorialURL(localeCode: String) -> URL? {
+        webURL(localeCode: localeCode, path: "tutorial/pasteboard")
+    }
 }

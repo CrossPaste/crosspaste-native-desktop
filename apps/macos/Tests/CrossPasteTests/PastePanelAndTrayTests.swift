@@ -839,6 +839,7 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func appInstanceId() -> String { "probe" }
     func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
     func blockNearbyDevice(appInstanceId: String) throws {}
     func cancelCut(pasteId: Int64) throws {}
     func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {

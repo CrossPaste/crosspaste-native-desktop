@@ -429,6 +429,8 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func appVersion() -> String { "3.0.0" }
 
+    func isFirstLaunch() -> Bool { false }
+
     func currentSettings() throws -> SettingsSnapshot {
         MainActor.assumeIsolated { SettingsStore.defaultSnapshot() }
     }
