@@ -506,6 +506,34 @@ impl ConfigManager {
         self.tx.send_replace((next_rev, updated.clone()));
         Ok((next_rev, updated))
     }
+
+    /// Conditionally applies `updates` while holding `update_lock` iff `predicate(&current)` holds.
+    /// Returns `(true, updated)` when written, or `(false, current)` when skipped because a
+    /// concurrent update changed the configuration before this call acquired the lock.
+    pub fn update_fields_if<F>(
+        &self,
+        predicate: F,
+        updates: &[(&str, ConfigValue)],
+    ) -> io::Result<(bool, AppConfig)>
+    where
+        F: FnOnce(&AppConfig) -> bool,
+    {
+        let _guard = self
+            .update_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = self.tx.borrow().1.clone();
+        if !predicate(&current) {
+            return Ok((false, current));
+        }
+        if updates.is_empty() {
+            return Ok((true, current));
+        }
+        let updated = self.store.update_fields(updates)?;
+        let next_rev = self.tx.borrow().0.saturating_add(1);
+        self.tx.send_replace((next_rev, updated.clone()));
+        Ok((true, updated))
+    }
 }
 
 pub fn load_app_config(persist: &OneFilePersist) -> AppConfig {

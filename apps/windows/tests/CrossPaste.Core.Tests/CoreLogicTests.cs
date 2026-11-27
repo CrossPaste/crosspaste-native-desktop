@@ -336,6 +336,7 @@ internal sealed class FakeHost : ICrossPasteHost
             LargeFileDestinationPath = patch.LargeFileDestinationPath ?? current.LargeFileDestinationPath,
             Port = patch.Port ?? current.Port,
             EnableDiscovery = patch.EnableDiscovery ?? current.EnableDiscovery,
+            UseNetworkInterfaces = patch.UseNetworkInterfaces ?? current.UseNetworkInterfaces,
             EnableEncryptSync = patch.EnableEncryptSync ?? current.EnableEncryptSync,
             EnableClipboardRelay = patch.EnableClipboardRelay ?? current.EnableClipboardRelay,
             EnableAutoPastePull = patch.EnableAutoPastePull ?? current.EnableAutoPastePull,

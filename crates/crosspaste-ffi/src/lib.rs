@@ -673,6 +673,7 @@ pub struct SettingsSnapshot {
     pub resolved_large_file_destination_path: String,
     pub port: u16,
     pub enable_discovery: bool,
+    pub use_network_interfaces: Vec<String>,
     pub enable_encrypt_sync: bool,
     pub enable_clipboard_relay: bool,
     pub enable_auto_paste_pull: bool,
@@ -735,6 +736,7 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             resolved_large_file_destination_path: s.resolved_large_file_destination_path,
             port: s.port,
             enable_discovery: s.enable_discovery,
+            use_network_interfaces: s.use_network_interfaces,
             enable_encrypt_sync: s.enable_encrypt_sync,
             enable_clipboard_relay: s.enable_clipboard_relay,
             enable_auto_paste_pull: s.enable_auto_paste_pull,
@@ -813,6 +815,8 @@ pub struct SettingsPatch {
     pub port: Option<u16>,
     #[uniffi(default = None)]
     pub enable_discovery: Option<bool>,
+    #[uniffi(default = None)]
+    pub use_network_interfaces: Option<Vec<String>>,
     #[uniffi(default = None)]
     pub enable_encrypt_sync: Option<bool>,
     #[uniffi(default = None)]
@@ -897,6 +901,7 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             large_file_destination_path: p.large_file_destination_path,
             port: p.port,
             enable_discovery: p.enable_discovery,
+            use_network_interfaces: p.use_network_interfaces,
             enable_encrypt_sync: p.enable_encrypt_sync,
             enable_clipboard_relay: p.enable_clipboard_relay,
             enable_auto_paste_pull: p.enable_auto_paste_pull,
@@ -953,6 +958,69 @@ pub struct SettingsSubscriptionHandle {
 
 #[uniffi::export]
 impl SettingsSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
+// MARK: - Network Interfaces FFI
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkInterfaceViewModel {
+    pub name: String,
+    pub host_address: String,
+    pub network_prefix_length: i16,
+    pub is_likely_virtual: bool,
+}
+
+impl From<ui::NetworkInterfaceViewModel> for NetworkInterfaceViewModel {
+    fn from(v: ui::NetworkInterfaceViewModel) -> Self {
+        Self {
+            name: v.name,
+            host_address: v.host_address,
+            network_prefix_length: v.network_prefix_length,
+            is_likely_virtual: v.is_likely_virtual,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkInterfacesSnapshot {
+    pub revision: u64,
+    pub interfaces: Vec<NetworkInterfaceViewModel>,
+}
+
+impl From<ui::NetworkInterfacesSnapshot> for NetworkInterfacesSnapshot {
+    fn from(s: ui::NetworkInterfacesSnapshot) -> Self {
+        Self {
+            revision: s.revision,
+            interfaces: s.interfaces.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait NetworkInterfacesListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: NetworkInterfacesSnapshot);
+}
+
+struct NetworkInterfacesListenerBridge {
+    foreign: Arc<dyn NetworkInterfacesListener>,
+}
+
+impl ui::NetworkInterfacesListener for NetworkInterfacesListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::NetworkInterfacesSnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct NetworkInterfacesSubscriptionHandle {
+    inner: ui::NetworkInterfacesSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl NetworkInterfacesSubscriptionHandle {
     pub fn cancel(&self) {
         self.inner.cancel();
     }
@@ -1515,6 +1583,29 @@ impl AppHost {
         let bridge = Arc::new(SettingsListenerBridge { foreign: listener });
         let handle = self.inner.subscribe_settings(bridge)?;
         Ok(Arc::new(SettingsSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn current_network_interfaces(&self) -> Result<NetworkInterfacesSnapshot, CrossPasteError> {
+        Ok(self.inner.current_network_interfaces()?.into())
+    }
+
+    pub fn subscribe_network_interfaces(
+        &self,
+        listener: Arc<dyn NetworkInterfacesListener>,
+    ) -> Result<Arc<NetworkInterfacesSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(NetworkInterfacesListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_network_interfaces(bridge)?;
+        Ok(Arc::new(NetworkInterfacesSubscriptionHandle {
+            inner: handle,
+        }))
+    }
+
+    pub fn notify_network_changed(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.notify_network_changed()?)
+    }
+
+    pub fn notify_system_wake(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.notify_system_wake()?)
     }
 
     pub fn subscribe_notifications(

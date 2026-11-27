@@ -29,6 +29,10 @@ use crate::model::{
     ConnectedDeviceViewModel, HistoryQuery, HistorySnapshot, PasteDetailViewModel,
     PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
 };
+use crate::network_interfaces::{
+    NetworkInterfacesListener, NetworkInterfacesService, NetworkInterfacesSnapshot,
+    NetworkInterfacesSubscriptionHandle,
+};
 use crate::notification_center::{
     NotificationCenterListener, NotificationCenterService, NotificationCenterSnapshot,
     NotificationCenterSubscriptionHandle, handle_universal_clipboard_hint,
@@ -70,6 +74,7 @@ pub struct AppHost {
     notifications: Arc<NotificationService>,
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
+    network_interfaces: Mutex<Option<Arc<NetworkInterfacesService>>>,
     shortcuts: Arc<ShortcutsService>,
     devices: Mutex<Option<Arc<DevicesService>>>,
     plugins: Mutex<Option<Arc<PluginsService>>>,
@@ -131,6 +136,10 @@ impl AppHost {
             app.effective_storage_root().to_path_buf(),
             env!("CARGO_PKG_VERSION"),
             apply_launch_at_login,
+            runtime.clone(),
+        ));
+        let network_interfaces = Arc::new(NetworkInterfacesService::new(
+            app.network_interface_service().clone(),
             runtime.clone(),
         ));
         let shortcuts = Arc::new(ShortcutsService::new(
@@ -266,6 +275,7 @@ impl AppHost {
             notifications,
             notification_center,
             settings,
+            network_interfaces: Mutex::new(Some(network_interfaces)),
             shortcuts,
             devices: Mutex::new(Some(devices)),
             plugins: Mutex::new(Some(plugins)),
@@ -383,6 +393,57 @@ impl AppHost {
             return Err(UiError::HostStopped);
         }
         Ok(self.settings.subscribe(listener))
+    }
+
+    // MARK: - Network Interfaces & OS Network / Sleep-Wake Recovery
+
+    fn network_interfaces_service(&self) -> Result<Arc<NetworkInterfacesService>, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.network_interfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)
+    }
+
+    /// Returns the current sorted active IPv4 network interfaces.
+    pub fn current_network_interfaces(&self) -> Result<NetworkInterfacesSnapshot, UiError> {
+        Ok(self.network_interfaces_service()?.current_snapshot())
+    }
+
+    /// Subscribes to live, debounced sorted IPv4 network interface snapshots (off the UI thread).
+    pub fn subscribe_network_interfaces(
+        &self,
+        listener: Arc<dyn NetworkInterfacesListener>,
+    ) -> Result<NetworkInterfacesSubscriptionHandle, UiError> {
+        Ok(self.network_interfaces_service()?.subscribe(listener))
+    }
+
+    /// Notifies the host that the OS reported a network state change (e.g. macOS `NWPathMonitor`).
+    pub fn notify_network_changed(&self) -> Result<(), UiError> {
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        app.notify_network_change();
+        Ok(())
+    }
+
+    /// Notifies the host that the machine woke from sleep (e.g. macOS `NSWorkspace.didWakeNotification`):
+    /// refreshes live interfaces, forces an mDNS daemon rebuild, and triggers peer reconnection.
+    pub fn notify_system_wake(&self) -> Result<(), UiError> {
+        let guard = self
+            .service_host
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+        let app = host.app().ok_or(UiError::HostStopped)?;
+        app.notify_system_wake();
+        Ok(())
     }
 
     // MARK: - Global Shortcuts
@@ -1677,6 +1738,10 @@ impl AppHost {
         {
             devices.stop();
         }
+        self.network_interfaces
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         self.localization.shutdown();
         if let Some(history) = self
             .history

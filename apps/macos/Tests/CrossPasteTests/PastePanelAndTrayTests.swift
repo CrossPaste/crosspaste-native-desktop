@@ -975,6 +975,14 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "PastePanelProbeHost", code: 0)
     }
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func notifyNetworkChanged() throws {}
+    func notifySystemWake() throws {}
     func supportedLocales() -> [LocaleInfo] { [] }
     func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
     func syncStatus() -> SyncStatus { .running(port: 12345) }

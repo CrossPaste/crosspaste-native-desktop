@@ -92,6 +92,7 @@ pub struct SettingsSnapshot {
     pub resolved_large_file_destination_path: String,
     pub port: u16,
     pub enable_discovery: bool,
+    pub use_network_interfaces: Vec<String>,
     pub enable_encrypt_sync: bool,
     pub enable_clipboard_relay: bool,
     pub enable_auto_paste_pull: bool,
@@ -150,6 +151,7 @@ pub struct SettingsPatch {
     pub large_file_destination_path: Option<String>,
     pub port: Option<u16>,
     pub enable_discovery: Option<bool>,
+    pub use_network_interfaces: Option<Vec<String>>,
     pub enable_encrypt_sync: Option<bool>,
     pub enable_clipboard_relay: Option<bool>,
     pub enable_auto_paste_pull: Option<bool>,
@@ -336,6 +338,20 @@ impl SettingsService {
         }
         if let Some(v) = patch.enable_discovery {
             updates.push(("enableDiscovery", ConfigValue::Bool(v)));
+        }
+        if let Some(interfaces) = patch.use_network_interfaces {
+            let mut normalized: Vec<String> = Vec::new();
+            for name in interfaces {
+                let trimmed = name.trim();
+                if trimmed.is_empty() || normalized.iter().any(|existing| existing == trimmed) {
+                    continue;
+                }
+                normalized.push(trimmed.to_owned());
+            }
+            let encoded = serde_json::to_string(&normalized).map_err(|e| {
+                UiError::InvalidInput(format!("failed to encode use_network_interfaces: {e}"))
+            })?;
+            updates.push(("useNetworkInterfaces", ConfigValue::String(encoded)));
         }
         if let Some(v) = patch.enable_encrypt_sync {
             updates.push(("enableEncryptSync", ConfigValue::Bool(v)));
@@ -574,6 +590,8 @@ fn snapshot_from_config(
                 .into_owned(),
         port,
         enable_discovery: cfg.enable_discovery,
+        use_network_interfaces: serde_json::from_str::<Vec<String>>(&cfg.use_network_interfaces)
+            .unwrap_or_default(),
         enable_encrypt_sync: cfg.enable_encrypt_sync,
         enable_clipboard_relay: cfg.enable_clipboard_relay,
         enable_auto_paste_pull: cfg.enable_auto_paste_pull,
