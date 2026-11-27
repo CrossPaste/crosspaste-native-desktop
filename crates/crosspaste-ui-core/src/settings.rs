@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crosspaste_app::app_startup::DesktopAppStartUpService;
+use crosspaste_app::app_startup::sync_launch_at_login_from_config;
 use crosspaste_app::config::{AppConfig, ConfigManager, ConfigValue};
 use crosspaste_app::paste::source_exclusion::DesktopSourceExclusionService;
 use tokio::runtime::Handle;
@@ -470,15 +470,8 @@ impl SettingsService {
             .update_fields_with_revision(&updates)
             .map_err(|e| UiError::InvalidInput(format!("failed to persist settings: {e}")))?;
 
-        if let Some(enabled) = patch.enable_auto_start_up
-            && self.apply_launch_at_login
-        {
-            match DesktopAppStartUpService::for_current_app() {
-                Ok(startup) => startup.follow_config(enabled),
-                Err(error) => {
-                    tracing::warn!(%error, "Failed to update launch-at-login registration");
-                }
-            }
+        if patch.enable_auto_start_up.is_some() && self.apply_launch_at_login {
+            sync_launch_at_login_from_config(&self.config_manager);
         }
 
         Ok(self.build_snapshot(&updated, rev))

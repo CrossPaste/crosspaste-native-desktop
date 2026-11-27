@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crosspaste_core::paste::{PasteData, PasteItem, PasteType};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::persist::OneFilePersist;
 
 pub const CONFIG_FILE_NAME: &str = "appConfig.json";
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     /// UI language code stored in `appConfig.json` (Kotlin legacy codes: `en`, `zh`, `zh_hant`, …).
@@ -167,7 +167,7 @@ pub struct AppConfig {
 }
 
 /// The sender-side paste settings from Kotlin `DesktopAppConfig`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PasteSyncConfig {
     pub enable_sync_text: bool,

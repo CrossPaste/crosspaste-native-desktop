@@ -217,6 +217,16 @@ pub enum FileReceivePrepare {
     NoPendingReceipt,
 }
 
+/// A paste row paired with the exact raw `pasteAppearItem` and `pasteCollection` column texts
+/// read from SQLite, so optimistic CAS updates match legacy rows whose JSON normalizes upon
+/// re-serialization (for example, string-encoded `extraInfo`).
+#[derive(Debug, Clone)]
+pub struct RawPasteSnapshot {
+    pub paste: PasteData,
+    pub raw_appear_item: Option<String>,
+    pub raw_collection: String,
+}
+
 impl SqlPasteDao {
     pub fn new(
         app_info: AppInfo,
@@ -621,6 +631,52 @@ WHERE id = :id AND
         Ok(changed > 0)
     }
 
+    /// Like [`Self::update_paste_content`], but compares against the exact raw `pasteAppearItem`
+    /// and `pasteCollection` column texts captured when reading [`RawPasteSnapshot`]. This keeps
+    /// CAS working on legacy rows whose JSON representation changes when re-serialized (such as
+    /// string-encoded `extraInfo`).
+    pub fn update_paste_content_raw(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        paste_item: &PasteItem,
+        paste_collection: &PasteCollection,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
+        let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
+            return Ok(false);
+        };
+        let changed = self.database.connection().execute(
+            "UPDATE PasteDataEntity
+SET pasteAppearItem = :pasteAppearItem,
+    pasteCollection = :pasteCollection,
+    pasteSearchContent = :pasteSearchContent,
+    size = size + :addedSize,
+    hash = :hash
+WHERE id = :id AND
+    pasteState = 1 AND
+    hash = :expectedHash AND
+    pasteAppearItem = :expectedPasteAppearItem AND
+    pasteCollection = :expectedPasteCollection",
+            rusqlite::named_params! {
+                ":pasteAppearItem": paste_item.to_stored_json(),
+                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteSearchContent": paste_search_content,
+                ":addedSize": added_size,
+                ":hash": paste_item.hash(),
+                ":id": snapshot.paste.id,
+                ":expectedHash": expected_hash,
+                ":expectedPasteAppearItem": expected_raw_appear,
+                ":expectedPasteCollection": snapshot.raw_collection.as_str(),
+            },
+        )?;
+        if changed > 0 {
+            self.notify_paste_changed();
+        }
+        Ok(changed > 0)
+    }
+
     /// Replaces the appear item of a loaded row only while the stored item is still exactly
     /// the one in `expected_paste_data`: stricter than a hash check, since metadata such as a
     /// title or name is not part of every item hash.
@@ -660,6 +716,28 @@ WHERE id = :id AND
     /// Kotlin `getNoDeletePasteData`: a loading or loaded row.
     pub fn get_no_delete_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
         self.get_paste_data(id, &[paste_state::LOADING, paste_state::LOADED])
+    }
+
+    /// Reads a non-deleted row together with its exact stored `pasteAppearItem` and
+    /// `pasteCollection` column texts for raw-JSON CAS updates.
+    pub fn get_no_delete_paste_snapshot(&self, id: i64) -> Result<Option<RawPasteSnapshot>> {
+        self.database
+            .connection()
+            .query_row(
+                "SELECT * FROM PasteDataEntity WHERE id = ?1 AND pasteState IN (?2, ?3)",
+                rusqlite::params![id, paste_state::LOADING, paste_state::LOADED],
+                |row| {
+                    let paste = paste_data_from_row(row)?;
+                    let raw_appear_item: Option<String> = row.get("pasteAppearItem")?;
+                    let raw_collection: String = row.get("pasteCollection")?;
+                    Ok(RawPasteSnapshot {
+                        paste,
+                        raw_appear_item,
+                        raw_collection,
+                    })
+                },
+            )
+            .optional()
     }
 
     pub fn get_loading_paste_data(&self, id: i64) -> Result<Option<PasteData>> {
