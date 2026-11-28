@@ -73,8 +73,28 @@ use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
 use crate::sync::sync_resolver::SyncResolver;
-use crosspaste_storage::paste::{SqlPasteDao, SqlPasteTagDao};
+use crosspaste_storage::paste::{SourceIcon, SqlPasteDao, SqlPasteTagDao};
 use crosspaste_storage::path::UserDataPathProvider;
+
+const CROSSPASTE_SOURCE_ICON_PNG: &[u8] =
+    include_bytes!("../../../assets/icons/app/crosspaste_mac.png");
+
+/// Installs CrossPaste's own bundled macOS-style icon into `icons/<appInstanceId>/CrossPaste.png`
+/// (matching Kotlin `installCrossPasteSourceIcon`), so pastes created by CrossPaste itself (OCR,
+/// plugins, onboarding guides) load, crop, tint, and sync to peers like any captured app icon.
+pub fn install_crosspaste_source_icon(
+    app_instance_id: &str,
+    paths: &UserDataPathProvider,
+) -> io::Result<()> {
+    let Some(icon) = SourceIcon::new(paths, app_instance_id, crosspaste_core::app_info::APP_NAME)
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid app_instance_id for CrossPaste source icon",
+        ));
+    };
+    icon.store_if_size_differs(CROSSPASTE_SOURCE_ICON_PNG)
+}
 use crosspaste_storage::plugin::PluginStateDao;
 use crosspaste_storage::secure::SqlSecureDao;
 use crosspaste_storage::sync::{SqlSyncRuntimeInfoDao, sync_state};
@@ -829,6 +849,24 @@ impl AppModule {
     /// capture, and the PID file remain active. In [`LaunchMode::Headless`], a bind failure
     /// aborts startup with an error.
     pub async fn start_with_mode(&mut self, mode: LaunchMode) -> io::Result<SyncStartupState> {
+        // Install CrossPaste's own source icon on launch (matching Kotlin `installCrossPasteSourceIcon`).
+        {
+            let app_instance_id = self.app_info.app_instance_id.clone();
+            let paths = self.user_data_path_provider.clone();
+            match tokio::task::spawn_blocking(move || {
+                install_crosspaste_source_icon(&app_instance_id, &paths)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Failed to install the CrossPaste source icon");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "CrossPaste source icon installer worker failed");
+                }
+            }
+        }
         // Always start the pasteboard service loop so toggling `enablePasteboardListening` at
         // runtime takes effect immediately without restarting; when disabled, polling tracks the
         // change count without capturing or writing remote pastes.
