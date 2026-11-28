@@ -312,8 +312,11 @@ public struct AnimatedImageView: NSViewRepresentable {
 public final class VideoThumbnailCache: @unchecked Sendable {
     public static let shared = VideoThumbnailCache()
 
+    /// Video file extensions matching Kotlin `OkioPathExtension.kt` (`videoExtensions`).
+    /// Intentionally omits `"ts"` (TypeScript source) while keeping `"mts"` and `"m2ts"`.
     private static let videoExtensions: Set<String> = [
-        "mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv", "flv", "mpeg", "mpg", "3gp",
+        "mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv", "flv",
+        "mts", "m2ts", "3gp", "mpg", "mpeg", "vob", "ogv",
     ]
 
     private let cache = NSCache<NSString, NSImage>()
@@ -732,38 +735,78 @@ public enum ImageOCRService {
         return makeRecognitionRequest(config: config, supportedLanguages: supportedLanguages)
     }
 
+    private static func recognizeTextSync(atPath path: String, config: MacOSOCRConfig) throws -> String {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else {
+            throw NSError(
+                domain: "CrossPaste.OCR",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to read image for OCR."]
+            )
+        }
+
+        let request = makeRecognitionRequest(config: config)
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        try handler.perform([request])
+        let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func recognizeText(
         atPath path: String,
         config: MacOSOCRConfig,
         completion: @escaping @MainActor (Result<String, Error>) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let url = URL(fileURLWithPath: path)
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-            else {
-                Task { @MainActor in
-                    completion(.failure(NSError(
-                        domain: "CrossPaste.OCR",
-                        code: 1,
-                        userInfo: [NSLocalizedDescriptionKey: "Unable to read image for OCR."]
-                    )))
-                }
-                return
-            }
-
-            let request = makeRecognitionRequest(config: config)
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             do {
-                try handler.perform([request])
-                let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = try recognizeTextSync(atPath: path, config: config)
                 Task { @MainActor in
                     completion(.success(text))
                 }
             } catch {
                 Task { @MainActor in
                     completion(.failure(error))
+                }
+            }
+        }
+    }
+
+    /// Runs OCR sequentially across all image paths in a paste card and joins non-empty results
+    /// with `\n` (matching Kotlin `ExtractTextMenuContributor.extractText`).
+    public static func recognizeText(
+        atPaths paths: [String],
+        config: MacOSOCRConfig,
+        completion: @escaping @MainActor (Result<String, Error>) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var parts: [String] = []
+            var anySucceeded = false
+            var firstError: Error?
+
+            for path in paths {
+                do {
+                    let recognized = try recognizeTextSync(atPath: path, config: config)
+                    anySucceeded = true
+                    if !recognized.isEmpty {
+                        parts.append(recognized)
+                    }
+                } catch {
+                    if firstError == nil {
+                        firstError = error
+                    }
+                }
+            }
+
+            if !anySucceeded, let firstError {
+                Task { @MainActor in
+                    completion(.failure(firstError))
+                }
+            } else {
+                let combined = parts.joined(separator: "\n")
+                Task { @MainActor in
+                    completion(.success(combined))
                 }
             }
         }
@@ -780,6 +823,19 @@ public enum ImageOCRService {
             in: defaults
         )
         recognizeText(atPath: path, config: config, completion: completion)
+    }
+
+    public static func recognizeText(
+        atPaths paths: [String],
+        legacyOcrLanguage: String = "",
+        defaults: UserDefaults = .standard,
+        completion: @escaping @MainActor (Result<String, Error>) -> Void
+    ) {
+        let config = MacOSOCRPreferences.load(
+            legacyOcrLanguage: legacyOcrLanguage,
+            in: defaults
+        )
+        recognizeText(atPaths: paths, config: config, completion: completion)
     }
 }
 

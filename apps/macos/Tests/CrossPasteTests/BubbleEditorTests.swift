@@ -595,7 +595,7 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
         ""
     }
 
-    func recordExtractedText(text: String) throws -> Int64? {
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? {
         nil
     }
 

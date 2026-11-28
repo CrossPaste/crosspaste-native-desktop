@@ -1523,8 +1523,8 @@ public struct HistoryPanelView: View {
                                                     completion: completion
                                                 )
                                             },
-                                            onExtractText: { path in
-                                                store.extractTextFromImage(path: path)
+                                            onExtractText: {
+                                                store.extractTextFromPaste(card)
                                             },
                                             onRunPlugin: { directoryPath, actionId in
                                                 pluginsStore.runPlugin(

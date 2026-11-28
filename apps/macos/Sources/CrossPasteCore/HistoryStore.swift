@@ -1223,6 +1223,12 @@ public final class HistoryStore: ObservableObject {
 
     private var ocrLanguageConfig: String = ""
 
+    /// Injectable OCR runner for multi-image cards (defaults to macOS Apple Vision `ImageOCRService`).
+    public var ocrRecognizer: @Sendable ([String], String, @escaping @MainActor (Result<String, Error>) -> Void) -> Void = {
+        paths, legacyConfig, completion in
+        ImageOCRService.recognizeText(atPaths: paths, legacyOcrLanguage: legacyConfig, completion: completion)
+    }
+
     public func updateOCRLanguageConfig(_ config: String) {
         ocrLanguageConfig = config
     }
@@ -1236,8 +1242,41 @@ public final class HistoryStore: ObservableObject {
     }
 
     public func extractTextFromImage(path: String) {
+        runOcrAndRecord(paths: [path])
+    }
+
+    /// Extracts text from every image in `card` in order (matching Kotlin
+    /// `ExtractTextMenuContributor.extractText`), joining non-empty results with `\n` and
+    /// recording + copying the combined text once.
+    public func extractTextFromPaste(_ card: PasteCardViewModel) {
+        let fallbackPaths = [card.thumbnailPath ?? card.primaryFilePath].compactMap { $0 }
+        let needsDetailLookup = (card.fileCount ?? 1) > 1 || fallbackPaths.isEmpty
+        if needsDetailLookup, let activeHost = host {
+            let pasteId = card.id
+            actionQueue.async { [weak self] in
+                let detailPaths: [String]
+                if let detail = try? activeHost.getPasteDetail(pasteId: pasteId) {
+                    let existing = detail.filePaths.filter { FileManager.default.fileExists(atPath: $0) }
+                    detailPaths = existing.isEmpty ? detail.filePaths : existing
+                } else {
+                    detailPaths = []
+                }
+                let paths = detailPaths.isEmpty ? fallbackPaths : detailPaths
+                Task { @MainActor [weak self] in
+                    guard let self, !paths.isEmpty else { return }
+                    self.runOcrAndRecord(paths: paths)
+                }
+            }
+            return
+        }
+        guard !fallbackPaths.isEmpty else { return }
+        runOcrAndRecord(paths: fallbackPaths)
+    }
+
+    private func runOcrAndRecord(paths: [String]) {
         let activeHost = host
-        ImageOCRService.recognizeText(atPath: path, legacyOcrLanguage: ocrLanguageConfig) { [weak self] result in
+        let languageConfig = ocrLanguageConfig
+        ocrRecognizer(paths, languageConfig) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(text):
@@ -1247,31 +1286,41 @@ public final class HistoryStore: ObservableObject {
                 if let activeHost {
                     self.actionQueue.async { [weak self] in
                         do {
-                            let recordedId = try activeHost.recordExtractedText(text: text)
+                            let outcome = try activeHost.recordExtractedText(text: text)
                             Task { @MainActor [weak self] in
-                                guard let self else { return }
-                                if recordedId != nil {
+                                guard let self, let outcome else { return }
+                                if outcome.writtenToClipboard {
                                     self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
+                                } else {
+                                    self.pushFeedback(self.localeStore.t("copy_failed"), type: .error)
                                 }
                             }
                         } catch {
                             Task { @MainActor [weak self] in
                                 guard let self else { return }
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(text, forType: .string)
-                                self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
+                                self.pushFeedback(self.localeStore.t("copy_failed"), type: .error)
                             }
                         }
                     }
                 } else {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                    self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
+                    let written = Self.writeLocalOnlyPlainTextToPasteboard(text)
+                    self.pushFeedback(
+                        self.localeStore.t(written ? "copy_successful" : "copy_failed"),
+                        type: written ? .success : .error
+                    )
                 }
             case let .failure(error):
                 self.pushFeedback(error.localizedDescription, type: .error)
             }
         }
+    }
+
+    private static func writeLocalOnlyPlainTextToPasteboard(_ text: String) -> Bool {
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("com.crosspaste"))
+        NSPasteboard.general.clearContents()
+        return NSPasteboard.general.writeObjects([item])
     }
 
     public func openPasteItem(_ card: PasteCardViewModel) {

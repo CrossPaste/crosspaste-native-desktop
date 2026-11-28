@@ -141,7 +141,7 @@ public struct PasteCardRowView: View {
     public let onBeginTitleEdit: () -> Void
     public let onEndTitleEdit: () -> Void
     public let onCommitTitle: (String, @escaping @MainActor (Bool) -> Void) -> Void
-    public let onExtractText: (String) -> Void
+    public let onExtractText: () -> Void
     public let onRunPlugin: (String, String?) -> Void
     public let onToggleTag: (Int64) -> Void
     public let onRetryLoadTags: () -> Void
@@ -189,7 +189,7 @@ public struct PasteCardRowView: View {
         onCommitTitle: @escaping (String, @escaping @MainActor (Bool) -> Void) -> Void = { _, done in
             Task { @MainActor in done(false) }
         },
-        onExtractText: @escaping (String) -> Void = { _ in },
+        onExtractText: @escaping () -> Void = {},
         onRunPlugin: @escaping (String, String?) -> Void = { _, _ in },
         onToggleTag: @escaping (Int64) -> Void,
         onRetryLoadTags: @escaping () -> Void = {},
@@ -439,9 +439,11 @@ public struct PasteCardRowView: View {
                 Button(localeStore.t("quick_preview")) { onOpenDetail() }
             }
 
-            if card.kind == .image, let imagePath = card.thumbnailPath {
+            if card.kind == .image,
+               card.thumbnailPath != nil || card.primaryFilePath != nil || (card.fileCount ?? 0) > 0
+            {
                 Button(localeStore.t("extract_text")) {
-                    onExtractText(imagePath)
+                    onExtractText()
                 }
             }
 

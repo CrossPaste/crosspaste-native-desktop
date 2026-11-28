@@ -1903,8 +1903,11 @@ impl AppHost {
         Ok(self.inner.prepare_rtf_temp_file(paste_id)?)
     }
 
-    pub fn record_extracted_text(&self, text: String) -> Result<Option<i64>, CrossPasteError> {
-        Ok(self.inner.record_extracted_text(text)?)
+    pub fn record_extracted_text(
+        &self,
+        text: String,
+    ) -> Result<Option<PasteWriteOutcome>, CrossPasteError> {
+        Ok(self.inner.record_extracted_text(text)?.map(Into::into))
     }
 
     pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, CrossPasteError> {

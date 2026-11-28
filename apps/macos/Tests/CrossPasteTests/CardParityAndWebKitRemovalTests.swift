@@ -97,6 +97,31 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
             .openFileWithDefaultApp(path: "/tmp/clip.mp4")
         )
 
+        for ext in ["mts", "m2ts", "vob", "ogv"] {
+            let path = "/tmp/clip.\(ext)"
+            let card = makeCard(id: 60, kind: .file, fileCount: 1, primaryFilePath: path)
+            XCTAssertEqual(
+                PasteFileKindHelper.resolveOpenAction(
+                    for: card,
+                    fileExists: { $0 == path },
+                    isDirectory: { _ in false }
+                ),
+                .openFileWithDefaultApp(path: path),
+                "Expected .\(ext) to open directly as a Kotlin-supported video format"
+            )
+        }
+
+        // TypeScript `.ts` must NOT be treated as MPEG-TS video.
+        let tsFile = makeCard(id: 61, kind: .file, fileCount: 1, primaryFilePath: "/tmp/index.ts")
+        XCTAssertEqual(
+            PasteFileKindHelper.resolveOpenAction(
+                for: tsFile,
+                fileExists: { $0 == "/tmp/index.ts" },
+                isDirectory: { _ in false }
+            ),
+            .revealInFinder(path: "/tmp/index.ts")
+        )
+
         let imageFile = makeCard(id: 7, kind: .file, fileCount: 1, primaryFilePath: "/tmp/photo.heic")
         XCTAssertEqual(
             PasteFileKindHelper.resolveOpenAction(
@@ -194,6 +219,71 @@ final class CardParityAndWebKitRemovalTests: XCTestCase {
         XCTAssertNil(store.activeColorEdit)
     }
 
+    @MainActor
+    func testMultiImageOcrMergesAllImagesAndReportsActualClipboardWriteOutcome() async {
+        let probe = CardParityProbeHost()
+        probe.detailFilePathsByPasteId[88] = ["/tmp/img1.png", "/tmp/img2.png", "/tmp/img3.png"]
+        let store = HistoryStore()
+        var feedback: [(String, NotificationMessageType)] = []
+        store.onPushNotification = { title, type in
+            feedback.append((title, type))
+        }
+        store.activateSubscription(host: probe)
+
+        var receivedPaths: [[String]] = []
+        store.ocrRecognizer = { paths, _, completion in
+            Task { @MainActor in
+                receivedPaths.append(paths)
+                // Simulate first image having no text while subsequent images have text.
+                let perPath: [String: String] = [
+                    "/tmp/img1.png": "",
+                    "/tmp/img2.png": "Second Page",
+                    "/tmp/img3.png": "Third Page",
+                ]
+                let combined = paths.compactMap { perPath[$0] }.filter { !$0.isEmpty }.joined(separator: "\n")
+                completion(.success(combined))
+            }
+        }
+
+        let multiImageCard = makeCard(
+            id: 88,
+            kind: .image,
+            thumbnailPath: "/tmp/img1.png",
+            fileCount: 3,
+            primaryFilePath: "/tmp/img1.png"
+        )
+
+        // 1. Successful clipboard write reports success and records merged text once.
+        probe.extractedTextOutcome = PasteWriteOutcome(
+            pasteId: 901,
+            writtenToClipboard: true,
+            readyToPaste: true
+        )
+        store.extractTextFromPaste(multiImageCard)
+        let okDeadline = Date().addingTimeInterval(2.0)
+        while feedback.isEmpty && Date() < okDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(receivedPaths.last, ["/tmp/img1.png", "/tmp/img2.png", "/tmp/img3.png"])
+        XCTAssertEqual(probe.recordedExtractedTexts, ["Second Page\nThird Page"])
+        XCTAssertEqual(feedback.last?.1, .success)
+
+        // 2. Clipboard write failure must report error instead of false success.
+        feedback.removeAll()
+        probe.extractedTextOutcome = PasteWriteOutcome(
+            pasteId: 902,
+            writtenToClipboard: false,
+            readyToPaste: false
+        )
+        store.extractTextFromPaste(multiImageCard)
+        let failDeadline = Date().addingTimeInterval(2.0)
+        while feedback.isEmpty && Date() < failDeadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(probe.recordedExtractedTexts.count, 2)
+        XCTAssertEqual(feedback.last?.1, .error)
+    }
+
     private func makeCard(
         id: Int64,
         kind: PasteKind,
@@ -239,6 +329,13 @@ private final class CardParityProbeHost: AppHostProtocol, @unchecked Sendable {
     private let lock = NSLock()
     var colorUpdateOutcome: PasteEditOutcome = .updated
     var lastColorUpdate: (pasteId: Int64, newArgb: Int32, originalArgb: Int32)?
+    var extractedTextOutcome: PasteWriteOutcome? = PasteWriteOutcome(
+        pasteId: 100,
+        writtenToClipboard: true,
+        readyToPaste: true
+    )
+    var recordedExtractedTexts: [String] = []
+    var detailFilePathsByPasteId: [Int64: [String]] = [:]
 
     func updatePasteColor(
         pasteId: Int64,
@@ -252,7 +349,12 @@ private final class CardParityProbeHost: AppHostProtocol, @unchecked Sendable {
     }
 
     func prepareRtfTempFile(pasteId: Int64) throws -> String { "" }
-    func recordExtractedText(text: String) throws -> Int64? { nil }
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? {
+        lock.lock()
+        defer { lock.unlock() }
+        recordedExtractedTexts.append(text)
+        return extractedTextOutcome
+    }
 
     // Minimal stubs for unused AppHostProtocol members
     func pluginsDirectory() throws -> String { "/tmp/plugins" }
@@ -315,6 +417,33 @@ private final class CardParityProbeHost: AppHostProtocol, @unchecked Sendable {
     func exportPastes(request: ExportRequest, listener: TransferProgressListener?) throws -> ExportResult { .empty }
     func formatRelativeTimes(timestampsMs: [Int64]) -> [RelativeTime] { [] }
     func getPasteDetail(pasteId: Int64) throws -> PasteDetailViewModel {
+        lock.lock()
+        let paths = detailFilePathsByPasteId[pasteId]
+        lock.unlock()
+        if let paths {
+            return PasteDetailViewModel(
+                id: pasteId,
+                createdAtMs: 1_700_000_000_000,
+                kind: .image,
+                title: nil,
+                sourceApp: nil,
+                sourceIconPath: nil,
+                fullText: nil,
+                html: nil,
+                rtf: nil,
+                url: nil,
+                urlTitle: nil,
+                colorArgb: nil,
+                imagePath: paths.first,
+                imageWidth: nil,
+                imageHeight: nil,
+                filePaths: paths,
+                sizeBytes: 128,
+                favorite: false,
+                isRemote: false,
+                tagIds: []
+            )
+        }
         throw CrossPasteError.PasteNotFound(pasteId: pasteId)
     }
     func getPasteTags(pasteId: Int64) throws -> [Int64] { [] }

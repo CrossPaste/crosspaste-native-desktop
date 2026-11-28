@@ -1011,7 +1011,7 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     func prepareRtfTempFile(pasteId: Int64) throws -> String {
         ""
     }
-    func recordExtractedText(text: String) throws -> Int64? {
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? {
         nil
     }
     func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome {

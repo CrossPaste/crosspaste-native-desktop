@@ -957,7 +957,7 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
     func prepareRtfTempFile(pasteId: Int64) throws -> String {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }
-    func recordExtractedText(text: String) throws -> Int64? {
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }
     func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome {
