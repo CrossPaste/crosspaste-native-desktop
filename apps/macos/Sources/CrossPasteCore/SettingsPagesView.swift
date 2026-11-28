@@ -251,14 +251,18 @@ public enum CounterControlLogic {
     /// Validates an entire draft edit without stripping invalid characters into a different number.
     ///
     /// - Empty string is kept transiently so the user can clear the field before typing a new number.
-    /// - Any non-digit, negative, decimal, overflow, or out-of-range string (e.g. `"-1"`, `"1.5"`) is
+    /// - Pure ASCII-digit prefixes below `minimum` (e.g. typing `"5"` on the way to `"512"` when
+    ///   `minimum == 256`, or `"13"` on the way to `"13135"` for a port) are kept transiently without
+    ///   committing; blur/Enter reverts them if left below `minimum`.
+    /// - Any non-digit, negative, decimal, overflow, or `> maximum` string (e.g. `"-1"`, `"1.5"`) is
     ///   rejected and reverts to `lastValidText` without emitting a `committedValue`.
     public static func handleDraftChange(
         newText: String,
         lastValidText: String,
         currentValue: Int64,
         minimum: Int64,
-        maximum: Int64? = nil
+        maximum: Int64? = nil,
+        commitOnSubmitOnly: Bool = false
     ) -> DraftChangeResult {
         if newText.isEmpty {
             return DraftChangeResult(
@@ -267,22 +271,38 @@ public enum CounterControlLogic {
                 committedValue: nil
             )
         }
-        if let parsed = parseLiveInput(newText, minimum: minimum, maximum: maximum) {
+        guard newText.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let parsed = Int64(newText)
+        else {
+            return DraftChangeResult(
+                displayText: lastValidText,
+                lastValidText: lastValidText,
+                committedValue: nil
+            )
+        }
+        if let maximum, parsed > maximum {
+            return DraftChangeResult(
+                displayText: lastValidText,
+                lastValidText: lastValidText,
+                committedValue: nil
+            )
+        }
+        if parsed < minimum {
             return DraftChangeResult(
                 displayText: newText,
-                lastValidText: newText,
-                committedValue: parsed != currentValue ? parsed : nil
+                lastValidText: lastValidText,
+                committedValue: nil
             )
         }
         return DraftChangeResult(
-            displayText: lastValidText,
-            lastValidText: lastValidText,
-            committedValue: nil
+            displayText: newText,
+            lastValidText: newText,
+            committedValue: (!commitOnSubmitOnly && parsed != currentValue) ? parsed : nil
         )
     }
 }
 
-/// Unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt` 1:1.
+/// Default CrossPaste unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt` 1:1.
 struct CrossPasteCounterControl: View {
     let value: Int64
     let minimum: Int64
@@ -290,6 +310,8 @@ struct CrossPasteCounterControl: View {
     var step: Int64 = 1
     let unit: String
     var isEnabled: Bool = true
+    var commitOnSubmitOnly: Bool = false
+    var resetToken: Int = 0
     let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -345,7 +367,7 @@ struct CrossPasteCounterControl: View {
                     .textFieldStyle(.plain)
                     .font(theme.font(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(contentColor)
-                    .multilineTextAlignment(.trailing)
+                    .multilineTextAlignment(unit.isEmpty ? .center : .trailing)
                     .frame(minWidth: CrossPasteUISize.xLarge)
                     .fixedSize(horizontal: true, vertical: false)
                     .focused($isFocused)
@@ -356,7 +378,8 @@ struct CrossPasteCounterControl: View {
                             lastValidText: lastValidText,
                             currentValue: value,
                             minimum: minimum,
-                            maximum: maximum
+                            maximum: maximum,
+                            commitOnSubmitOnly: commitOnSubmitOnly
                         )
                         if outcome.displayText != newValue {
                             draftText = outcome.displayText
@@ -428,6 +451,11 @@ struct CrossPasteCounterControl: View {
                 lastValidText = text
             }
         }
+        .onChange(of: resetToken) { _, _ in
+            let text = "\(value)"
+            draftText = text
+            lastValidText = text
+        }
         .onChange(of: isFocused) { _, focused in
             if !focused {
                 normalizeDraftOnCommit()
@@ -459,7 +487,7 @@ struct CrossPasteCounterControl: View {
     }
 }
 
-private struct SettingCounterRow: View {
+struct SettingCounterRow: View {
     let title: String
     var subtitle: String? = nil
     var icon: CrossPasteIcon? = nil
@@ -470,6 +498,9 @@ private struct SettingCounterRow: View {
     var maximum: Int64? = nil
     var step: Int64 = 1
     let unit: String
+    var isEnabled: Bool = true
+    var commitOnSubmitOnly: Bool = false
+    var resetToken: Int = 0
     let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -498,6 +529,9 @@ private struct SettingCounterRow: View {
                 maximum: maximum,
                 step: step,
                 unit: unit,
+                isEnabled: isEnabled,
+                commitOnSubmitOnly: commitOnSubmitOnly,
+                resetToken: resetToken,
                 onChange: onChange
             )
         }

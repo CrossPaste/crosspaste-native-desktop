@@ -236,30 +236,35 @@ public struct StorageSettingsView: View {
         let hasCustomDest = !s.largeFileDestinationPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return SettingSectionCard {
-            StorageCounterRow(
+            SettingCounterRow(
                 title: localeStore.t("max_non_file_paste_size"),
                 subtitle: localeStore.t("max_non_file_paste_size_desc"),
                 icon: .title,
                 iconColor: theme.iconColors.cyan,
-                value: Int(s.maxNonFilePasteSizeMib),
-                range: 1...64,
+                isSmall: false,
+                value: s.maxNonFilePasteSizeMib,
+                minimum: 1,
+                maximum: 64,
+                step: 1,
                 unit: "MB"
             ) { nextValue in
-                settingsStore.update(SettingsPatch(maxNonFilePasteSizeMib: Int64(nextValue)))
+                settingsStore.update(SettingsPatch(maxNonFilePasteSizeMib: nextValue))
             }
 
             SettingRowDivider()
 
-            StorageCounterRow(
+            SettingCounterRow(
                 title: localeStore.t("file_storage_limit"),
                 subtitle: localeStore.t("file_storage_limit_desc"),
                 icon: .archive,
                 iconColor: theme.iconColors.green,
-                value: Int(s.maxBackupFileSizeMib),
-                range: 0...100_000,
+                isSmall: false,
+                value: s.maxBackupFileSizeMib,
+                minimum: 0,
+                step: 1,
                 unit: "MB"
             ) { nextValue in
-                settingsStore.update(SettingsPatch(maxBackupFileSizeMib: Int64(nextValue)))
+                settingsStore.update(SettingsPatch(maxBackupFileSizeMib: nextValue))
             }
 
             SettingRowDivider()
@@ -361,26 +366,29 @@ public struct StorageSettingsView: View {
 
             if s.enableThresholdCleanup {
                 SettingRowDivider()
-                StorageCounterRow(
+                SettingCounterRow(
                     title: localeStore.t("maximum_storage"),
                     icon: .storage,
                     iconColor: theme.iconColors.blue,
-                    value: Int(s.maxStorageMib),
-                    range: 256...1_000_000,
-                    step: 128,
+                    isSmall: false,
+                    value: s.maxStorageMib,
+                    minimum: 256,
+                    step: 1,
                     unit: "MB"
                 ) { nextValue in
-                    settingsStore.update(SettingsPatch(maxStorageMib: Int64(nextValue)))
+                    settingsStore.update(SettingsPatch(maxStorageMib: nextValue))
                 }
 
                 SettingRowDivider()
-                StorageCounterRow(
+                SettingCounterRow(
                     title: localeStore.t("cleanup_percentage"),
                     icon: .percent,
-                    iconColor: theme.iconColors.amber,
-                    value: Int(s.cleanupPercentage),
-                    range: 10...50,
-                    step: 5,
+                    iconColor: theme.iconColors.yellow,
+                    isSmall: false,
+                    value: Int64(s.cleanupPercentage),
+                    minimum: 10,
+                    maximum: 50,
+                    step: 1,
                     unit: "%"
                 ) { nextValue in
                     settingsStore.update(SettingsPatch(cleanupPercentage: Int32(nextValue)))
@@ -688,17 +696,18 @@ public struct ExportRouteView: View {
 
                         if storageStore.exportSizeFilterEnabled {
                             SettingRowDivider()
-                            StorageCounterRow(
+                            SettingCounterRow(
                                 title: localeStore.t("max_back_up_file_size"),
                                 icon: .storage,
                                 iconColor: theme.iconColors.amber,
-                                value: storageStore.exportMaxFileSizeMib,
-                                range: 0...100_000,
-                                step: 16,
+                                isSmall: false,
+                                value: Int64(storageStore.exportMaxFileSizeMib),
+                                minimum: 0,
+                                step: 1,
                                 unit: "MB",
                                 isEnabled: !storageStore.isExporting
                             ) { nextValue in
-                                storageStore.exportMaxFileSizeMib = nextValue
+                                storageStore.exportMaxFileSizeMib = Int(nextValue)
                             }
                         }
                     }
@@ -1083,125 +1092,6 @@ private struct StorageActionPillButton: View {
         case .tonal: return theme.onSecondaryContainer
         case .text: return theme.primary
         case .destructive: return theme.onError
-        }
-    }
-}
-
-/// Editable numeric counter matching Kotlin `Counter(defaultValue, unit, rule)` with decrement/increment
-/// buttons and direct numeric text entry.
-private struct StorageCounterRow: View {
-    let title: String
-    var subtitle: String? = nil
-    let icon: CrossPasteIcon
-    let iconColor: IconColorPair
-    let value: Int
-    let range: ClosedRange<Int>
-    var step: Int = 1
-    let unit: String
-    var isEnabled: Bool = true
-    let onCommit: (Int) -> Void
-
-    @Environment(\.crossPasteTheme) private var theme
-    @State private var draftText: String = ""
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        HStack(spacing: CrossPasteUISize.medium) {
-            SettingIconBadge(icon: icon, iconColor: iconColor)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(theme.font(size: 14, weight: .regular))
-                    .foregroundStyle(theme.onSurface)
-                    .lineLimit(1)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(theme.font(size: 12, weight: .regular))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: CrossPasteUISize.tiny)
-
-            HStack(spacing: 4) {
-                counterStepButton(systemIcon: .remove, enabled: isEnabled && value - step >= range.lowerBound) {
-                    commit(max(range.lowerBound, value - step))
-                }
-
-                HStack(spacing: 2) {
-                    TextField("", text: $draftText)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.onSurface)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 44)
-                        .focused($isFocused)
-                        .disabled(!isEnabled)
-                        .onSubmit { commitDraft() }
-                    Text(unit)
-                        .font(theme.font(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.onSurfaceVariant)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(theme.surfaceContainerHighest)
-                )
-
-                counterStepButton(systemIcon: .add, enabled: isEnabled && value + step <= range.upperBound) {
-                    commit(min(range.upperBound, value + step))
-                }
-            }
-        }
-        .padding(.horizontal, CrossPasteUISize.medium)
-        .padding(.vertical, 12)
-        .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
-        .onAppear {
-            draftText = "\(value)"
-        }
-        .onChange(of: value) { _, next in
-            if !isFocused {
-                draftText = "\(next)"
-            }
-        }
-        .onChange(of: isFocused) { _, focused in
-            if !focused {
-                commitDraft()
-            }
-        }
-    }
-
-    private func counterStepButton(
-        systemIcon: CrossPasteIcon,
-        enabled: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            CrossPasteIconView(systemIcon, size: 14)
-                .foregroundStyle(enabled ? theme.onSurface : theme.onSurface.opacity(0.3))
-                .frame(width: 26, height: 26)
-                .background(
-                    Circle().fill(theme.surfaceContainerHighest)
-                )
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
-    }
-
-    private func commitDraft() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = Int(trimmed), range.contains(parsed) else {
-            draftText = "\(value)"
-            return
-        }
-        commit(parsed)
-    }
-
-    private func commit(_ next: Int) {
-        draftText = "\(next)"
-        if next != value {
-            onCommit(next)
         }
     }
 }

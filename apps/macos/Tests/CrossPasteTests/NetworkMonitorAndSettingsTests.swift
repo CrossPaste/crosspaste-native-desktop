@@ -217,6 +217,53 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         XCTAssertEqual(validResult.displayText, "1048576")
         XCTAssertEqual(validResult.lastValidText, "1048576")
         XCTAssertEqual(validResult.committedValue, 1_048_576)
+
+        // Intermediate pure-digit prefix below minimum (e.g. typing "5" -> "512" when min=256)
+        // stays visible without committing until the value reaches the minimum.
+        let prefixResult = CounterControlLogic.handleDraftChange(
+            newText: "5",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256
+        )
+        XCTAssertEqual(prefixResult.displayText, "5")
+        XCTAssertEqual(prefixResult.lastValidText, "2048")
+        XCTAssertNil(prefixResult.committedValue)
+
+        let completedPrefix = CounterControlLogic.handleDraftChange(
+            newText: "512",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256
+        )
+        XCTAssertEqual(completedPrefix.displayText, "512")
+        XCTAssertEqual(completedPrefix.lastValidText, "512")
+        XCTAssertEqual(completedPrefix.committedValue, 512)
+
+        // Pure digits exceeding an explicit maximum (e.g. "99" in 10...50) are rejected cleanly.
+        let overMax = CounterControlLogic.handleDraftChange(
+            newText: "99",
+            lastValidText: "20",
+            currentValue: 20,
+            minimum: 10,
+            maximum: 50
+        )
+        XCTAssertEqual(overMax.displayText, "20")
+        XCTAssertEqual(overMax.lastValidText, "20")
+        XCTAssertNil(overMax.committedValue)
+
+        // Submit-only mode (e.g. MCP port) validates text without firing live commits mid-typing.
+        let mcpDraft = CounterControlLogic.handleDraftChange(
+            newText: "13135",
+            lastValidText: "13130",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(mcpDraft.displayText, "13135")
+        XCTAssertEqual(mcpDraft.lastValidText, "13135")
+        XCTAssertNil(mcpDraft.committedValue)
     }
 
     @MainActor
