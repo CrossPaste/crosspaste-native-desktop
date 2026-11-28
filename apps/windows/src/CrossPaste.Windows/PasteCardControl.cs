@@ -907,7 +907,8 @@ internal sealed partial class PasteCardControl : UserControl
                     Text = localeStore.T("character_count", ("count", charCount.ToString())),
                     FontSize = 11,
                     Foreground = ThemeBrushHelper.BrushFromArgb(palette.MutedText),
-                    HorizontalAlignment = HorizontalAlignment.Right,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    TextAlignment = TextAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Bottom,
                 }
             };

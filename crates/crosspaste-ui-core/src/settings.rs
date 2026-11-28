@@ -77,6 +77,7 @@ pub struct SettingsSnapshot {
     pub enable_auto_start_up: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
+    pub search_window_cover_taskbar: bool,
     pub show_dock_icon: bool,
     pub show_paste_panel_button: bool,
     pub paste_panel_button_size: PastePanelButtonSize,
@@ -137,6 +138,7 @@ pub struct SettingsPatch {
     pub enable_auto_start_up: Option<bool>,
     pub enable_debug_mode: Option<bool>,
     pub search_window_height: Option<u32>,
+    pub search_window_cover_taskbar: Option<bool>,
     pub show_dock_icon: Option<bool>,
     pub show_paste_panel_button: Option<bool>,
     pub paste_panel_button_size: Option<PastePanelButtonSize>,
@@ -277,6 +279,9 @@ impl SettingsService {
         if let Some(height) = patch.search_window_height {
             let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT);
             updates.push(("searchWindowHeight", ConfigValue::Int(i64::from(clamped))));
+        }
+        if let Some(cover_taskbar) = patch.search_window_cover_taskbar {
+            updates.push(("searchWindowCoverTaskbar", ConfigValue::Bool(cover_taskbar)));
         }
         if let Some(show_dock) = patch.show_dock_icon {
             updates.push(("showDockIcon", ConfigValue::Bool(show_dock)));
@@ -620,6 +625,7 @@ fn snapshot_from_config(
         enable_auto_start_up: cfg.enable_auto_start_up,
         enable_debug_mode: cfg.enable_debug_mode,
         search_window_height,
+        search_window_cover_taskbar: cfg.search_window_cover_taskbar,
         show_dock_icon: cfg.show_dock_icon,
         show_paste_panel_button: cfg.show_paste_panel_button,
         paste_panel_button_size: PastePanelButtonSize::from_config(&cfg.paste_panel_button_size),
@@ -723,6 +729,7 @@ mod tests {
             .update(SettingsPatch {
                 theme_mode: Some(ThemeMode::Dark),
                 search_window_height: Some(999),
+                search_window_cover_taskbar: Some(true),
                 show_dock_icon: Some(false),
                 paste_panel_button_size: Some(PastePanelButtonSize::Small),
                 ..Default::default()
@@ -731,6 +738,7 @@ mod tests {
 
         assert_eq!(updated.theme_mode, ThemeMode::Dark);
         assert_eq!(updated.search_window_height, MAX_SEARCH_WINDOW_HEIGHT);
+        assert!(updated.search_window_cover_taskbar);
         assert!(!updated.show_dock_icon);
         assert_eq!(updated.paste_panel_button_size, PastePanelButtonSize::Small);
         assert_eq!(updated.app_version, "2.4.0");

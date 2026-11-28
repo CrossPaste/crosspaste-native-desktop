@@ -45,6 +45,7 @@ internal static unsafe partial class Win32Interop
 
     public const uint WmNull = 0x0000;
     public const uint WmSettingChange = 0x001A;
+    public const nuint SpiSetWorkArea = 0x002F;
     public const uint WmKeyDown = 0x0100;
     public const uint WmKeyUp = 0x0101;
     public const uint WmSysKeyDown = 0x0104;
@@ -416,6 +417,12 @@ internal static unsafe partial class Win32Interop
 
     public static (PixelRect MonitorBounds, double DpiScale) GetActiveDisplayMetrics(nint fallbackHwnd)
     {
+        var (monitorBounds, _, dpiScale) = GetActiveMonitorMetrics(fallbackHwnd);
+        return (monitorBounds, dpiScale);
+    }
+
+    public static (PixelRect MonitorBounds, PixelRect WorkArea, double DpiScale) GetActiveMonitorMetrics(nint fallbackHwnd)
+    {
         if (!GetCursorPos(out var pt))
         {
             pt = default;
@@ -433,6 +440,12 @@ internal static unsafe partial class Win32Interop
                     Width: info.rcMonitor.Right - info.rcMonitor.Left,
                     Height: info.rcMonitor.Bottom - info.rcMonitor.Top);
 
+                var work = new PixelRect(
+                    X: info.rcWork.Left,
+                    Y: info.rcWork.Top,
+                    Width: info.rcWork.Right - info.rcWork.Left,
+                    Height: info.rcWork.Bottom - info.rcWork.Top);
+
                 double scale = 1.0;
                 if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out var dpiX, out _) == 0 && dpiX > 0)
                 {
@@ -447,13 +460,35 @@ internal static unsafe partial class Win32Interop
                     }
                 }
 
-                return (bounds, scale);
+                return (bounds, work, scale);
             }
         }
 
         var fallbackDpi = GetDpiForWindow(fallbackHwnd);
         var fallbackScale = fallbackDpi > 0 ? fallbackDpi / 96.0 : 1.0;
-        return (new PixelRect(0, 0, 1920, 1080), fallbackScale);
+        var fallbackMonitor = new PixelRect(0, 0, 1920, 1080);
+        return (fallbackMonitor, new PixelRect(0, 0, 1920, 1040), fallbackScale);
+    }
+
+    /// <summary>
+    /// Re-asserts <c>HWND_TOPMOST</c> z-order without activating or moving the window so a
+    /// bottom-docked Search Window stays above the Windows taskbar when covering it is enabled.
+    /// </summary>
+    public static void PromoteTopMost(nint hWnd)
+    {
+        if (hWnd == 0)
+        {
+            return;
+        }
+
+        _ = SetWindowPos(
+            hWnd,
+            HwndTopMost,
+            0,
+            0,
+            0,
+            0,
+            SwpNoMove | SwpNoSize | SwpNoActivate);
     }
 
     public static void ApplyWindowsBlurBackdrop(nint hWnd, bool isDark)

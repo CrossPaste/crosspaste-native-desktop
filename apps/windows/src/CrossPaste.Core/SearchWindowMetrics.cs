@@ -98,16 +98,39 @@ public readonly record struct SearchWindowMetrics
     public static PixelRect BottomDockedPixelRect(
         PixelRect monitorBounds,
         double dpiScale,
-        double searchWindowHeight = DefaultHeight)
+        double searchWindowHeight = DefaultHeight) =>
+        BottomDockedPixelRect(
+            monitorBounds,
+            monitorBounds,
+            dpiScale,
+            searchWindowHeight,
+            coverTaskbar: true);
+
+    /// <summary>
+    /// Computes the bottom-docked window rectangle in physical screen pixels on the active
+    /// monitor. When <paramref name="coverTaskbar"/> is <c>true</c>, the window spans the full
+    /// <paramref name="monitorBounds"/> width and docks to the monitor's bottom edge; when
+    /// <c>false</c>, it docks inside <paramref name="workArea"/> so bottom taskbars remain below
+    /// the window, left/right taskbars are cleared horizontally, and top taskbars stay unaffected.
+    /// </summary>
+    public static PixelRect BottomDockedPixelRect(
+        PixelRect monitorBounds,
+        PixelRect workArea,
+        double dpiScale,
+        double searchWindowHeight = DefaultHeight,
+        bool coverTaskbar = false)
     {
+        var targetBounds = !coverTaskbar && workArea.Width > 0 && workArea.Height > 0
+            ? workArea
+            : monitorBounds;
         var safeScale = dpiScale > 0 ? dpiScale : 1.0;
         var metrics = new SearchWindowMetrics(searchWindowHeight);
         var pixelHeight = Math.Max(1, (int)Math.Round(metrics.WindowHeight * safeScale));
-        var clampedHeight = Math.Min(pixelHeight, Math.Max(1, monitorBounds.Height));
+        var clampedHeight = Math.Min(pixelHeight, Math.Max(1, targetBounds.Height));
         return new PixelRect(
-            X: monitorBounds.X,
-            Y: monitorBounds.Y + monitorBounds.Height - clampedHeight,
-            Width: Math.Max(1, monitorBounds.Width),
+            X: targetBounds.X,
+            Y: targetBounds.Y + targetBounds.Height - clampedHeight,
+            Width: Math.Max(1, targetBounds.Width),
             Height: clampedHeight);
     }
 

@@ -186,6 +186,7 @@ public sealed class HistoryStore : IDisposable
     private string? _lastError;
 
     private double _searchWindowHeight = SearchWindowMetrics.DefaultHeight;
+    private bool _searchWindowCoverTaskbar;
     private ThemeMode _themeMode = ThemeMode.System;
 
     private SearchFocusZone _focusedZone = SearchFocusZone.PasteList;
@@ -229,6 +230,7 @@ public sealed class HistoryStore : IDisposable
     public bool IsAttached => _subscription is not null;
 
     public double SearchWindowHeight => _searchWindowHeight;
+    public bool SearchWindowCoverTaskbar => _searchWindowCoverTaskbar;
     public ThemeMode ThemeMode => _themeMode;
 
     public SearchFocusZone FocusedZone
@@ -1157,9 +1159,11 @@ public sealed class HistoryStore : IDisposable
     {
         var nextHeight = SearchWindowMetrics.ClampHeight(settings.SearchWindowHeight);
         var changed = Math.Abs(nextHeight - _searchWindowHeight) > 0.01
+            || _searchWindowCoverTaskbar != settings.SearchWindowCoverTaskbar
             || _themeMode != settings.ThemeMode;
 
         _searchWindowHeight = nextHeight;
+        _searchWindowCoverTaskbar = settings.SearchWindowCoverTaskbar;
         _themeMode = settings.ThemeMode;
 
         if (notify && changed)

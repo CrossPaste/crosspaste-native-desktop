@@ -120,6 +120,7 @@ public final class SettingsStore: ObservableObject {
             enableAutoStartUp: true,
             enableDebugMode: false,
             searchWindowHeight: UInt32(SearchWindowMetrics.defaultHeight),
+            searchWindowCoverTaskbar: false,
             showDockIcon: true,
             showPastePanelButton: false,
             pastePanelButtonSize: .normal,
@@ -441,6 +442,7 @@ public final class SettingsStore: ObservableObject {
             let clamped = min(max(Int(v), Int(SearchWindowMetrics.minHeight)), Int(SearchWindowMetrics.maxHeight))
             next.searchWindowHeight = UInt32(clamped)
         }
+        if let v = patch.searchWindowCoverTaskbar { next.searchWindowCoverTaskbar = v }
         if let v = patch.showDockIcon { next.showDockIcon = v }
         if let v = patch.showPastePanelButton { next.showPastePanelButton = v }
         if let v = patch.pastePanelButtonSize { next.pastePanelButtonSize = v }
