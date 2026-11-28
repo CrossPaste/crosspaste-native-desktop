@@ -230,6 +230,24 @@ public enum CounterControlLogic {
         steppedValue(current: current, delta: delta, minimum: minimum, maximum: maximum) != nil
     }
 
+    /// Resolves the base value used by `-` / `+` buttons: in `commitOnSubmitOnly` mode, a valid
+    /// in-range `draftText` takes precedence over `currentValue` so stepping adjusts the user's
+    /// active draft instead of overwriting it.
+    public static func effectiveStepBase(
+        draftText: String,
+        currentValue: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil,
+        commitOnSubmitOnly: Bool
+    ) -> Int64 {
+        guard commitOnSubmitOnly,
+              let draftValue = parseLiveInput(draftText, minimum: minimum, maximum: maximum)
+        else {
+            return currentValue
+        }
+        return draftValue
+    }
+
     /// Parses whole digit-only text input matching Kotlin `Counter.kt` (`s.isNotEmpty() && s.all { it.isDigit() }`).
     public static func parseLiveInput(
         _ raw: String,
@@ -311,7 +329,6 @@ struct CrossPasteCounterControl: View {
     let unit: String
     var isEnabled: Bool = true
     var commitOnSubmitOnly: Bool = false
-    var resetToken: Int = 0
     let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -330,16 +347,23 @@ struct CrossPasteCounterControl: View {
         let baseIconTint = isEnabled
             ? theme.onSurfaceVariant
             : theme.onSurfaceVariant.opacity(Self.disabledAlpha)
+        let stepBase = CounterControlLogic.effectiveStepBase(
+            draftText: draftText,
+            currentValue: value,
+            minimum: minimum,
+            maximum: maximum,
+            commitOnSubmitOnly: commitOnSubmitOnly
+        )
         let canDecrement = isEnabled
-            && CounterControlLogic.canStep(current: value, delta: -step, minimum: minimum, maximum: maximum)
+            && CounterControlLogic.canStep(current: stepBase, delta: -step, minimum: minimum, maximum: maximum)
         let canIncrement = isEnabled
-            && CounterControlLogic.canStep(current: value, delta: step, minimum: minimum, maximum: maximum)
+            && CounterControlLogic.canStep(current: stepBase, delta: step, minimum: minimum, maximum: maximum)
         let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous)
 
         HStack(spacing: 0) {
             Button {
                 if let next = CounterControlLogic.steppedValue(
-                    current: value,
+                    current: stepBase,
                     delta: -step,
                     minimum: minimum,
                     maximum: maximum
@@ -409,7 +433,7 @@ struct CrossPasteCounterControl: View {
 
             Button {
                 if let next = CounterControlLogic.steppedValue(
-                    current: value,
+                    current: stepBase,
                     delta: step,
                     minimum: minimum,
                     maximum: maximum
@@ -450,11 +474,6 @@ struct CrossPasteCounterControl: View {
                 draftText = text
                 lastValidText = text
             }
-        }
-        .onChange(of: resetToken) { _, _ in
-            let text = "\(value)"
-            draftText = text
-            lastValidText = text
         }
         .onChange(of: isFocused) { _, focused in
             if !focused {
@@ -500,7 +519,6 @@ struct SettingCounterRow: View {
     let unit: String
     var isEnabled: Bool = true
     var commitOnSubmitOnly: Bool = false
-    var resetToken: Int = 0
     let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
@@ -531,7 +549,6 @@ struct SettingCounterRow: View {
                 unit: unit,
                 isEnabled: isEnabled,
                 commitOnSubmitOnly: commitOnSubmitOnly,
-                resetToken: resetToken,
                 onChange: onChange
             )
         }

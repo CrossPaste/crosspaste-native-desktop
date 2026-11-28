@@ -374,7 +374,8 @@ public struct StorageSettingsView: View {
                     value: s.maxStorageMib,
                     minimum: 256,
                     step: 1,
-                    unit: "MB"
+                    unit: "MB",
+                    commitOnSubmitOnly: true
                 ) { nextValue in
                     settingsStore.update(SettingsPatch(maxStorageMib: nextValue))
                 }
@@ -389,7 +390,8 @@ public struct StorageSettingsView: View {
                     minimum: 10,
                     maximum: 50,
                     step: 1,
-                    unit: "%"
+                    unit: "%",
+                    commitOnSubmitOnly: true
                 ) { nextValue in
                     settingsStore.update(SettingsPatch(cleanupPercentage: Int32(nextValue)))
                 }

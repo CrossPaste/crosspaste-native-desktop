@@ -884,8 +884,10 @@ public struct McpExtensionView: View {
     @ObservedObject public var notificationStore: NotificationStore
 
     @Environment(\.crossPasteTheme) private var theme
+    @State private var portText: String = ""
+    @State private var lastValidPortText: String = ""
     @State private var isUpdatingServer: Bool = false
-    @State private var counterResetToken: Int = 0
+    @FocusState private var isPortFieldFocused: Bool
 
     public init(
         localeStore: LocaleStore,
@@ -933,22 +935,18 @@ public struct McpExtensionView: View {
 
                     SettingRowDivider()
 
-                    SettingCounterRow(
-                        title: localeStore.t("mcp_server_port"),
-                        icon: .code,
-                        iconColor: theme.iconColors.indigo,
-                        isSmall: false,
-                        value: Int64(displayPort),
-                        minimum: Int64(Self.validPortRange.lowerBound),
-                        maximum: Int64(Self.validPortRange.upperBound),
-                        step: 1,
-                        unit: "",
-                        isEnabled: !isUpdatingServer,
-                        commitOnSubmitOnly: true,
-                        resetToken: counterResetToken
-                    ) { nextPort in
-                        commitPort(UInt16(nextPort))
+                    HStack(spacing: CrossPasteUISize.medium) {
+                        SettingIconBadge(icon: .code, iconColor: theme.iconColors.indigo)
+                        Text(localeStore.t("mcp_server_port"))
+                            .font(theme.font(size: 14, weight: .regular))
+                            .foregroundStyle(theme.onSurface)
+                            .lineLimit(1)
+                        Spacer(minLength: CrossPasteUISize.tiny)
+                        portStepperControl
                     }
+                    .padding(.horizontal, CrossPasteUISize.medium)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: CrossPasteUISize.settingRowMinHeight)
                 }
 
                 SettingSectionHeader(
@@ -989,6 +987,116 @@ public struct McpExtensionView: View {
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
         }
+        .onAppear {
+            let text = "\(displayPort)"
+            portText = text
+            lastValidPortText = text
+        }
+        .onChange(of: settingsStore.snapshot.mcpServerPort) { _, _ in
+            if !isPortFieldFocused {
+                let text = "\(displayPort)"
+                portText = text
+                lastValidPortText = text
+            }
+        }
+        .onChange(of: isPortFieldFocused) { _, focused in
+            if !focused && !isUpdatingServer {
+                commitPortText()
+            }
+        }
+    }
+
+    private var effectivePortStepBase: Int64 {
+        CounterControlLogic.effectiveStepBase(
+            draftText: portText,
+            currentValue: Int64(displayPort),
+            minimum: Int64(Self.validPortRange.lowerBound),
+            maximum: Int64(Self.validPortRange.upperBound),
+            commitOnSubmitOnly: true
+        )
+    }
+
+    private var portStepperControl: some View {
+        let minPort = Int64(Self.validPortRange.lowerBound)
+        let maxPort = Int64(Self.validPortRange.upperBound)
+        let base = effectivePortStepBase
+        let canIncrement = !isUpdatingServer
+            && CounterControlLogic.canStep(current: base, delta: 1, minimum: minPort, maximum: maxPort)
+        let canDecrement = !isUpdatingServer
+            && CounterControlLogic.canStep(current: base, delta: -1, minimum: minPort, maximum: maxPort)
+        let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous)
+
+        return HStack(spacing: 0) {
+            TextField("", text: $portText)
+                .textFieldStyle(.plain)
+                .font(theme.font(size: 13, weight: .medium).monospacedDigit())
+                .foregroundStyle(isUpdatingServer ? theme.onSurface.opacity(0.38) : theme.onSurface)
+                .multilineTextAlignment(.center)
+                .frame(width: 68)
+                .padding(.horizontal, CrossPasteUISize.tiny)
+                .focused($isPortFieldFocused)
+                .disabled(isUpdatingServer)
+                .onChange(of: portText) { _, newValue in
+                    let outcome = CounterControlLogic.handleDraftChange(
+                        newText: newValue,
+                        lastValidText: lastValidPortText,
+                        currentValue: Int64(displayPort),
+                        minimum: minPort,
+                        maximum: maxPort,
+                        commitOnSubmitOnly: true
+                    )
+                    if outcome.displayText != newValue {
+                        portText = outcome.displayText
+                    }
+                    lastValidPortText = outcome.lastValidText
+                }
+                .onSubmit {
+                    commitPortText()
+                }
+
+            Rectangle()
+                .fill(theme.outlineVariant)
+                .frame(width: CrossPasteUISize.tiny5X, height: CrossPasteUISize.xxxLarge)
+
+            VStack(spacing: 0) {
+                mcpPortChevronButton(systemImage: "chevron.up", isEnabled: canIncrement) {
+                    stepPort(by: 1)
+                }
+                Rectangle()
+                    .fill(theme.outlineVariant)
+                    .frame(width: 24, height: CrossPasteUISize.tiny5X)
+                mcpPortChevronButton(systemImage: "chevron.down", isEnabled: canDecrement) {
+                    stepPort(by: -1)
+                }
+            }
+        }
+        .frame(height: CrossPasteUISize.xxxLarge)
+        .background(theme.surface)
+        .clipShape(shape)
+        .overlay(
+            shape.stroke(
+                isPortFieldFocused ? theme.primary : theme.outlineVariant,
+                lineWidth: CrossPasteUISize.tiny5X
+            )
+        )
+    }
+
+    private func mcpPortChevronButton(
+        systemImage: String,
+        isEnabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(
+                    isEnabled ? theme.onSurfaceVariant : theme.onSurfaceVariant.opacity(0.38)
+                )
+                .frame(width: 24, height: 17.5)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
     }
 
     private func updateMcpEnabled(_ enabled: Bool) {
@@ -1007,16 +1115,52 @@ public struct McpExtensionView: View {
         }
     }
 
+    private func stepPort(by delta: Int64) {
+        guard let next = CounterControlLogic.steppedValue(
+            current: effectivePortStepBase,
+            delta: delta,
+            minimum: Int64(Self.validPortRange.lowerBound),
+            maximum: Int64(Self.validPortRange.upperBound)
+        ) else {
+            return
+        }
+        let text = "\(next)"
+        portText = text
+        lastValidPortText = text
+        commitPort(UInt16(next))
+    }
+
+    private func commitPortText() {
+        guard let parsed = CounterControlLogic.parseLiveInput(
+            portText,
+            minimum: Int64(Self.validPortRange.lowerBound),
+            maximum: Int64(Self.validPortRange.upperBound)
+        ) else {
+            let text = "\(displayPort)"
+            portText = text
+            lastValidPortText = text
+            return
+        }
+        let text = "\(parsed)"
+        portText = text
+        lastValidPortText = text
+        commitPort(UInt16(parsed))
+    }
+
     private func commitPort(_ port: UInt16) {
         guard port != displayPort, !isUpdatingServer else {
-            counterResetToken &+= 1
+            let text = "\(displayPort)"
+            portText = text
+            lastValidPortText = text
             return
         }
         isUpdatingServer = true
         settingsStore.updateAsync(SettingsPatch(mcpServerPort: port)) { ok in
             isUpdatingServer = false
+            let text = "\(displayPort)"
+            portText = text
+            lastValidPortText = text
             if !ok {
-                counterResetToken &+= 1
                 notificationStore.pushLocal(
                     title: localeStore.t("mcp_server_update_failed"),
                     message: settingsStore.lastErrorMessage,

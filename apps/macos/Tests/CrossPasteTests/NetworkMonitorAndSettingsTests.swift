@@ -252,18 +252,65 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         XCTAssertEqual(overMax.lastValidText, "20")
         XCTAssertNil(overMax.committedValue)
 
-        // Submit-only mode (e.g. MCP port) validates text without firing live commits mid-typing.
+        // Submit-only mode (e.g. Storage threshold & MCP port) validates text without firing live commits mid-typing.
+        let thresholdDraft = CounterControlLogic.handleDraftChange(
+            newText: "512",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(thresholdDraft.displayText, "512")
+        XCTAssertEqual(thresholdDraft.lastValidText, "512")
+        XCTAssertNil(thresholdDraft.committedValue)
+
         let mcpDraft = CounterControlLogic.handleDraftChange(
-            newText: "13135",
+            newText: "14000",
             lastValidText: "13130",
             currentValue: 13130,
             minimum: 1024,
             maximum: 65535,
             commitOnSubmitOnly: true
         )
-        XCTAssertEqual(mcpDraft.displayText, "13135")
-        XCTAssertEqual(mcpDraft.lastValidText, "13135")
+        XCTAssertEqual(mcpDraft.displayText, "14000")
+        XCTAssertEqual(mcpDraft.lastValidText, "14000")
         XCTAssertNil(mcpDraft.committedValue)
+
+        // Stepping in commitOnSubmitOnly mode uses the valid draft (14000 -> 14001), falling back
+        // to the persisted value only when the draft is empty or out of range.
+        let validDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "14000",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(validDraftBase, 14000)
+        XCTAssertEqual(
+            CounterControlLogic.steppedValue(current: validDraftBase, delta: 1, minimum: 1024, maximum: 65535),
+            14001
+        )
+
+        let belowMinDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "999",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(belowMinDraftBase, 13130)
+
+        let maxDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "65535",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(maxDraftBase, 65535)
+        XCTAssertFalse(
+            CounterControlLogic.canStep(current: maxDraftBase, delta: 1, minimum: 1024, maximum: 65535)
+        )
     }
 
     @MainActor
