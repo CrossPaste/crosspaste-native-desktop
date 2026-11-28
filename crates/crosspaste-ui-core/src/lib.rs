@@ -13,6 +13,7 @@ pub mod cli_tool;
 pub mod devices;
 pub mod editor;
 mod error;
+pub mod guide;
 mod history;
 mod host;
 pub mod i18n;
@@ -51,6 +52,9 @@ pub use devices::{
 };
 pub use editor::{PasteEditOutcome, PasteEditSession};
 pub use error::UiError;
+pub use guide::{
+    CROSSPASTE_GUIDE, DESKTOP_GUIDE_KEY_PREFIX, DesktopGuidePasteDataService, GUIDE_GITHUB_URL,
+};
 pub use history::{HistoryListener, SubscriptionHandle};
 pub use host::AppHost;
 pub use i18n::{

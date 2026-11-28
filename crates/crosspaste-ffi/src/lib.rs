@@ -1565,6 +1565,10 @@ impl AppHost {
         self.inner.app_version().to_owned()
     }
 
+    pub fn is_first_launch(&self) -> bool {
+        self.inner.is_first_launch()
+    }
+
     pub fn current_settings(&self) -> Result<SettingsSnapshot, CrossPasteError> {
         Ok(self.inner.current_settings()?.into())
     }
