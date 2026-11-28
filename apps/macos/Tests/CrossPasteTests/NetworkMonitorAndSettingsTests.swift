@@ -143,27 +143,80 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
     }
 
     func testCounterControlLogicMatchesKotlinCounterContract() {
-        let range = SyncSettingsSpec.maxSyncFileSizeRange
+        let min = SyncSettingsSpec.minSyncFileSizeMib
 
-        // Stepping by 1 honors lower bound 0 (Kotlin `rule = { it >= 0 }`).
-        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: -1, range: range), 511)
-        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: 1, range: range), 513)
-        XCTAssertEqual(CounterControlLogic.steppedValue(current: 1, delta: -1, range: range), 0)
-        XCTAssertNil(CounterControlLogic.steppedValue(current: 0, delta: -1, range: range))
-        XCTAssertFalse(CounterControlLogic.canStep(current: 0, delta: -1, range: range))
-        XCTAssertTrue(CounterControlLogic.canStep(current: 0, delta: 1, range: range))
+        // Stepping by 1 honors lower bound 0 (Kotlin `rule = { it >= 0 }`) and handles Int64 overflow.
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: -1, minimum: min), 511)
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: 1, minimum: min), 513)
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 1, delta: -1, minimum: min), 0)
+        XCTAssertNil(CounterControlLogic.steppedValue(current: 0, delta: -1, minimum: min))
+        XCTAssertFalse(CounterControlLogic.canStep(current: 0, delta: -1, minimum: min))
+        XCTAssertTrue(CounterControlLogic.canStep(current: 0, delta: 1, minimum: min))
 
-        // Live digit-only parsing accepts 0 and positive integers within range, rejects invalid strings.
-        XCTAssertEqual(CounterControlLogic.parseLiveInput("0", range: range), 0)
-        XCTAssertEqual(CounterControlLogic.parseLiveInput("512", range: range), 512)
-        XCTAssertEqual(CounterControlLogic.parseLiveInput("999999", range: range), 999_999)
-        XCTAssertNil(CounterControlLogic.parseLiveInput("", range: range))
-        XCTAssertNil(CounterControlLogic.parseLiveInput("-1", range: range))
-        XCTAssertNil(CounterControlLogic.parseLiveInput("512MB", range: range))
-        XCTAssertNil(CounterControlLogic.parseLiveInput("1000000", range: range))
+        // Large CLI/persisted values (> 999_999 MiB, e.g. 1 TiB) step cleanly without clamping.
+        XCTAssertEqual(
+            CounterControlLogic.steppedValue(current: 1_048_576, delta: -1, minimum: min),
+            1_048_575
+        )
+        XCTAssertEqual(
+            CounterControlLogic.steppedValue(current: 1_048_576, delta: 1, minimum: min),
+            1_048_577
+        )
+        XCTAssertNil(CounterControlLogic.steppedValue(current: Int64.max, delta: 1, minimum: min))
+        XCTAssertFalse(CounterControlLogic.canStep(current: Int64.max, delta: 1, minimum: min))
 
-        // Input sanitization keeps ASCII digits only.
-        XCTAssertEqual(CounterControlLogic.filterDigits("51a2 MB!"), "512")
+        // Live digit-only parsing accepts 0 and any Int64 >= 0, rejecting non-digits and overflow.
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("0", minimum: min), 0)
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("512", minimum: min), 512)
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("1048576", minimum: min), 1_048_576)
+        XCTAssertNil(CounterControlLogic.parseLiveInput("", minimum: min))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("-1", minimum: min))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("1.5", minimum: min))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("512MB", minimum: min))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("999999999999999999999", minimum: min))
+
+        // Pasting negative or decimal text must NEVER strip characters and persist "1" or "15".
+        let negResult = CounterControlLogic.handleDraftChange(
+            newText: "-1",
+            lastValidText: "512",
+            currentValue: 512,
+            minimum: min
+        )
+        XCTAssertEqual(negResult.displayText, "512")
+        XCTAssertEqual(negResult.lastValidText, "512")
+        XCTAssertNil(negResult.committedValue)
+
+        let decimalResult = CounterControlLogic.handleDraftChange(
+            newText: "1.5",
+            lastValidText: "512",
+            currentValue: 512,
+            minimum: min
+        )
+        XCTAssertEqual(decimalResult.displayText, "512")
+        XCTAssertEqual(decimalResult.lastValidText, "512")
+        XCTAssertNil(decimalResult.committedValue)
+
+        // Clearing the field temporarily preserves lastValidText without committing.
+        let emptyResult = CounterControlLogic.handleDraftChange(
+            newText: "",
+            lastValidText: "512",
+            currentValue: 512,
+            minimum: min
+        )
+        XCTAssertEqual(emptyResult.displayText, "")
+        XCTAssertEqual(emptyResult.lastValidText, "512")
+        XCTAssertNil(emptyResult.committedValue)
+
+        // Valid whole-string edit commits the parsed Int64 value.
+        let validResult = CounterControlLogic.handleDraftChange(
+            newText: "1048576",
+            lastValidText: "512",
+            currentValue: 512,
+            minimum: min
+        )
+        XCTAssertEqual(validResult.displayText, "1048576")
+        XCTAssertEqual(validResult.lastValidText, "1048576")
+        XCTAssertEqual(validResult.committedValue, 1_048_576)
     }
 
     @MainActor

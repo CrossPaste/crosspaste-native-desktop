@@ -193,57 +193,108 @@ struct SettingSwitchRow: View {
     }
 }
 
-/// Pure stepping and numeric-draft validation helpers matching Kotlin `Counter.kt`.
+/// Pure stepping and numeric-draft validation helpers matching Kotlin `Counter.kt` (`Long` + `rule`).
 public enum CounterControlLogic {
+    public struct DraftChangeResult: Equatable, Sendable {
+        public let displayText: String
+        public let lastValidText: String
+        public let committedValue: Int64?
+
+        public init(displayText: String, lastValidText: String, committedValue: Int64?) {
+            self.displayText = displayText
+            self.lastValidText = lastValidText
+            self.committedValue = committedValue
+        }
+    }
+
     public static func steppedValue(
-        current: Int,
-        delta: Int,
-        range: ClosedRange<Int>
-    ) -> Int? {
-        let next = current + delta
-        guard range.contains(next) else { return nil }
+        current: Int64,
+        delta: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> Int64? {
+        let (next, overflow) = current.addingReportingOverflow(delta)
+        guard !overflow, next >= minimum else { return nil }
+        if let maximum, next > maximum {
+            return nil
+        }
         return next
     }
 
     public static func canStep(
-        current: Int,
-        delta: Int,
-        range: ClosedRange<Int>
+        current: Int64,
+        delta: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
     ) -> Bool {
-        steppedValue(current: current, delta: delta, range: range) != nil
+        steppedValue(current: current, delta: delta, minimum: minimum, maximum: maximum) != nil
     }
 
-    /// Parses live digit-only text input matching Kotlin `Counter.kt` (`s.isNotEmpty() && s.all { it.isDigit() }`).
+    /// Parses whole digit-only text input matching Kotlin `Counter.kt` (`s.isNotEmpty() && s.all { it.isDigit() }`).
     public static func parseLiveInput(
         _ raw: String,
-        range: ClosedRange<Int>
-    ) -> Int? {
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> Int64? {
         guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }) else {
             return nil
         }
-        guard let parsed = Int(raw), range.contains(parsed) else {
+        guard let parsed = Int64(raw), parsed >= minimum else {
+            return nil
+        }
+        if let maximum, parsed > maximum {
             return nil
         }
         return parsed
     }
 
-    /// Sanitizes pasted or typed input to ASCII digits only.
-    public static func filterDigits(_ raw: String) -> String {
-        String(raw.filter { $0.isASCII && $0.isNumber })
+    /// Validates an entire draft edit without stripping invalid characters into a different number.
+    ///
+    /// - Empty string is kept transiently so the user can clear the field before typing a new number.
+    /// - Any non-digit, negative, decimal, overflow, or out-of-range string (e.g. `"-1"`, `"1.5"`) is
+    ///   rejected and reverts to `lastValidText` without emitting a `committedValue`.
+    public static func handleDraftChange(
+        newText: String,
+        lastValidText: String,
+        currentValue: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> DraftChangeResult {
+        if newText.isEmpty {
+            return DraftChangeResult(
+                displayText: "",
+                lastValidText: lastValidText,
+                committedValue: nil
+            )
+        }
+        if let parsed = parseLiveInput(newText, minimum: minimum, maximum: maximum) {
+            return DraftChangeResult(
+                displayText: newText,
+                lastValidText: newText,
+                committedValue: parsed != currentValue ? parsed : nil
+            )
+        }
+        return DraftChangeResult(
+            displayText: lastValidText,
+            lastValidText: lastValidText,
+            committedValue: nil
+        )
     }
 }
 
 /// Unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt` 1:1.
 struct CrossPasteCounterControl: View {
-    let value: Int
-    let range: ClosedRange<Int>
-    var step: Int = 1
+    let value: Int64
+    let minimum: Int64
+    var maximum: Int64? = nil
+    var step: Int64 = 1
     let unit: String
     var isEnabled: Bool = true
-    let onChange: (Int) -> Void
+    let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
     @State private var draftText: String = ""
+    @State private var lastValidText: String = ""
     @State private var isDecrementHovered = false
     @State private var isIncrementHovered = false
     @FocusState private var isFocused: Bool
@@ -257,13 +308,20 @@ struct CrossPasteCounterControl: View {
         let baseIconTint = isEnabled
             ? theme.onSurfaceVariant
             : theme.onSurfaceVariant.opacity(Self.disabledAlpha)
-        let canDecrement = isEnabled && CounterControlLogic.canStep(current: value, delta: -step, range: range)
-        let canIncrement = isEnabled && CounterControlLogic.canStep(current: value, delta: step, range: range)
+        let canDecrement = isEnabled
+            && CounterControlLogic.canStep(current: value, delta: -step, minimum: minimum, maximum: maximum)
+        let canIncrement = isEnabled
+            && CounterControlLogic.canStep(current: value, delta: step, minimum: minimum, maximum: maximum)
         let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous)
 
         HStack(spacing: 0) {
             Button {
-                if let next = CounterControlLogic.steppedValue(current: value, delta: -step, range: range) {
+                if let next = CounterControlLogic.steppedValue(
+                    current: value,
+                    delta: -step,
+                    minimum: minimum,
+                    maximum: maximum
+                ) {
                     commit(next)
                 }
             } label: {
@@ -288,20 +346,24 @@ struct CrossPasteCounterControl: View {
                     .font(theme.font(size: 13, weight: .medium).monospacedDigit())
                     .foregroundStyle(contentColor)
                     .multilineTextAlignment(.trailing)
-                    .frame(minWidth: CrossPasteUISize.xLarge, maxWidth: 52)
+                    .frame(minWidth: CrossPasteUISize.xLarge)
                     .fixedSize(horizontal: true, vertical: false)
                     .focused($isFocused)
                     .disabled(!isEnabled)
                     .onChange(of: draftText) { _, newValue in
-                        let digits = CounterControlLogic.filterDigits(newValue)
-                        if digits != newValue {
-                            draftText = digits
-                            return
+                        let outcome = CounterControlLogic.handleDraftChange(
+                            newText: newValue,
+                            lastValidText: lastValidText,
+                            currentValue: value,
+                            minimum: minimum,
+                            maximum: maximum
+                        )
+                        if outcome.displayText != newValue {
+                            draftText = outcome.displayText
                         }
-                        if let parsed = CounterControlLogic.parseLiveInput(digits, range: range),
-                           parsed != value
-                        {
-                            onChange(parsed)
+                        lastValidText = outcome.lastValidText
+                        if let committed = outcome.committedValue {
+                            onChange(committed)
                         }
                     }
                     .onSubmit {
@@ -323,7 +385,12 @@ struct CrossPasteCounterControl: View {
                 .frame(width: CrossPasteUISize.tiny5X, height: CrossPasteUISize.xxxLarge)
 
             Button {
-                if let next = CounterControlLogic.steppedValue(current: value, delta: step, range: range) {
+                if let next = CounterControlLogic.steppedValue(
+                    current: value,
+                    delta: step,
+                    minimum: minimum,
+                    maximum: maximum
+                ) {
                     commit(next)
                 }
             } label: {
@@ -345,11 +412,20 @@ struct CrossPasteCounterControl: View {
             shape.stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
         )
         .onAppear {
-            draftText = "\(value)"
+            let text = "\(value)"
+            draftText = text
+            lastValidText = text
         }
         .onChange(of: value) { _, next in
-            if !isFocused || CounterControlLogic.parseLiveInput(draftText, range: range) != next {
-                draftText = "\(next)"
+            let parsedDraft = CounterControlLogic.parseLiveInput(
+                draftText,
+                minimum: minimum,
+                maximum: maximum
+            )
+            if !isFocused || parsedDraft != next {
+                let text = "\(next)"
+                draftText = text
+                lastValidText = text
             }
         }
         .onChange(of: isFocused) { _, focused in
@@ -360,15 +436,23 @@ struct CrossPasteCounterControl: View {
     }
 
     private func normalizeDraftOnCommit() {
-        if let parsed = CounterControlLogic.parseLiveInput(draftText, range: range) {
+        if let parsed = CounterControlLogic.parseLiveInput(
+            draftText,
+            minimum: minimum,
+            maximum: maximum
+        ) {
             commit(parsed)
         } else {
-            draftText = "\(value)"
+            let text = "\(value)"
+            draftText = text
+            lastValidText = text
         }
     }
 
-    private func commit(_ next: Int) {
-        draftText = "\(next)"
+    private func commit(_ next: Int64) {
+        let text = "\(next)"
+        draftText = text
+        lastValidText = text
         if next != value {
             onChange(next)
         }
@@ -381,11 +465,12 @@ private struct SettingCounterRow: View {
     var icon: CrossPasteIcon? = nil
     var iconColor: IconColorPair? = nil
     var isSmall: Bool = true
-    let value: Int
-    let range: ClosedRange<Int>
-    var step: Int = 1
+    let value: Int64
+    let minimum: Int64
+    var maximum: Int64? = nil
+    var step: Int64 = 1
     let unit: String
-    let onChange: (Int) -> Void
+    let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
 
@@ -409,7 +494,8 @@ private struct SettingCounterRow: View {
             Spacer(minLength: CrossPasteUISize.tiny)
             CrossPasteCounterControl(
                 value: value,
-                range: range,
+                minimum: minimum,
+                maximum: maximum,
                 step: step,
                 unit: unit,
                 onChange: onChange
@@ -1737,9 +1823,9 @@ private struct SourceCandidateRow: View {
 
 /// 1:1 metadata for Sync Settings rows matching Kotlin `NetworkSettingsContentView.kt` & `PasteTypeExt.kt`.
 public enum SyncSettingsSpec {
-    /// Editable range for `maxSyncFileSize` (MB), matching Kotlin `Counter(rule = { it >= 0 })`
-    /// while staying well within signed 64-bit byte conversion (`MiB * 1024 * 1024`).
-    public static let maxSyncFileSizeRange: ClosedRange<Int> = 0...999_999
+    /// Minimum allowed `maxSyncFileSize` (MB), matching Kotlin `Counter(rule = { it >= 0 })`
+    /// with no artificial UI upper cap so stored/CLI values display verbatim.
+    public static let minSyncFileSizeMib: Int64 = 0
 
     /// Formats the sync listener port matching Kotlin `if (config.port <= 0) "unknown" else config.port.toString()`.
     public static func formatPort(_ port: UInt16, unknownLabel: String) -> String {
@@ -1938,17 +2024,12 @@ struct NetworkSettingsView: View {
                                 icon: .docs,
                                 iconColor: theme.iconColors.red,
                                 isSmall: true,
-                                value: Int(
-                                    min(
-                                        max(s.maxSyncFileSizeMib, Int64(SyncSettingsSpec.maxSyncFileSizeRange.lowerBound)),
-                                        Int64(SyncSettingsSpec.maxSyncFileSizeRange.upperBound)
-                                    )
-                                ),
-                                range: SyncSettingsSpec.maxSyncFileSizeRange,
+                                value: s.maxSyncFileSizeMib,
+                                minimum: SyncSettingsSpec.minSyncFileSizeMib,
                                 step: 1,
                                 unit: "MB"
                             ) { v in
-                                settingsStore.update(SettingsPatch(maxSyncFileSizeMib: Int64(v)))
+                                settingsStore.update(SettingsPatch(maxSyncFileSizeMib: v))
                             }
                         }
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -2074,6 +2155,35 @@ private struct CompactCheckboxView: View {
     }
 }
 
+/// Custom `ToggleStyle` that renders Kotlin's `16×16` `CompactCheckbox` inside a native SwiftUI
+/// `Toggle` so Tab keyboard navigation, Space activation, and checkbox accessibility semantics stay intact.
+private struct CompactCheckboxRowToggleStyle: ToggleStyle {
+    let isHovered: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: CrossPasteUISize.small2X) {
+                CompactCheckboxView(isChecked: configuration.isOn)
+                configuration.label
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .frame(
+                maxWidth: .infinity,
+                minHeight: CrossPasteUISize.smallSettingRowMinHeight,
+                alignment: .leading
+            )
+            .background(isHovered ? theme.onSurface.opacity(0.04) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isToggle)
+    }
+}
+
 private struct NetworkInterfaceCheckboxRow: View {
     let info: NetworkInterfaceViewModel
     let virtualLabel: String
@@ -2084,50 +2194,46 @@ private struct NetworkInterfaceCheckboxRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: CrossPasteUISize.tiny) {
-            HStack(spacing: CrossPasteUISize.small2X) {
-                CompactCheckboxView(isChecked: isChecked)
+        Toggle(
+            isOn: Binding(
+                get: { isChecked },
+                set: { onChange($0) }
+            )
+        ) {
+            HStack(spacing: CrossPasteUISize.tiny) {
+                HStack(spacing: CrossPasteUISize.small2X) {
+                    Text(info.name)
+                        .font(theme.font(size: 14, weight: .regular))
+                        .foregroundStyle(theme.onSurface)
+                        .lineLimit(1)
 
-                Text(info.name)
-                    .font(theme.font(size: 14, weight: .regular))
-                    .foregroundStyle(theme.onSurface)
-                    .lineLimit(1)
-
-                if info.isLikelyVirtual {
-                    Text(virtualLabel)
-                        .font(theme.font(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.onSecondaryContainer)
-                        .padding(.horizontal, CrossPasteUISize.tiny)
-                        .padding(.vertical, CrossPasteUISize.tiny4X)
-                        .background(
-                            RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
-                                .fill(theme.secondaryContainer)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
-                                .stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
-                        )
+                    if info.isLikelyVirtual {
+                        Text(virtualLabel)
+                            .font(theme.font(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.onSecondaryContainer)
+                            .padding(.horizontal, CrossPasteUISize.tiny)
+                            .padding(.vertical, CrossPasteUISize.tiny4X)
+                            .background(
+                                RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                                    .fill(theme.secondaryContainer)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                                    .stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
+                            )
+                    }
                 }
+
+                Spacer(minLength: CrossPasteUISize.tiny)
+
+                Text("\(info.hostAddress)/\(info.networkPrefixLength)")
+                    .font(theme.font(size: 14, weight: .regular).monospacedDigit())
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .lineLimit(1)
             }
-
-            Spacer(minLength: CrossPasteUISize.tiny)
-
-            Text("\(info.hostAddress)/\(info.networkPrefixLength)")
-                .font(theme.font(size: 14, weight: .regular).monospacedDigit())
-                .foregroundStyle(theme.onSurfaceVariant)
-                .lineLimit(1)
         }
-        .padding(.horizontal, CrossPasteUISize.medium)
-        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
-        .background(isHovered ? theme.onSurface.opacity(0.04) : Color.clear)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onChange(!isChecked)
-        }
+        .toggleStyle(CompactCheckboxRowToggleStyle(isHovered: isHovered))
         .onHover { isHovered = $0 }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityValue(isChecked ? "checked" : "unchecked")
     }
 }
 
