@@ -9,6 +9,7 @@ public interface ICrossPasteHost : IDisposable
 {
     string AppInstanceId();
     string AppVersion();
+    bool IsFirstLaunch();
     SyncStatus SyncStatus();
     bool IsRunning();
     uint SearchWindowHeight();
@@ -129,6 +130,7 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public string AppInstanceId() => _inner.AppInstanceId();
     public string AppVersion() => _inner.AppVersion();
+    public bool IsFirstLaunch() => _inner.IsFirstLaunch();
     public SyncStatus SyncStatus() => _inner.SyncStatus();
     public bool IsRunning() => _inner.IsRunning();
     public uint SearchWindowHeight() => _inner.SearchWindowHeight();

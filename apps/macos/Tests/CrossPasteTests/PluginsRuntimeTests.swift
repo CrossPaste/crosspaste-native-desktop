@@ -243,6 +243,7 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func appInstanceId() -> String { "probe" }
     func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
     func blockNearbyDevice(appInstanceId: String) throws {}
     func cancelCut(pasteId: Int64) throws {}
     func checkStorageMigrationPath(path: String) throws -> String? { nil }

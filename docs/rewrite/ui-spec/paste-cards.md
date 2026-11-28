@@ -30,7 +30,7 @@ Every item in the bottom horizontal search strip renders as a square card (`card
   - Selected border: `3` outer border in `importantColor` (shown identically whether search input or card list holds focus).
   - Card elevation: `0.8` default, `1` pressed, `3` hovered.
 - **Pointer interactions**:
-  - Single press: selects card (`Shift` + click for range selection in Kotlin).
+  - Single press: selects card (`Shift` + click toggles ordered multi-selection in `PasteSelectionViewModel`, keeping at least one card selected and pasting all selected cards sequentially with `1000 ms` intervals on `Enter` / `QuickPasteView`).
   - Double-tap (without `Shift`): quick-paste immediately (`quickPasteFromSearchWindow`).
   - Drag & Drop: threshold drag source producing the paste's clipboard flavors (`localOnly = true`) with a live card snapshot drag image.
 
@@ -83,6 +83,7 @@ Order of items by paste state/type:
 - [x] **macOS**: Bottom-docked `252×252` square card (`10` radius, `3` selection border), `60` colored header (`lightSideBarColors`/`darkSideBarColors`), relative time, async thumbnail/icon cache, Top-9 `#1..#9` badge, basic previews for all 7 types, on-demand detail sheet (`⌘Y`), context menu (Paste / Copy / Quick Preview / Tags with checkmark / Delete)
 - [x] **macOS**: Dynamic source-icon header color extraction (`DesktopIconColorExtractor`), inline title rename (`TitleEditCommitter`), rich HTML/RTF preview rendering, URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, `Cut` with 60s undo, native Vision OCR (`Extract Text`), `Sync to` submenu, card Drag & Drop to external apps, Bubble Editor (`Edit` for Text/HTML)
 - [x] **macOS**: Plugin contributed menu items (`PluginsStore` + `PluginRepository` + `ProcessPluginRunner`, including submenu actions for multi-action plugins)
+- [x] **macOS**: `Shift`+click ordered multi-selection (with double-tap suppression) and sequential `1000 ms` multi-paste (`HistoryStore` + `CardInteractionNSView` + `PasteActionController`)
 - [x] **Windows**: Square `252×252` WinUI 3 paste card (`10` radius, `3` selection border), `60` colored header (`ThemePalette`), inline title rename (`TitleEditCommitter`), relative time, source app icon / default rounded-left type icon badge, previews for all 7 types, Top-9 `#1..#9` badge, context menu (Copy / Cut / Open / Detail / Tags / Sync to / Delete), on-demand detail dialog (`Ctrl+Y`)
 - [ ] **Windows**: Dynamic source-icon header color extraction, rich HTML/RTF preview rendering, GIF animation, video thumbnail, OCR, card Drag & Drop, Bubble Editor (`Edit`)
 - [ ] **Linux**: Port full square card spec in GTK4

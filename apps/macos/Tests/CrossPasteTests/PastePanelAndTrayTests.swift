@@ -667,6 +667,14 @@ final class PastePanelAndTrayTests: XCTestCase {
             "https://crosspaste.com/en/FAQ"
         )
         XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "ja")?.absoluteString,
+            "https://crosspaste.com/ja/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "es")?.absoluteString,
+            "https://crosspaste.com/es/FAQ"
+        )
+        XCTAssertEqual(
             CrossPasteWebURLBuilder.faqURL(localeCode: "zh-Hant")?.absoluteString,
             "https://crosspaste.com/en/FAQ"
         )
@@ -839,6 +847,7 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func appInstanceId() -> String { "probe" }
     func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
     func blockNearbyDevice(appInstanceId: String) throws {}
     func cancelCut(pasteId: Int64) throws {}
     func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {

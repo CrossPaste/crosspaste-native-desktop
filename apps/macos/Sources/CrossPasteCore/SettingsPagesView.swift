@@ -1976,7 +1976,9 @@ struct AboutSettingsView: View {
                         icon: .school,
                         iconColor: theme.iconColors.green
                     ) {
-                        openURL("https://crosspaste.com/tutorial/pasteboard")
+                        if let url = CrossPasteWebURLBuilder.tutorialURL(localeCode: localeStore.snapshot.locale) {
+                            openURL(url.absoluteString)
+                        }
                     }
                     SettingRowDivider()
                     SettingNavRow(

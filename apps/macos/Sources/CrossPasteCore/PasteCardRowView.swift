@@ -130,6 +130,7 @@ public struct PasteCardRowView: View {
     public let isEditingTitle: Bool
     @ObservedObject private var localeStore: LocaleStore
     public let onSelect: () -> Void
+    public let onSelectWithShift: ((Bool) -> Void)?
     public let onDoubleTap: () -> Void
     public let onCopy: () -> Void
     public let onCut: () -> Void
@@ -174,7 +175,8 @@ public struct PasteCardRowView: View {
         pluginMenuItems: [PluginContributedMenuItem] = [],
         isEditingTitle: Bool = false,
         localeStore: LocaleStore? = nil,
-        onSelect: @escaping () -> Void,
+        onSelect: @escaping () -> Void = {},
+        onSelectWithShift: ((Bool) -> Void)? = nil,
         onDoubleTap: @escaping () -> Void,
         onCopy: @escaping () -> Void,
         onCut: @escaping () -> Void = {},
@@ -208,6 +210,7 @@ public struct PasteCardRowView: View {
         self.isEditingTitle = isEditingTitle
         self._localeStore = ObservedObject(wrappedValue: localeStore ?? LocaleStore())
         self.onSelect = onSelect
+        self.onSelectWithShift = onSelectWithShift
         self.onDoubleTap = onDoubleTap
         self.onCopy = onCopy
         self.onCut = onCut
@@ -244,6 +247,7 @@ public struct PasteCardRowView: View {
                     isSelected: isSelected,
                     isEditingTitle: isEditingTitle,
                     onSelect: onSelect,
+                    onSelectWithShift: onSelectWithShift,
                     onDoubleTap: onDoubleTap,
                     makeDraggingItems: { location in
                         let cardFrame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
@@ -777,7 +781,13 @@ public struct PasteCardRowView: View {
                         .help(displayTitle)
                         .onTapGesture {
                             guard !card.isLoading else { return }
-                            onSelect()
+                            let isShiftPressed = NSEvent.modifierFlags.contains(.shift)
+                            if let onSelectWithShift {
+                                onSelectWithShift(isShiftPressed)
+                            } else {
+                                onSelect()
+                            }
+                            guard !isShiftPressed else { return }
                             titleCommitter.reset()
                             editedTitleText = displayTitle
                             onBeginTitleEdit()

@@ -24,6 +24,8 @@ public struct MainWindowView: View {
     public let isWindowVisible: Bool
     public let isWindowMiniaturized: Bool
     public let allowLocalPairingAcceptance: Bool
+    public let firstLaunchCompleted: Bool
+    public let onOpenTutorial: () -> Void
     public let onUserNavigation: () -> Void
     public let onToggleAlwaysOnTop: () -> Void
     public let onPreviewSearchWindowHeight: (CGFloat) -> Void
@@ -55,6 +57,8 @@ public struct MainWindowView: View {
         isWindowVisible: Bool = true,
         isWindowMiniaturized: Bool = false,
         allowLocalPairingAcceptance: Bool = true,
+        firstLaunchCompleted: Bool = false,
+        onOpenTutorial: @escaping () -> Void = {},
         onUserNavigation: @escaping () -> Void = {},
         onToggleAlwaysOnTop: @escaping () -> Void,
         onPreviewSearchWindowHeight: @escaping (CGFloat) -> Void,
@@ -76,6 +80,8 @@ public struct MainWindowView: View {
         self.isWindowVisible = isWindowVisible
         self.isWindowMiniaturized = isWindowMiniaturized
         self.allowLocalPairingAcceptance = allowLocalPairingAcceptance
+        self.firstLaunchCompleted = firstLaunchCompleted
+        self.onOpenTutorial = onOpenTutorial
         self.onUserNavigation = onUserNavigation
         self.onToggleAlwaysOnTop = onToggleAlwaysOnTop
         self.onPreviewSearchWindowHeight = onPreviewSearchWindowHeight
@@ -188,6 +194,18 @@ public struct MainWindowView: View {
                             .frame(height: 1)
                             .padding(.horizontal, 4)
                             .padding(.bottom, 4)
+
+                        if FirstLaunchHandler.shouldShowTutorialButton(
+                            firstLaunchCompleted: firstLaunchCompleted,
+                            showTutorialConfig: settingsStore.snapshot.showTutorial
+                        ) {
+                            HStack {
+                                TutorialButton(localeStore: localeStore, action: onOpenTutorial)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                        }
 
                         sidebarButton(route: .importData, icon: .download, compact: true)
                         sidebarButton(route: .exportData, icon: .upload, compact: true)
