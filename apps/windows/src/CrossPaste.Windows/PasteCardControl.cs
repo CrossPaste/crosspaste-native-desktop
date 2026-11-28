@@ -36,8 +36,8 @@ internal sealed record PasteCardCallbacks(
 /// </summary>
 internal sealed partial class PasteCardControl : UserControl
 {
-    private readonly Border _selectionFrame;
     private readonly Border _cardContainer;
+    private readonly Border _selectionOverlay;
     private readonly Grid _rootGrid;
     private readonly Border _headerBorder;
     private readonly TextBlock _titleText;
@@ -215,8 +215,19 @@ internal sealed partial class PasteCardControl : UserControl
         _cardContainer = new Border
         {
             CornerRadius = new CornerRadius(SearchWindowMetrics.CardCornerRadius),
-            BorderThickness = new Thickness(0.5),
+            BorderThickness = new Thickness(0),
             Child = cardLayout,
+        };
+
+        // Overlay stroke sharing the exact outer CardSize bounds and CardCornerRadius with
+        // _cardContainer (matching macOS strokeBorder and Kotlin Modifier.clip + Modifier.border),
+        // so the 3 epx selection border sits completely flush with the card's rounded corners.
+        _selectionOverlay = new Border
+        {
+            CornerRadius = new CornerRadius(SearchWindowMetrics.CardCornerRadius),
+            BorderThickness = new Thickness(0.5),
+            BorderBrush = new SolidColorBrush(Colors.Transparent),
+            IsHitTestVisible = false,
         };
 
         _top9Text = new TextBlock
@@ -243,17 +254,10 @@ internal sealed partial class PasteCardControl : UserControl
 
         _rootGrid = new Grid();
         _rootGrid.Children.Add(_cardContainer);
+        _rootGrid.Children.Add(_selectionOverlay);
         _rootGrid.Children.Add(_top9Badge);
 
-        _selectionFrame = new Border
-        {
-            CornerRadius = new CornerRadius(SearchWindowMetrics.CardCornerRadius),
-            BorderThickness = new Thickness(SearchWindowMetrics.SelectionBorderWidth),
-            BorderBrush = new SolidColorBrush(Colors.Transparent),
-            Child = _rootGrid,
-        };
-
-        Content = _selectionFrame;
+        Content = _rootGrid;
 
         PointerEntered += (_, _) =>
         {
@@ -270,7 +274,7 @@ internal sealed partial class PasteCardControl : UserControl
 
         var flyout = new MenuFlyout();
         flyout.Opening += ContextFlyout_Opening;
-        _selectionFrame.ContextFlyout = flyout;
+        _rootGrid.ContextFlyout = flyout;
 
         BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, forceRebind: true);
     }
@@ -305,8 +309,8 @@ internal sealed partial class PasteCardControl : UserControl
             _appliedCardSize = metrics.CardSize;
             Width = metrics.CardSize;
             Height = metrics.CardSize;
-            _selectionFrame.Width = metrics.CardSize;
-            _selectionFrame.Height = metrics.CardSize;
+            _rootGrid.Width = metrics.CardSize;
+            _rootGrid.Height = metrics.CardSize;
         }
 
         if (forceRebind || Math.Abs(_appliedTitleHeight - metrics.CardTitleHeight) > 0.01)
@@ -471,13 +475,13 @@ internal sealed partial class PasteCardControl : UserControl
         _appliedBorderState = nextState;
         if (_isSelected)
         {
-            _selectionFrame.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ImportantColor);
-            _cardContainer.BorderBrush = new SolidColorBrush(Colors.Transparent);
+            _selectionOverlay.BorderThickness = new Thickness(SearchWindowMetrics.SelectionBorderWidth);
+            _selectionOverlay.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ImportantColor);
         }
         else
         {
-            _selectionFrame.BorderBrush = new SolidColorBrush(Colors.Transparent);
-            _cardContainer.BorderBrush = _isHovered
+            _selectionOverlay.BorderThickness = new Thickness(0.5);
+            _selectionOverlay.BorderBrush = _isHovered
                 ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Outline, 0.55)
                 : ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor);
         }
@@ -485,7 +489,7 @@ internal sealed partial class PasteCardControl : UserControl
 
     private void Card_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
-        var props = e.GetCurrentPoint(_selectionFrame).Properties;
+        var props = e.GetCurrentPoint(_rootGrid).Properties;
         if (props.IsLeftButtonPressed || props.IsRightButtonPressed)
         {
             _callbacks.OnSelect(_card.Id);
