@@ -903,6 +903,14 @@ public struct McpExtensionView: View {
         rawPort >= 1024 ? rawPort : defaultPort
     }
 
+    public static func shouldSyncDraftOnPortChange(
+        draftText: String,
+        previousPort: UInt16,
+        isFocused: Bool
+    ) -> Bool {
+        !isFocused || draftText == "\(resolvedPort(from: previousPort))"
+    }
+
     public static func mcpEndpointURL(port: UInt16) -> String {
         "http://127.0.0.1:\(resolvedPort(from: port))\(httpPath)"
     }
@@ -992,9 +1000,13 @@ public struct McpExtensionView: View {
             portText = text
             lastValidPortText = text
         }
-        .onChange(of: settingsStore.snapshot.mcpServerPort) { _, _ in
-            if !isPortFieldFocused {
-                let text = "\(displayPort)"
+        .onChange(of: settingsStore.snapshot.mcpServerPort) { oldPort, newPort in
+            if Self.shouldSyncDraftOnPortChange(
+                draftText: portText,
+                previousPort: oldPort,
+                isFocused: isPortFieldFocused
+            ) {
+                let text = "\(Self.resolvedPort(from: newPort))"
                 portText = text
                 lastValidPortText = text
             }

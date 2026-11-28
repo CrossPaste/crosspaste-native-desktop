@@ -313,6 +313,41 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         )
     }
 
+    func testMcpPortDraftSyncPreservesEditsAndUpdatesUntouchedFocusedField() {
+        // Unfocused field always refreshes when snapshot port changes.
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "15000",
+                previousPort: 13130,
+                isFocused: false
+            )
+        )
+        // Focused field still showing the previous persisted port (or resolved default from 0)
+        // must refresh so blurring cannot write the stale port back over the new snapshot.
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "13130",
+                previousPort: 13130,
+                isFocused: true
+            )
+        )
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "13130",
+                previousPort: 0,
+                isFocused: true
+            )
+        )
+        // Focused field with an active user edit preserves the user's draft.
+        XCTAssertFalse(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "15000",
+                previousPort: 13130,
+                isFocused: true
+            )
+        )
+    }
+
     @MainActor
     func testSyncSettingsSpecMatchesKotlinIconsAndPortFormatting() {
         XCTAssertEqual(SyncSettingsSpec.formatPort(0, unknownLabel: "未知"), "未知")
