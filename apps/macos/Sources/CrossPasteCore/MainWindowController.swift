@@ -197,6 +197,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
     private let updateStore: UpdateCheckStore
     private let pluginsStore: PluginsStore
     public let router: MainWindowRouter
+    public let shareActionCoordinator: ShareActionCoordinator
 
     private var window: NSWindow?
     private var hostingView: NSHostingView<MainWindowView>?
@@ -223,7 +224,8 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         notificationStore: NotificationStore? = nil,
         updateStore: UpdateCheckStore? = nil,
         pluginsStore: PluginsStore? = nil,
-        router: MainWindowRouter? = nil
+        router: MainWindowRouter? = nil,
+        shareActionCoordinator: ShareActionCoordinator? = nil
     ) {
         self.localeStore = localeStore
         self.settingsStore = settingsStore
@@ -234,6 +236,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         self.updateStore = updateStore ?? UpdateCheckStore()
         self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router ?? MainWindowRouter(initialRoute: .devices)
+        self.shareActionCoordinator = shareActionCoordinator ?? ShareActionCoordinator()
         super.init()
     }
 
@@ -300,6 +303,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         allowLocalPairingAcceptance = false
         shortcutsStore.endEditing()
         shortcutsStore.showGrantAccessibilityDialog = false
+        shareActionCoordinator.cancelPending()
         devicesStore.setLocalPairingAcceptanceActive(false)
         devicesStore.setPairingQrActive(false)
         window.orderOut(nil)
@@ -351,6 +355,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
         allowLocalPairingAcceptance = false
         shortcutsStore.endEditing()
         shortcutsStore.showGrantAccessibilityDialog = false
+        shareActionCoordinator.cancelPending()
         devicesStore.setLocalPairingAcceptanceActive(false)
         devicesStore.setPairingQrActive(false)
         rebuildRootView()
@@ -427,6 +432,7 @@ public final class MainWindowController: NSObject, NSWindowDelegate {
             updateStore: updateStore,
             pluginsStore: pluginsStore,
             router: router,
+            shareActionCoordinator: shareActionCoordinator,
             alwaysOnTop: alwaysOnTop,
             isWindowVisible: isWindowVisible,
             isWindowMiniaturized: isWindowMiniaturized,

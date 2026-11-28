@@ -166,8 +166,10 @@ public enum ShareService {
             let url = encodeQueryValue(payload.shareURL)
             return URL(string: "https://www.linkedin.com/sharing/share-offsite/?mini=true&url=\(url)")
         case .telegram:
-            let text = encodeQueryValue(payload.shareText)
-            return URL(string: "https://t.me/share/url?text=\(text)")
+            // Telegram's `/share/url` endpoint requires `url`; omitting it redirects to telegram.org.
+            let url = encodeQueryValue(payload.shareURL)
+            let text = encodeQueryValue(payload.content)
+            return URL(string: "https://t.me/share/url?url=\(url)&text=\(text)")
         case .mail:
             return URL(string: "mailto:")
         case .clipboard:
@@ -237,13 +239,82 @@ public enum ShareService {
     }
 }
 
+/// Coordinates in-flight delayed share actions so they are deterministically cancelled when
+/// leaving the Share route, hiding/closing the Main Window, or triggering another share action.
+@MainActor
+public final class ShareActionCoordinator {
+    private var pendingTask: Task<Void, Never>?
+    private var pendingToken: UInt64 = 0
+
+    public init() {}
+
+    public var hasPendingAction: Bool {
+        pendingTask != nil
+    }
+
+    public func cancelPending() {
+        pendingToken &+= 1
+        pendingTask?.cancel()
+        pendingTask = nil
+    }
+
+    public func start(
+        platform: SharePlatform,
+        payload: SharePayload,
+        copySuccessfulTitle: String,
+        failedToOpenLinkTitle: String,
+        failedToOpenEmailTitle: String,
+        delayNanoseconds: UInt64 = ShareService.copyBeforeOpenDelayNanoseconds,
+        copyText: @escaping (String) -> Bool = { ShareService.writeLocalOnlyText($0) },
+        notify: @escaping (String, String?, NotificationMessageType) -> Void,
+        openURL: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) },
+        sleep: @escaping (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) {
+        cancelPending()
+        let token = pendingToken
+        pendingTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.pendingToken == token {
+                    self.pendingTask = nil
+                }
+            }
+            await ShareService.performAction(
+                for: platform,
+                payload: payload,
+                copySuccessfulTitle: copySuccessfulTitle,
+                failedToOpenLinkTitle: failedToOpenLinkTitle,
+                failedToOpenEmailTitle: failedToOpenEmailTitle,
+                delayNanoseconds: delayNanoseconds,
+                copyText: copyText,
+                notify: notify,
+                openURL: openURL,
+                sleep: sleep
+            )
+        }
+    }
+}
+
 /// 1:1 macOS port of Kotlin `ShareContentView.kt` inside `DesktopScreenProvider.ShareScreen()`.
 struct ShareRouteView: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var notificationStore: NotificationStore
+    let actionCoordinator: ShareActionCoordinator
+    let isWindowVisible: Bool
 
     @Environment(\.crossPasteTheme) private var theme
-    @State private var pendingActionTask: Task<Void, Never>?
+
+    @MainActor
+    init(
+        localeStore: LocaleStore,
+        notificationStore: NotificationStore,
+        actionCoordinator: ShareActionCoordinator? = nil,
+        isWindowVisible: Bool = true
+    ) {
+        self.localeStore = localeStore
+        self.notificationStore = notificationStore
+        self.actionCoordinator = actionCoordinator ?? ShareActionCoordinator()
+        self.isWindowVisible = isWindowVisible
+    }
 
     var body: some View {
         let payload = ShareService.payload(localeStore: localeStore)
@@ -299,35 +370,32 @@ struct ShareRouteView: View {
             .padding(.top, CrossPasteUISize.xxLarge)
             .padding(.bottom, CrossPasteUISize.xxLarge)
         }
+        .onChange(of: isWindowVisible) { _, visible in
+            if !visible {
+                actionCoordinator.cancelPending()
+            }
+        }
         .onDisappear {
-            pendingActionTask?.cancel()
-            pendingActionTask = nil
+            actionCoordinator.cancelPending()
         }
     }
 
     private func triggerShare(platform: SharePlatform, payload: SharePayload) {
-        pendingActionTask?.cancel()
-        let copySuccessful = localeStore.t("copy_successful")
-        let failedToOpenLink = localeStore.t("failed_to_open_link")
-        let failedToOpenEmail = localeStore.t("failed_to_open_email_client")
         let notificationStore = self.notificationStore
-
-        pendingActionTask = Task { @MainActor in
-            await ShareService.performAction(
-                for: platform,
-                payload: payload,
-                copySuccessfulTitle: copySuccessful,
-                failedToOpenLinkTitle: failedToOpenLink,
-                failedToOpenEmailTitle: failedToOpenEmail,
-                notify: { title, message, type in
-                    notificationStore.pushLocal(
-                        title: title,
-                        message: message,
-                        messageType: type
-                    )
-                }
-            )
-        }
+        actionCoordinator.start(
+            platform: platform,
+            payload: payload,
+            copySuccessfulTitle: localeStore.t("copy_successful"),
+            failedToOpenLinkTitle: localeStore.t("failed_to_open_link"),
+            failedToOpenEmailTitle: localeStore.t("failed_to_open_email_client"),
+            notify: { title, message, type in
+                notificationStore.pushLocal(
+                    title: title,
+                    message: message,
+                    messageType: type
+                )
+            }
+        )
     }
 }
 

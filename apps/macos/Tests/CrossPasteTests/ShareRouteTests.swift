@@ -134,7 +134,8 @@ final class ShareRouteTests: XCTestCase {
         let telegramURL = try XCTUnwrap(ShareService.shareURL(for: .telegram, payload: payload))
         XCTAssertEqual(telegramURL.host, "t.me")
         XCTAssertEqual(telegramURL.path, "/share/url")
-        XCTAssertEqual(queryItem("text", in: telegramURL), payload.shareText)
+        XCTAssertEqual(queryItem("url", in: telegramURL), payload.shareURL)
+        XCTAssertEqual(queryItem("text", in: telegramURL), payload.content)
 
         let mailURL = try XCTUnwrap(ShareService.shareURL(for: .mail, payload: payload))
         XCTAssertEqual(mailURL.absoluteString, "mailto:")
@@ -341,6 +342,64 @@ final class ShareRouteTests: XCTestCase {
             }
         )
 
+        XCTAssertFalse(opened)
+    }
+
+    func testHidingMainWindowCancelsPendingDelayedShareAction() async {
+        let localeStore = LocaleStore()
+        let settingsStore = SettingsStore()
+        let coordinator = ShareActionCoordinator()
+        let controller = MainWindowController(
+            localeStore: localeStore,
+            settingsStore: settingsStore,
+            shareActionCoordinator: coordinator
+        )
+        defer { controller.hide() }
+
+        controller.show(route: .share)
+        XCTAssertTrue(controller.isVisible)
+
+        let payload = SharePayload(
+            title: "Try CrossPaste",
+            content: "Fast clipboard sync",
+            shareURL: "https://crosspaste.com/en/download"
+        )
+        var opened = false
+        var copied = false
+
+        coordinator.start(
+            platform: .facebook,
+            payload: payload,
+            copySuccessfulTitle: "Copied",
+            failedToOpenLinkTitle: "Couldn't open link",
+            failedToOpenEmailTitle: "Couldn't open email client",
+            delayNanoseconds: 150_000_000,
+            copyText: { _ in
+                copied = true
+                return true
+            },
+            notify: { _, _, _ in },
+            openURL: { _ in
+                opened = true
+                return true
+            }
+        )
+
+        XCTAssertTrue(coordinator.hasPendingAction)
+
+        // Allow the task to enter the delay after copying, then close/hide the main window
+        // while staying on `.share` (mirroring the red close button / `windowShouldClose`).
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertTrue(copied)
+        XCTAssertFalse(opened)
+
+        controller.hide()
+        XCTAssertFalse(controller.isVisible)
+        XCTAssertEqual(controller.router.currentRoute, .share)
+        XCTAssertFalse(coordinator.hasPendingAction)
+
+        // Wait past the original delay to ensure the cancelled action never opens the browser.
+        try? await Task.sleep(nanoseconds: 200_000_000)
         XCTAssertFalse(opened)
     }
 
