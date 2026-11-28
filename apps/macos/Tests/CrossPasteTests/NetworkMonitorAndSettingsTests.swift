@@ -141,4 +141,56 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         XCTAssertTrue(store.snapshot.enableDiscovery)
         XCTAssertEqual(store.snapshot.useNetworkInterfaces, [])
     }
+
+    func testCounterControlLogicMatchesKotlinCounterContract() {
+        let range = SyncSettingsSpec.maxSyncFileSizeRange
+
+        // Stepping by 1 honors lower bound 0 (Kotlin `rule = { it >= 0 }`).
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: -1, range: range), 511)
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 512, delta: 1, range: range), 513)
+        XCTAssertEqual(CounterControlLogic.steppedValue(current: 1, delta: -1, range: range), 0)
+        XCTAssertNil(CounterControlLogic.steppedValue(current: 0, delta: -1, range: range))
+        XCTAssertFalse(CounterControlLogic.canStep(current: 0, delta: -1, range: range))
+        XCTAssertTrue(CounterControlLogic.canStep(current: 0, delta: 1, range: range))
+
+        // Live digit-only parsing accepts 0 and positive integers within range, rejects invalid strings.
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("0", range: range), 0)
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("512", range: range), 512)
+        XCTAssertEqual(CounterControlLogic.parseLiveInput("999999", range: range), 999_999)
+        XCTAssertNil(CounterControlLogic.parseLiveInput("", range: range))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("-1", range: range))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("512MB", range: range))
+        XCTAssertNil(CounterControlLogic.parseLiveInput("1000000", range: range))
+
+        // Input sanitization keeps ASCII digits only.
+        XCTAssertEqual(CounterControlLogic.filterDigits("51a2 MB!"), "512")
+    }
+
+    @MainActor
+    func testSyncSettingsSpecMatchesKotlinIconsAndPortFormatting() {
+        XCTAssertEqual(SyncSettingsSpec.formatPort(0, unknownLabel: "未知"), "未知")
+        XCTAssertEqual(SyncSettingsSpec.formatPort(56349, unknownLabel: "未知"), "56349")
+
+        // Verify 1:1 order and PasteTypeExt icons (Text = Title "T", RTF = Article, File = Docs).
+        XCTAssertEqual(
+            SyncSettingsSpec.contentTypeItems,
+            [
+                .init(kind: .text, localizationKey: "sync_text", icon: .title),
+                .init(kind: .url, localizationKey: "sync_url", icon: .link),
+                .init(kind: .html, localizationKey: "sync_html", icon: .code),
+                .init(kind: .rtf, localizationKey: "sync_rtf", icon: .article),
+                .init(kind: .image, localizationKey: "sync_image", icon: .image),
+                .init(kind: .file, localizationKey: "sync_file", icon: .docs),
+                .init(kind: .color, localizationKey: "sync_color", icon: .palette),
+            ]
+        )
+
+        // Verify toggling each sync content type updates the matching SettingsSnapshot field.
+        let store = SettingsStore(allowOfflineMutations: true)
+        for item in SyncSettingsSpec.contentTypeItems {
+            XCTAssertTrue(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+            XCTAssertTrue(store.update(SyncSettingsSpec.patch(for: item.kind, enabled: false)))
+            XCTAssertFalse(SyncSettingsSpec.isEnabled(item.kind, in: store.snapshot))
+        }
+    }
 }
