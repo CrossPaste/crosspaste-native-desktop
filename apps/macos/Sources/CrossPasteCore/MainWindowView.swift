@@ -522,7 +522,10 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
         case .share:
-            ShareRouteView(localeStore: localeStore)
+            ShareRouteView(
+                localeStore: localeStore,
+                notificationStore: notificationStore
+            )
         case .changeLog:
             ChangeLogView(
                 localeStore: localeStore,

@@ -2491,37 +2491,7 @@ private struct AboutSocialButtonStyle: ButtonStyle {
     }
 }
 
-// MARK: - Share & Placeholder Views
-
-struct ShareRouteView: View {
-    @ObservedObject var localeStore: LocaleStore
-    @Environment(\.crossPasteTheme) private var theme
-    @State private var copied = false
-
-    var body: some View {
-        VStack(spacing: 16) {
-            CrossPasteIconView(.share, size: 36)
-                .foregroundStyle(theme.primary)
-            Text(localeStore.t("share_title"))
-                .font(theme.font(size: 15, weight: .semibold))
-                .foregroundStyle(theme.onSurface)
-                .multilineTextAlignment(.center)
-            Text(localeStore.t("share_content"))
-                .font(theme.font(size: 13))
-                .foregroundStyle(theme.onSurfaceVariant)
-                .multilineTextAlignment(.center)
-            Button(copied ? localeStore.t("copied") : localeStore.t("copy")) {
-                let text = "\(localeStore.t("share_title"))\n\(localeStore.t("share_content")) https://crosspaste.com"
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                copied = true
-            }
-            .buttonStyle(.borderedProminent)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-}
+// MARK: - Placeholder Views
 
 struct PlaceholderRouteView: View {
     let icon: CrossPasteIcon
