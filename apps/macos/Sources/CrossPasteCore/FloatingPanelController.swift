@@ -188,6 +188,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     public let store: HistoryStore
     public var statusItemScreenFrameProvider: (() -> NSRect?)?
     public var onOpenSettings: (() -> Void)?
+    public var onOpenTutorial: (() -> Void)?
+    public private(set) var showTutorialButton: Bool = false
 
     private let lifecycle: AppLifecycleController
     private let notificationStore: NotificationStore?
@@ -393,6 +395,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
 
         isShowingHeightPreview = false
         if !panel.isVisible {
+            // Reopening the Search Window interrupts any still-pending items from an earlier
+            // sequential multi-paste batch so background pastes cannot overwrite the clipboard
+            // or block a new paste submission.
+            pasteController.cancelPendingSequence()
             capturePreviousApplication()
         }
 
@@ -496,6 +502,12 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         applyPanelBackdrop()
     }
 
+    public func updateShowTutorialButton(_ visible: Bool) {
+        guard showTutorialButton != visible else { return }
+        showTutorialButton = visible
+        rebuildContentView()
+    }
+
     private func applyPanelBackdrop() {
         let isDark = Self.resolveIsDark(themeMode: store.themeMode)
         panel.applyAcrylicBackdrop(isDark: isDark)
@@ -565,8 +577,15 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             focusToken: focusToken,
             previousAppName: previousApp?.localizedName,
             isBubbleOpen: activeBubblePasteId != nil,
+            showTutorialButton: showTutorialButton,
             onSelectPaste: { [weak self] pasteId, mode in
-                self?.handlePasteSelection(pasteId: pasteId, mode: mode)
+                self?.handlePasteSelection(pasteIds: [pasteId], mode: mode)
+            },
+            onPasteSelected: { [weak self] pasteIds, mode in
+                self?.handlePasteSelection(pasteIds: pasteIds, mode: mode)
+            },
+            onOpenTutorial: { [weak self] in
+                self?.onOpenTutorial?()
             },
             onClose: { [weak self] in
                 self?.hidePanel(restoreFocus: true)
@@ -653,15 +672,16 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func handlePasteSelection(pasteId: Int64, mode: PasteWriteMode) {
-        guard store.isSnapshotCurrent, let host = lifecycle.activeHost else { return }
+    private func handlePasteSelection(pasteIds: [Int64], mode: PasteWriteMode) {
+        guard store.isSnapshotCurrent, !pasteIds.isEmpty, let host = lifecycle.activeHost else { return }
         let targetApp = previousApp
 
-        pasteController.performPaste(
-            pasteId: pasteId,
+        let started = pasteController.performSequentialPaste(
+            pasteIds: pasteIds,
             mode: mode,
             host: host,
             onBeforeFocusRestore: { [weak self] in
+                self?.store.clearSelectionAfterPaste()
                 self?.hidePanel(restoreFocus: false)
             },
             restoreFocus: {
@@ -689,6 +709,11 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 }
             }
         )
+        if !started {
+            let displayMessage = "Paste already in progress…"
+            store.bannerMessage = displayMessage
+            fallbackHUD.show(message: displayMessage)
+        }
     }
 
     private func installLocalKeyMonitors() {
@@ -785,7 +810,7 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 case let .quickPaste(index):
                     guard index < self.store.items.count else { return event }
                     let pasteId = self.store.items[index].id
-                    self.handlePasteSelection(pasteId: pasteId, mode: .default)
+                    self.handlePasteSelection(pasteIds: [pasteId], mode: .default)
                     return nil
                 case .selectNext:
                     self.store.moveSelection(delta: 1)
@@ -905,8 +930,9 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private func executeNavigationAction(_ action: SearchWindowKeyAction, shiftPressed: Bool = false) {
         switch action {
         case .paste:
-            guard let selected = store.selectedCard else { return }
-            handlePasteSelection(pasteId: selected.id, mode: shiftPressed ? .primaryOnly : .default)
+            let selectedIds = store.selectedCards.map(\.id)
+            guard !selectedIds.isEmpty else { return }
+            handlePasteSelection(pasteIds: selectedIds, mode: shiftPressed ? .primaryOnly : .default)
         case .selectPrev:
             store.moveSelection(delta: -1)
         case .selectNext:

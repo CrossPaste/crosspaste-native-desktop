@@ -54,6 +54,7 @@ public sealed class FfiSmokeTests
             using (var host = FfiCrossPasteHost.Start())
             {
                 Assert.True(host.IsRunning());
+                Assert.True(host.IsFirstLaunch());
                 Assert.False(string.IsNullOrWhiteSpace(host.AppInstanceId()));
 
                 var syncStatus = host.SyncStatus();
@@ -92,8 +93,9 @@ public sealed class FfiSmokeTests
 
                 var allStats = host.GetStorageStatistics(taggedOnly: false);
                 var taggedStats = host.GetStorageStatistics(taggedOnly: true);
+                Assert.Equal(6L, allStats.PasteCount);
                 Assert.True(allStats.PasteCount >= taggedStats.PasteCount);
-                Assert.Equal(0UL, host.ClearUntaggedPastes());
+                Assert.Equal(6UL, host.ClearUntaggedPastes());
 
                 var validLargeFileDir = Path.Combine(tempHome, "large-files");
                 Directory.CreateDirectory(validLargeFileDir);
@@ -223,6 +225,7 @@ public sealed class FfiSmokeTests
             using (var relaunched = FfiCrossPasteHost.Start())
             {
                 Assert.True(relaunched.IsRunning());
+                Assert.False(relaunched.IsFirstLaunch());
                 relaunched.Shutdown();
             }
         }

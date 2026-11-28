@@ -429,6 +429,8 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
 
     func appVersion() -> String { "3.0.0" }
 
+    func isFirstLaunch() -> Bool { false }
+
     func currentSettings() throws -> SettingsSnapshot {
         MainActor.assumeIsolated { SettingsStore.defaultSnapshot() }
     }
@@ -464,6 +466,18 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw CrossPasteError.HostStopped
     }
+
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
+    func notifyNetworkChanged() throws {}
+
+    func notifySystemWake() throws {}
 
     func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
         throw CrossPasteError.HostStopped

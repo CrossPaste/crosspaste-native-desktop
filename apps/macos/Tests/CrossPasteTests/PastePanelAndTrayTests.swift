@@ -667,6 +667,14 @@ final class PastePanelAndTrayTests: XCTestCase {
             "https://crosspaste.com/en/FAQ"
         )
         XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "ja")?.absoluteString,
+            "https://crosspaste.com/ja/FAQ"
+        )
+        XCTAssertEqual(
+            CrossPasteWebURLBuilder.faqURL(localeCode: "es")?.absoluteString,
+            "https://crosspaste.com/es/FAQ"
+        )
+        XCTAssertEqual(
             CrossPasteWebURLBuilder.faqURL(localeCode: "zh-Hant")?.absoluteString,
             "https://crosspaste.com/en/FAQ"
         )
@@ -839,6 +847,7 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func appInstanceId() -> String { "probe" }
     func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
     func blockNearbyDevice(appInstanceId: String) throws {}
     func cancelCut(pasteId: Int64) throws {}
     func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
@@ -975,6 +984,14 @@ private final class PastePanelProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "PastePanelProbeHost", code: 0)
     }
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw NSError(domain: "PastePanelProbeHost", code: 0)
+    }
+    func notifyNetworkChanged() throws {}
+    func notifySystemWake() throws {}
     func supportedLocales() -> [LocaleInfo] { [] }
     func syncPasteToDevice(pasteId: Int64, targetAppInstanceId: String) throws {}
     func syncStatus() -> SyncStatus { .running(port: 12345) }

@@ -196,6 +196,8 @@ struct SettingSwitchRow: View {
 private struct SettingNumberRow: View {
     let title: String
     var subtitle: String? = nil
+    var icon: CrossPasteIcon? = nil
+    var iconColor: IconColorPair? = nil
     var isSmall: Bool = true
     let value: Int
     let range: ClosedRange<Int>
@@ -207,6 +209,9 @@ private struct SettingNumberRow: View {
 
     var body: some View {
         HStack(spacing: CrossPasteUISize.medium) {
+            if let icon, let iconColor {
+                SettingIconBadge(icon: icon, iconColor: iconColor, isSmall: isSmall)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(theme.font(size: 14, weight: .regular))
@@ -1554,7 +1559,7 @@ private struct SourceCandidateRow: View {
     }
 }
 
-// MARK: - Network / Sync (`NetworkSettingsContentView.kt`)
+// MARK: - Network / Sync (`NetworkSettingsContentView.kt` & `DesktopNetworkSettingsContentView.kt`)
 
 struct NetworkSettingsView: View {
     @ObservedObject var localeStore: LocaleStore
@@ -1565,55 +1570,77 @@ struct NetworkSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
+        let portText = s.port == 0 ? localeStore.t("unknown") : "\(s.port)"
+        let typeIcons = theme.palette.pasteTypeIcons
+
         MainWindowScrollView {
             VStack(spacing: CrossPasteUISize.tiny) {
+                SettingSectionHeader(title: localeStore.t("local_devices"))
+
                 SettingSectionCard {
                     SettingSwitchRow(
-                        title: localeStore.t("enable_encrypt_sync"),
+                        title: localeStore.t("allow_discovery_by_new_devices"),
+                        icon: .visibility,
+                        iconColor: theme.iconColors.blue,
                         isSmall: true,
-                        isOn: s.enableEncryptSync
+                        isOn: s.enableDiscovery
                     ) { v in
-                        settingsStore.update(SettingsPatch(enableEncryptSync: v))
+                        settingsStore.setDiscoveryEnabled(v)
                     }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_clipboard_relay"),
-                        isSmall: true,
-                        isOn: s.enableClipboardRelay
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableClipboardRelay: v))
+                    SettingRowDivider()
+
+                    if settingsStore.isLoadingNetworkInterfaces {
+                        HStack {
+                            ProgressView()
+                                .controlSize(.small)
+                            Spacer()
+                        }
+                        .padding(.horizontal, CrossPasteUISize.medium)
+                        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
+                    } else if settingsStore.networkInterfaces.isEmpty {
+                        HStack {
+                            Text(localeStore.t("no_network_interface_available"))
+                                .font(theme.font(size: 14, weight: .regular))
+                                .foregroundStyle(theme.onSurfaceVariant)
+                            Spacer()
+                        }
+                        .padding(.horizontal, CrossPasteUISize.medium)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
+                    } else {
+                        ForEach(
+                            Array(settingsStore.networkInterfaces.enumerated()),
+                            id: \.offset
+                        ) { index, info in
+                            if index > 0 {
+                                SettingRowDivider()
+                            }
+                            let isChecked = s.useNetworkInterfaces.contains(info.name)
+                            NetworkInterfaceCheckboxRow(
+                                info: info,
+                                virtualLabel: localeStore.t("virtual"),
+                                isChecked: isChecked
+                            ) { nextChecked in
+                                settingsStore.toggleNetworkInterface(
+                                    info.name,
+                                    isChecked: nextChecked
+                                )
+                            }
+                        }
                     }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_auto_paste_pull"),
-                        isSmall: true,
-                        isOn: s.enableAutoPastePull
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableAutoPastePull: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_auto_pull_write_clipboard"),
-                        isSmall: true,
-                        isOn: s.enableAutoPullWriteClipboard
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableAutoPullWriteClipboard: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(
-                        title: localeStore.t("enable_remote_show_pairing_code"),
-                        isSmall: true,
-                        isOn: s.enableRemoteShowPairingCode
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableRemoteShowPairingCode: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+
+                    SettingRowDivider()
                     HStack(spacing: CrossPasteUISize.medium) {
+                        SettingIconBadge(
+                            icon: .power,
+                            iconColor: theme.iconColors.purple,
+                            isSmall: true
+                        )
                         Text(localeStore.t("port"))
                             .font(theme.font(size: 14, weight: .regular))
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
-                        Text("\(s.port)")
+                        Text(portText)
                             .font(theme.font(size: 13, weight: .medium).monospacedDigit())
                             .foregroundStyle(theme.onSurfaceVariant)
                     }
@@ -1623,50 +1650,37 @@ struct NetworkSettingsView: View {
                 }
 
                 SettingSectionHeader(
-                    title: localeStore.t("sync_content_types"),
+                    title: localeStore.t("sync_settings"),
                     topPadding: CrossPasteUISize.medium
                 )
 
                 SettingSectionCard {
-                    SettingSwitchRow(title: localeStore.t("text"), isSmall: true, isOn: s.enableSyncText) { v in
-                        settingsStore.update(SettingsPatch(enableSyncText: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("link"), isSmall: true, isOn: s.enableSyncUrl) { v in
-                        settingsStore.update(SettingsPatch(enableSyncUrl: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("html"), isSmall: true, isOn: s.enableSyncHtml) { v in
-                        settingsStore.update(SettingsPatch(enableSyncHtml: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("rtf"), isSmall: true, isOn: s.enableSyncRtf) { v in
-                        settingsStore.update(SettingsPatch(enableSyncRtf: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("image"), isSmall: true, isOn: s.enableSyncImage) { v in
-                        settingsStore.update(SettingsPatch(enableSyncImage: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("file"), isSmall: true, isOn: s.enableSyncFile) { v in
-                        settingsStore.update(SettingsPatch(enableSyncFile: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
-                    SettingSwitchRow(title: localeStore.t("color"), isSmall: true, isOn: s.enableSyncColor) { v in
-                        settingsStore.update(SettingsPatch(enableSyncColor: v))
-                    }
-                    SettingRowDivider(leadingInset: CrossPasteUISize.medium)
                     SettingSwitchRow(
-                        title: localeStore.t("enabled_sync_file_size_limit"),
+                        title: localeStore.t("encrypted_sync"),
+                        icon: .shield,
+                        iconColor: theme.iconColors.green,
+                        isSmall: true,
+                        isOn: s.enableEncryptSync
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableEncryptSync: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_file_size_limit"),
+                        icon: .syncAlt,
+                        iconColor: theme.iconColors.indigo,
                         isSmall: true,
                         isOn: s.enabledSyncFileSizeLimit
                     ) { v in
                         settingsStore.update(SettingsPatch(enabledSyncFileSizeLimit: v))
                     }
                     if s.enabledSyncFileSizeLimit {
-                        SettingRowDivider(leadingInset: CrossPasteUISize.medium)
+                        SettingRowDivider()
                         SettingNumberRow(
                             title: localeStore.t("max_sync_file_size"),
+                            icon: .docs,
+                            iconColor: theme.iconColors.red,
+                            isSmall: true,
                             value: Int(s.maxSyncFileSizeMib),
                             range: 1...4096,
                             step: 16,
@@ -1674,6 +1688,115 @@ struct NetworkSettingsView: View {
                         ) { v in
                             settingsStore.update(SettingsPatch(maxSyncFileSizeMib: Int64(v)))
                         }
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("auto_pull_missed_pastes"),
+                        icon: .sync,
+                        iconColor: theme.iconColors.blue,
+                        isSmall: true,
+                        isOn: s.enableAutoPastePull
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableAutoPastePull: v))
+                    }
+                    if s.enableAutoPastePull {
+                        SettingRowDivider()
+                        SettingSwitchRow(
+                            title: localeStore.t("auto_pull_write_clipboard"),
+                            icon: .contentPaste,
+                            iconColor: theme.iconColors.purple,
+                            isSmall: true,
+                            isOn: s.enableAutoPullWriteClipboard
+                        ) { v in
+                            settingsStore.update(SettingsPatch(enableAutoPullWriteClipboard: v))
+                        }
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("enable_clipboard_relay"),
+                        icon: .share,
+                        iconColor: theme.iconColors.yellow,
+                        isSmall: true,
+                        isOn: s.enableClipboardRelay
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableClipboardRelay: v))
+                    }
+                }
+
+                SettingSectionHeader(
+                    title: localeStore.t("sync_content_types"),
+                    topPadding: CrossPasteUISize.medium
+                )
+
+                SettingSectionCard {
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_text"),
+                        icon: .article,
+                        iconColor: typeIcons.text,
+                        isSmall: true,
+                        isOn: s.enableSyncText
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncText: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_url"),
+                        icon: .link,
+                        iconColor: typeIcons.url,
+                        isSmall: true,
+                        isOn: s.enableSyncUrl
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncUrl: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_html"),
+                        icon: .code,
+                        iconColor: typeIcons.html,
+                        isSmall: true,
+                        isOn: s.enableSyncHtml
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncHtml: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_rtf"),
+                        icon: .title,
+                        iconColor: typeIcons.rtf,
+                        isSmall: true,
+                        isOn: s.enableSyncRtf
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncRtf: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_image"),
+                        icon: .image,
+                        iconColor: typeIcons.image,
+                        isSmall: true,
+                        isOn: s.enableSyncImage
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncImage: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_file"),
+                        icon: .folder,
+                        iconColor: typeIcons.file,
+                        isSmall: true,
+                        isOn: s.enableSyncFile
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncFile: v))
+                    }
+                    SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("sync_color"),
+                        icon: .palette,
+                        iconColor: typeIcons.color,
+                        isSmall: true,
+                        isOn: s.enableSyncColor
+                    ) { v in
+                        settingsStore.update(SettingsPatch(enableSyncColor: v))
                     }
                 }
 
@@ -1709,6 +1832,68 @@ struct NetworkSettingsView: View {
             .padding(.horizontal, CrossPasteUISize.medium)
             .padding(.bottom, CrossPasteUISize.medium)
         }
+    }
+}
+
+private struct NetworkInterfaceCheckboxRow: View {
+    let info: NetworkInterfaceViewModel
+    let virtualLabel: String
+    let isChecked: Bool
+    let onChange: (Bool) -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: CrossPasteUISize.tiny) {
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { isChecked },
+                    set: { onChange($0) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+
+            Text(info.name)
+                .font(theme.font(size: 14, weight: .regular))
+                .foregroundStyle(theme.onSurface)
+                .lineLimit(1)
+
+            if info.isLikelyVirtual {
+                Text(virtualLabel)
+                    .font(theme.font(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.onSecondaryContainer)
+                    .padding(.horizontal, CrossPasteUISize.tiny)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                            .fill(theme.secondaryContainer)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                            .stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
+                    )
+            }
+
+            Spacer(minLength: CrossPasteUISize.tiny)
+
+            Text("\(info.hostAddress)/\(info.networkPrefixLength)")
+                .font(theme.font(size: 13, weight: .regular).monospacedDigit())
+                .foregroundStyle(theme.onSurfaceVariant)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, CrossPasteUISize.medium)
+        .padding(.vertical, 8)
+        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
+        .background(isHovered ? theme.onSurface.opacity(0.04) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onChange(!isChecked)
+        }
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -1791,7 +1976,9 @@ struct AboutSettingsView: View {
                         icon: .school,
                         iconColor: theme.iconColors.green
                     ) {
-                        openURL("https://crosspaste.com/tutorial/pasteboard")
+                        if let url = CrossPasteWebURLBuilder.tutorialURL(localeCode: localeStore.snapshot.locale) {
+                            openURL(url.absoluteString)
+                        }
                     }
                     SettingRowDivider()
                     SettingNavRow(

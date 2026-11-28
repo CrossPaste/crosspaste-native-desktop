@@ -243,6 +243,7 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     }
     func appInstanceId() -> String { "probe" }
     func appVersion() -> String { "3.0.0" }
+    func isFirstLaunch() -> Bool { false }
     func blockNearbyDevice(appInstanceId: String) throws {}
     func cancelCut(pasteId: Int64) throws {}
     func checkStorageMigrationPath(path: String) throws -> String? { nil }
@@ -383,6 +384,14 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeSettings(listener: SettingsListener) throws -> SettingsSubscriptionHandle {
         throw NSError(domain: "PluginsProbeHost", code: 0)
     }
+    func currentNetworkInterfaces() throws -> NetworkInterfacesSnapshot {
+        NetworkInterfacesSnapshot(revision: 1, interfaces: [])
+    }
+    func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
+    func notifyNetworkChanged() throws {}
+    func notifySystemWake() throws {}
     func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {
         throw NSError(domain: "PluginsProbeHost", code: 0)
     }

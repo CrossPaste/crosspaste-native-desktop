@@ -72,6 +72,7 @@ public sealed class SettingsStore : IDisposable
         ResolvedLargeFileDestinationPath: string.Empty,
         Port: 13129,
         EnableDiscovery: true,
+        UseNetworkInterfaces: Array.Empty<string>(),
         EnableEncryptSync: false,
         EnableClipboardRelay: false,
         EnableAutoPastePull: true,
@@ -505,6 +506,7 @@ public sealed class SettingsStore : IDisposable
             LargeFileDestinationPath = patch.LargeFileDestinationPath ?? _snapshot.LargeFileDestinationPath,
             Port = patch.Port ?? _snapshot.Port,
             EnableDiscovery = patch.EnableDiscovery ?? _snapshot.EnableDiscovery,
+            UseNetworkInterfaces = patch.UseNetworkInterfaces ?? _snapshot.UseNetworkInterfaces,
             EnableEncryptSync = patch.EnableEncryptSync ?? _snapshot.EnableEncryptSync,
             EnableClipboardRelay = patch.EnableClipboardRelay ?? _snapshot.EnableClipboardRelay,
             EnableAutoPastePull = patch.EnableAutoPastePull ?? _snapshot.EnableAutoPastePull,
@@ -573,6 +575,7 @@ public sealed class SettingsStore : IDisposable
             && string.Equals(a.ResolvedLargeFileDestinationPath, b.ResolvedLargeFileDestinationPath, StringComparison.Ordinal)
             && a.Port == b.Port
             && a.EnableDiscovery == b.EnableDiscovery
+            && a.UseNetworkInterfaces.SequenceEqual(b.UseNetworkInterfaces, StringComparer.Ordinal)
             && a.EnableEncryptSync == b.EnableEncryptSync
             && a.EnableClipboardRelay == b.EnableClipboardRelay
             && a.EnableAutoPastePull == b.EnableAutoPastePull

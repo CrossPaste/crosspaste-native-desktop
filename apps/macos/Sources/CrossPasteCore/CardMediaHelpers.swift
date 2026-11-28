@@ -1057,19 +1057,22 @@ public struct CardInteractionOverlay: NSViewRepresentable {
     public let isSelected: Bool
     public let isEditingTitle: Bool
     public let onSelect: () -> Void
+    public let onSelectWithShift: ((Bool) -> Void)?
     public let onDoubleTap: () -> Void
     public let makeDraggingItems: (NSPoint) -> [NSDraggingItem]
 
     public init(
         isSelected: Bool,
         isEditingTitle: Bool,
-        onSelect: @escaping () -> Void,
+        onSelect: @escaping () -> Void = {},
+        onSelectWithShift: ((Bool) -> Void)? = nil,
         onDoubleTap: @escaping () -> Void,
         makeDraggingItems: @escaping (NSPoint) -> [NSDraggingItem]
     ) {
         self.isSelected = isSelected
         self.isEditingTitle = isEditingTitle
         self.onSelect = onSelect
+        self.onSelectWithShift = onSelectWithShift
         self.onDoubleTap = onDoubleTap
         self.makeDraggingItems = makeDraggingItems
     }
@@ -1078,6 +1081,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         let view = CardInteractionNSView()
         view.isEditingTitle = isEditingTitle
         view.onSelect = onSelect
+        view.onSelectWithShift = onSelectWithShift
         view.onDoubleTap = onDoubleTap
         view.makeDraggingItems = makeDraggingItems
         return view
@@ -1089,6 +1093,7 @@ public struct CardInteractionOverlay: NSViewRepresentable {
         }
         nsView.isEditingTitle = isEditingTitle
         nsView.onSelect = onSelect
+        nsView.onSelectWithShift = onSelectWithShift
         nsView.onDoubleTap = onDoubleTap
         nsView.makeDraggingItems = makeDraggingItems
     }
@@ -1103,6 +1108,7 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         }
     }
     public var onSelect: (() -> Void)?
+    public var onSelectWithShift: ((Bool) -> Void)?
     public var onDoubleTap: (() -> Void)?
     public var makeDraggingItems: ((NSPoint) -> [NSDraggingItem])?
 
@@ -1129,10 +1135,16 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         mouseDownPoint = convert(event.locationInWindow, from: nil)
         didStartDrag = false
 
-        // Select immediately on press (0 ms latency, 1:1 with Kotlin SidePasteItemView onPress).
-        onSelect?()
+        // Read Shift directly off the press event (1:1 with Kotlin SidePasteItemView):
+        // selects/toggles immediately on press with 0 ms latency and suppresses double-tap while Shift is held.
+        let isShiftPressed = event.modifierFlags.contains(.shift)
+        if let onSelectWithShift {
+            onSelectWithShift(isShiftPressed)
+        } else {
+            onSelect?()
+        }
 
-        guard !isEditingTitle else {
+        guard !isEditingTitle, !isShiftPressed else {
             resetDoubleClickState()
             return
         }
@@ -1179,6 +1191,7 @@ public final class CardInteractionNSView: NSView, NSDraggingSource {
         let shouldDoubleTap = pendingDoubleTap
             && !wasDragging
             && !isEditingTitle
+            && !event.modifierFlags.contains(.shift)
             && bounds.contains(convert(event.locationInWindow, from: nil))
 
         mouseDownEvent = nil

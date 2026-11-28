@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 use crate::pairing::lock;
 
@@ -13,6 +13,7 @@ pub struct WsSessionManager {
     state: Mutex<State>,
     finished: Notify,
     changes: broadcast::Sender<SessionChange>,
+    probe_tx: watch::Sender<u64>,
     notices: mpsc::Sender<PeerNotice>,
     notice_receiver: Mutex<Option<mpsc::Receiver<PeerNotice>>>,
 }
@@ -38,10 +39,12 @@ pub enum SessionChange {
 impl Default for WsSessionManager {
     fn default() -> Self {
         let (notices, notice_receiver) = mpsc::channel(NOTICE_CAPACITY);
+        let (probe_tx, _) = watch::channel(0u64);
         Self {
             state: Mutex::default(),
             finished: Notify::new(),
             changes: broadcast::channel(128).0,
+            probe_tx,
             notices,
             notice_receiver: Mutex::new(Some(notice_receiver)),
         }
@@ -117,6 +120,16 @@ impl WsSessionManager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<SessionChange> {
         self.changes.subscribe()
+    }
+
+    /// Triggers an immediate keepalive ping on every active WebSocket session (used after
+    /// system wake so half-open sockets fail promptly and reconnect without dropping live ones).
+    pub fn probe_all(&self) {
+        self.probe_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
+
+    pub(super) fn subscribe_probe(&self) -> watch::Receiver<u64> {
+        self.probe_tx.subscribe()
     }
 
     /// The peers' lifecycle notices. Only the first caller (the sync manager) gets them.

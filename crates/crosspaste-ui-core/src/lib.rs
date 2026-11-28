@@ -13,11 +13,13 @@ pub mod cli_tool;
 pub mod devices;
 pub mod editor;
 mod error;
+pub mod guide;
 mod history;
 mod host;
 pub mod i18n;
 mod image_size;
 mod model;
+pub mod network_interfaces;
 pub mod notification_center;
 pub mod notifications;
 pub mod plugins;
@@ -50,6 +52,9 @@ pub use devices::{
 };
 pub use editor::{PasteEditOutcome, PasteEditSession};
 pub use error::UiError;
+pub use guide::{
+    CROSSPASTE_GUIDE, DESKTOP_GUIDE_KEY_PREFIX, DesktopGuidePasteDataService, GUIDE_GITHUB_URL,
+};
 pub use history::{HistoryListener, SubscriptionHandle};
 pub use host::AppHost;
 pub use i18n::{
@@ -62,6 +67,10 @@ pub use model::{
     HistoryQuery, HistorySnapshot, MAX_HISTORY_LIMIT, MAX_PREVIEW_CHARS, MAX_RICH_PREVIEW_BYTES,
     MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteCardViewModel, PasteDetailViewModel,
     PasteKind, PasteTagViewModel, PasteWriteMode, PasteWriteOutcome, SyncStatus,
+};
+pub use network_interfaces::{
+    NetworkInterfaceViewModel, NetworkInterfacesListener, NetworkInterfacesService,
+    NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
 };
 pub use notification_center::{
     NOTIFICATION_CENTER_FILE_NAME, NotificationCenterListener, NotificationCenterService,

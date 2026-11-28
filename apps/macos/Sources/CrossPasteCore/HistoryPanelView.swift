@@ -867,7 +867,10 @@ public struct HistoryPanelView: View {
     public let focusToken: Int
     public let previousAppName: String?
     public let isBubbleOpen: Bool
+    public let showTutorialButton: Bool
     public let onSelectPaste: (Int64, PasteWriteMode) -> Void
+    public let onPasteSelected: (([Int64], PasteWriteMode) -> Void)?
+    public let onOpenTutorial: () -> Void
     public let onClose: () -> Void
     public let onOpenSettings: () -> Void
     public let onOpenTypeMenu: (CGRect) -> Void
@@ -906,7 +909,10 @@ public struct HistoryPanelView: View {
         focusToken: Int,
         previousAppName: String? = nil,
         isBubbleOpen: Bool = false,
+        showTutorialButton: Bool = false,
         onSelectPaste: @escaping (Int64, PasteWriteMode) -> Void,
+        onPasteSelected: (([Int64], PasteWriteMode) -> Void)? = nil,
+        onOpenTutorial: @escaping () -> Void = {},
         onClose: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void = {},
         onOpenTypeMenu: @escaping (CGRect) -> Void = { _ in },
@@ -923,7 +929,10 @@ public struct HistoryPanelView: View {
         self.focusToken = focusToken
         self.previousAppName = previousAppName
         self.isBubbleOpen = isBubbleOpen
+        self.showTutorialButton = showTutorialButton
         self.onSelectPaste = onSelectPaste
+        self.onPasteSelected = onPasteSelected
+        self.onOpenTutorial = onOpenTutorial
         self.onClose = onClose
         self.onOpenSettings = onOpenSettings
         self.onOpenTypeMenu = onOpenTypeMenu
@@ -1080,6 +1089,13 @@ public struct HistoryPanelView: View {
 
             Spacer(minLength: 4)
 
+            if showTutorialButton {
+                TutorialButton(localeStore: localeStore, action: onOpenTutorial)
+                    .padding(.trailing, 18)
+                    .fixedSize()
+                    .layoutPriority(2)
+            }
+
             if let reason = unavailableReason {
                 syncUnavailableIndicator(
                     theme: theme,
@@ -1132,22 +1148,28 @@ public struct HistoryPanelView: View {
     private func quickPasteView(theme: CrossPasteTheme, compact: Bool = false) -> some View {
         HStack(spacing: 8) {
             QuickPasteKeycapButton(label: "↵", isMonospace: true) {
-                if let selected = store.selectedCard {
-                    onSelectPaste(selected.id, .default)
-                }
+                pasteCurrentSelection(mode: .default)
             }
             if !compact {
                 Text("/")
                     .font(theme.font(size: 14, weight: .regular))
                     .foregroundStyle(theme.onSurface)
                 QuickPasteKeycapButton(label: localeStore.t("double_click"), isMonospace: false) {
-                    if let selected = store.selectedCard {
-                        onSelectPaste(selected.id, .default)
-                    }
+                    pasteCurrentSelection(mode: .default)
                 }
             }
         }
         .fixedSize()
+    }
+
+    private func pasteCurrentSelection(mode: PasteWriteMode) {
+        let selectedIds = store.selectedCards.map(\.id)
+        guard !selectedIds.isEmpty else { return }
+        if let onPasteSelected {
+            onPasteSelected(selectedIds, mode)
+        } else if let firstId = selectedIds.first {
+            onSelectPaste(firstId, mode)
+        }
     }
 
     private func centerSearchField(theme: CrossPasteTheme) -> some View {
@@ -1429,7 +1451,7 @@ public struct HistoryPanelView: View {
                                             card: card,
                                             index: index,
                                             metrics: metrics,
-                                            isSelected: card.id == store.selectedPasteId,
+                                            isSelected: store.isCardSelected(card.id),
                                             showTop9: store.showTop9Badges,
                                             relativeTime: store.relativeTimeLabel(for: card.id),
                                             tags: store.tags,
@@ -1439,7 +1461,11 @@ public struct HistoryPanelView: View {
                                             isEditingTitle: store.editingCardTitlePasteId == card.id,
                                             localeStore: localeStore,
                                             onSelect: {
-                                                store.select(pasteId: card.id)
+                                                store.select(pasteId: card.id, isShiftPressed: false)
+                                                store.focusZone(.pasteList)
+                                            },
+                                            onSelectWithShift: { isShiftPressed in
+                                                store.select(pasteId: card.id, isShiftPressed: isShiftPressed)
                                                 store.focusZone(.pasteList)
                                             },
                                             onDoubleTap: {
@@ -1680,8 +1706,7 @@ public struct HistoryPanelView: View {
                 store.moveSelection(delta: 1)
             }
         case let .submit(primaryOnly):
-            guard let selected = store.selectedCard else { return }
-            onSelectPaste(selected.id, primaryOnly ? .primaryOnly : .default)
+            pasteCurrentSelection(mode: primaryOnly ? .primaryOnly : .default)
         case .cancel:
             if store.isTypeMenuOpen {
                 store.closeTypeMenu()

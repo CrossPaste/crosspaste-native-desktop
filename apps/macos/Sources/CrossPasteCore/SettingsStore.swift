@@ -39,6 +39,42 @@ final class SettingsListenerBridge: SettingsListener, @unchecked Sendable {
     }
 }
 
+/// Thread-safe bridge from Rust's background `NetworkInterfacesListener` callback onto `@MainActor`.
+final class NetworkInterfacesListenerBridge: NetworkInterfacesListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isActive = true
+    private let onDeliver: @MainActor (NetworkInterfacesSnapshot) -> Void
+
+    init(onDeliver: @escaping @MainActor (NetworkInterfacesSnapshot) -> Void) {
+        self.onDeliver = onDeliver
+    }
+
+    func invalidate() {
+        lock.lock()
+        isActive = false
+        lock.unlock()
+    }
+
+    func onSnapshot(snapshot: NetworkInterfacesSnapshot) {
+        let active: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            return isActive
+        }()
+        guard active else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let stillActive: Bool = {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.isActive
+            }()
+            guard stillActive else { return }
+            self.onDeliver(snapshot)
+        }
+    }
+}
+
 /// Shared observable settings store backed by Rust's abstracted `ConfigManager` / `ConfigStore`.
 ///
 /// Publishes typed `SettingsSnapshot` updates and applies live macOS appearance (`NSApp.appearance`)
@@ -46,6 +82,8 @@ final class SettingsListenerBridge: SettingsListener, @unchecked Sendable {
 @MainActor
 public final class SettingsStore: ObservableObject {
     @Published public private(set) var snapshot: SettingsSnapshot
+    @Published public private(set) var networkInterfaces: [NetworkInterfaceViewModel] = []
+    @Published public private(set) var isLoadingNetworkInterfaces: Bool = true
     @Published public private(set) var isAttached: Bool = false
     @Published public var lastErrorMessage: String?
 
@@ -59,7 +97,10 @@ public final class SettingsStore: ObservableObject {
     private var host: AppHostProtocol?
     private var subscription: SettingsSubscriptionHandle?
     private var listenerBridge: SettingsListenerBridge?
+    private var networkInterfacesSubscription: NetworkInterfacesSubscriptionHandle?
+    private var networkInterfacesBridge: NetworkInterfacesListenerBridge?
     private var appliedHostRevision: UInt64 = 0
+    private var appliedNetworkInterfacesRevision: UInt64 = 0
 
     public init(
         initialSnapshot: SettingsSnapshot = SettingsStore.defaultSnapshot(),
@@ -94,6 +135,7 @@ public final class SettingsStore: ObservableObject {
             resolvedLargeFileDestinationPath: "",
             port: 13129,
             enableDiscovery: true,
+            useNetworkInterfaces: [],
             enableEncryptSync: false,
             enableClipboardRelay: false,
             enableAutoPastePull: true,
@@ -150,6 +192,18 @@ public final class SettingsStore: ObservableObject {
         } catch {
             // Host may already be shutting down; keep the last known snapshot.
         }
+
+        self.isLoadingNetworkInterfaces = true
+        self.appliedNetworkInterfacesRevision = 0
+        let netBridge = NetworkInterfacesListenerBridge { [weak self] next in
+            self?.applyNetworkInterfacesSnapshot(next)
+        }
+        self.networkInterfacesBridge = netBridge
+        do {
+            self.networkInterfacesSubscription = try host.subscribeNetworkInterfaces(listener: netBridge)
+        } catch {
+            self.isLoadingNetworkInterfaces = false
+        }
     }
 
     public func detach() {
@@ -157,9 +211,14 @@ public final class SettingsStore: ObservableObject {
         listenerBridge = nil
         subscription?.cancel()
         subscription = nil
+        networkInterfacesBridge?.invalidate()
+        networkInterfacesBridge = nil
+        networkInterfacesSubscription?.cancel()
+        networkInterfacesSubscription = nil
         host = nil
         isAttached = false
         appliedHostRevision = 0
+        appliedNetworkInterfacesRevision = 0
     }
 
     /// Applies a partial settings update through Rust's `ConfigStore` abstraction.
@@ -278,6 +337,66 @@ public final class SettingsStore: ObservableObject {
         update(SettingsPatch(sourceExclusionPatterns: updated))
     }
 
+    /// Toggles local network discovery matching Kotlin `NetworkSettingsContentView.kt`:
+    /// - Enabling picks the preferred sorted active interface (or `[]` while offline so the
+    ///   resolver auto-selects once an interface appears) and commits both fields atomically.
+    /// - Disabling clears `useNetworkInterfaces` to `[]` and turns `enableDiscovery` off.
+    @discardableResult
+    public func setDiscoveryEnabled(_ enabled: Bool) -> Bool {
+        if enabled {
+            let preferred = networkInterfaces.first?.name
+            let nextInterfaces = preferred.map { [$0] } ?? []
+            return update(
+                SettingsPatch(
+                    enableDiscovery: true,
+                    useNetworkInterfaces: nextInterfaces
+                )
+            )
+        } else {
+            return update(
+                SettingsPatch(
+                    enableDiscovery: false,
+                    useNetworkInterfaces: []
+                )
+            )
+        }
+    }
+
+    /// Toggles a single network interface checkbox matching Kotlin `NetworkSettingsContentView.kt`:
+    /// adds or removes `interfaceName` and automatically sets `enableDiscovery = !next.isEmpty`.
+    @discardableResult
+    public func toggleNetworkInterface(_ interfaceName: String, isChecked: Bool) -> Bool {
+        var next = snapshot.useNetworkInterfaces
+        if isChecked {
+            if !next.contains(interfaceName) {
+                next.append(interfaceName)
+            }
+        } else {
+            next.removeAll { $0 == interfaceName }
+        }
+        return update(
+            SettingsPatch(
+                enableDiscovery: !next.isEmpty,
+                useNetworkInterfaces: next
+            )
+        )
+    }
+
+    /// Replaces the live network interface list in detached previews and unit tests.
+    public func setNetworkInterfacesForTesting(_ interfaces: [NetworkInterfaceViewModel]) {
+        networkInterfaces = interfaces
+        isLoadingNetworkInterfaces = false
+    }
+
+    private func applyNetworkInterfacesSnapshot(_ next: NetworkInterfacesSnapshot) {
+        if next.revision < appliedNetworkInterfacesRevision {
+            return
+        }
+        appliedNetworkInterfacesRevision = next.revision
+        networkInterfaces = next.interfaces
+        isLoadingNetworkInterfaces = false
+    }
+
     public static func applyAppearance(for themeMode: ThemeMode) {
         if let app = NSApp {
             switch themeMode {
@@ -357,6 +476,16 @@ public final class SettingsStore: ObservableObject {
         }
         if let v = patch.port { next.port = v }
         if let v = patch.enableDiscovery { next.enableDiscovery = v }
+        if let v = patch.useNetworkInterfaces {
+            var deduped: [String] = []
+            for name in v {
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty && !deduped.contains(trimmed) {
+                    deduped.append(trimmed)
+                }
+            }
+            next.useNetworkInterfaces = deduped
+        }
         if let v = patch.enableEncryptSync { next.enableEncryptSync = v }
         if let v = patch.enableClipboardRelay { next.enableClipboardRelay = v }
         if let v = patch.enableAutoPastePull { next.enableAutoPastePull = v }

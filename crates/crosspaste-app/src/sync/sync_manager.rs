@@ -463,6 +463,37 @@ impl SyncManager {
         final_state != crosspaste_storage::sync::sync_state::DISCONNECTED
     }
 
+    /// Resets polling backoff and triggers immediate reconnect for every disconnected paired peer
+    /// when the host OS reports a network path change (e.g. Wi-Fi switch or VPN reconnect).
+    pub fn fast_reconnect_disconnected(&self) {
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        for handler in self.get_sync_handlers().values() {
+            let state = handler.current_sync_runtime_info().connect_state;
+            if state == crosspaste_storage::sync::sync_state::DISCONNECTED {
+                handler.fast_reconnect();
+            }
+        }
+    }
+
+    /// Recovers all paired peers after the host machine wakes from sleep: immediately probes
+    /// existing WebSocket sessions (so half-open connections close promptly and trigger
+    /// `SessionChange::Closed` -> reconnect while live sessions stay intact), resets polling
+    /// backoff, and triggers an immediate resolve pass for non-WebSocket / disconnected peers.
+    pub fn recover_after_wake(&self) {
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        self.sync_resolver.ws_sessions().probe_all();
+        for handler in self.get_sync_handlers().values() {
+            let state = handler.current_sync_runtime_info().connect_state;
+            if state != crosspaste_storage::sync::sync_state::UNVERIFIED {
+                handler.fast_reconnect();
+            }
+        }
+    }
+
     pub fn get_sync_handlers(&self) -> HashMap<String, Arc<SyncHandler>> {
         lock(&self.internal_sync_handlers).clone()
     }
@@ -1279,6 +1310,55 @@ mod tests {
             assert_eq!(notice, Some(PeerNotice::Remove(local.id().into())));
             manager.stop();
             peer_ws.sessions().stop().await;
+            local_ws.sessions().stop().await;
+        }
+
+        #[tokio::test]
+        async fn recover_after_wake_probes_existing_websocket_immediately() {
+            use crate::net::ws::test_support::ExtensionSession;
+            use crate::net::ws::ws_routing;
+            use crate::sync::test_support::serve;
+            use tokio_tungstenite::tungstenite::Message as Wire;
+
+            let local = Device::new("b-local-wake");
+            let peer = Device::new("a-peer-wake");
+            local.pair(&peer);
+            let (manager, local_ws) = local.sync_manager_with_websocket();
+            let local_ws_server = serve(ws_routing(local_ws.clone())).await;
+            local.know(
+                &peer,
+                1,
+                vec![host(LOOPBACK, 1)],
+                sync_state::CONNECTED,
+                Some(LOOPBACK),
+            );
+            // Establish the WebSocket session before starting SyncManager so its initial poll
+            // sees an active WebSocket (simulating a peer already connected before sleep).
+            let mut session =
+                ExtensionSession::connect(local_ws_server.port, &peer, local.id()).await;
+            wait_until(|| local_ws.sessions().is_connected(peer.id())).await;
+            manager.start();
+            wait_until(|| manager.get_sync_handler(peer.id()).is_some()).await;
+            assert_eq!(local.state_of(peer.id()), sync_state::CONNECTED);
+
+            // Wake recovery must immediately probe the existing WebSocket with a Ping frame
+            // rather than waiting 30 s for the idle keepalive interval.
+            manager.recover_after_wake();
+            let frame = tokio::time::timeout(Duration::from_millis(500), session.next_raw())
+                .await
+                .expect("expected immediate wake ping within 500ms")
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(frame, Wire::Ping(_)),
+                "expected Ping frame on wake, got {frame:?}"
+            );
+
+            // Once the unresponsive/broken socket closes, SyncManager resolves and marks DISCONNECTED.
+            drop(session);
+            wait_until(|| local.state_of(peer.id()) == sync_state::DISCONNECTED).await;
+
+            manager.stop();
             local_ws.sessions().stop().await;
         }
     }
