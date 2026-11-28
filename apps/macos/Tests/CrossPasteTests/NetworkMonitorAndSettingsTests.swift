@@ -217,6 +217,135 @@ final class NetworkMonitorAndSettingsTests: XCTestCase {
         XCTAssertEqual(validResult.displayText, "1048576")
         XCTAssertEqual(validResult.lastValidText, "1048576")
         XCTAssertEqual(validResult.committedValue, 1_048_576)
+
+        // Intermediate pure-digit prefix below minimum (e.g. typing "5" -> "512" when min=256)
+        // stays visible without committing until the value reaches the minimum.
+        let prefixResult = CounterControlLogic.handleDraftChange(
+            newText: "5",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256
+        )
+        XCTAssertEqual(prefixResult.displayText, "5")
+        XCTAssertEqual(prefixResult.lastValidText, "2048")
+        XCTAssertNil(prefixResult.committedValue)
+
+        let completedPrefix = CounterControlLogic.handleDraftChange(
+            newText: "512",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256
+        )
+        XCTAssertEqual(completedPrefix.displayText, "512")
+        XCTAssertEqual(completedPrefix.lastValidText, "512")
+        XCTAssertEqual(completedPrefix.committedValue, 512)
+
+        // Pure digits exceeding an explicit maximum (e.g. "99" in 10...50) are rejected cleanly.
+        let overMax = CounterControlLogic.handleDraftChange(
+            newText: "99",
+            lastValidText: "20",
+            currentValue: 20,
+            minimum: 10,
+            maximum: 50
+        )
+        XCTAssertEqual(overMax.displayText, "20")
+        XCTAssertEqual(overMax.lastValidText, "20")
+        XCTAssertNil(overMax.committedValue)
+
+        // Submit-only mode (e.g. Storage threshold & MCP port) validates text without firing live commits mid-typing.
+        let thresholdDraft = CounterControlLogic.handleDraftChange(
+            newText: "512",
+            lastValidText: "2048",
+            currentValue: 2048,
+            minimum: 256,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(thresholdDraft.displayText, "512")
+        XCTAssertEqual(thresholdDraft.lastValidText, "512")
+        XCTAssertNil(thresholdDraft.committedValue)
+
+        let mcpDraft = CounterControlLogic.handleDraftChange(
+            newText: "14000",
+            lastValidText: "13130",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(mcpDraft.displayText, "14000")
+        XCTAssertEqual(mcpDraft.lastValidText, "14000")
+        XCTAssertNil(mcpDraft.committedValue)
+
+        // Stepping in commitOnSubmitOnly mode uses the valid draft (14000 -> 14001), falling back
+        // to the persisted value only when the draft is empty or out of range.
+        let validDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "14000",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(validDraftBase, 14000)
+        XCTAssertEqual(
+            CounterControlLogic.steppedValue(current: validDraftBase, delta: 1, minimum: 1024, maximum: 65535),
+            14001
+        )
+
+        let belowMinDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "999",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(belowMinDraftBase, 13130)
+
+        let maxDraftBase = CounterControlLogic.effectiveStepBase(
+            draftText: "65535",
+            currentValue: 13130,
+            minimum: 1024,
+            maximum: 65535,
+            commitOnSubmitOnly: true
+        )
+        XCTAssertEqual(maxDraftBase, 65535)
+        XCTAssertFalse(
+            CounterControlLogic.canStep(current: maxDraftBase, delta: 1, minimum: 1024, maximum: 65535)
+        )
+    }
+
+    func testMcpPortDraftSyncPreservesEditsAndUpdatesUntouchedFocusedField() {
+        // Unfocused field always refreshes when snapshot port changes.
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "15000",
+                previousPort: 13130,
+                isFocused: false
+            )
+        )
+        // Focused field still showing the previous persisted port (or resolved default from 0)
+        // must refresh so blurring cannot write the stale port back over the new snapshot.
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "13130",
+                previousPort: 13130,
+                isFocused: true
+            )
+        )
+        XCTAssertTrue(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "13130",
+                previousPort: 0,
+                isFocused: true
+            )
+        )
+        // Focused field with an active user edit preserves the user's draft.
+        XCTAssertFalse(
+            McpExtensionView.shouldSyncDraftOnPortChange(
+                draftText: "15000",
+                previousPort: 13130,
+                isFocused: true
+            )
+        )
     }
 
     @MainActor
