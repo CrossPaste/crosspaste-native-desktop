@@ -57,6 +57,7 @@ public sealed class SettingsStore : IDisposable
         EnableAutoStartUp: true,
         EnableDebugMode: false,
         SearchWindowHeight: (uint)SearchWindowMetrics.DefaultHeight,
+        SearchWindowCoverTaskbar: false,
         ShowDockIcon: true,
         ShowPastePanelButton: false,
         PastePanelButtonSize: PastePanelButtonSize.Normal,
@@ -492,6 +493,7 @@ public sealed class SettingsStore : IDisposable
             EnableAutoStartUp = patch.EnableAutoStartUp ?? _snapshot.EnableAutoStartUp,
             EnableDebugMode = patch.EnableDebugMode ?? _snapshot.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? _snapshot.SearchWindowHeight,
+            SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? _snapshot.SearchWindowCoverTaskbar,
             ShowDockIcon = patch.ShowDockIcon ?? _snapshot.ShowDockIcon,
             ShowPastePanelButton = patch.ShowPastePanelButton ?? _snapshot.ShowPastePanelButton,
             PastePanelButtonSize = patch.PastePanelButtonSize ?? _snapshot.PastePanelButtonSize,
@@ -560,6 +562,7 @@ public sealed class SettingsStore : IDisposable
             && a.EnableAutoStartUp == b.EnableAutoStartUp
             && a.EnableDebugMode == b.EnableDebugMode
             && a.SearchWindowHeight == b.SearchWindowHeight
+            && a.SearchWindowCoverTaskbar == b.SearchWindowCoverTaskbar
             && a.ShowDockIcon == b.ShowDockIcon
             && a.ShowPastePanelButton == b.ShowPastePanelButton
             && a.PastePanelButtonSize == b.PastePanelButtonSize

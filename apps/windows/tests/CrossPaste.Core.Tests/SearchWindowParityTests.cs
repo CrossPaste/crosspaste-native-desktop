@@ -185,4 +185,139 @@ public sealed class SearchWindowParityTests
         store.OpenTypeMenu();
         Assert.Equal(imageIndex, store.HighlightedTypeIndex);
     }
+
+    [Fact]
+    public void BottomDockedPixelRect_AvoidsBottomLeftRightAndTopTaskbarsWhenCoverTaskbarIsFalse()
+    {
+        var monitor = new PixelRect(0, 0, 1920, 1080);
+
+        // Bottom taskbar (48px tall): search window docks directly above it at full width.
+        var bottomWork = new PixelRect(0, 0, 1920, 1032);
+        var aboveBottom = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, bottomWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: false);
+        Assert.Equal(new PixelRect(0, 1032 - 332, 1920, 332), aboveBottom);
+
+        // Left taskbar (64px wide): search window shifts right by taskbar width and narrows accordingly.
+        var leftWork = new PixelRect(64, 0, 1856, 1080);
+        var avoidLeft = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, leftWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: false);
+        Assert.Equal(new PixelRect(64, 1080 - 332, 1856, 332), avoidLeft);
+
+        // Right taskbar (64px wide): search window stops before right taskbar.
+        var rightWork = new PixelRect(0, 0, 1856, 1080);
+        var avoidRight = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, rightWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: false);
+        Assert.Equal(new PixelRect(0, 1080 - 332, 1856, 332), avoidRight);
+
+        // Top taskbar (48px tall): bottom-docked full width is unaffected.
+        var topWork = new PixelRect(0, 48, 1920, 1032);
+        var withTopTaskbar = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, topWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: false);
+        Assert.Equal(new PixelRect(0, 1080 - 332, 1920, 332), withTopTaskbar);
+
+        // High DPI (150%) on secondary monitor with negative X and bottom taskbar.
+        var secondaryMonitor = new PixelRect(-2560, 0, 2560, 1440);
+        var secondaryWork = new PixelRect(-2560, 0, 2560, 1368);
+        var scaled = SearchWindowMetrics.BottomDockedPixelRect(
+            secondaryMonitor, secondaryWork, dpiScale: 1.5, searchWindowHeight: 332, coverTaskbar: false);
+        Assert.Equal(new PixelRect(-2560, 1368 - 498, 2560, 498), scaled);
+    }
+
+    [Fact]
+    public void BottomDockedPixelRect_CoversTaskbarWhenCoverTaskbarIsTrue()
+    {
+        var monitor = new PixelRect(0, 0, 1920, 1080);
+        var bottomWork = new PixelRect(0, 0, 1920, 1032);
+        var leftWork = new PixelRect(64, 0, 1856, 1080);
+
+        var coverBottom = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, bottomWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: true);
+        Assert.Equal(new PixelRect(0, 1080 - 332, 1920, 332), coverBottom);
+
+        var coverLeft = SearchWindowMetrics.BottomDockedPixelRect(
+            monitor, leftWork, dpiScale: 1.0, searchWindowHeight: 332, coverTaskbar: true);
+        Assert.Equal(new PixelRect(0, 1080 - 332, 1920, 332), coverLeft);
+    }
+
+    [Fact]
+    public void HorizontalScrollbarMetrics_ComputesThumbWidthOffsetAndReverseMapping()
+    {
+        // Non-scrollable when content fits inside viewport.
+        var fits = HorizontalScrollbarMetrics.Calculate(
+            contentOffsetX: 0, viewportWidth: 1000, contentWidth: 1000, trackWidth: 992);
+        Assert.False(fits.IsScrollable);
+        Assert.Equal(0.0, fits.ThumbWidth);
+
+        // Scrollable: viewport 1000, content 4000 -> proportional thumb = 25% of track (250).
+        var mid = HorizontalScrollbarMetrics.Calculate(
+            contentOffsetX: 1500, viewportWidth: 1000, contentWidth: 4000, trackWidth: 1000);
+        Assert.True(mid.IsScrollable);
+        Assert.Equal(3000.0, mid.MaxScrollOffset, precision: 3);
+        Assert.Equal(250.0, mid.ThumbWidth, precision: 3);
+        Assert.Equal(375.0, mid.ThumbOffsetX, precision: 3);
+
+        // Very long strip enforces MinThumbWidth (16).
+        var huge = HorizontalScrollbarMetrics.Calculate(
+            contentOffsetX: 0, viewportWidth: 500, contentWidth: 100_000, trackWidth: 1000);
+        Assert.True(huge.IsScrollable);
+        Assert.Equal(HorizontalScrollbarMetrics.MinThumbWidth, huge.ThumbWidth, precision: 3);
+
+        // Reverse drag mapping clamps cleanly to [0, maxScrollOffset].
+        Assert.Equal(0.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(-20, 250, 1000, 3000), precision: 3);
+        Assert.Equal(1500.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(375, 250, 1000, 3000), precision: 3);
+        Assert.Equal(3000.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(900, 250, 1000, 3000), precision: 3);
+
+        // Visibility respects Windows AutoHideScrollBars accessibility setting.
+        Assert.False(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: false, autoHideScrollBars: false, isTemporarilyVisible: true, isHovered: true, isDragging: true));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: false, isTemporarilyVisible: false, isHovered: false, isDragging: false));
+        Assert.False(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: false, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: true, isHovered: false, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: true, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: false, isDragging: true));
+    }
+
+    [Fact]
+    public void ShouldDismissSearchWindowOnDeactivate_DismissesForExternalAppsDesktopAndManagementWindow()
+    {
+        const nint searchHwnd = 0x1000;
+        const nint mgmtHwnd = 0x2000;
+        const nint popupHwnd = 0x3000;
+        const nint externalHwnd = 0x9000;
+
+        // Clicking desktop (0) or external app dismisses the visible search window.
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: 0, isTargetOwnedByCurrentProcess: false));
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+
+        // Clicking the Management Window also dismisses the Search Window.
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: mgmtHwnd, isTargetOwnedByCurrentProcess: true));
+
+        // In-process popups/flyouts, same window, open Bubble Editor, open detail dialog, or height preview do NOT dismiss.
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: popupHwnd, isTargetOwnedByCurrentProcess: true));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: searchHwnd, isTargetOwnedByCurrentProcess: true));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: true, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: true,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: false, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+    }
 }

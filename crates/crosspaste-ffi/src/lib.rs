@@ -658,6 +658,7 @@ pub struct SettingsSnapshot {
     pub enable_auto_start_up: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
+    pub search_window_cover_taskbar: bool,
     pub show_dock_icon: bool,
     pub show_paste_panel_button: bool,
     pub paste_panel_button_size: PastePanelButtonSize,
@@ -721,6 +722,7 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             enable_auto_start_up: s.enable_auto_start_up,
             enable_debug_mode: s.enable_debug_mode,
             search_window_height: s.search_window_height,
+            search_window_cover_taskbar: s.search_window_cover_taskbar,
             show_dock_icon: s.show_dock_icon,
             show_paste_panel_button: s.show_paste_panel_button,
             paste_panel_button_size: s.paste_panel_button_size.into(),
@@ -787,6 +789,8 @@ pub struct SettingsPatch {
     pub enable_debug_mode: Option<bool>,
     #[uniffi(default = None)]
     pub search_window_height: Option<u32>,
+    #[uniffi(default = None)]
+    pub search_window_cover_taskbar: Option<bool>,
     #[uniffi(default = None)]
     pub show_dock_icon: Option<bool>,
     #[uniffi(default = None)]
@@ -887,6 +891,7 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             enable_auto_start_up: p.enable_auto_start_up,
             enable_debug_mode: p.enable_debug_mode,
             search_window_height: p.search_window_height,
+            search_window_cover_taskbar: p.search_window_cover_taskbar,
             show_dock_icon: p.show_dock_icon,
             show_paste_panel_button: p.show_paste_panel_button,
             paste_panel_button_size: p.paste_panel_button_size.map(Into::into),

@@ -98,17 +98,76 @@ public readonly record struct SearchWindowMetrics
     public static PixelRect BottomDockedPixelRect(
         PixelRect monitorBounds,
         double dpiScale,
-        double searchWindowHeight = DefaultHeight)
+        double searchWindowHeight = DefaultHeight) =>
+        BottomDockedPixelRect(
+            monitorBounds,
+            monitorBounds,
+            dpiScale,
+            searchWindowHeight,
+            coverTaskbar: true);
+
+    /// <summary>
+    /// Computes the bottom-docked window rectangle in physical screen pixels on the active
+    /// monitor. When <paramref name="coverTaskbar"/> is <c>true</c>, the window spans the full
+    /// <paramref name="monitorBounds"/> width and docks to the monitor's bottom edge; when
+    /// <c>false</c>, it docks inside <paramref name="workArea"/> so bottom taskbars remain below
+    /// the window, left/right taskbars are cleared horizontally, and top taskbars stay unaffected.
+    /// </summary>
+    public static PixelRect BottomDockedPixelRect(
+        PixelRect monitorBounds,
+        PixelRect workArea,
+        double dpiScale,
+        double searchWindowHeight = DefaultHeight,
+        bool coverTaskbar = false)
     {
+        var targetBounds = !coverTaskbar && workArea.Width > 0 && workArea.Height > 0
+            ? workArea
+            : monitorBounds;
         var safeScale = dpiScale > 0 ? dpiScale : 1.0;
         var metrics = new SearchWindowMetrics(searchWindowHeight);
         var pixelHeight = Math.Max(1, (int)Math.Round(metrics.WindowHeight * safeScale));
-        var clampedHeight = Math.Min(pixelHeight, Math.Max(1, monitorBounds.Height));
+        var clampedHeight = Math.Min(pixelHeight, Math.Max(1, targetBounds.Height));
         return new PixelRect(
-            X: monitorBounds.X,
-            Y: monitorBounds.Y + monitorBounds.Height - clampedHeight,
-            Width: Math.Max(1, monitorBounds.Width),
+            X: targetBounds.X,
+            Y: targetBounds.Y + targetBounds.Height - clampedHeight,
+            Width: Math.Max(1, targetBounds.Width),
             Height: clampedHeight);
+    }
+
+    /// <summary>
+    /// Determines whether the Windows Search Window should auto-hide on <c>WM_ACTIVATE (WA_INACTIVE)</c>.
+    /// Keeps the window open while modal children (Bubble Editor, Paste Detail dialog) or in-process
+    /// popups/flyouts (excluding the Management Window) hold activation, and dismisses when focus
+    /// moves to the desktop, taskbar, Management Window, or any external application.
+    /// </summary>
+    public static bool ShouldDismissSearchWindowOnDeactivate(
+        bool isPanelVisible,
+        bool isQuitting,
+        bool isBubbleVisible,
+        bool isDetailDialogOpen,
+        nint searchHwnd,
+        nint managementHwnd,
+        nint effectiveTargetHwnd,
+        bool isTargetOwnedByCurrentProcess)
+    {
+        if (isQuitting || !isPanelVisible || isBubbleVisible || isDetailDialogOpen)
+        {
+            return false;
+        }
+
+        if (effectiveTargetHwnd != 0 && effectiveTargetHwnd == searchHwnd)
+        {
+            return false;
+        }
+
+        if (effectiveTargetHwnd != 0
+            && effectiveTargetHwnd != managementHwnd
+            && isTargetOwnedByCurrentProcess)
+        {
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>

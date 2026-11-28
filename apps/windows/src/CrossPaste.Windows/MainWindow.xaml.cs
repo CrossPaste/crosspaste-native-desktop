@@ -66,7 +66,11 @@ public sealed partial class MainWindow : Window
     private long _panelSessionId;
     private bool _isPanelVisible;
     private bool _isShowingHeightPreview;
+    private bool _isDetailDialogOpen;
     private double? _previewWindowHeight;
+    private long _lastTaskbarDeactivateHideTickMs;
+    private bool _trayDownDismissedPanel;
+    private const long TrayDeactivateSuppressWindowMs = 350;
     private bool _platformHooksInstalled;
     private bool _trayIconAdded;
     private bool _isQuitting;
@@ -82,6 +86,7 @@ public sealed partial class MainWindow : Window
     private readonly List<TypeFilterRowVisual> _typeFilterRows = new();
     private bool _isSearchBoxFocused;
     private string? _lastTagBarSignature;
+    private Action? _commitActiveInlineTagEdit;
 
     private sealed record TypeFilterRowVisual(
         Border HighlightRing,
@@ -203,6 +208,7 @@ public sealed partial class MainWindow : Window
             UIElement.PointerWheelChangedEvent,
             new PointerEventHandler(CardStripScrollViewer_PointerWheelChanged),
             handledEventsToo: true);
+        CardStripScrollbar.Attach(CardStripScrollViewer, CardStripPanel);
 
         ConfigureSearchWindow();
         ApplyThemeAndLocaleVisuals();
@@ -228,6 +234,8 @@ public sealed partial class MainWindow : Window
         Interlocked.Increment(ref _panelSessionId);
         _isShowingHeightPreview = false;
         _previewWindowHeight = null;
+        _trayDownDismissedPanel = false;
+        _lastTaskbarDeactivateHideTickMs = 0;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
         if (currentForeground != 0
@@ -276,10 +284,15 @@ public sealed partial class MainWindow : Window
         _lastScrolledGeneration = 0;
         UpdateTargetAppBanner();
         CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
+        CardStripScrollbar.ResetVisibility();
 
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
         Activate();
         Win32Interop.SetForegroundWindow(_hwnd);
+        if (EffectiveSearchWindowCoverTaskbar)
+        {
+            Win32Interop.PromoteTopMost(_hwnd);
+        }
         _isPanelVisible = true;
         FocusSearchInput();
     }
@@ -296,6 +309,7 @@ public sealed partial class MainWindow : Window
             Interlocked.Increment(ref _panelSessionId);
         }
 
+        FlushPendingInlineEdits();
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
@@ -307,6 +321,19 @@ public sealed partial class MainWindow : Window
         {
             RestoreForegroundWindow(_previousForegroundHwnd);
         }
+    }
+
+    private void FlushPendingInlineEdits()
+    {
+        if (_historyStore.EditingCardTitlePasteId is long editingPasteId
+            && _cardControlsById.TryGetValue(editingPasteId, out var editingCard))
+        {
+            editingCard.CommitInlineTitleEditIfActive();
+        }
+
+        var commitTagEdit = _commitActiveInlineTagEdit;
+        _commitActiveInlineTagEdit = null;
+        commitTagEdit?.Invoke();
     }
 
     public void TogglePanel()
@@ -339,6 +366,7 @@ public sealed partial class MainWindow : Window
         _managementWindow = null;
 
         _searchToastOverlay.Detach();
+        CardStripScrollbar.Detach();
         _historyStore.StateChanged -= OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged -= OnRelativeTimesChanged;
         _historyStore.SettingsChanged -= OnSettingsChanged;
@@ -408,22 +436,35 @@ public sealed partial class MainWindow : Window
             ? _settingsStore.Snapshot.SearchWindowHeight
             : _historyStore.SearchWindowHeight);
 
+    private bool EffectiveSearchWindowCoverTaskbar =>
+        _settingsStore.IsAttached
+            ? _settingsStore.Snapshot.SearchWindowCoverTaskbar
+            : _historyStore.SearchWindowCoverTaskbar;
+
     private ThemeMode EffectiveThemeMode =>
         _settingsStore.IsAttached
             ? _settingsStore.Snapshot.ThemeMode
             : _historyStore.ThemeMode;
 
-    private void PositionBottomDockedOnActiveMonitor()
+    private void PositionBottomDockedOnActiveMonitor(bool useWindowMonitor = false)
     {
-        var (monitorBounds, dpiScale) = Win32Interop.GetActiveDisplayMetrics(_hwnd);
+        var (monitorBounds, workArea, dpiScale) = useWindowMonitor
+            ? Win32Interop.GetMonitorMetricsForWindow(_hwnd)
+            : Win32Interop.GetActiveMonitorMetrics(_hwnd);
         var rect = SearchWindowMetrics.BottomDockedPixelRect(
             monitorBounds,
+            workArea,
             dpiScale,
-            EffectiveSearchWindowHeight);
+            EffectiveSearchWindowHeight,
+            coverTaskbar: EffectiveSearchWindowCoverTaskbar);
 
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
         appWindow.MoveAndResize(new RectInt32(rect.X, rect.Y, rect.Width, rect.Height));
+        if ((_isPanelVisible || _isShowingHeightPreview) && EffectiveSearchWindowCoverTaskbar)
+        {
+            Win32Interop.PromoteTopMost(_hwnd);
+        }
     }
 
     private ThemePalette ResolveCurrentPalette()
@@ -497,6 +538,7 @@ public sealed partial class MainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(PasteToLabel, fontUri);
         ThemeBrushHelper.ApplyFontFamily(EmptyStateText, fontUri);
         _searchToastOverlay.UpdateAppearance(_palette, fontUri);
+        CardStripScrollbar.UpdateTheme(_palette);
         _pastePanelController.ApplyAppearance(_palette, fontUri);
         _bubbleWindow?.ApplyAppearance(_palette, fontUri);
         if (_bubbleWindow is { IsWindowVisible: true })
@@ -581,18 +623,47 @@ public sealed partial class MainWindow : Window
 
         if (msg == Win32Interop.WmDisplayChange)
         {
-            _dispatcher.TryEnqueue(_pastePanelController.HandleDisplayChange);
+            _dispatcher.TryEnqueue(() =>
+            {
+                _pastePanelController.HandleDisplayChange();
+                if (_isPanelVisible || _isShowingHeightPreview)
+                {
+                    PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
+                }
+            });
             return false;
         }
 
         if (msg == Win32Interop.WmSettingChange)
         {
+            if (wParam == Win32Interop.SpiSetWorkArea)
+            {
+                _dispatcher.TryEnqueue(() =>
+                {
+                    if (_isPanelVisible || _isShowingHeightPreview)
+                    {
+                        PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
+                    }
+                });
+            }
             var area = lParam != 0
                 ? System.Runtime.InteropServices.Marshal.PtrToStringUni(lParam)
                 : null;
             if (area is null || string.Equals(area, "ImmersiveColorSet", StringComparison.OrdinalIgnoreCase))
             {
                 _dispatcher.TryEnqueue(_systemThemeMonitor.Refresh);
+            }
+            return false;
+        }
+
+        if (msg == Win32Interop.WmActivate)
+        {
+            var activationState = (ushort)(wParam.ToUInt64() & 0xFFFF);
+            if (activationState == Win32Interop.WaInactive)
+            {
+                var sessionId = Volatile.Read(ref _panelSessionId);
+                var nextHwnd = lParam;
+                _dispatcher.TryEnqueue(() => HandleSearchWindowDeactivated(sessionId, nextHwnd));
             }
             return false;
         }
@@ -605,9 +676,14 @@ public sealed partial class MainWindow : Window
         if (msg == Win32Interop.WmTrayIcon)
         {
             var trayEvent = (uint)(lParam.ToInt64() & 0xFFFF);
+            if (trayEvent == Win32Interop.WmLButtonDown)
+            {
+                _dispatcher.TryEnqueue(HandleTrayIconLeftButtonDown);
+                return true;
+            }
             if (trayEvent == Win32Interop.WmLButtonUp)
             {
-                _dispatcher.TryEnqueue(TogglePanel);
+                _dispatcher.TryEnqueue(HandleTrayIconLeftButtonUp);
                 return true;
             }
             if (trayEvent is Win32Interop.WmRButtonUp or Win32Interop.WmContextMenu)
@@ -618,6 +694,78 @@ public sealed partial class MainWindow : Window
         }
 
         return false;
+    }
+
+    private void HandleSearchWindowDeactivated(long sessionId, nint nextActiveHwnd)
+    {
+        if (Volatile.Read(ref _panelSessionId) != sessionId)
+        {
+            return;
+        }
+
+        var foreground = Win32Interop.GetForegroundWindow();
+        var effectiveTarget = foreground != 0 ? foreground : nextActiveHwnd;
+        var managementHwnd = _managementWindow?.Hwnd ?? 0;
+        var shouldDismiss = SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: _isPanelVisible,
+            isQuitting: _isQuitting,
+            isBubbleVisible: _bubbleWindow is { IsWindowVisible: true },
+            isDetailDialogOpen: _isDetailDialogOpen,
+            searchHwnd: _hwnd,
+            managementHwnd: managementHwnd,
+            effectiveTargetHwnd: effectiveTarget,
+            isTargetOwnedByCurrentProcess: Win32Interop.IsWindowOwnedByCurrentProcess(effectiveTarget));
+
+        if (!shouldDismiss)
+        {
+            return;
+        }
+
+        if (Win32Interop.IsTaskbarOrTrayWindow(effectiveTarget))
+        {
+            _lastTaskbarDeactivateHideTickMs = Environment.TickCount64;
+        }
+
+        HidePanel(restorePreviousFocus: false);
+    }
+
+    private void HandleTrayIconLeftButtonDown()
+    {
+        if (_isPanelVisible)
+        {
+            _trayDownDismissedPanel = true;
+            _lastTaskbarDeactivateHideTickMs = 0;
+            HidePanel(restorePreviousFocus: true);
+            return;
+        }
+
+        var recentlyDismissedByTaskbar = _lastTaskbarDeactivateHideTickMs != 0
+            && (Environment.TickCount64 - _lastTaskbarDeactivateHideTickMs) <= TrayDeactivateSuppressWindowMs;
+        _trayDownDismissedPanel = recentlyDismissedByTaskbar;
+        if (recentlyDismissedByTaskbar)
+        {
+            _lastTaskbarDeactivateHideTickMs = 0;
+        }
+    }
+
+    private void HandleTrayIconLeftButtonUp()
+    {
+        if (_trayDownDismissedPanel)
+        {
+            _trayDownDismissedPanel = false;
+            return;
+        }
+
+        if (!_isPanelVisible
+            && _lastTaskbarDeactivateHideTickMs != 0
+            && (Environment.TickCount64 - _lastTaskbarDeactivateHideTickMs) <= TrayDeactivateSuppressWindowMs)
+        {
+            _lastTaskbarDeactivateHideTickMs = 0;
+            return;
+        }
+
+        _lastTaskbarDeactivateHideTickMs = 0;
+        TogglePanel();
     }
 
     private void RestoreTrayIconAfterTaskbarCreated()
@@ -814,14 +962,14 @@ public sealed partial class MainWindow : Window
 
     private void OnSettingsChanged()
     {
-        PositionBottomDockedOnActiveMonitor();
+        PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
         SyncPastePanelSettings();
     }
 
     private void OnSharedSettingsChanged(SettingsSnapshot _)
     {
-        PositionBottomDockedOnActiveMonitor();
+        PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
         SyncPastePanelSettings();
     }
@@ -883,6 +1031,10 @@ public sealed partial class MainWindow : Window
 
         var isEmpty = _historyStore.Items.Count == 0;
         EmptyStatePanel.Visibility = isEmpty ? Visibility.Visible : Visibility.Collapsed;
+        if (isEmpty)
+        {
+            CardStripScrollbar.ResetVisibility();
+        }
         if (isEmpty && _lifecycle.ActiveHost is not null)
         {
             EmptyStateText.Text = string.IsNullOrWhiteSpace(_historyStore.SearchText)
@@ -1015,6 +1167,8 @@ public sealed partial class MainWindow : Window
         {
             SyncBubbleAnchor();
         }
+
+        CardStripScrollbar.SyncFromScrollViewer(revealIfOffsetChanged: false);
     }
 
     private void EnsureSelectedCardVisible(SearchWindowMetrics metrics)
@@ -1077,6 +1231,7 @@ public sealed partial class MainWindow : Window
         }
         _lastTagBarSignature = nextSig;
 
+        _commitActiveInlineTagEdit = null;
         TagBarPanel.Children.Clear();
 
         for (var i = 0; i < tags.Count; i++)
@@ -1243,6 +1398,7 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(1.5),
         };
 
+        Action? commitAction = null;
         void Finish(bool save)
         {
             if (committed)
@@ -1250,6 +1406,10 @@ public sealed partial class MainWindow : Window
                 return;
             }
             committed = true;
+            if (ReferenceEquals(_commitActiveInlineTagEdit, commitAction))
+            {
+                _commitActiveInlineTagEdit = null;
+            }
             if (save)
             {
                 onCommit(box.Text);
@@ -1259,6 +1419,8 @@ public sealed partial class MainWindow : Window
                 onCancel();
             }
         }
+        commitAction = () => Finish(save: true);
+        _commitActiveInlineTagEdit = commitAction;
 
         box.KeyDown += (_, e) =>
         {
@@ -1675,13 +1837,14 @@ public sealed partial class MainWindow : Window
                 0.0,
                 CardStripScrollViewer.ScrollableWidth);
             CardStripScrollViewer.ChangeView(targetOffset, null, null, disableAnimation: false);
+            CardStripScrollbar.NotifyUserScrolled();
             e.Handled = true;
         }
     }
 
     private void CardStripScrollViewer_ViewChanged(object sender, ScrollViewerViewChangedEventArgs e)
     {
-        var metrics = new SearchWindowMetrics(_historyStore.SearchWindowHeight);
+        var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var stride = metrics.CardSize + SearchWindowMetrics.Padding;
         var viewportWidth = Math.Max(1.0, CardStripScrollViewer.ViewportWidth);
         var visibleCount = Math.Max(1, (int)Math.Floor(viewportWidth / stride));
@@ -2473,18 +2636,37 @@ public sealed partial class MainWindow : Window
 
     private async Task HandleOpenDetailAsync(long pasteId)
     {
-        var detail = await _historyStore.GetPasteDetailAsync(pasteId);
-        if (detail is null || RootGrid.XamlRoot is null)
+        if (!_isPanelVisible || _isQuitting || _isDetailDialogOpen)
         {
             return;
         }
 
-        await PasteDetailDialog.ShowAsync(
-            RootGrid.XamlRoot,
-            detail,
-            _localeStore,
-            id => _ = HandleCopyPasteAsync(id),
-            requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
+        var sessionId = Volatile.Read(ref _panelSessionId);
+        var detail = await _historyStore.GetPasteDetailAsync(pasteId);
+        if (detail is null
+            || RootGrid.XamlRoot is null
+            || !_isPanelVisible
+            || _isQuitting
+            || _isDetailDialogOpen
+            || Volatile.Read(ref _panelSessionId) != sessionId)
+        {
+            return;
+        }
+
+        _isDetailDialogOpen = true;
+        try
+        {
+            await PasteDetailDialog.ShowAsync(
+                RootGrid.XamlRoot,
+                detail,
+                _localeStore,
+                id => _ = HandleCopyPasteAsync(id),
+                requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
+        }
+        finally
+        {
+            _isDetailDialogOpen = false;
+        }
     }
 
     private async Task HandleSyncToDeviceAsync(long pasteId, string targetDeviceId)
@@ -2647,10 +2829,14 @@ public sealed partial class MainWindow : Window
             PositionBottomDockedOnActiveMonitor();
             ApplyThemeAndLocaleVisuals();
             Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShowNoActivate);
+            if (EffectiveSearchWindowCoverTaskbar)
+            {
+                Win32Interop.PromoteTopMost(_hwnd);
+            }
         }
         else
         {
-            PositionBottomDockedOnActiveMonitor();
+            PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
             RebuildCardStrip(forceRebind: true);
         }
     }
@@ -2668,7 +2854,7 @@ public sealed partial class MainWindow : Window
         }
         else if (_isPanelVisible)
         {
-            PositionBottomDockedOnActiveMonitor();
+            PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
             RebuildCardStrip(forceRebind: true);
         }
     }
