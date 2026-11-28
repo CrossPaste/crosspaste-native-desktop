@@ -506,6 +506,27 @@ internal static unsafe partial class Win32Interop
             SwpNoMove | SwpNoSize | SwpNoActivate);
     }
 
+    public static bool IsTaskbarOrTrayWindow(nint hWnd)
+    {
+        if (hWnd == 0)
+        {
+            return false;
+        }
+
+        var classBuf = stackalloc char[128];
+        var classLen = GetClassName(hWnd, classBuf, 128);
+        if (classLen <= 0)
+        {
+            return false;
+        }
+
+        var className = new string(classBuf, 0, classLen).Trim();
+        return string.Equals(className, "Shell_TrayWnd", StringComparison.Ordinal)
+            || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.Ordinal)
+            || string.Equals(className, "NotifyIconOverflowWindow", StringComparison.Ordinal)
+            || string.Equals(className, "TopLevelWindowForOverflowXamlIsland", StringComparison.Ordinal);
+    }
+
     public static void ApplyWindowsBlurBackdrop(nint hWnd, bool isDark)
     {
         var darkValue = isDark ? 1 : 0;

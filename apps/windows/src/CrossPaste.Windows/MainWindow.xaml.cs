@@ -66,7 +66,11 @@ public sealed partial class MainWindow : Window
     private long _panelSessionId;
     private bool _isPanelVisible;
     private bool _isShowingHeightPreview;
+    private bool _isDetailDialogOpen;
     private double? _previewWindowHeight;
+    private long _lastTaskbarDeactivateHideTickMs;
+    private bool _trayDownDismissedPanel;
+    private const long TrayDeactivateSuppressWindowMs = 350;
     private bool _platformHooksInstalled;
     private bool _trayIconAdded;
     private bool _isQuitting;
@@ -229,6 +233,8 @@ public sealed partial class MainWindow : Window
         Interlocked.Increment(ref _panelSessionId);
         _isShowingHeightPreview = false;
         _previewWindowHeight = null;
+        _trayDownDismissedPanel = false;
+        _lastTaskbarDeactivateHideTickMs = 0;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
         if (currentForeground != 0
@@ -635,6 +641,18 @@ public sealed partial class MainWindow : Window
             return false;
         }
 
+        if (msg == Win32Interop.WmActivate)
+        {
+            var activationState = (ushort)(wParam.ToUInt64() & 0xFFFF);
+            if (activationState == Win32Interop.WaInactive)
+            {
+                var sessionId = Volatile.Read(ref _panelSessionId);
+                var nextHwnd = lParam;
+                _dispatcher.TryEnqueue(() => HandleSearchWindowDeactivated(sessionId, nextHwnd));
+            }
+            return false;
+        }
+
         if (msg == Win32Interop.WmHotkey && _hotKeyManager.HandleHotKeyMessage((int)wParam))
         {
             return true;
@@ -643,9 +661,14 @@ public sealed partial class MainWindow : Window
         if (msg == Win32Interop.WmTrayIcon)
         {
             var trayEvent = (uint)(lParam.ToInt64() & 0xFFFF);
+            if (trayEvent == Win32Interop.WmLButtonDown)
+            {
+                _dispatcher.TryEnqueue(HandleTrayIconLeftButtonDown);
+                return true;
+            }
             if (trayEvent == Win32Interop.WmLButtonUp)
             {
-                _dispatcher.TryEnqueue(TogglePanel);
+                _dispatcher.TryEnqueue(HandleTrayIconLeftButtonUp);
                 return true;
             }
             if (trayEvent is Win32Interop.WmRButtonUp or Win32Interop.WmContextMenu)
@@ -656,6 +679,78 @@ public sealed partial class MainWindow : Window
         }
 
         return false;
+    }
+
+    private void HandleSearchWindowDeactivated(long sessionId, nint nextActiveHwnd)
+    {
+        if (Volatile.Read(ref _panelSessionId) != sessionId)
+        {
+            return;
+        }
+
+        var foreground = Win32Interop.GetForegroundWindow();
+        var effectiveTarget = foreground != 0 ? foreground : nextActiveHwnd;
+        var managementHwnd = _managementWindow?.Hwnd ?? 0;
+        var shouldDismiss = SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: _isPanelVisible,
+            isQuitting: _isQuitting,
+            isBubbleVisible: _bubbleWindow is { IsWindowVisible: true },
+            isDetailDialogOpen: _isDetailDialogOpen,
+            searchHwnd: _hwnd,
+            managementHwnd: managementHwnd,
+            effectiveTargetHwnd: effectiveTarget,
+            isTargetOwnedByCurrentProcess: Win32Interop.IsWindowOwnedByCurrentProcess(effectiveTarget));
+
+        if (!shouldDismiss)
+        {
+            return;
+        }
+
+        if (Win32Interop.IsTaskbarOrTrayWindow(effectiveTarget))
+        {
+            _lastTaskbarDeactivateHideTickMs = Environment.TickCount64;
+        }
+
+        HidePanel(restorePreviousFocus: false);
+    }
+
+    private void HandleTrayIconLeftButtonDown()
+    {
+        if (_isPanelVisible)
+        {
+            _trayDownDismissedPanel = true;
+            _lastTaskbarDeactivateHideTickMs = 0;
+            HidePanel(restorePreviousFocus: true);
+            return;
+        }
+
+        var recentlyDismissedByTaskbar = _lastTaskbarDeactivateHideTickMs != 0
+            && (Environment.TickCount64 - _lastTaskbarDeactivateHideTickMs) <= TrayDeactivateSuppressWindowMs;
+        _trayDownDismissedPanel = recentlyDismissedByTaskbar;
+        if (recentlyDismissedByTaskbar)
+        {
+            _lastTaskbarDeactivateHideTickMs = 0;
+        }
+    }
+
+    private void HandleTrayIconLeftButtonUp()
+    {
+        if (_trayDownDismissedPanel)
+        {
+            _trayDownDismissedPanel = false;
+            return;
+        }
+
+        if (!_isPanelVisible
+            && _lastTaskbarDeactivateHideTickMs != 0
+            && (Environment.TickCount64 - _lastTaskbarDeactivateHideTickMs) <= TrayDeactivateSuppressWindowMs)
+        {
+            _lastTaskbarDeactivateHideTickMs = 0;
+            return;
+        }
+
+        _lastTaskbarDeactivateHideTickMs = 0;
+        TogglePanel();
     }
 
     private void RestoreTrayIconAfterTaskbarCreated()
@@ -2524,12 +2619,20 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        await PasteDetailDialog.ShowAsync(
-            RootGrid.XamlRoot,
-            detail,
-            _localeStore,
-            id => _ = HandleCopyPasteAsync(id),
-            requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
+        _isDetailDialogOpen = true;
+        try
+        {
+            await PasteDetailDialog.ShowAsync(
+                RootGrid.XamlRoot,
+                detail,
+                _localeStore,
+                id => _ = HandleCopyPasteAsync(id),
+                requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
+        }
+        finally
+        {
+            _isDetailDialogOpen = false;
+        }
     }
 
     private async Task HandleSyncToDeviceAsync(long pasteId, string targetDeviceId)

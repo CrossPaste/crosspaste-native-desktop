@@ -281,4 +281,43 @@ public sealed class SearchWindowParityTests
         Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
             isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: false, isDragging: true));
     }
+
+    [Fact]
+    public void ShouldDismissSearchWindowOnDeactivate_DismissesForExternalAppsDesktopAndManagementWindow()
+    {
+        const nint searchHwnd = 0x1000;
+        const nint mgmtHwnd = 0x2000;
+        const nint popupHwnd = 0x3000;
+        const nint externalHwnd = 0x9000;
+
+        // Clicking desktop (0) or external app dismisses the visible search window.
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: 0, isTargetOwnedByCurrentProcess: false));
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+
+        // Clicking the Management Window also dismisses the Search Window.
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: mgmtHwnd, isTargetOwnedByCurrentProcess: true));
+
+        // In-process popups/flyouts, same window, open Bubble Editor, open detail dialog, or height preview do NOT dismiss.
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: popupHwnd, isTargetOwnedByCurrentProcess: true));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: searchHwnd, isTargetOwnedByCurrentProcess: true));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: true, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: true,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: false, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
+            searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
+    }
 }

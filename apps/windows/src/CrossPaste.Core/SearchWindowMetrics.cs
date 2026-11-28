@@ -135,6 +135,42 @@ public readonly record struct SearchWindowMetrics
     }
 
     /// <summary>
+    /// Determines whether the Windows Search Window should auto-hide on <c>WM_ACTIVATE (WA_INACTIVE)</c>.
+    /// Keeps the window open while modal children (Bubble Editor, Paste Detail dialog) or in-process
+    /// popups/flyouts (excluding the Management Window) hold activation, and dismisses when focus
+    /// moves to the desktop, taskbar, Management Window, or any external application.
+    /// </summary>
+    public static bool ShouldDismissSearchWindowOnDeactivate(
+        bool isPanelVisible,
+        bool isQuitting,
+        bool isBubbleVisible,
+        bool isDetailDialogOpen,
+        nint searchHwnd,
+        nint managementHwnd,
+        nint effectiveTargetHwnd,
+        bool isTargetOwnedByCurrentProcess)
+    {
+        if (isQuitting || !isPanelVisible || isBubbleVisible || isDetailDialogOpen)
+        {
+            return false;
+        }
+
+        if (effectiveTargetHwnd != 0 && effectiveTargetHwnd == searchHwnd)
+        {
+            return false;
+        }
+
+        if (effectiveTargetHwnd != 0
+            && effectiveTargetHwnd != managementHwnd
+            && isTargetOwnedByCurrentProcess)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Computes symmetric left/right column widths and centered search field width for a given
     /// search window width in effective pixels (epx), matching Kotlin's <c>600..800</c> centered
     /// search field with graceful fallback on narrower displays.
