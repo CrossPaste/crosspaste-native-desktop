@@ -31,6 +31,15 @@ public readonly record struct SearchWindowMetrics
     public const double TagAddChipMinWidth = 44.0;
     public const string DefaultNewTagName = "Unnamed";
 
+    // Kotlin SearchTrailingIcon.kt exact menu sizing (AppUISize: xxLarge=32, tiny3X=4, tiny4X=2, tiny2X=6, small3X=10)
+    public const double TypeFilterMenuMinWidth = 148.0;
+    public const double TypeFilterMenuRowHeight = 32.0;
+    public const double TypeFilterMenuVerticalPadding = 4.0;
+    public const double TypeFilterMenuItemHorizontalMargin = 4.0;
+    public const double TypeFilterMenuItemVerticalMargin = 2.0;
+    public const double TypeFilterMenuCornerRadius = 6.0;
+    public const double TypeFilterMenuVerticalGap = 4.0;
+
     /// <summary>
     /// Ordered paste type choices matching Kotlin <c>PasteSelectionViewModel.pasteTypeChoices</c>.
     /// </summary>
@@ -128,6 +137,55 @@ public readonly record struct SearchWindowMetrics
         var clampedSearch = Math.Min(width, searchWidth);
         var sideWidth = Math.Max(0.0, (width - clampedSearch) / 2.0);
         return (sideWidth, clampedSearch);
+    }
+
+    /// <summary>
+    /// Computes the total height of the type-filter dropdown menu matching Kotlin
+    /// <c>SearchTrailingIcon.kt</c> (<c>vertical padding 4</c> + <c>itemCount * 32</c>).
+    /// </summary>
+    public static double TypeFilterMenuHeight(int itemCount)
+    {
+        var count = Math.Max(1, itemCount);
+        return TypeFilterMenuVerticalPadding * 2.0 + count * TypeFilterMenuRowHeight;
+    }
+
+    /// <summary>
+    /// Computes the popup position in root-window coordinates so the type-filter menu aligns with
+    /// the trailing edge of the search field and opens <see cref="TypeFilterMenuVerticalGap"/> epx
+    /// below it, flipping above the search field only when the bottom edge would clip.
+    /// </summary>
+    public static (double X, double Y) TypeFilterMenuPosition(
+        double searchLeft,
+        double searchTop,
+        double searchRight,
+        double searchBottom,
+        double rootWidth,
+        double rootHeight,
+        double menuWidth,
+        double menuHeight,
+        bool isRightToLeft = false)
+    {
+        const double edgeMargin = 8.0;
+        const double bottomMargin = 4.0;
+
+        var rawX = isRightToLeft ? searchLeft : (searchRight - menuWidth);
+        var maxX = Math.Max(edgeMargin, rootWidth - menuWidth - edgeMargin);
+        var x = Math.Clamp(rawX, edgeMargin, maxX);
+
+        var belowY = searchBottom + TypeFilterMenuVerticalGap;
+        double y;
+        if (belowY + menuHeight <= rootHeight - bottomMargin)
+        {
+            y = belowY;
+        }
+        else
+        {
+            // Flip cleanly above the search field when the window height is too compact
+            // (e.g. near the 250 epx minimum) so the menu never overlaps the search bar or clips.
+            y = searchTop - menuHeight - TypeFilterMenuVerticalGap;
+        }
+
+        return (x, y);
     }
 
     /// <summary>

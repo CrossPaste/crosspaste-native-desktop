@@ -76,7 +76,8 @@
                 Grid.Column="1"
                 Margin="0,12,0,12"
                 CornerRadius="8"
-                BorderThickness="1">
+                BorderThickness="0"
+                PointerPressed="SearchBoxContainer_PointerPressed">
                 <Grid VerticalAlignment="Stretch">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto" />
@@ -88,7 +89,7 @@
                         x:Name="SearchLeadingIcon"
                         Grid.Column="0"
                         Icon="Search"
-                        IconSize="18"
+                        IconSize="20"
                         Margin="12,0,6,0"
                         VerticalAlignment="Center" />
 
@@ -97,12 +98,28 @@
                         Grid.Column="1"
                         BorderThickness="0"
                         Background="Transparent"
+                        MinHeight="0"
+                        Padding="4,6,4,6"
+                        FontSize="14"
                         VerticalAlignment="Center"
                         VerticalContentAlignment="Center"
                         PlaceholderText="Search clipboard..."
                         TextChanged="SearchBox_TextChanged"
                         SelectionChanged="SearchBox_SelectionChanged"
-                        GotFocus="SearchBox_GotFocus" />
+                        GotFocus="SearchBox_GotFocus"
+                        LostFocus="SearchBox_LostFocus">
+                        <TextBox.Resources>
+                            <SolidColorBrush x:Key="TextControlBackground" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent" />
+                            <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent" />
+                            <Thickness x:Key="TextControlBorderThemeThicknessFocused">0</Thickness>
+                        </TextBox.Resources>
+                    </TextBox>
 
                     <Border
                         x:Name="TypeFilterRingBorder"
@@ -116,18 +133,33 @@
                             x:Name="TypeFilterButton"
                             Background="Transparent"
                             BorderThickness="0"
-                            Padding="8,4"
-                            MinWidth="34"
+                            Padding="6,4"
+                            MinWidth="32"
                             MinHeight="30"
                             CornerRadius="6"
                             IsTabStop="False"
                             Click="TypeFilterButton_Click">
+                            <Button.Resources>
+                                <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrush" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="Transparent" />
+                                <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="Transparent" />
+                            </Button.Resources>
                             <icons:CrossPasteIconView
                                 x:Name="TypeFilterIcon"
                                 Icon="Category"
-                                IconSize="18" />
+                                IconSize="20" />
                         </Button>
                     </Border>
+
+                    <!-- Bottom focus indicator spanning the entire search field (matches Kotlin CustomTextField) -->
+                    <Rectangle
+                        x:Name="SearchBoxIndicator"
+                        Grid.ColumnSpan="3"
+                        Height="2"
+                        HorizontalAlignment="Stretch"
+                        VerticalAlignment="Bottom"
+                        IsHitTestVisible="False" />
                 </Grid>
             </Border>
 
@@ -276,6 +308,23 @@
                     Severity="Informational" />
             </StackPanel>
         </Grid>
+
+        <!-- Transparent click-away barrier while Type Filter menu popup is open -->
+        <Grid
+            x:Name="TypeFilterDismissBarrier"
+            Grid.RowSpan="2"
+            Background="Transparent"
+            Visibility="Collapsed"
+            PointerPressed="TypeFilterDismissBarrier_PointerPressed" />
+
+        <!-- Non-activating Type Filter dropdown popup (1:1 with Kotlin SearchTrailingIcon) -->
+        <Popup
+            x:Name="TypeFilterPopup"
+            Grid.RowSpan="2"
+            HorizontalAlignment="Left"
+            VerticalAlignment="Top"
+            ShouldConstrainToRootBounds="False"
+            IsLightDismissEnabled="False" />
 
         <!-- Modal click barrier while Bubble Editor is open over the Search Window -->
         <Grid

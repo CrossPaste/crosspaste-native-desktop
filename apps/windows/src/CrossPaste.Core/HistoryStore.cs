@@ -545,6 +545,18 @@ public sealed class HistoryStore : IDisposable
         SubmitCurrentQuery();
     }
 
+    /// <summary>
+    /// Opens the type-filter menu with keyboard highlight initialized to the currently active
+    /// <see cref="SelectedKind"/> (index 0 for "All"), matching Kotlin <c>openTypeMenu()</c>.
+    /// </summary>
+    public void OpenTypeMenu()
+    {
+        var idx = Array.IndexOf(SearchWindowMetrics.FilterTypeChoices, _selectedKind);
+        _highlightedTypeIndex = idx >= 0 ? idx : 0;
+        _isTypeMenuOpen = true;
+        NotifyChanged();
+    }
+
     public void ToggleTagFilter(long tagId)
     {
         _selectedTagId = _selectedTagId == tagId ? null : tagId;

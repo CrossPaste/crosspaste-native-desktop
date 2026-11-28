@@ -18,8 +18,18 @@ public readonly record struct TrayMenuEntry(uint CommandId, string? Label, bool 
 /// </summary>
 internal static unsafe partial class Win32Interop
 {
+    public const int GwlStyle = -16;
     public const int GwlExStyle = -20;
+    public const nint WsCaption = 0x00C00000;
+    public const nint WsThickFrame = 0x00040000;
+    public const nint WsBorder = 0x00800000;
+    public const nint WsDlgFrame = 0x00400000;
+    public const nint WsSysMenu = 0x00080000;
+    public const nint WsExDlgModalFrame = 0x00000001;
     public const nint WsExToolWindow = 0x00000080;
+    public const nint WsExWindowEdge = 0x00000100;
+    public const nint WsExClientEdge = 0x00000200;
+    public const nint WsExStaticEdge = 0x00020000;
 
     public const uint ModAlt = 0x0001;
     public const uint ModControl = 0x0002;
@@ -61,6 +71,8 @@ internal static unsafe partial class Win32Interop
     private const int DwmwaUseImmersiveDarkMode = 20;
     private const int DwmwaWindowCornerPreference = 33;
     private const int DwmwcpRound = 2;
+    private const int DwmwaBorderColor = 34;
+    private const uint DwmwaColorNone = 0xFFFF_FFFEu;
     private const int DwmwaSystemBackdropType = 38;
     private const int DwmsbtTransientWindow = 3;
 
@@ -448,12 +460,62 @@ internal static unsafe partial class Win32Interop
     {
         var darkValue = isDark ? 1 : 0;
         _ = DwmSetWindowAttribute(hWnd, DwmwaUseImmersiveDarkMode, &darkValue, sizeof(int));
+        ApplySearchWindowDwmBorderless(hWnd);
+    }
 
-        if (SupportsWindows11Blur)
+    /// <summary>
+    /// Strips any residual Win32 non-client frame styles (<c>WS_DLGFRAME</c>, <c>WS_BORDER</c>,
+    /// <c>WS_THICKFRAME</c>, <c>WS_CAPTION</c>, <c>WS_EX_WINDOWEDGE</c>, etc.) that WinUI 3's
+    /// <c>OverlappedPresenter.SetBorderAndTitleBar(false, false)</c> leaves behind, and disables
+    /// Windows 11 automatic corner rounding and system border painting so the bottom-docked Search
+    /// Window sits edge-to-edge with zero white border inset.
+    /// </summary>
+    public static void ApplyBorderlessSearchWindowStyle(nint hWnd)
+    {
+        if (hWnd == 0)
         {
-            var backdrop = DwmsbtTransientWindow;
-            _ = DwmSetWindowAttribute(hWnd, DwmwaSystemBackdropType, &backdrop, sizeof(int));
+            return;
         }
+
+        var style = GetWindowLongPtr(hWnd, GwlStyle);
+        var cleanStyle = style & ~(WsCaption | WsThickFrame | WsBorder | WsDlgFrame | WsSysMenu);
+        if (cleanStyle != style)
+        {
+            _ = SetWindowLongPtr(hWnd, GwlStyle, cleanStyle);
+        }
+
+        var exStyle = GetWindowLongPtr(hWnd, GwlExStyle);
+        var cleanExStyle = (exStyle & ~(WsExWindowEdge | WsExDlgModalFrame | WsExClientEdge | WsExStaticEdge))
+            | WsExToolWindow;
+        if (cleanExStyle != exStyle)
+        {
+            _ = SetWindowLongPtr(hWnd, GwlExStyle, cleanExStyle);
+        }
+
+        ApplySearchWindowDwmBorderless(hWnd);
+
+        _ = SetWindowPos(
+            hWnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
+    }
+
+    private static void ApplySearchWindowDwmBorderless(nint hWnd)
+    {
+        if (hWnd == 0)
+        {
+            return;
+        }
+
+        var cornerPreference = DwmwcpDoNotRound;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaWindowCornerPreference, &cornerPreference, sizeof(int));
+
+        var borderColor = DwmwaColorNone;
+        _ = DwmSetWindowAttribute(hWnd, DwmwaBorderColor, &borderColor, sizeof(uint));
     }
 
     public static void ApplyWindowsRoundedCorners(nint hWnd, bool isDark)
