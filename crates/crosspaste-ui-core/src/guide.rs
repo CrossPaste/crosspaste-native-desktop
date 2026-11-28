@@ -16,7 +16,7 @@ use crosspaste_storage::paste::SqlPasteDao;
 use serde_json::Value;
 
 use crate::error::UiError;
-use crate::i18n::LocalizationService;
+use crate::i18n::{I18nCatalog, LocalizationService};
 
 /// Source app tag stored on every guide paste row (Kotlin `GuidePasteDataService.CROSSPASTE_GUIDE`).
 pub const CROSSPASTE_GUIDE: &str = "CrossPaste Guide";
@@ -108,6 +108,9 @@ impl DesktopGuidePasteDataService {
             let Some(index) = guide_index_from_extra_info(extra_info) else {
                 continue;
             };
+            if !is_builtin_guide_item(old_item, index) {
+                continue;
+            }
             let new_item = self.build_guide_paste_item(index);
             let search_content = create_search_content(
                 paste_data.source.as_deref(),
@@ -187,6 +190,28 @@ fn guide_index_from_extra_info(extra_info: &ExtraInfo) -> Option<usize> {
     let value = extra_info.get(GUIDE_INDEX_KEY)?.as_i64()?;
     let index = usize::try_from(value).ok()?;
     (index <= GUIDE_MAX_INDEX).then_some(index)
+}
+
+/// Returns `true` only when `item` still matches CrossPaste's built-in onboarding content for
+/// `index` (in any supported locale for text cards, or `GUIDE_GITHUB_URL` for index 5).
+///
+/// This protects legacy databases migrated from the Kotlin app, where editing a guide card's
+/// content preserved `extraInfo.guideIndex`: any unrecognized/user-edited content is kept intact.
+fn is_builtin_guide_item(item: &PasteItem, index: usize) -> bool {
+    if index == GUIDE_MAX_INDEX {
+        return matches!(item, PasteItem::Url(url_item) if url_item.url == GUIDE_GITHUB_URL);
+    }
+    let PasteItem::Text(text_item) = item else {
+        return false;
+    };
+    let key = format!("{DESKTOP_GUIDE_KEY_PREFIX}{index}");
+    let catalog = I18nCatalog::global();
+    catalog.supported_locales().iter().any(|locale| {
+        catalog
+            .translate(&locale.code, &key, &[])
+            .replace("\\n", "\n")
+            == text_item.text
+    })
 }
 
 /// Returns a cloned `ExtraInfo` with `guideIndex` stripped so user-edited guide cards are never
@@ -372,6 +397,89 @@ mod tests {
         match after.items[5].paste_appear_item.as_ref().unwrap() {
             PasteItem::Url(u) => assert_eq!(u.url, GUIDE_GITHUB_URL),
             other => panic!("expected URL item at index 5, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_data_preserves_legacy_edited_guide_cards_that_retained_guide_index() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dao = test_dao(dir.path());
+        let i18n = Arc::new(LocalizationService::new(Some("en"), rt.handle().clone()));
+        let service = DesktopGuidePasteDataService::new(
+            "guide-test-instance",
+            true,
+            i18n.clone(),
+            dao.clone(),
+        );
+
+        service.init_data();
+        let seeded = dao
+            .search_paste_data_page(&PasteSearch::new(Vec::new(), 20), None)
+            .unwrap();
+        assert_eq!(seeded.items.len(), 6);
+
+        // Simulate a legacy Kotlin edit of guide card 0's text (Kotlin `TextPasteItem.copy(text)`
+        // kept `extraInfo.guideIndex = 0` and did not set `userEditName`).
+        let legacy_text_row = &seeded.items[0];
+        let legacy_text_item = PasteItem::Text(create::text(
+            Vec::new(),
+            "Legacy Kotlin custom note".into(),
+            Some(build_guide_extra_info(0)),
+        ));
+        let legacy_text_search =
+            create_search_content(Some(CROSSPASTE_GUIDE), Some("Legacy Kotlin custom note"));
+        assert!(
+            dao.update_paste_appear_item_if_unchanged(
+                legacy_text_row,
+                &legacy_text_item,
+                &legacy_text_search,
+                legacy_text_item.size()
+                    - legacy_text_row.paste_appear_item.as_ref().unwrap().size(),
+            )
+            .unwrap()
+        );
+
+        // Also simulate a legacy Kotlin edit of guide card 5's URL retaining `guideIndex = 5`.
+        let legacy_url_row = &seeded.items[5];
+        let legacy_url_item = PasteItem::Url(create::url(
+            Vec::new(),
+            "https://example.com/my-custom-bookmark",
+            Some(build_guide_extra_info(5)),
+        ));
+        let legacy_url_search = create_search_content(
+            Some(CROSSPASTE_GUIDE),
+            Some("https://example.com/my-custom-bookmark"),
+        );
+        assert!(
+            dao.update_paste_appear_item_if_unchanged(
+                legacy_url_row,
+                &legacy_url_item,
+                &legacy_url_search,
+                legacy_url_item.size() - legacy_url_row.paste_appear_item.as_ref().unwrap().size(),
+            )
+            .unwrap()
+        );
+
+        i18n.set_locale("zh").unwrap();
+        let updated = service.update_data().unwrap();
+        // Only unmodified guide cards 1..=4 should be refreshed.
+        assert_eq!(updated, 4);
+
+        let after = dao
+            .search_paste_data_page(&PasteSearch::new(Vec::new(), 20), None)
+            .unwrap();
+        match after.items[0].paste_appear_item.as_ref().unwrap() {
+            PasteItem::Text(t) => assert_eq!(t.text, "Legacy Kotlin custom note"),
+            other => panic!("expected legacy edited text preserved at index 0, got {other:?}"),
+        }
+        match after.items[1].paste_appear_item.as_ref().unwrap() {
+            PasteItem::Text(t) => assert_eq!(t.text, i18n.translate("desktop_guide_1", &[])),
+            other => panic!("expected localized text at index 1, got {other:?}"),
+        }
+        match after.items[5].paste_appear_item.as_ref().unwrap() {
+            PasteItem::Url(u) => assert_eq!(u.url, "https://example.com/my-custom-bookmark"),
+            other => panic!("expected legacy edited URL preserved at index 5, got {other:?}"),
         }
     }
 }

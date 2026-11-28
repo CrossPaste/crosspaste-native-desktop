@@ -320,6 +320,10 @@ public final class HistoryStore: ObservableObject {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    /// Serial queue shared with `PasteActionController` for clipboard writes (`copyPaste`,
+    /// `cutPaste`) so a user copy/cut cannot race ahead of an already-started FFI write from a
+    /// cancelled sequential paste batch and get overwritten afterward.
+    private let clipboardWriteQueue: DispatchQueue
     /// Serial queue for tag list reads and mutations so tag snapshots always publish in order.
     private let tagQueue = DispatchQueue(label: "com.crosspaste.macos.history-tags", qos: .userInitiated)
     private let tailRefreshExecutor = TailRefreshExecutor()
@@ -347,10 +351,12 @@ public final class HistoryStore: ObservableObject {
 
     public init(
         pageSize: UInt32 = HistoryStore.defaultPageSize,
-        localeStore: LocaleStore? = nil
+        localeStore: LocaleStore? = nil,
+        clipboardWriteQueue: DispatchQueue = ClipboardWriteQueue.shared
     ) {
         self.localeStore = localeStore ?? LocaleStore()
         self.pageSize = pageSize
+        self.clipboardWriteQueue = clipboardWriteQueue
     }
 
     public var selectedIndex: Int? {
@@ -1018,7 +1024,7 @@ public final class HistoryStore: ObservableObject {
 
     public func copyPaste(pasteId: Int64, mode: PasteWriteMode = .default) {
         guard let host else { return }
-        actionQueue.async { [weak self] in
+        clipboardWriteQueue.async { [weak self] in
             do {
                 _ = try host.copyPaste(pasteId: pasteId, mode: mode, updateCreateTime: false)
                 Task { @MainActor [weak self] in
@@ -1071,7 +1077,7 @@ public final class HistoryStore: ObservableObject {
     public func cutPaste(pasteId: Int64) {
         guard let host else { return }
         let delayMs = Self.cutUndoDelayMs
-        actionQueue.async { [weak self] in
+        clipboardWriteQueue.async { [weak self] in
             do {
                 _ = try host.cutPaste(pasteId: pasteId, undoDelayMs: delayMs)
                 Task { @MainActor [weak self] in

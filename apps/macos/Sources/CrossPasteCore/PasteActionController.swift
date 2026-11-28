@@ -85,6 +85,34 @@ public enum PasteDispatchResult: Equatable, Sendable {
     case failed(message: String)
 }
 
+/// Shared serial queue for UI-initiated clipboard writes (`pasteSelected`, `copyPaste`, `cutPaste`,
+/// and global shortcut paste) so a newly triggered copy/cut/paste always executes strictly after
+/// any already-running FFI write from a cancelled sequential paste batch.
+public enum ClipboardWriteQueue {
+    public static let shared = DispatchQueue(
+        label: "com.crosspaste.macos.clipboard-write",
+        qos: .userInitiated
+    )
+}
+
+private final class PasteCancellationTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentToken: UInt64 = 0
+
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        currentToken &+= 1
+        return currentToken
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return currentToken == token
+    }
+}
+
 /// Coordinates writing a selected paste via `AppHost.pasteSelected`, hiding the panel, restoring
 /// focus to the previously active application, verifying that the captured target is actually
 /// frontmost before posting `Cmd+V`, and degrading to clipboard-only copy when Accessibility
@@ -96,7 +124,7 @@ public enum PasteDispatchResult: Equatable, Sendable {
 public final class PasteActionController {
     public private(set) var isPasteInFlight: Bool = false
 
-    private let workQueue = DispatchQueue(label: "com.crosspaste.macos.paste-action", qos: .userInitiated)
+    private let workQueue: DispatchQueue
     private let permissionChecker: AccessibilityPermissionChecking
     private let keystrokeDispatcher: PasteKeystrokeDispatching
     private let focusRestoreDelay: Duration
@@ -105,6 +133,7 @@ public final class PasteActionController {
     private let sequentialPasteInterval: Duration
     private var activePasteTask: Task<Void, Never>?
     private var activePasteToken: UInt64 = 0
+    private let tokenBox = PasteCancellationTokenBox()
 
     public init(
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
@@ -112,7 +141,8 @@ public final class PasteActionController {
         focusRestoreDelay: Duration = .milliseconds(40),
         focusPollInterval: Duration = .milliseconds(15),
         focusRestoreTimeout: Duration = .milliseconds(250),
-        sequentialPasteInterval: Duration = .milliseconds(1000)
+        sequentialPasteInterval: Duration = .milliseconds(1000),
+        workQueue: DispatchQueue = ClipboardWriteQueue.shared
     ) {
         self.permissionChecker = permissionChecker
         self.keystrokeDispatcher = keystrokeDispatcher
@@ -120,6 +150,7 @@ public final class PasteActionController {
         self.focusPollInterval = focusPollInterval
         self.focusRestoreTimeout = focusRestoreTimeout
         self.sequentialPasteInterval = sequentialPasteInterval
+        self.workQueue = workQueue
     }
 
     @discardableResult
@@ -146,7 +177,7 @@ public final class PasteActionController {
     /// Cancels any in-flight sequential paste batch (for example when the user reopens the Search
     /// Window to start a new selection/paste) so remaining queued items stop immediately.
     public func cancelPendingSequence() {
-        activePasteToken &+= 1
+        activePasteToken = tokenBox.advance()
         activePasteTask?.cancel()
         activePasteTask = nil
         isPasteInFlight = false
@@ -170,8 +201,8 @@ public final class PasteActionController {
             return false
         }
         isPasteInFlight = true
-        activePasteToken &+= 1
-        let token = activePasteToken
+        let token = tokenBox.advance()
+        activePasteToken = token
 
         activePasteTask = Task { @MainActor [weak self, permissionChecker, keystrokeDispatcher] in
             guard let self else { return }
@@ -184,7 +215,14 @@ public final class PasteActionController {
                 onComplete(result)
             }
 
-            let firstResult = await self.writePasteOffMain(pasteId: firstId, mode: mode, host: host)
+            guard let firstResult = await self.writePasteOffMain(
+                pasteId: firstId,
+                mode: mode,
+                host: host,
+                token: token
+            ) else {
+                return
+            }
             guard self.activePasteToken == token, !Task.isCancelled else { return }
 
             let firstOutcome: PasteWriteOutcome
@@ -241,7 +279,14 @@ public final class PasteActionController {
                         finish(.pastedAutomatically(pasteId: lastPastedId))
                         return
                     }
-                    let nextResult = await self.writePasteOffMain(pasteId: nextId, mode: mode, host: host)
+                    guard let nextResult = await self.writePasteOffMain(
+                        pasteId: nextId,
+                        mode: mode,
+                        host: host,
+                        token: token
+                    ) else {
+                        return
+                    }
                     guard self.activePasteToken == token, !Task.isCancelled else { return }
                     guard case let .success(outcome) = nextResult,
                           outcome.writtenToClipboard,
@@ -267,10 +312,16 @@ public final class PasteActionController {
     private func writePasteOffMain(
         pasteId: Int64,
         mode: PasteWriteMode,
-        host: AppHostProtocol
-    ) async -> Result<PasteWriteOutcome, Error> {
-        await withCheckedContinuation { continuation in
+        host: AppHostProtocol,
+        token: UInt64
+    ) async -> Result<PasteWriteOutcome, Error>? {
+        let tokenBox = self.tokenBox
+        return await withCheckedContinuation { continuation in
             workQueue.async {
+                guard tokenBox.isCurrent(token) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 do {
                     let outcome = try host.pasteSelected(pasteId: pasteId, mode: mode)
                     continuation.resume(returning: .success(outcome))

@@ -449,6 +449,137 @@ final class MultiSelectGuideAndTutorialTests: XCTestCase {
         XCTAssertEqual(replacementResult, .pastedAutomatically(pasteId: 99))
     }
 
+    @MainActor
+    func testCancelDuringInFlightSubsequentWriteSerializesNewCopyLastAndSkipsStaleCommandV() {
+        let sharedQueue = DispatchQueue(label: "test.crosspaste.clipboard-write.in-flight")
+        let host = SequentialPasteProbeHost()
+        let secondWriteEntered = expectation(description: "second pasteSelected entered FFI")
+        let releaseSecondWrite = DispatchSemaphore(value: 0)
+        let copyCompleted = expectation(description: "manual copy completes after in-flight paste")
+
+        host.onPasteSelectedStart = { pasteId in
+            if pasteId == 20 {
+                secondWriteEntered.fulfill()
+                releaseSecondWrite.wait()
+            }
+        }
+        host.onCopyPasteComplete = { pasteId in
+            if pasteId == 99 {
+                copyCompleted.fulfill()
+            }
+        }
+
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(10),
+            workQueue: sharedQueue
+        )
+
+        let store = HistoryStore(clipboardWriteQueue: sharedQueue)
+        store.activateSubscription(host: host)
+
+        var firstCompleted = false
+        XCTAssertTrue(
+            controller.performSequentialPaste(
+                pasteIds: [10, 20, 30],
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { _ in
+                    firstCompleted = true
+                }
+            )
+        )
+
+        // Wait until item 20 has already entered `host.pasteSelected` off the main thread.
+        wait(for: [secondWriteEntered], timeout: 2.0)
+
+        // User reopens Search Window (cancelling the batch) and manually copies card 99 while
+        // item 20's FFI write is still running.
+        controller.cancelPendingSequence()
+        store.copyPaste(pasteId: 99)
+
+        // Release item 20's FFI write; shared serial queue guarantees copy(99) executes strictly
+        // after pasteSelected(20) so 99 ends up on the clipboard last.
+        releaseSecondWrite.signal()
+        wait(for: [copyCompleted], timeout: 2.0)
+
+        // Drain a brief turn so any stray MainActor continuations from the cancelled task settle.
+        let settled = expectation(description: "cancelled task settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            settled.fulfill()
+        }
+        wait(for: [settled], timeout: 1.0)
+
+        XCTAssertFalse(firstCompleted)
+        XCTAssertEqual(host.clipboardWriteOrder, [10, 20, 99])
+        XCTAssertEqual(dispatcher.commandVCount, 1, "Only item 10 before cancellation may send Cmd+V")
+        store.deactivateSubscription()
+    }
+
+    @MainActor
+    func testCancelBeforeQueuedWriteStartsSkipsFFIWriteEntirely() {
+        let sharedQueue = DispatchQueue(label: "test.crosspaste.clipboard-write.queued")
+        let queueBlockerEntered = expectation(description: "queue blocker acquired")
+        let releaseBlocker = DispatchSemaphore(value: 0)
+        let queueDrained = expectation(description: "queue drained")
+
+        sharedQueue.async {
+            queueBlockerEntered.fulfill()
+            releaseBlocker.wait()
+        }
+        wait(for: [queueBlockerEntered], timeout: 2.0)
+
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .milliseconds(5),
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(10),
+            workQueue: sharedQueue
+        )
+
+        XCTAssertTrue(
+            controller.performSequentialPaste(
+                pasteIds: [42],
+                mode: .default,
+                host: host,
+                onBeforeFocusRestore: {},
+                restoreFocus: { true },
+                isTargetFrontmost: { true },
+                onComplete: { _ in }
+            )
+        )
+
+        // Yield briefly so the Task enqueues its workQueue block behind the blocker, then cancel
+        // before the blocker is released.
+        let enqueued = expectation(description: "paste enqueued")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            controller.cancelPendingSequence()
+            releaseBlocker.signal()
+            enqueued.fulfill()
+        }
+        wait(for: [enqueued], timeout: 2.0)
+
+        sharedQueue.async {
+            queueDrained.fulfill()
+        }
+        wait(for: [queueDrained], timeout: 2.0)
+
+        XCTAssertEqual(host.clipboardWriteOrder, [], "Cancelled queued write must be skipped before calling FFI")
+        XCTAssertEqual(dispatcher.commandVCount, 0)
+    }
+
     // MARK: - First Launch & TutorialButton (Kotlin CrossPasteWindowsTest + TutorialButton parity)
 
     func testFirstLaunchHandlerMatchesKotlinRules() {
@@ -623,7 +754,10 @@ private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching
 private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var recordedIds: [Int64] = []
+    private var recordedWrites: [Int64] = []
     var failingPasteIds: Set<Int64> = []
+    var onPasteSelectedStart: ((Int64) -> Void)?
+    var onCopyPasteComplete: ((Int64) -> Void)?
 
     var pastedIds: [Int64] {
         lock.lock()
@@ -631,9 +765,17 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
         return recordedIds
     }
 
+    var clipboardWriteOrder: [Int64] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedWrites
+    }
+
     func pasteSelected(pasteId: Int64, mode: PasteWriteMode) throws -> PasteWriteOutcome {
+        onPasteSelectedStart?(pasteId)
         lock.lock()
         recordedIds.append(pasteId)
+        recordedWrites.append(pasteId)
         let shouldFail = failingPasteIds.contains(pasteId)
         lock.unlock()
         if shouldFail {
@@ -658,7 +800,11 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
     func clearUntaggedPastes() throws -> UInt64 { 0 }
     func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
     func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
-        PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
+        lock.lock()
+        recordedWrites.append(pasteId)
+        lock.unlock()
+        onCopyPasteComplete?(pasteId)
+        return PasteWriteOutcome(pasteId: pasteId, writtenToClipboard: true, readyToPaste: true)
     }
     func createTag(name: String, color: Int64) throws -> PasteTagViewModel {
         PasteTagViewModel(id: 1, name: name, color: color, sortOrder: 1)

@@ -117,10 +117,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     private let fallbackHUD: FallbackHUD
     private let networkMonitor = MacOSNetworkStateMonitor()
     private let pasteKeystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher()
-    private let shortcutPasteQueue = DispatchQueue(
-        label: "com.crosspaste.macos.shortcut-paste",
-        qos: .userInitiated
-    )
     private let dropIngestQueue = DispatchQueue(
         label: "com.crosspaste.macos.drop-ingest",
         qos: .userInitiated
@@ -764,7 +760,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
         let dispatcher = pasteKeystrokeDispatcher
 
-        shortcutPasteQueue.async { [weak self] in
+        ClipboardWriteQueue.shared.async { [weak self] in
             do {
                 let outcome = try host.prepareShortcutPaste(kind: kind)
                 guard let outcome, outcome.writtenToClipboard else {
