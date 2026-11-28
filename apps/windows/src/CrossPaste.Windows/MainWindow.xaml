@@ -277,6 +277,14 @@
             </StackPanel>
         </Grid>
 
+        <!-- Modal click barrier while Bubble Editor is open over the Search Window -->
+        <Grid
+            x:Name="BubbleModalBarrier"
+            Grid.RowSpan="2"
+            Background="Transparent"
+            Visibility="Collapsed"
+            PointerPressed="BubbleModalBarrier_PointerPressed" />
+
         <!-- Notification Toasts Overlay (mirrors Kotlin NotificationHost inside Search Window) -->
         <Grid x:Name="SearchNotificationOverlayHost" Grid.RowSpan="2" />
     </Grid>

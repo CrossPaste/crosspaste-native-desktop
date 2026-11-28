@@ -7,14 +7,16 @@
 //!   dropped when the new content has no plain-text representation).
 //! - Other text-like companions (`Html`, `Rtf`, `Url`, `Color`) are dropped rather than left stale.
 //! - Non-text companions (`Files`, `Images`) are preserved.
-//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content`) keyed by
-//!   `(paste_id, original_content_hash)` and the full stored snapshot, surfacing concurrent edits
-//!   or deletions as [`PasteEditOutcome::Conflict`].
+//! - The write uses a single old-value CAS statement (`SqlPasteDao::update_paste_content_raw`)
+//!   keyed by `(paste_id, original_content_hash)` and the exact raw stored row snapshot, keeping
+//!   CAS working on legacy Kotlin rows (e.g. string-encoded `extraInfo`) while still surfacing
+//!   concurrent edits or deletions as [`PasteEditOutcome::Conflict`].
 
 use crosspaste_core::paste::{
-    PasteCollection, PasteData, PasteItem, create, reader, search_content::create_search_content,
+    PasteItem, create, paste_state, reader, search_content::create_search_content,
 };
-use crosspaste_storage::paste::SqlPasteDao;
+use crosspaste_storage::paste::{RawPasteSnapshot, SqlPasteDao};
+use serde_json::Value;
 
 use crate::error::UiError;
 use crate::model::PasteKind;
@@ -102,13 +104,15 @@ pub fn update_paste_text_content(
             reason: "text content cannot be empty".into(),
         });
     }
-    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
         return Ok(PasteEditOutcome::Conflict);
     };
-    if paste.hash != original_content_hash {
+    if snapshot.paste.paste_state != paste_state::LOADED
+        || snapshot.paste.hash != original_content_hash
+    {
         return Ok(PasteEditOutcome::Conflict);
     }
-    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
         return Ok(PasteEditOutcome::NotEditable);
     };
     let PasteItem::Text(text_item) = main_item else {
@@ -122,7 +126,7 @@ pub fn update_paste_text_content(
     ));
     apply_edit(
         paste_dao,
-        &paste,
+        &snapshot,
         main_item,
         new_main,
         None,
@@ -138,13 +142,15 @@ pub fn update_paste_rich_text_content(
     document: &RichTextDocument,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, UiError> {
-    let Some(paste) = paste_dao.get_loaded_paste_data(paste_id)? else {
+    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
         return Ok(PasteEditOutcome::Conflict);
     };
-    if paste.hash != original_content_hash {
+    if snapshot.paste.paste_state != paste_state::LOADED
+        || snapshot.paste.hash != original_content_hash
+    {
         return Ok(PasteEditOutcome::Conflict);
     }
-    let Some(main_item) = paste.paste_appear_item.as_ref() else {
+    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
         return Ok(PasteEditOutcome::NotEditable);
     };
     let PasteItem::Html(html_item) = main_item else {
@@ -160,7 +166,7 @@ pub fn update_paste_rich_text_content(
     ));
     apply_edit(
         paste_dao,
-        &paste,
+        &snapshot,
         main_item,
         new_main,
         Some(plain_text_companion),
@@ -170,40 +176,63 @@ pub fn update_paste_rich_text_content(
 
 fn apply_edit(
     paste_dao: &SqlPasteDao,
-    paste: &PasteData,
+    snapshot: &RawPasteSnapshot,
     main_item: &PasteItem,
     new_main: PasteItem,
     derived_text_override: Option<String>,
     original_content_hash: &str,
 ) -> Result<PasteEditOutcome, UiError> {
-    let old_companions = &paste.paste_collection.paste_items;
+    let paste = &snapshot.paste;
     let derived_text = derived_text_override.unwrap_or_else(|| reader::get_text(&new_main));
 
-    let new_companions: Vec<PasteItem> = old_companions
-        .iter()
-        .filter_map(|item| match item {
-            // Re-derive the plain-text companion so pasting into plain-text targets never pastes
-            // stale text. Drop it if the rich content has no plain-text representation.
-            PasteItem::Text(text_item) => (!derived_text.is_empty()).then(|| {
-                PasteItem::Text(create::text(
-                    text_item.identifiers.clone(),
-                    derived_text.clone(),
-                    text_item.extra_info.clone(),
-                ))
-            }),
-            // Drop underivable text-like flavors rather than leaving stale copies.
-            PasteItem::Html(_) | PasteItem::Rtf(_) | PasteItem::Url(_) | PasteItem::Color(_) => {
-                None
-            }
-            // Keep non-text companions untouched.
-            PasteItem::Files(_) | PasteItem::Images(_) => Some(item.clone()),
-        })
-        .collect();
+    // Rebuild the raw `pasteCollection` JSON array element by element so any unknown/future
+    // companion flavor that this build cannot decode is preserved verbatim instead of being
+    // silently dropped by `PasteCollection::from_stored_json_tolerant`. Refuse to overwrite
+    // if the stored collection is not a valid JSON array.
+    let Ok(raw_entries) = serde_json::from_str::<Vec<Value>>(&snapshot.raw_collection) else {
+        return Ok(PasteEditOutcome::Conflict);
+    };
 
-    let old_companions_size: i64 = old_companions.iter().map(PasteItem::size).sum();
-    let new_companions_size: i64 = new_companions.iter().map(PasteItem::size).sum();
-    let added_size =
-        (new_main.size() - main_item.size()) + (new_companions_size - old_companions_size);
+    let mut new_raw_entries: Vec<Value> = Vec::with_capacity(raw_entries.len());
+    let mut companions_size_delta: i64 = 0;
+
+    for entry in raw_entries {
+        match entry.as_str().and_then(PasteItem::from_stored_json) {
+            Some(PasteItem::Text(text_item)) => {
+                if !derived_text.is_empty() {
+                    let rebuilt = PasteItem::Text(create::text(
+                        text_item.identifiers.clone(),
+                        derived_text.clone(),
+                        text_item.extra_info.clone(),
+                    ));
+                    companions_size_delta += rebuilt.size() - text_item.size;
+                    new_raw_entries.push(Value::String(rebuilt.to_stored_json()));
+                } else {
+                    companions_size_delta -= text_item.size;
+                }
+            }
+            // Drop underivable text-like flavors rather than leaving stale copies.
+            Some(
+                item @ (PasteItem::Html(_)
+                | PasteItem::Rtf(_)
+                | PasteItem::Url(_)
+                | PasteItem::Color(_)),
+            ) => {
+                companions_size_delta -= item.size();
+            }
+            // Keep non-text companions untouched in their original stored representation.
+            Some(PasteItem::Files(_) | PasteItem::Images(_)) => {
+                new_raw_entries.push(entry);
+            }
+            // Preserve unknown/undecodable companion entries verbatim so newer formats survive.
+            None => {
+                new_raw_entries.push(entry);
+            }
+        }
+    }
+
+    let added_size = (new_main.size() - main_item.size()) + companions_size_delta;
+    let new_collection_json = Value::Array(new_raw_entries).to_string();
 
     let mut search_parts: Vec<String> = Vec::new();
     if let Some(title) = new_main.user_edit_name() {
@@ -218,12 +247,10 @@ fn apply_edit(
     let search_refs: Vec<&str> = search_parts.iter().map(String::as_str).collect();
     let search_content = create_search_content(paste.source.as_deref(), search_refs);
 
-    let applied = paste_dao.update_paste_content(
-        paste,
+    let applied = paste_dao.update_paste_content_raw_json(
+        snapshot,
         &new_main,
-        &PasteCollection {
-            paste_items: new_companions,
-        },
+        &new_collection_json,
         &search_content,
         added_size,
         original_content_hash,
@@ -241,7 +268,7 @@ mod tests {
     use std::sync::Arc;
 
     use crosspaste_core::app_info::AppInfo;
-    use crosspaste_core::paste::{PasteData, PasteType, paste_state, properties};
+    use crosspaste_core::paste::{PasteCollection, PasteData, PasteType, paste_state, properties};
     use crosspaste_storage::database::Database;
     use crosspaste_storage::path::UserDataPathProvider;
     use serde_json::json;
@@ -252,6 +279,7 @@ mod tests {
 
     struct TestDb {
         _dir: tempfile::TempDir,
+        db: Arc<Database>,
         dao: SqlPasteDao,
     }
 
@@ -266,8 +294,8 @@ mod tests {
             user_name: "tester".into(),
             pairing_version: Some(3),
         };
-        let dao = SqlPasteDao::new(app_info, db, paths);
-        TestDb { _dir: dir, dao }
+        let dao = SqlPasteDao::new(app_info, Arc::clone(&db), paths);
+        TestDb { _dir: dir, db, dao }
     }
 
     fn insert_paste(
@@ -508,5 +536,218 @@ mod tests {
         let outcome =
             update_paste_text_content(&f.dao, paste.id, String::new(), &paste.hash).unwrap();
         assert!(matches!(outcome, PasteEditOutcome::InvalidContent { .. }));
+    }
+
+    #[test]
+    fn text_and_html_edits_succeed_on_legacy_kotlin_rows_with_string_encoded_extra_info() {
+        let f = fixture();
+        let text_paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "legacy text".into(),
+                json!({ "userEditName": "Legacy Note" })
+                    .as_object()
+                    .cloned(),
+            )),
+            vec![],
+            PasteType::TEXT,
+        );
+        let html_paste = insert_paste(
+            &f.dao,
+            PasteItem::Html(create::html(
+                vec!["text/html".into()],
+                "<p>legacy html</p>".into(),
+                json!({ "backgroundColor": -1 }).as_object().cloned(),
+            )),
+            vec![PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "legacy html".into(),
+                json!({ "userEditName": "Legacy Companion" })
+                    .as_object()
+                    .cloned(),
+            ))],
+            PasteType::HTML,
+        );
+
+        // Rewrite stored JSON into Kotlin's legacy string-encoded `extraInfo` format so
+        // re-serialization differs from the stored raw column text.
+        let legacy_text_appear = text_paste
+            .paste_appear_item
+            .as_ref()
+            .unwrap()
+            .to_stored_json()
+            .replace(
+                r#""extraInfo":{"userEditName":"Legacy Note"}"#,
+                r#""extraInfo":"{\"userEditName\":\"Legacy Note\"}""#,
+            );
+        assert_ne!(
+            legacy_text_appear,
+            text_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .to_stored_json()
+        );
+        let legacy_html_appear = html_paste
+            .paste_appear_item
+            .as_ref()
+            .unwrap()
+            .to_stored_json()
+            .replace(
+                r#""extraInfo":{"backgroundColor":-1}"#,
+                r#""extraInfo":"{\"backgroundColor\":-1}""#,
+            );
+        assert_ne!(
+            legacy_html_appear,
+            html_paste
+                .paste_appear_item
+                .as_ref()
+                .unwrap()
+                .to_stored_json()
+        );
+        let mut collection_entries: Vec<String> =
+            serde_json::from_str(&html_paste.paste_collection.to_stored_json()).unwrap();
+        collection_entries[0] = collection_entries[0].replace(
+            r#""extraInfo":{"userEditName":"Legacy Companion"}"#,
+            r#""extraInfo":"{\"userEditName\":\"Legacy Companion\"}""#,
+        );
+        let legacy_html_collection = serde_json::to_string(&collection_entries).unwrap();
+        assert_ne!(
+            legacy_html_collection,
+            html_paste.paste_collection.to_stored_json()
+        );
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1 WHERE id = ?2",
+                (legacy_text_appear, text_paste.id),
+            )
+            .unwrap();
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteAppearItem = ?1, pasteCollection = ?2 WHERE id = ?3",
+                (legacy_html_appear, legacy_html_collection, html_paste.id),
+            )
+            .unwrap();
+
+        let text_outcome = update_paste_text_content(
+            &f.dao,
+            text_paste.id,
+            "updated legacy text".into(),
+            &text_paste.hash,
+        )
+        .unwrap();
+        assert_eq!(text_outcome, PasteEditOutcome::Updated);
+
+        let updated_text = f.dao.get_loaded_paste_data(text_paste.id).unwrap().unwrap();
+        assert_eq!(
+            updated_text
+                .paste_appear_item
+                .as_ref()
+                .map(reader::get_text),
+            Some("updated legacy text".to_owned())
+        );
+
+        let edited_doc = RichTextDocument {
+            paragraphs: vec![RichTextParagraph::new(vec![RichTextRun::plain(
+                "updated legacy html",
+            )])],
+        };
+        let html_outcome =
+            update_paste_rich_text_content(&f.dao, html_paste.id, &edited_doc, &html_paste.hash)
+                .unwrap();
+        assert_eq!(html_outcome, PasteEditOutcome::Updated);
+
+        let updated_html = f.dao.get_loaded_paste_data(html_paste.id).unwrap().unwrap();
+        assert_eq!(
+            updated_html
+                .paste_appear_item
+                .as_ref()
+                .map(reader::get_text),
+            Some("updated legacy html".to_owned())
+        );
+    }
+
+    #[test]
+    fn edit_preserves_unknown_companion_entries_verbatim_and_refuses_corrupt_collection() {
+        let f = fixture();
+        let html_paste = insert_paste(
+            &f.dao,
+            PasteItem::Html(create::html(
+                vec!["text/html".into()],
+                "<p>original</p>".into(),
+                None,
+            )),
+            vec![PasteItem::Text(create::text(
+                vec!["Unicode String".into()],
+                "original".into(),
+                None,
+            ))],
+            PasteType::HTML,
+        );
+
+        let unknown_companion =
+            r#"{"type":999,"identifiers":"application/x-future","hash":"future-hash","size":42}"#;
+        let mut entries: Vec<String> =
+            serde_json::from_str(&html_paste.paste_collection.to_stored_json()).unwrap();
+        entries.push(unknown_companion.to_owned());
+        let mixed_collection = serde_json::to_string(&entries).unwrap();
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteCollection = ?1 WHERE id = ?2",
+                (&mixed_collection, html_paste.id),
+            )
+            .unwrap();
+
+        let edited_doc = RichTextDocument {
+            paragraphs: vec![RichTextParagraph::new(vec![RichTextRun::plain("revised")])],
+        };
+        let outcome =
+            update_paste_rich_text_content(&f.dao, html_paste.id, &edited_doc, &html_paste.hash)
+                .unwrap();
+        assert_eq!(outcome, PasteEditOutcome::Updated);
+
+        let updated_snapshot = f
+            .dao
+            .get_no_delete_paste_snapshot(html_paste.id)
+            .unwrap()
+            .unwrap();
+        let saved_entries: Vec<String> =
+            serde_json::from_str(&updated_snapshot.raw_collection).unwrap();
+        assert_eq!(saved_entries.len(), 2);
+        assert!(saved_entries.iter().any(|entry| entry == unknown_companion));
+        assert_eq!(updated_snapshot.paste.paste_collection.paste_items.len(), 1);
+        match &updated_snapshot.paste.paste_collection.paste_items[0] {
+            PasteItem::Text(t) => assert_eq!(t.text, "revised"),
+            other => panic!("expected updated Text companion, got {other:?}"),
+        }
+
+        // Corrupt non-array pasteCollection must be refused rather than overwritten.
+        let corrupt_paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(vec![], "before".into(), None)),
+            vec![],
+            PasteType::TEXT,
+        );
+        f.db.connection()
+            .execute(
+                "UPDATE PasteDataEntity SET pasteCollection = 'not-a-json-array' WHERE id = ?1",
+                (corrupt_paste.id,),
+            )
+            .unwrap();
+        let corrupt_outcome = update_paste_text_content(
+            &f.dao,
+            corrupt_paste.id,
+            "after".into(),
+            &corrupt_paste.hash,
+        )
+        .unwrap();
+        assert_eq!(corrupt_outcome, PasteEditOutcome::Conflict);
+        let unchanged = f
+            .dao
+            .get_no_delete_paste_snapshot(corrupt_paste.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.raw_collection, "not-a-json-array");
     }
 }

@@ -18,6 +18,7 @@ internal sealed record PasteCardCallbacks(
     Action<long> OnDoubleTap,
     Action<long> OnCopy,
     Action<long> OnCut,
+    Action<long> OnEdit,
     Action<long> OnOpen,
     Action<long> OnOpenDetail,
     Action<long> OnDelete,
@@ -436,6 +437,11 @@ internal sealed partial class PasteCardControl : UserControl
 
         if (!_card.IsLoading)
         {
+            if (_card.Kind is PasteKind.Text or PasteKind.Html)
+            {
+                AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnEdit(_card.Id));
+            }
+
             if (_card.Kind is PasteKind.Image or PasteKind.File && !_card.IsRefFiles)
             {
                 AddMenuItem(flyout, _localeStore.T("cut"), () => _callbacks.OnCut(_card.Id));
