@@ -47,6 +47,7 @@ public sealed partial class MainWindow : Window
     private readonly NotificationToastOverlay _searchToastOverlay;
     private readonly WindowsGlobalHotKeyManager _hotKeyManager;
     private readonly PastePanelWindowController _pastePanelController;
+    private readonly BubbleEditorStore _bubbleStore;
 
     private readonly Dictionary<long, PasteCardControl> _cardControlsById = new();
     private readonly List<long> _renderedCardIds = new();
@@ -54,6 +55,8 @@ public sealed partial class MainWindow : Window
     private readonly nint _hwnd;
     private readonly uint _taskbarCreatedMsg;
     private CrossPasteMainWindow? _managementWindow;
+    private BubbleEditorWindow? _bubbleWindow;
+    private long? _activeBubblePasteId;
     private nint _previousForegroundHwnd;
     private string? _previousForegroundAppName;
     private long _panelSessionId;
@@ -91,6 +94,8 @@ public sealed partial class MainWindow : Window
         _notificationStore = new NotificationStore(_dispatcher);
         _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
+        _bubbleStore = new BubbleEditorStore(_dispatcher);
+        _bubbleStore.EditOutcomeReported += OnBubbleEditOutcome;
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
         _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
         _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
@@ -111,6 +116,7 @@ public sealed partial class MainWindow : Window
             },
             OnCopy: pasteId => _ = HandleCopyPasteAsync(pasteId),
             OnCut: pasteId => _ = HandleCutPasteAsync(pasteId),
+            OnEdit: HandleEditPaste,
             OnOpen: HandleOpenPaste,
             OnOpenDetail: pasteId => _ = HandleOpenDetailAsync(pasteId),
             OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
@@ -205,6 +211,7 @@ public sealed partial class MainWindow : Window
         var currentForeground = Win32Interop.GetForegroundWindow();
         if (currentForeground != 0
             && currentForeground != _hwnd
+            && (_bubbleWindow is null || currentForeground != _bubbleWindow.Hwnd)
             && !_pastePanelController.OwnsWindowHandle(currentForeground))
         {
             _previousForegroundHwnd = currentForeground;
@@ -266,6 +273,7 @@ public sealed partial class MainWindow : Window
             Interlocked.Increment(ref _panelSessionId);
         }
 
+        _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         _typeFilterFlyout?.Hide();
         _isPanelVisible = false;
         _historyStore.ShowTop9Badges = false;
@@ -292,6 +300,16 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
+        if (_bubbleWindow is not null)
+        {
+            _bubbleWindow.ClosedBubble -= OnBubbleClosed;
+            _bubbleWindow.FocusLostToExternalApp -= OnBubbleFocusLostToExternalApp;
+            _bubbleWindow.CloseForShutdown();
+            _bubbleWindow = null;
+        }
+        _bubbleStore.EditOutcomeReported -= OnBubbleEditOutcome;
+        _bubbleStore.Dispose();
+
         _pastePanelController.Shutdown();
         _managementWindow?.CloseForShutdown();
         _managementWindow = null;
@@ -437,6 +455,11 @@ public sealed partial class MainWindow : Window
         ThemeBrushHelper.ApplyFontFamily(EmptyStateText, fontUri);
         _searchToastOverlay.UpdateAppearance(_palette, fontUri);
         _pastePanelController.ApplyAppearance(_palette, fontUri);
+        _bubbleWindow?.ApplyAppearance(_palette, fontUri);
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            SyncBubbleAnchor();
+        }
 
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
@@ -463,6 +486,10 @@ public sealed partial class MainWindow : Window
     {
         var (_, searchWidth) = SearchWindowMetrics.TopBarColumnWidths(e.NewSize.Width);
         CenterSearchColumn.Width = new GridLength(searchWidth);
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            SyncBubbleAnchor();
+        }
     }
 
     private void InstallPlatformHooks()
@@ -659,6 +686,7 @@ public sealed partial class MainWindow : Window
 
     private void RecoverFromMigrationFailure(string errorMessage)
     {
+        _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         _pastePanelController.HidePanel();
         if (_isPanelVisible)
         {
@@ -923,6 +951,11 @@ public sealed partial class MainWindow : Window
             _lastScrolledSelectedPasteId = selectedId;
             _lastScrolledGeneration = _historyStore.DisplayedGeneration;
             EnsureSelectedCardVisible(metrics);
+        }
+
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            SyncBubbleAnchor();
         }
     }
 
@@ -1326,6 +1359,12 @@ public sealed partial class MainWindow : Window
 
     private void CardStripScrollViewer_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            e.Handled = true;
+            return;
+        }
+
         var props = e.GetCurrentPoint(CardStripScrollViewer).Properties;
         if (!props.IsHorizontalMouseWheel && props.MouseWheelDelta != 0)
         {
@@ -1362,6 +1401,20 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        if (_bubbleWindow is { IsWindowVisible: true })
+        {
+            e.Handled = true;
+            if (e.Key == VirtualKey.Escape)
+            {
+                _bubbleWindow.HideBubble(restoreSearchFocus: true);
+            }
+            else
+            {
+                _bubbleWindow.RequestAttention();
+            }
+            return;
+        }
+
         if (_historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
         {
             return;
@@ -1765,6 +1818,12 @@ public sealed partial class MainWindow : Window
                 break;
 
             case ShortcutAction.HideWindow:
+                if (_bubbleWindow is { IsWindowVisible: true })
+                {
+                    _bubbleWindow.HideBubble(restoreSearchFocus: true);
+                    return;
+                }
+
                 if (_isPanelVisible && _historyStore.IsTypeMenuOpen)
                 {
                     _typeFilterFlyout?.Hide();
@@ -1826,9 +1885,11 @@ public sealed partial class MainWindow : Window
         }
 
         var managementHwnd = _managementWindow?.Hwnd ?? 0;
+        var bubbleHwnd = _bubbleWindow?.Hwnd ?? 0;
         var validTargetHwnd = triggerForegroundHwnd != 0
             && triggerForegroundHwnd != _hwnd
             && triggerForegroundHwnd != managementHwnd
+            && triggerForegroundHwnd != bubbleHwnd
             && !_pastePanelController.OwnsWindowHandle(triggerForegroundHwnd)
             && Win32Interop.IsWindow(triggerForegroundHwnd)
                 ? triggerForegroundHwnd
@@ -1914,6 +1975,146 @@ public sealed partial class MainWindow : Window
         {
             ShowNotice(error, InfoBarSeverity.Error);
         }
+    }
+
+    private void HandleEditPaste(long pasteId)
+    {
+        if (_isQuitting || !_isPanelVisible || _lifecycle.ActiveHost is not ICrossPasteHost host)
+        {
+            return;
+        }
+
+        var bubble = EnsureBubbleWindow();
+        var (searchRect, workArea, dpiScale) = ResolveBubbleAnchorMetrics();
+        var itemCenterX = ResolveCardCenterXDip(pasteId);
+
+        _activeBubblePasteId = pasteId;
+        BubbleModalBarrier.Visibility = Visibility.Visible;
+        bubble.ShowForPaste(
+            pasteId: pasteId,
+            host: host,
+            searchWindowPixelRect: searchRect,
+            dpiScale: dpiScale,
+            itemCenterXDip: itemCenterX,
+            workAreaPixelRect: workArea,
+            palette: _palette,
+            fontUri: _settingsStore.Snapshot.Font);
+    }
+
+    private BubbleEditorWindow EnsureBubbleWindow()
+    {
+        if (_bubbleWindow is not null)
+        {
+            return _bubbleWindow;
+        }
+
+        var bubble = new BubbleEditorWindow(
+            store: _bubbleStore,
+            localeStore: _localeStore,
+            dispatcher: _dispatcher,
+            ownerSearchHwnd: _hwnd,
+            getManagementHwnd: () => _managementWindow?.Hwnd ?? 0,
+            initialPalette: _palette,
+            initialFontUri: _settingsStore.Snapshot.Font);
+        bubble.ClosedBubble += OnBubbleClosed;
+        bubble.FocusLostToExternalApp += OnBubbleFocusLostToExternalApp;
+        _bubbleWindow = bubble;
+        return bubble;
+    }
+
+    private void SyncBubbleAnchor()
+    {
+        if (_bubbleWindow is not { IsWindowVisible: true } bubble)
+        {
+            return;
+        }
+
+        var (searchRect, workArea, dpiScale) = ResolveBubbleAnchorMetrics();
+        var itemCenterX = _activeBubblePasteId is long id ? ResolveCardCenterXDip(id) : null;
+        bubble.UpdateAnchor(
+            searchWindowPixelRect: searchRect,
+            dpiScale: dpiScale,
+            itemCenterXDip: itemCenterX,
+            workAreaPixelRect: workArea,
+            showAndActivate: false);
+    }
+
+    private (PixelRect SearchRect, PixelRect WorkArea, double DpiScale) ResolveBubbleAnchorMetrics()
+    {
+        var (workArea, dpiScale) = Win32Interop.GetWorkAreaMetricsForWindow(_hwnd);
+        var searchRect = Win32Interop.GetWindowPixelRect(_hwnd)
+            ?? SearchWindowMetrics.BottomDockedPixelRect(workArea, dpiScale, EffectiveSearchWindowHeight);
+        return (searchRect, workArea, dpiScale);
+    }
+
+    private double? ResolveCardCenterXDip(long pasteId)
+    {
+        var isRtl = _localeStore.IsRightToLeft;
+        var rootWidth = RootGrid.ActualWidth;
+
+        if (_cardControlsById.TryGetValue(pasteId, out var control) && control.ActualWidth > 0)
+        {
+            try
+            {
+                var transform = control.TransformToVisual(RootGrid);
+                var pt = transform.TransformPoint(new global::Windows.Foundation.Point(control.ActualWidth / 2.0, 0));
+                return BubbleWindowMetrics.ToPhysicalLeftX(pt.X, rootWidth, isRtl);
+            }
+            catch
+            {
+                // Fall back to index-based offset calculation when visual tree is updating.
+            }
+        }
+
+        var idx = _renderedCardIds.IndexOf(pasteId);
+        if (idx < 0)
+        {
+            return null;
+        }
+
+        var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
+        var stride = metrics.CardSize + SearchWindowMetrics.Padding;
+        var logicalCenterX = SearchWindowMetrics.Padding + idx * stride + metrics.CardSize / 2.0 - CardStripScrollViewer.HorizontalOffset;
+        var viewportWidth = rootWidth > 0 ? rootWidth : CardStripScrollViewer.ViewportWidth;
+        return BubbleWindowMetrics.ToPhysicalLeftX(logicalCenterX, viewportWidth, isRtl);
+    }
+
+    private void BubbleModalBarrier_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        e.Handled = true;
+        _bubbleWindow?.RequestAttention();
+    }
+
+    private void OnBubbleClosed(bool restoreSearchFocus)
+    {
+        _activeBubblePasteId = null;
+        BubbleModalBarrier.Visibility = Visibility.Collapsed;
+        if (restoreSearchFocus && _isPanelVisible && !_isQuitting)
+        {
+            Activate();
+            Win32Interop.SetForegroundWindow(_hwnd);
+            FocusSearchInput();
+        }
+    }
+
+    private void OnBubbleFocusLostToExternalApp()
+    {
+        if (_isPanelVisible && !_isQuitting)
+        {
+            HidePanel(restorePreviousFocus: false);
+        }
+    }
+
+    private void OnBubbleEditOutcome(bool saved)
+    {
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        _notificationStore.PushLocal(
+            title: _localeStore.T(saved ? "save_successful" : "save_failed"),
+            messageType: saved ? NotificationMessageType.Success : NotificationMessageType.Error);
     }
 
     private void HandleOpenPaste(long pasteId)
