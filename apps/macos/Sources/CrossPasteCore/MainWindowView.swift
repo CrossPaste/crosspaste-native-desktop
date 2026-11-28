@@ -16,6 +16,7 @@ public struct MainWindowView: View {
     @ObservedObject public var pluginsStore: PluginsStore
     @ObservedObject public var router: MainWindowRouter
     @ObservedObject private var systemAppearance: SystemAppearanceObserver
+    public let shareActionCoordinator: ShareActionCoordinator
 
     @State private var isBackHeaderHovered = false
     @State private var isDropTargeted = false
@@ -52,6 +53,7 @@ public struct MainWindowView: View {
         updateStore: UpdateCheckStore? = nil,
         pluginsStore: PluginsStore? = nil,
         router: MainWindowRouter,
+        shareActionCoordinator: ShareActionCoordinator? = nil,
         systemAppearance: SystemAppearanceObserver? = nil,
         alwaysOnTop: Bool,
         isWindowVisible: Bool = true,
@@ -75,6 +77,7 @@ public struct MainWindowView: View {
         self.updateStore = updateStore ?? UpdateCheckStore()
         self.pluginsStore = pluginsStore ?? PluginsStore()
         self.router = router
+        self.shareActionCoordinator = shareActionCoordinator ?? ShareActionCoordinator()
         self._systemAppearance = ObservedObject(wrappedValue: systemAppearance ?? .shared)
         self.alwaysOnTop = alwaysOnTop
         self.isWindowVisible = isWindowVisible
@@ -522,7 +525,12 @@ public struct MainWindowView: View {
                 notificationStore: notificationStore
             )
         case .share:
-            ShareRouteView(localeStore: localeStore)
+            ShareRouteView(
+                localeStore: localeStore,
+                notificationStore: notificationStore,
+                actionCoordinator: shareActionCoordinator,
+                isWindowVisible: isWindowVisible
+            )
         case .changeLog:
             ChangeLogView(
                 localeStore: localeStore,
