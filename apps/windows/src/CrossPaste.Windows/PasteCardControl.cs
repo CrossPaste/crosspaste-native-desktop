@@ -543,12 +543,17 @@ internal sealed partial class PasteCardControl : UserControl
         }
     }
 
-    private void TitleEditBox_LostFocus(object sender, RoutedEventArgs e)
+    internal void CommitInlineTitleEditIfActive()
     {
         if (_isEditingTitle)
         {
             _ = CommitInlineTitleEditAsync();
         }
+    }
+
+    private void TitleEditBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        CommitInlineTitleEditIfActive();
     }
 
     private async Task CommitInlineTitleEditAsync()

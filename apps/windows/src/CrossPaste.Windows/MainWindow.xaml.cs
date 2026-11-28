@@ -86,6 +86,7 @@ public sealed partial class MainWindow : Window
     private readonly List<TypeFilterRowVisual> _typeFilterRows = new();
     private bool _isSearchBoxFocused;
     private string? _lastTagBarSignature;
+    private Action? _commitActiveInlineTagEdit;
 
     private sealed record TypeFilterRowVisual(
         Border HighlightRing,
@@ -308,6 +309,7 @@ public sealed partial class MainWindow : Window
             Interlocked.Increment(ref _panelSessionId);
         }
 
+        FlushPendingInlineEdits();
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
@@ -319,6 +321,19 @@ public sealed partial class MainWindow : Window
         {
             RestoreForegroundWindow(_previousForegroundHwnd);
         }
+    }
+
+    private void FlushPendingInlineEdits()
+    {
+        if (_historyStore.EditingCardTitlePasteId is long editingPasteId
+            && _cardControlsById.TryGetValue(editingPasteId, out var editingCard))
+        {
+            editingCard.CommitInlineTitleEditIfActive();
+        }
+
+        var commitTagEdit = _commitActiveInlineTagEdit;
+        _commitActiveInlineTagEdit = null;
+        commitTagEdit?.Invoke();
     }
 
     public void TogglePanel()
@@ -1216,6 +1231,7 @@ public sealed partial class MainWindow : Window
         }
         _lastTagBarSignature = nextSig;
 
+        _commitActiveInlineTagEdit = null;
         TagBarPanel.Children.Clear();
 
         for (var i = 0; i < tags.Count; i++)
@@ -1382,6 +1398,7 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(1.5),
         };
 
+        Action? commitAction = null;
         void Finish(bool save)
         {
             if (committed)
@@ -1389,6 +1406,10 @@ public sealed partial class MainWindow : Window
                 return;
             }
             committed = true;
+            if (ReferenceEquals(_commitActiveInlineTagEdit, commitAction))
+            {
+                _commitActiveInlineTagEdit = null;
+            }
             if (save)
             {
                 onCommit(box.Text);
@@ -1398,6 +1419,8 @@ public sealed partial class MainWindow : Window
                 onCancel();
             }
         }
+        commitAction = () => Finish(save: true);
+        _commitActiveInlineTagEdit = commitAction;
 
         box.KeyDown += (_, e) =>
         {
@@ -2613,8 +2636,19 @@ public sealed partial class MainWindow : Window
 
     private async Task HandleOpenDetailAsync(long pasteId)
     {
+        if (!_isPanelVisible || _isQuitting || _isDetailDialogOpen)
+        {
+            return;
+        }
+
+        var sessionId = Volatile.Read(ref _panelSessionId);
         var detail = await _historyStore.GetPasteDetailAsync(pasteId);
-        if (detail is null || RootGrid.XamlRoot is null)
+        if (detail is null
+            || RootGrid.XamlRoot is null
+            || !_isPanelVisible
+            || _isQuitting
+            || _isDetailDialogOpen
+            || Volatile.Read(ref _panelSessionId) != sessionId)
         {
             return;
         }
