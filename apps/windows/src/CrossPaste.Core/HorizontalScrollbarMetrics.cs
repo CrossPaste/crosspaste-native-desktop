@@ -65,4 +65,16 @@ public readonly record struct HorizontalScrollbarMetrics(
         var progress = Math.Clamp(thumbOffsetX / maxThumbOffset, 0.0, 1.0);
         return progress * maxScrollOffset;
     }
+
+    /// <summary>
+    /// Determines whether the scrollbar thumb should be visible, honoring Windows'
+    /// <c>UISettings.AutoHideScrollBars</c> accessibility preference.
+    /// </summary>
+    public static bool ShouldShowThumb(
+        bool isScrollable,
+        bool autoHideScrollBars,
+        bool isTemporarilyVisible,
+        bool isHovered,
+        bool isDragging) =>
+        isScrollable && (!autoHideScrollBars || isTemporarilyVisible || isHovered || isDragging);
 }

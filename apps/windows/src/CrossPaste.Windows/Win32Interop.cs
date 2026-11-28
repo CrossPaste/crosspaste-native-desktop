@@ -429,6 +429,21 @@ internal static unsafe partial class Win32Interop
         }
 
         var monitor = MonitorFromPoint(pt, MonitorDefaultToNearest);
+        return ResolveMonitorMetrics(monitor, fallbackHwnd);
+    }
+
+    public static (PixelRect MonitorBounds, PixelRect WorkArea, double DpiScale) GetMonitorMetricsForWindow(nint hWnd)
+    {
+        var monitor = hWnd != 0
+            ? MonitorFromWindow(hWnd, MonitorDefaultToNearest)
+            : MonitorFromPoint(default, MonitorDefaultToPrimary);
+        return ResolveMonitorMetrics(monitor, hWnd);
+    }
+
+    private static (PixelRect MonitorBounds, PixelRect WorkArea, double DpiScale) ResolveMonitorMetrics(
+        nint monitor,
+        nint fallbackHwnd)
+    {
         if (monitor != 0)
         {
             var info = new MonitorInfo { cbSize = (uint)sizeof(MonitorInfo) };
@@ -451,7 +466,7 @@ internal static unsafe partial class Win32Interop
                 {
                     scale = dpiX / 96.0;
                 }
-                else
+                else if (fallbackHwnd != 0)
                 {
                     var winDpi = GetDpiForWindow(fallbackHwnd);
                     if (winDpi > 0)
@@ -464,7 +479,7 @@ internal static unsafe partial class Win32Interop
             }
         }
 
-        var fallbackDpi = GetDpiForWindow(fallbackHwnd);
+        var fallbackDpi = fallbackHwnd != 0 ? GetDpiForWindow(fallbackHwnd) : 96u;
         var fallbackScale = fallbackDpi > 0 ? fallbackDpi / 96.0 : 1.0;
         var fallbackMonitor = new PixelRect(0, 0, 1920, 1080);
         return (fallbackMonitor, new PixelRect(0, 0, 1920, 1040), fallbackScale);

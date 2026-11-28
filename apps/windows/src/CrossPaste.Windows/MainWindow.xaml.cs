@@ -282,7 +282,10 @@ public sealed partial class MainWindow : Window
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShow);
         Activate();
         Win32Interop.SetForegroundWindow(_hwnd);
-        Win32Interop.PromoteTopMost(_hwnd);
+        if (EffectiveSearchWindowCoverTaskbar)
+        {
+            Win32Interop.PromoteTopMost(_hwnd);
+        }
         _isPanelVisible = true;
         FocusSearchInput();
     }
@@ -422,9 +425,11 @@ public sealed partial class MainWindow : Window
             ? _settingsStore.Snapshot.ThemeMode
             : _historyStore.ThemeMode;
 
-    private void PositionBottomDockedOnActiveMonitor()
+    private void PositionBottomDockedOnActiveMonitor(bool useWindowMonitor = false)
     {
-        var (monitorBounds, workArea, dpiScale) = Win32Interop.GetActiveMonitorMetrics(_hwnd);
+        var (monitorBounds, workArea, dpiScale) = useWindowMonitor
+            ? Win32Interop.GetMonitorMetricsForWindow(_hwnd)
+            : Win32Interop.GetActiveMonitorMetrics(_hwnd);
         var rect = SearchWindowMetrics.BottomDockedPixelRect(
             monitorBounds,
             workArea,
@@ -435,7 +440,7 @@ public sealed partial class MainWindow : Window
         var windowId = Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_hwnd);
         var appWindow = AppWindow.GetFromWindowId(windowId);
         appWindow.MoveAndResize(new RectInt32(rect.X, rect.Y, rect.Width, rect.Height));
-        if (_isPanelVisible || _isShowingHeightPreview)
+        if ((_isPanelVisible || _isShowingHeightPreview) && EffectiveSearchWindowCoverTaskbar)
         {
             Win32Interop.PromoteTopMost(_hwnd);
         }
@@ -602,7 +607,7 @@ public sealed partial class MainWindow : Window
                 _pastePanelController.HandleDisplayChange();
                 if (_isPanelVisible || _isShowingHeightPreview)
                 {
-                    PositionBottomDockedOnActiveMonitor();
+                    PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
                 }
             });
             return false;
@@ -616,7 +621,7 @@ public sealed partial class MainWindow : Window
                 {
                     if (_isPanelVisible || _isShowingHeightPreview)
                     {
-                        PositionBottomDockedOnActiveMonitor();
+                        PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
                     }
                 });
             }
@@ -847,14 +852,14 @@ public sealed partial class MainWindow : Window
 
     private void OnSettingsChanged()
     {
-        PositionBottomDockedOnActiveMonitor();
+        PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
         SyncPastePanelSettings();
     }
 
     private void OnSharedSettingsChanged(SettingsSnapshot _)
     {
-        PositionBottomDockedOnActiveMonitor();
+        PositionBottomDockedOnActiveMonitor(useWindowMonitor: _isPanelVisible || _isShowingHeightPreview);
         ApplyThemeAndLocaleVisuals();
         SyncPastePanelSettings();
     }
@@ -2687,11 +2692,14 @@ public sealed partial class MainWindow : Window
             PositionBottomDockedOnActiveMonitor();
             ApplyThemeAndLocaleVisuals();
             Win32Interop.ShowWindow(_hwnd, Win32Interop.SwShowNoActivate);
-            Win32Interop.PromoteTopMost(_hwnd);
+            if (EffectiveSearchWindowCoverTaskbar)
+            {
+                Win32Interop.PromoteTopMost(_hwnd);
+            }
         }
         else
         {
-            PositionBottomDockedOnActiveMonitor();
+            PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
             RebuildCardStrip(forceRebind: true);
         }
     }
@@ -2709,7 +2717,7 @@ public sealed partial class MainWindow : Window
         }
         else if (_isPanelVisible)
         {
-            PositionBottomDockedOnActiveMonitor();
+            PositionBottomDockedOnActiveMonitor(useWindowMonitor: true);
             RebuildCardStrip(forceRebind: true);
         }
     }

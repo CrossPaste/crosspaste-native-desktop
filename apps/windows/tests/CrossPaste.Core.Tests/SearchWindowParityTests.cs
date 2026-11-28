@@ -266,5 +266,19 @@ public sealed class SearchWindowParityTests
         Assert.Equal(0.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(-20, 250, 1000, 3000), precision: 3);
         Assert.Equal(1500.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(375, 250, 1000, 3000), precision: 3);
         Assert.Equal(3000.0, HorizontalScrollbarMetrics.ContentOffsetXForThumbOffset(900, 250, 1000, 3000), precision: 3);
+
+        // Visibility respects Windows AutoHideScrollBars accessibility setting.
+        Assert.False(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: false, autoHideScrollBars: false, isTemporarilyVisible: true, isHovered: true, isDragging: true));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: false, isTemporarilyVisible: false, isHovered: false, isDragging: false));
+        Assert.False(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: false, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: true, isHovered: false, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: true, isDragging: false));
+        Assert.True(HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: true, autoHideScrollBars: true, isTemporarilyVisible: false, isHovered: false, isDragging: true));
     }
 }

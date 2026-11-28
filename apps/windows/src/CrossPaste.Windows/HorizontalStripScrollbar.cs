@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.UI.ViewManagement;
 
 namespace CrossPaste.Windows;
 
@@ -26,10 +27,12 @@ public sealed partial class HorizontalStripScrollbar : Grid
     private ScrollViewer? _scrollViewer;
     private FrameworkElement? _contentElement;
     private ThemePalette? _palette;
+    private UISettings? _uiSettings;
 
     private HorizontalScrollbarMetrics _lastMetrics;
     private double _lastTrackWidth;
     private double _lastContentOffsetX;
+    private bool _autoHideScrollBars = true;
     private bool _hasReceivedInitialMetrics;
     private bool _isScrollbarVisible;
     private bool _isHovered;
@@ -92,6 +95,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
             _contentElement.SizeChanged += ContentElement_SizeChanged;
         }
 
+        SubscribeSystemScrollbarPreference();
         ResetVisibility();
         SyncFromScrollViewer(revealIfOffsetChanged: false);
     }
@@ -99,6 +103,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
     public void Detach()
     {
         _hideTimer.Stop();
+        UnsubscribeSystemScrollbarPreference();
         if (_scrollViewer is not null)
         {
             _scrollViewer.ViewChanged -= ScrollViewer_ViewChanged;
@@ -213,10 +218,90 @@ public sealed partial class HorizontalStripScrollbar : Grid
         SyncFromScrollViewer(revealIfOffsetChanged: false);
     }
 
+    private void SubscribeSystemScrollbarPreference()
+    {
+        if (_uiSettings is not null)
+        {
+            return;
+        }
+
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
+        {
+            _autoHideScrollBars = true;
+            return;
+        }
+
+        try
+        {
+            _uiSettings = new UISettings();
+            _autoHideScrollBars = _uiSettings.AutoHideScrollBars;
+            _uiSettings.AutoHideScrollBarsChanged += OnAutoHideScrollBarsChanged;
+        }
+        catch
+        {
+            _uiSettings = null;
+            _autoHideScrollBars = true;
+        }
+    }
+
+    private void UnsubscribeSystemScrollbarPreference()
+    {
+        if (_uiSettings is not null)
+        {
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
+            {
+                try
+                {
+                    _uiSettings.AutoHideScrollBarsChanged -= OnAutoHideScrollBarsChanged;
+                }
+                catch
+                {
+                    // Ignore WinRT teardown races.
+                }
+            }
+            _uiSettings = null;
+        }
+    }
+
+    private void OnAutoHideScrollBarsChanged(UISettings sender, UISettingsAutoHideScrollBarsChangedEventArgs args)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
+        {
+            return;
+        }
+
+        bool autoHide;
+        try
+        {
+            autoHide = sender.AutoHideScrollBars;
+        }
+        catch
+        {
+            return;
+        }
+
+        _ = DispatcherQueue?.TryEnqueue(() => ApplyAutoHideScrollBars(autoHide));
+    }
+
+    private void ApplyAutoHideScrollBars(bool autoHide)
+    {
+        _autoHideScrollBars = autoHide;
+        if (!_autoHideScrollBars)
+        {
+            _hideTimer.Stop();
+        }
+        else if (_isScrollbarVisible && !_isHovered && !_isDragging)
+        {
+            RestartHideTimer();
+        }
+
+        UpdateThumbVisuals();
+    }
+
     private void HideTimer_Tick(object? sender, object e)
     {
         _hideTimer.Stop();
-        if (!_isHovered && !_isDragging)
+        if (_autoHideScrollBars && !_isHovered && !_isDragging)
         {
             _isScrollbarVisible = false;
             UpdateThumbVisuals();
@@ -227,7 +312,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
     {
         _isScrollbarVisible = true;
         UpdateThumbVisuals();
-        if (!_isHovered && !_isDragging)
+        if (_autoHideScrollBars && !_isHovered && !_isDragging)
         {
             RestartHideTimer();
         }
@@ -241,7 +326,12 @@ public sealed partial class HorizontalStripScrollbar : Grid
 
     private void UpdateThumbVisuals()
     {
-        var isVisible = _lastMetrics.IsScrollable && (_isScrollbarVisible || _isHovered || _isDragging);
+        var isVisible = HorizontalScrollbarMetrics.ShouldShowThumb(
+            isScrollable: _lastMetrics.IsScrollable,
+            autoHideScrollBars: _autoHideScrollBars,
+            isTemporarilyVisible: _isScrollbarVisible,
+            isHovered: _isHovered,
+            isDragging: _isDragging);
         var isActive = _isHovered || _isDragging;
 
         if (_palette is { } palette)
@@ -279,7 +369,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
             return;
         }
 
-        if (!_isDragging)
+        if (_autoHideScrollBars && !_isDragging)
         {
             RestartHideTimer();
         }
@@ -372,7 +462,7 @@ public sealed partial class HorizontalStripScrollbar : Grid
     private void EndDrag()
     {
         _isDragging = false;
-        if (!_isHovered && _lastMetrics.IsScrollable)
+        if (_autoHideScrollBars && !_isHovered && _lastMetrics.IsScrollable)
         {
             RestartHideTimer();
         }
