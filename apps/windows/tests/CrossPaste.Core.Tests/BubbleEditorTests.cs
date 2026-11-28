@@ -136,6 +136,69 @@ public sealed class BubbleEditorTests
     }
 
     [Fact]
+    public void TextDeltaHistory_SupportsUndoRedoOnMultiMegabyteTextWithinMemoryBudget()
+    {
+        // 8.5 MiB ASCII string (17 MiB in UTF-16) — two full snapshots would exceed 32 MiB,
+        // but delta history retains full undo/redo using only a few hundred bytes.
+        var large = new string('x', 8_500_000);
+        var history = new TextDeltaHistory(large);
+
+        Assert.False(history.CanUndo);
+        Assert.True(history.Push(large + "!"));
+        Assert.True(history.CanUndo);
+        Assert.True(history.TotalDeltaBytes < 1024);
+
+        Assert.True(history.Push(large + "!?"));
+        Assert.Equal(2, history.StepCount);
+
+        Assert.True(history.TryUndo(out var afterUndo1));
+        Assert.Equal(large.Length + 1, afterUndo1.Length);
+        Assert.EndsWith("!", afterUndo1, StringComparison.Ordinal);
+
+        Assert.True(history.TryUndo(out var afterUndo2));
+        Assert.Equal(large.Length, afterUndo2.Length);
+        Assert.False(history.CanUndo);
+
+        Assert.True(history.TryRedo(out var afterRedo));
+        Assert.Equal(large.Length + 1, afterRedo.Length);
+        Assert.EndsWith("!", afterRedo, StringComparison.Ordinal);
+
+        // Branching edit discards redo entries.
+        Assert.True(history.Push("prefix-" + afterRedo));
+        Assert.False(history.CanRedo);
+        Assert.StartsWith("prefix-", history.Current, StringComparison.Ordinal);
+        Assert.True(history.TryUndo(out var revertedPrefix));
+        Assert.Equal(afterRedo, revertedPrefix);
+    }
+
+    [Fact]
+    public void TextDeltaHistory_EnforcesMaxStepsAndDeltaBudget()
+    {
+        var history = new TextDeltaHistory("v0", maxSteps: 3, maxDeltaBytes: 1024);
+        history.Push("v1");
+        history.Push("v2");
+        history.Push("v3");
+        history.Push("v4"); // evicts v0 -> v1 delta
+        Assert.Equal(3, history.StepCount);
+        Assert.True(history.TryUndo(out var u1));
+        Assert.Equal("v3", u1);
+        Assert.True(history.TryUndo(out var u2));
+        Assert.Equal("v2", u2);
+        Assert.True(history.TryUndo(out var u3));
+        Assert.Equal("v1", u3);
+        Assert.False(history.TryUndo(out _));
+
+        // Delta byte budget evicts oldest deltas while keeping the newest edit undoable.
+        var budgeted = new TextDeltaHistory("seed", maxSteps: 50, maxDeltaBytes: 120);
+        budgeted.Push("seed-aaaaaaaaaa");
+        budgeted.Push("seed-aaaaaaaaaa-b");
+        Assert.True(budgeted.TotalDeltaBytes <= 120);
+        Assert.True(budgeted.CanUndo);
+        Assert.True(budgeted.TryUndo(out var prev));
+        Assert.Equal("seed-aaaaaaaaaa", prev);
+    }
+
+    [Fact]
     public void EditHistoryStack_UndoRedoBoundedCapacityAndClearRedo()
     {
         var history = new EditHistoryStack<string>("v0", maxSize: 3, comparer: StringComparer.Ordinal);
@@ -360,7 +423,8 @@ public sealed class BubbleEditorTests
         ]);
 
         var rtf = RichTextRtfCodec.ToRtf(doc, "Segoe UI");
-        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+        Assert.DoesNotContain(@"\par}", rtf, StringComparison.Ordinal);
+        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: false);
 
         Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
         var runs = decoded.Paragraphs[0].Runs;
@@ -369,6 +433,22 @@ public sealed class BubbleEditorTests
         Assert.Equal(unchecked((int)0xFFFF_FFFFu), runs[1].Style.BackgroundArgb);
         Assert.Equal(unchecked((int)0xFF1F_1F1Fu), runs[3].Style.ForegroundArgb);
         Assert.True(runs[3].Style.Bold);
+    }
+
+    [Fact]
+    public void RichTextRtfCodec_PreservesNonBreakingAndSoftHyphens()
+    {
+        // WinUI RichEditBox exports U+2011 as \_ and U+00AD as \-.
+        const string rtf = @"{\rtf1\ansi\deff0{\fonttbl{\f0\fnil Segoe UI;}}\pard non\_breaking and soft\-hyphen\par}";
+        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+
+        Assert.Single(decoded.Paragraphs);
+        Assert.Equal("non\u2011breaking and soft\u00ADhyphen", decoded.Paragraphs[0].Runs[0].Text);
+
+        // Also ensure \_ and \- count against Unicode fallback skip count after \uN.
+        const string fallbackRtf = @"{\rtf1\ansi\uc1\pard \u20013\_\u25991\-\par}";
+        var fallbackDecoded = RichTextRtfCodec.FromRtf(fallbackRtf, stripTrailingRichEditPar: true);
+        Assert.Equal("中文", fallbackDecoded.Paragraphs[0].Runs[0].Text);
     }
 
     [Fact]
@@ -391,8 +471,8 @@ public sealed class BubbleEditorTests
         ]);
 
         var rtf = RichTextRtfCodec.ToRtf(doc, "Consolas");
-        // Simulate msftedit trailing NUL/whitespace after the closing root brace.
-        var msfteditRtf = rtf + "\r\n\0 ";
+        // Simulate WinUI RichEditBox appending a single trailing \par plus trailing NUL/whitespace.
+        var msfteditRtf = rtf[..^1] + @"\par}" + "\r\n\0 ";
         var decoded = RichTextRtfCodec.FromRtf(msfteditRtf, stripTrailingRichEditPar: true);
 
         Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
@@ -443,7 +523,7 @@ public sealed class BubbleEditorTests
 
         var doc = new RichTextDocument([new RichTextParagraph(runs)]);
         var rtf = RichTextRtfCodec.ToRtf(doc, "Cascadia Code");
-        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: true);
+        var decoded = RichTextRtfCodec.FromRtf(rtf, stripTrailingRichEditPar: false);
         Assert.True(RichTextDocumentComparer.Instance.Equals(doc, decoded));
     }
 

@@ -644,6 +644,27 @@ WHERE id = :id AND
         added_size: i64,
         expected_hash: &str,
     ) -> Result<bool> {
+        self.update_paste_content_raw_json(
+            snapshot,
+            paste_item,
+            &paste_collection.to_stored_json(),
+            paste_search_content,
+            added_size,
+            expected_hash,
+        )
+    }
+
+    /// Like [`Self::update_paste_content_raw`], but writes a caller-built raw `pasteCollection`
+    /// JSON array string so callers can preserve unknown/undecodable companion entries verbatim.
+    pub fn update_paste_content_raw_json(
+        &self,
+        snapshot: &RawPasteSnapshot,
+        paste_item: &PasteItem,
+        paste_collection_json: &str,
+        paste_search_content: &str,
+        added_size: i64,
+        expected_hash: &str,
+    ) -> Result<bool> {
         let Some(expected_raw_appear) = snapshot.raw_appear_item.as_deref() else {
             return Ok(false);
         };
@@ -661,7 +682,7 @@ WHERE id = :id AND
     pasteCollection = :expectedPasteCollection",
             rusqlite::named_params! {
                 ":pasteAppearItem": paste_item.to_stored_json(),
-                ":pasteCollection": paste_collection.to_stored_json(),
+                ":pasteCollection": paste_collection_json,
                 ":pasteSearchContent": paste_search_content,
                 ":addedSize": added_size,
                 ":hash": paste_item.hash(),

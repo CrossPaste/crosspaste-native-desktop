@@ -61,7 +61,7 @@ internal sealed class BubbleEditorWindow : Window
     // Active plain-text session controls & history
     private TextBox? _plainTextBox;
     private string _plainOriginalText = string.Empty;
-    private EditHistoryStack<string>? _plainHistory;
+    private TextDeltaHistory? _plainHistory;
     private bool _suppressPlainTextChanged;
 
     // Active HTML rich-text session controls & history
@@ -70,6 +70,7 @@ internal sealed class BubbleEditorWindow : Window
     private RichTextDocument? _richCurrentDocument;
     private EditHistoryStack<RichTextDocument>? _richHistory;
     private bool _richHasPendingReadback;
+    private string? _richProgrammaticBaselinePlainText;
     private bool _suppressRichTextChanged;
 
     // Shared toolbar button references for live enable/active updates
@@ -764,6 +765,7 @@ internal sealed class BubbleEditorWindow : Window
         _richCurrentDocument = null;
         _richHistory = null;
         _richHasPendingReadback = false;
+        _richProgrammaticBaselinePlainText = null;
         _toolbarPill = null;
         _boldButton = null;
         _italicButton = null;
@@ -786,12 +788,7 @@ internal sealed class BubbleEditorWindow : Window
     private void MountPlainTextEditor(PasteEditSession session)
     {
         _plainOriginalText = BubbleColorAccessibility.NormalizeLineEndingsToLf(session.Text);
-        _plainHistory = new EditHistoryStack<string>(
-            _plainOriginalText,
-            maxSize: EditHistoryStack<string>.DefaultMaxSize,
-            comparer: StringComparer.Ordinal,
-            maxTotalWeight: EditHistoryStack<string>.DefaultMaxMemoryBytes,
-            weightSelector: RichTextDocumentHelpers.EstimatePlainTextBytes);
+        _plainHistory = new TextDeltaHistory(_plainOriginalText);
 
         var textBox = new TextBox
         {
@@ -919,9 +916,14 @@ internal sealed class BubbleEditorWindow : Window
         }
 
         var selected = textBox.SelectedText;
-        if (!string.IsNullOrEmpty(selected))
+        if (string.IsNullOrEmpty(selected))
         {
-            _ = Win32Interop.CopyPlainTextToClipboard(_hwnd, selected);
+            return;
+        }
+
+        if (!Win32Interop.CopyPlainTextToClipboard(_hwnd, selected))
+        {
+            return;
         }
 
         ReplacePlainSelection(textBox, string.Empty);
@@ -1154,6 +1156,8 @@ internal sealed class BubbleEditorWindow : Window
         try
         {
             RichEditDocumentAdapter.LoadDocument(richEdit, initialDoc, fontFamilyName);
+            richEdit.Document.GetText(TextGetOptions.None, out var baselinePlain);
+            _richProgrammaticBaselinePlainText = baselinePlain ?? string.Empty;
         }
         finally
         {
@@ -1206,10 +1210,23 @@ internal sealed class BubbleEditorWindow : Window
             return;
         }
 
+        // WinUI RichEditBox fires TextChanged asynchronously after programmatic SetText(FormatRtf)
+        // returns (and rapid Undo/Redo can queue multiple echoes). Keep matching echoes silent
+        // without touching the redo stack until the text actually diverges from the baseline.
+        if (_richProgrammaticBaselinePlainText is string baseline)
+        {
+            _richEditBox.Document.GetText(TextGetOptions.None, out var currentPlain);
+            if (string.Equals(currentPlain ?? string.Empty, baseline, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _richProgrammaticBaselinePlainText = null;
+        }
+
         // Defer full RTF readback until typing pauses (300 ms debounce), matching Kotlin
         // `PasteHtmlEditContentView.kt` so keystrokes never block the UI thread on large documents.
+        // Do not clear redo eagerly before readback confirms the document actually diverged.
         _richHasPendingReadback = true;
-        _richHistory?.ClearRedo();
         ScheduleRichHistoryDebounce();
         UpdateToolbarButtonStates();
     }
@@ -1386,6 +1403,7 @@ internal sealed class BubbleEditorWindow : Window
         {
             CancelRichDebounce();
             _richHasPendingReadback = false;
+            _richProgrammaticBaselinePlainText = null;
             var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
             _richHistory?.ClearRedo();
             _richCurrentDocument = updated;
@@ -1425,8 +1443,15 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformRichRedo()
     {
-        if (_store.IsSaving || !RichCanRedo || _richHistory is null || _richEditBox is null)
+        if (_store.IsSaving || _richHistory is null || _richEditBox is null)
         {
+            return;
+        }
+
+        FlushPendingRichReadback(pushToHistory: false);
+        if (!RichCanRedo)
+        {
+            UpdateToolbarButtonStates();
             return;
         }
 
@@ -1457,6 +1482,7 @@ internal sealed class BubbleEditorWindow : Window
                 doc,
                 FontUriHelper.FamilyNameFromUri(_fontUri));
             _richEditBox.Document.GetText(TextGetOptions.None, out var fullText);
+            _richProgrammaticBaselinePlainText = fullText ?? string.Empty;
             var maxPos = Math.Max(0, (fullText?.Length ?? 1) - 1);
             var clamped = Math.Clamp(prevStart, 0, maxPos);
             _richEditBox.Document.Selection.SetRange(clamped, clamped);

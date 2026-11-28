@@ -339,6 +339,180 @@ public sealed class EditHistoryStack<T>
 }
 
 /// <summary>
+/// Bounded undo/redo history for plain-text editing backed by compact single-edit string deltas
+/// (<c>Position</c>, <c>Removed</c>, <c>Inserted</c>).
+///
+/// Stores only a single copy of the current text plus up to 50 edit deltas capped by a total
+/// delta byte budget, so editing even multi-megabyte logs preserves full undo/redo steps using
+/// kilobytes instead of hundreds of megabytes of duplicate full-string snapshots.
+/// </summary>
+public sealed class TextDeltaHistory
+{
+    public const int DefaultMaxSteps = EditHistoryStack<string>.DefaultMaxSize;
+    public const long DefaultMaxDeltaBytes = EditHistoryStack<string>.DefaultMaxMemoryBytes;
+
+    private readonly record struct Delta(int Position, string Removed, string Inserted, long WeightBytes);
+
+    private readonly List<Delta> _deltas = new();
+    private readonly long _maxDeltaBytes;
+    private long _totalDeltaBytes;
+    private int _appliedCount;
+
+    public TextDeltaHistory(
+        string initialText,
+        int maxSteps = DefaultMaxSteps,
+        long maxDeltaBytes = DefaultMaxDeltaBytes)
+    {
+        Current = initialText ?? string.Empty;
+        MaxSteps = Math.Max(1, maxSteps);
+        _maxDeltaBytes = Math.Max(1L, maxDeltaBytes);
+    }
+
+    public int MaxSteps { get; }
+    public string Current { get; private set; }
+    public bool CanUndo => _appliedCount > 0;
+    public bool CanRedo => _appliedCount < _deltas.Count;
+    public int StepCount => _deltas.Count;
+    public long TotalDeltaBytes => _totalDeltaBytes;
+
+    public bool Push(string nextText)
+    {
+        nextText ??= string.Empty;
+        if (string.Equals(nextText, Current, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // Discard any redo branch above the current cursor.
+        if (_appliedCount < _deltas.Count)
+        {
+            for (var i = _appliedCount; i < _deltas.Count; i++)
+            {
+                _totalDeltaBytes -= _deltas[i].WeightBytes;
+            }
+            _deltas.RemoveRange(_appliedCount, _deltas.Count - _appliedCount);
+        }
+
+        var delta = ComputeDelta(Current, nextText);
+        Current = nextText;
+
+        _deltas.Add(delta);
+        _totalDeltaBytes += delta.WeightBytes;
+
+        if (_deltas.Count > MaxSteps)
+        {
+            var overflow = _deltas.Count - MaxSteps;
+            for (var i = 0; i < overflow; i++)
+            {
+                _totalDeltaBytes -= _deltas[i].WeightBytes;
+            }
+            _deltas.RemoveRange(0, overflow);
+        }
+
+        // Evict oldest deltas while over budget, always keeping at least the most recent edit
+        // when it fits within budget so single-character edits on large texts stay undoable.
+        var evictCount = 0;
+        while (_deltas.Count - evictCount > 1 && _totalDeltaBytes > _maxDeltaBytes)
+        {
+            _totalDeltaBytes -= _deltas[evictCount].WeightBytes;
+            evictCount++;
+        }
+        if (evictCount > 0)
+        {
+            _deltas.RemoveRange(0, evictCount);
+        }
+
+        // If a single massive replacement delta alone exceeds the budget, cap it rather than
+        // retaining unbounded memory.
+        if (_deltas.Count == 1 && _totalDeltaBytes > _maxDeltaBytes)
+        {
+            _deltas.Clear();
+            _totalDeltaBytes = 0;
+        }
+
+        _appliedCount = _deltas.Count;
+        return true;
+    }
+
+    public bool TryUndo(out string previous)
+    {
+        if (!CanUndo)
+        {
+            previous = Current;
+            return false;
+        }
+
+        var delta = _deltas[_appliedCount - 1];
+        _appliedCount--;
+        Current = ApplyInverse(Current, delta);
+        previous = Current;
+        return true;
+    }
+
+    public bool TryRedo(out string next)
+    {
+        if (!CanRedo)
+        {
+            next = Current;
+            return false;
+        }
+
+        var delta = _deltas[_appliedCount];
+        _appliedCount++;
+        Current = ApplyForward(Current, delta);
+        next = Current;
+        return true;
+    }
+
+    public void Reset(string text)
+    {
+        Current = text ?? string.Empty;
+        _deltas.Clear();
+        _totalDeltaBytes = 0;
+        _appliedCount = 0;
+    }
+
+    private static Delta ComputeDelta(string oldText, string newText)
+    {
+        var oldLen = oldText.Length;
+        var newLen = newText.Length;
+        var minLen = Math.Min(oldLen, newLen);
+
+        var prefix = 0;
+        while (prefix < minLen && oldText[prefix] == newText[prefix])
+        {
+            prefix++;
+        }
+
+        var suffix = 0;
+        var maxSuffix = minLen - prefix;
+        while (suffix < maxSuffix && oldText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix])
+        {
+            suffix++;
+        }
+
+        var removedLen = oldLen - prefix - suffix;
+        var insertedLen = newLen - prefix - suffix;
+        var removed = removedLen > 0 ? oldText.Substring(prefix, removedLen) : string.Empty;
+        var inserted = insertedLen > 0 ? newText.Substring(prefix, insertedLen) : string.Empty;
+        var weight = 64L + ((long)removedLen + insertedLen) * 2L;
+        return new Delta(prefix, removed, inserted, weight);
+    }
+
+    private static string ApplyForward(string text, Delta delta) =>
+        string.Concat(
+            text.AsSpan(0, delta.Position),
+            delta.Inserted,
+            text.AsSpan(delta.Position + delta.Removed.Length));
+
+    private static string ApplyInverse(string text, Delta delta) =>
+        string.Concat(
+            text.AsSpan(0, delta.Position),
+            delta.Removed,
+            text.AsSpan(delta.Position + delta.Inserted.Length));
+}
+
+/// <summary>
 /// Contrast helper matching Kotlin <c>PasteHtmlEditContentView.kt</c>
 /// (<c>ColorAccessibility.isDarkColor</c>).
 /// </summary>

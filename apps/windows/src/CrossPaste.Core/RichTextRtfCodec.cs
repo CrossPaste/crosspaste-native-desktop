@@ -65,10 +65,11 @@ public static unsafe partial class RichTextRtfCodec
 
     /// <summary>
     /// Serializes a <see cref="RichTextDocument"/> into compact RTF 1.x suitable for single-call
-    /// bulk import into WinUI <c>RichEditBox</c>. Every paragraph ends with <c>\par</c> so
-    /// msftedit preserves empty and trailing-blank paragraphs 1:1. Auto-colored runs use
-    /// <c>\cf0</c> / <c>\highlight0</c>; explicit colors use distinct non-zero <c>\colortbl</c>
-    /// indices even when their RGB matches the current theme's default ink or background color.
+    /// bulk import into WinUI <c>RichEditBox</c>. Writes <c>\par</c> strictly between paragraphs
+    /// (leaving the final end-of-document marker to the control) so repeated save round-trips
+    /// never append extra blank lines. Auto-colored runs use <c>\cf0</c> / <c>\highlight0</c>;
+    /// explicit colors use distinct non-zero <c>\colortbl</c> indices even when their RGB matches
+    /// the current theme's default ink or background color.
     /// </summary>
     public static string ToRtf(
         RichTextDocument? document,
@@ -139,6 +140,10 @@ public static unsafe partial class RichTextRtfCodec
 
         for (var p = 0; p < normalized.Paragraphs.Length; p++)
         {
+            if (p > 0)
+            {
+                sb.Append(@"\par");
+            }
             sb.Append(paragraphPrefix);
 
             var curBold = false;
@@ -204,10 +209,6 @@ public static unsafe partial class RichTextRtfCodec
 
                 AppendEscapedRtfText(sb, run.Text);
             }
-
-            // Terminate every paragraph with \par so msftedit preserves empty and trailing-blank
-            // paragraphs symmetrically with GetText(TextGetOptions.FormatRtf).
-            sb.Append(@"\par");
         }
 
         sb.Append('}');
@@ -482,6 +483,7 @@ public static unsafe partial class RichTextRtfCodec
                     i++;
                     continue;
                 }
+                // Non-breaking hyphen (\_ -> U+2011) and optional/soft hyphen (\- -> U+00AD)
                 if (next == '_')
                 {
                     FlushHexBytes();
@@ -489,7 +491,7 @@ public static unsafe partial class RichTextRtfCodec
                     if (!state.SkipGroup && !state.IsColorTable && !state.IsFontTable)
                     {
                         if (skipFallbackCount > 0) skipFallbackCount--;
-                        else AppendChar('-');
+                        else AppendChar('\u2011');
                     }
                     i++;
                     continue;
@@ -498,6 +500,11 @@ public static unsafe partial class RichTextRtfCodec
                 {
                     FlushHexBytes();
                     groupJustOpened = false;
+                    if (!state.SkipGroup && !state.IsColorTable && !state.IsFontTable)
+                    {
+                        if (skipFallbackCount > 0) skipFallbackCount--;
+                        else AppendChar('\u00AD');
+                    }
                     i++;
                     continue;
                 }
