@@ -527,6 +527,30 @@ mod tests {
     }
 
     #[test]
+    fn busy_configured_port_falls_back_and_persists_resolved_port() {
+        let blocker = std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+
+        let dir = tempfile::tempdir().unwrap();
+        let single = single_instance_for(dir.path(), test_config(i32::from(busy_port)));
+        let mut host = start_test_host(LaunchMode::Gui, single)
+            .expect("host should fall back to an ephemeral port when configured port is busy");
+
+        let SyncStartupState::Running { port } = *host.sync_state() else {
+            panic!("expected sync server to run, got {:?}", host.sync_state());
+        };
+        assert_ne!(port, 0);
+        assert_ne!(port, busy_port);
+        assert_eq!(
+            host.app().unwrap().config_manager().current().port,
+            i32::from(port)
+        );
+
+        host.shutdown();
+        drop(blocker);
+    }
+
+    #[test]
     fn gui_degrades_gracefully_when_sync_port_cannot_bind_and_keeps_local_history_usable() {
         let dir = tempfile::tempdir().unwrap();
         let pid_path = dir.path().join(PID_FILE_NAME);

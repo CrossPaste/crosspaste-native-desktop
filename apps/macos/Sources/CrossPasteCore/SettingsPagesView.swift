@@ -193,17 +193,284 @@ struct SettingSwitchRow: View {
     }
 }
 
-private struct SettingNumberRow: View {
+/// Pure stepping and numeric-draft validation helpers matching Kotlin `Counter.kt` (`Long` + `rule`).
+public enum CounterControlLogic {
+    public struct DraftChangeResult: Equatable, Sendable {
+        public let displayText: String
+        public let lastValidText: String
+        public let committedValue: Int64?
+
+        public init(displayText: String, lastValidText: String, committedValue: Int64?) {
+            self.displayText = displayText
+            self.lastValidText = lastValidText
+            self.committedValue = committedValue
+        }
+    }
+
+    public static func steppedValue(
+        current: Int64,
+        delta: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> Int64? {
+        let (next, overflow) = current.addingReportingOverflow(delta)
+        guard !overflow, next >= minimum else { return nil }
+        if let maximum, next > maximum {
+            return nil
+        }
+        return next
+    }
+
+    public static func canStep(
+        current: Int64,
+        delta: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> Bool {
+        steppedValue(current: current, delta: delta, minimum: minimum, maximum: maximum) != nil
+    }
+
+    /// Parses whole digit-only text input matching Kotlin `Counter.kt` (`s.isNotEmpty() && s.all { it.isDigit() }`).
+    public static func parseLiveInput(
+        _ raw: String,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> Int64? {
+        guard !raw.isEmpty, raw.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return nil
+        }
+        guard let parsed = Int64(raw), parsed >= minimum else {
+            return nil
+        }
+        if let maximum, parsed > maximum {
+            return nil
+        }
+        return parsed
+    }
+
+    /// Validates an entire draft edit without stripping invalid characters into a different number.
+    ///
+    /// - Empty string is kept transiently so the user can clear the field before typing a new number.
+    /// - Any non-digit, negative, decimal, overflow, or out-of-range string (e.g. `"-1"`, `"1.5"`) is
+    ///   rejected and reverts to `lastValidText` without emitting a `committedValue`.
+    public static func handleDraftChange(
+        newText: String,
+        lastValidText: String,
+        currentValue: Int64,
+        minimum: Int64,
+        maximum: Int64? = nil
+    ) -> DraftChangeResult {
+        if newText.isEmpty {
+            return DraftChangeResult(
+                displayText: "",
+                lastValidText: lastValidText,
+                committedValue: nil
+            )
+        }
+        if let parsed = parseLiveInput(newText, minimum: minimum, maximum: maximum) {
+            return DraftChangeResult(
+                displayText: newText,
+                lastValidText: newText,
+                committedValue: parsed != currentValue ? parsed : nil
+            )
+        }
+        return DraftChangeResult(
+            displayText: lastValidText,
+            lastValidText: lastValidText,
+            committedValue: nil
+        )
+    }
+}
+
+/// Unified bordered `[- | value unit | +]` counter matching Kotlin `Counter.kt` 1:1.
+struct CrossPasteCounterControl: View {
+    let value: Int64
+    let minimum: Int64
+    var maximum: Int64? = nil
+    var step: Int64 = 1
+    let unit: String
+    var isEnabled: Bool = true
+    let onChange: (Int64) -> Void
+
+    @Environment(\.crossPasteTheme) private var theme
+    @State private var draftText: String = ""
+    @State private var lastValidText: String = ""
+    @State private var isDecrementHovered = false
+    @State private var isIncrementHovered = false
+    @FocusState private var isFocused: Bool
+
+    private static let disabledAlpha: Double = 0.38
+
+    var body: some View {
+        let contentColor = isEnabled
+            ? theme.onSurface
+            : theme.onSurface.opacity(Self.disabledAlpha)
+        let baseIconTint = isEnabled
+            ? theme.onSurfaceVariant
+            : theme.onSurfaceVariant.opacity(Self.disabledAlpha)
+        let canDecrement = isEnabled
+            && CounterControlLogic.canStep(current: value, delta: -step, minimum: minimum, maximum: maximum)
+        let canIncrement = isEnabled
+            && CounterControlLogic.canStep(current: value, delta: step, minimum: minimum, maximum: maximum)
+        let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny, style: .continuous)
+
+        HStack(spacing: 0) {
+            Button {
+                if let next = CounterControlLogic.steppedValue(
+                    current: value,
+                    delta: -step,
+                    minimum: minimum,
+                    maximum: maximum
+                ) {
+                    commit(next)
+                }
+            } label: {
+                CrossPasteIconView(.remove, size: CrossPasteUISize.medium)
+                    .foregroundStyle(canDecrement ? baseIconTint : theme.onSurfaceVariant.opacity(Self.disabledAlpha))
+                    .frame(width: CrossPasteUISize.xxxLarge, height: CrossPasteUISize.xxxLarge)
+                    .background(isDecrementHovered && canDecrement ? theme.onSurface.opacity(0.05) : Color.clear)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canDecrement)
+            .onHover { isDecrementHovered = $0 }
+            .accessibilityLabel("Decrease")
+
+            Rectangle()
+                .fill(theme.outlineVariant)
+                .frame(width: CrossPasteUISize.tiny5X, height: CrossPasteUISize.xxxLarge)
+
+            HStack(spacing: 0) {
+                TextField("", text: $draftText)
+                    .textFieldStyle(.plain)
+                    .font(theme.font(size: 13, weight: .medium).monospacedDigit())
+                    .foregroundStyle(contentColor)
+                    .multilineTextAlignment(.trailing)
+                    .frame(minWidth: CrossPasteUISize.xLarge)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .focused($isFocused)
+                    .disabled(!isEnabled)
+                    .onChange(of: draftText) { _, newValue in
+                        let outcome = CounterControlLogic.handleDraftChange(
+                            newText: newValue,
+                            lastValidText: lastValidText,
+                            currentValue: value,
+                            minimum: minimum,
+                            maximum: maximum
+                        )
+                        if outcome.displayText != newValue {
+                            draftText = outcome.displayText
+                        }
+                        lastValidText = outcome.lastValidText
+                        if let committed = outcome.committedValue {
+                            onChange(committed)
+                        }
+                    }
+                    .onSubmit {
+                        normalizeDraftOnCommit()
+                    }
+
+                if !unit.isEmpty {
+                    Text(" \(unit)")
+                        .font(theme.font(size: 13, weight: .medium))
+                        .foregroundStyle(contentColor)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, CrossPasteUISize.tiny)
+            .frame(minWidth: CrossPasteUISize.giant, minHeight: CrossPasteUISize.xxxLarge)
+
+            Rectangle()
+                .fill(theme.outlineVariant)
+                .frame(width: CrossPasteUISize.tiny5X, height: CrossPasteUISize.xxxLarge)
+
+            Button {
+                if let next = CounterControlLogic.steppedValue(
+                    current: value,
+                    delta: step,
+                    minimum: minimum,
+                    maximum: maximum
+                ) {
+                    commit(next)
+                }
+            } label: {
+                CrossPasteIconView(.add, size: CrossPasteUISize.medium)
+                    .foregroundStyle(canIncrement ? baseIconTint : theme.onSurfaceVariant.opacity(Self.disabledAlpha))
+                    .frame(width: CrossPasteUISize.xxxLarge, height: CrossPasteUISize.xxxLarge)
+                    .background(isIncrementHovered && canIncrement ? theme.onSurface.opacity(0.05) : Color.clear)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canIncrement)
+            .onHover { isIncrementHovered = $0 }
+            .accessibilityLabel("Increase")
+        }
+        .frame(height: CrossPasteUISize.xxxLarge)
+        .background(theme.surface)
+        .clipShape(shape)
+        .overlay(
+            shape.stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
+        )
+        .onAppear {
+            let text = "\(value)"
+            draftText = text
+            lastValidText = text
+        }
+        .onChange(of: value) { _, next in
+            let parsedDraft = CounterControlLogic.parseLiveInput(
+                draftText,
+                minimum: minimum,
+                maximum: maximum
+            )
+            if !isFocused || parsedDraft != next {
+                let text = "\(next)"
+                draftText = text
+                lastValidText = text
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused {
+                normalizeDraftOnCommit()
+            }
+        }
+    }
+
+    private func normalizeDraftOnCommit() {
+        if let parsed = CounterControlLogic.parseLiveInput(
+            draftText,
+            minimum: minimum,
+            maximum: maximum
+        ) {
+            commit(parsed)
+        } else {
+            let text = "\(value)"
+            draftText = text
+            lastValidText = text
+        }
+    }
+
+    private func commit(_ next: Int64) {
+        let text = "\(next)"
+        draftText = text
+        lastValidText = text
+        if next != value {
+            onChange(next)
+        }
+    }
+}
+
+private struct SettingCounterRow: View {
     let title: String
     var subtitle: String? = nil
     var icon: CrossPasteIcon? = nil
     var iconColor: IconColorPair? = nil
     var isSmall: Bool = true
-    let value: Int
-    let range: ClosedRange<Int>
-    let step: Int
-    let unitSuffix: String
-    let onChange: (Int) -> Void
+    let value: Int64
+    let minimum: Int64
+    var maximum: Int64? = nil
+    var step: Int64 = 1
+    let unit: String
+    let onChange: (Int64) -> Void
 
     @Environment(\.crossPasteTheme) private var theme
 
@@ -216,6 +483,7 @@ private struct SettingNumberRow: View {
                 Text(title)
                     .font(theme.font(size: 14, weight: .regular))
                     .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(theme.font(size: 12, weight: .regular))
@@ -224,25 +492,17 @@ private struct SettingNumberRow: View {
                 }
             }
             Spacer(minLength: CrossPasteUISize.tiny)
-            HStack(spacing: 6) {
-                Text("\(value)\(unitSuffix)")
-                    .font(theme.font(size: 13, weight: .medium).monospacedDigit())
-                    .foregroundStyle(theme.onSurfaceVariant)
-                Stepper(
-                    "",
-                    value: Binding(
-                        get: { value },
-                        set: { onChange($0) }
-                    ),
-                    in: range,
-                    step: step
-                )
-                .labelsHidden()
-                .controlSize(.small)
-            }
+            CrossPasteCounterControl(
+                value: value,
+                minimum: minimum,
+                maximum: maximum,
+                step: step,
+                unit: unit,
+                onChange: onChange
+            )
         }
         .padding(.horizontal, CrossPasteUISize.medium)
-        .padding(.vertical, isSmall ? 8 : 12)
+        .padding(.vertical, isSmall ? 6 : 12)
         .frame(
             minHeight: isSmall
                 ? CrossPasteUISize.smallSettingRowMinHeight
@@ -1561,6 +1821,90 @@ private struct SourceCandidateRow: View {
 
 // MARK: - Network / Sync (`NetworkSettingsContentView.kt` & `DesktopNetworkSettingsContentView.kt`)
 
+/// 1:1 metadata for Sync Settings rows matching Kotlin `NetworkSettingsContentView.kt` & `PasteTypeExt.kt`.
+public enum SyncSettingsSpec {
+    /// Minimum allowed `maxSyncFileSize` (MB), matching Kotlin `Counter(rule = { it >= 0 })`
+    /// with no artificial UI upper cap so stored/CLI values display verbatim.
+    public static let minSyncFileSizeMib: Int64 = 0
+
+    /// Formats the sync listener port matching Kotlin `if (config.port <= 0) "unknown" else config.port.toString()`.
+    public static func formatPort(_ port: UInt16, unknownLabel: String) -> String {
+        port == 0 ? unknownLabel : "\(port)"
+    }
+
+    public enum ContentTypeKind: Equatable, Sendable {
+        case text
+        case url
+        case html
+        case rtf
+        case image
+        case file
+        case color
+    }
+
+    public struct ContentTypeItem: Equatable, Sendable {
+        public let kind: ContentTypeKind
+        public let localizationKey: String
+        public let icon: CrossPasteIcon
+
+        public init(kind: ContentTypeKind, localizationKey: String, icon: CrossPasteIcon) {
+            self.kind = kind
+            self.localizationKey = localizationKey
+            self.icon = icon
+        }
+    }
+
+    /// Exact order and icons from Kotlin `NetworkSettingsContentView.kt` + `PasteTypeExt.kt`.
+    public static let contentTypeItems: [ContentTypeItem] = [
+        ContentTypeItem(kind: .text, localizationKey: "sync_text", icon: .title),
+        ContentTypeItem(kind: .url, localizationKey: "sync_url", icon: .link),
+        ContentTypeItem(kind: .html, localizationKey: "sync_html", icon: .code),
+        ContentTypeItem(kind: .rtf, localizationKey: "sync_rtf", icon: .article),
+        ContentTypeItem(kind: .image, localizationKey: "sync_image", icon: .image),
+        ContentTypeItem(kind: .file, localizationKey: "sync_file", icon: .docs),
+        ContentTypeItem(kind: .color, localizationKey: "sync_color", icon: .palette),
+    ]
+
+    public static func isEnabled(_ kind: ContentTypeKind, in snapshot: SettingsSnapshot) -> Bool {
+        switch kind {
+        case .text: return snapshot.enableSyncText
+        case .url: return snapshot.enableSyncUrl
+        case .html: return snapshot.enableSyncHtml
+        case .rtf: return snapshot.enableSyncRtf
+        case .image: return snapshot.enableSyncImage
+        case .file: return snapshot.enableSyncFile
+        case .color: return snapshot.enableSyncColor
+        }
+    }
+
+    public static func patch(for kind: ContentTypeKind, enabled: Bool) -> SettingsPatch {
+        switch kind {
+        case .text: return SettingsPatch(enableSyncText: enabled)
+        case .url: return SettingsPatch(enableSyncUrl: enabled)
+        case .html: return SettingsPatch(enableSyncHtml: enabled)
+        case .rtf: return SettingsPatch(enableSyncRtf: enabled)
+        case .image: return SettingsPatch(enableSyncImage: enabled)
+        case .file: return SettingsPatch(enableSyncFile: enabled)
+        case .color: return SettingsPatch(enableSyncColor: enabled)
+        }
+    }
+
+    public static func iconColor(
+        for kind: ContentTypeKind,
+        in typeIcons: PasteTypeIconColorSet
+    ) -> IconColorPair {
+        switch kind {
+        case .text: return typeIcons.text
+        case .url: return typeIcons.url
+        case .html: return typeIcons.html
+        case .rtf: return typeIcons.rtf
+        case .image: return typeIcons.image
+        case .file: return typeIcons.file
+        case .color: return typeIcons.color
+        }
+    }
+}
+
 struct NetworkSettingsView: View {
     @ObservedObject var localeStore: LocaleStore
     @ObservedObject var settingsStore: SettingsStore
@@ -1570,7 +1914,7 @@ struct NetworkSettingsView: View {
 
     var body: some View {
         let s = settingsStore.snapshot
-        let portText = s.port == 0 ? localeStore.t("unknown") : "\(s.port)"
+        let portText = SyncSettingsSpec.formatPort(s.port, unknownLabel: localeStore.t("unknown"))
         let typeIcons = theme.palette.pasteTypeIcons
 
         MainWindowScrollView {
@@ -1601,20 +1945,16 @@ struct NetworkSettingsView: View {
                         HStack {
                             Text(localeStore.t("no_network_interface_available"))
                                 .font(theme.font(size: 14, weight: .regular))
-                                .foregroundStyle(theme.onSurfaceVariant)
+                                .foregroundStyle(theme.onSurface)
                             Spacer()
                         }
                         .padding(.horizontal, CrossPasteUISize.medium)
-                        .padding(.vertical, 8)
                         .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
                     } else {
                         ForEach(
                             Array(settingsStore.networkInterfaces.enumerated()),
                             id: \.offset
-                        ) { index, info in
-                            if index > 0 {
-                                SettingRowDivider()
-                            }
+                        ) { _, info in
                             let isChecked = s.useNetworkInterfaces.contains(info.name)
                             NetworkInterfaceCheckboxRow(
                                 info: info,
@@ -1641,7 +1981,7 @@ struct NetworkSettingsView: View {
                             .foregroundStyle(theme.onSurface)
                         Spacer(minLength: CrossPasteUISize.tiny)
                         Text(portText)
-                            .font(theme.font(size: 13, weight: .medium).monospacedDigit())
+                            .font(theme.font(size: 14, weight: .regular).monospacedDigit())
                             .foregroundStyle(theme.onSurfaceVariant)
                     }
                     .padding(.horizontal, CrossPasteUISize.medium)
@@ -1672,22 +2012,27 @@ struct NetworkSettingsView: View {
                         isSmall: true,
                         isOn: s.enabledSyncFileSizeLimit
                     ) { v in
-                        settingsStore.update(SettingsPatch(enabledSyncFileSizeLimit: v))
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            _ = settingsStore.update(SettingsPatch(enabledSyncFileSizeLimit: v))
+                        }
                     }
                     if s.enabledSyncFileSizeLimit {
-                        SettingRowDivider()
-                        SettingNumberRow(
-                            title: localeStore.t("max_sync_file_size"),
-                            icon: .docs,
-                            iconColor: theme.iconColors.red,
-                            isSmall: true,
-                            value: Int(s.maxSyncFileSizeMib),
-                            range: 1...4096,
-                            step: 16,
-                            unitSuffix: " MB"
-                        ) { v in
-                            settingsStore.update(SettingsPatch(maxSyncFileSizeMib: Int64(v)))
+                        VStack(spacing: 0) {
+                            SettingRowDivider()
+                            SettingCounterRow(
+                                title: localeStore.t("max_sync_file_size"),
+                                icon: .docs,
+                                iconColor: theme.iconColors.red,
+                                isSmall: true,
+                                value: s.maxSyncFileSizeMib,
+                                minimum: SyncSettingsSpec.minSyncFileSizeMib,
+                                step: 1,
+                                unit: "MB"
+                            ) { v in
+                                settingsStore.update(SettingsPatch(maxSyncFileSizeMib: v))
+                            }
                         }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                     SettingRowDivider()
                     SettingSwitchRow(
@@ -1697,19 +2042,24 @@ struct NetworkSettingsView: View {
                         isSmall: true,
                         isOn: s.enableAutoPastePull
                     ) { v in
-                        settingsStore.update(SettingsPatch(enableAutoPastePull: v))
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            _ = settingsStore.update(SettingsPatch(enableAutoPastePull: v))
+                        }
                     }
                     if s.enableAutoPastePull {
-                        SettingRowDivider()
-                        SettingSwitchRow(
-                            title: localeStore.t("auto_pull_write_clipboard"),
-                            icon: .contentPaste,
-                            iconColor: theme.iconColors.purple,
-                            isSmall: true,
-                            isOn: s.enableAutoPullWriteClipboard
-                        ) { v in
-                            settingsStore.update(SettingsPatch(enableAutoPullWriteClipboard: v))
+                        VStack(spacing: 0) {
+                            SettingRowDivider()
+                            SettingSwitchRow(
+                                title: localeStore.t("auto_pull_write_clipboard"),
+                                icon: .contentPaste,
+                                iconColor: theme.iconColors.purple,
+                                isSmall: true,
+                                isOn: s.enableAutoPullWriteClipboard
+                            ) { v in
+                                settingsStore.update(SettingsPatch(enableAutoPullWriteClipboard: v))
+                            }
                         }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                     SettingRowDivider()
                     SettingSwitchRow(
@@ -1722,6 +2072,8 @@ struct NetworkSettingsView: View {
                         settingsStore.update(SettingsPatch(enableClipboardRelay: v))
                     }
                 }
+                .animation(.easeInOut(duration: 0.2), value: s.enabledSyncFileSizeLimit)
+                .animation(.easeInOut(duration: 0.2), value: s.enableAutoPastePull)
 
                 SettingSectionHeader(
                     title: localeStore.t("sync_content_types"),
@@ -1729,74 +2081,19 @@ struct NetworkSettingsView: View {
                 )
 
                 SettingSectionCard {
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_text"),
-                        icon: .article,
-                        iconColor: typeIcons.text,
-                        isSmall: true,
-                        isOn: s.enableSyncText
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncText: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_url"),
-                        icon: .link,
-                        iconColor: typeIcons.url,
-                        isSmall: true,
-                        isOn: s.enableSyncUrl
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncUrl: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_html"),
-                        icon: .code,
-                        iconColor: typeIcons.html,
-                        isSmall: true,
-                        isOn: s.enableSyncHtml
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncHtml: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_rtf"),
-                        icon: .title,
-                        iconColor: typeIcons.rtf,
-                        isSmall: true,
-                        isOn: s.enableSyncRtf
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncRtf: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_image"),
-                        icon: .image,
-                        iconColor: typeIcons.image,
-                        isSmall: true,
-                        isOn: s.enableSyncImage
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncImage: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_file"),
-                        icon: .folder,
-                        iconColor: typeIcons.file,
-                        isSmall: true,
-                        isOn: s.enableSyncFile
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncFile: v))
-                    }
-                    SettingRowDivider()
-                    SettingSwitchRow(
-                        title: localeStore.t("sync_color"),
-                        icon: .palette,
-                        iconColor: typeIcons.color,
-                        isSmall: true,
-                        isOn: s.enableSyncColor
-                    ) { v in
-                        settingsStore.update(SettingsPatch(enableSyncColor: v))
+                    ForEach(Array(SyncSettingsSpec.contentTypeItems.enumerated()), id: \.offset) { index, item in
+                        if index > 0 {
+                            SettingRowDivider()
+                        }
+                        SettingSwitchRow(
+                            title: localeStore.t(item.localizationKey),
+                            icon: item.icon,
+                            iconColor: SyncSettingsSpec.iconColor(for: item.kind, in: typeIcons),
+                            isSmall: true,
+                            isOn: SyncSettingsSpec.isEnabled(item.kind, in: s)
+                        ) { v in
+                            settingsStore.update(SyncSettingsSpec.patch(for: item.kind, enabled: v))
+                        }
                     }
                 }
 
@@ -1809,12 +2106,12 @@ struct NetworkSettingsView: View {
                     SettingSectionCard {
                         HStack {
                             Text(localeStore.t("no_blocked_devices"))
-                                .font(theme.font(size: 13, weight: .regular))
-                                .foregroundStyle(theme.onSurfaceVariant)
+                                .font(theme.font(size: 14, weight: .regular))
+                                .foregroundStyle(theme.onSurface)
                             Spacer()
                         }
                         .padding(.horizontal, CrossPasteUISize.medium)
-                        .padding(.vertical, 12)
+                        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
                     }
                 } else {
                     VStack(spacing: CrossPasteUISize.tiny) {
@@ -1835,6 +2132,58 @@ struct NetworkSettingsView: View {
     }
 }
 
+/// 1:1 compact checkbox matching Kotlin `SettingCheckboxView.kt` (`CompactCheckbox`: `16×16`, radius `4`).
+private struct CompactCheckboxView: View {
+    let isChecked: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: CrossPasteUISize.tiny3X, style: .continuous)
+        ZStack {
+            if isChecked {
+                shape
+                    .fill(theme.primary)
+                CrossPasteIconView(.check, size: CrossPasteUISize.small2X)
+                    .foregroundStyle(theme.onPrimary)
+            } else {
+                shape
+                    .stroke(theme.outline, lineWidth: CrossPasteUISize.tiny5X)
+            }
+        }
+        .frame(width: CrossPasteUISize.medium, height: CrossPasteUISize.medium)
+    }
+}
+
+/// Custom `ToggleStyle` that renders Kotlin's `16×16` `CompactCheckbox` inside a native SwiftUI
+/// `Toggle` so Tab keyboard navigation, Space activation, and checkbox accessibility semantics stay intact.
+private struct CompactCheckboxRowToggleStyle: ToggleStyle {
+    let isHovered: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: CrossPasteUISize.small2X) {
+                CompactCheckboxView(isChecked: configuration.isOn)
+                configuration.label
+            }
+            .padding(.horizontal, CrossPasteUISize.medium)
+            .frame(
+                maxWidth: .infinity,
+                minHeight: CrossPasteUISize.smallSettingRowMinHeight,
+                alignment: .leading
+            )
+            .background(isHovered ? theme.onSurface.opacity(0.04) : Color.clear)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(.isToggle)
+    }
+}
+
 private struct NetworkInterfaceCheckboxRow: View {
     let info: NetworkInterfaceViewModel
     let virtualLabel: String
@@ -1845,54 +2194,45 @@ private struct NetworkInterfaceCheckboxRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: CrossPasteUISize.tiny) {
-            Toggle(
-                "",
-                isOn: Binding(
-                    get: { isChecked },
-                    set: { onChange($0) }
-                )
+        Toggle(
+            isOn: Binding(
+                get: { isChecked },
+                set: { onChange($0) }
             )
-            .labelsHidden()
-            .toggleStyle(.checkbox)
-            .controlSize(.small)
+        ) {
+            HStack(spacing: CrossPasteUISize.tiny) {
+                HStack(spacing: CrossPasteUISize.small2X) {
+                    Text(info.name)
+                        .font(theme.font(size: 14, weight: .regular))
+                        .foregroundStyle(theme.onSurface)
+                        .lineLimit(1)
 
-            Text(info.name)
-                .font(theme.font(size: 14, weight: .regular))
-                .foregroundStyle(theme.onSurface)
-                .lineLimit(1)
+                    if info.isLikelyVirtual {
+                        Text(virtualLabel)
+                            .font(theme.font(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.onSecondaryContainer)
+                            .padding(.horizontal, CrossPasteUISize.tiny)
+                            .padding(.vertical, CrossPasteUISize.tiny4X)
+                            .background(
+                                RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                                    .fill(theme.secondaryContainer)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
+                                    .stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
+                            )
+                    }
+                }
 
-            if info.isLikelyVirtual {
-                Text(virtualLabel)
-                    .font(theme.font(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.onSecondaryContainer)
-                    .padding(.horizontal, CrossPasteUISize.tiny)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
-                            .fill(theme.secondaryContainer)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: CrossPasteUISize.medium, style: .continuous)
-                            .stroke(theme.outlineVariant, lineWidth: CrossPasteUISize.tiny5X)
-                    )
+                Spacer(minLength: CrossPasteUISize.tiny)
+
+                Text("\(info.hostAddress)/\(info.networkPrefixLength)")
+                    .font(theme.font(size: 14, weight: .regular).monospacedDigit())
+                    .foregroundStyle(theme.onSurfaceVariant)
+                    .lineLimit(1)
             }
-
-            Spacer(minLength: CrossPasteUISize.tiny)
-
-            Text("\(info.hostAddress)/\(info.networkPrefixLength)")
-                .font(theme.font(size: 13, weight: .regular).monospacedDigit())
-                .foregroundStyle(theme.onSurfaceVariant)
-                .lineLimit(1)
         }
-        .padding(.horizontal, CrossPasteUISize.medium)
-        .padding(.vertical, 8)
-        .frame(minHeight: CrossPasteUISize.smallSettingRowMinHeight)
-        .background(isHovered ? theme.onSurface.opacity(0.04) : Color.clear)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onChange(!isChecked)
-        }
+        .toggleStyle(CompactCheckboxRowToggleStyle(isHovered: isHovered))
         .onHover { isHovered = $0 }
     }
 }
