@@ -361,6 +361,22 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         .updated
     }
 
+    func updatePasteColor(
+        pasteId: Int64,
+        newColorArgb: Int32,
+        originalColorArgb: Int32
+    ) throws -> PasteEditOutcome {
+        .updated
+    }
+
+    func prepareRtfTempFile(pasteId: Int64) throws -> String {
+        ""
+    }
+
+    func recordExtractedText(text: String) throws -> Int64? {
+        nil
+    }
+
     func listConnectedDevices() throws -> [ConnectedDeviceViewModel] {
         lock.lock()
         defer { lock.unlock() }

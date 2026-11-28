@@ -7,12 +7,28 @@ import SwiftUI
 import UniformTypeIdentifiers
 import Vision
 
-// MARK: - Rich Text (HTML / RTF) Preview Cache
+// MARK: - Rich Text (HTML / RTF) Preview Cache (WebKit-Free)
 
+private final class CachedRichTextDocumentBox: NSObject {
+    let document: RichTextDocument
+
+    init(_ document: RichTextDocument) {
+        self.document = document
+    }
+}
+
+/// WebKit-free cache for HTML and RTF card previews.
+///
+/// HTML is parsed off the main thread by Rust's `parseHtmlToRichText` (`html5ever` →
+/// `RichTextDocument`) and converted to `NSAttributedString` on `@MainActor` via
+/// `RichTextAttributedAdapter` — never calling AppKit's WebKit-backed
+/// `NSAttributedString(data:options:[.documentType: .html])`.
+/// RTF is parsed on `@MainActor` using AppKit's native RTF reader and cached by key.
 public final class RichTextPreviewCache: @unchecked Sendable {
     public static let shared = RichTextPreviewCache()
 
-    private let cache = NSCache<NSString, NSAttributedString>()
+    private let attributedCache = NSCache<NSString, NSAttributedString>()
+    private let htmlDocumentCache = NSCache<NSString, CachedRichTextDocumentBox>()
     private let queue = DispatchQueue(
         label: "com.crosspaste.macos.richtext-preview",
         qos: .userInitiated,
@@ -20,54 +36,222 @@ public final class RichTextPreviewCache: @unchecked Sendable {
     )
 
     public init() {
-        cache.countLimit = 128
+        attributedCache.countLimit = 128
+        htmlDocumentCache.countLimit = 128
     }
 
     public func cached(key: String) -> NSAttributedString? {
-        cache.object(forKey: key as NSString)
+        attributedCache.object(forKey: key as NSString)
     }
 
     public func loadAttributedString(
         cacheKey: String,
         html: String?,
         rtf: String?,
+        fontSize: CGFloat = 13,
+        defaultTextColorArgb: Int32? = nil,
         completion: @escaping @MainActor (NSAttributedString?) -> Void
     ) {
-        if let existing = cache.object(forKey: cacheKey as NSString) {
+        if let existing = attributedCache.object(forKey: cacheKey as NSString) {
             Task { @MainActor in
                 completion(existing)
             }
             return
         }
 
-        queue.async { [weak self] in
-            let parsed: NSAttributedString?
-            if let html, let data = html.data(using: .utf8) {
-                parsed = try? NSAttributedString(
-                    data: data,
-                    options: [
-                        .documentType: NSAttributedString.DocumentType.html,
-                        .characterEncoding: String.Encoding.utf8.rawValue,
-                    ],
-                    documentAttributes: nil
-                )
-            } else if let rtf, let data = rtf.data(using: .utf8) {
-                parsed = try? NSAttributedString(
+        if let html {
+            let docCacheKey = "doc-\(html.hashValue)-\(html.utf8.count)" as NSString
+            if let cachedBox = htmlDocumentCache.object(forKey: docCacheKey) {
+                let document = cachedBox.document
+                Task { @MainActor [weak self] in
+                    let baseFont = NSFont.systemFont(ofSize: fontSize)
+                    let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
+                    let rendered = RichTextAttributedAdapter.toAttributedString(
+                        document: document,
+                        baseFont: baseFont,
+                        defaultTextColor: defaultTextColor,
+                        lineHeightMultiple: 1.2
+                    )
+                    self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
+                    completion(rendered)
+                }
+                return
+            }
+
+            queue.async { [weak self] in
+                let document = CrossPasteFFI.parseHtmlToRichText(html: html)
+                self?.htmlDocumentCache.setObject(CachedRichTextDocumentBox(document), forKey: docCacheKey)
+                Task { @MainActor [weak self] in
+                    let baseFont = NSFont.systemFont(ofSize: fontSize)
+                    let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
+                    let rendered = RichTextAttributedAdapter.toAttributedString(
+                        document: document,
+                        baseFont: baseFont,
+                        defaultTextColor: defaultTextColor,
+                        lineHeightMultiple: 1.2
+                    )
+                    self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
+                    completion(rendered)
+                }
+            }
+            return
+        }
+
+        if let rtf, let data = rtf.data(using: .utf8) {
+            // AppKit's RTF importer touches AppKit font/text machinery and must run on @MainActor.
+            Task { @MainActor [weak self] in
+                let parsed = try? NSAttributedString(
                     data: data,
                     options: [.documentType: NSAttributedString.DocumentType.rtf],
                     documentAttributes: nil
                 )
-            } else {
-                parsed = nil
-            }
-
-            if let parsed {
-                self?.cache.setObject(parsed, forKey: cacheKey as NSString)
-            }
-            Task { @MainActor in
+                if let parsed {
+                    self?.attributedCache.setObject(parsed, forKey: cacheKey as NSString)
+                }
                 completion(parsed)
             }
+            return
         }
+
+        Task { @MainActor in
+            completion(nil)
+        }
+    }
+}
+
+// MARK: - Native File Type Helpers & File Icon Cache
+
+/// Resolved macOS action when clicking `Open` / `Edit` on a clipboard card, matching Kotlin
+/// `DesktopUISupport.openPasteData`.
+public enum PasteOpenAction: Equatable, Sendable {
+    case openURL(URL)
+    case openColorPicker(pasteId: Int64, initialArgb: Int32)
+    case openRtfTempFile(pasteId: Int64)
+    case openFileWithDefaultApp(path: String)
+    case revealInFinder(path: String)
+    case openBubbleEditor(pasteId: Int64)
+    case openDetail(pasteId: Int64)
+    case fileNotFound
+    case invalidURL(String)
+}
+
+public enum PasteFileKindHelper {
+    /// Image extensions previewable directly by default OS apps, matching Kotlin `FileUtils.canPreviewImage`.
+    private static let previewableImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "ico", "svg",
+    ]
+
+    public static func canPreviewImage(path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return previewableImageExtensions.contains(ext)
+    }
+
+    public static func shouldOpenDirectly(path: String, isDirectory: Bool = false) -> Bool {
+        guard !isDirectory else { return false }
+        return canPreviewImage(path: path) || VideoThumbnailCache.isVideoFile(path: path)
+    }
+
+    /// Normalizes a raw URL string similarly to Kotlin `UrlUtils.normalizeUrl`.
+    public static func normalizedURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let url = URL(string: trimmed), let scheme = url.scheme, !scheme.isEmpty {
+            return url
+        }
+        return URL(string: "https://\(trimmed)")
+    }
+
+    /// Resolves the 1:1 Kotlin `DesktopUISupport.openPasteData` action for a paste card.
+    public static func resolveOpenAction(
+        for card: PasteCardViewModel,
+        resolvedFilePaths: [String]? = nil,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) },
+        isDirectory: (String) -> Bool = { path in
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+    ) -> PasteOpenAction {
+        switch card.kind {
+        case .text, .html:
+            return .openBubbleEditor(pasteId: card.id)
+        case .color:
+            return .openColorPicker(
+                pasteId: card.id,
+                initialArgb: card.colorArgb ?? Int32(bitPattern: 0xFF80_8080)
+            )
+        case .url:
+            let raw = card.urlRaw ?? card.preview
+            if let url = normalizedURL(from: raw) {
+                return .openURL(url)
+            }
+            return .invalidURL(raw)
+        case .rtf:
+            return .openRtfTempFile(pasteId: card.id)
+        case .image:
+            let candidates = (resolvedFilePaths?.isEmpty == false ? resolvedFilePaths! : [card.thumbnailPath ?? card.primaryFilePath].compactMap { $0 })
+            guard let first = candidates.first, fileExists(first) else {
+                return .fileNotFound
+            }
+            let totalCount = max(candidates.count, Int(card.fileCount ?? 1))
+            if totalCount == 1 {
+                return .openFileWithDefaultApp(path: first)
+            }
+            return .revealInFinder(path: first)
+        case .file:
+            let candidates = (resolvedFilePaths?.isEmpty == false ? resolvedFilePaths! : [card.primaryFilePath].compactMap { $0 })
+            guard let first = candidates.first, fileExists(first) else {
+                return .fileNotFound
+            }
+            if shouldOpenDirectly(path: first, isDirectory: isDirectory(first)) {
+                return .openFileWithDefaultApp(path: first)
+            }
+            return .revealInFinder(path: first)
+        case .unknown:
+            return .openDetail(pasteId: card.id)
+        }
+    }
+}
+
+/// Caches macOS native file/folder/extension icons via `NSWorkspace` for File paste cards.
+@MainActor
+public final class FileIconCache {
+    public static let shared = FileIconCache()
+
+    private let cache = NSCache<NSString, NSImage>()
+
+    public init() {
+        cache.countLimit = 256
+    }
+
+    public func icon(forPath path: String?, pointSize: CGFloat = 76) -> NSImage {
+        let key: String
+        if let path, !path.isEmpty {
+            key = "\(path)#\(Int(pointSize.rounded()))"
+        } else {
+            key = "generic#\(Int(pointSize.rounded()))"
+        }
+        if let cached = cache.object(forKey: key as NSString) {
+            return cached
+        }
+
+        let icon: NSImage
+        if let path, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            icon = NSWorkspace.shared.icon(forFile: path)
+        } else if let path, !path.isEmpty {
+            let ext = (path as NSString).pathExtension.lowercased()
+            if !ext.isEmpty, let type = UTType(filenameExtension: ext) {
+                icon = NSWorkspace.shared.icon(for: type)
+            } else {
+                icon = NSWorkspace.shared.icon(for: .data)
+            }
+        } else {
+            icon = NSWorkspace.shared.icon(for: .data)
+        }
+
+        let sized = (icon.copy() as? NSImage) ?? icon
+        sized.size = NSSize(width: pointSize, height: pointSize)
+        cache.setObject(sized, forKey: key as NSString)
+        return sized
     }
 }
 

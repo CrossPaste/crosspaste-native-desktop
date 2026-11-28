@@ -174,6 +174,47 @@ pub fn update_paste_rich_text_content(
     )
 }
 
+/// Recolors a `Color` paste using optimistic concurrency (matching Kotlin
+/// `PasteContentEditor.updateColor`), rebuilding its derived plain-text companion (`#RRGGBBAA`)
+/// and FTS search content while preserving `identifiers` and `extraInfo`.
+pub fn update_paste_color(
+    paste_dao: &SqlPasteDao,
+    paste_id: i64,
+    new_color_argb: i32,
+    original_color_argb: i32,
+) -> Result<PasteEditOutcome, UiError> {
+    let Some(snapshot) = paste_dao.get_no_delete_paste_snapshot(paste_id)? else {
+        return Ok(PasteEditOutcome::Conflict);
+    };
+    if snapshot.paste.paste_state != paste_state::LOADED {
+        return Ok(PasteEditOutcome::Conflict);
+    }
+    let Some(main_item) = snapshot.paste.paste_appear_item.as_ref() else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+    let PasteItem::Color(color_item) = main_item else {
+        return Ok(PasteEditOutcome::NotEditable);
+    };
+    if color_item.color != original_color_argb {
+        return Ok(PasteEditOutcome::Conflict);
+    }
+
+    let new_main = PasteItem::Color(create::color(
+        color_item.identifiers.clone(),
+        new_color_argb,
+        crate::guide::strip_guide_index(color_item.extra_info.as_ref()),
+    ));
+    let expected_hash = snapshot.paste.hash.clone();
+    apply_edit(
+        paste_dao,
+        &snapshot,
+        main_item,
+        new_main,
+        None,
+        &expected_hash,
+    )
+}
+
 fn apply_edit(
     paste_dao: &SqlPasteDao,
     snapshot: &RawPasteSnapshot,
@@ -749,5 +790,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(unchanged.raw_collection, "not-a-json-array");
+    }
+
+    #[test]
+    fn color_edit_rebuilds_text_companion_search_index_and_enforces_cas() {
+        let f = fixture();
+        let old_argb = 0xFF11_2233_u32 as i32;
+        let new_argb = 0x80AA_BBCC_u32 as i32;
+        let extra = json!({ properties::NAME: "Brand Accent" })
+            .as_object()
+            .cloned();
+        let paste = insert_paste(
+            &f.dao,
+            PasteItem::Color(create::color(
+                vec!["Unicode String".into()],
+                old_argb,
+                extra,
+            )),
+            vec![
+                PasteItem::Text(create::text(
+                    vec!["Unicode String".into()],
+                    "#112233FF".into(),
+                    None,
+                )),
+                PasteItem::Html(create::html(
+                    vec!["text/html".into()],
+                    "<span>#112233</span>".into(),
+                    None,
+                )),
+            ],
+            PasteType::COLOR,
+        );
+
+        let outcome = update_paste_color(&f.dao, paste.id, new_argb, old_argb).unwrap();
+        assert_eq!(outcome, PasteEditOutcome::Updated);
+
+        let stored = f.dao.get_loaded_paste_data(paste.id).unwrap().unwrap();
+        let Some(PasteItem::Color(stored_color)) = stored.paste_appear_item.as_ref() else {
+            panic!("expected ColorPasteItem");
+        };
+        assert_eq!(stored_color.color, new_argb);
+        assert_eq!(stored_color.hash, new_argb.to_string());
+        assert_eq!(
+            stored
+                .paste_appear_item
+                .as_ref()
+                .and_then(PasteItem::user_edit_name),
+            Some("Brand Accent".to_owned())
+        );
+
+        // Plain-text companion re-derived to new hex; stale HTML companion dropped.
+        assert_eq!(stored.paste_collection.paste_items.len(), 1);
+        match &stored.paste_collection.paste_items[0] {
+            PasteItem::Text(t) => assert_eq!(t.text, "#AABBCC80"),
+            other => panic!("expected updated TextPasteItem companion, got {other:?}"),
+        }
+
+        // Stale original color rejected with Conflict.
+        let conflict =
+            update_paste_color(&f.dao, paste.id, 0xFF00_0000_u32 as i32, old_argb).unwrap();
+        assert_eq!(conflict, PasteEditOutcome::Conflict);
+
+        // Non-color paste returns NotEditable.
+        let text_paste = insert_paste(
+            &f.dao,
+            PasteItem::Text(create::text(vec![], "plain".into(), None)),
+            vec![],
+            PasteType::TEXT,
+        );
+        let not_editable = update_paste_color(&f.dao, text_paste.id, new_argb, old_argb).unwrap();
+        assert_eq!(not_editable, PasteEditOutcome::NotEditable);
     }
 }

@@ -1034,6 +1034,131 @@ impl AppHost {
         )
     }
 
+    /// Saves a recolored `Color` paste using optimistic concurrency against `original_color_argb`
+    /// (matching Kotlin `PasteContentEditor.updateColor`).
+    pub fn update_paste_color(
+        &self,
+        paste_id: i64,
+        new_color_argb: i32,
+        original_color_argb: i32,
+    ) -> Result<PasteEditOutcome, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        editor::update_paste_color(&paste_dao, paste_id, new_color_argb, original_color_argb)
+    }
+
+    /// Materializes a `LOADED` RTF paste into `<storage>/temp/<paste_id>.rtf` (matching Kotlin
+    /// `DesktopUISupport.openRtf`) and returns the file path for opening in the OS default app.
+    pub fn prepare_rtf_temp_file(&self, paste_id: i64) -> Result<String, UiError> {
+        let (paste_dao, _) = self.daos()?;
+        let paste = paste_dao
+            .get_loaded_paste_data(paste_id)?
+            .ok_or(UiError::PasteNotFound { paste_id })?;
+        let rtf_content = paste
+            .paste_appear_item
+            .as_ref()
+            .and_then(|item| match item {
+                PasteItem::Rtf(rtf) => Some(rtf.rtf.as_str()),
+                _ => None,
+            })
+            .or_else(|| {
+                paste
+                    .paste_collection
+                    .paste_items
+                    .iter()
+                    .find_map(|item| match item {
+                        PasteItem::Rtf(rtf) => Some(rtf.rtf.as_str()),
+                        _ => None,
+                    })
+            })
+            .ok_or_else(|| UiError::InvalidInput(format!("paste {paste_id} has no RTF content")))?;
+
+        let temp_dir = paste_dao
+            .user_data_path_provider()
+            .resolve(crosspaste_storage::path::AppFileType::Temp);
+        std::fs::create_dir_all(&temp_dir).map_err(|e| UiError::Database(e.to_string()))?;
+        let file_path = temp_dir.join(format!("{paste_id}.rtf"));
+        if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(UiError::Database(format!(
+                    "refusing to open non-regular RTF temp file: {}",
+                    file_path.display()
+                )));
+            }
+            return Ok(file_path.to_string_lossy().into_owned());
+        }
+
+        let staging_path = temp_dir.join(format!("{paste_id}.{}.rtf.tmp", uuid::Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&staging_path)?;
+            std::io::Write::write_all(&mut file, rtf_content.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&staging_path, &file_path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(UiError::Database(err.to_string()));
+        }
+        Ok(file_path.to_string_lossy().into_owned())
+    }
+
+    /// Records OCR-extracted text as a local paste attributed to CrossPaste (`source = "CrossPaste"`)
+    /// and writes it to the system clipboard with `local_only = true`, matching Kotlin
+    /// `ExtractTextMenuContributor.extractText`.
+    pub fn record_extracted_text(&self, text: String) -> Result<Option<i64>, UiError> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let _lifecycle = self
+            .storage_lifecycle_lock
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (app_instance_id, release_service, pasteboard, runtime) = {
+            let guard = self
+                .service_host
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let host = guard.as_ref().ok_or(UiError::HostStopped)?;
+            let app = host.app().ok_or(UiError::HostStopped)?;
+            let runtime = host.runtime_handle().ok_or(UiError::HostStopped)?;
+            (
+                app.app_info().app_instance_id.clone(),
+                app.paste_release_service().clone(),
+                app.pasteboard_service().cloned(),
+                runtime,
+            )
+        };
+
+        let paste_item = PasteItem::Text(crosspaste_core::paste::create::text(
+            vec!["Unicode String".to_owned()],
+            text,
+            None,
+        ));
+        let Some(paste_id) = release_service.create_local_paste_data(
+            &app_instance_id,
+            paste_item.clone(),
+            crosspaste_core::app_info::APP_NAME,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        if let Some(pasteboard) = pasteboard {
+            let written = runtime.block_on(pasteboard.try_write_pasteboard_item_with_id(
+                Some(paste_id),
+                &paste_item,
+                true,
+            ));
+            if !written {
+                tracing::warn!(paste_id, "Failed to write extracted text to pasteboard");
+            }
+        }
+        Ok(Some(paste_id))
+    }
+
     /// Copies the paste to the system clipboard (`local_only = true`) and marks it for delayed
     /// deletion (`cut_paste_data`), scheduling physical managed-file cleanup + row deletion once
     /// the undo window expires (matching Kotlin `DesktopPasteMenuService.cutPasteData`).
@@ -3509,6 +3634,121 @@ mod tests {
         assert_eq!(
             zh_page.items[5].url_raw.as_deref(),
             Some(crate::guide::GUIDE_GITHUB_URL)
+        );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn startup_installs_crosspaste_source_icon_and_supports_color_rtf_and_ocr_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = AppHost::start_with_single_instance(
+            single_instance_for_launch(dir.path(), 0, false),
+            ServiceHostOptions {
+                apply_launch_at_login: false,
+                pasteboard: Some(Arc::new(IsolatedTestPasteboard::default())),
+                allow_storage_migration: false,
+            },
+        )
+        .expect("AppHost should start");
+
+        // 1. CrossPaste's own source icon is installed at startup (`icons/<appInstanceId>/CrossPaste.png`).
+        let expected_icon = dir
+            .path()
+            .join("icons")
+            .join("ui-core-test")
+            .join("CrossPaste.png");
+        assert!(
+            expected_icon.is_file() && std::fs::metadata(&expected_icon).unwrap().len() > 0,
+            "CrossPaste source icon should be installed at {}",
+            expected_icon.display()
+        );
+
+        // 2. Recording OCR-extracted text creates a local paste attributed to CrossPaste whose card
+        // resolves the installed `CrossPaste.png` source icon.
+        assert_eq!(host.record_extracted_text("   ".into()).unwrap(), None);
+        let ocr_id = host
+            .record_extracted_text("Recognized line 1".into())
+            .unwrap()
+            .expect("non-empty OCR text should create a paste row");
+        let page = host
+            .query_history_page(HistoryQuery {
+                generation: 1,
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        let ocr_card = page
+            .items
+            .iter()
+            .find(|card| card.id == ocr_id)
+            .expect("OCR card should appear in history");
+        assert_eq!(
+            ocr_card.source_app.as_deref(),
+            Some(crosspaste_core::app_info::APP_NAME)
+        );
+        assert_eq!(
+            ocr_card.source_icon_path.as_deref(),
+            Some(expected_icon.to_string_lossy().as_ref())
+        );
+
+        // 3. Seed a Color paste and an RTF paste, then verify `update_paste_color` and `prepare_rtf_temp_file`.
+        let (color_id, rtf_id) = {
+            let (paste_dao, _) = host.daos().unwrap();
+            let old_argb = 0xFF33_6699_u32 as i32;
+            let color_item =
+                PasteItem::Color(create::color(vec!["Unicode String".into()], old_argb, None));
+            let color_id = paste_dao
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: "ui-core-test".into(),
+                        paste_type: PasteType::COLOR.code,
+                        create_time: 30_000,
+                        paste_appear_item: Some(color_item.clone()),
+                        size: color_item.size(),
+                        hash: color_item.hash().to_owned(),
+                        paste_state: paste_state::LOADED,
+                        ..Default::default()
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+
+            let rtf_body = r"{\rtf1\ansi Hello RTF}";
+            let rtf_item =
+                PasteItem::Rtf(create::rtf(vec!["text/rtf".into()], rtf_body.into(), None));
+            let rtf_id = paste_dao
+                .create_paste_data(
+                    &PasteData {
+                        app_instance_id: "ui-core-test".into(),
+                        paste_type: PasteType::RTF.code,
+                        create_time: 31_000,
+                        paste_appear_item: Some(rtf_item.clone()),
+                        size: rtf_item.size(),
+                        hash: rtf_item.hash().to_owned(),
+                        paste_state: paste_state::LOADED,
+                        ..Default::default()
+                    },
+                    Some(paste_state::LOADED),
+                )
+                .unwrap();
+            (color_id, rtf_id)
+        };
+
+        let new_argb = 0xFFCC_5500_u32 as i32;
+        assert_eq!(
+            host.update_paste_color(color_id, new_argb, 0xFF33_6699_u32 as i32)
+                .unwrap(),
+            PasteEditOutcome::Updated
+        );
+        let detail = host.get_paste_detail(color_id).unwrap();
+        assert_eq!(detail.color_argb, Some(new_argb));
+
+        let rtf_path = host.prepare_rtf_temp_file(rtf_id).unwrap();
+        assert!(rtf_path.ends_with(&format!("{rtf_id}.rtf")));
+        assert_eq!(
+            std::fs::read_to_string(&rtf_path).unwrap(),
+            r"{\rtf1\ansi Hello RTF}"
         );
 
         host.shutdown();

@@ -951,6 +951,15 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
     func updatePasteRichTextContent(pasteId: Int64, document: RichTextDocument, originalContentHash: String) throws -> PasteEditOutcome {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }
+    func updatePasteColor(pasteId: Int64, newColorArgb: Int32, originalColorArgb: Int32) throws -> PasteEditOutcome {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func prepareRtfTempFile(pasteId: Int64) throws -> String {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
+    func recordExtractedText(text: String) throws -> Int64? {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
     func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }

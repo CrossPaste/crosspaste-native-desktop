@@ -346,7 +346,7 @@ public struct PasteCardRowView: View {
                 extractedHeaderArgb = argb
             }
         }
-        .task(id: "\(card.id)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)") {
+        .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(colorScheme == .dark ? 1 : 0)") {
             guard card.kind == .html || card.kind == .rtf else {
                 richAttributedPreview = nil
                 return
@@ -355,7 +355,12 @@ public struct PasteCardRowView: View {
                 richAttributedPreview = nil
                 return
             }
-            let key = "\(card.id)-\(card.sizeBytes)"
+            let defaultTextColorArgb: Int32? = card.richBackgroundArgb.map { argb in
+                SearchWindowMetrics.bestTextColor(forBackgroundArgb: argb) == .white
+                    ? Int32(bitPattern: 0xFFFF_FFFF)
+                    : Int32(bitPattern: 0xFF00_0000)
+            }
+            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb ?? 0)-\(colorScheme == .dark ? "d" : "l")"
             if let cached = RichTextPreviewCache.shared.cached(key: key) {
                 richAttributedPreview = try? AttributedString(cached, including: \.appKit)
                 return
@@ -363,7 +368,9 @@ public struct PasteCardRowView: View {
             RichTextPreviewCache.shared.loadAttributedString(
                 cacheKey: key,
                 html: card.richPreviewHtml,
-                rtf: card.richPreviewRtf
+                rtf: card.richPreviewRtf,
+                fontSize: 13,
+                defaultTextColorArgb: defaultTextColorArgb
             ) { nsAttr in
                 if let nsAttr {
                     richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
@@ -423,7 +430,8 @@ public struct PasteCardRowView: View {
             case .text, .html:
                 Button(localeStore.t("edit")) { (onEdit ?? onOpenDetail)() }
             case .image:
-                Button(localeStore.t("edit")) { onOpenDetail() }
+                Button(localeStore.t("edit")) { onOpen() }
+                Button(localeStore.t("quick_preview")) { onOpenDetail() }
             case .color, .url, .rtf, .file:
                 Button(localeStore.t("open")) { onOpen() }
                 Button(localeStore.t("quick_preview")) { onOpenDetail() }
@@ -897,9 +905,6 @@ public struct PasteCardRowView: View {
                     ProgressView()
                         .controlSize(.small)
                 }
-                Text("Loading…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
             }
             .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
         } else {
@@ -929,7 +934,7 @@ public struct PasteCardRowView: View {
 
     private var textContent: some View {
         ZStack(alignment: .bottom) {
-            Text(card.preview.isEmpty ? "Empty" : card.preview)
+            Text(card.preview)
                 .crossPasteFont(size: 13)
                 .foregroundStyle(.primary)
                 .lineLimit(9)
@@ -939,7 +944,7 @@ public struct PasteCardRowView: View {
 
             if let charCount = card.charCount {
                 bottomGradientBar(
-                    text: "\(charCount) characters",
+                    text: localeStore.t("character_count", ["count": "\(charCount)"]),
                     backgroundColor: Color(nsColor: .controlBackgroundColor)
                 )
             }
@@ -965,7 +970,7 @@ public struct PasteCardRowView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .padding(12)
                 } else {
-                    Text(card.preview.isEmpty ? "Empty" : card.preview)
+                    Text(card.preview)
                         .crossPasteFont(size: 13)
                         .foregroundStyle(fallbackFg)
                         .lineLimit(9)
@@ -978,7 +983,7 @@ public struct PasteCardRowView: View {
 
             if let charCount = card.charCount {
                 bottomGradientBar(
-                    text: "\(charCount) characters",
+                    text: localeStore.t("character_count", ["count": "\(charCount)"]),
                     backgroundColor: bgColor
                 )
             }
@@ -1105,7 +1110,7 @@ public struct PasteCardRowView: View {
             VStack(spacing: 4) {
                 Spacer()
                 if let folder = card.externalFolderName {
-                    infoPill("In \(folder)")
+                    infoPill(localeStore.t("in_folder", ["folder": folder]))
                 }
                 if !chips.isEmpty {
                     HStack(spacing: 4) {
@@ -1211,9 +1216,11 @@ public struct PasteCardRowView: View {
                         .foregroundStyle(.white.opacity(0.9))
                         .shadow(color: .black.opacity(0.45), radius: 4)
                 } else {
-                    Image(systemName: (card.fileCount ?? 1) > 1 ? "doc.on.doc" : "doc.fill")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.secondary.opacity(0.75))
+                    NativeMultiFileIconView(
+                        filePaths: resolvedFileIconPaths,
+                        fileCount: Int(card.fileCount ?? 1),
+                        size: 76
+                    )
                 }
 
                 if let count = card.fileCount, count > 1 {
@@ -1249,6 +1256,19 @@ public struct PasteCardRowView: View {
             .background(Color.primary.opacity(0.05))
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+    }
+
+    private var resolvedFileIconPaths: [String] {
+        if !cachedMultiFileURLs.isEmpty {
+            return cachedMultiFileURLs.map(\.path)
+        }
+        if let primary = card.primaryFilePath, !primary.isEmpty {
+            return [primary]
+        }
+        if let name = card.primaryFileName, !name.isEmpty {
+            return [name]
+        }
+        return []
     }
 
     private func countBadge(_ count: UInt32) -> some View {
@@ -1290,5 +1310,53 @@ public struct PasteCardRowView: View {
             .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
             .padding(.leading, 16)
             .padding(.bottom, 8)
+    }
+}
+
+/// Stacked macOS native file/folder/extension icons matching Kotlin `MultiFileIcon` geometry
+/// (`maxVisibleFiles = 3`, `scaleStep = 0.07`, `offsetStepPercent = 0.09`, `+2°` per rear layer,
+/// and center compensation) while rendering authentic `NSWorkspace` file icons.
+struct NativeMultiFileIconView: View {
+    let filePaths: [String]
+    let fileCount: Int
+    let size: CGFloat
+
+    private let maxVisibleFiles = 3
+    private let scaleStep: CGFloat = 0.07
+    private let offsetStepPercent: CGFloat = 0.09
+
+    var body: some View {
+        let total = max(filePaths.count, max(fileCount, 1))
+        let visibleCount = min(total, maxVisibleFiles)
+        let totalOffset = size * offsetStepPercent * CGFloat(max(visibleCount - 1, 0))
+
+        ZStack {
+            ForEach((0 ..< visibleCount).reversed(), id: \.self) { layerIndex in
+                let isTop = layerIndex == 0
+                let scale = 1.0 - CGFloat(layerIndex) * scaleStep
+                let offsetX = size * offsetStepPercent * CGFloat(layerIndex)
+                let offsetY = -(size * offsetStepPercent * CGFloat(layerIndex))
+                let path = layerIndex < filePaths.count ? filePaths[layerIndex] : filePaths.first
+                let icon = FileIconCache.shared.icon(forPath: path, pointSize: size)
+
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+                    .frame(width: size, height: size)
+                    .scaleEffect(scale)
+                    .rotationEffect(.degrees(isTop ? 0 : Double(layerIndex) * 2.0))
+                    .shadow(
+                        color: Color.black.opacity(isTop ? 0.22 : 0.10),
+                        radius: isTop ? 4 : 2,
+                        x: 0,
+                        y: isTop ? 2 : 1
+                    )
+                    .offset(x: offsetX, y: offsetY)
+                    .zIndex(Double(-layerIndex))
+            }
+        }
+        .offset(x: -(totalOffset / 2), y: totalOffset / 2)
+        .frame(width: size, height: size)
     }
 }

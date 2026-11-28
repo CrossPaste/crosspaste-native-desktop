@@ -36,6 +36,49 @@ public enum ColorFormatting {
         return String(format: "#%02X%02X%02X%02X", a, r, g, b)
     }
 
+    /// Formats a signed 32-bit ARGB integer (`0xAARRGGBB`) in CSS/Kotlin CLI `#RRGGBB` / `#RRGGBBAA`
+    /// notation (alpha last, matching Kotlin `PasteColor.toHexString` and `PasteContentEditor.parseColorHex`).
+    public static func rgbaHexString(fromArgb argb: Int32) -> String {
+        let bits = UInt32(bitPattern: argb)
+        let a = (bits >> 24) & 0xFF
+        let r = (bits >> 16) & 0xFF
+        let g = (bits >> 8) & 0xFF
+        let b = bits & 0xFF
+        if a == 0xFF {
+            return String(format: "#%02X%02X%02X", r, g, b)
+        }
+        return String(format: "#%02X%02X%02X%02X", r, g, b, a)
+    }
+
+    /// Parses `#RRGGBB` (alpha = `0xFF`) or `#RRGGBBAA` (alpha last) into a signed 32-bit ARGB integer,
+    /// matching Kotlin `PasteContentEditor.parseColorHex`.
+    public static func parseHexColor(_ raw: String) -> Int32? {
+        var hex = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hex.hasPrefix("#") {
+            hex.removeFirst()
+        }
+        guard hex.count == 6 || hex.count == 8 else { return nil }
+        guard hex.allSatisfy({ $0.isHexDigit }) else { return nil }
+
+        let chars = Array(hex)
+        guard let r = UInt32(String(chars[0 ..< 2]), radix: 16),
+              let g = UInt32(String(chars[2 ..< 4]), radix: 16),
+              let b = UInt32(String(chars[4 ..< 6]), radix: 16)
+        else {
+            return nil
+        }
+        let a: UInt32
+        if chars.count == 8 {
+            guard let parsedAlpha = UInt32(String(chars[6 ..< 8]), radix: 16) else {
+                return nil
+            }
+            a = parsedAlpha
+        } else {
+            a = 0xFF
+        }
+        return Int32(bitPattern: (a << 24) | (r << 16) | (g << 8) | b)
+    }
+
     public static func formatByteCount(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)

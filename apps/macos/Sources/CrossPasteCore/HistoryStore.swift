@@ -232,6 +232,19 @@ public struct DraftNewTag: Equatable, Sendable {
     }
 }
 
+/// Target for the native macOS color picker sheet when editing a `Color` paste item.
+public struct ColorEditTarget: Identifiable, Equatable, Sendable {
+    public let pasteId: Int64
+    public let initialArgb: Int32
+
+    public var id: Int64 { pasteId }
+
+    public init(pasteId: Int64, initialArgb: Int32) {
+        self.pasteId = pasteId
+        self.initialArgb = initialArgb
+    }
+}
+
 /// Main-actor view model for the floating clipboard history panel.
 @MainActor
 public final class HistoryStore: ObservableObject {
@@ -245,11 +258,18 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
     @Published public var activeDetail: PasteDetailViewModel?
+    @Published public var activeColorEdit: ColorEditTarget?
     @Published public private(set) var isLoadingDetail: Bool = false
     @Published public var showTop9Badges: Bool = false
     @Published public private(set) var searchWindowHeight: CGFloat = SearchWindowMetrics.defaultHeight
     @Published public private(set) var uiFontFamily: String?
     @Published public private(set) var themeMode: ThemeMode = .system
+
+    /// Invoked when an `Open`/`Edit` card action hands off to an external OS application (browser,
+    /// Finder, Preview, TextEdit) so the floating search window hides cleanly.
+    public var onRequestHideForExternalOpen: (() -> Void)?
+    /// Optional toast sink (wired to `NotificationStore` by `FloatingPanelController`).
+    public var onPushNotification: ((String, NotificationMessageType) -> Void)?
 
     public func updateSearchWindowHeight(_ height: CGFloat) {
         searchWindowHeight = SearchWindowMetrics.clampHeight(height)
@@ -476,6 +496,7 @@ public final class HistoryStore: ObservableObject {
         editingCardTitlePasteId = nil
         draftNewTag = nil
         editingTagId = nil
+        closeColorPicker()
         closeDetail()
         isLoadingMore = false
         isRefreshingTail = false
@@ -1206,40 +1227,142 @@ public final class HistoryStore: ObservableObject {
         ocrLanguageConfig = config
     }
 
+    private func pushFeedback(_ title: String, type: NotificationMessageType) {
+        if let onPushNotification {
+            onPushNotification(title, type)
+        } else {
+            bannerMessage = title
+        }
+    }
+
     public func extractTextFromImage(path: String) {
+        let activeHost = host
         ImageOCRService.recognizeText(atPath: path, legacyOcrLanguage: ocrLanguageConfig) { [weak self] result in
             guard let self else { return }
             switch result {
             case let .success(text):
-                if text.isEmpty {
-                    self.bannerMessage = "No text detected in image"
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return
+                }
+                if let activeHost {
+                    self.actionQueue.async { [weak self] in
+                        do {
+                            let recordedId = try activeHost.recordExtractedText(text: text)
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                if recordedId != nil {
+                                    self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
+                                }
+                            }
+                        } catch {
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(text, forType: .string)
+                                self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
+                            }
+                        }
+                    }
                 } else {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(text, forType: .string)
-                    self.bannerMessage = "Extracted text copied to clipboard"
+                    self.pushFeedback(self.localeStore.t("copy_successful"), type: .success)
                 }
             case let .failure(error):
-                self.bannerMessage = "OCR failed: \(error.localizedDescription)"
+                self.pushFeedback(error.localizedDescription, type: .error)
             }
         }
     }
 
     public func openPasteItem(_ card: PasteCardViewModel) {
-        switch card.kind {
-        case .url:
-            if let raw = card.urlRaw, let url = URL(string: raw) {
-                NSWorkspace.shared.open(url)
+        let action = PasteFileKindHelper.resolveOpenAction(for: card)
+        switch action {
+        case let .openURL(url):
+            if NSWorkspace.shared.open(url) {
+                onRequestHideForExternalOpen?()
             } else {
-                openDetail(pasteId: card.id)
+                pushFeedback(localeStore.t("failed_to_open_link"), type: .error)
             }
-        case .file:
-            if let path = card.primaryFilePath, FileManager.default.fileExists(atPath: path) {
-                NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        case .invalidURL:
+            pushFeedback(localeStore.t("failed_to_open_link"), type: .error)
+        case let .openColorPicker(pasteId, initialArgb):
+            activeDetail = nil
+            activeColorEdit = ColorEditTarget(pasteId: pasteId, initialArgb: initialArgb)
+        case let .openRtfTempFile(pasteId):
+            openRtfInExternalApp(pasteId: pasteId)
+        case let .openFileWithDefaultApp(path):
+            let url = URL(fileURLWithPath: path)
+            if NSWorkspace.shared.open(url) {
+                onRequestHideForExternalOpen?()
             } else {
-                openDetail(pasteId: card.id)
+                pushFeedback(localeStore.t("failed_to_open_file"), type: .error)
             }
-        case .color, .rtf, .text, .html, .image, .unknown:
-            openDetail(pasteId: card.id)
+        case let .revealInFinder(path):
+            let url = URL(fileURLWithPath: path)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            onRequestHideForExternalOpen?()
+        case .fileNotFound:
+            pushFeedback(localeStore.t("file_not_found"), type: .error)
+        case let .openBubbleEditor(pasteId), let .openDetail(pasteId):
+            openDetail(pasteId: pasteId)
+        }
+    }
+
+    private func openRtfInExternalApp(pasteId: Int64) {
+        guard let host else {
+            openDetail(pasteId: pasteId)
+            return
+        }
+        actionQueue.async { [weak self] in
+            do {
+                let path = try host.prepareRtfTempFile(pasteId: pasteId)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let url = URL(fileURLWithPath: path)
+                    if NSWorkspace.shared.open(url) {
+                        self.onRequestHideForExternalOpen?()
+                    } else {
+                        self.pushFeedback(self.localeStore.t("failed_to_open_rtf_pasteboard"), type: .error)
+                    }
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pushFeedback(self.localeStore.t("failed_to_open_rtf_pasteboard"), type: .error)
+                }
+            }
+        }
+    }
+
+    public func closeColorPicker() {
+        activeColorEdit = nil
+    }
+
+    public func saveEditedColor(pasteId: Int64, newArgb: Int32, originalArgb: Int32) {
+        activeColorEdit = nil
+        guard let host else { return }
+        actionQueue.async { [weak self] in
+            do {
+                let outcome = try host.updatePasteColor(
+                    pasteId: pasteId,
+                    newColorArgb: newArgb,
+                    originalColorArgb: originalArgb
+                )
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    switch outcome {
+                    case .updated:
+                        self.pushFeedback(self.localeStore.t("save_successful"), type: .success)
+                    case .conflict, .notEditable, .invalidContent:
+                        self.pushFeedback(self.localeStore.t("save_failed"), type: .error)
+                    }
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pushFeedback(self.localeStore.t("save_failed"), type: .error)
+                }
+            }
         }
     }
 

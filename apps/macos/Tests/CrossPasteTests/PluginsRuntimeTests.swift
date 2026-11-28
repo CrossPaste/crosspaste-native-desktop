@@ -410,6 +410,13 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
         document: RichTextDocument,
         originalContentHash: String
     ) throws -> PasteEditOutcome { .updated }
+    func updatePasteColor(
+        pasteId: Int64,
+        newColorArgb: Int32,
+        originalColorArgb: Int32
+    ) throws -> PasteEditOutcome { .updated }
+    func prepareRtfTempFile(pasteId: Int64) throws -> String { "" }
+    func recordExtractedText(text: String) throws -> Int64? { nil }
     func updatePasteTextContent(
         pasteId: Int64,
         text: String,
