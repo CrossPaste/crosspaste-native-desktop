@@ -69,6 +69,7 @@ internal sealed class BubbleEditorWindow : Window
     private RichTextDocument? _richSavedDocument;
     private RichTextDocument? _richCurrentDocument;
     private EditHistoryStack<RichTextDocument>? _richHistory;
+    private bool _richInitialDocumentLoaded;
     private bool _richHasPendingReadback;
     private string? _richProgrammaticBaselinePlainText;
     private bool _suppressRichTextChanged;
@@ -302,6 +303,11 @@ internal sealed class BubbleEditorWindow : Window
 
     public void ApplyAppearance(ThemePalette palette, string? fontUri)
     {
+        if (_richEditBox is not null && _richInitialDocumentLoaded && _richHasPendingReadback)
+        {
+            FlushPendingRichReadback(pushToHistory: false);
+        }
+
         _palette = palette;
         _fontUri = fontUri;
 
@@ -672,7 +678,7 @@ internal sealed class BubbleEditorWindow : Window
 
         if (_richEditBox is not null)
         {
-            _richEditBox.IsReadOnly = isSaving;
+            _richEditBox.IsReadOnly = isSaving || !_richInitialDocumentLoaded;
         }
     }
 
@@ -764,6 +770,7 @@ internal sealed class BubbleEditorWindow : Window
         _richSavedDocument = null;
         _richCurrentDocument = null;
         _richHistory = null;
+        _richInitialDocumentLoaded = false;
         _richHasPendingReadback = false;
         _richProgrammaticBaselinePlainText = null;
         _toolbarPill = null;
@@ -1120,7 +1127,6 @@ internal sealed class BubbleEditorWindow : Window
             _palette);
 
         var defaultTextColor = ThemeBrushHelper.ColorFromArgb(textArgb);
-        var fontFamilyName = FontUriHelper.FamilyNameFromUri(_fontUri);
 
         var richEdit = new RichEditBox
         {
@@ -1143,38 +1149,73 @@ internal sealed class BubbleEditorWindow : Window
         // truth across both typing and formatting toggles (matching macOS allowsUndo=false).
         richEdit.Document.UndoLimit = 0;
 
-        _suppressRichTextChanged = true;
-        RichTextDocument loadedDoc;
-        try
-        {
-            RichEditDocumentAdapter.LoadDocument(richEdit, initialDoc, fontFamilyName);
-            // Anchor saved/current/history snapshots to the control's canonical RTF readback so
-            // async post-load TextChanged echoes never register a false diff (e.g. if source HTML
-            // carried translucent alpha flattened by 24-bit RTF color tables).
-            loadedDoc = RichEditDocumentAdapter.ReadDocument(richEdit);
-            richEdit.Document.GetText(TextGetOptions.None, out var baselinePlain);
-            _richProgrammaticBaselinePlainText = baselinePlain ?? string.Empty;
-        }
-        finally
-        {
-            _suppressRichTextChanged = false;
-        }
-
-        _richSavedDocument = loadedDoc;
-        _richCurrentDocument = loadedDoc;
+        _richSavedDocument = initialDoc;
+        _richCurrentDocument = initialDoc;
+        _richInitialDocumentLoaded = false;
         _richHasPendingReadback = false;
+        _richProgrammaticBaselinePlainText = null;
         _richHistory = new EditHistoryStack<RichTextDocument>(
-            loadedDoc,
+            initialDoc,
             maxSize: EditHistoryStack<RichTextDocument>.DefaultMaxSize,
             comparer: RichTextDocumentComparer.Instance,
             maxTotalWeight: EditHistoryStack<RichTextDocument>.DefaultMaxMemoryBytes,
             weightSelector: RichTextDocumentHelpers.EstimateRichTextBytes);
 
-        richEdit.TextChanged += RichEditBox_TextChanged;
-        richEdit.SelectionChanged += RichEditBox_SelectionChanged;
         richEdit.PreviewKeyDown += RichEditBox_PreviewKeyDown;
         richEdit.Loaded += (_, _) =>
         {
+            if (_richEditBox != richEdit || _store.Session is null)
+            {
+                return;
+            }
+
+            if (!_richInitialDocumentLoaded)
+            {
+                // Load initial RTF only after RichEditBox enters the visual tree and applies its
+                // control template/theme Foreground. Calling SetText(FormatRtf) beforehand causes
+                // WinUI to bake the theme Foreground brush into uncolored (\cf0) runs on mount and
+                // fire a spurious style-changing TextChanged event.
+                _suppressRichTextChanged = true;
+                richEdit.IsReadOnly = false;
+                try
+                {
+                    RichEditDocumentAdapter.LoadDocument(
+                        richEdit,
+                        initialDoc,
+                        FontUriHelper.FamilyNameFromUri(_fontUri));
+                    var loadedDoc = RichEditDocumentAdapter.ReadDocument(richEdit);
+                    richEdit.Document.GetText(TextGetOptions.None, out var baselinePlain);
+
+                    _richSavedDocument = loadedDoc;
+                    _richCurrentDocument = loadedDoc;
+                    _richHasPendingReadback = false;
+                    _richProgrammaticBaselinePlainText = baselinePlain ?? string.Empty;
+                    _richHistory = new EditHistoryStack<RichTextDocument>(
+                        loadedDoc,
+                        maxSize: EditHistoryStack<RichTextDocument>.DefaultMaxSize,
+                        comparer: RichTextDocumentComparer.Instance,
+                        maxTotalWeight: EditHistoryStack<RichTextDocument>.DefaultMaxMemoryBytes,
+                        weightSelector: RichTextDocumentHelpers.EstimateRichTextBytes);
+                    _richInitialDocumentLoaded = true;
+                }
+                finally
+                {
+                    _suppressRichTextChanged = false;
+                    ApplySavingLock(_store.IsSaving);
+                }
+
+                richEdit.TextChanged += RichEditBox_TextChanged;
+                richEdit.SelectionChanged += RichEditBox_SelectionChanged;
+                richEdit.ActualThemeChanged += (_, _) =>
+                {
+                    if (_richEditBox == richEdit && _richInitialDocumentLoaded && _richCurrentDocument is not null)
+                    {
+                        ApplyRichProgrammaticDocument(_richCurrentDocument);
+                    }
+                };
+            }
+
+            ApplySavingLock(_store.IsSaving);
             richEdit.Focus(FocusState.Programmatic);
             richEdit.Document.Selection.SetRange(0, 0);
             UpdateToolbarButtonStates();
@@ -1211,7 +1252,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void RichEditBox_TextChanged(object sender, RoutedEventArgs e)
     {
-        if (_suppressRichTextChanged || _store.IsSaving || _richEditBox is null)
+        if (_suppressRichTextChanged || _store.IsSaving || _richEditBox is null || !_richInitialDocumentLoaded)
         {
             return;
         }
@@ -1398,7 +1439,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void ToggleRichFormat(RichTextFormatToggle toggle)
     {
-        if (_store.IsSaving || _richEditBox is null)
+        if (_store.IsSaving || _richEditBox is null || !_richInitialDocumentLoaded)
         {
             return;
         }
@@ -1440,7 +1481,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformRichUndo()
     {
-        if (_store.IsSaving || _richHistory is null || _richEditBox is null)
+        if (_store.IsSaving || _richHistory is null || _richEditBox is null || !_richInitialDocumentLoaded)
         {
             return;
         }
@@ -1465,7 +1506,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private void PerformRichRedo()
     {
-        if (_store.IsSaving || _richHistory is null || _richEditBox is null)
+        if (_store.IsSaving || _richHistory is null || _richEditBox is null || !_richInitialDocumentLoaded)
         {
             return;
         }
@@ -1495,7 +1536,12 @@ internal sealed class BubbleEditorWindow : Window
             return;
         }
 
+        var wasReadOnly = _richEditBox.IsReadOnly;
         _suppressRichTextChanged = true;
+        if (wasReadOnly)
+        {
+            _richEditBox.IsReadOnly = false;
+        }
         try
         {
             var prevStart = _richEditBox.Document.Selection.StartPosition;
@@ -1511,13 +1557,17 @@ internal sealed class BubbleEditorWindow : Window
         }
         finally
         {
+            if (wasReadOnly)
+            {
+                _richEditBox.IsReadOnly = true;
+            }
             _suppressRichTextChanged = false;
         }
     }
 
     private void TriggerRichSave()
     {
-        if (_store.IsSaving || _store.Session is not PasteEditSession session)
+        if (_store.IsSaving || !_richInitialDocumentLoaded || _store.Session is not PasteEditSession session)
         {
             return;
         }
@@ -1823,6 +1873,11 @@ internal sealed class BubbleEditorWindow : Window
                 session.HtmlBackgroundArgb,
                 _palette);
 
+            if (_richInitialDocumentLoaded && _richHasPendingReadback)
+            {
+                FlushPendingRichReadback(pushToHistory: false);
+            }
+
             ThemeBrushHelper.ApplyFontFamily(_richEditBox, _fontUri);
             _richEditBox.Foreground = ThemeBrushHelper.BrushFromArgb(textArgb);
             ApplyBorderlessTextInputResources(_richEditBox, textArgb);
@@ -1830,6 +1885,14 @@ internal sealed class BubbleEditorWindow : Window
             {
                 richBorder.Background = ThemeBrushHelper.BrushFromArgb(bgArgb);
                 richBorder.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.SectionCardBorder);
+            }
+
+            // Updating RichEditBox.Foreground causes WinUI to bake the new theme color into
+            // uncolored (\cf0) runs and emit TextChanged; reload the current document so auto
+            // runs remain uncolored and clean state / redo history stay intact.
+            if (_richInitialDocumentLoaded && _richCurrentDocument is not null)
+            {
+                ApplyRichProgrammaticDocument(_richCurrentDocument);
             }
         }
 
