@@ -140,13 +140,16 @@ impl AppHost {
             localization.clone(),
             runtime.clone(),
         ));
-        let settings = Arc::new(SettingsService::new(
-            app.config_manager().clone(),
-            app.effective_storage_root().to_path_buf(),
-            env!("CARGO_PKG_VERSION"),
-            apply_launch_at_login,
-            runtime.clone(),
-        ));
+        let settings = Arc::new(
+            SettingsService::new(
+                app.config_manager().clone(),
+                app.effective_storage_root().to_path_buf(),
+                env!("CARGO_PKG_VERSION"),
+                apply_launch_at_login,
+                runtime.clone(),
+            )
+            .with_server_port(app.server_port_receiver()),
+        );
         let network_interfaces = Arc::new(NetworkInterfacesService::new(
             app.network_interface_service().clone(),
             runtime.clone(),

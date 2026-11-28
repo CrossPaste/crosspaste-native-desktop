@@ -219,6 +219,7 @@ pub struct SettingsService {
     effective_storage_path: String,
     app_version: String,
     apply_launch_at_login: bool,
+    server_port: Option<watch::Receiver<u16>>,
     runtime: Handle,
 }
 
@@ -235,8 +236,16 @@ impl SettingsService {
             effective_storage_path: effective_storage_root.to_string_lossy().into_owned(),
             app_version: app_version.into(),
             apply_launch_at_login,
+            server_port: None,
             runtime,
         }
+    }
+
+    /// Attaches the live paste server port channel so `SettingsSnapshot.port` reflects the
+    /// actual bound port (including ephemeral `port == 0` binds and `0` when sync is unavailable).
+    pub fn with_server_port(mut self, server_port: watch::Receiver<u16>) -> Self {
+        self.server_port = Some(server_port);
+        self
     }
 
     pub fn app_version(&self) -> &str {
@@ -393,9 +402,9 @@ impl SettingsService {
             updates.push(("enabledSyncFileSizeLimit", ConfigValue::Bool(v)));
         }
         if let Some(v) = patch.max_sync_file_size_mib {
-            if v < 1 {
+            if v < 0 {
                 return Err(UiError::InvalidInput(
-                    "max_sync_file_size_mib must be at least 1".into(),
+                    "max_sync_file_size_mib must be at least 0".into(),
                 ));
             }
             updates.push(("maxSyncFileSize", ConfigValue::Int(v)));
@@ -496,7 +505,15 @@ impl SettingsService {
     pub fn subscribe(&self, listener: Arc<dyn SettingsListener>) -> SettingsSubscriptionHandle {
         let mut rx = self.config_manager.subscribe();
         let (initial_rev, initial_cfg) = rx.borrow_and_update().clone();
-        let initial = self.build_snapshot(&initial_cfg, initial_rev);
+        let mut port_rx = self.server_port.clone();
+        let initial_live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
+        let initial = snapshot_from_config(
+            &initial_cfg,
+            initial_rev,
+            &self.app_version,
+            &self.effective_storage_path,
+            initial_live_port,
+        );
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_for_task = cancelled.clone();
@@ -514,11 +531,37 @@ impl SettingsService {
                             break;
                         }
                         let (rev, cfg) = rx.borrow_and_update().clone();
+                        let live_port = port_rx.as_ref().map(|p| *p.borrow());
                         let snap = snapshot_from_config(
                             &cfg,
                             rev,
                             &app_version,
                             &effective_storage_path,
+                            live_port,
+                        );
+                        listener.on_snapshot(snap);
+                    }
+                    port_changed = async {
+                        match port_rx.as_mut() {
+                            Some(p) => p.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if port_changed.is_err() {
+                            port_rx = None;
+                            continue;
+                        }
+                        if cancelled_for_task.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let (rev, cfg) = rx.borrow().clone();
+                        let live_port = port_rx.as_mut().map(|p| *p.borrow_and_update());
+                        let snap = snapshot_from_config(
+                            &cfg,
+                            rev,
+                            &app_version,
+                            &effective_storage_path,
+                            live_port,
                         );
                         listener.on_snapshot(snap);
                     }
@@ -536,11 +579,13 @@ impl SettingsService {
     }
 
     fn build_snapshot(&self, cfg: &AppConfig, revision: u64) -> SettingsSnapshot {
+        let live_port = self.server_port.as_ref().map(|p| *p.borrow());
         snapshot_from_config(
             cfg,
             revision,
             &self.app_version,
             &self.effective_storage_path,
+            live_port,
         )
     }
 }
@@ -550,6 +595,7 @@ fn snapshot_from_config(
     revision: u64,
     app_version: &str,
     effective_storage_path: &str,
+    live_port: Option<u16>,
 ) -> SettingsSnapshot {
     let language_code = cfg
         .language
@@ -559,7 +605,11 @@ fn snapshot_from_config(
         MIN_SEARCH_WINDOW_HEIGHT as i32,
         MAX_SEARCH_WINDOW_HEIGHT as i32,
     ) as u32;
-    let port = u16::try_from(cfg.port).unwrap_or(crosspaste_app::config::DEFAULT_PORT);
+    let port = match live_port {
+        Some(p) => p,
+        None if cfg.port <= 0 => 0,
+        None => u16::try_from(cfg.port).unwrap_or(0),
+    };
 
     SettingsSnapshot {
         revision,
@@ -737,5 +787,70 @@ mod tests {
         let persisted = store.load().unwrap();
         assert_eq!(persisted.source_exclusions, r#"["1Password","Bitwarden"]"#);
         assert_eq!(persisted.source_exclusion_patterns, r#"["pass","vault"]"#);
+    }
+
+    #[test]
+    fn settings_service_allows_zero_max_sync_file_size_and_maps_non_positive_port_to_zero() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(
+            store,
+            AppConfig {
+                port: -1,
+                ..AppConfig::default()
+            },
+        ));
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        );
+
+        assert_eq!(service.current_snapshot().port, 0);
+
+        let zero_limit = service
+            .update(SettingsPatch {
+                max_sync_file_size_mib: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(zero_limit.max_sync_file_size_mib, 0);
+
+        let negative_limit = service.update(SettingsPatch {
+            max_sync_file_size_mib: Some(-1),
+            ..Default::default()
+        });
+        assert!(matches!(negative_limit, Err(UiError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn settings_service_reflects_live_server_port_channel() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonConfigStore::for_user_dir(dir.path()));
+        let manager = Arc::new(ConfigManager::new(store, AppConfig::default()));
+        let (port_tx, port_rx) = watch::channel(0u16);
+        let service = SettingsService::new(
+            manager,
+            dir.path().to_path_buf(),
+            "3.0.0",
+            false,
+            rt.handle().clone(),
+        )
+        .with_server_port(port_rx);
+
+        assert_eq!(service.current_snapshot().port, 0);
+
+        let listener = Arc::new(CollectingListener(Mutex::new(Vec::new())));
+        let _handle = service.subscribe(listener.clone());
+        port_tx.send_replace(56349);
+        assert_eq!(service.current_snapshot().port, 56349);
+
+        std::thread::sleep(Duration::from_millis(40));
+        let received = listener.0.lock().unwrap();
+        assert_eq!(received.last().unwrap().port, 56349);
     }
 }

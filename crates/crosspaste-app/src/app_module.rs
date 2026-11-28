@@ -17,7 +17,7 @@ use crate::clean::CleanScheduler;
 use crate::cli::{
     CliEndpointFile, CliPairingService, CliRouterState, CliServer, dev_cli_endpoint_pointer_path,
 };
-use crate::config::PasteSyncConfig;
+use crate::config::{ConfigValue, PasteSyncConfig};
 use crate::endpoint_info_factory::EndpointInfoFactory;
 use crate::mcp::DesktopMcpServer;
 use crate::net::HostAndPort;
@@ -847,6 +847,19 @@ impl AppModule {
         self.paste_pull_trigger.start();
         let sync_state = match self.paste_server.start().await {
             Ok(port) => {
+                // Mirror Kotlin `DesktopPasteServer.start`: when a positive configured port
+                // collides and falls back to a random port, persist the resolved port so future
+                // launches reuse it without another collision. Leave synthetic `port == 0`
+                // ephemeral bindings untouched so test/in-memory configs are not overwritten.
+                let configured_port = self.config_manager.current().port;
+                if configured_port > 0
+                    && i32::from(port) != configured_port
+                    && let Err(error) = self
+                        .config_manager
+                        .update_fields(&[("port", ConfigValue::Int(i64::from(port)))])
+                {
+                    tracing::warn!(port, %error, "Failed to persist resolved sync port");
+                }
                 if let Some(queue) = self.sync_queue.take() {
                     let paste_sync = self.paste_sync.clone();
                     self.sync_worker = Some(tokio::spawn(async move {
