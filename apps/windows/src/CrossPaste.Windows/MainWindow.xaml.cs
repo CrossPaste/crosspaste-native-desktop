@@ -1,11 +1,15 @@
+using System.Numerics;
+using System.Text;
 using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
 using Microsoft.UI;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Input;
+using Microsoft.UI.Text;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -75,7 +79,15 @@ public sealed partial class MainWindow : Window
     private bool _appliedIsDark;
     private string _trayTooltip = "CrossPaste";
     private ThemePalette _palette;
-    private Flyout? _typeFilterFlyout;
+    private readonly List<TypeFilterRowVisual> _typeFilterRows = new();
+    private bool _isSearchBoxFocused;
+    private string? _lastTagBarSignature;
+
+    private sealed record TypeFilterRowVisual(
+        Border HighlightRing,
+        Button RowButton,
+        PasteKind? Choice,
+        bool IsSelected);
 
     public MainWindow(LaunchOptions launchOptions)
     {
@@ -194,7 +206,16 @@ public sealed partial class MainWindow : Window
 
         ConfigureSearchWindow();
         ApplyThemeAndLocaleVisuals();
+        Activated += MainWindow_Activated;
         Win32Interop.InstallWindowMessageHook(_hwnd, HandleWindowMessage);
+    }
+
+    private void MainWindow_Activated(object sender, Microsoft.UI.Xaml.WindowActivatedEventArgs args)
+    {
+        if (args.WindowActivationState == WindowActivationState.Deactivated && _historyStore.IsTypeMenuOpen)
+        {
+            CloseTypeFilterPopup();
+        }
     }
 
     public void InitializeHost()
@@ -228,6 +249,8 @@ public sealed partial class MainWindow : Window
         }
 
         // Apply saved height and theme after HistoryStore.Attach loads initial settings.
+        CloseTypeFilterPopup(updateStore: false);
+        Win32Interop.ApplyBorderlessSearchWindowStyle(_hwnd);
         PositionBottomDockedOnActiveMonitor();
         var expectedIsDark = ThemePaletteHelper.ResolveIsDark(
             EffectiveThemeMode,
@@ -274,7 +297,7 @@ public sealed partial class MainWindow : Window
         }
 
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
-        _typeFilterFlyout?.Hide();
+        CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
         _historyStore.ShowTop9Badges = false;
         _historyStore.Detach();
@@ -300,6 +323,7 @@ public sealed partial class MainWindow : Window
 
     public void ShutdownHostSynchronously()
     {
+        Activated -= MainWindow_Activated;
         if (_bubbleWindow is not null)
         {
             _bubbleWindow.ClosedBubble -= OnBubbleClosed;
@@ -349,6 +373,8 @@ public sealed partial class MainWindow : Window
             appWindow.SetIcon(iconPath);
         }
 
+        ExtendsContentIntoTitleBar = true;
+
         if (appWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.IsAlwaysOnTop = true;
@@ -363,7 +389,7 @@ public sealed partial class MainWindow : Window
             SystemBackdrop = new DesktopAcrylicBackdrop();
         }
 
-        Win32Interop.ApplyToolWindowStyle(_hwnd);
+        Win32Interop.ApplyBorderlessSearchWindowStyle(_hwnd);
         PositionBottomDockedOnActiveMonitor();
 
         appWindow.Closing += (_, args) =>
@@ -438,15 +464,32 @@ public sealed partial class MainWindow : Window
             ? ThemeBrushHelper.BrushFromArgb(_palette.Ui.GeneralBackground, 0.30)
             : ThemeBrushHelper.BrushFromArgb(_palette.Ui.GeneralBackground);
 
-        SearchBoxContainer.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
-        SearchBoxContainer.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor);
+        // In dark mode both GeneralBackground and SurfaceContainerHighest are #2A2A2A; lift the
+        // search bar fill slightly over SurfaceContainerHighest so the unified search field surface
+        // (spanning leading search icon, input, and trailing type filter) stands out cleanly.
+        var searchContainerBgArgb = isDark
+            ? TagChipPalette.CompositeOver(0x18FF_FFFFu, _palette.Scheme.SurfaceContainerHighest)
+            : _palette.Scheme.SurfaceContainerHighest;
+        SearchBoxContainer.Background = ThemeBrushHelper.BrushFromArgb(searchContainerBgArgb);
+        var onSurfaceBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        var placeholderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.50);
+        SearchBox.Foreground = onSurfaceBrush;
+        SearchBox.PlaceholderForeground = placeholderBrush;
+        SearchBox.Resources["TextControlForeground"] = onSurfaceBrush;
+        SearchBox.Resources["TextControlForegroundPointerOver"] = onSurfaceBrush;
+        SearchBox.Resources["TextControlForegroundFocused"] = onSurfaceBrush;
+        SearchBox.Resources["TextControlPlaceholderForeground"] = placeholderBrush;
+        SearchBox.Resources["TextControlPlaceholderForegroundPointerOver"] = placeholderBrush;
+        SearchBox.Resources["TextControlPlaceholderForegroundFocused"] = placeholderBrush;
+        TypeFilterButton.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.08);
+        TypeFilterButton.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.14);
         SearchLeadingIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
         TypeFilterIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
         SettingsIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        ToStartIcon.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        ToStartIcon.Foreground = onSurfaceBrush;
         ToStartButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh);
         CancelCutButton.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
-        PasteToLabel.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        PasteToLabel.Foreground = onSurfaceBrush;
         EmptyStateText.Foreground = ThemeBrushHelper.BrushFromArgb(_palette.MutedText);
 
         var fontUri = _settingsStore.Snapshot.Font;
@@ -465,8 +508,13 @@ public sealed partial class MainWindow : Window
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
         CancelCutLabel.Text = _localeStore.T("cancel_cut");
         UpdateTargetAppBanner();
+        UpdateSearchBoxIndicator();
         UpdateFocusRingVisuals();
-        RebuildTagBar();
+        if (_historyStore.IsTypeMenuOpen)
+        {
+            OpenTypeFilterPopup(resetHighlight: false);
+        }
+        RebuildTagBar(forceRebuild: true);
         RebuildCardStrip(forceRebind: true);
     }
 
@@ -489,6 +537,10 @@ public sealed partial class MainWindow : Window
         if (_bubbleWindow is { IsWindowVisible: true })
         {
             SyncBubbleAnchor();
+        }
+        if (TypeFilterPopup.IsOpen && TypeFilterPopup.Child is FrameworkElement menuRoot)
+        {
+            PositionTypeFilterPopup(menuRoot);
         }
     }
 
@@ -817,6 +869,10 @@ public sealed partial class MainWindow : Window
             : Visibility.Collapsed;
 
         UpdateFocusRingVisuals();
+        if (TypeFilterPopup.IsOpen && _historyStore.FocusedZone != SearchFocusZone.TypeFilter)
+        {
+            CloseTypeFilterPopup(updateStore: true, restoreSearchFocus: false);
+        }
         RebuildTagBar();
         RebuildCardStrip(forceRebind: false);
 
@@ -874,7 +930,8 @@ public sealed partial class MainWindow : Window
                         _historyStore.ConnectedDevices,
                         isSelected: selectedId == item.Id,
                         showTop9: showTop9,
-                        relativeTime: _historyStore.GetRelativeTimeLabel(item.Id));
+                        relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
+                        forceRebind: forceRebind);
                 }
             }
         }
@@ -914,7 +971,8 @@ public sealed partial class MainWindow : Window
                     _historyStore.ConnectedDevices,
                     isSelected: selectedId == item.Id,
                     showTop9: showTop9,
-                    relativeTime: _historyStore.GetRelativeTimeLabel(item.Id));
+                    relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
+                    forceRebind: forceRebind);
 
                 CardStripPanel.Children.Add(control);
             }
@@ -992,11 +1050,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RebuildTagBar()
+    private void RebuildTagBar(bool forceRebuild = false)
     {
-        TagBarPanel.Children.Clear();
         var tags = _historyStore.Tags;
         var isTagBarFocused = _historyStore.FocusedZone == SearchFocusZone.TagBar;
+        var localeSnap = _localeStore.Snapshot;
+
+        var sigBuilder = new StringBuilder(128);
+        sigBuilder.Append(_palette.IsDark ? 'D' : 'L')
+            .Append('|').Append(localeSnap.Locale)
+            .Append('|').Append(localeSnap.Revision)
+            .Append('|').Append(_historyStore.SelectedTagId?.ToString() ?? "-")
+            .Append('|').Append(isTagBarFocused ? _historyStore.HighlightedTagIndex.ToString() : "-")
+            .Append('|').Append(_historyStore.EditingTagId?.ToString() ?? "-")
+            .Append('|').Append(_historyStore.DraftNewTag is DraftNewTag d ? $"{d.Name}:{d.Color}" : "-");
+        for (var i = 0; i < tags.Count; i++)
+        {
+            var t = tags[i];
+            sigBuilder.Append(';').Append(t.Id).Append(':').Append(t.Color).Append(':').Append(t.Name);
+        }
+
+        var nextSig = sigBuilder.ToString();
+        if (!forceRebuild && string.Equals(_lastTagBarSignature, nextSig, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastTagBarSignature = nextSig;
+
+        TagBarPanel.Children.Clear();
 
         for (var i = 0; i < tags.Count; i++)
         {
@@ -1237,90 +1318,298 @@ public sealed partial class MainWindow : Window
             : transparent;
     }
 
-    private void OpenTypeFilterPopup()
+    private void OpenTypeFilterPopup(bool resetHighlight = true)
     {
-        if (_typeFilterFlyout is not null && _historyStore.IsTypeMenuOpen)
+        if (resetHighlight && !TypeFilterPopup.IsOpen)
         {
-            _typeFilterFlyout.Content = BuildTypeFilterPanel(_typeFilterFlyout);
-            return;
+            _historyStore.OpenTypeMenu();
+        }
+        else
+        {
+            _historyStore.IsTypeMenuOpen = true;
         }
 
-        var flyout = new Flyout
-        {
-            Placement = FlyoutPlacementMode.BottomEdgeAlignedRight,
-        };
-        flyout.Content = BuildTypeFilterPanel(flyout);
-        flyout.Closed += (_, _) => _historyStore.IsTypeMenuOpen = false;
-        _typeFilterFlyout = flyout;
-        _historyStore.IsTypeMenuOpen = true;
-        flyout.ShowAt(TypeFilterButton);
+        var menuRoot = BuildTypeFilterMenuRoot();
+        TypeFilterPopup.Child = menuRoot;
+        PositionTypeFilterPopup(menuRoot);
+        TypeFilterDismissBarrier.Visibility = Visibility.Visible;
+        TypeFilterPopup.IsOpen = true;
     }
 
-    private StackPanel BuildTypeFilterPanel(Flyout flyout)
+    private void CloseTypeFilterPopup(bool updateStore = true, bool restoreSearchFocus = false)
     {
-        var panel = new StackPanel
+        TypeFilterPopup.IsOpen = false;
+        TypeFilterPopup.Child = null;
+        TypeFilterDismissBarrier.Visibility = Visibility.Collapsed;
+        _typeFilterRows.Clear();
+        if (updateStore)
         {
-            Spacing = 2,
-            MinWidth = 156,
-            Background = ThemeBrushHelper.BrushFromArgb(_palette.Ui.MenuBackground),
+            _historyStore.IsTypeMenuOpen = false;
+        }
+        if (restoreSearchFocus && _isPanelVisible && !_isQuitting)
+        {
+            FocusSearchInput();
+        }
+    }
+
+    private void SelectTypeFilterChoice(PasteKind? choice)
+    {
+        CloseTypeFilterPopup(updateStore: false, restoreSearchFocus: false);
+        _historyStore.SetSelectedKind(choice);
+        if (_isPanelVisible && !_isQuitting)
+        {
+            FocusSearchInput();
+        }
+    }
+
+    private Border BuildTypeFilterMenuRoot()
+    {
+        _typeFilterRows.Clear();
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 0,
         };
 
+        var fontUri = _settingsStore.Snapshot.Font;
         var choices = SearchWindowMetrics.FilterTypeChoices;
         for (var i = 0; i < choices.Length; i++)
         {
+            var index = i;
             var choice = choices[i];
             var isSelected = _historyStore.SelectedKind == choice;
             var isHighlighted = _historyStore.HighlightedTypeIndex == i;
 
-            var row = new StackPanel
+            var iconArgb = choice is PasteKind kind
+                ? ThemePaletteHelper.DefaultTypeIconColors(_palette, kind).Color
+                : _palette.Scheme.OnSurfaceVariant;
+            var textArgb = isSelected
+                ? _palette.Scheme.OnSecondaryContainer
+                : _palette.Scheme.OnSurface;
+            var labelText = choice is PasteKind k ? _localeStore.PasteKindTitle(k) : _localeStore.T("all");
+            var textBrush = ThemeBrushHelper.BrushFromArgb(textArgb);
+
+            var label = new TextBlock
+            {
+                Text = labelText,
+                FontSize = 13,
+                FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Medium,
+                Foreground = textBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ThemeBrushHelper.ApplyFontFamily(label, fontUri);
+
+            var rowContent = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Spacing = 10,
+                Spacing = 12,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            row.Children.Add(new CrossPasteIconView
+            rowContent.Children.Add(new CrossPasteIconView
             {
                 Icon = ThemeBrushHelper.IconForKind(choice),
-                IconSize = 16,
-                Foreground = ThemeBrushHelper.BrushFromArgb(
-                    isSelected ? _palette.Scheme.OnSecondaryContainer : _palette.Scheme.OnSurface),
-            });
-            row.Children.Add(new TextBlock
-            {
-                Text = choice is PasteKind kind ? _localeStore.PasteKindTitle(kind) : _localeStore.T("all"),
-                FontSize = 13,
-                Foreground = ThemeBrushHelper.BrushFromArgb(
-                    isSelected ? _palette.Scheme.OnSecondaryContainer : _palette.Scheme.OnSurface),
+                IconSize = 18,
+                Foreground = ThemeBrushHelper.BrushFromArgb(iconArgb),
                 VerticalAlignment = VerticalAlignment.Center,
             });
+            rowContent.Children.Add(label);
 
-            var itemBtn = new Button
+            var idleBg = isSelected
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer)
+                : new SolidColorBrush(Colors.Transparent);
+            var hoverBg = isSelected
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer)
+                : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.06);
+            var pressedBg = isSelected
+                ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer)
+                : ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.12);
+            var transparent = new SolidColorBrush(Colors.Transparent);
+
+            var rowButton = new Button
             {
-                Height = 32,
+                MinWidth = 0,
+                MinHeight = 0,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                CornerRadius = new CornerRadius(SearchWindowMetrics.TypeFilterMenuCornerRadius),
                 Padding = new Thickness(10, 0, 10, 0),
-                CornerRadius = new CornerRadius(6),
-                Background = isSelected
-                    ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SecondaryContainer)
-                    : new SolidColorBrush(Colors.Transparent),
-                BorderThickness = new Thickness(isHighlighted ? 1.5 : 0),
+                BorderThickness = new Thickness(0),
+                Background = idleBg,
+                BorderBrush = transparent,
+                Foreground = textBrush,
+                IsTabStop = false,
+                AllowFocusOnInteraction = false,
+                Content = rowContent,
+            };
+            rowButton.Resources["ButtonBackground"] = idleBg;
+            rowButton.Resources["ButtonBackgroundPointerOver"] = hoverBg;
+            rowButton.Resources["ButtonBackgroundPressed"] = pressedBg;
+            rowButton.Resources["ButtonBorderBrush"] = transparent;
+            rowButton.Resources["ButtonBorderBrushPointerOver"] = transparent;
+            rowButton.Resources["ButtonBorderBrushPressed"] = transparent;
+            rowButton.Resources["ButtonForeground"] = textBrush;
+            rowButton.Resources["ButtonForegroundPointerOver"] = textBrush;
+            rowButton.Resources["ButtonForegroundPressed"] = textBrush;
+            AutomationProperties.SetName(rowButton, labelText);
+
+            var highlightRing = new Border
+            {
+                CornerRadius = new CornerRadius(SearchWindowMetrics.TypeFilterMenuCornerRadius),
+                BorderThickness = new Thickness(1.5),
                 BorderBrush = isHighlighted
                     ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
-                    : new SolidColorBrush(Colors.Transparent),
-                Content = row,
+                    : transparent,
+                Child = rowButton,
             };
 
-            var capturedChoice = choice;
-            itemBtn.Click += (_, _) =>
+            var itemSlot = new Border
             {
-                flyout.Hide();
-                _historyStore.SetSelectedKind(capturedChoice);
+                Height = SearchWindowMetrics.TypeFilterMenuRowHeight,
+                Padding = new Thickness(
+                    SearchWindowMetrics.TypeFilterMenuItemHorizontalMargin,
+                    SearchWindowMetrics.TypeFilterMenuItemVerticalMargin,
+                    SearchWindowMetrics.TypeFilterMenuItemHorizontalMargin,
+                    SearchWindowMetrics.TypeFilterMenuItemVerticalMargin),
+                Background = transparent,
+                Child = highlightRing,
             };
-            panel.Children.Add(itemBtn);
+
+            var visual = new TypeFilterRowVisual(highlightRing, rowButton, choice, isSelected);
+            _typeFilterRows.Add(visual);
+
+            rowButton.PointerEntered += (_, _) =>
+            {
+                if (_historyStore.HighlightedTypeIndex != index)
+                {
+                    _historyStore.HighlightedTypeIndex = index;
+                    UpdateTypeFilterHighlightVisuals();
+                }
+            };
+            rowButton.Click += (_, _) => SelectTypeFilterChoice(choice);
+
+            stack.Children.Add(itemSlot);
         }
 
-        return panel;
+        var menuBorder = new Border
+        {
+            MinWidth = SearchWindowMetrics.TypeFilterMenuMinWidth,
+            CornerRadius = new CornerRadius(SearchWindowMetrics.TypeFilterMenuCornerRadius),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceBright),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant),
+            Padding = new Thickness(
+                0,
+                SearchWindowMetrics.TypeFilterMenuVerticalPadding,
+                0,
+                SearchWindowMetrics.TypeFilterMenuVerticalPadding),
+            RequestedTheme = _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            FlowDirection = _localeStore.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+            Shadow = new ThemeShadow(),
+            Translation = new Vector3(0, 0, 16),
+            Child = stack,
+        };
+
+        return menuBorder;
+    }
+
+    private void UpdateTypeFilterHighlightVisuals()
+    {
+        var primaryBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary);
+        var transparent = new SolidColorBrush(Colors.Transparent);
+        var highlighted = _historyStore.HighlightedTypeIndex;
+        for (var i = 0; i < _typeFilterRows.Count; i++)
+        {
+            _typeFilterRows[i].HighlightRing.BorderBrush = i == highlighted ? primaryBrush : transparent;
+        }
+    }
+
+    private void PositionTypeFilterPopup(FrameworkElement menuRoot)
+    {
+        menuRoot.Measure(new global::Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+        var menuWidth = Math.Max(SearchWindowMetrics.TypeFilterMenuMinWidth, Math.Ceiling(menuRoot.DesiredSize.Width));
+        var menuHeight = Math.Max(
+            SearchWindowMetrics.TypeFilterMenuHeight(SearchWindowMetrics.FilterTypeChoices.Length),
+            Math.Ceiling(menuRoot.DesiredSize.Height));
+
+        var rootWidth = RootGrid.ActualWidth > 0 ? RootGrid.ActualWidth : 1200.0;
+        var rootHeight = RootGrid.ActualHeight > 0 ? RootGrid.ActualHeight : EffectiveSearchWindowHeight;
+
+        double searchLeft;
+        double searchTop;
+        double searchRight;
+        double searchBottom;
+        try
+        {
+            var transform = SearchBoxContainer.TransformToVisual(RootGrid);
+            var topLeft = transform.TransformPoint(new global::Windows.Foundation.Point(0, 0));
+            searchLeft = topLeft.X;
+            searchTop = topLeft.Y;
+            searchRight = topLeft.X + SearchBoxContainer.ActualWidth;
+            searchBottom = topLeft.Y + SearchBoxContainer.ActualHeight;
+        }
+        catch
+        {
+            var (sideWidth, searchWidth) = SearchWindowMetrics.TopBarColumnWidths(rootWidth);
+            searchLeft = sideWidth;
+            searchTop = 12.0;
+            searchRight = sideWidth + searchWidth;
+            searchBottom = 52.0;
+        }
+
+        // In WinUI 3, TransformToVisual(RootGrid) and Popup.HorizontalOffset share RootGrid's
+        // logical FlowDirection axis, so trailing-edge alignment always uses searchRight - menuWidth.
+        var (x, y) = SearchWindowMetrics.TypeFilterMenuPosition(
+            searchLeft: searchLeft,
+            searchTop: searchTop,
+            searchRight: searchRight,
+            searchBottom: searchBottom,
+            rootWidth: rootWidth,
+            rootHeight: rootHeight,
+            menuWidth: menuWidth,
+            menuHeight: menuHeight,
+            isRightToLeft: false);
+
+        TypeFilterPopup.HorizontalOffset = x;
+        TypeFilterPopup.VerticalOffset = y;
+    }
+
+    private void TypeFilterDismissBarrier_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        e.Handled = true;
+        CloseTypeFilterPopup(restoreSearchFocus: true);
+    }
+
+    private void UpdateSearchBoxIndicator()
+    {
+        SearchBoxIndicator.Height = _isSearchBoxFocused ? 2.0 : 1.0;
+        SearchBoxIndicator.Fill = ThemeBrushHelper.BrushFromArgb(
+            _isSearchBoxFocused ? _palette.Scheme.Primary : _palette.Scheme.Secondary);
+    }
+
+    private void SearchBoxContainer_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject source && IsDescendantOf(source, TypeFilterRingBorder))
+        {
+            return;
+        }
+        FocusSearchInput();
+    }
+
+    private static bool IsDescendantOf(DependencyObject? element, DependencyObject ancestor)
+    {
+        var current = element;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor))
+            {
+                return true;
+            }
+            current = VisualTreeHelper.GetParent(current);
+        }
+        return false;
     }
 
     private void FocusSearchInput()
@@ -1331,8 +1620,20 @@ public sealed partial class MainWindow : Window
 
     private void SearchBox_GotFocus(object sender, RoutedEventArgs e)
     {
+        if (TypeFilterPopup.IsOpen)
+        {
+            CloseTypeFilterPopup(restoreSearchFocus: false);
+        }
+        _isSearchBoxFocused = true;
+        UpdateSearchBoxIndicator();
         _historyStore.FocusedZone = SearchFocusZone.SearchInput;
         UpdateSearchCaretState();
+    }
+
+    private void SearchBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        _isSearchBoxFocused = false;
+        UpdateSearchBoxIndicator();
     }
 
     private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -1477,8 +1778,7 @@ public sealed partial class MainWindow : Window
         {
             if (_historyStore.IsTypeMenuOpen)
             {
-                _typeFilterFlyout?.Hide();
-                _historyStore.IsTypeMenuOpen = false;
+                CloseTypeFilterPopup(restoreSearchFocus: true);
                 e.Handled = true;
                 return;
             }
@@ -1579,6 +1879,10 @@ public sealed partial class MainWindow : Window
                 break;
 
             case SearchWindowKeyAction.FocusSearchInput:
+                if (TypeFilterPopup.IsOpen)
+                {
+                    CloseTypeFilterPopup(restoreSearchFocus: false);
+                }
                 FocusSearchInput();
                 break;
 
@@ -1588,46 +1892,75 @@ public sealed partial class MainWindow : Window
                 break;
 
             case SearchWindowKeyAction.FocusTagBar:
+                if (TypeFilterPopup.IsOpen)
+                {
+                    CloseTypeFilterPopup(restoreSearchFocus: false);
+                }
                 _historyStore.HighlightedTagIndex = 0;
                 _historyStore.FocusedZone = SearchFocusZone.TagBar;
                 CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusTagBarEnd:
+                if (TypeFilterPopup.IsOpen)
+                {
+                    CloseTypeFilterPopup(restoreSearchFocus: false);
+                }
                 _historyStore.HighlightedTagIndex = _historyStore.Tags.Count;
                 _historyStore.FocusedZone = SearchFocusZone.TagBar;
                 CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusSettings:
+                if (TypeFilterPopup.IsOpen)
+                {
+                    CloseTypeFilterPopup(restoreSearchFocus: false);
+                }
                 _historyStore.FocusedZone = SearchFocusZone.Settings;
                 CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.FocusPasteList:
+                if (TypeFilterPopup.IsOpen)
+                {
+                    CloseTypeFilterPopup(restoreSearchFocus: false);
+                }
                 _historyStore.FocusedZone = SearchFocusZone.PasteList;
                 CardStripScrollViewer.Focus(FocusState.Programmatic);
                 break;
 
             case SearchWindowKeyAction.OpenTypeMenu:
-                OpenTypeFilterPopup();
+                OpenTypeFilterPopup(resetHighlight: true);
                 break;
 
             case SearchWindowKeyAction.HighlightPrevType:
                 _historyStore.HighlightedTypeIndex = Math.Max(0, _historyStore.HighlightedTypeIndex - 1);
-                OpenTypeFilterPopup();
+                if (TypeFilterPopup.IsOpen)
+                {
+                    UpdateTypeFilterHighlightVisuals();
+                }
+                else
+                {
+                    OpenTypeFilterPopup(resetHighlight: false);
+                }
                 break;
 
             case SearchWindowKeyAction.HighlightNextType:
                 _historyStore.HighlightedTypeIndex = Math.Min(
                     SearchWindowMetrics.FilterTypeChoices.Length - 1,
                     _historyStore.HighlightedTypeIndex + 1);
-                OpenTypeFilterPopup();
+                if (TypeFilterPopup.IsOpen)
+                {
+                    UpdateTypeFilterHighlightVisuals();
+                }
+                else
+                {
+                    OpenTypeFilterPopup(resetHighlight: false);
+                }
                 break;
 
             case SearchWindowKeyAction.ConfirmType:
-                _typeFilterFlyout?.Hide();
-                _historyStore.SetSelectedKind(SearchWindowMetrics.FilterTypeChoices[_historyStore.HighlightedTypeIndex]);
+                SelectTypeFilterChoice(SearchWindowMetrics.FilterTypeChoices[_historyStore.HighlightedTypeIndex]);
                 break;
 
             case SearchWindowKeyAction.HighlightPrevTag:
@@ -1826,8 +2159,7 @@ public sealed partial class MainWindow : Window
 
                 if (_isPanelVisible && _historyStore.IsTypeMenuOpen)
                 {
-                    _typeFilterFlyout?.Hide();
-                    _historyStore.IsTypeMenuOpen = false;
+                    CloseTypeFilterPopup(restoreSearchFocus: true);
                     return;
                 }
 
@@ -2190,7 +2522,16 @@ public sealed partial class MainWindow : Window
 
     private void TypeFilterButton_Click(object sender, RoutedEventArgs e)
     {
-        OpenTypeFilterPopup();
+        if (TypeFilterPopup.IsOpen)
+        {
+            CloseTypeFilterPopup(restoreSearchFocus: true);
+        }
+        else
+        {
+            _historyStore.FocusedZone = SearchFocusZone.TypeFilter;
+            CardStripScrollViewer.Focus(FocusState.Programmatic);
+            OpenTypeFilterPopup(resetHighlight: true);
+        }
     }
 
     private void CancelCutButton_Click(object sender, RoutedEventArgs e)

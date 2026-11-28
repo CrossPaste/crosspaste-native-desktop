@@ -64,6 +64,51 @@ internal sealed partial class PasteCardControl : UserControl
     private bool _isEditingTitle;
     private bool _showTop9;
 
+    private uint? _extractedHeaderArgb;
+    private int _headerIconLoadGeneration;
+
+    private double _appliedCardSize = -1;
+    private double _appliedTitleHeight = -1;
+    private bool? _appliedThemeIsDark;
+    private uint _appliedHeaderBgArgb;
+    private string? _appliedDisplayTitle;
+    private string? _appliedRelativeTime;
+    private int _appliedTop9Index = -1;
+    private bool? _appliedTop9Visible;
+    private HeaderIconSignature? _appliedHeaderIconSig;
+    private BodyContentSignature? _appliedBodySig;
+    private BorderVisualState? _appliedBorderState;
+
+    private readonly record struct HeaderIconSignature(
+        string? SourceIconPath,
+        PasteKind Kind,
+        double CardSize,
+        double CardTitleHeight,
+        bool IsDark);
+
+    private readonly record struct BodyContentSignature(
+        bool IsLoading,
+        PasteKind Kind,
+        string? Preview,
+        int? ColorArgb,
+        int? RichBackgroundArgb,
+        uint? CharCount,
+        string? ThumbnailPath,
+        string? UrlTitle,
+        string? UrlRaw,
+        uint? ImageWidth,
+        uint? ImageHeight,
+        long SizeBytes,
+        string? PrimaryFileName,
+        string? ExternalFolderName,
+        uint? FileCount,
+        bool IsDark,
+        string LocaleCode,
+        ulong LocaleRevision,
+        double CardSize);
+
+    private readonly record struct BorderVisualState(bool IsSelected, bool IsHovered, bool IsDark);
+
     public PasteCardControl(
         PasteCardViewModel card,
         int index,
@@ -118,6 +163,7 @@ internal sealed partial class PasteCardControl : UserControl
         {
             VerticalAlignment = VerticalAlignment.Center,
             Spacing = 2,
+            Margin = new Thickness(0, 0, 8, 0),
         };
         titleColumn.Children.Add(_titleText);
         titleColumn.Children.Add(_titleEditBox);
@@ -125,14 +171,15 @@ internal sealed partial class PasteCardControl : UserControl
 
         _headerIconHost = new ContentPresenter
         {
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Stretch,
             HorizontalAlignment = HorizontalAlignment.Right,
+            IsHitTestVisible = false,
         };
 
         var headerGrid = new Grid
         {
             Padding = new Thickness(16, 0, 0, 0),
-            ColumnSpacing = 8,
+            ColumnSpacing = 0,
         };
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -143,6 +190,11 @@ internal sealed partial class PasteCardControl : UserControl
 
         _headerBorder = new Border
         {
+            CornerRadius = new CornerRadius(
+                SearchWindowMetrics.CardCornerRadius,
+                SearchWindowMetrics.CardCornerRadius,
+                0,
+                0),
             Child = headerGrid,
         };
 
@@ -220,7 +272,7 @@ internal sealed partial class PasteCardControl : UserControl
         flyout.Opening += ContextFlyout_Opening;
         _selectionFrame.ContextFlyout = flyout;
 
-        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty);
+        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, forceRebind: true);
     }
 
     public long PasteId => _card.Id;
@@ -235,7 +287,8 @@ internal sealed partial class PasteCardControl : UserControl
         IReadOnlyList<ConnectedDeviceViewModel> connectedDevices,
         bool isSelected,
         bool showTop9,
-        string relativeTime)
+        string relativeTime,
+        bool forceRebind = false)
     {
         _card = card;
         _index = index;
@@ -247,51 +300,127 @@ internal sealed partial class PasteCardControl : UserControl
         _isSelected = isSelected;
         _showTop9 = showTop9;
 
-        Width = metrics.CardSize;
-        Height = metrics.CardSize;
-        _selectionFrame.Width = metrics.CardSize;
-        _selectionFrame.Height = metrics.CardSize;
-
-        if (_cardContainer.Child is Grid layout && layout.RowDefinitions.Count > 0)
+        if (forceRebind || Math.Abs(_appliedCardSize - metrics.CardSize) > 0.01)
         {
-            layout.RowDefinitions[0].Height = new GridLength(metrics.CardTitleHeight);
+            _appliedCardSize = metrics.CardSize;
+            Width = metrics.CardSize;
+            Height = metrics.CardSize;
+            _selectionFrame.Width = metrics.CardSize;
+            _selectionFrame.Height = metrics.CardSize;
         }
 
-        _cardContainer.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground);
+        if (forceRebind || Math.Abs(_appliedTitleHeight - metrics.CardTitleHeight) > 0.01)
+        {
+            _appliedTitleHeight = metrics.CardTitleHeight;
+            if (_cardContainer.Child is Grid layout && layout.RowDefinitions.Count > 0)
+            {
+                layout.RowDefinitions[0].Height = new GridLength(metrics.CardTitleHeight);
+            }
+            _headerIconHost.Height = metrics.CardTitleHeight;
+        }
 
-        var headerBgArgb = ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind);
-        var headerFgArgb = SearchWindowMetrics.BestTextColorArgb(headerBgArgb);
-        _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(headerBgArgb);
-        var fgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
-        _titleText.Foreground = fgBrush;
-        _relativeTimeText.Foreground = fgBrush;
+        if (forceRebind || _appliedThemeIsDark != palette.IsDark)
+        {
+            _appliedThemeIsDark = palette.IsDark;
+            _cardContainer.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground);
+            _top9Badge.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.ImportantColor);
+        }
 
         var displayTitle = GetDisplayTitle();
-        _titleText.Text = displayTitle;
-        ToolTipService.SetToolTip(_titleText, displayTitle);
-        _relativeTimeText.Text = relativeTime;
+        if (forceRebind || !string.Equals(_appliedDisplayTitle, displayTitle, StringComparison.Ordinal))
+        {
+            _appliedDisplayTitle = displayTitle;
+            _titleText.Text = displayTitle;
+            ToolTipService.SetToolTip(_titleText, displayTitle);
+        }
 
-        _headerIconHost.Content = BuildHeaderIcon(card, palette, metrics);
-        _bodyHost.Content = BuildContentArea(card, palette, localeStore, metrics);
+        if (forceRebind || !string.Equals(_appliedRelativeTime, relativeTime, StringComparison.Ordinal))
+        {
+            _appliedRelativeTime = relativeTime;
+            _relativeTimeText.Text = relativeTime;
+        }
 
-        _top9Badge.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.ImportantColor);
-        _top9Text.Text = $"#{index + 1}";
-        _top9Badge.Visibility = showTop9 && index < 9 ? Visibility.Visible : Visibility.Collapsed;
+        var headerIconSig = new HeaderIconSignature(
+            card.SourceIconPath,
+            card.Kind,
+            metrics.CardSize,
+            metrics.CardTitleHeight,
+            palette.IsDark);
 
-        UpdateBorderVisual();
+        if (forceRebind || _appliedHeaderIconSig != headerIconSig)
+        {
+            _appliedHeaderIconSig = headerIconSig;
+            UpdateHeaderIconAndExtractedColor(card, palette, metrics);
+        }
+        else
+        {
+            ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette));
+        }
+
+        var localeSnap = localeStore.Snapshot;
+        var bodySig = new BodyContentSignature(
+            card.IsLoading,
+            card.Kind,
+            card.Preview,
+            card.ColorArgb,
+            card.RichBackgroundArgb,
+            card.CharCount,
+            card.ThumbnailPath,
+            card.UrlTitle,
+            card.UrlRaw,
+            card.ImageWidth,
+            card.ImageHeight,
+            card.SizeBytes,
+            card.PrimaryFileName,
+            card.ExternalFolderName,
+            card.FileCount,
+            palette.IsDark,
+            localeSnap.Locale,
+            localeSnap.Revision,
+            metrics.CardSize);
+
+        if (forceRebind || _appliedBodySig != bodySig)
+        {
+            _appliedBodySig = bodySig;
+            _bodyHost.Content = BuildContentArea(card, palette, localeStore, metrics);
+        }
+
+        if (forceRebind || _appliedTop9Index != index)
+        {
+            _appliedTop9Index = index;
+            _top9Text.Text = $"#{index + 1}";
+        }
+
+        var top9Visible = showTop9 && index < 9;
+        if (forceRebind || _appliedTop9Visible != top9Visible)
+        {
+            _appliedTop9Visible = top9Visible;
+            _top9Badge.Visibility = top9Visible ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        UpdateBorderVisual(forceRebind);
     }
 
     public void UpdateRelativeTime(string relativeTime)
     {
-        _relativeTimeText.Text = relativeTime;
+        if (!string.Equals(_appliedRelativeTime, relativeTime, StringComparison.Ordinal))
+        {
+            _appliedRelativeTime = relativeTime;
+            _relativeTimeText.Text = relativeTime;
+        }
     }
 
     public void UpdateSelectionAndBadges(bool isSelected, bool showTop9)
     {
         _isSelected = isSelected;
         _showTop9 = showTop9;
-        _top9Badge.Visibility = _showTop9 && _index < 9 ? Visibility.Visible : Visibility.Collapsed;
-        UpdateBorderVisual();
+        var top9Visible = _showTop9 && _index < 9;
+        if (_appliedTop9Visible != top9Visible)
+        {
+            _appliedTop9Visible = top9Visible;
+            _top9Badge.Visibility = top9Visible ? Visibility.Visible : Visibility.Collapsed;
+        }
+        UpdateBorderVisual(force: false);
     }
 
     private string GetDisplayTitle() =>
@@ -299,8 +428,47 @@ internal sealed partial class PasteCardControl : UserControl
             ? _localeStore.PasteKindTitle(_card.Kind)
             : _card.Title!;
 
-    private void UpdateBorderVisual()
+    private uint ResolveEffectiveHeaderBackgroundArgb(PasteCardViewModel card, ThemePalette palette)
     {
+        if (!string.IsNullOrWhiteSpace(card.SourceIconPath))
+        {
+            if (CardImageCache.TryGetExtractedHeaderColor(card.SourceIconPath, out var cached) && cached.HasValue)
+            {
+                return cached.Value;
+            }
+            if (_extractedHeaderArgb.HasValue)
+            {
+                return _extractedHeaderArgb.Value;
+            }
+        }
+
+        return ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind);
+    }
+
+    private void ApplyHeaderColors(uint headerBgArgb, bool force = false)
+    {
+        if (!force && _appliedHeaderBgArgb == headerBgArgb)
+        {
+            return;
+        }
+
+        _appliedHeaderBgArgb = headerBgArgb;
+        var headerFgArgb = SearchWindowMetrics.BestTextColorArgb(headerBgArgb);
+        _headerBorder.Background = ThemeBrushHelper.BrushFromArgb(headerBgArgb);
+        var fgBrush = ThemeBrushHelper.BrushFromArgb(headerFgArgb);
+        _titleText.Foreground = fgBrush;
+        _relativeTimeText.Foreground = fgBrush;
+    }
+
+    private void UpdateBorderVisual(bool force = false)
+    {
+        var nextState = new BorderVisualState(_isSelected, _isHovered, _palette.IsDark);
+        if (!force && _appliedBorderState == nextState)
+        {
+            return;
+        }
+
+        _appliedBorderState = nextState;
         if (_isSelected)
         {
             _selectionFrame.BorderBrush = ThemeBrushHelper.BrushFromArgb(_palette.Ui.ImportantColor);
@@ -509,49 +677,122 @@ internal sealed partial class PasteCardControl : UserControl
         flyout.Items.Add(item);
     }
 
-    private static UIElement BuildHeaderIcon(PasteCardViewModel card, ThemePalette palette, SearchWindowMetrics metrics)
+    private void UpdateHeaderIconAndExtractedColor(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        SearchWindowMetrics metrics)
     {
-        if (!string.IsNullOrWhiteSpace(card.SourceIconPath) && File.Exists(card.SourceIconPath))
+        var generation = ++_headerIconLoadGeneration;
+        var iconPath = card.SourceIconPath;
+
+        if (string.IsNullOrWhiteSpace(iconPath))
         {
-            var maxIconWidth = Math.Max(36.0, metrics.CardSize * SearchWindowMetrics.MaxSideIconWidthRatio);
-            var iconHeight = Math.Max(28.0, metrics.CardTitleHeight - 12.0);
-            try
-            {
-                var bitmap = new BitmapImage(new Uri(card.SourceIconPath))
-                {
-                    DecodePixelHeight = (int)Math.Ceiling(iconHeight * 2),
-                };
-                return new Image
-                {
-                    Source = bitmap,
-                    MaxWidth = maxIconWidth,
-                    Height = iconHeight,
-                    Stretch = Stretch.Uniform,
-                    Margin = new Thickness(0, 0, 10, 0),
-                };
-            }
-            catch
-            {
-                // Fall back to default type icon if icon file cannot be decoded.
-            }
+            _extractedHeaderArgb = null;
+            ApplyHeaderColors(ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind), force: true);
+            _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
+            return;
         }
 
-        // Kotlin SideDefaultPasteTypeIcon.kt: rounded-left (6dp) badge on the right edge
-        var iconColors = ThemePaletteHelper.DefaultTypeIconColors(palette, card.Kind);
-        var badgeSize = Math.Min(SearchWindowMetrics.DefaultSideIconSize, metrics.CardTitleHeight - 8.0);
+        var dpiScale = XamlRoot?.RasterizationScale is double scale and > 0 ? scale : 2.0;
+        var sizePx = Math.Max((int)Math.Round(metrics.CardTitleHeight * dpiScale), 1);
+        var requestSizePx = SourceIconCropper.SideCardRequestSize(sizePx);
+
+        if (CardImageCache.TryGetSideSourceIcon(iconPath, requestSizePx, out var cachedEntry))
+        {
+            if (cachedEntry is not null)
+            {
+                _extractedHeaderArgb = cachedEntry.ExtractedHeaderArgb;
+                ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette), force: true);
+                _headerIconHost.Content = BuildCroppedSourceIcon(cachedEntry, metrics);
+            }
+            else
+            {
+                _extractedHeaderArgb = null;
+                ApplyHeaderColors(ThemePaletteHelper.HeaderBackgroundArgb(palette, card.Kind), force: true);
+                _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
+            }
+            return;
+        }
+
+        // Render default type icon immediately as placeholder while the cropped source icon decodes asynchronously.
+        _extractedHeaderArgb = CardImageCache.TryGetExtractedHeaderColor(iconPath, out var cachedColor)
+            ? cachedColor
+            : null;
+        ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette), force: true);
+        _headerIconHost.Content = BuildDefaultSideTypeIcon(card.Kind, palette, metrics);
+
+        if (DispatcherQueue is null)
+        {
+            return;
+        }
+
+        _ = LoadSourceIconAsync(iconPath, requestSizePx, generation, metrics);
+    }
+
+    private async Task LoadSourceIconAsync(
+        string iconPath,
+        int requestSizePx,
+        int generation,
+        SearchWindowMetrics metrics)
+    {
+        var entry = await CardImageCache.LoadSideSourceIconAsync(iconPath, requestSizePx, DispatcherQueue);
+        if (generation != _headerIconLoadGeneration
+            || !string.Equals(_card.SourceIconPath, iconPath, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        if (entry is not null)
+        {
+            _extractedHeaderArgb = entry.ExtractedHeaderArgb;
+            ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(_card, _palette));
+            _headerIconHost.Content = BuildCroppedSourceIcon(entry, metrics);
+        }
+    }
+
+    private static UIElement BuildCroppedSourceIcon(SideSourceIconEntry entry, SearchWindowMetrics metrics)
+    {
+        var maxIconWidth = Math.Max(36.0, metrics.CardSize * SearchWindowMetrics.MaxSideIconWidthRatio);
+        var (displayWidth, displayHeight) = SourceIconCropper.SideCardDisplaySize(
+            entry.Width,
+            entry.Height,
+            metrics.CardTitleHeight,
+            maxIconWidth);
+
+        return new Image
+        {
+            Source = entry.Bitmap,
+            Width = displayWidth,
+            Height = displayHeight,
+            Stretch = Stretch.Fill,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0),
+        };
+    }
+
+    private static UIElement BuildDefaultSideTypeIcon(PasteKind kind, ThemePalette palette, SearchWindowMetrics metrics)
+    {
+        // 1:1 port of Kotlin SideDefaultPasteTypeIcon.kt:
+        // full title-bar height, 6 epx left corners, opaque bgColor, 8 epx horizontal padding,
+        // and 48 epx (clamped to title height) Material Symbols icon.
+        var iconColors = ThemePaletteHelper.DefaultTypeIconColors(palette, kind);
+        var iconSize = Math.Min(SearchWindowMetrics.DefaultSideIconSize, metrics.CardTitleHeight);
         return new Border
         {
-            Width = badgeSize,
-            Height = badgeSize,
+            Height = metrics.CardTitleHeight,
+            VerticalAlignment = VerticalAlignment.Stretch,
             CornerRadius = new CornerRadius(
                 SearchWindowMetrics.DefaultSideIconCornerRadius, 0,
                 0, SearchWindowMetrics.DefaultSideIconCornerRadius),
-            Background = ThemeBrushHelper.BrushFromArgb(iconColors.BgColor, 0.85),
-            Padding = new Thickness(SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0, SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0),
+            Background = ThemeBrushHelper.BrushFromArgb(iconColors.BgColor),
+            Padding = new Thickness(
+                SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0,
+                SearchWindowMetrics.DefaultSideIconHorizontalPadding, 0),
             Child = new CrossPasteIconView
             {
-                Icon = ThemeBrushHelper.IconForKind(card.Kind),
-                IconSize = 24,
+                Icon = ThemeBrushHelper.IconForKind(kind),
+                IconSize = iconSize,
                 Foreground = ThemeBrushHelper.BrushFromArgb(iconColors.Color),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -680,22 +921,15 @@ internal sealed partial class PasteCardControl : UserControl
     {
         var grid = new Grid();
 
-        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath) && File.Exists(card.ThumbnailPath))
+        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath)
+            && CardImageCache.GetOrCreateThumbnail(card.ThumbnailPath, decodePixelWidth: 500) is { } bitmap)
         {
-            try
+            grid.Children.Add(new Image
             {
-                var bitmap = new BitmapImage(new Uri(card.ThumbnailPath)) { DecodePixelWidth = 500 };
-                grid.Children.Add(new Image
-                {
-                    Source = bitmap,
-                    Stretch = Stretch.UniformToFill,
-                    Margin = new Thickness(0, 0, 0, SearchWindowMetrics.BottomBarHeight),
-                });
-            }
-            catch
-            {
-                grid.Children.Add(BuildCenteredIconFallback(CrossPasteIcon.Link, palette, bottomMargin: SearchWindowMetrics.BottomBarHeight));
-            }
+                Source = bitmap,
+                Stretch = Stretch.UniformToFill,
+                Margin = new Thickness(0, 0, 0, SearchWindowMetrics.BottomBarHeight),
+            });
         }
         else
         {
@@ -745,11 +979,10 @@ internal sealed partial class PasteCardControl : UserControl
     {
         var grid = new Grid();
 
-        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath) && File.Exists(card.ThumbnailPath))
+        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath))
         {
-            try
+            if (CardImageCache.GetOrCreateThumbnail(card.ThumbnailPath, decodePixelWidth: 500) is { } bitmap)
             {
-                var bitmap = new BitmapImage(new Uri(card.ThumbnailPath)) { DecodePixelWidth = 500 };
                 grid.Children.Add(new Image
                 {
                     Source = bitmap,
@@ -758,7 +991,7 @@ internal sealed partial class PasteCardControl : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                 });
             }
-            catch
+            else
             {
                 grid.Children.Add(BuildCenteredIconFallback(CrossPasteIcon.BrokenImage, palette, bottomMargin: 0));
             }
