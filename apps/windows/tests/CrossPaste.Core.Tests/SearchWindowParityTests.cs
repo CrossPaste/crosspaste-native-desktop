@@ -1,3 +1,4 @@
+using CrossPaste.FFI;
 using Xunit;
 
 namespace CrossPaste.Core.Tests;
@@ -151,5 +152,37 @@ public sealed class SearchWindowParityTests
         Assert.Equal(1112.0, x);
         // Flips above search field: 12 - 264 - 4 = -256
         Assert.Equal(-256.0, y);
+    }
+
+    [Fact]
+    public void HistoryStore_OpenTypeMenu_ResetsHighlightToSelectedKindInsteadOfCancelledIndex()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        using var store = new HistoryStore(dispatcher);
+
+        // SelectedKind is null ("All", index 0). Simulate moving highlight to Text (index 1) then cancelling.
+        store.OpenTypeMenu();
+        Assert.True(store.IsTypeMenuOpen);
+        Assert.Equal(0, store.HighlightedTypeIndex);
+
+        store.HighlightedTypeIndex = 1;
+        store.IsTypeMenuOpen = false;
+
+        // Re-opening must initialize highlight back to active SelectedKind (0), not cancelled 1.
+        store.OpenTypeMenu();
+        Assert.True(store.IsTypeMenuOpen);
+        Assert.Equal(0, store.HighlightedTypeIndex);
+
+        // After selecting Image (index 5), moving to File (index 6) and cancelling, re-opening lands on Image (5).
+        var imageIndex = Array.IndexOf(SearchWindowMetrics.FilterTypeChoices, PasteKind.Image);
+        Assert.True(imageIndex > 0);
+        store.SetSelectedKind(PasteKind.Image);
+        store.OpenTypeMenu();
+        Assert.Equal(imageIndex, store.HighlightedTypeIndex);
+
+        store.HighlightedTypeIndex = imageIndex + 1;
+        store.IsTypeMenuOpen = false;
+        store.OpenTypeMenu();
+        Assert.Equal(imageIndex, store.HighlightedTypeIndex);
     }
 }
