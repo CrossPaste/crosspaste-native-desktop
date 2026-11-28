@@ -381,6 +381,8 @@ public sealed class LocaleStore : IDisposable
         "character_count" when args.Length > 0 => $"{args[0].Value} characters",
         "in_folder" when args.Length > 0 => $"In {args[0].Value}",
         "no_pasteboard_activity_detected_yet" => "No clipboard activity detected yet",
+        "search_window_cover_taskbar" => "Cover taskbar",
+        "search_window_cover_taskbar_desc" => "Extend the search window to the screen edge over the taskbar. Turn off to avoid overlapping the taskbar.",
         _ => key,
     };
 

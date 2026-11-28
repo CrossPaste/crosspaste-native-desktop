@@ -396,6 +396,16 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Blue,
                 isSmall: false,
                 trailing: heightTrailing),
+            CreateRowDivider(ctx),
+            CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("search_window_cover_taskbar"),
+                subtitle: ctx.LocaleStore.T("search_window_cover_taskbar_desc"),
+                icon: CrossPasteIcon.DesktopWindows,
+                iconColor: ctx.Palette.IconColors.Indigo,
+                isSmall: false,
+                isOn: s.SearchWindowCoverTaskbar,
+                onChange: cover => ctx.SettingsStore.Update(new SettingsPatch(SearchWindowCoverTaskbar: cover))),
         ]));
 
         // Section 3: Paste Panel (no macOS Dock section on Windows, matching Kotlin `if (platform.isMacos())`)

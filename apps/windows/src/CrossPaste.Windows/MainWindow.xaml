@@ -3,6 +3,7 @@
     x:Class="CrossPaste.Windows.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:CrossPaste.Windows"
     xmlns:icons="using:CrossPaste.Windows.Icons"
     Title="CrossPaste Search">
 
@@ -232,13 +233,13 @@
             </Grid>
         </Grid>
 
-        <!-- Horizontal Card Strip (padding bottom 16) -->
-        <Grid Grid.Row="1" Padding="0,0,0,16">
+        <!-- Horizontal Card Strip (bottom 16 epx padding inside strip so custom scrollbar docks at window bottom) -->
+        <Grid x:Name="CardStripContainerGrid" Grid.Row="1">
             <ScrollViewer
                 x:Name="CardStripScrollViewer"
                 IsTabStop="True"
                 HorizontalScrollMode="Enabled"
-                HorizontalScrollBarVisibility="Auto"
+                HorizontalScrollBarVisibility="Hidden"
                 VerticalScrollMode="Disabled"
                 VerticalScrollBarVisibility="Disabled"
                 ViewChanged="CardStripScrollViewer_ViewChanged">
@@ -246,15 +247,22 @@
                     x:Name="CardStripPanel"
                     Orientation="Horizontal"
                     Spacing="16"
-                    Padding="16,0,16,0"
+                    Padding="16,0,16,16"
                     VerticalAlignment="Top" />
             </ScrollViewer>
+
+            <!-- Bottom-docked auto-hiding overlay horizontal scrollbar (1:1 with macOS HorizontalStripScrollbar) -->
+            <local:HorizontalStripScrollbar
+                x:Name="CardStripScrollbar"
+                HorizontalAlignment="Stretch"
+                VerticalAlignment="Bottom" />
 
             <!-- Empty / Startup State -->
             <StackPanel
                 x:Name="EmptyStatePanel"
                 HorizontalAlignment="Center"
                 VerticalAlignment="Center"
+                Margin="0,0,0,16"
                 Spacing="8"
                 Visibility="Visible">
                 <icons:CrossPasteIconView
@@ -280,7 +288,7 @@
                 CornerRadius="18"
                 HorizontalAlignment="Right"
                 VerticalAlignment="Bottom"
-                Margin="0,0,32,16"
+                Margin="0,0,32,32"
                 Opacity="0.75"
                 Visibility="Collapsed"
                 IsTabStop="False"

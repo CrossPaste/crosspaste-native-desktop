@@ -138,6 +138,11 @@ pub struct AppConfig {
     /// Height in logical units (dp/pt) of the bottom horizontal search window (Kotlin default 332).
     #[serde(default = "default_search_window_height")]
     pub search_window_height: i32,
+    /// Windows only: allow the bottom-docked search window to cover the taskbar instead of
+    /// docking inside the monitor work area. Defaults to `false` so the taskbar never obscures
+    /// the search window.
+    #[serde(default)]
+    pub search_window_cover_taskbar: bool,
     /// `+`-separated OCR language codes (Kotlin `ocrLanguage`, e.g. `"eng+chi_sim"`).
     #[serde(default)]
     pub ocr_language: String,
@@ -268,6 +273,7 @@ impl Default for AppConfig {
             source_exclusions: default_empty_json_list(),
             source_exclusion_patterns: default_empty_json_list(),
             search_window_height: default_search_window_height(),
+            search_window_cover_taskbar: false,
             ocr_language: String::new(),
             use_manual_proxy: false,
             proxy_type: default_proxy_type(),

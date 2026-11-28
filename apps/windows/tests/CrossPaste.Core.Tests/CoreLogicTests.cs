@@ -118,6 +118,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public List<NearbyDeviceViewModel> BlockedDevicesList { get; } = new();
     public List<string> UnblockedDeviceIds { get; } = new();
     public List<UiNotification> SentNotifications { get; } = new();
+    public List<(long PasteId, string Title)> UpdatedPasteTitles { get; } = new();
     public Func<HistoryQuery, HistorySnapshot>? OnQueryPage { get; set; }
     public Func<long, PasteWriteMode, PasteWriteOutcome>? OnPasteSelected { get; set; }
     public Func<long, PasteEditSession>? OnLoadPasteForEdit { get; set; }
@@ -207,7 +208,7 @@ internal sealed class FakeHost : ICrossPasteHost
         return new PasteEditOutcome.Updated();
     }
 
-    public void UpdatePasteTitle(long pasteId, string title) { }
+    public void UpdatePasteTitle(long pasteId, string title) => UpdatedPasteTitles.Add((pasteId, title));
     public void DeletePaste(long pasteId) => DeletedPasteIds.Add(pasteId);
 
     public PasteWriteOutcome CopyPaste(long pasteId, PasteWriteMode mode, bool updateCreateTime) =>
@@ -360,6 +361,7 @@ internal sealed class FakeHost : ICrossPasteHost
             EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
             EnableDebugMode = patch.EnableDebugMode ?? current.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? current.SearchWindowHeight,
+            SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? current.SearchWindowCoverTaskbar,
             ShowDockIcon = patch.ShowDockIcon ?? current.ShowDockIcon,
             ShowPastePanelButton = patch.ShowPastePanelButton ?? current.ShowPastePanelButton,
             PastePanelButtonSize = patch.PastePanelButtonSize ?? current.PastePanelButtonSize,
@@ -1063,6 +1065,37 @@ public sealed class CoreLogicTests
         Assert.False(store.IsEditingTag);
         Assert.Null(store.EditingTagId);
         Assert.True(notifications >= 1);
+    }
+
+    [Fact]
+    public async Task HistoryStore_InlineEditsCommittedImmediatelyBeforeDetachStillPersist()
+    {
+        var host = new FakeHost();
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance);
+
+        // Card title edit started immediately before Detach must still persist.
+        store.Attach(host);
+        var titleTask = store.UpdatePasteTitleAsync(42, "Saved on deactivate");
+        store.Detach();
+        Assert.True(await titleTask);
+        Assert.Contains((42L, "Saved on deactivate"), host.UpdatedPasteTitles);
+
+        // Draft new tag started immediately before Detach must still persist.
+        store.Attach(host);
+        store.BeginDraftNewTag("Ideas");
+        var createTagTask = store.CommitDraftNewTagAsync("Ideas");
+        store.Detach();
+        Assert.True(await createTagTask);
+        var createdTag = Assert.Single(host.StoredTags);
+        Assert.Equal("Ideas", createdTag.Name);
+
+        // Tag rename started immediately before Detach must still persist.
+        store.Attach(host);
+        store.EditingTagId = createdTag.Id;
+        var renameTagTask = store.RenameTagAsync(createdTag.Id, "Pinned Ideas");
+        store.Detach();
+        Assert.True(await renameTagTask);
+        Assert.Equal("Pinned Ideas", Assert.Single(host.StoredTags).Name);
     }
 
     [Fact]
