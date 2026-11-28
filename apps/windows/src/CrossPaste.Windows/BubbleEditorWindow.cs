@@ -1114,15 +1114,6 @@ internal sealed class BubbleEditorWindow : Window
     private void MountHtmlRichTextEditor(PasteEditSession session)
     {
         var initialDoc = RichTextDocumentHelpers.Normalize(session.RichDocument);
-        _richSavedDocument = initialDoc;
-        _richCurrentDocument = initialDoc;
-        _richHasPendingReadback = false;
-        _richHistory = new EditHistoryStack<RichTextDocument>(
-            initialDoc,
-            maxSize: EditHistoryStack<RichTextDocument>.DefaultMaxSize,
-            comparer: RichTextDocumentComparer.Instance,
-            maxTotalWeight: EditHistoryStack<RichTextDocument>.DefaultMaxMemoryBytes,
-            weightSelector: RichTextDocumentHelpers.EstimateRichTextBytes);
 
         var (bgArgb, textArgb) = BubbleColorAccessibility.ResolveHtmlEditorColors(
             session.HtmlBackgroundArgb,
@@ -1153,9 +1144,14 @@ internal sealed class BubbleEditorWindow : Window
         richEdit.Document.UndoLimit = 0;
 
         _suppressRichTextChanged = true;
+        RichTextDocument loadedDoc;
         try
         {
             RichEditDocumentAdapter.LoadDocument(richEdit, initialDoc, fontFamilyName);
+            // Anchor saved/current/history snapshots to the control's canonical RTF readback so
+            // async post-load TextChanged echoes never register a false diff (e.g. if source HTML
+            // carried translucent alpha flattened by 24-bit RTF color tables).
+            loadedDoc = RichEditDocumentAdapter.ReadDocument(richEdit);
             richEdit.Document.GetText(TextGetOptions.None, out var baselinePlain);
             _richProgrammaticBaselinePlainText = baselinePlain ?? string.Empty;
         }
@@ -1163,6 +1159,16 @@ internal sealed class BubbleEditorWindow : Window
         {
             _suppressRichTextChanged = false;
         }
+
+        _richSavedDocument = loadedDoc;
+        _richCurrentDocument = loadedDoc;
+        _richHasPendingReadback = false;
+        _richHistory = new EditHistoryStack<RichTextDocument>(
+            loadedDoc,
+            maxSize: EditHistoryStack<RichTextDocument>.DefaultMaxSize,
+            comparer: RichTextDocumentComparer.Instance,
+            maxTotalWeight: EditHistoryStack<RichTextDocument>.DefaultMaxMemoryBytes,
+            weightSelector: RichTextDocumentHelpers.EstimateRichTextBytes);
 
         richEdit.TextChanged += RichEditBox_TextChanged;
         richEdit.SelectionChanged += RichEditBox_SelectionChanged;
@@ -1211,13 +1217,29 @@ internal sealed class BubbleEditorWindow : Window
         }
 
         // WinUI RichEditBox fires TextChanged asynchronously after programmatic SetText(FormatRtf)
-        // returns (and rapid Undo/Redo can queue multiple echoes). Keep matching echoes silent
-        // without touching the redo stack until the text actually diverges from the baseline.
+        // returns (and rapid Undo/Redo can queue multiple echoes). When plain text still matches
+        // the programmatic baseline, verify the full styled document before ignoring the event so
+        // same-text rich-text replacements/pastes still record formatting changes and enable Save,
+        // while genuine no-op echoes leave the redo stack untouched.
         if (_richProgrammaticBaselinePlainText is string baseline)
         {
             _richEditBox.Document.GetText(TextGetOptions.None, out var currentPlain);
             if (string.Equals(currentPlain ?? string.Empty, baseline, StringComparison.Ordinal))
             {
+                var updated = RichEditDocumentAdapter.ReadDocument(_richEditBox);
+                if (_richCurrentDocument is not null
+                    && RichTextDocumentComparer.Instance.Equals(updated, _richCurrentDocument))
+                {
+                    return;
+                }
+
+                _richProgrammaticBaselinePlainText = null;
+                CancelRichDebounce();
+                _richHasPendingReadback = false;
+                _richHistory?.ClearRedo();
+                _richCurrentDocument = updated;
+                _richHistory?.Push(updated);
+                UpdateToolbarButtonStates();
                 return;
             }
             _richProgrammaticBaselinePlainText = null;
