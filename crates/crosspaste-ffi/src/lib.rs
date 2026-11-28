@@ -1887,6 +1887,29 @@ impl AppHost {
             .into())
     }
 
+    pub fn update_paste_color(
+        &self,
+        paste_id: i64,
+        new_color_argb: i32,
+        original_color_argb: i32,
+    ) -> Result<PasteEditOutcome, CrossPasteError> {
+        Ok(self
+            .inner
+            .update_paste_color(paste_id, new_color_argb, original_color_argb)?
+            .into())
+    }
+
+    pub fn prepare_rtf_temp_file(&self, paste_id: i64) -> Result<String, CrossPasteError> {
+        Ok(self.inner.prepare_rtf_temp_file(paste_id)?)
+    }
+
+    pub fn record_extracted_text(
+        &self,
+        text: String,
+    ) -> Result<Option<PasteWriteOutcome>, CrossPasteError> {
+        Ok(self.inner.record_extracted_text(text)?.map(Into::into))
+    }
+
     pub fn list_connected_devices(&self) -> Result<Vec<ConnectedDeviceViewModel>, CrossPasteError> {
         Ok(self
             .inner

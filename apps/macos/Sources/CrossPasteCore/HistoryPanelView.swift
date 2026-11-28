@@ -1035,6 +1035,25 @@ public struct HistoryPanelView: View {
                 .preferredColorScheme(theme.colorScheme)
             }
         }
+        .sheet(item: $store.activeColorEdit) { target in
+            ColorPickerSheetView(
+                initialArgb: target.initialArgb,
+                localeStore: localeStore,
+                onSave: { newArgb in
+                    store.saveEditedColor(
+                        pasteId: target.pasteId,
+                        newArgb: newArgb,
+                        originalArgb: target.initialArgb
+                    )
+                },
+                onCancel: {
+                    store.closeColorPicker()
+                }
+            )
+            .environment(\.crossPasteTheme, theme)
+            .environment(\.colorScheme, theme.colorScheme)
+            .preferredColorScheme(theme.colorScheme)
+        }
     }
 
     // MARK: - Top Bar (64 pt, matching SideSearchInputView.kt)
@@ -1504,8 +1523,8 @@ public struct HistoryPanelView: View {
                                                     completion: completion
                                                 )
                                             },
-                                            onExtractText: { path in
-                                                store.extractTextFromImage(path: path)
+                                            onExtractText: {
+                                                store.extractTextFromPaste(card)
                                             },
                                             onRunPlugin: { directoryPath, actionId in
                                                 pluginsStore.runPlugin(
@@ -1710,6 +1729,8 @@ public struct HistoryPanelView: View {
         case .cancel:
             if store.isTypeMenuOpen {
                 store.closeTypeMenu()
+            } else if store.activeColorEdit != nil {
+                store.closeColorPicker()
             } else if store.activeDetail != nil {
                 store.closeDetail()
             } else {

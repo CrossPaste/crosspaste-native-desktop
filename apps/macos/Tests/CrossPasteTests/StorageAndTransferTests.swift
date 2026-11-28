@@ -418,6 +418,9 @@ private final class StorageProbeHost: AppHostProtocol, @unchecked Sendable {
     func updateDeviceAllowSend(appInstanceId: String, allowSend: Bool) throws {}
     func updateDeviceNoteName(appInstanceId: String, noteName: String) throws {}
     func updatePasteRichTextContent(pasteId: Int64, document: RichTextDocument, originalContentHash: String) throws -> PasteEditOutcome { .updated }
+    func updatePasteColor(pasteId: Int64, newColorArgb: Int32, originalColorArgb: Int32) throws -> PasteEditOutcome { .updated }
+    func prepareRtfTempFile(pasteId: Int64) throws -> String { "" }
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? { nil }
     func updatePasteTextContent(pasteId: Int64, text: String, originalContentHash: String) throws -> PasteEditOutcome { .updated }
     func updatePasteTitle(pasteId: Int64, title: String) throws {}
     func updateSettings(patch: SettingsPatch) throws -> SettingsSnapshot { SettingsStore.defaultSnapshot() }

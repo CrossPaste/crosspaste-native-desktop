@@ -151,6 +151,22 @@ impl UserDataPathProvider {
                 delete_path_under_except(&target_dir, &root, protected_paths);
             }
         }
+
+        // Remove any exported `<temp>/<id>.rtf` preview file materialized when opening this paste.
+        let temp_root = self.resolve(AppFileType::Temp);
+        if let Ok(temp_meta) = std::fs::symlink_metadata(&temp_root)
+            && temp_meta.is_dir()
+            && !temp_meta.file_type().is_symlink()
+        {
+            let rtf_temp = temp_root.join(format!("{id}.rtf"));
+            if !protected_paths.contains(&rtf_temp)
+                && let Ok(file_meta) = std::fs::symlink_metadata(&rtf_temp)
+                && file_meta.is_file()
+                && !file_meta.file_type().is_symlink()
+            {
+                let _ = std::fs::remove_file(&rtf_temp);
+            }
+        }
     }
 }
 

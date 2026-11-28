@@ -128,6 +128,42 @@ impl SourceIcon {
         }
     }
 
+    /// Publish a bundled icon atomically when missing or when its byte length differs from
+    /// `bytes` (matching Kotlin `installCrossPasteSourceIcon` so upgrades refresh the logo).
+    ///
+    /// Call from a blocking context because this method writes and syncs a temporary file.
+    pub fn store_if_size_differs(&self, bytes: &[u8]) -> io::Result<()> {
+        let expected_size = bytes.len() as u64;
+        check_size(expected_size)?;
+        if let Some(existing_size) = self.file_size()?
+            && existing_size == expected_size
+        {
+            return Ok(());
+        }
+        // The configured storage root may be a link. Its managed children may not.
+        fs::create_dir_all(self.root.parent().expect("icons have a storage root"))?;
+        for directory in [&self.root, &self.device_dir] {
+            if let Err(error) = fs::create_dir(directory)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error);
+            }
+            require_directory(directory)?;
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(&self.device_dir)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        let _publish = ICON_PUBLISH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing_size) = self.file_size()?
+            && existing_size == expected_size
+        {
+            return Ok(());
+        }
+        temp.persist(&self.file).map(drop).map_err(|e| e.error)
+    }
+
     fn file_size(&self) -> io::Result<Option<u64>> {
         match require_directory(&self.root)
             .and_then(|()| require_directory(&self.device_dir))
@@ -338,6 +374,39 @@ mod tests {
             fs::write(&external, b"outside").unwrap();
             symlink(&external, root.join("SymlinkApp.png")).unwrap();
             assert!(SourceIcon::find_cached_path(&paths, "peer", "SymlinkApp").is_none());
+        }
+    }
+
+    #[test]
+    fn store_if_size_differs_installs_skips_same_size_and_updates_on_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(temp.path().into());
+        let icon = SourceIcon::new(&paths, "local-dev", "CrossPaste").unwrap();
+
+        icon.store_if_size_differs(b"v1-logo").unwrap();
+        assert_eq!(icon.read().unwrap(), b"v1-logo");
+
+        // Same byte length: skipped (matching Kotlin CrossPasteSourceIcon).
+        icon.store_if_size_differs(b"v2-same").unwrap();
+        assert_eq!(icon.read().unwrap(), b"v1-logo");
+
+        // Different byte length: atomically replaced.
+        icon.store_if_size_differs(b"v3-updated-logo").unwrap();
+        assert_eq!(icon.read().unwrap(), b"v3-updated-logo");
+
+        // Empty payload is rejected.
+        assert!(icon.store_if_size_differs(&[]).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir().unwrap();
+            let external = outside.path().join("CrossPaste.png");
+            fs::write(&external, b"outside").unwrap();
+            fs::remove_file(icon.path()).unwrap();
+            symlink(&external, icon.path()).unwrap();
+            assert!(icon.store_if_size_differs(b"replacement-bytes").is_err());
+            assert_eq!(fs::read(&external).unwrap(), b"outside");
         }
     }
 }

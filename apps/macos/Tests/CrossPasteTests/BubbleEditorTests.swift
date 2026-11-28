@@ -583,6 +583,22 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
         .updated
     }
 
+    func updatePasteColor(
+        pasteId: Int64,
+        newColorArgb: Int32,
+        originalColorArgb: Int32
+    ) throws -> PasteEditOutcome {
+        .updated
+    }
+
+    func prepareRtfTempFile(pasteId: Int64) throws -> String {
+        ""
+    }
+
+    func recordExtractedText(text: String) throws -> PasteWriteOutcome? {
+        nil
+    }
+
     func addDeviceManually(ip: String, port: UInt16) throws -> AddDeviceOutcome {
         throw NSError(domain: "StaleSaveProbeHost", code: 0)
     }

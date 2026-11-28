@@ -312,6 +312,17 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 self.store.bannerMessage = title
             }
         }
+        self.store.onRequestHideForExternalOpen = { [weak self] in
+            self?.hidePanel(restoreFocus: false)
+        }
+        self.store.onPushNotification = { [weak self] title, messageType in
+            guard let self else { return }
+            if let notificationStore = self.notificationStore {
+                notificationStore.pushLocal(title: title, messageType: messageType)
+            } else {
+                self.store.bannerMessage = title
+            }
+        }
         rebuildContentView()
         applyPanelBackdrop()
         self.systemThemeObserver = DistributedNotificationCenter.default().addObserver(
@@ -370,6 +381,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
         }
         if store.isEditingTag {
             store.cancelTagEditing(restorePasteListFocus: true)
+            return true
+        }
+        if store.activeColorEdit != nil {
+            store.closeColorPicker()
             return true
         }
         if store.activeDetail != nil {
@@ -781,6 +796,10 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
             if event.keyCode == 53 {
                 if self.store.isTypeMenuOpen {
                     self.dismissTypeFilterMenu(restoreZone: true)
+                    return nil
+                }
+                if self.store.activeColorEdit != nil {
+                    self.store.closeColorPicker()
                     return nil
                 }
                 if self.store.activeDetail != nil {
