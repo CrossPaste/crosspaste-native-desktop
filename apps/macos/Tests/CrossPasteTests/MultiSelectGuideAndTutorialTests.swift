@@ -923,6 +923,12 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
     func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }
+    func currentSyncProgress() throws -> SyncProgressSnapshot {
+        SyncProgressSnapshot(revision: 1, items: [])
+    }
+    func subscribeSyncProgress(listener: SyncProgressListener) throws -> SyncProgressSubscriptionHandle {
+        throw NSError(domain: "SequentialPasteProbeHost", code: 0)
+    }
     func subscribeNotifications(listener: NotificationListener) throws -> NotificationSubscriptionHandle {
         throw NSError(domain: "SequentialPasteProbeHost", code: 0)
     }

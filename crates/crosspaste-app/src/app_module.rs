@@ -69,6 +69,7 @@ use crate::sync::paste_pull_service::PastePullService;
 use crate::sync::paste_pull_trigger::PastePullTrigger;
 use crate::sync::paste_receive::non_file_limit_bytes;
 use crate::sync::paste_sync_service::{PasteSyncService, SyncJob};
+use crate::sync::progress::PasteSyncProgressManager;
 use crate::sync::push_session_manager::{PushSessionManager, SWEEP_INTERVAL};
 use crate::sync::sync_device_manager::SyncDeviceManager;
 use crate::sync::sync_manager::SyncManager;
@@ -152,6 +153,7 @@ pub struct AppModule {
     paste_pull_trigger: PastePullTrigger,
     paste_pull_service: Arc<PastePullService>,
     push_sessions: Arc<PushSessionManager>,
+    sync_progress: Arc<PasteSyncProgressManager>,
     ws_sessions: Arc<WsSessionManager>,
     paste_sync: Arc<PasteSyncService>,
     sync_queue: Option<tokio::sync::mpsc::UnboundedReceiver<SyncJob>>,
@@ -384,8 +386,10 @@ impl AppModule {
             pasteboard.attach_sync_manager(&sync_manager);
             pasteboard.attach_config_manager(&config_manager);
         }
+        let sync_progress = Arc::new(PasteSyncProgressManager::new());
         let file_push_service =
-            FilePushService::new(push_client_api, user_data_path_provider.clone());
+            FilePushService::new(push_client_api, user_data_path_provider.clone())
+                .with_progress_manager(sync_progress.clone());
         let mut paste_pull_service = PastePullService::new(
             paste_dao.clone(),
             pull_client_api,
@@ -399,6 +403,7 @@ impl AppModule {
         let paste_pull_service = Arc::new(paste_pull_service);
         paste_pull_service.attach_config_manager(&config_manager);
         paste_pull_service.attach_open_graph(&open_graph_scheduler);
+        paste_pull_service.attach_progress_manager(&sync_progress);
         paste_sync.attach_paste_pull(&paste_pull_service);
         ws_connector.attach_file_pull(&paste_pull_service);
         let paste_pull_trigger = PastePullTrigger::new(
@@ -448,7 +453,8 @@ impl AppModule {
             secure_store.secure_key_pair().clone(),
             &bootstrap.config,
         )
-        .with_config_manager(config_manager.clone());
+        .with_config_manager(config_manager.clone())
+        .with_progress_manager(sync_progress.clone());
         if let Some(pasteboard) = &pasteboard_service {
             push_sessions = push_sessions.with_pasteboard(pasteboard.clone());
         }
@@ -569,6 +575,7 @@ impl AppModule {
             paste_pull_trigger,
             paste_pull_service,
             push_sessions,
+            sync_progress,
             ws_sessions,
             paste_sync,
             sync_queue: Some(sync_queue),
@@ -604,6 +611,10 @@ impl AppModule {
 
     pub fn paste_release_service(&self) -> &Arc<PasteReleaseService> {
         &self.paste_release_service
+    }
+
+    pub fn sync_progress(&self) -> &Arc<PasteSyncProgressManager> {
+        &self.sync_progress
     }
 
     pub fn plugin_repository(&self) -> &Arc<PluginRepository> {
@@ -1010,6 +1021,7 @@ impl AppModule {
         }
         self.paste_pull_trigger.stop().await;
         self.sync_manager.stop();
+        self.sync_progress.clear();
     }
 }
 

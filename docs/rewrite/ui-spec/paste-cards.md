@@ -50,7 +50,7 @@ Every item in the bottom horizontal search strip renders as a square card (`card
 
 | State / Type | Main Body | Bottom Overlay |
 |---|---|---|
-| `LOADING` (`PreSidePreviewView`) | Centered loading indicator / placeholder | None |
+| `LOADING` (`PreSidePreviewView`) | Full-card shimmer skeleton (`pasteBackground` + `pasteShimmerColor`): top `60` bar shows `PasteProgressbar` (`#FFC3FF93` filled / `background` remaining) while active transfer progress exists or shimmer bar otherwise; bottom `16`-inset `16`-radius rounded shimmer block | None |
 | `TEXT` (`TextSidePreviewView`) | `padding(12)`, up to `9` lines, ellipsis, auto-sized preview text | `BottomGradient` showing `"<N> characters"` |
 | `HTML` / `RTF` (`RichTextSidePreviewView`) | Styled rich-text preview respecting extracted background color | `BottomGradient` with character count |
 | `COLOR` (`ColorSidePreviewView`) | Full-bleed solid `Color(pasteColor.color)` with centered hex string (`headlineSmall`, contrast text color) | None |
@@ -84,6 +84,7 @@ Order of items by paste state/type:
 - [x] **macOS**: Dynamic source-icon header color extraction (`DesktopIconColorExtractor`), bundled `CrossPaste.png` source icon installation, inline title rename (`TitleEditCommitter`), WebKit-free HTML/RTF preview rendering (`RichTextDocument` + `RichTextAttributedAdapter`), URL OpenGraph thumbnail, GIF animation & image resolution/size overlay, video file thumbnail, native macOS stacked file icons (`NSWorkspace` + `MultiFileIcon` geometry), `Cut` with 60s undo, Color picker edit (`update_paste_color`), RTF temp-file external open, Image/File `Edit`/`Open` OS handoff parity (Reveal in Finder vs. default app), native Vision OCR (`Extract Text` recording CrossPaste-sourced history items), `Sync to` submenu, card Drag & Drop to external apps, Bubble Editor (`Edit` for Text/HTML)
 - [x] **macOS**: Plugin contributed menu items (`PluginsStore` + `PluginRepository` + `ProcessPluginRunner`, including submenu actions for multi-action plugins)
 - [x] **macOS**: `Shift`+click ordered multi-selection (with double-tap suppression) and sequential `1000 ms` multi-paste (`HistoryStore` + `CardInteractionNSView` + `PasteActionController`)
+- [x] **macOS**: Large file/image sync progress bar + full-card `LOADING` shimmer skeleton (`PasteSyncProgressManager` + `SyncProgressService` + `PreSidePreviewView` / `PasteProgressBarView` with `#FFC3FF93` fill and Reduce Motion / drag-snapshot safety)
 - [x] **Windows**: Square `252×252` WinUI 3 paste card (`10` radius, `3` selection border), `60` colored header (`ThemePalette`), inline title rename (`TitleEditCommitter`), relative time, source app icon / default rounded-left type icon badge, previews for all 7 types, Top-9 `#1..#9` badge, context menu (Copy / Edit for Text & HTML / Cut / Open / Detail / Tags / Sync to / Delete), on-demand detail dialog (`Ctrl+Y`), Bubble Editor (`Edit` for Text/HTML)
 - [ ] **Windows**: Dynamic source-icon header color extraction, rich HTML/RTF preview rendering, GIF animation, video thumbnail, OCR, card Drag & Drop
 - [ ] **Linux**: Port full square card spec in GTK4

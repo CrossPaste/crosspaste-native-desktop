@@ -23,6 +23,7 @@ use crate::net::ws::WsSessionManager;
 use crate::pairing::lock;
 use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{FilesIndex, discard_file_receive};
+use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_DOWNLOADS: usize = 4;
 const CHUNKS_PER_DOWNLOAD: usize = 4;
@@ -100,6 +101,7 @@ pub(super) struct FilePullService {
     cleanup: Arc<PullCleanup>,
     slots: Arc<Semaphore>,
     destination: FileReceiveDestination,
+    progress: std::sync::OnceLock<Arc<PasteSyncProgressManager>>,
 }
 
 impl FilePullService {
@@ -111,6 +113,7 @@ impl FilePullService {
             }),
             slots: Arc::new(Semaphore::new(MAX_DOWNLOADS)),
             destination,
+            progress: std::sync::OnceLock::new(),
         }
     }
 
@@ -120,6 +123,10 @@ impl FilePullService {
 
     pub(super) fn attach_config_manager(&self, manager: &Arc<crate::config::ConfigManager>) {
         self.destination.attach_config_manager(manager);
+    }
+
+    pub(super) fn attach_progress_manager(&self, manager: &Arc<PasteSyncProgressManager>) {
+        let _ = self.progress.set(manager.clone());
     }
 
     pub(super) async fn download(
@@ -241,17 +248,27 @@ impl FilePullService {
                 landing,
                 paste,
                 files,
+                progress: None,
             })
         })
         .await
         .map_err(describe)??;
 
+        let progress_manager = self.progress.get();
         let mut download = match source {
             FileSource::Http { client, address } => {
-                pull_chunks(client, address, &peer, remote_id, download).await?
+                pull_chunks(
+                    client,
+                    address,
+                    &peer,
+                    remote_id,
+                    download,
+                    progress_manager,
+                )
+                .await?
             }
             FileSource::WebSocket { sessions, files } => {
-                pull_whole_files(sessions, &peer, files, download).await?
+                pull_whole_files(sessions, &peer, files, download, progress_manager).await?
             }
         };
         tokio::task::spawn_blocking(move || {
@@ -293,6 +310,7 @@ async fn pull_chunks(
     peer: &str,
     remote_id: i64,
     mut download: Download,
+    progress_manager: Option<&Arc<PasteSyncProgressManager>>,
 ) -> Result<Download, String> {
     let sizes: Vec<_> = download
         .files
@@ -300,6 +318,8 @@ async fn pull_chunks(
         .iter()
         .map(|chunk| chunk.size)
         .collect();
+    download.progress =
+        progress_manager.map(|manager| manager.start(download.paste.id, sizes.len()));
     let mut responses = stream::iter(sizes.into_iter().enumerate())
         .map(|(index, expected)| async move {
             let request = PullFileRequest {
@@ -322,6 +342,9 @@ async fn pull_chunks(
                     if let Err(error) = download.files.chunks[index].write(&bytes) {
                         download.landing.discard();
                         return Err(describe(error));
+                    }
+                    if let Some(progress) = &download.progress {
+                        progress.mark_step(index);
                     }
                     Ok(download)
                 })
@@ -347,9 +370,12 @@ async fn pull_whole_files(
     peer: &str,
     files: &[WholeFile],
     mut download: Download,
+    progress_manager: Option<&Arc<PasteSyncProgressManager>>,
 ) -> Result<Download, String> {
+    download.progress =
+        progress_manager.map(|manager| manager.start(download.paste.id, files.len()));
     let mut offset = 0;
-    for file in files {
+    for (file_index, file) in files.iter().enumerate() {
         let request = serde_json::to_vec(&file.request).map_err(describe)?;
         let bytes = sessions
             .request(
@@ -382,6 +408,9 @@ async fn pull_whole_files(
                 download.landing.discard();
                 return Err(describe(error));
             }
+            if let Some(progress) = &download.progress {
+                progress.mark_step(file_index);
+            }
             Ok(download)
         })
         .await
@@ -395,6 +424,7 @@ struct Download {
     landing: Landing,
     paste: PasteData,
     files: FilesIndex,
+    progress: Option<ProgressGuard>,
 }
 
 pub(super) struct ClaimedDownload {

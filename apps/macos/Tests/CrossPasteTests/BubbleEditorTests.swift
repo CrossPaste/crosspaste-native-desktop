@@ -750,6 +750,12 @@ private final class StaleSaveProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
         throw NSError(domain: "StaleSaveProbeHost", code: 0)
     }
+    func currentSyncProgress() throws -> SyncProgressSnapshot {
+        SyncProgressSnapshot(revision: 1, items: [])
+    }
+    func subscribeSyncProgress(listener: SyncProgressListener) throws -> SyncProgressSubscriptionHandle {
+        throw NSError(domain: "StaleSaveProbeHost", code: 0)
+    }
     func notifyNetworkChanged() throws {}
     func notifySystemWake() throws {}
     func supportedLocales() -> [LocaleInfo] { [] }
