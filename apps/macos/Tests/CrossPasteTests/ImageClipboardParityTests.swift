@@ -151,7 +151,7 @@ final class ImageClipboardParityTests: XCTestCase {
         try writeTwoFrameGIF(
             width: 32,
             height: 24,
-            firstDelaySeconds: 0.01,  // clamps to >= 20ms
+            firstDelaySeconds: 0.0,   // explicit 0s must clamp to 20ms (not 100ms browser fallback)
             secondDelaySeconds: 0.15, // 150ms
             to: gifURL
         )
@@ -165,7 +165,7 @@ final class ImageClipboardParityTests: XCTestCase {
         let decoder = try XCTUnwrap(AnimatedImageFrameDecoder(path: gifURL.path, maxPixelSize: 64))
         XCTAssertEqual(decoder.frameCount, 2)
         XCTAssertEqual(decoder.sourcePixelSize, CGSize(width: 32, height: 24))
-        XCTAssertGreaterThanOrEqual(decoder.frameDelayMs(at: 0), 20)
+        XCTAssertEqual(decoder.frameDelayMs(at: 0), 20)
         XCTAssertEqual(decoder.frameDelayMs(at: 1), 150)
 
         let frame0 = try XCTUnwrap(decoder.decodeFrame(at: 0))
@@ -182,7 +182,7 @@ final class ImageClipboardParityTests: XCTestCase {
         XCTAssertLessThan(p1.r, 40)
     }
 
-    func testSVGDimensionParserHandlesExplicitSizeAndViewBox() {
+    func testSVGDimensionParserAndMetadataReadSyncFromRealSVGFile() throws {
         let explicit = #"<svg xmlns="http://www.w3.org/2000/svg" width="320px" height="180px"></svg>"#
         let parsedExplicit = ImageMetadataCache.parseSVGDimensions(fromHeader: explicit)
         XCTAssertEqual(parsedExplicit?.width, 320)
@@ -192,6 +192,43 @@ final class ImageClipboardParityTests: XCTestCase {
         let parsedViewBox = ImageMetadataCache.parseSVGDimensions(fromHeader: viewBox)
         XCTAssertEqual(parsedViewBox?.width, 640)
         XCTAssertEqual(parsedViewBox?.height, 480)
+
+        // Real SVG file on disk: macOS ImageIO returns a non-nil CGImageSource with 0 frames;
+        // ImageMetadataCache.readSync must still fall back to parseSVGDimensions.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cp-svg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let svgURL = dir.appendingPathComponent("diagram.svg")
+        try viewBox.write(to: svgURL, atomically: true, encoding: .utf8)
+
+        let meta = try XCTUnwrap(ImageMetadataCache.readSync(atPath: svgURL.path))
+        XCTAssertEqual(meta.pixelWidth, 640)
+        XCTAssertEqual(meta.pixelHeight, 480)
+        XCTAssertGreaterThan(meta.fileSizeBytes, 0)
+        XCTAssertFalse(meta.isAnimated)
+    }
+
+    func testHeicsSequenceDetectedAsAnimatedInMetadataCache() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cp-heics-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let heicsURL = dir.appendingPathComponent("sequence.heics")
+        let frame0 = try makeSolidCGImage(width: 24, height: 24, r: 255, g: 0, b: 0, a: 255)
+        let frame1 = try makeSolidCGImage(width: 24, height: 24, r: 0, g: 255, b: 0, a: 255)
+        if let dest = CGImageDestinationCreateWithURL(heicsURL as CFURL, "public.heics" as CFString, 2, nil) {
+            let props: [CFString: Any] = [
+                kCGImagePropertyHEICSDictionary: [kCGImagePropertyHEICSUnclampedDelayTime: 0.08],
+            ]
+            CGImageDestinationAddImage(dest, frame0, props as CFDictionary)
+            CGImageDestinationAddImage(dest, frame1, props as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+            let meta = try XCTUnwrap(ImageMetadataCache.readSync(atPath: heicsURL.path))
+            XCTAssertEqual(meta.frameCount, 2)
+            XCTAssertTrue(meta.isAnimated)
+        }
     }
 
     // MARK: - Visual Pixel Parity (Checkerboard, Long Screenshot Top-Crop, Transparent PNG)

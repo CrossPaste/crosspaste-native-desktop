@@ -220,7 +220,7 @@ public final class ImageMetadataCache: @unchecked Sendable {
     public static let shared = ImageMetadataCache()
 
     private static let animatedCapableExtensions: Set<String> = [
-        "gif", "webp", "apng", "png", "heic", "heif",
+        "gif", "webp", "apng", "png", "heic", "heif", "heics",
     ]
 
     private let cache = NSCache<NSString, CachedImageMetadataBox>()
@@ -313,6 +313,20 @@ public final class ImageMetadataCache: @unchecked Sendable {
                     width = swaps ? h : w
                     height = swaps ? w : h
                 }
+            }
+
+            if ext == "svg", width == nil || height == nil {
+                if let svgSize = Self.parseSVGDimensions(atPath: path) {
+                    width = svgSize.width
+                    height = svgSize.height
+                }
+                return ImageFileMetadata(
+                    pixelWidth: width,
+                    pixelHeight: height,
+                    fileSizeBytes: fileSize,
+                    frameCount: max(frameCount, 1),
+                    isAnimated: false
+                )
             }
 
             let isAnimated = frameCount > 1 && animatedCapableExtensions.contains(ext)
@@ -501,14 +515,17 @@ public final class AnimatedImageFrameDecoder: @unchecked Sendable {
             clampedKey: CFString
         ) -> Double? {
             guard let dict = props[dictKey] as? [CFString: Any] else { return nil }
-            if let unclamped = (dict[unclampedKey] as? NSNumber)?.doubleValue, unclamped > 0 {
+            if let unclamped = (dict[unclampedKey] as? NSNumber)?.doubleValue,
+               unclamped.isFinite,
+               unclamped >= 0
+            {
                 return unclamped
             }
-            if let clamped = (dict[clampedKey] as? NSNumber)?.doubleValue, clamped > 0 {
+            if let clamped = (dict[clampedKey] as? NSNumber)?.doubleValue,
+               clamped.isFinite,
+               clamped >= 0
+            {
                 return clamped
-            }
-            if let unclamped = (dict[unclampedKey] as? NSNumber)?.doubleValue {
-                return unclamped
             }
             return nil
         }
