@@ -4,10 +4,12 @@ using CrossPaste.Windows.Icons;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.System;
@@ -48,6 +50,9 @@ internal static class SettingsPagesBuilder
     private const double DividerLeadingInset = 56.0;
 
     private static List<CrossPasteFontOption>? _cachedFonts;
+    private static double? _pendingThemeSlideFromX;
+    private static ThemeMode? _pendingThemeSlideTargetMode;
+    private static DateTime _pendingThemeSlideTimestampUtc;
 
     public static UIElement BuildRouteContent(MainWindowRoute route, SettingsPageContext ctx) => route switch
     {
@@ -448,55 +453,133 @@ internal static class SettingsPagesBuilder
 
     private static FrameworkElement BuildThemeModeSlider(SettingsPageContext ctx, ThemeMode selectedMode)
     {
-        var modes = new (ThemeMode Mode, CrossPasteIcon Icon)[]
+        var modes = new (ThemeMode Mode, CrossPasteIcon Icon, string LabelKey)[]
         {
-            (ThemeMode.Light, CrossPasteIcon.LightMode),
-            (ThemeMode.System, CrossPasteIcon.Routine),
-            (ThemeMode.Dark, CrossPasteIcon.DarkMode),
+            (ThemeMode.Light, CrossPasteIcon.LightMode, "light"),
+            (ThemeMode.System, CrossPasteIcon.Routine, "system"),
+            (ThemeMode.Dark, CrossPasteIcon.DarkMode, "dark"),
         };
 
-        var panel = new StackPanel
+        var targetX = ThemeModeSliderMetrics.ThumbOffsetX(selectedMode);
+        double? animateFromX = null;
+        if (_pendingThemeSlideFromX is double pendingFrom
+            && _pendingThemeSlideTargetMode == selectedMode
+            && (DateTime.UtcNow - _pendingThemeSlideTimestampUtc) < TimeSpan.FromSeconds(1)
+            && Math.Abs(pendingFrom - targetX) > 0.5)
+        {
+            animateFromX = pendingFrom;
+        }
+        _pendingThemeSlideFromX = null;
+        _pendingThemeSlideTargetMode = null;
+
+        var thumbTransform = new TranslateTransform
+        {
+            X = animateFromX ?? targetX,
+        };
+
+        var thumb = new Border
+        {
+            Width = ThemeModeSliderMetrics.CellWidth,
+            Height = ThemeModeSliderMetrics.ThumbHeight,
+            CornerRadius = new CornerRadius(ThemeModeSliderMetrics.ThumbCornerRadius),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
+            IsHitTestVisible = false,
+            RenderTransform = thumbTransform,
+        };
+
+        if (animateFromX is double startX)
+        {
+            Storyboard? activeStoryboard = null;
+            RoutedEventHandler? onLoaded = null;
+            onLoaded = (_, _) =>
+            {
+                thumb.Loaded -= onLoaded;
+                var anim = new DoubleAnimation
+                {
+                    From = startX,
+                    To = targetX,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(ThemeModeSliderMetrics.SlideDurationMs)),
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                    EnableDependentAnimation = true,
+                };
+                var storyboard = new Storyboard();
+                storyboard.Children.Add(anim);
+                Storyboard.SetTarget(anim, thumbTransform);
+                Storyboard.SetTargetProperty(anim, "X");
+                storyboard.Completed += (_, _) => thumbTransform.X = targetX;
+                activeStoryboard = storyboard;
+                storyboard.Begin();
+            };
+            thumb.Loaded += onLoaded;
+            ctx.RegisterCleanup(() =>
+            {
+                thumb.Loaded -= onLoaded;
+                activeStoryboard?.Stop();
+            });
+        }
+
+        var plainButtonStyle = Application.Current.Resources["CrossPastePlainButtonStyle"] as Style;
+        var cellsPanel = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 0,
         };
 
-        foreach (var (mode, icon) in modes)
+        foreach (var (mode, icon, labelKey) in modes)
         {
             var isSelected = mode == selectedMode;
+            var iconBrush = ThemeBrushHelper.BrushFromArgb(
+                isSelected ? ctx.Palette.Scheme.OnPrimary : ctx.Palette.Scheme.OnSurfaceVariant);
             var iconView = new CrossPasteIconView
             {
                 Icon = icon,
                 IconSize = 18,
-                Foreground = ThemeBrushHelper.BrushFromArgb(
-                    isSelected ? ctx.Palette.Scheme.OnPrimary : ctx.Palette.Scheme.OnSurfaceVariant),
+                Foreground = iconBrush,
             };
 
             var capturedMode = mode;
             var cell = new Button
             {
-                Width = 46,
-                Height = 28,
-                MinWidth = 46,
-                MinHeight = 28,
-                Padding = new Thickness(0),
-                CornerRadius = new CornerRadius(14),
-                BorderThickness = new Thickness(0),
-                Background = isSelected
-                    ? ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary)
-                    : new SolidColorBrush(Colors.Transparent),
+                Style = plainButtonStyle,
+                Width = ThemeModeSliderMetrics.CellWidth,
+                Height = ThemeModeSliderMetrics.ThumbHeight,
+                CornerRadius = new CornerRadius(ThemeModeSliderMetrics.ThumbCornerRadius),
                 Content = iconView,
             };
-            cell.Click += (_, _) => ctx.SettingsStore.Update(new SettingsPatch(ThemeMode: capturedMode));
-            panel.Children.Add(cell);
+            AutomationProperties.SetName(cell, ctx.LocaleStore.T(labelKey));
+            cell.Click += (_, _) =>
+            {
+                if (capturedMode == selectedMode)
+                {
+                    return;
+                }
+
+                _pendingThemeSlideFromX = thumbTransform.X;
+                _pendingThemeSlideTargetMode = capturedMode;
+                _pendingThemeSlideTimestampUtc = DateTime.UtcNow;
+                ctx.SettingsStore.Update(new SettingsPatch(ThemeMode: capturedMode));
+            };
+            cellsPanel.Children.Add(cell);
         }
+
+        var trackContent = new Grid
+        {
+            Width = ThemeModeSliderMetrics.CellWidth * ThemeModeSliderMetrics.ModeCount,
+            Height = ThemeModeSliderMetrics.ThumbHeight,
+        };
+        trackContent.Children.Add(thumb);
+        trackContent.Children.Add(cellsPanel);
 
         return new Border
         {
-            Padding = new Thickness(2),
-            CornerRadius = new CornerRadius(16),
+            Width = ThemeModeSliderMetrics.TrackWidth,
+            Height = ThemeModeSliderMetrics.TrackHeight,
+            Padding = new Thickness(ThemeModeSliderMetrics.TrackPadding),
+            CornerRadius = new CornerRadius(ThemeModeSliderMetrics.TrackCornerRadius),
             Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.SurfaceContainerHighest),
-            Child = panel,
+            Child = trackContent,
         };
     }
 
