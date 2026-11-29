@@ -1,4 +1,34 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
+
+/// <summary>
+/// Geometry and animation constants for the three-position Appearance theme slider
+/// (Light / System / Dark), matching Kotlin <c>ThemeSettingItem.kt</c> and macOS
+/// <c>ThemeModeSlider</c>.
+/// </summary>
+public static class ThemeModeSliderMetrics
+{
+    public const double CellWidth = 46.0;
+    public const double ThumbHeight = 28.0;
+    public const double TrackPadding = 2.0;
+    public const double TrackCornerRadius = 16.0;
+    public const double ThumbCornerRadius = 14.0;
+    public const int ModeCount = 3;
+    public const double TrackWidth = CellWidth * ModeCount + TrackPadding * 2.0;
+    public const double TrackHeight = ThumbHeight + TrackPadding * 2.0;
+    public const int SlideDurationMs = 220;
+
+    public static int IndexOf(ThemeMode mode) => mode switch
+    {
+        ThemeMode.Light => 0,
+        ThemeMode.System => 1,
+        ThemeMode.Dark => 2,
+        _ => 1,
+    };
+
+    public static double ThumbOffsetX(ThemeMode mode) => IndexOf(mode) * CellWidth;
+}
 
 /// <summary>
 /// Selectable UI font entry matching Kotlin <c>FontInfo</c> (<c>FontManager.kt</c>).

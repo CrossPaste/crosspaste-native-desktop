@@ -320,4 +320,22 @@ public sealed class SearchWindowParityTests
             isPanelVisible: false, isQuitting: false, isBubbleVisible: false, isDetailDialogOpen: false,
             searchHwnd, mgmtHwnd, effectiveTargetHwnd: externalHwnd, isTargetOwnedByCurrentProcess: false));
     }
+
+    [Fact]
+    public void ThemeModeSliderMetrics_MatchesKotlinAndMacGeometry()
+    {
+        Assert.Equal(46.0, ThemeModeSliderMetrics.CellWidth);
+        Assert.Equal(28.0, ThemeModeSliderMetrics.ThumbHeight);
+        Assert.Equal(2.0, ThemeModeSliderMetrics.TrackPadding);
+        Assert.Equal(142.0, ThemeModeSliderMetrics.TrackWidth);
+        Assert.Equal(32.0, ThemeModeSliderMetrics.TrackHeight);
+
+        Assert.Equal(0, ThemeModeSliderMetrics.IndexOf(ThemeMode.Light));
+        Assert.Equal(1, ThemeModeSliderMetrics.IndexOf(ThemeMode.System));
+        Assert.Equal(2, ThemeModeSliderMetrics.IndexOf(ThemeMode.Dark));
+
+        Assert.Equal(0.0, ThemeModeSliderMetrics.ThumbOffsetX(ThemeMode.Light));
+        Assert.Equal(46.0, ThemeModeSliderMetrics.ThumbOffsetX(ThemeMode.System));
+        Assert.Equal(92.0, ThemeModeSliderMetrics.ThumbOffsetX(ThemeMode.Dark));
+    }
 }
