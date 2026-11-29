@@ -146,6 +146,7 @@ public enum CrossPasteUISize {
     public static let xxxxLarge: CGFloat = 48
     public static let huge: CGFloat = 60
     public static let giant: CGFloat = 72
+    public static let massive: CGFloat = 96
     public static let gigantic: CGFloat = 144
 
     /// Card corner radius (`MaterialTheme.shapes.large` = `16 dp`).
@@ -276,6 +277,10 @@ public struct CrossPasteTheme: Equatable, Sendable {
     public var pasteBackground: Color { Color(argb: palette.ui.pasteBackground) }
     public var pasteShimmerColor: Color { Color(argb: palette.ui.pasteShimmerColor) }
     public var selectedMenuBackground: Color { Color(argb: palette.ui.selectedMenuBackground) }
+    /// Kotlin `AppUIColors.topBackground` (`MaterialTheme.colorScheme.surfaceContainerLowest`).
+    public var topBackground: Color { surfaceContainerLowest }
+    /// Kotlin `AppUIColors.importantColor` (`MaterialTheme.colorScheme.primary`).
+    public var importantColor: Color { primary }
 
     // MARK: - Semantic & Icon Palettes (`ThemeExt.kt`)
 
