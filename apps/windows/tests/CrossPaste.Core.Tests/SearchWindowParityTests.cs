@@ -422,37 +422,70 @@ public sealed class SearchWindowParityTests
     }
 
     [Fact]
-    public void PreviousAppFocusTracker_IsTargetForeground_MatchesSameProcessExceptTaskbar()
+    public void PreviousAppFocusTracker_IsTargetForeground_RequiresExactHandleOrSharedRootOwner()
     {
         const uint ownPid = 100;
         const uint browserPid = 200;
         const uint explorerPid = 300;
         const nint browserMainHwnd = 0x1100;
-        const nint browserDialogHwnd = 0x1101;
-        const nint fileExplorerHwnd = 0x2100;
-        const nint taskbarHwnd = 0x2101;
+        const nint browserOwnedDialogHwnd = 0x1101;
+        const nint secondBrowserWindowHwnd = 0x1200;
+        const nint fileExplorerDirAHwnd = 0x2100;
+        const nint fileExplorerDirBHwnd = 0x2200;
+        const nint taskbarHwnd = 0x2300;
         const nint ownHwnd = 0x3100;
 
         // Exact handle match.
         Assert.True(PreviousAppFocusTracker.IsTargetForeground(
-            browserMainHwnd, browserPid, browserMainHwnd, browserPid, ownPid, "Chrome_WidgetWin_1"));
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
 
-        // Same external process (e.g. app activated another window/dialog).
+        // Owned dialog sharing the target's GA_ROOTOWNER in the same process is accepted.
         Assert.True(PreviousAppFocusTracker.IsTargetForeground(
-            browserMainHwnd, browserPid, browserDialogHwnd, browserPid, ownPid, "Chrome_WidgetWin_1"));
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserOwnedDialogHwnd, browserMainHwnd, browserPid,
+            ownPid, "#32770"));
 
-        // Taskbar shares explorer.exe PID with CabinetWClass, but must NOT satisfy File Explorer focus.
+        // Independent sibling top-level window of the same process (e.g. second File Explorer
+        // folder window or second browser window) has its own GA_ROOTOWNER and MUST be rejected.
         Assert.False(PreviousAppFocusTracker.IsTargetForeground(
-            fileExplorerHwnd, explorerPid, taskbarHwnd, explorerPid, ownPid, "Shell_TrayWnd"));
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            fileExplorerDirBHwnd, fileExplorerDirBHwnd, explorerPid,
+            ownPid, "CabinetWClass"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            secondBrowserWindowHwnd, secondBrowserWindowHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
 
-        // Child window of taskbar must also NOT satisfy File Explorer focus.
+        // Cross-process window claiming the same root owner must still be rejected.
         Assert.False(PreviousAppFocusTracker.IsTargetForeground(
-            fileExplorerHwnd, explorerPid, 0x2102, explorerPid, ownPid, "MSTaskSwWClass", "Shell_TrayWnd"));
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserOwnedDialogHwnd, browserMainHwnd, explorerPid,
+            ownPid, "#32770"));
 
-        // Own process or zero handles never satisfy target focus.
+        // Taskbar and its child windows never satisfy target focus even if sharing explorer PID.
         Assert.False(PreviousAppFocusTracker.IsTargetForeground(
-            browserMainHwnd, browserPid, ownHwnd, ownPid, ownPid, "WinUIDesktopWin32WindowClass"));
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            taskbarHwnd, taskbarHwnd, explorerPid,
+            ownPid, "Shell_TrayWnd"));
         Assert.False(PreviousAppFocusTracker.IsTargetForeground(
-            0, 0, browserMainHwnd, browserPid, ownPid, "Chrome_WidgetWin_1"));
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            0x2301, fileExplorerDirAHwnd, explorerPid,
+            ownPid, "MSTaskSwWClass", "Shell_TrayWnd"));
+
+        // Own process, zero root owner, or zero handles never satisfy target focus.
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownHwnd, ownHwnd, ownPid,
+            ownPid, "WinUIDesktopWin32WindowClass"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, 0, browserPid,
+            browserOwnedDialogHwnd, 0, browserPid,
+            ownPid, "#32770"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            0, 0, 0,
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
     }
 }

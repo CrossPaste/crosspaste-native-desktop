@@ -71,14 +71,17 @@ public sealed class PreviousAppFocusTracker
 
     /// <summary>
     /// Evaluates whether the live foreground window satisfies focus restoration for
-    /// <paramref name="targetHwnd"/>. Matches the exact handle or another non-taskbar window of
-    /// the same process (matching Kotlin <c>WindowsFocusUtils.isForegroundProcessOf</c>, while
-    /// preventing taskbar chrome from matching a File Explorer <c>CabinetWClass</c> target).
+    /// <paramref name="targetHwnd"/>. Requires an exact handle match, or a verifiable same-process
+    /// owner relationship (shared non-zero <c>GA_ROOTOWNER</c> for owned dialogs / owner frames)
+    /// while rejecting independent sibling windows of the same process (e.g. a second File
+    /// Explorer window) and taskbar/tray chrome.
     /// </summary>
     public static bool IsTargetForeground(
         nint targetHwnd,
+        nint targetRootOwnerHwnd,
         uint targetProcessId,
         nint foregroundHwnd,
+        nint foregroundRootOwnerHwnd,
         uint foregroundProcessId,
         uint currentProcessId,
         string? foregroundClassName,
@@ -100,7 +103,9 @@ public sealed class PreviousAppFocusTracker
             return false;
         }
 
-        return targetProcessId != 0
+        return targetRootOwnerHwnd != 0
+            && foregroundRootOwnerHwnd == targetRootOwnerHwnd
+            && targetProcessId != 0
             && foregroundProcessId == targetProcessId
             && foregroundProcessId != currentProcessId;
     }

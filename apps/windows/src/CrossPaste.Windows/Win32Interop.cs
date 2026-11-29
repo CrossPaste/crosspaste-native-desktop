@@ -96,6 +96,7 @@ internal static unsafe partial class Win32Interop
     private const uint WineventOutOfContext = 0x0000;
     private const uint WineventSkipOwnProcess = 0x0002;
     private const uint GaRoot = 2;
+    private const uint GaRootOwner = 3;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
@@ -612,14 +613,18 @@ internal static unsafe partial class Win32Interop
 
         _ = GetWindowThreadProcessId(targetHwnd, out var targetPid);
         _ = GetWindowThreadProcessId(foreground, out var foregroundPid);
+        var targetRootOwner = GetAncestor(targetHwnd, GaRootOwner);
+        var foregroundRootOwner = GetAncestor(foreground, GaRootOwner);
         var fgClassName = GetWindowClassName(foreground);
         var fgRoot = GetAncestor(foreground, GaRoot);
         var fgRootClassName = fgRoot != 0 && fgRoot != foreground ? GetWindowClassName(fgRoot) : null;
 
         return PreviousAppFocusTracker.IsTargetForeground(
             targetHwnd: targetHwnd,
+            targetRootOwnerHwnd: targetRootOwner,
             targetProcessId: targetPid,
             foregroundHwnd: foreground,
+            foregroundRootOwnerHwnd: foregroundRootOwner,
             foregroundProcessId: foregroundPid,
             currentProcessId: (uint)Environment.ProcessId,
             foregroundClassName: fgClassName,
