@@ -69,6 +69,13 @@ internal sealed class FakeDevicesSubscriptionHandle : IDevicesSubscriptionHandle
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakeSyncProgressSubscriptionHandle : ISyncProgressSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public bool IsCancelled() => Cancelled;
+}
+
 internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
@@ -99,10 +106,13 @@ internal sealed class FakeHost : ICrossPasteHost
     public SettingsListener? LastSettingsListener { get; private set; }
     public NotificationListener? LastNotificationListener { get; private set; }
     public DevicesListener? LastDevicesListener { get; private set; }
+    public SyncProgressListener? LastSyncProgressListener { get; private set; }
     public FakeSubscriptionHandle? LastSubscription { get; private set; }
     public FakeSettingsSubscriptionHandle? LastSettingsSubscription { get; private set; }
     public FakeNotificationSubscriptionHandle? LastNotificationSubscription { get; private set; }
     public FakeDevicesSubscriptionHandle? LastDevicesSubscription { get; private set; }
+    public FakeSyncProgressSubscriptionHandle? LastSyncProgressSubscription { get; private set; }
+    public SyncProgressSnapshot StoredSyncProgress { get; set; } = new(0, Array.Empty<PasteSyncProgressItem>());
     public DevicesSnapshot? StoredDevicesSnapshot { get; set; }
     public ConcurrentQueue<string> RecordedDeviceCommands { get; } = new();
     public ConcurrentQueue<string> DismissedPairingSessionIds { get; } = new();
@@ -147,6 +157,16 @@ internal sealed class FakeHost : ICrossPasteHost
         var handle = new FakeSubscriptionHandle();
         handle.Queries.Add(initialQuery);
         LastSubscription = handle;
+        return handle;
+    }
+
+    public SyncProgressSnapshot CurrentSyncProgress() => StoredSyncProgress;
+
+    public ISyncProgressSubscriptionHandle SubscribeSyncProgress(SyncProgressListener listener)
+    {
+        LastSyncProgressListener = listener;
+        var handle = new FakeSyncProgressSubscriptionHandle();
+        LastSyncProgressSubscription = handle;
         return handle;
     }
 
@@ -893,8 +913,8 @@ public sealed class CoreLogicTests
         Assert.Equal(0xFFu, (light.SelectedContainerArgb >> 24) & 0xFF);
         Assert.Equal(0xFFu, (dark.ContainerArgb >> 24) & 0xFF);
         Assert.NotEqual(light.ContainerArgb, light.SelectedContainerArgb);
-        Assert.Equal(0xE000_0000u, SearchWindowMetrics.BestTextColorArgb(0xFFFF_FFFFu));
-        Assert.Equal(0xFFFF_FFFFu, SearchWindowMetrics.BestTextColorArgb(0xFF00_0000u));
+        Assert.Equal(CardColorAccessibility.BlackArgb, SearchWindowMetrics.BestTextColorArgb(0xFFFF_FFFFu));
+        Assert.Equal(CardColorAccessibility.WhiteArgb, SearchWindowMetrics.BestTextColorArgb(0xFF00_0000u));
     }
 
     [Fact]

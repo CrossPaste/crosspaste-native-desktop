@@ -221,12 +221,19 @@ public static unsafe partial class RichTextRtfCodec
     /// escapes and preserving explicit color palette indices even when their RGB matches the
     /// current theme's default ink or background color.
     /// </summary>
-    public static RichTextDocument FromRtf(string? rtf, bool stripTrailingRichEditPar = true)
+    public static RichTextDocument FromRtf(
+        string? rtf,
+        bool stripTrailingRichEditPar = true,
+        int maxParagraphs = int.MaxValue,
+        int maxChars = int.MaxValue)
     {
         if (string.IsNullOrWhiteSpace(rtf))
         {
             return RichTextDocumentHelpers.EmptyDocument();
         }
+        var paragraphLimit = maxParagraphs > 0 ? maxParagraphs : int.MaxValue;
+        var charLimit = maxChars > 0 ? maxChars : int.MaxValue;
+        var decodedCharCount = 0;
 
         var colorTable = new List<int?>();
         var fontCodePages = new Dictionary<int, int>();
@@ -339,6 +346,7 @@ public static unsafe partial class RichTextRtfCodec
                 hasCurrentStyle = true;
             }
             currentText.Append(text);
+            decodedCharCount += text.Length;
             lastActionWasPar = false;
         }
 
@@ -352,6 +360,7 @@ public static unsafe partial class RichTextRtfCodec
                 hasCurrentStyle = true;
             }
             currentText.Append(ch);
+            decodedCharCount++;
             lastActionWasPar = false;
         }
 
@@ -371,6 +380,11 @@ public static unsafe partial class RichTextRtfCodec
 
         while (i < len)
         {
+            if (decodedCharCount >= charLimit || paragraphs.Count > paragraphLimit)
+            {
+                break;
+            }
+
             var ch = rtf[i];
 
             if (ch == '\0')
@@ -556,6 +570,7 @@ public static unsafe partial class RichTextRtfCodec
 
                     var hasParam = false;
                     var param = 0;
+                    var paramOverflow = false;
                     if (i < len && (rtf[i] == '-' || IsAsciiDigit(rtf[i])))
                     {
                         hasParam = true;
@@ -565,19 +580,38 @@ public static unsafe partial class RichTextRtfCodec
                             negative = true;
                             i++;
                         }
-                        var val = 0;
+                        long val = 0;
                         while (i < len && IsAsciiDigit(rtf[i]))
                         {
-                            val = unchecked(val * 10 + (rtf[i] - '0'));
+                            var digit = rtf[i] - '0';
+                            if (val > (int.MaxValue - digit) / 10)
+                            {
+                                paramOverflow = true;
+                            }
+                            else
+                            {
+                                val = val * 10 + digit;
+                            }
                             i++;
                         }
-                        param = negative ? -val : val;
+                        param = paramOverflow ? (negative ? int.MinValue : int.MaxValue) : (int)(negative ? -val : val);
                     }
 
                     // A single trailing space delimits the control word and is consumed.
                     if (i < len && rtf[i] == ' ')
                     {
                         i++;
+                    }
+
+                    // Safely skip raw RTF \bin<N> binary payloads before interpreting them as braces/text.
+                    if (word == "bin")
+                    {
+                        if (paramOverflow || param < 0 || param > len - i)
+                        {
+                            break;
+                        }
+                        i += param;
+                        continue;
                     }
 
                     var wasGroupStart = groupJustOpened;

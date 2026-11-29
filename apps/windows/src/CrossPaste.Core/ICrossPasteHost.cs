@@ -16,6 +16,8 @@ public interface ICrossPasteHost : IDisposable
 
     HistorySnapshot QueryHistoryPage(HistoryQuery query);
     ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener);
+    SyncProgressSnapshot CurrentSyncProgress();
+    ISyncProgressSubscriptionHandle SubscribeSyncProgress(SyncProgressListener listener);
     RelativeTime[] FormatRelativeTimes(long[] timestampsMs);
     PasteDetailViewModel GetPasteDetail(long pasteId);
     PasteEditSession LoadPasteForEdit(long pasteId);
@@ -142,6 +144,11 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public ISubscriptionHandle SubscribeHistory(HistoryQuery initialQuery, HistoryListener listener)
         => _inner.SubscribeHistory(initialQuery, listener);
+
+    public SyncProgressSnapshot CurrentSyncProgress() => _inner.CurrentSyncProgress();
+
+    public ISyncProgressSubscriptionHandle SubscribeSyncProgress(SyncProgressListener listener)
+        => _inner.SubscribeSyncProgress(listener);
 
     public RelativeTime[] FormatRelativeTimes(long[] timestampsMs) => _inner.FormatRelativeTimes(timestampsMs);
     public PasteDetailViewModel GetPasteDetail(long pasteId) => _inner.GetPasteDetail(pasteId);

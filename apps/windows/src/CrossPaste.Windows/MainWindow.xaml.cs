@@ -143,7 +143,8 @@ public sealed partial class MainWindow : Window
             OnLoadPasteTagsAsync: pasteId => _historyStore.LoadPasteTagsAsync(pasteId),
             OnTogglePasteTagAsync: (pasteId, tagId) => _historyStore.TogglePasteTagAsync(pasteId, tagId),
             OnLoadConnectedDevicesAsync: () => _historyStore.LoadConnectedDevicesAsync(),
-            OnSyncToDeviceAsync: (pasteId, deviceId) => HandleSyncToDeviceAsync(pasteId, deviceId));
+            OnSyncToDeviceAsync: (pasteId, deviceId) => HandleSyncToDeviceAsync(pasteId, deviceId),
+            OnLoadPasteDetailAsync: pasteId => _historyStore.GetPasteDetailAsync(pasteId));
 
         _palette = ResolveCurrentPalette();
         _searchToastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 12.0);
@@ -152,6 +153,7 @@ public sealed partial class MainWindow : Window
         _historyStore.StateChanged += OnHistoryStateChanged;
         _historyStore.RelativeTimesChanged += OnRelativeTimesChanged;
         _historyStore.SettingsChanged += OnSettingsChanged;
+        _historyStore.SyncProgressChanged += OnSyncProgressChanged;
         _settingsStore.SettingsChanged += OnSharedSettingsChanged;
         _localeStore.LocaleChanged += OnLocaleChanged;
         _systemThemeMonitor.SystemThemeChanged += OnSystemThemeChanged;
@@ -294,6 +296,7 @@ public sealed partial class MainWindow : Window
             Win32Interop.PromoteTopMost(_hwnd);
         }
         _isPanelVisible = true;
+        UpdateCardControlsPanelVisibility(true);
         FocusSearchInput();
     }
 
@@ -325,8 +328,25 @@ public sealed partial class MainWindow : Window
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
+        UpdateCardControlsPanelVisibility(false);
         _historyStore.ShowTop9Badges = false;
         _historyStore.Detach();
+    }
+
+    private void UpdateCardControlsPanelVisibility(bool isVisible)
+    {
+        foreach (var card in _cardControlsById.Values)
+        {
+            card.SetPanelVisibility(isVisible);
+        }
+    }
+
+    private void OnSyncProgressChanged()
+    {
+        foreach (var (pasteId, card) in _cardControlsById)
+        {
+            card.UpdateSyncProgress(_historyStore.GetSyncProgress(pasteId));
+        }
     }
 
     private void FlushPendingInlineEdits()
@@ -1104,6 +1124,8 @@ public sealed partial class MainWindow : Window
                         isSelected: selectedId == item.Id,
                         showTop9: showTop9,
                         relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
+                        syncProgress: _historyStore.GetSyncProgress(item.Id),
+                        isPanelVisible: _isPanelVisible,
                         forceRebind: forceRebind);
                 }
             }
@@ -1145,6 +1167,8 @@ public sealed partial class MainWindow : Window
                     isSelected: selectedId == item.Id,
                     showTop9: showTop9,
                     relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
+                    syncProgress: _historyStore.GetSyncProgress(item.Id),
+                    isPanelVisible: _isPanelVisible,
                     forceRebind: forceRebind);
 
                 CardStripPanel.Children.Add(control);

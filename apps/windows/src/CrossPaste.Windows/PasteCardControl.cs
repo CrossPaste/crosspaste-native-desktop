@@ -27,16 +27,19 @@ internal sealed record PasteCardCallbacks(
     Func<long, Task<IReadOnlySet<long>>> OnLoadPasteTagsAsync,
     Func<long, long, Task> OnTogglePasteTagAsync,
     Func<Task<IReadOnlyList<ConnectedDeviceViewModel>>> OnLoadConnectedDevicesAsync,
-    Func<long, string, Task> OnSyncToDeviceAsync);
+    Func<long, string, Task> OnSyncToDeviceAsync,
+    Func<long, Task<PasteDetailViewModel?>> OnLoadPasteDetailAsync);
 
 /// <summary>
 /// 1:1 native WinUI 3 port of Kotlin <c>SidePasteItemView</c> + <c>SidePasteLayoutView</c> +
-/// <c>SidePasteTitleView</c> + <c>SidePreviewView</c> + <c>Top9IndexView</c> +
-/// <c>DesktopPasteMenuService</c>.
+/// <c>SidePasteTitleView</c> + <c>SidePreviewView</c> + <c>PreSidePreviewView</c> +
+/// <c>Top9IndexView</c> + <c>DesktopPasteMenuService</c>.
 /// </summary>
 internal sealed partial class PasteCardControl : UserControl
 {
     private readonly Border _cardContainer;
+    private readonly Grid _cardSurfaceHost;
+    private readonly Grid _cardLayout;
     private readonly Border _selectionOverlay;
     private readonly Grid _rootGrid;
     private readonly Border _headerBorder;
@@ -63,9 +66,15 @@ internal sealed partial class PasteCardControl : UserControl
     private bool _isHovered;
     private bool _isEditingTitle;
     private bool _showTop9;
+    private bool _isPanelVisible = true;
+
+    private PasteSyncProgressItem? _syncProgress;
+    private PreSidePreviewView? _loadingView;
+    private BitmapImage? _activeAnimatedBitmap;
 
     private uint? _extractedHeaderArgb;
     private int _headerIconLoadGeneration;
+    private int _bodyLoadGeneration;
 
     private double _appliedCardSize = -1;
     private double _appliedTitleHeight = -1;
@@ -87,11 +96,14 @@ internal sealed partial class PasteCardControl : UserControl
         bool IsDark);
 
     private readonly record struct BodyContentSignature(
+        long CardId,
         bool IsLoading,
         PasteKind Kind,
         string? Preview,
         int? ColorArgb,
         int? RichBackgroundArgb,
+        int RichPreviewHtmlLen,
+        int RichPreviewRtfLen,
         uint? CharCount,
         string? ThumbnailPath,
         string? UrlTitle,
@@ -100,6 +112,7 @@ internal sealed partial class PasteCardControl : UserControl
         uint? ImageHeight,
         long SizeBytes,
         string? PrimaryFileName,
+        string? PrimaryFilePath,
         string? ExternalFolderName,
         uint? FileCount,
         bool IsDark,
@@ -204,19 +217,22 @@ internal sealed partial class PasteCardControl : UserControl
             VerticalAlignment = VerticalAlignment.Stretch,
         };
 
-        var cardLayout = new Grid();
-        cardLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(metrics.CardTitleHeight) });
-        cardLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        _cardLayout = new Grid();
+        _cardLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(metrics.CardTitleHeight) });
+        _cardLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         Grid.SetRow(_headerBorder, 0);
         Grid.SetRow(_bodyHost, 1);
-        cardLayout.Children.Add(_headerBorder);
-        cardLayout.Children.Add(_bodyHost);
+        _cardLayout.Children.Add(_headerBorder);
+        _cardLayout.Children.Add(_bodyHost);
+
+        _cardSurfaceHost = new Grid();
+        _cardSurfaceHost.Children.Add(_cardLayout);
 
         _cardContainer = new Border
         {
             CornerRadius = new CornerRadius(SearchWindowMetrics.CardCornerRadius),
             BorderThickness = new Thickness(0),
-            Child = cardLayout,
+            Child = _cardSurfaceHost,
         };
 
         // Overlay stroke sharing the exact outer CardSize bounds and CardCornerRadius with
@@ -232,8 +248,8 @@ internal sealed partial class PasteCardControl : UserControl
 
         _top9Text = new TextBlock
         {
-            FontSize = 11,
-            FontWeight = FontWeights.SemiBold,
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
             Foreground = new SolidColorBrush(Colors.White),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -241,8 +257,9 @@ internal sealed partial class PasteCardControl : UserControl
 
         _top9Badge = new Border
         {
-            Width = 22,
+            MinWidth = 20,
             Height = 16,
+            Padding = new Thickness(2, 0, 2, 0),
             CornerRadius = new CornerRadius(2),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
@@ -276,7 +293,7 @@ internal sealed partial class PasteCardControl : UserControl
         flyout.Opening += ContextFlyout_Opening;
         _rootGrid.ContextFlyout = flyout;
 
-        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, forceRebind: true);
+        BindData(card, index, metrics, palette, localeStore, allTags, connectedDevices, isSelected: false, showTop9: false, relativeTime: string.Empty, syncProgress: null, isPanelVisible: true, forceRebind: true);
     }
 
     public long PasteId => _card.Id;
@@ -292,6 +309,8 @@ internal sealed partial class PasteCardControl : UserControl
         bool isSelected,
         bool showTop9,
         string relativeTime,
+        PasteSyncProgressItem? syncProgress = null,
+        bool isPanelVisible = true,
         bool forceRebind = false)
     {
         _card = card;
@@ -303,6 +322,8 @@ internal sealed partial class PasteCardControl : UserControl
         _connectedDevices = connectedDevices;
         _isSelected = isSelected;
         _showTop9 = showTop9;
+        _syncProgress = syncProgress;
+        _isPanelVisible = isPanelVisible;
 
         if (forceRebind || Math.Abs(_appliedCardSize - metrics.CardSize) > 0.01)
         {
@@ -316,9 +337,9 @@ internal sealed partial class PasteCardControl : UserControl
         if (forceRebind || Math.Abs(_appliedTitleHeight - metrics.CardTitleHeight) > 0.01)
         {
             _appliedTitleHeight = metrics.CardTitleHeight;
-            if (_cardContainer.Child is Grid layout && layout.RowDefinitions.Count > 0)
+            if (_cardLayout.RowDefinitions.Count > 0)
             {
-                layout.RowDefinitions[0].Height = new GridLength(metrics.CardTitleHeight);
+                _cardLayout.RowDefinitions[0].Height = new GridLength(metrics.CardTitleHeight);
             }
             _headerIconHost.Height = metrics.CardTitleHeight;
         }
@@ -328,65 +349,103 @@ internal sealed partial class PasteCardControl : UserControl
             _appliedThemeIsDark = palette.IsDark;
             _cardContainer.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground);
             _top9Badge.Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.ImportantColor);
+            _top9Text.Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimary);
         }
 
-        var displayTitle = GetDisplayTitle();
-        if (forceRebind || !string.Equals(_appliedDisplayTitle, displayTitle, StringComparison.Ordinal))
+        if (card.IsLoading)
         {
-            _appliedDisplayTitle = displayTitle;
-            _titleText.Text = displayTitle;
-            ToolTipService.SetToolTip(_titleText, displayTitle);
-        }
+            _cardLayout.Visibility = Visibility.Collapsed;
+            if (_loadingView is null)
+            {
+                _loadingView = new PreSidePreviewView(metrics, palette, syncProgress);
+                _loadingView.SetPanelVisibility(_isPanelVisible);
+                _cardSurfaceHost.Children.Add(_loadingView);
+            }
+            else
+            {
+                _loadingView.Visibility = Visibility.Visible;
+                _loadingView.UpdateThemeAndMetrics(metrics, palette);
+                _loadingView.UpdateSyncProgress(syncProgress);
+                _loadingView.SetPanelVisibility(_isPanelVisible);
+            }
 
-        if (forceRebind || !string.Equals(_appliedRelativeTime, relativeTime, StringComparison.Ordinal))
-        {
-            _appliedRelativeTime = relativeTime;
-            _relativeTimeText.Text = relativeTime;
-        }
-
-        var headerIconSig = new HeaderIconSignature(
-            card.SourceIconPath,
-            card.Kind,
-            metrics.CardSize,
-            metrics.CardTitleHeight,
-            palette.IsDark);
-
-        if (forceRebind || _appliedHeaderIconSig != headerIconSig)
-        {
-            _appliedHeaderIconSig = headerIconSig;
-            UpdateHeaderIconAndExtractedColor(card, palette, metrics);
+            if (_activeAnimatedBitmap is not null)
+            {
+                _activeAnimatedBitmap.Stop();
+                _activeAnimatedBitmap = null;
+            }
         }
         else
         {
-            ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette));
-        }
+            if (_loadingView is not null)
+            {
+                _loadingView.SetPanelVisibility(false);
+                _loadingView.Visibility = Visibility.Collapsed;
+            }
+            _cardLayout.Visibility = Visibility.Visible;
 
-        var localeSnap = localeStore.Snapshot;
-        var bodySig = new BodyContentSignature(
-            card.IsLoading,
-            card.Kind,
-            card.Preview,
-            card.ColorArgb,
-            card.RichBackgroundArgb,
-            card.CharCount,
-            card.ThumbnailPath,
-            card.UrlTitle,
-            card.UrlRaw,
-            card.ImageWidth,
-            card.ImageHeight,
-            card.SizeBytes,
-            card.PrimaryFileName,
-            card.ExternalFolderName,
-            card.FileCount,
-            palette.IsDark,
-            localeSnap.Locale,
-            localeSnap.Revision,
-            metrics.CardSize);
+            var displayTitle = GetDisplayTitle();
+            if (forceRebind || !string.Equals(_appliedDisplayTitle, displayTitle, StringComparison.Ordinal))
+            {
+                _appliedDisplayTitle = displayTitle;
+                _titleText.Text = displayTitle;
+                ToolTipService.SetToolTip(_titleText, displayTitle);
+            }
 
-        if (forceRebind || _appliedBodySig != bodySig)
-        {
-            _appliedBodySig = bodySig;
-            _bodyHost.Content = BuildContentArea(card, palette, localeStore, metrics);
+            if (forceRebind || !string.Equals(_appliedRelativeTime, relativeTime, StringComparison.Ordinal))
+            {
+                _appliedRelativeTime = relativeTime;
+                _relativeTimeText.Text = relativeTime;
+            }
+
+            var headerIconSig = new HeaderIconSignature(
+                card.SourceIconPath,
+                card.Kind,
+                metrics.CardSize,
+                metrics.CardTitleHeight,
+                palette.IsDark);
+
+            if (forceRebind || _appliedHeaderIconSig != headerIconSig)
+            {
+                _appliedHeaderIconSig = headerIconSig;
+                UpdateHeaderIconAndExtractedColor(card, palette, metrics);
+            }
+            else
+            {
+                ApplyHeaderColors(ResolveEffectiveHeaderBackgroundArgb(card, palette));
+            }
+
+            var localeSnap = localeStore.Snapshot;
+            var bodySig = new BodyContentSignature(
+                card.Id,
+                card.IsLoading,
+                card.Kind,
+                card.Preview,
+                card.ColorArgb,
+                card.RichBackgroundArgb,
+                card.RichPreviewHtml?.Length ?? 0,
+                card.RichPreviewRtf?.Length ?? 0,
+                card.CharCount,
+                card.ThumbnailPath,
+                card.UrlTitle,
+                card.UrlRaw,
+                card.ImageWidth,
+                card.ImageHeight,
+                card.SizeBytes,
+                card.PrimaryFileName,
+                card.PrimaryFilePath,
+                card.ExternalFolderName,
+                card.FileCount,
+                palette.IsDark,
+                localeSnap.Locale,
+                localeSnap.Revision,
+                metrics.CardSize);
+
+            if (forceRebind || _appliedBodySig != bodySig)
+            {
+                _appliedBodySig = bodySig;
+                _bodyHost.Content = BuildContentArea(card, palette, localeStore, metrics);
+            }
         }
 
         if (forceRebind || _appliedTop9Index != index)
@@ -403,6 +462,32 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         UpdateBorderVisual(forceRebind);
+    }
+
+    public void UpdateSyncProgress(PasteSyncProgressItem? progress)
+    {
+        _syncProgress = progress;
+        if (_card.IsLoading && _loadingView is not null)
+        {
+            _loadingView.UpdateSyncProgress(progress);
+        }
+    }
+
+    public void SetPanelVisibility(bool isVisible)
+    {
+        _isPanelVisible = isVisible;
+        _loadingView?.SetPanelVisibility(isVisible && _card.IsLoading);
+        if (_activeAnimatedBitmap is not null)
+        {
+            if (isVisible)
+            {
+                _activeAnimatedBitmap.Play();
+            }
+            else
+            {
+                _activeAnimatedBitmap.Stop();
+            }
+        }
     }
 
     public void UpdateRelativeTime(string relativeTime)
@@ -824,336 +909,779 @@ internal sealed partial class PasteCardControl : UserControl
         };
     }
 
-    private static UIElement BuildContentArea(
+    private UIElement BuildContentArea(
         PasteCardViewModel card,
         ThemePalette palette,
         LocaleStore localeStore,
         SearchWindowMetrics metrics)
     {
-        if (card.IsLoading)
+        var generation = ++_bodyLoadGeneration;
+        if (_activeAnimatedBitmap is not null)
         {
-            return new ProgressRing
-            {
-                IsActive = true,
-                Width = 28,
-                Height = 28,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            };
+            _activeAnimatedBitmap.Stop();
+            _activeAnimatedBitmap = null;
         }
 
         return card.Kind switch
         {
-            PasteKind.Color => BuildColorPreview(card),
-            PasteKind.Url => BuildUrlPreview(card, palette),
-            PasteKind.Image => BuildImagePreview(card, palette),
-            PasteKind.File => BuildFilePreview(card, palette, localeStore),
-            PasteKind.Html or PasteKind.Rtf => BuildTextLikePreview(card, palette, localeStore, card.RichBackgroundArgb),
-            _ => BuildTextLikePreview(card, palette, localeStore, backgroundOverrideArgb: null),
+            PasteKind.Color => BuildColorPreview(card, palette),
+            PasteKind.Url => BuildUrlPreview(card, palette, metrics, generation),
+            PasteKind.Image => BuildImagePreview(card, palette, localeStore, metrics, generation),
+            PasteKind.File => BuildFilePreview(card, palette, localeStore, metrics, generation),
+            PasteKind.Html or PasteKind.Rtf => BuildRichTextPreview(card, palette, localeStore, generation),
+            _ => BuildTextPreview(card, palette, localeStore),
         };
     }
 
-    private static UIElement BuildColorPreview(PasteCardViewModel card)
-    {
-        var argb = card.ColorArgb ?? unchecked((int)0xFF88_8888);
-        var bgUint = unchecked((uint)argb);
-        var fgUint = SearchWindowMetrics.BestTextColorArgb(bgUint);
-        var hex = ColorFormatting.ToHexString(argb);
+    private double CurrentDpiScale() =>
+        XamlRoot?.RasterizationScale is double scale and > 0 ? scale : 1.0;
 
-        return new Grid
-        {
-            Background = ThemeBrushHelper.BrushFromArgb(bgUint),
-            Children =
-            {
-                new TextBlock
-                {
-                    Text = hex,
-                    FontSize = 22,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(fgUint),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                }
-            }
-        };
-    }
-
-    private static UIElement BuildTextLikePreview(
+    /// <summary>
+    /// 1:1 with Kotlin <c>TextSidePreviewView.kt</c>: 12 epx padding, 16 epx / 20 epx line height,
+    /// max 9 lines, and 36 epx <c>BottomGradient</c> character count.
+    /// </summary>
+    private UIElement BuildTextPreview(
         PasteCardViewModel card,
         ThemePalette palette,
-        LocaleStore localeStore,
-        int? backgroundOverrideArgb)
+        LocaleStore localeStore)
     {
-        var bgUint = backgroundOverrideArgb.HasValue
-            ? unchecked((uint)backgroundOverrideArgb.Value)
-            : palette.Ui.PasteBackground;
-        var fgUint = backgroundOverrideArgb.HasValue
-            ? SearchWindowMetrics.BestTextColorArgb(bgUint)
-            : palette.Scheme.OnSurface;
-
         var container = new Grid
         {
-            Background = ThemeBrushHelper.BrushFromArgb(bgUint),
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
         };
 
         var previewText = new TextBlock
         {
             Text = card.Preview ?? string.Empty,
-            Margin = new Thickness(12, 10, 12, 28),
-            FontSize = 13,
-            LineHeight = 18,
+            Margin = new Thickness(12),
+            FontSize = CardVisualBuilders.TextCardFontSize,
+            LineHeight = CardVisualBuilders.TextCardLineHeight,
+            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
             TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxLines = 9,
-            Foreground = ThemeBrushHelper.BrushFromArgb(fgUint),
+            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnBackground),
+            VerticalAlignment = VerticalAlignment.Top,
         };
+        if (FontFamily is not null)
+        {
+            previewText.FontFamily = FontFamily;
+        }
         container.Children.Add(previewText);
 
         if (card.CharCount is uint charCount)
         {
-            var gradient = new LinearGradientBrush
-            {
-                StartPoint = new Point(0.5, 0.0),
-                EndPoint = new Point(0.5, 1.0),
-            };
-            gradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(bgUint, 0.0), Offset = 0.0 });
-            gradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(bgUint, 0.92), Offset = 0.65 });
-            gradient.GradientStops.Add(new GradientStop { Color = ThemeBrushHelper.ColorFromArgb(bgUint, 1.0), Offset = 1.0 });
-
-            var bottomOverlay = new Border
-            {
-                Height = 34,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Background = gradient,
-                Padding = new Thickness(12, 0, 12, 6),
-                Child = new TextBlock
-                {
-                    Text = localeStore.T("character_count", ("count", charCount.ToString())),
-                    FontSize = 11,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(palette.MutedText),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    TextAlignment = TextAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Bottom,
-                }
-            };
-            container.Children.Add(bottomOverlay);
+            container.Children.Add(CardVisualBuilders.BuildBottomGradient(
+                localeStore.T("character_count", ("count", charCount.ToString())),
+                palette.Ui.PasteBackground));
         }
 
         return container;
     }
 
-    private static UIElement BuildUrlPreview(PasteCardViewModel card, ThemePalette palette)
+    /// <summary>
+    /// 1:1 with Kotlin <c>RichTextSidePreviewView.kt</c>: theme-composited extracted background,
+    /// theme-polarity-matched ink, off-UI-thread HTML/RTF preview parsing (including on-demand load
+    /// for &gt;16 KiB RTF up to 2 MiB), 14 epx / 1.25x line height <c>RichTextBlock</c>, and
+    /// background-matched <c>BottomGradient</c>.
+    /// </summary>
+    private UIElement BuildRichTextPreview(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        LocaleStore localeStore,
+        int generation)
     {
-        var grid = new Grid();
-
-        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath)
-            && CardImageCache.GetOrCreateThumbnail(card.ThumbnailPath, decodePixelWidth: 500) is { } bitmap)
+        var (bgArgb, textArgb) = CardColorAccessibility.ResolveRichTextColors(card.RichBackgroundArgb, palette);
+        var container = new Grid
         {
-            grid.Children.Add(new Image
-            {
-                Source = bitmap,
-                Stretch = Stretch.UniformToFill,
-                Margin = new Thickness(0, 0, 0, SearchWindowMetrics.BottomBarHeight),
-            });
-        }
-        else
-        {
-            grid.Children.Add(BuildCenteredIconFallback(CrossPasteIcon.Link, palette, bottomMargin: SearchWindowMetrics.BottomBarHeight));
-        }
-
-        var barStack = new StackPanel
-        {
-            VerticalAlignment = VerticalAlignment.Center,
-            Spacing = 2,
+            Background = ThemeBrushHelper.BrushFromArgb(bgArgb),
         };
-        if (!string.IsNullOrWhiteSpace(card.UrlTitle))
-        {
-            barStack.Children.Add(new TextBlock
-            {
-                Text = card.UrlTitle,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
-                MaxLines = 1,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
-        }
-        barStack.Children.Add(new TextBlock
-        {
-            Text = card.UrlRaw ?? card.Preview,
-            FontSize = 11,
-            Foreground = ThemeBrushHelper.BrushFromArgb(palette.MutedText),
-            MaxLines = string.IsNullOrWhiteSpace(card.UrlTitle) ? 2 : 1,
-            TextWrapping = TextWrapping.Wrap,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        });
 
-        grid.Children.Add(new Border
+        var textHost = new ContentPresenter
         {
-            Height = SearchWindowMetrics.BottomBarHeight,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.TopBackground),
-            Padding = new Thickness(8, 6, 8, 6),
-            Child = barStack,
-        });
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+        };
+        container.Children.Add(textHost);
 
-        return grid;
-    }
-
-    private static UIElement BuildImagePreview(PasteCardViewModel card, ThemePalette palette)
-    {
-        var grid = new Grid();
-
-        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath))
+        var cacheKey = $"{card.Id}-{card.SizeBytes}-{card.RichPreviewHtml?.Length ?? 0}-{card.RichPreviewRtf?.Length ?? 0}";
+        if (CardMediaServices.TryGetRichTextPreview(cacheKey, out var cachedDoc) && cachedDoc is not null)
         {
-            if (CardImageCache.GetOrCreateThumbnail(card.ThumbnailPath, decodePixelWidth: 500) is { } bitmap)
-            {
-                grid.Children.Add(new Image
-                {
-                    Source = bitmap,
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
-            }
-            else
-            {
-                grid.Children.Add(BuildCenteredIconFallback(CrossPasteIcon.BrokenImage, palette, bottomMargin: 0));
-            }
+            textHost.Content = CardVisualBuilders.BuildRichTextBlock(cachedDoc, textArgb, FontFamily);
         }
         else
         {
-            grid.Children.Add(BuildCenteredIconFallback(CrossPasteIcon.Image, palette, bottomMargin: 0));
-        }
-
-        var metaParts = new List<string>(2);
-        if (card.ImageWidth is uint w && card.ImageHeight is uint h && w > 0 && h > 0)
-        {
-            metaParts.Add($"{w} × {h}");
-        }
-        if (card.SizeBytes > 0)
-        {
-            metaParts.Add(SearchWindowMetrics.FormatFileSize(card.SizeBytes));
-        }
-
-        if (metaParts.Count > 0)
-        {
-            grid.Children.Add(new Border
+            var fallbackText = new TextBlock
             {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 8, 8),
-                Padding = new Thickness(6, 2, 6, 2),
-                CornerRadius = new CornerRadius(4),
-                Background = ThemeBrushHelper.BrushFromArgb(0xB800_0000u),
-                Child = new TextBlock
-                {
-                    Text = string.Join(" · ", metaParts),
-                    FontSize = 10,
-                    Foreground = new SolidColorBrush(Colors.White),
-                }
-            });
+                Text = card.Preview ?? string.Empty,
+                Margin = new Thickness(12),
+                FontSize = CardVisualBuilders.RichTextFontSize,
+                LineHeight = CardVisualBuilders.RichTextLineHeight,
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 9,
+                Foreground = ThemeBrushHelper.BrushFromArgb(textArgb),
+                VerticalAlignment = VerticalAlignment.Top,
+            };
+            if (FontFamily is not null)
+            {
+                fallbackText.FontFamily = FontFamily;
+            }
+            textHost.Content = fallbackText;
+
+            if (!string.IsNullOrWhiteSpace(card.RichPreviewHtml)
+                || !string.IsNullOrWhiteSpace(card.RichPreviewRtf)
+                || card.Kind == PasteKind.Rtf)
+            {
+                _ = LoadRichTextPreviewAsync(card, cacheKey, textArgb, textHost, generation);
+            }
         }
 
-        return grid;
+        if (card.CharCount is uint charCount)
+        {
+            container.Children.Add(CardVisualBuilders.BuildBottomGradient(
+                localeStore.T("character_count", ("count", charCount.ToString())),
+                bgArgb));
+        }
+
+        return container;
     }
 
-    private static UIElement BuildFilePreview(PasteCardViewModel card, ThemePalette palette, LocaleStore localeStore)
+    private async Task LoadRichTextPreviewAsync(
+        PasteCardViewModel card,
+        string cacheKey,
+        uint textArgb,
+        ContentPresenter textHost,
+        int generation)
     {
-        var grid = new Grid();
+        var html = card.RichPreviewHtml;
+        var rtf = card.RichPreviewRtf;
 
-        var iconContainer = new Grid
+        if (string.IsNullOrWhiteSpace(html)
+            && string.IsNullOrWhiteSpace(rtf)
+            && card.Kind == PasteKind.Rtf)
         {
-            Margin = new Thickness(0, 0, 0, SearchWindowMetrics.BottomBarHeight),
+            var detail = await _callbacks.OnLoadPasteDetailAsync(card.Id);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+            rtf = detail?.Rtf;
+            if (string.IsNullOrWhiteSpace(rtf) || rtf.Length > RichTextPreviewHelper.MaxRtfInputBytes)
+            {
+                return;
+            }
+        }
+
+        var doc = await CardMediaServices.LoadRichTextPreviewAsync(cacheKey, html, rtf);
+        if (generation != _bodyLoadGeneration || _card.Id != card.Id || doc is null)
+        {
+            return;
+        }
+
+        textHost.Content = CardVisualBuilders.BuildRichTextBlock(doc, textArgb, FontFamily);
+    }
+
+    /// <summary>
+    /// 1:1 with Kotlin <c>ColorSidePreviewView.kt</c>: full-bleed color over <c>PasteBackground</c>,
+    /// centered 24 epx <c>#RRGGBBAA</c> hex string in alpha-composited WCAG contrast ink.
+    /// </summary>
+    private UIElement BuildColorPreview(PasteCardViewModel card, ThemePalette palette)
+    {
+        var argb = card.ColorArgb ?? unchecked((int)0xFF80_8080);
+        var bgUint = unchecked((uint)argb);
+        var fgUint = CardColorAccessibility.ResolveColorCardTextArgb(argb, palette.Ui.PasteBackground);
+        var hex = ColorFormatting.ToKotlinRgbaHexString(argb);
+
+        var label = new TextBlock
+        {
+            Text = hex,
+            FontSize = 24,
+            FontWeight = FontWeights.Normal,
+            Foreground = ThemeBrushHelper.BrushFromArgb(fgUint),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        iconContainer.Children.Add(new CrossPasteIconView
+        if (FontFamily is not null)
         {
-            Icon = CrossPasteIcon.Docs,
-            IconSize = 48,
-            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
-        });
+            label.FontFamily = FontFamily;
+        }
+
+        return new Grid
+        {
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
+            Children =
+            {
+                new Border
+                {
+                    Background = ThemeBrushHelper.BrushFromArgb(bgUint),
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                },
+                label,
+            },
+        };
+    }
+
+    /// <summary>
+    /// 1:1 with Kotlin <c>UrlSidePreviewView.kt</c> + <c>UrlBottomSolid.kt</c>: smart OpenGraph
+    /// preview with <c>PasteUrlIcon</c> fallback above a 60 epx <c>TopBackground</c> bottom solid bar
+    /// using scheme-stripped 60% middle ellipsis.
+    /// </summary>
+    private UIElement BuildUrlPreview(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        SearchWindowMetrics metrics,
+        int generation)
+    {
+        var previewHeight = Math.Max(1.0, metrics.CardContentHeight - SearchWindowMetrics.BottomBarHeight);
+        var previewWidth = metrics.CardSize;
+
+        var previewSlot = new Grid
+        {
+            Width = previewWidth,
+            Height = previewHeight,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
+        };
+
+        if (!string.IsNullOrWhiteSpace(card.ThumbnailPath))
+        {
+            var dpiScale = CurrentDpiScale();
+            var maxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
+                srcWidth: null,
+                srcHeight: null,
+                targetWidthPx: previewWidth * dpiScale,
+                targetHeightPx: previewHeight * dpiScale);
+
+            if (CardMediaServices.TryGetSmartImage(card.Id, card.ThumbnailPath, maxPx, out var cached)
+                && cached is not null)
+            {
+                previewSlot.Children.Add(CardVisualBuilders.BuildSmartImageHost(
+                    cached.Bitmap,
+                    cached.PixelWidth,
+                    cached.PixelHeight,
+                    previewWidth,
+                    previewHeight));
+            }
+            else
+            {
+                previewSlot.Children.Add(CardVisualBuilders.BuildUrlFallbackIcon(palette));
+                if (DispatcherQueue is not null)
+                {
+                    _ = LoadUrlOpenGraphImageAsync(
+                        card.Id,
+                        card.ThumbnailPath,
+                        maxPx,
+                        previewWidth,
+                        previewHeight,
+                        previewSlot,
+                        generation);
+                }
+            }
+        }
+        else
+        {
+            previewSlot.Children.Add(CardVisualBuilders.BuildUrlFallbackIcon(palette));
+        }
+
+        var bottomBar = CardVisualBuilders.BuildUrlBottomSolid(
+            card.UrlTitle,
+            card.UrlRaw ?? card.Preview ?? string.Empty,
+            metrics.CardSize,
+            palette,
+            FontFamily);
+
+        return new Grid
+        {
+            Children = { previewSlot, bottomBar },
+        };
+    }
+
+    private async Task LoadUrlOpenGraphImageAsync(
+        long cardId,
+        string path,
+        int maxPixelSize,
+        double previewWidth,
+        double previewHeight,
+        Grid previewSlot,
+        int generation)
+    {
+        var entry = await CardMediaServices.LoadSmartImageAsync(cardId, path, maxPixelSize, DispatcherQueue);
+        if (generation != _bodyLoadGeneration || _card.Id != cardId || entry is null)
+        {
+            return;
+        }
+
+        previewSlot.Children.Clear();
+        previewSlot.Children.Add(CardVisualBuilders.BuildSmartImageHost(
+            entry.Bitmap,
+            entry.PixelWidth,
+            entry.PixelHeight,
+            previewWidth,
+            previewHeight));
+    }
+
+    /// <summary>
+    /// 1:1 with Kotlin <c>ImageSidePreviewView.kt</c>: <c>SmartImageDisplayStrategy</c>, 5 epx
+    /// <c>TransparentBackground</c> checkerboard, animated GIF/WebP playback paused on window hide,
+    /// off-UI-thread EXIF metadata, <c>Broken_image</c> fallback, Material 3 <c>Error</c> count
+    /// badge, and centered wrapping <c>ImageInfoLabels</c>.
+    /// </summary>
+    private UIElement BuildImagePreview(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        LocaleStore localeStore,
+        SearchWindowMetrics metrics,
+        int generation)
+    {
+        var contentWidth = metrics.CardSize;
+        var contentHeight = metrics.CardContentHeight;
+        var dpiScale = CurrentDpiScale();
+
+        var grid = new Grid
+        {
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
+        };
+
+        var imageLayer = new Grid
+        {
+            Width = contentWidth,
+            Height = contentHeight,
+        };
+        grid.Children.Add(imageLayer);
+
+        var infoLayer = new ContentPresenter
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsHitTestVisible = false,
+        };
+        grid.Children.Add(infoLayer);
 
         if (card.FileCount is uint count && count > 1)
         {
-            iconContainer.Children.Add(new Border
-            {
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, -4, -10, 0),
-                Padding = new Thickness(5, 1, 5, 1),
-                CornerRadius = new CornerRadius(9),
-                Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary),
-                Child = new TextBlock
-                {
-                    Text = count.ToString(),
-                    FontSize = 11,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnPrimary),
-                }
-            });
+            grid.Children.Add(CardVisualBuilders.BuildCountBadge(count, palette));
         }
 
-        grid.Children.Add(iconContainer);
+        var formatSource = card.ThumbnailPath ?? card.PrimaryFilePath ?? card.PrimaryFileName;
+        var fileFormat = string.IsNullOrWhiteSpace(formatSource) ? null : Path.GetExtension(formatSource);
+        var externalFolderLabel = string.IsNullOrWhiteSpace(card.ExternalFolderName)
+            ? null
+            : localeStore.T("in_folder", ("folder", card.ExternalFolderName));
 
-        var primaryLabel = !string.IsNullOrWhiteSpace(card.PrimaryFileName)
-            ? card.PrimaryFileName
-            : (card.FileCount is uint fc && fc > 1 ? $"{fc} files" : card.Preview);
+        CardMediaServices.TryGetImageMetadata(card.Id, card.ThumbnailPath ?? string.Empty, out var cachedMeta);
+        var initialWidth = cachedMeta?.PixelWidth ?? (card.ImageWidth is uint iw && iw > 0 ? (int)iw : (int?)null);
+        var initialHeight = cachedMeta?.PixelHeight ?? (card.ImageHeight is uint ih && ih > 0 ? (int)ih : (int?)null);
+        var initialSize = cachedMeta is { FileSizeBytes: > 0 } ? cachedMeta.FileSizeBytes : card.SizeBytes;
 
-        var barStack = new StackPanel
+        var initialLabels = ImageCardDisplayHelper.BuildImageInfoLabels(
+            externalFolderLabel,
+            fileFormat,
+            initialWidth,
+            initialHeight,
+            initialSize);
+        if (initialLabels.Count > 0)
         {
-            VerticalAlignment = VerticalAlignment.Center,
-            Spacing = 2,
-        };
-        barStack.Children.Add(new TextBlock
-        {
-            Text = primaryLabel ?? string.Empty,
-            FontSize = 12,
-            FontWeight = FontWeights.Medium,
-            Foreground = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OnSurface),
-            MaxLines = string.IsNullOrWhiteSpace(card.ExternalFolderName) ? 2 : 1,
-            TextWrapping = TextWrapping.Wrap,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-        });
-        if (!string.IsNullOrWhiteSpace(card.ExternalFolderName))
-        {
-            barStack.Children.Add(new TextBlock
-            {
-                Text = localeStore.T("in_folder", ("folder", card.ExternalFolderName)),
-                FontSize = 11,
-                Foreground = ThemeBrushHelper.BrushFromArgb(palette.MutedText),
-                MaxLines = 1,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+            infoLayer.Content = CardVisualBuilders.BuildImageInfoLabels(initialLabels, contentWidth);
         }
 
-        grid.Children.Add(new Border
+        if (string.IsNullOrWhiteSpace(card.ThumbnailPath))
         {
-            Height = SearchWindowMetrics.BottomBarHeight,
-            VerticalAlignment = VerticalAlignment.Bottom,
-            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.TopBackground),
-            Padding = new Thickness(8, 6, 8, 6),
-            Child = barStack,
-        });
+            imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
+            return grid;
+        }
+
+        var initialDecodeMaxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
+            initialWidth,
+            initialHeight,
+            contentWidth * dpiScale,
+            contentHeight * dpiScale);
+
+        if (cachedMeta is { IsAnimated: false }
+            && CardMediaServices.TryGetSmartImage(card.Id, card.ThumbnailPath, initialDecodeMaxPx, out var cachedBitmap))
+        {
+            if (cachedBitmap is not null)
+            {
+                MountImageWithCheckerboard(
+                    imageLayer,
+                    cachedBitmap.Bitmap,
+                    initialWidth ?? cachedBitmap.PixelWidth,
+                    initialHeight ?? cachedBitmap.PixelHeight,
+                    contentWidth,
+                    contentHeight,
+                    dpiScale);
+            }
+            else
+            {
+                imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
+            }
+        }
+        else if (DispatcherQueue is not null)
+        {
+            _ = LoadImagePreviewAsync(
+                card,
+                palette,
+                externalFolderLabel,
+                fileFormat,
+                contentWidth,
+                contentHeight,
+                dpiScale,
+                imageLayer,
+                infoLayer,
+                generation);
+        }
 
         return grid;
     }
 
-    private static UIElement BuildCenteredIconFallback(CrossPasteIcon icon, ThemePalette palette, double bottomMargin) =>
-        new Grid
+    private async Task LoadImagePreviewAsync(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        string? externalFolderLabel,
+        string? fileFormat,
+        double contentWidth,
+        double contentHeight,
+        double dpiScale,
+        Grid imageLayer,
+        ContentPresenter infoLayer,
+        int generation)
+    {
+        var path = card.ThumbnailPath!;
+        var meta = await CardMediaServices.LoadImageMetadataAsync(card.Id, path);
+        if (generation != _bodyLoadGeneration || _card.Id != card.Id)
         {
-            Margin = new Thickness(0, 0, 0, bottomMargin),
-            Children =
+            return;
+        }
+
+        var effWidth = meta is { PixelWidth: > 0 }
+            ? meta.PixelWidth
+            : (card.ImageWidth is uint iw && iw > 0 ? (int)iw : (int?)null);
+        var effHeight = meta is { PixelHeight: > 0 }
+            ? meta.PixelHeight
+            : (card.ImageHeight is uint ih && ih > 0 ? (int)ih : (int?)null);
+        var effSize = meta is { FileSizeBytes: > 0 } ? meta.FileSizeBytes : card.SizeBytes;
+
+        var labels = ImageCardDisplayHelper.BuildImageInfoLabels(
+            externalFolderLabel,
+            fileFormat,
+            effWidth,
+            effHeight,
+            effSize);
+        infoLayer.Content = labels.Count > 0
+            ? CardVisualBuilders.BuildImageInfoLabels(labels, contentWidth)
+            : null;
+
+        if (meta is { IsAnimated: true })
+        {
+            var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(path, _isPanelVisible, DispatcherQueue);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
             {
-                new CrossPasteIconView
+                animBitmap?.Stop();
+                return;
+            }
+            if (animBitmap is not null)
+            {
+                _activeAnimatedBitmap = animBitmap;
+                if (!_isPanelVisible)
                 {
-                    Icon = icon,
-                    IconSize = 42,
-                    Foreground = ThemeBrushHelper.BrushFromArgb(palette.MutedText),
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
+                    animBitmap.Stop();
+                }
+                MountImageWithCheckerboard(
+                    imageLayer,
+                    animBitmap,
+                    effWidth ?? contentWidth,
+                    effHeight ?? contentHeight,
+                    contentWidth,
+                    contentHeight,
+                    dpiScale);
+                return;
+            }
+        }
+
+        var decodeMaxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
+            effWidth,
+            effHeight,
+            contentWidth * dpiScale,
+            contentHeight * dpiScale);
+        var entry = await CardMediaServices.LoadSmartImageAsync(card.Id, path, decodeMaxPx, DispatcherQueue);
+        if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+        {
+            return;
+        }
+
+        if (entry is not null)
+        {
+            MountImageWithCheckerboard(
+                imageLayer,
+                entry.Bitmap,
+                effWidth ?? entry.PixelWidth,
+                effHeight ?? entry.PixelHeight,
+                contentWidth,
+                contentHeight,
+                dpiScale);
+        }
+        else
+        {
+            imageLayer.Children.Clear();
+            imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
+        }
+    }
+
+    private static void MountImageWithCheckerboard(
+        Grid imageLayer,
+        ImageSource source,
+        double srcWidth,
+        double srcHeight,
+        double contentWidth,
+        double contentHeight,
+        double dpiScale)
+    {
+        imageLayer.Children.Clear();
+        imageLayer.Children.Add(new Image
+        {
+            Source = CardMediaServices.GetOrCreateCheckerboard(contentWidth, contentHeight, dpiScale),
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+        });
+        imageLayer.Children.Add(CardVisualBuilders.BuildSmartImageHost(
+            source,
+            srcWidth,
+            srcHeight,
+            contentWidth,
+            contentHeight));
+    }
+
+    /// <summary>
+    /// 1:1 with Kotlin <c>FilesSidePreviewView.kt</c> + <c>VideoFilePreviewContent.kt</c> +
+    /// <c>FileBottomSolid.kt</c>: off-UI-thread <c>FileCardMetadataCache</c>, 96 epx native stacked
+    /// Windows Shell file icons or single-video smart thumbnail + centered 60 epx play overlay,
+    /// Material 3 <c>Error</c> count badge, and 60 epx <c>TopBackground</c> bottom solid bar.
+    /// </summary>
+    private UIElement BuildFilePreview(
+        PasteCardViewModel card,
+        ThemePalette palette,
+        LocaleStore localeStore,
+        SearchWindowMetrics metrics,
+        int generation)
+    {
+        var previewWidth = metrics.CardSize;
+        var previewHeight = Math.Max(1.0, metrics.CardContentHeight - SearchWindowMetrics.BottomBarHeight);
+        var fileCount = (int)(card.FileCount ?? 1);
+        var primaryPath = card.PrimaryFilePath;
+        var cachedMeta = fileCount <= 1 && !string.IsNullOrWhiteSpace(primaryPath)
+            ? FileCardMetadataCache.Shared.GetCached(card.Id, primaryPath)
+            : null;
+
+        var previewSlot = new Grid
+        {
+            Width = previewWidth,
+            Height = previewHeight,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = ThemeBrushHelper.BrushFromArgb(palette.Ui.PasteBackground),
+        };
+
+        var bottomHost = new ContentPresenter
+        {
+            VerticalAlignment = VerticalAlignment.Bottom,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+
+        var initialInfo = ResolveFileDisplayInfo(card, fileCount, cachedMeta, localeStore);
+        bottomHost.Content = CardVisualBuilders.BuildFileBottomSolid(initialInfo, palette, FontFamily);
+
+        var isLikelyVideo = fileCount == 1
+            && !string.IsNullOrWhiteSpace(primaryPath)
+            && ImageCardDisplayHelper.IsVideoFile(primaryPath)
+            && cachedMeta?.IsDirectory != true;
+
+        if (isLikelyVideo
+            && CardMediaServices.TryGetVideoThumbnail(card.Id, primaryPath!, out var cachedThumb)
+            && cachedThumb is not null)
+        {
+            previewSlot.Children.Add(CardVisualBuilders.BuildSmartImageHost(
+                cachedThumb.Bitmap,
+                cachedThumb.PixelWidth,
+                cachedThumb.PixelHeight,
+                previewWidth,
+                previewHeight));
+            previewSlot.Children.Add(CardVisualBuilders.BuildVideoPlayOverlay());
+        }
+        else
+        {
+            previewSlot.Children.Add(CardVisualBuilders.BuildStackedFileIconView(
+                Array.Empty<WriteableBitmap?>(),
+                fileCount,
+                cachedMeta?.IsDirectory == true,
+                palette));
+            if (isLikelyVideo)
+            {
+                previewSlot.Children.Add(CardVisualBuilders.BuildVideoPlayOverlay());
+            }
+        }
+
+        var root = new Grid
+        {
+            Children = { previewSlot, bottomHost },
+        };
+
+        if (fileCount > 1)
+        {
+            root.Children.Add(CardVisualBuilders.BuildCountBadge((uint)fileCount, palette));
+        }
+
+        if (DispatcherQueue is not null)
+        {
+            _ = LoadFilePreviewMediaAsync(
+                card,
+                fileCount,
+                palette,
+                localeStore,
+                previewWidth,
+                previewHeight,
+                previewSlot,
+                bottomHost,
+                generation);
+        }
+
+        return root;
+    }
+
+    private async Task LoadFilePreviewMediaAsync(
+        PasteCardViewModel card,
+        int fileCount,
+        ThemePalette palette,
+        LocaleStore localeStore,
+        double previewWidth,
+        double previewHeight,
+        Grid previewSlot,
+        ContentPresenter bottomHost,
+        int generation)
+    {
+        var primaryPath = card.PrimaryFilePath;
+        FileCardMetadata? metadata = null;
+        if (fileCount <= 1 && !string.IsNullOrWhiteSpace(primaryPath))
+        {
+            metadata = await FileCardMetadataCache.Shared.LoadAsync(card.Id, primaryPath);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+            var updatedInfo = ResolveFileDisplayInfo(card, fileCount, metadata, localeStore);
+            bottomHost.Content = CardVisualBuilders.BuildFileBottomSolid(updatedInfo, palette, FontFamily);
+        }
+
+        var dpiScale = CurrentDpiScale();
+        var isSingleVideo = fileCount == 1
+            && !string.IsNullOrWhiteSpace(primaryPath)
+            && ImageCardDisplayHelper.IsVideoFile(primaryPath)
+            && metadata?.IsDirectory != true;
+
+        if (isSingleVideo)
+        {
+            var thumbReqPx = (uint)Math.Max(192, Math.Ceiling(Math.Max(previewWidth, previewHeight) * dpiScale));
+            var thumb = await CardMediaServices.LoadVideoThumbnailAsync(card.Id, primaryPath!, thumbReqPx, DispatcherQueue);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+
+            if (thumb is not null)
+            {
+                previewSlot.Children.Clear();
+                previewSlot.Children.Add(CardVisualBuilders.BuildSmartImageHost(
+                    thumb.Bitmap,
+                    thumb.PixelWidth,
+                    thumb.PixelHeight,
+                    previewWidth,
+                    previewHeight));
+                previewSlot.Children.Add(CardVisualBuilders.BuildVideoPlayOverlay());
+                return;
+            }
+
+            // Video thumbnail unavailable -> render native shell icon fallback + persistent play badge.
+            var fallbackIconSize = (uint)Math.Ceiling(CardVisualBuilders.FileIconMassiveSize * dpiScale);
+            var fallbackIcon = await CardMediaServices.LoadFileIconAsync(primaryPath, fallbackIconSize, DispatcherQueue);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+            previewSlot.Children.Clear();
+            previewSlot.Children.Add(CardVisualBuilders.BuildStackedFileIconView(
+                new[] { fallbackIcon },
+                fileCount: 1,
+                isDirectory: false,
+                palette));
+            previewSlot.Children.Add(CardVisualBuilders.BuildVideoPlayOverlay());
+            return;
+        }
+
+        // Load up to 3 native Windows Shell icons for single or multi-file cards.
+        var iconPaths = new List<string>(3);
+        if (fileCount > 1)
+        {
+            var detail = await _callbacks.OnLoadPasteDetailAsync(card.Id);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+            if (detail?.FilePaths is { Length: > 0 } paths)
+            {
+                for (var i = 0; i < Math.Min(3, paths.Length); i++)
+                {
+                    if (!string.IsNullOrWhiteSpace(paths[i]))
+                    {
+                        iconPaths.Add(paths[i]);
+                    }
                 }
             }
-        };
+        }
+        if (iconPaths.Count == 0)
+        {
+            if (!string.IsNullOrWhiteSpace(primaryPath))
+            {
+                iconPaths.Add(primaryPath);
+            }
+            else if (!string.IsNullOrWhiteSpace(card.PrimaryFileName))
+            {
+                iconPaths.Add(card.PrimaryFileName);
+            }
+        }
+
+        var iconSizePx = (uint)Math.Ceiling(CardVisualBuilders.FileIconMassiveSize * dpiScale);
+        var loadedIcons = new WriteableBitmap?[Math.Max(1, iconPaths.Count)];
+        for (var i = 0; i < iconPaths.Count; i++)
+        {
+            var isDirIcon = i == 0 && metadata?.IsDirectory == true;
+            loadedIcons[i] = await CardMediaServices.LoadFileIconAsync(iconPaths[i], iconSizePx, DispatcherQueue, isDirectory: isDirIcon);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+        }
+
+        previewSlot.Children.Clear();
+        previewSlot.Children.Add(CardVisualBuilders.BuildStackedFileIconView(
+            loadedIcons,
+            fileCount,
+            metadata?.IsDirectory == true,
+            palette));
+    }
+
+    private static FileCardDisplayInfo ResolveFileDisplayInfo(
+        PasteCardViewModel card,
+        int fileCount,
+        FileCardMetadata? metadata,
+        LocaleStore localeStore) =>
+        FileCardDisplayInfo.Resolve(
+            fileCount: fileCount,
+            primaryFileName: card.PrimaryFileName,
+            primaryFilePath: card.PrimaryFilePath,
+            preview: card.Preview,
+            externalFolderName: card.ExternalFolderName,
+            fallbackSizeBytes: card.SizeBytes,
+            metadata: metadata,
+            folderLabel: localeStore.T("folder"),
+            inFolderFormatter: folder => localeStore.T("in_folder", ("folder", folder)));
 }

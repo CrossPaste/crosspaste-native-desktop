@@ -161,6 +161,10 @@ public sealed class HistoryStore : IDisposable
     private HistoryListenerBridge? _listenerBridge;
     private ISettingsSubscriptionHandle? _settingsSubscription;
     private SettingsListenerBridge? _settingsBridge;
+    private ISyncProgressSubscriptionHandle? _syncProgressSubscription;
+    private SyncProgressListenerBridge? _syncProgressBridge;
+    private ulong _latestSyncProgressRevision;
+    private Dictionary<long, PasteSyncProgressItem> _syncProgressByPasteId = new();
     private CancellationTokenSource? _loadMoreCts;
     private CancellationTokenSource? _pendingCutCts;
 
@@ -208,11 +212,16 @@ public sealed class HistoryStore : IDisposable
     public event Action? StateChanged;
     public event Action? RelativeTimesChanged;
     public event Action? SettingsChanged;
+    public event Action? SyncProgressChanged;
 
     public IReadOnlyList<PasteCardViewModel> Items => _items;
     public IReadOnlyList<PasteTagViewModel> Tags => _tags;
     public IReadOnlyList<ConnectedDeviceViewModel> ConnectedDevices => _connectedDevices;
     public IReadOnlyDictionary<long, string> RelativeTimeLabels => _relativeTimeLabels;
+    public IReadOnlyDictionary<long, PasteSyncProgressItem> SyncProgressByPasteId => _syncProgressByPasteId;
+
+    public PasteSyncProgressItem? GetSyncProgress(long pasteId) =>
+        _syncProgressByPasteId.TryGetValue(pasteId, out var item) ? item : null;
 
     public string SearchText => _searchText;
     public PasteKind? SelectedKind => _selectedKind;
@@ -383,6 +392,22 @@ public sealed class HistoryStore : IDisposable
             // Non-fatal: keep default height/theme when settings aren't available.
         }
 
+        try
+        {
+            _latestSyncProgressRevision = 0;
+            _syncProgressByPasteId.Clear();
+            var initialProgress = host.CurrentSyncProgress();
+            ApplySyncProgressSnapshot(epoch, initialProgress, notify: false);
+
+            var syncProgressBridge = new SyncProgressListenerBridge(_dispatcher, snapshot => ApplySyncProgressSnapshot(epoch, snapshot, notify: true));
+            _syncProgressBridge = syncProgressBridge;
+            _syncProgressSubscription = host.SubscribeSyncProgress(syncProgressBridge);
+        }
+        catch
+        {
+            // Non-fatal: LOADING cards fall back to shimmer skeleton when sync progress stream is unavailable.
+        }
+
         var initialQuery = BuildQuery(_currentGeneration, _searchText, _selectedKind, _selectedTagId, after: null);
         var bridge = new HistoryListenerBridge(_dispatcher, snapshot => ApplyLiveSnapshot(epoch, snapshot));
 
@@ -463,6 +488,31 @@ public sealed class HistoryStore : IDisposable
             _settingsSubscription = null;
         }
 
+        _syncProgressBridge?.Invalidate();
+        _syncProgressBridge = null;
+
+        if (_syncProgressSubscription is not null)
+        {
+            try
+            {
+                _syncProgressSubscription.Cancel();
+            }
+            catch
+            {
+                // Best-effort cancellation during teardown.
+            }
+
+            if (_syncProgressSubscription is IDisposable syncDisposable)
+            {
+                syncDisposable.Dispose();
+            }
+            _syncProgressSubscription = null;
+        }
+
+        var hadSyncProgress = _syncProgressByPasteId.Count > 0;
+        _syncProgressByPasteId.Clear();
+        _latestSyncProgressRevision = 0;
+
         _host = null;
         _isLoadingMore = false;
         _showTop9Badges = false;
@@ -473,7 +523,49 @@ public sealed class HistoryStore : IDisposable
 
         if (notify)
         {
+            if (hadSyncProgress)
+            {
+                SyncProgressChanged?.Invoke();
+            }
             NotifyChanged();
+        }
+    }
+
+    internal void ApplySyncProgressSnapshot(ulong epoch, SyncProgressSnapshot snapshot, bool notify)
+    {
+        if (epoch != _subscriptionEpoch)
+        {
+            return;
+        }
+        if (snapshot.Revision < _latestSyncProgressRevision)
+        {
+            return;
+        }
+
+        _latestSyncProgressRevision = snapshot.Revision;
+        var next = new Dictionary<long, PasteSyncProgressItem>(snapshot.Items.Length);
+        foreach (var item in snapshot.Items)
+        {
+            next[item.PasteId] = item;
+        }
+
+        var changed = next.Count != _syncProgressByPasteId.Count;
+        if (!changed)
+        {
+            foreach (var (pasteId, item) in next)
+            {
+                if (!_syncProgressByPasteId.TryGetValue(pasteId, out var prev) || prev != item)
+                {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        _syncProgressByPasteId = next;
+        if (notify && changed)
+        {
+            SyncProgressChanged?.Invoke();
         }
     }
 
