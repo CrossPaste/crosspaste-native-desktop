@@ -374,7 +374,116 @@ final class CardDisplayParityTests: XCTestCase {
             explicitExp.fulfill()
         }
 
-        wait(for: [defaultExp, explicitExp], timeout: 5.0)
+        let mixedExp = expectation(description: "Mixed explicit heading size and default body size both resolve accurately")
+        let mixedRtf = #"{\rtf1\ansi {\b\fs36 Heading}\par Normal body\par \plain Reset body}"#
+        cache.loadAttributedString(
+            cacheKey: "rtf-parity-mixed-sizes",
+            html: nil,
+            rtf: mixedRtf,
+            fontSize: 14,
+            fontFamily: "Menlo",
+            defaultTextColorArgb: lightInk
+        ) { attributed in
+            guard let attributed else {
+                XCTFail("Expected non-nil attributed string")
+                mixedExp.fulfill()
+                return
+            }
+            let ns = attributed.string as NSString
+            let headingIdx = ns.range(of: "Heading").location
+            let normalIdx = ns.range(of: "Normal body").location
+            let resetIdx = ns.range(of: "Reset body").location
+            XCTAssertNotEqual(headingIdx, NSNotFound)
+            XCTAssertNotEqual(normalIdx, NSNotFound)
+            XCTAssertNotEqual(resetIdx, NSNotFound)
+
+            let headingFont = attributed.attribute(.font, at: headingIdx, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(headingFont?.familyName, "Menlo")
+            XCTAssertEqual(headingFont?.pointSize ?? 0, 18, accuracy: 0.1)
+            XCTAssertTrue(headingFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
+
+            let normalFont = attributed.attribute(.font, at: normalIdx, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(normalFont?.familyName, "Menlo")
+            XCTAssertEqual(normalFont?.pointSize ?? 0, 14, accuracy: 0.1)
+
+            let resetFont = attributed.attribute(.font, at: resetIdx, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(resetFont?.familyName, "Menlo")
+            XCTAssertEqual(resetFont?.pointSize ?? 0, 14, accuracy: 0.1)
+            mixedExp.fulfill()
+        }
+
+        let explicit12Exp = expectation(description: "Explicit \\fs24 (12 pt) overrides injected default preview size")
+        let explicit12Rtf = #"{\rtf1\ansi{\fonttbl\f0\fmodern Courier;}\f0\fs24 Explicit 12pt}"#
+        cache.loadAttributedString(
+            cacheKey: "rtf-parity-explicit-12pt",
+            html: nil,
+            rtf: explicit12Rtf,
+            fontSize: 14,
+            fontFamily: "Menlo",
+            defaultTextColorArgb: lightInk
+        ) { attributed in
+            guard let attributed else {
+                XCTFail("Expected non-nil attributed string")
+                explicit12Exp.fulfill()
+                return
+            }
+            let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(font?.familyName, "Courier")
+            XCTAssertEqual(font?.pointSize ?? 0, 12, accuracy: 0.1)
+            explicit12Exp.fulfill()
+        }
+
+        wait(for: [defaultExp, explicitExp, mixedExp, explicit12Exp], timeout: 5.0)
+    }
+
+    func testRtfTruncatorGuardsBinIntegerOverflowAndSeparatesHeaderFromBodyBudget() throws {
+        // 1) P0 regression: huge/malformed \binN values in both body and skipped groups must return nil without overflowing.
+        let intMax = "\(Int.max)"
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi \bin\#(intMax) Hello}"#))
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi{\pict\bin\#(intMax) }Hello}"#))
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi \bin99999999999999999999999999 Hello}"#))
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi \bin-5 Hello}"#))
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi \bin500 short}"#))
+
+        // Valid \binN skips the exact binary bytes and keeps following body text.
+        let validBin = try XCTUnwrap(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi \bin4 ABCDHello}"#))
+        XCTAssertFalse(validBin.contains("ABCD"))
+        XCTAssertTrue(validBin.contains("Hello"))
+
+        // 2) P1 regression: a valid 56 KiB stylesheet (> 48 KiB body budget, <= 64 KiB header cap)
+        //    must NOT starve the body down to a single character.
+        var stylesheet = #"{\stylesheet"#
+        for i in 0 ..< 1600 {
+            stylesheet.append(#"{\s\#(i) StyleName\#(i) PaddingText;}"#)
+        }
+        stylesheet.append("}")
+        XCTAssertGreaterThan(stylesheet.utf8.count, RtfPreviewTruncator.maxOutputBytes)
+        XCTAssertLessThan(stylesheet.utf8.count, RtfPreviewTruncator.maxHeaderBytes)
+
+        let bodySentence = "My complete sentence survives the stylesheet budget."
+        let largeHeaderRtf = #"{\rtf1\ansi{\fonttbl\f0\fswiss Helvetica;}"# + stylesheet + #"\f0 "# + bodySentence + "}"
+        let truncated = try XCTUnwrap(RtfPreviewTruncator.truncateForPreview(largeHeaderRtf))
+        XCTAssertTrue(truncated.contains(bodySentence), "Expected full sentence in truncated RTF")
+
+        let cache = RichTextPreviewCache()
+        let exp = expectation(description: "Large stylesheet RTF renders complete body sentence")
+        cache.loadAttributedString(
+            cacheKey: "rtf-large-stylesheet-body",
+            html: nil,
+            rtf: largeHeaderRtf,
+            fontSize: 14,
+            fontFamily: nil,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { attributed in
+            XCTAssertTrue(attributed?.string.contains(bodySentence) ?? false)
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+
+        // Header exceeding 64 KiB or RTF with zero visible body chars returns nil (plain-text fallback).
+        let hugeHeader = #"{\rtf1\ansi{\stylesheet"# + String(repeating: #"{\s0 aaaaaaaaaaaaaaaa;}"#, count: 3500) + "}Body}"
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(hugeHeader))
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(#"{\rtf1\ansi{\stylesheet{\s0 Normal;}}}"# + String(repeating: " ", count: 20_000)))
     }
 
     func testLargeTwoMiBRtfIsTruncatedOffMainThreadAndConvertsWithinPreviewBudget() throws {

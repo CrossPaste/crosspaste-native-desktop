@@ -89,32 +89,148 @@ public enum RtfPreviewTruncator {
         rtf.contains("\\fonttbl")
     }
 
-    /// Returns whether an RTF payload contains an explicit `\fs<N>` font-size control word
-    /// (excluding unrelated words like `\fswiss`).
-    public static func hasExplicitFontSize(_ rtf: String) -> Bool {
+    /// Injects a document-default `\fs<halfPoints>` right after the RTF header prefix (and after
+    /// `\plain` resets in the body) so runs without an explicit `\fs` inherit `fontSize` while any
+    /// explicit `\fs<N>` (at document scope or inside local groups like headings) overrides it
+    /// according to standard RTF scoping rules.
+    public static func injectDefaultFontSize(_ rtf: String, fontSize: CGFloat) -> String {
+        let halfPoints = max(2, Int((fontSize * 2).rounded()))
+        let fsBytes = Array("\\fs\(halfPoints)".utf8)
         let bytes = Array(rtf.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count + 64)
+
         var i = 0
-        while i + 3 < bytes.count {
-            if bytes[i] == 0x5C { // '\'
-                if bytes[i + 1] == 0x5C {
-                    i += 2
+        var depth = 0
+        var injectedRootDefault = false
+        var sawRtfHeader = false
+
+        let headerCharsetWords: Set<String> = ["ansi", "mac", "pc", "pca", "ansicpg", "deff", "uc"]
+
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x7B { // '{'
+                if sawRtfHeader && !injectedRootDefault && depth == 1 {
+                    out.append(contentsOf: fsBytes)
+                    injectedRootDefault = true
+                }
+                if depth >= 1,
+                   let dest = peekGroupDestination(in: bytes, from: i + 1),
+                   headerDestinations.contains(dest.word.lowercased()),
+                   let afterGroup = skipBalancedGroup(in: bytes, from: i)
+                {
+                    out.append(contentsOf: bytes[i ..< afterGroup])
+                    i = afterGroup
                     continue
                 }
-                if bytes[i + 1] == 0x66 && bytes[i + 2] == 0x73 { // "fs"
-                    let next = bytes[i + 3]
-                    if (next >= 0x30 && next <= 0x39) || next == 0x2D { // digit or '-'
-                        return true
-                    }
-                }
+                depth += 1
+                out.append(b)
+                i += 1
+                continue
             }
+
+            if b == 0x7D { // '}'
+                if depth > 0 {
+                    depth -= 1
+                }
+                out.append(b)
+                i += 1
+                continue
+            }
+
+            if b == 0x5C, i + 1 < bytes.count { // '\'
+                let next = bytes[i + 1]
+                if isAsciiLetter(next) {
+                    let wordStart = i + 1
+                    var j = wordStart
+                    while j < bytes.count && isAsciiLetter(bytes[j]) {
+                        j += 1
+                    }
+                    let word = String(decoding: bytes[wordStart ..< j], as: UTF8.self).lowercased()
+                    let paramStart = j
+                    if j < bytes.count && bytes[j] == 0x2D {
+                        j += 1
+                    }
+                    while j < bytes.count && isAsciiDigit(bytes[j]) {
+                        j += 1
+                    }
+                    let paramBytes = bytes[paramStart ..< j]
+                    let hadSpaceDelimiter = j < bytes.count && bytes[j] == 0x20
+                    let tokenEnd = hadSpaceDelimiter ? (j + 1) : j
+
+                    if word == "bin", let afterBin = skipBinaryPayload(paramBytes: paramBytes, from: tokenEnd, totalCount: bytes.count) {
+                        out.append(contentsOf: bytes[i ..< afterBin])
+                        i = afterBin
+                        continue
+                    }
+
+                    if word == "rtf" && depth == 1 {
+                        sawRtfHeader = true
+                        out.append(contentsOf: bytes[i ..< tokenEnd])
+                        i = tokenEnd
+                        continue
+                    }
+
+                    if sawRtfHeader && !injectedRootDefault && depth == 1 {
+                        if headerCharsetWords.contains(word) {
+                            out.append(contentsOf: bytes[i ..< tokenEnd])
+                            i = tokenEnd
+                            continue
+                        }
+                        // Inject default \fs before the first non-preamble root control word.
+                        out.append(contentsOf: fsBytes)
+                        injectedRootDefault = true
+                    }
+
+                    if word == "plain" {
+                        // Emit \plain followed by \fs<N>; reuse trailing space as \fs's delimiter.
+                        out.append(contentsOf: bytes[i ..< j])
+                        out.append(contentsOf: fsBytes)
+                        if hadSpaceDelimiter {
+                            out.append(0x20)
+                        } else if tokenEnd < bytes.count,
+                                  bytes[tokenEnd] != 0x5C,
+                                  bytes[tokenEnd] != 0x7B,
+                                  bytes[tokenEnd] != 0x7D
+                        {
+                            out.append(0x20)
+                        }
+                        i = tokenEnd
+                        continue
+                    }
+
+                    out.append(contentsOf: bytes[i ..< tokenEnd])
+                    i = tokenEnd
+                    continue
+                }
+
+                if sawRtfHeader && !injectedRootDefault && depth == 1 {
+                    out.append(contentsOf: fsBytes)
+                    injectedRootDefault = true
+                }
+                out.append(b)
+                out.append(next)
+                i += 2
+                continue
+            }
+
+            if sawRtfHeader && !injectedRootDefault && depth == 1 && !isAsciiWhitespace(b) {
+                out.append(contentsOf: fsBytes)
+                out.append(0x20)
+                injectedRootDefault = true
+            }
+
+            out.append(b)
             i += 1
         }
-        return false
+
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// Produces a compact, syntactically balanced RTF document bounded to `maxLines` / `maxChars`
-    /// while preserving header font/color tables and skipping heavy binary destinations (`\pict`,
-    /// `\object`, etc.). Runs purely on UTF-8 bytes so it is safe to execute off the main thread.
+    /// while preserving header font/color tables (up to `maxHeaderBytes`) separately from the body
+    /// budget (`maxBytes`), and skipping heavy binary destinations (`\pict`, `\object`, etc.).
+    /// Runs purely on UTF-8 bytes so it is safe to execute off the main thread.
     public static func truncateForPreview(
         _ rtf: String,
         maxLines: Int = maxPreviewLines,
@@ -151,15 +267,27 @@ public enum RtfPreviewTruncator {
         var visibleChars = 0
         var lineCount = 0
         var headerBytes = 0
-        var bodyStarted = false
-        let absoluteMaxBytes = maxHeaderBytes + maxBytes
+        var bodyStartOutCount: Int?
+        let maxTotalBytes = maxHeaderBytes + maxBytes
+
+        @inline(__always)
+        func markBodyStarted() {
+            if bodyStartOutCount == nil {
+                bodyStartOutCount = out.count
+            }
+        }
 
         while i < bytes.count {
-            if out.count >= absoluteMaxBytes {
+            if out.count >= maxTotalBytes {
                 break
             }
-            if bodyStarted && (lineCount >= maxLines || visibleChars >= maxChars || out.count >= maxBytes) {
-                break
+            if let bodyStart = bodyStartOutCount {
+                let bodyBytes = out.count - bodyStart
+                if lineCount >= maxLines || visibleChars >= maxChars || bodyBytes >= maxBytes {
+                    break
+                }
+            } else if out.count > maxHeaderBytes {
+                return nil
             }
 
             let b = bytes[i]
@@ -215,7 +343,7 @@ public enum RtfPreviewTruncator {
                 let next = bytes[i + 1]
                 // Escaped literal characters: \\ \{ \}
                 if next == 0x5C || next == 0x7B || next == 0x7D {
-                    bodyStarted = true
+                    markBodyStarted()
                     out.append(b)
                     out.append(next)
                     visibleChars += 1
@@ -224,7 +352,7 @@ public enum RtfPreviewTruncator {
                 }
                 // Hex escape \'hh
                 if next == 0x27 {
-                    bodyStarted = true
+                    markBodyStarted()
                     let end = min(i + 4, bytes.count)
                     out.append(contentsOf: bytes[i ..< end])
                     visibleChars += 1
@@ -233,7 +361,7 @@ public enum RtfPreviewTruncator {
                 }
                 // Escaped newline (RTF \par equivalent)
                 if next == 0x0A || next == 0x0D {
-                    bodyStarted = true
+                    markBodyStarted()
                     out.append(b)
                     out.append(next)
                     i += 2
@@ -265,32 +393,34 @@ public enum RtfPreviewTruncator {
                     }
 
                     let lowerWord = word.lowercased()
-                    // Skip raw binary payload (\binN) rather than emitting it into preview.
+                    // Skip raw binary payload (\binN) safely without integer overflow.
                     if lowerWord == "bin" {
-                        let count = Int(String(decoding: paramBytes, as: UTF8.self)) ?? 0
-                        if count > 0 {
-                            let afterBin = j + count
-                            guard afterBin <= bytes.count else { return nil }
-                            i = afterBin
-                            continue
+                        guard let afterBin = skipBinaryPayload(
+                            paramBytes: paramBytes,
+                            from: j,
+                            totalCount: bytes.count
+                        ) else {
+                            return nil
                         }
+                        i = afterBin
+                        continue
                     }
 
                     out.append(contentsOf: bytes[i ..< j])
                     i = j
 
                     if lowerWord == "u" {
-                        bodyStarted = true
+                        markBodyStarted()
                         visibleChars += 1
                         if i < bytes.count, bytes[i] != 0x7B, bytes[i] != 0x7D, bytes[i] != 0x5C {
                             out.append(bytes[i])
                             i += 1
                         }
                     } else if lineBreakWords.contains(lowerWord) {
-                        bodyStarted = true
+                        markBodyStarted()
                         lineCount += 1
                     } else if visibleSymbolWords.contains(lowerWord) {
-                        bodyStarted = true
+                        markBodyStarted()
                         visibleChars += 1
                     }
                     continue
@@ -300,7 +430,7 @@ public enum RtfPreviewTruncator {
                 out.append(b)
                 out.append(next)
                 if next == 0x7E || next == 0x5F || next == 0x2D {
-                    bodyStarted = true
+                    markBodyStarted()
                     visibleChars += 1
                 }
                 i += 2
@@ -314,12 +444,16 @@ public enum RtfPreviewTruncator {
                 continue
             }
 
-            bodyStarted = true
+            markBodyStarted()
             out.append(b)
             if (b & 0xC0) != 0x80 { // UTF-8 lead byte / ASCII
                 visibleChars += 1
             }
             i += 1
+        }
+
+        guard visibleChars > 0 else {
+            return nil
         }
 
         while depth > 0 {
@@ -436,9 +570,15 @@ public enum RtfPreviewTruncator {
                     if j < bytes.count && bytes[j] == 0x20 {
                         j += 1
                     }
-                    if isBin, let binLen = Int(String(decoding: paramBytes, as: UTF8.self)), binLen > 0 {
-                        guard j + binLen <= bytes.count else { return nil }
-                        i = j + binLen
+                    if isBin {
+                        guard let afterBin = skipBinaryPayload(
+                            paramBytes: paramBytes,
+                            from: j,
+                            totalCount: bytes.count
+                        ) else {
+                            return nil
+                        }
+                        i = afterBin
                         continue
                     }
                     i = j
@@ -458,6 +598,24 @@ public enum RtfPreviewTruncator {
             i += 1
         }
         return nil
+    }
+
+    private static func skipBinaryPayload(
+        paramBytes: ArraySlice<UInt8>,
+        from index: Int,
+        totalCount: Int
+    ) -> Int? {
+        if paramBytes.isEmpty {
+            return index
+        }
+        guard let count = Int(String(decoding: paramBytes, as: UTF8.self)),
+              count >= 0,
+              index <= totalCount,
+              count <= totalCount - index
+        else {
+            return nil
+        }
+        return index + count
     }
 
     private static func isAsciiLetter(_ b: UInt8) -> Bool {
@@ -557,16 +715,20 @@ public final class RichTextPreviewCache: @unchecked Sendable {
 
         if let rtf {
             queue.async { [weak self] in
-                guard let previewRtf = RtfPreviewTruncator.truncateForPreview(rtf),
-                      let data = previewRtf.data(using: .utf8)
-                else {
+                guard let truncatedRtf = RtfPreviewTruncator.truncateForPreview(rtf) else {
                     Task { @MainActor in
                         completion(nil)
                     }
                     return
                 }
-                let hasExplicitFontTable = RtfPreviewTruncator.hasExplicitFontTable(previewRtf)
-                let hasExplicitFontSize = RtfPreviewTruncator.hasExplicitFontSize(previewRtf)
+                let hasExplicitFontTable = RtfPreviewTruncator.hasExplicitFontTable(truncatedRtf)
+                let previewRtf = RtfPreviewTruncator.injectDefaultFontSize(truncatedRtf, fontSize: fontSize)
+                guard let data = previewRtf.data(using: .utf8) else {
+                    Task { @MainActor in
+                        completion(nil)
+                    }
+                    return
+                }
 
                 // AppKit's RTF importer runs on @MainActor on the already-bounded preview snippet.
                 Task { @MainActor [weak self] in
@@ -585,11 +747,11 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                                 mutable.addAttribute(.font, value: baseFont, range: range)
                                 return
                             }
-                            let traits = runFont.fontDescriptor.symbolicTraits
-                            let isBold = traits.contains(.bold)
-                            let isItalic = traits.contains(.italic)
                             if !hasExplicitFontTable {
-                                let targetSize = hasExplicitFontSize ? runFont.pointSize : fontSize
+                                let traits = runFont.fontDescriptor.symbolicTraits
+                                let isBold = traits.contains(.bold)
+                                let isItalic = traits.contains(.italic)
+                                let targetSize = runFont.pointSize
                                 let sizedBase = abs(targetSize - baseFont.pointSize) > 0.01
                                     ? CrossPasteFontResolver.nsFont(familyName: fontFamily, size: targetSize, weight: .regular)
                                     : baseFont
@@ -599,9 +761,6 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                                     italic: isItalic
                                 )
                                 mutable.addAttribute(.font, value: styled, range: range)
-                            } else if !hasExplicitFontSize, abs(runFont.pointSize - fontSize) > 0.01 {
-                                let resized = NSFont(descriptor: runFont.fontDescriptor, size: fontSize) ?? runFont
-                                mutable.addAttribute(.font, value: resized, range: range)
                             }
                         }
                         if let defaultTextColorArgb {
