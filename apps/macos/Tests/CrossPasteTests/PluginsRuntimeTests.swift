@@ -390,6 +390,12 @@ private final class PluginsProbeHost: AppHostProtocol, @unchecked Sendable {
     func subscribeNetworkInterfaces(listener: NetworkInterfacesListener) throws -> NetworkInterfacesSubscriptionHandle {
         throw NSError(domain: "PluginsProbeHost", code: 0)
     }
+    func currentSyncProgress() throws -> SyncProgressSnapshot {
+        SyncProgressSnapshot(revision: 1, items: [])
+    }
+    func subscribeSyncProgress(listener: SyncProgressListener) throws -> SyncProgressSubscriptionHandle {
+        throw NSError(domain: "PluginsProbeHost", code: 0)
+    }
     func notifyNetworkChanged() throws {}
     func notifySystemWake() throws {}
     func subscribeShortcuts(listener: ShortcutsListener) throws -> ShortcutsSubscriptionHandle {

@@ -99,6 +99,13 @@ impl PastePullService {
         let _ = self.open_graph.set(Arc::downgrade(open_graph));
     }
 
+    pub fn attach_progress_manager(
+        &self,
+        manager: &Arc<crate::sync::progress::PasteSyncProgressManager>,
+    ) {
+        self.file_pull.attach_progress_manager(manager);
+    }
+
     fn live_max_non_file_paste_bytes(&self) -> i64 {
         self.config_manager
             .get()

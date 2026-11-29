@@ -272,6 +272,8 @@ public struct CrossPasteTheme: Equatable, Sendable {
     public var sectionTitleColor: Color { Color(argb: palette.ui.sectionTitleColor) }
     public var generalBackground: Color { Color(argb: palette.ui.generalBackground) }
     public var lightBorderColor: Color { Color(argb: palette.ui.lightBorderColor) }
+    public var pasteBackground: Color { Color(argb: palette.ui.pasteBackground) }
+    public var pasteShimmerColor: Color { Color(argb: palette.ui.pasteShimmerColor) }
     public var selectedMenuBackground: Color { Color(argb: palette.ui.selectedMenuBackground) }
 
     // MARK: - Semantic & Icon Palettes (`ThemeExt.kt`)

@@ -28,6 +28,7 @@ pub mod rich_text;
 pub mod settings;
 pub mod shortcuts;
 pub mod storage;
+pub mod sync_progress;
 pub mod theme;
 pub mod updates;
 
@@ -104,6 +105,10 @@ pub use shortcuts::{
 pub use storage::{
     CleanTimeOptionViewModel, ExportRequest, ExportResult, ImportResult,
     StorageStatisticsViewModel, TransferProgressListener, clean_time_options, format_storage_bytes,
+};
+pub use sync_progress::{
+    PasteSyncProgressItem, SyncProgressListener, SyncProgressService, SyncProgressSnapshot,
+    SyncProgressSubscriptionHandle,
 };
 pub use theme::{
     AppUiColors, ArgbColor, BrandGradient, IconColorPair, IconColorSet, PasteTypeColorSet,

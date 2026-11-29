@@ -21,6 +21,7 @@ use crate::net::HostAndPort;
 use crate::net::client_api::push::PushClientApi;
 use crate::net::client_api::{ClientApiError, ClientApiResult};
 use crate::sync::files_index::{CHUNK_SIZE, FilesIndex, validate_file_transfer_metadata};
+use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_COMPLETE_ROUNDS: usize = 2;
 const MAX_IN_FLIGHT_CHUNKS: usize = 4;
@@ -121,6 +122,7 @@ pub struct FilePushService {
     client: PushClientApi,
     paths: Arc<UserDataPathProvider>,
     chunk_slots: Arc<Semaphore>,
+    progress: Option<Arc<PasteSyncProgressManager>>,
 }
 
 impl FilePushService {
@@ -129,7 +131,13 @@ impl FilePushService {
             client,
             paths,
             chunk_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_CHUNKS)),
+            progress: None,
         }
+    }
+
+    pub fn with_progress_manager(mut self, progress: Arc<PasteSyncProgressManager>) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     pub async fn push_files(
@@ -174,6 +182,7 @@ impl FilePushService {
         };
         validate_prepare(&session)?;
 
+        let paste_id = paste.id;
         let paths = self.paths.clone();
         let chunk_size = session.chunk_size as usize;
         let source_icon = paste.source.as_deref().and_then(|source| {
@@ -192,10 +201,14 @@ impl FilePushService {
                 "Peer chunk count does not match source files",
             ));
         }
+        let progress = self
+            .progress
+            .as_ref()
+            .map(|manager| manager.start(paste_id, session.chunk_count as usize));
         let index = Arc::new(index);
         let mut pending: Vec<_> = (0..session.chunk_count).collect();
         for _ in 0..MAX_COMPLETE_ROUNDS {
-            self.upload_chunks(&index, &session, pending, peer, address)
+            self.upload_chunks(&index, &session, pending, peer, address, progress.as_ref())
                 .await?;
             pending = self
                 .client
@@ -204,6 +217,7 @@ impl FilePushService {
                 .missing_chunks;
             validate_missing_chunks(&pending, session.chunk_count)?;
             if pending.is_empty() {
+                drop(progress);
                 if let Some((source, icon)) = source_icon {
                     // The CLI exits when this future returns. Await the bounded sidecar
                     // request while keeping its outcome separate from the completed file.
@@ -243,6 +257,7 @@ impl FilePushService {
         chunks: Vec<i32>,
         peer: &str,
         address: &HostAndPort,
+        progress: Option<&ProgressGuard>,
     ) -> ClientApiResult<()> {
         stream::iter(chunks)
             .map(|index| async move {
@@ -268,6 +283,11 @@ impl FilePushService {
                     .push_chunk(session, index, bytes, peer, address)
                     .await;
                 drop(permit);
+                if result.is_ok()
+                    && let Some(progress) = progress
+                {
+                    progress.mark_step(index as usize);
+                }
                 result
             })
             .buffer_unordered(MAX_IN_FLIGHT_CHUNKS)
@@ -929,5 +949,41 @@ mod tests {
         assert_eq!(error.error_code(), Some(Code::PUSH_PREPARE_FAIL.code()));
         // Only the initial prepare_push request ran; notify_file_pull was never sent.
         assert_eq!(sync_paste_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn push_files_reports_progress_and_clears_when_finished() {
+        let (_dir, paths, paste) = source();
+        let progress = Arc::new(PasteSyncProgressManager::new());
+        let mut rx = progress.subscribe();
+        let service =
+            service(paths, Duration::from_secs(3)).with_progress_manager(progress.clone());
+        let calls = Arc::new(Calls::default());
+        let server = serve(routes(calls, session(), vec![Vec::new()], Duration::ZERO)).await;
+
+        let observer = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while rx.changed().await.is_ok() {
+                seen.push(rx.borrow().as_ref().clone());
+            }
+            seen
+        });
+
+        let outcome = service
+            .push_files(paste, "receiver", &HostAndPort::new(LOOPBACK, server.port))
+            .await
+            .unwrap();
+        assert_eq!(outcome, FileSendOutcome::Pushed);
+        assert!(progress.snapshot().is_empty());
+
+        drop(service);
+        drop(progress);
+        let seen = observer.await.unwrap();
+        assert!(
+            seen.iter()
+                .any(|entries| entries.iter().any(|entry| entry.paste_id == 12)),
+            "expected at least one in-flight progress update for paste 12, saw {seen:?}"
+        );
+        assert!(seen.last().is_some_and(Vec::is_empty));
     }
 }

@@ -27,6 +27,7 @@ use crate::sync::file_receive_destination::FileReceiveDestination;
 use crate::sync::files_index::{
     CHUNK_SIZE, FilesIndex, discard_file_receive, validate_file_transfer_metadata,
 };
+use crate::sync::progress::{PasteSyncProgressManager, ProgressGuard};
 
 const MAX_ACTIVE: usize = 16;
 const SESSION_TTL: Duration = Duration::from_secs(90);
@@ -42,6 +43,7 @@ pub struct PushSessionManager {
     slots: Arc<Semaphore>,
     sessions: Mutex<HashMap<i64, Arc<PushSession>>>,
     interrupted: Mutex<Vec<(i64, Vec<PathBuf>)>>,
+    progress_manager: Option<Arc<PasteSyncProgressManager>>,
 }
 
 struct PushSession {
@@ -54,6 +56,7 @@ struct PushSession {
     transfer: RwLock<()>,
     chunk_writes: Vec<Mutex<()>>,
     progress: Mutex<Progress>,
+    progress_guard: Option<ProgressGuard>,
     _slot: OwnedSemaphorePermit,
 }
 
@@ -88,7 +91,13 @@ impl PushSessionManager {
             slots: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sessions: Mutex::default(),
             interrupted: Mutex::default(),
+            progress_manager: None,
         }
+    }
+
+    pub fn with_progress_manager(mut self, progress: Arc<PasteSyncProgressManager>) -> Self {
+        self.progress_manager = Some(progress);
+        self
     }
 
     pub fn with_pasteboard(
@@ -171,6 +180,10 @@ impl PushSessionManager {
             session_token: token.clone(),
             need_icon: self.missing_source_icon(&paste).is_some(),
         };
+        let progress_guard = self
+            .progress_manager
+            .as_ref()
+            .map(|manager| manager.start(paste.id, chunk_count));
         lock(&self.sessions).insert(
             paste.id,
             Arc::new(PushSession {
@@ -187,6 +200,7 @@ impl PushSessionManager {
                     last_activity: Instant::now(),
                     state: SessionState::Active,
                 }),
+                progress_guard,
                 _slot: slot,
             }),
         );
@@ -245,6 +259,9 @@ impl PushSessionManager {
                 progress = lock(&session.progress);
                 progress.received[index] = true;
                 progress.remaining -= 1;
+                if let Some(guard) = &session.progress_guard {
+                    guard.mark_step(index);
+                }
             }
             progress.last_activity = Instant::now();
             progress.remaining == 0
@@ -377,6 +394,9 @@ impl PushSessionManager {
         }
         lock(&session.progress).state = SessionState::Complete;
         lock(&self.sessions).remove(&id);
+        if let Some(guard) = &session.progress_guard {
+            guard.clear();
+        }
         if let Some(pasteboard) = &self.pasteboard {
             pasteboard.enqueue_remote_paste(session.paste.clone());
         }
@@ -434,6 +454,9 @@ impl PushSessionManager {
             progress.state = SessionState::Discarding;
             drop(progress);
             lock(&self.sessions).remove(&session.paste.id);
+            if let Some(guard) = &session.progress_guard {
+                guard.clear();
+            }
             let id = session.paste.id;
             let directories = session.directories.clone();
             drop(transfer);
@@ -906,6 +929,83 @@ BEGIN SELECT RAISE(ABORT, 'injected push cleanup failure'); END;",
                 },
                 true,
             )]
+        );
+    }
+
+    #[test]
+    fn progress_manager_tracks_push_session_lifecycle_and_clears_on_complete() {
+        let desktop = Device::new("desktop");
+        desktop.know_as("phone", 1, Vec::new(), sync_state::DISCONNECTED, None);
+        let storage = tempfile::tempdir().unwrap();
+        let paths = Arc::new(UserDataPathProvider::new(storage.path().into()));
+        let dao = Arc::new(SqlPasteDao::new(
+            desktop.app_info.clone(),
+            desktop.database.clone(),
+            paths.clone(),
+        ));
+        let progress = Arc::new(PasteSyncProgressManager::new());
+        let manager = PushSessionManager::new(
+            dao,
+            paths,
+            desktop.secure_store.secure_key_pair().clone(),
+            &AppConfig::default(),
+        )
+        .with_progress_manager(progress.clone());
+
+        // Construct a 2-chunk remote file so we can observe intermediate 0.5 progress before
+        // the final chunk triggers finalize() and clears the progress entry.
+        let mut paste = remote_file(77, "progress.bin");
+        let total_size = (CHUNK_SIZE + 2) as i64;
+        paste.size = total_size;
+        paste.paste_appear_item = Some(PasteItem::Files(create::files(
+            Vec::new(),
+            None,
+            vec!["progress.bin".into()],
+            [(
+                "progress.bin".into(),
+                FileInfoTree::File {
+                    size: total_size,
+                    hash: "two-chunk-hash".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        )));
+
+        let prepared = manager.prepare(paste).unwrap();
+        assert_eq!(prepared.chunk_count, 2);
+        let snap = progress.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].paste_id, prepared.paste_id);
+        assert_eq!(snap[0].progress, 0.0);
+
+        manager
+            .upload_chunk(
+                prepared.paste_id,
+                "phone",
+                &prepared.session_token,
+                0,
+                &vec![0xAA; CHUNK_SIZE],
+            )
+            .unwrap();
+        let snap = progress.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].progress, 0.5);
+
+        manager
+            .upload_chunk(
+                prepared.paste_id,
+                "phone",
+                &prepared.session_token,
+                1,
+                b"ok",
+            )
+            .unwrap();
+        assert!(progress.snapshot().is_empty());
+        assert_eq!(
+            manager.complete(prepared.paste_id, "phone", &prepared.session_token),
+            Ok((Vec::new(), None))
         );
     }
 }

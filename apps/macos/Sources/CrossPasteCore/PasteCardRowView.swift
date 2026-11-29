@@ -114,6 +114,151 @@ private final class SnapshotImageBox {
     }
 }
 
+/// Pure layout/color helpers for Kotlin `PasteProgressbar.kt` + `PreSidePreviewView.kt`.
+public enum PasteProgressBarMetrics {
+    /// Exact Kotlin `Color(0xFFC3FF93)` filled progress bar tint.
+    public static let filledColorArgb: UInt32 = 0xFFC3_FF93
+    public static let filledColor: Color = Color(argb: filledColorArgb)
+    /// Bottom skeleton body corner radius (`AppUISize.mediumRoundedCornerShape` = `16 pt`).
+    public static let skeletonBodyCornerRadius: CGFloat = CrossPasteUISize.medium
+    /// Bottom skeleton body outer inset (`AppUISize.medium` = `16 pt`).
+    public static let skeletonBodyPadding: CGFloat = CrossPasteUISize.medium
+
+    /// Clamps raw progress values into `0.0...1.0`, mapping non-finite values to `0.0`.
+    public static func clampedFraction(_ raw: Float) -> Float {
+        guard raw.isFinite else { return 0.0 }
+        return min(max(raw, 0.0), 1.0)
+    }
+}
+
+/// 1:1 native SwiftUI port of Kotlin `PasteProgressbar.kt`: horizontal split fill inside the
+/// top header bar (`#FFC3FF93` filled leading region + `theme.background` remaining region).
+public struct PasteProgressBarView: View {
+    public let progress: Float
+    public let forDragSnapshot: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(progress: Float, forDragSnapshot: Bool = false) {
+        self.progress = progress
+        self.forDragSnapshot = forDragSnapshot
+    }
+
+    public var body: some View {
+        let fraction = CGFloat(PasteProgressBarMetrics.clampedFraction(progress))
+        GeometryReader { geo in
+            let filledWidth = max(0, min(geo.size.width, geo.size.width * fraction))
+            HStack(spacing: 0) {
+                if filledWidth > 0 {
+                    Rectangle()
+                        .fill(PasteProgressBarMetrics.filledColor)
+                        .frame(width: filledWidth, height: geo.size.height)
+                }
+                if filledWidth < geo.size.width {
+                    Rectangle()
+                        .fill(theme.background)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .animation(
+                (forDragSnapshot || reduceMotion) ? nil : .linear(duration: 0.12),
+                value: fraction
+            )
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Sync progress")
+        .accessibilityValue("\(Int((PasteProgressBarMetrics.clampedFraction(progress) * 100).rounded()))%")
+    }
+}
+
+/// Subtle animated shimmer sweep matching `com.valentinilk.shimmer.shimmer()` on `PreSidePreviewView`.
+/// Automatically disables animation when Reduce Motion is enabled or rendering a static drag snapshot.
+private struct CardShimmerModifier: ViewModifier {
+    let isActive: Bool
+    @State private var phase: CGFloat = -1.0
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if isActive {
+                    GeometryReader { geo in
+                        let bandWidth = max(geo.size.width * 0.7, 64)
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.white.opacity(0.28), location: 0.5),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .frame(width: bandWidth, height: geo.size.height * 1.4)
+                        .offset(x: phase * (geo.size.width + bandWidth) - bandWidth * 0.5)
+                        .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                    }
+                    .allowsHitTesting(false)
+                    .onAppear {
+                        phase = -1.0
+                        withAnimation(.linear(duration: 1.15).repeatForever(autoreverses: false)) {
+                            phase = 1.25
+                        }
+                    }
+                }
+            }
+            .clipped()
+    }
+}
+
+/// 1:1 native SwiftUI port of Kotlin `PreSidePreviewView.kt`: full-card `LOADING` skeleton with
+/// a `60 pt` (scaled `metrics.cardTitleHeight`) top header bar showing either `PasteProgressBarView`
+/// (when live sync progress is active) or a shimmer header block, plus a `16 pt`-inset rounded
+/// skeleton body block below.
+public struct PreSidePreviewView: View {
+    public let metrics: SearchWindowMetrics
+    public let progress: Float?
+    public let forDragSnapshot: Bool
+
+    @Environment(\.crossPasteTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(
+        metrics: SearchWindowMetrics,
+        progress: Float? = nil,
+        forDragSnapshot: Bool = false
+    ) {
+        self.metrics = metrics
+        self.progress = progress
+        self.forDragSnapshot = forDragSnapshot
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Rectangle()
+                    .fill(theme.pasteShimmerColor)
+
+                if let progress {
+                    PasteProgressBarView(progress: progress, forDragSnapshot: forDragSnapshot)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: metrics.cardTitleHeight)
+
+            RoundedRectangle(
+                cornerRadius: PasteProgressBarMetrics.skeletonBodyCornerRadius,
+                style: .continuous
+            )
+            .fill(theme.pasteShimmerColor)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(PasteProgressBarMetrics.skeletonBodyPadding)
+        }
+        .frame(width: metrics.cardSize, height: metrics.cardSize)
+        .background(theme.pasteBackground)
+        .modifier(CardShimmerModifier(isActive: !forDragSnapshot && !reduceMotion))
+    }
+}
+
 /// 1:1 native SwiftUI port of Kotlin `SidePasteItemView` + `SidePasteLayoutView` +
 /// `SidePasteTitleView` + `SidePreviewView` + `Top9IndexView` + `DesktopPasteMenuService`.
 public struct PasteCardRowView: View {
@@ -123,6 +268,7 @@ public struct PasteCardRowView: View {
     public let isSelected: Bool
     public let showTop9: Bool
     public let relativeTime: String
+    public let syncProgress: Float?
     public let tags: [PasteTagViewModel]
     public let pasteTagsState: PasteTagsLoadState
     public let connectedDevices: [ConnectedDeviceViewModel]
@@ -151,6 +297,7 @@ public struct PasteCardRowView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.crossPasteTheme) private var theme
     @State private var isHovered: Bool = false
     @State private var extractedHeaderArgb: Int32?
     @State private var editedTitleText: String = ""
@@ -169,6 +316,7 @@ public struct PasteCardRowView: View {
         isSelected: Bool,
         showTop9: Bool,
         relativeTime: String,
+        syncProgress: Float? = nil,
         tags: [PasteTagViewModel],
         pasteTagsState: PasteTagsLoadState = .loaded([]),
         connectedDevices: [ConnectedDeviceViewModel] = [],
@@ -203,6 +351,7 @@ public struct PasteCardRowView: View {
         self.isSelected = isSelected
         self.showTop9 = showTop9
         self.relativeTime = relativeTime
+        self.syncProgress = syncProgress
         self.tags = tags
         self.pasteTagsState = pasteTagsState
         self.connectedDevices = connectedDevices
@@ -248,12 +397,14 @@ public struct PasteCardRowView: View {
                     isEditingTitle: isEditingTitle,
                     onSelect: onSelect,
                     onSelectWithShift: onSelectWithShift,
-                    onDoubleTap: onDoubleTap,
+                    onDoubleTap: card.isLoading ? {} : onDoubleTap,
                     makeDraggingItems: { location in
+                        guard !card.isLoading else { return [] }
                         let cardFrame = NSRect(x: 0, y: 0, width: metrics.cardSize, height: metrics.cardSize)
                         let snapshot = renderDragSnapshotImage(
                             colorScheme: colorScheme,
                             displayScale: displayScale,
+                            fontFamily: theme.fontFamily,
                             extractedHeaderArgb: extractedHeaderArgb,
                             richAttributedPreview: richAttributedPreview,
                             videoThumbnail: videoThumbnail,
@@ -272,21 +423,32 @@ public struct PasteCardRowView: View {
                 )
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
 
-                VStack(spacing: 0) {
-                    titleHeader(
-                        isDark: colorScheme == .dark,
-                        displayScale: displayScale,
-                        headerArgbOverride: extractedHeaderArgb,
-                        forDragSnapshot: false
-                    )
-                    contentArea(
-                        richPreview: richAttributedPreview,
-                        videoThumb: videoThumbnail,
-                        loadedThumbnail: nil,
-                        animatedImage: isAnimatedImage,
-                        forDragSnapshot: false
-                    )
-                    .allowsHitTesting(false)
+                Group {
+                    if card.isLoading {
+                        PreSidePreviewView(
+                            metrics: metrics,
+                            progress: syncProgress,
+                            forDragSnapshot: false
+                        )
+                        .allowsHitTesting(false)
+                    } else {
+                        VStack(spacing: 0) {
+                            titleHeader(
+                                isDark: colorScheme == .dark,
+                                displayScale: displayScale,
+                                headerArgbOverride: extractedHeaderArgb,
+                                forDragSnapshot: false
+                            )
+                            contentArea(
+                                richPreview: richAttributedPreview,
+                                videoThumb: videoThumbnail,
+                                loadedThumbnail: nil,
+                                animatedImage: isAnimatedImage,
+                                forDragSnapshot: false
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
                 .clipShape(shape)
@@ -620,6 +782,7 @@ public struct PasteCardRowView: View {
     private func dragSnapshotView(
         colorScheme targetColorScheme: ColorScheme,
         displayScale targetDisplayScale: CGFloat,
+        fontFamily targetFontFamily: String?,
         extractedHeaderArgb headerArgbOverride: Int32?,
         richAttributedPreview richPreview: AttributedString?,
         videoThumbnail videoThumb: NSImage?,
@@ -632,20 +795,30 @@ public struct PasteCardRowView: View {
                 shape
                     .fill(Color(nsColor: .controlBackgroundColor))
 
-                VStack(spacing: 0) {
-                    titleHeader(
-                        isDark: targetColorScheme == .dark,
-                        displayScale: targetDisplayScale,
-                        headerArgbOverride: headerArgbOverride,
-                        forDragSnapshot: true
-                    )
-                    contentArea(
-                        richPreview: richPreview,
-                        videoThumb: videoThumb,
-                        loadedThumbnail: loadedThumbnail,
-                        animatedImage: animatedImage,
-                        forDragSnapshot: true
-                    )
+                Group {
+                    if card.isLoading {
+                        PreSidePreviewView(
+                            metrics: metrics,
+                            progress: syncProgress,
+                            forDragSnapshot: true
+                        )
+                    } else {
+                        VStack(spacing: 0) {
+                            titleHeader(
+                                isDark: targetColorScheme == .dark,
+                                displayScale: targetDisplayScale,
+                                headerArgbOverride: headerArgbOverride,
+                                forDragSnapshot: true
+                            )
+                            contentArea(
+                                richPreview: richPreview,
+                                videoThumb: videoThumb,
+                                loadedThumbnail: loadedThumbnail,
+                                animatedImage: animatedImage,
+                                forDragSnapshot: true
+                            )
+                        }
+                    }
                 }
                 .frame(width: metrics.cardSize, height: metrics.cardSize)
                 .clipShape(shape)
@@ -664,6 +837,7 @@ public struct PasteCardRowView: View {
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
         .clipShape(shape)
+        .environment(\.crossPasteTheme, CrossPasteTheme.resolve(isDark: targetColorScheme == .dark, fontFamily: targetFontFamily))
         .environment(\.colorScheme, targetColorScheme)
         .environment(\.displayScale, targetDisplayScale)
     }
@@ -690,6 +864,7 @@ public struct PasteCardRowView: View {
     public func renderDragSnapshotImage(
         colorScheme targetColorScheme: ColorScheme,
         displayScale targetDisplayScale: CGFloat = 2.0,
+        fontFamily targetFontFamily: String? = nil,
         extractedHeaderArgb headerArgbOverride: Int32? = nil,
         richAttributedPreview richPreview: AttributedString? = nil,
         videoThumbnail videoThumb: NSImage? = nil,
@@ -709,6 +884,7 @@ public struct PasteCardRowView: View {
                 content: dragSnapshotView(
                     colorScheme: targetColorScheme,
                     displayScale: effectiveScale,
+                    fontFamily: targetFontFamily,
                     extractedHeaderArgb: headerArgbOverride,
                     richAttributedPreview: richPreview,
                     videoThumbnail: videoThumb,
@@ -887,7 +1063,7 @@ public struct PasteCardRowView: View {
             )
     }
 
-    // MARK: - Content Area (7 types + Loading)
+    // MARK: - Content Area (7 types)
 
     @ViewBuilder
     private func contentArea(
@@ -897,40 +1073,26 @@ public struct PasteCardRowView: View {
         animatedImage: Bool,
         forDragSnapshot: Bool
     ) -> some View {
-        if card.isLoading {
-            VStack(spacing: 8) {
-                if forDragSnapshot {
-                    Image(systemName: "hourglass")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-            }
-            .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
-        } else {
-            switch card.kind {
-            case .color:
-                colorContent
-            case .image:
-                imageContent(
-                    animatedImage: animatedImage,
-                    loadedThumbnail: loadedThumbnail,
-                    forDragSnapshot: forDragSnapshot
-                )
-            case .url:
-                urlContent(
-                    loadedThumbnail: loadedThumbnail,
-                    forDragSnapshot: forDragSnapshot
-                )
-            case .file:
-                fileContent(videoThumb: videoThumb)
-            case .html, .rtf:
-                richTextContent(richPreview: richPreview)
-            case .text, .unknown:
-                textContent
-            }
+        switch card.kind {
+        case .color:
+            colorContent
+        case .image:
+            imageContent(
+                animatedImage: animatedImage,
+                loadedThumbnail: loadedThumbnail,
+                forDragSnapshot: forDragSnapshot
+            )
+        case .url:
+            urlContent(
+                loadedThumbnail: loadedThumbnail,
+                forDragSnapshot: forDragSnapshot
+            )
+        case .file:
+            fileContent(videoThumb: videoThumb)
+        case .html, .rtf:
+            richTextContent(richPreview: richPreview)
+        case .text, .unknown:
+            textContent
         }
     }
 

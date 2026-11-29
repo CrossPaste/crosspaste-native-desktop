@@ -1031,6 +1031,69 @@ impl NetworkInterfacesSubscriptionHandle {
     }
 }
 
+// MARK: - Sync Progress FFI
+
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct PasteSyncProgressItem {
+    pub paste_id: i64,
+    pub progress: f32,
+}
+
+impl From<ui::PasteSyncProgressItem> for PasteSyncProgressItem {
+    fn from(item: ui::PasteSyncProgressItem) -> Self {
+        Self {
+            paste_id: item.paste_id,
+            progress: item.progress,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct SyncProgressSnapshot {
+    pub revision: u64,
+    pub items: Vec<PasteSyncProgressItem>,
+}
+
+impl From<ui::SyncProgressSnapshot> for SyncProgressSnapshot {
+    fn from(snapshot: ui::SyncProgressSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision,
+            items: snapshot.items.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait SyncProgressListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: SyncProgressSnapshot);
+}
+
+struct SyncProgressListenerBridge {
+    foreign: Arc<dyn SyncProgressListener>,
+}
+
+impl ui::SyncProgressListener for SyncProgressListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::SyncProgressSnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct SyncProgressSubscriptionHandle {
+    inner: ui::SyncProgressSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl SyncProgressSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
 // MARK: - Notifications FFI
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -1607,6 +1670,19 @@ impl AppHost {
         Ok(Arc::new(NetworkInterfacesSubscriptionHandle {
             inner: handle,
         }))
+    }
+
+    pub fn current_sync_progress(&self) -> Result<SyncProgressSnapshot, CrossPasteError> {
+        Ok(self.inner.current_sync_progress()?.into())
+    }
+
+    pub fn subscribe_sync_progress(
+        &self,
+        listener: Arc<dyn SyncProgressListener>,
+    ) -> Result<Arc<SyncProgressSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(SyncProgressListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_sync_progress(bridge)?;
+        Ok(Arc::new(SyncProgressSubscriptionHandle { inner: handle }))
     }
 
     pub fn notify_network_changed(&self) -> Result<(), CrossPasteError> {

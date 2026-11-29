@@ -491,6 +491,14 @@ private final class FakeAppHost: AppHostProtocol, @unchecked Sendable {
         throw CrossPasteError.HostStopped
     }
 
+    func currentSyncProgress() throws -> SyncProgressSnapshot {
+        SyncProgressSnapshot(revision: 1, items: [])
+    }
+
+    func subscribeSyncProgress(listener: SyncProgressListener) throws -> SyncProgressSubscriptionHandle {
+        throw CrossPasteError.HostStopped
+    }
+
     func notifyNetworkChanged() throws {}
 
     func notifySystemWake() throws {}
