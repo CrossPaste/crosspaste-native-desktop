@@ -397,15 +397,21 @@ public final class FileCardMetadataCache: @unchecked Sendable {
         cache.countLimit = countLimit
     }
 
-    public func cachedMetadata(forPath path: String) -> FileCardMetadata? {
-        cache.object(forKey: path as NSString)?.metadata
+    public static func cacheKey(cardId: Int64, path: String) -> String {
+        "\(cardId)#\(path)"
+    }
+
+    public func cachedMetadata(forCardId cardId: Int64, path: String) -> FileCardMetadata? {
+        cache.object(forKey: Self.cacheKey(cardId: cardId, path: path) as NSString)?.metadata
     }
 
     public func loadMetadata(
-        forPath path: String,
+        forCardId cardId: Int64,
+        path: String,
         completion: @escaping @MainActor (FileCardMetadata?) -> Void
     ) {
-        if let cached = cachedMetadata(forPath: path) {
+        let key = Self.cacheKey(cardId: cardId, path: path)
+        if let cached = cache.object(forKey: key as NSString)?.metadata {
             Task { @MainActor in
                 completion(cached)
             }
@@ -413,23 +419,23 @@ public final class FileCardMetadataCache: @unchecked Sendable {
         }
 
         lock.lock()
-        if inFlight[path] != nil {
-            inFlight[path]?.append(completion)
+        if inFlight[key] != nil {
+            inFlight[key]?.append(completion)
             lock.unlock()
             return
         }
-        inFlight[path] = [completion]
+        inFlight[key] = [completion]
         lock.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
             let metadata = Self.readMetadata(atPath: path)
             if let metadata {
-                self.cache.setObject(CachedFileCardMetadataBox(metadata), forKey: path as NSString)
+                self.cache.setObject(CachedFileCardMetadataBox(metadata), forKey: key as NSString)
             }
 
             self.lock.lock()
-            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            let callbacks = self.inFlight.removeValue(forKey: key) ?? []
             self.lock.unlock()
 
             Task { @MainActor in

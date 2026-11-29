@@ -18,13 +18,469 @@ private final class CachedRichTextDocumentBox: NSObject {
     }
 }
 
+// MARK: - Bounded RTF Preview Truncator (off-main-thread, prevents MainActor stalls on large RTF)
+
+public enum RtfPreviewTruncator {
+    public static let maxPreviewLines = 20
+    public static let maxPreviewChars = 1600
+    public static let maxHeaderBytes = 64 * 1024
+    public static let maxOutputBytes = 48 * 1024
+    public static let maxInputBytes = 2 * 1024 * 1024
+    private static let fastPathBytes = 16 * 1024
+
+    private static let headerDestinations: Set<String> = [
+        "fonttbl",
+        "colortbl",
+        "expandedcolortbl",
+        "stylesheet",
+        "listtable",
+        "listoverridetable",
+        "revtbl",
+        "rsidtbl",
+        "generator",
+        "filetbl",
+        "pgdsctbl",
+    ]
+
+    private static let skippedDestinations: Set<String> = [
+        "pict",
+        "object",
+        "shppict",
+        "nonshppict",
+        "themedata",
+        "colorschememapping",
+        "datastore",
+        "latentstyles",
+        "mmathpr",
+        "xmlnstbl",
+        "header",
+        "footer",
+        "headerl",
+        "headerr",
+        "headerf",
+        "footerl",
+        "footerr",
+        "footerf",
+        "info",
+        "listpicture",
+    ]
+
+    private static let lineBreakWords: Set<String> = [
+        "par",
+        "line",
+        "row",
+        "page",
+        "column",
+    ]
+
+    private static let visibleSymbolWords: Set<String> = [
+        "tab",
+        "emdash",
+        "endash",
+        "lquote",
+        "rquote",
+        "ldblquote",
+        "rdblquote",
+        "bullet",
+    ]
+
+    /// Returns whether an RTF payload explicitly declares a font table (`\fonttbl`).
+    public static func hasExplicitFontTable(_ rtf: String) -> Bool {
+        rtf.contains("\\fonttbl")
+    }
+
+    /// Returns whether an RTF payload contains an explicit `\fs<N>` font-size control word
+    /// (excluding unrelated words like `\fswiss`).
+    public static func hasExplicitFontSize(_ rtf: String) -> Bool {
+        let bytes = Array(rtf.utf8)
+        var i = 0
+        while i + 3 < bytes.count {
+            if bytes[i] == 0x5C { // '\'
+                if bytes[i + 1] == 0x5C {
+                    i += 2
+                    continue
+                }
+                if bytes[i + 1] == 0x66 && bytes[i + 2] == 0x73 { // "fs"
+                    let next = bytes[i + 3]
+                    if (next >= 0x30 && next <= 0x39) || next == 0x2D { // digit or '-'
+                        return true
+                    }
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    /// Produces a compact, syntactically balanced RTF document bounded to `maxLines` / `maxChars`
+    /// while preserving header font/color tables and skipping heavy binary destinations (`\pict`,
+    /// `\object`, etc.). Runs purely on UTF-8 bytes so it is safe to execute off the main thread.
+    public static func truncateForPreview(
+        _ rtf: String,
+        maxLines: Int = maxPreviewLines,
+        maxChars: Int = maxPreviewChars,
+        maxBytes: Int = maxOutputBytes
+    ) -> String? {
+        let bytes = Array(rtf.utf8)
+        guard !bytes.isEmpty, bytes.count <= maxInputBytes else {
+            return nil
+        }
+
+        var start = 0
+        while start < bytes.count && isAsciiWhitespace(bytes[start]) {
+            start += 1
+        }
+        guard start < bytes.count, bytes[start] == 0x7B else { // '{'
+            return nil
+        }
+
+        // Small RTFs without embedded binary/picture groups pass straight through.
+        if bytes.count <= fastPathBytes,
+           !rtf.contains("\\pict"),
+           !rtf.contains("\\object"),
+           !rtf.contains("\\bin")
+        {
+            return rtf
+        }
+
+        var out: [UInt8] = []
+        out.reserveCapacity(min(bytes.count, maxBytes + 256))
+
+        var i = start
+        var depth = 0
+        var visibleChars = 0
+        var lineCount = 0
+        var headerBytes = 0
+        var bodyStarted = false
+        let absoluteMaxBytes = maxHeaderBytes + maxBytes
+
+        while i < bytes.count {
+            if out.count >= absoluteMaxBytes {
+                break
+            }
+            if bodyStarted && (lineCount >= maxLines || visibleChars >= maxChars || out.count >= maxBytes) {
+                break
+            }
+
+            let b = bytes[i]
+            if b == 0x7B { // '{'
+                if depth >= 1, let dest = peekGroupDestination(in: bytes, from: i + 1) {
+                    let lower = dest.word.lowercased()
+                    if skippedDestinations.contains(lower) || (dest.isIgnorable && !headerDestinations.contains(lower)) {
+                        if let afterGroup = skipBalancedGroup(in: bytes, from: i) {
+                            i = afterGroup
+                            continue
+                        } else {
+                            return nil
+                        }
+                    }
+                    if depth == 1 && headerDestinations.contains(lower) {
+                        if let afterGroup = skipBalancedGroup(in: bytes, from: i) {
+                            let groupLen = afterGroup - i
+                            headerBytes += groupLen
+                            if headerBytes > maxHeaderBytes {
+                                return nil
+                            }
+                            out.append(contentsOf: bytes[i ..< afterGroup])
+                            i = afterGroup
+                            continue
+                        } else {
+                            return nil
+                        }
+                    }
+                }
+                depth += 1
+                out.append(b)
+                i += 1
+                continue
+            }
+
+            if b == 0x7D { // '}'
+                if depth == 0 {
+                    return nil
+                }
+                depth -= 1
+                out.append(b)
+                i += 1
+                if depth == 0 {
+                    break
+                }
+                continue
+            }
+
+            if b == 0x5C { // '\'
+                guard i + 1 < bytes.count else {
+                    break
+                }
+                let next = bytes[i + 1]
+                // Escaped literal characters: \\ \{ \}
+                if next == 0x5C || next == 0x7B || next == 0x7D {
+                    bodyStarted = true
+                    out.append(b)
+                    out.append(next)
+                    visibleChars += 1
+                    i += 2
+                    continue
+                }
+                // Hex escape \'hh
+                if next == 0x27 {
+                    bodyStarted = true
+                    let end = min(i + 4, bytes.count)
+                    out.append(contentsOf: bytes[i ..< end])
+                    visibleChars += 1
+                    i = end
+                    continue
+                }
+                // Escaped newline (RTF \par equivalent)
+                if next == 0x0A || next == 0x0D {
+                    bodyStarted = true
+                    out.append(b)
+                    out.append(next)
+                    i += 2
+                    if next == 0x0D && i < bytes.count && bytes[i] == 0x0A {
+                        out.append(bytes[i])
+                        i += 1
+                    }
+                    lineCount += 1
+                    continue
+                }
+                // Control word: \[a-zA-Z]+(-?[0-9]+)?[ ]?
+                if isAsciiLetter(next) {
+                    let wordStart = i + 1
+                    var j = wordStart
+                    while j < bytes.count && isAsciiLetter(bytes[j]) {
+                        j += 1
+                    }
+                    let word = String(decoding: bytes[wordStart ..< j], as: UTF8.self)
+                    let paramStart = j
+                    if j < bytes.count && bytes[j] == 0x2D { // '-'
+                        j += 1
+                    }
+                    while j < bytes.count && isAsciiDigit(bytes[j]) {
+                        j += 1
+                    }
+                    let paramBytes = bytes[paramStart ..< j]
+                    if j < bytes.count && bytes[j] == 0x20 { // optional delimiting space
+                        j += 1
+                    }
+
+                    let lowerWord = word.lowercased()
+                    // Skip raw binary payload (\binN) rather than emitting it into preview.
+                    if lowerWord == "bin" {
+                        let count = Int(String(decoding: paramBytes, as: UTF8.self)) ?? 0
+                        if count > 0 {
+                            let afterBin = j + count
+                            guard afterBin <= bytes.count else { return nil }
+                            i = afterBin
+                            continue
+                        }
+                    }
+
+                    out.append(contentsOf: bytes[i ..< j])
+                    i = j
+
+                    if lowerWord == "u" {
+                        bodyStarted = true
+                        visibleChars += 1
+                        if i < bytes.count, bytes[i] != 0x7B, bytes[i] != 0x7D, bytes[i] != 0x5C {
+                            out.append(bytes[i])
+                            i += 1
+                        }
+                    } else if lineBreakWords.contains(lowerWord) {
+                        bodyStarted = true
+                        lineCount += 1
+                    } else if visibleSymbolWords.contains(lowerWord) {
+                        bodyStarted = true
+                        visibleChars += 1
+                    }
+                    continue
+                }
+
+                // Other 2-byte control symbol (\~, \_, \-, etc.)
+                out.append(b)
+                out.append(next)
+                if next == 0x7E || next == 0x5F || next == 0x2D {
+                    bodyStarted = true
+                    visibleChars += 1
+                }
+                i += 2
+                continue
+            }
+
+            // Raw CR/LF are insignificant in RTF
+            if b == 0x0A || b == 0x0D {
+                out.append(b)
+                i += 1
+                continue
+            }
+
+            bodyStarted = true
+            out.append(b)
+            if (b & 0xC0) != 0x80 { // UTF-8 lead byte / ASCII
+                visibleChars += 1
+            }
+            i += 1
+        }
+
+        while depth > 0 {
+            out.append(0x7D) // '}'
+            depth -= 1
+        }
+
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// Clamps an `NSAttributedString` to at most `maxLines` lines and `maxUTF16Length` UTF-16 code
+    /// units along composed character boundaries so downstream attribute enumeration and Swift
+    /// `AttributedString` conversion stay sub-millisecond.
+    public static func clampAttributedStringForPreview(
+        _ attributed: NSAttributedString,
+        maxLines: Int = maxPreviewLines,
+        maxUTF16Length: Int = maxPreviewChars
+    ) -> NSAttributedString {
+        let nsString = attributed.string as NSString
+        let totalLength = nsString.length
+        guard totalLength > 0 else { return attributed }
+
+        var cutoff = min(totalLength, maxUTF16Length)
+        var linesSeen = 0
+        var scan = 0
+        while scan < cutoff {
+            let nl = nsString.range(of: "\n", options: [], range: NSRange(location: scan, length: cutoff - scan))
+            if nl.location == NSNotFound {
+                break
+            }
+            linesSeen += 1
+            if linesSeen >= maxLines {
+                cutoff = nl.location
+                break
+            }
+            scan = nl.location + nl.length
+        }
+
+        if cutoff >= totalLength {
+            return attributed
+        }
+        if cutoff > 0 {
+            let composed = nsString.rangeOfComposedCharacterSequence(at: cutoff - 1)
+            if composed.location + composed.length > cutoff {
+                cutoff = composed.location
+            }
+        }
+        return attributed.attributedSubstring(from: NSRange(location: 0, length: cutoff))
+    }
+
+    private struct GroupDestination {
+        let word: String
+        let isIgnorable: Bool
+    }
+
+    private static func peekGroupDestination(in bytes: [UInt8], from index: Int) -> GroupDestination? {
+        var i = index
+        while i < bytes.count && isAsciiWhitespace(bytes[i]) {
+            i += 1
+        }
+        guard i + 1 < bytes.count, bytes[i] == 0x5C else { return nil }
+        var isIgnorable = false
+        if bytes[i + 1] == 0x2A { // '\*'
+            isIgnorable = true
+            i += 2
+            while i < bytes.count && isAsciiWhitespace(bytes[i]) {
+                i += 1
+            }
+            guard i + 1 < bytes.count, bytes[i] == 0x5C else {
+                return GroupDestination(word: "", isIgnorable: true)
+            }
+        }
+        guard isAsciiLetter(bytes[i + 1]) else {
+            return isIgnorable ? GroupDestination(word: "", isIgnorable: true) : nil
+        }
+        let start = i + 1
+        var j = start
+        while j < bytes.count && isAsciiLetter(bytes[j]) {
+            j += 1
+        }
+        return GroupDestination(
+            word: String(decoding: bytes[start ..< j], as: UTF8.self),
+            isIgnorable: isIgnorable
+        )
+    }
+
+    private static func skipBalancedGroup(in bytes: [UInt8], from openBraceIndex: Int) -> Int? {
+        guard openBraceIndex < bytes.count, bytes[openBraceIndex] == 0x7B else { return nil }
+        var depth = 0
+        var i = openBraceIndex
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x5C {
+                guard i + 1 < bytes.count else { return nil }
+                let next = bytes[i + 1]
+                if isAsciiLetter(next) {
+                    let wordStart = i + 1
+                    var j = wordStart
+                    while j < bytes.count && isAsciiLetter(bytes[j]) {
+                        j += 1
+                    }
+                    let isBin = (j - wordStart == 3)
+                        && (bytes[wordStart] == 0x62 || bytes[wordStart] == 0x42)
+                        && (bytes[wordStart + 1] == 0x69 || bytes[wordStart + 1] == 0x49)
+                        && (bytes[wordStart + 2] == 0x6E || bytes[wordStart + 2] == 0x4E)
+                    let paramStart = j
+                    if j < bytes.count && bytes[j] == 0x2D {
+                        j += 1
+                    }
+                    while j < bytes.count && isAsciiDigit(bytes[j]) {
+                        j += 1
+                    }
+                    let paramBytes = bytes[paramStart ..< j]
+                    if j < bytes.count && bytes[j] == 0x20 {
+                        j += 1
+                    }
+                    if isBin, let binLen = Int(String(decoding: paramBytes, as: UTF8.self)), binLen > 0 {
+                        guard j + binLen <= bytes.count else { return nil }
+                        i = j + binLen
+                        continue
+                    }
+                    i = j
+                    continue
+                }
+                i += 2
+                continue
+            }
+            if b == 0x7B {
+                depth += 1
+            } else if b == 0x7D {
+                depth -= 1
+                if depth == 0 {
+                    return i + 1
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    private static func isAsciiLetter(_ b: UInt8) -> Bool {
+        (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+    }
+
+    private static func isAsciiDigit(_ b: UInt8) -> Bool {
+        b >= 0x30 && b <= 0x39
+    }
+
+    private static func isAsciiWhitespace(_ b: UInt8) -> Bool {
+        b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D
+    }
+}
+
 /// WebKit-free cache for HTML and RTF card previews.
 ///
 /// HTML is parsed off the main thread by Rust's `parseHtmlToRichText` (`html5ever` →
 /// `RichTextDocument`) and converted to `NSAttributedString` on `@MainActor` via
 /// `RichTextAttributedAdapter` — never calling AppKit's WebKit-backed
 /// `NSAttributedString(data:options:[.documentType: .html])`.
-/// RTF is parsed on `@MainActor` using AppKit's native RTF reader and cached by key.
+/// RTF is truncated to a bounded preview off the main thread via `RtfPreviewTruncator` before
+/// AppKit's native RTF reader runs on `@MainActor`.
 public final class RichTextPreviewCache: @unchecked Sendable {
     public static let shared = RichTextPreviewCache()
 
@@ -99,38 +555,77 @@ public final class RichTextPreviewCache: @unchecked Sendable {
             return
         }
 
-        if let rtf, let data = rtf.data(using: .utf8) {
-            // AppKit's RTF importer touches AppKit font/text machinery and must run on @MainActor.
-            Task { @MainActor [weak self] in
-                let parsed = try? NSAttributedString(
-                    data: data,
-                    options: [.documentType: NSAttributedString.DocumentType.rtf],
-                    documentAttributes: nil
-                )
-                let finalResult: NSAttributedString? = parsed.map { raw in
-                    let mutable = NSMutableAttributedString(attributedString: raw)
-                    let fullRange = NSRange(location: 0, length: mutable.length)
-                    if let defaultTextColorArgb {
-                        let defaultColor = NSColor(argb: UInt32(bitPattern: defaultTextColorArgb))
-                        mutable.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { value, range, _ in
-                            if value == nil {
-                                mutable.addAttribute(.foregroundColor, value: defaultColor, range: range)
+        if let rtf {
+            queue.async { [weak self] in
+                guard let previewRtf = RtfPreviewTruncator.truncateForPreview(rtf),
+                      let data = previewRtf.data(using: .utf8)
+                else {
+                    Task { @MainActor in
+                        completion(nil)
+                    }
+                    return
+                }
+                let hasExplicitFontTable = RtfPreviewTruncator.hasExplicitFontTable(previewRtf)
+                let hasExplicitFontSize = RtfPreviewTruncator.hasExplicitFontSize(previewRtf)
+
+                // AppKit's RTF importer runs on @MainActor on the already-bounded preview snippet.
+                Task { @MainActor [weak self] in
+                    let parsed = try? NSAttributedString(
+                        data: data,
+                        options: [.documentType: NSAttributedString.DocumentType.rtf],
+                        documentAttributes: nil
+                    )
+                    let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
+                    let finalResult: NSAttributedString? = parsed.map { raw in
+                        let clamped = RtfPreviewTruncator.clampAttributedStringForPreview(raw)
+                        let mutable = NSMutableAttributedString(attributedString: clamped)
+                        let fullRange = NSRange(location: 0, length: mutable.length)
+                        mutable.enumerateAttribute(.font, in: fullRange, options: []) { value, range, _ in
+                            guard let runFont = value as? NSFont else {
+                                mutable.addAttribute(.font, value: baseFont, range: range)
+                                return
+                            }
+                            let traits = runFont.fontDescriptor.symbolicTraits
+                            let isBold = traits.contains(.bold)
+                            let isItalic = traits.contains(.italic)
+                            if !hasExplicitFontTable {
+                                let targetSize = hasExplicitFontSize ? runFont.pointSize : fontSize
+                                let sizedBase = abs(targetSize - baseFont.pointSize) > 0.01
+                                    ? CrossPasteFontResolver.nsFont(familyName: fontFamily, size: targetSize, weight: .regular)
+                                    : baseFont
+                                let styled = RichTextAttributedAdapter.fontWithTraits(
+                                    baseFont: sizedBase,
+                                    bold: isBold,
+                                    italic: isItalic
+                                )
+                                mutable.addAttribute(.font, value: styled, range: range)
+                            } else if !hasExplicitFontSize, abs(runFont.pointSize - fontSize) > 0.01 {
+                                let resized = NSFont(descriptor: runFont.fontDescriptor, size: fontSize) ?? runFont
+                                mutable.addAttribute(.font, value: resized, range: range)
                             }
                         }
-                    }
-                    mutable.enumerateAttribute(.paragraphStyle, in: fullRange, options: []) { value, range, _ in
-                        let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
-                        if style.lineHeightMultiple == 0 {
-                            style.lineHeightMultiple = 1.25
-                            mutable.addAttribute(.paragraphStyle, value: style, range: range)
+                        if let defaultTextColorArgb {
+                            let defaultColor = NSColor(argb: UInt32(bitPattern: defaultTextColorArgb))
+                            mutable.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { value, range, _ in
+                                if value == nil {
+                                    mutable.addAttribute(.foregroundColor, value: defaultColor, range: range)
+                                }
+                            }
                         }
+                        mutable.enumerateAttribute(.paragraphStyle, in: fullRange, options: []) { value, range, _ in
+                            let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+                            if style.lineHeightMultiple == 0 {
+                                style.lineHeightMultiple = 1.25
+                                mutable.addAttribute(.paragraphStyle, value: style, range: range)
+                            }
+                        }
+                        return mutable
                     }
-                    return mutable
+                    if let finalResult {
+                        self?.attributedCache.setObject(finalResult, forKey: cacheKey as NSString)
+                    }
+                    completion(finalResult)
                 }
-                if let finalResult {
-                    self?.attributedCache.setObject(finalResult, forKey: cacheKey as NSString)
-                }
-                completion(finalResult)
             }
             return
         }

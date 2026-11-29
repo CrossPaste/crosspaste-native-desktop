@@ -400,7 +400,7 @@ public struct PasteCardRowView: View {
         guard card.kind == .file, (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath else {
             return nil
         }
-        return fileMetadata ?? FileCardMetadataCache.shared.cachedMetadata(forPath: path)
+        return fileMetadata ?? FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path)
     }
 
     private var singleVideoFilePath: String? {
@@ -565,6 +565,7 @@ public struct PasteCardRowView: View {
                 return
             }
 
+            let expectedCardId = card.id
             if card.richPreviewHtml != nil || card.richPreviewRtf != nil {
                 RichTextPreviewCache.shared.loadAttributedString(
                     cacheKey: key,
@@ -574,24 +575,22 @@ public struct PasteCardRowView: View {
                     fontFamily: fontFamily,
                     defaultTextColorArgb: defaultTextColorArgb
                 ) { nsAttr in
-                    if let nsAttr {
-                        richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
-                    }
+                    guard card.id == expectedCardId, let nsAttr else { return }
+                    richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
                 }
                 return
             }
 
             // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand up to 2 MiB
-            // so rich-text previews still render without bloating every history snapshot.
+            // and truncate to a bounded preview snippet off the main thread before AppKit RTF import.
             guard card.kind == .rtf else {
                 richAttributedPreview = nil
                 return
             }
-            let expectedCardId = card.id
             onLoadDetailForDragAsync { detail in
                 guard let fullRtf = detail?.rtf,
                       !fullRtf.isEmpty,
-                      fullRtf.utf8.count <= 2 * 1024 * 1024
+                      fullRtf.utf8.count <= RtfPreviewTruncator.maxInputBytes
                 else {
                     return
                 }
@@ -633,14 +632,15 @@ public struct PasteCardRowView: View {
                 fileMetadata = nil
                 return
             }
-            if let cached = FileCardMetadataCache.shared.cachedMetadata(forPath: path) {
+            if let cached = FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: path) {
                 fileMetadata = cached
                 return
             }
             fileMetadata = nil
+            let expectedCardId = card.id
             let expectedPath = path
-            FileCardMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
-                guard card.primaryFilePath == expectedPath else { return }
+            FileCardMetadataCache.shared.loadMetadata(forCardId: expectedCardId, path: expectedPath) { metadata in
+                guard card.id == expectedCardId && card.primaryFilePath == expectedPath else { return }
                 fileMetadata = metadata
             }
         }
@@ -894,7 +894,7 @@ public struct PasteCardRowView: View {
         let effectiveMetadata = snapshotImageMetadata
             ?? card.thumbnailPath.flatMap { ImageMetadataCache.shared.cachedMetadata(forPath: $0) }
         let effectiveFileMetadata = snapshotFileMetadata
-            ?? card.primaryFilePath.flatMap { FileCardMetadataCache.shared.cachedMetadata(forPath: $0) }
+            ?? card.primaryFilePath.flatMap { FileCardMetadataCache.shared.cachedMetadata(forCardId: card.id, path: $0) }
         let effectiveFileIconPaths = Self.fallbackFileIconPaths(for: card, preferred: snapshotFileIconPaths)
         return ZStack(alignment: .bottomLeading) {
             ZStack {
@@ -1247,6 +1247,11 @@ public struct PasteCardRowView: View {
         .background(resolvedTheme.pasteBackground)
     }
 
+    /// Extra line spacing matching Kotlin `richTextPreviewTextStyle` (`14 pt`, `1.25.em` -> `+3.5 pt`),
+    /// applied explicitly via SwiftUI `.lineSpacing(_:)` because SwiftUI `Text(AttributedString)`
+    /// ignores AppKit `NSParagraphStyle.lineHeightMultiple`.
+    public static let richTextPreviewLineSpacing: CGFloat = 3.5
+
     /// 1:1 with `RichTextSidePreviewView.kt`: composites translucent extracted HTML/RTF background
     /// over `theme.background`, picks theme-polarity-matched ink, and matches `BottomGradient` to it.
     private func richTextContent(
@@ -1264,6 +1269,7 @@ public struct PasteCardRowView: View {
             Group {
                 if let attributed = richPreview {
                     Text(attributed)
+                        .lineSpacing(Self.richTextPreviewLineSpacing)
                         .lineLimit(9)
                         .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
@@ -1272,6 +1278,7 @@ public struct PasteCardRowView: View {
                 } else {
                     Text(card.preview)
                         .font(resolvedTheme.font(size: 14, weight: .regular))
+                        .lineSpacing(Self.richTextPreviewLineSpacing)
                         .foregroundStyle(fallbackFg)
                         .lineLimit(9)
                         .truncationMode(.tail)

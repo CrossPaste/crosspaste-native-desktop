@@ -242,19 +242,57 @@ final class CardDisplayParityTests: XCTestCase {
         let fileExp = expectation(description: "Read file metadata")
         let dirExp = expectation(description: "Read directory metadata")
 
-        cache.loadMetadata(forPath: fileUrl.path) { metadata in
+        cache.loadMetadata(forCardId: 1, path: fileUrl.path) { metadata in
             XCTAssertEqual(metadata, FileCardMetadata(isDirectory: false, fileSizeBytes: 2048))
-            XCTAssertEqual(cache.cachedMetadata(forPath: fileUrl.path), metadata)
+            XCTAssertEqual(cache.cachedMetadata(forCardId: 1, path: fileUrl.path), metadata)
             fileExp.fulfill()
         }
 
-        cache.loadMetadata(forPath: tmpDir.path) { metadata in
+        cache.loadMetadata(forCardId: 2, path: tmpDir.path) { metadata in
             XCTAssertEqual(metadata, FileCardMetadata(isDirectory: true, fileSizeBytes: nil))
-            XCTAssertEqual(cache.cachedMetadata(forPath: tmpDir.path), metadata)
+            XCTAssertEqual(cache.cachedMetadata(forCardId: 2, path: tmpDir.path), metadata)
             dirExp.fulfill()
         }
 
         wait(for: [fileExp, dirExp], timeout: 5.0)
+    }
+
+    func testFileCardMetadataCacheRefreshesWhenSamePathIsRecopiedWithNewCardId() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("crosspaste-file-meta-recopy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let targetUrl = tmpDir.appendingPathComponent("clip.mp4")
+        let cache = FileCardMetadataCache(countLimit: 16)
+
+        // 1) Initial 1 KiB file copied as card 10.
+        try Data(repeating: 0x11, count: 1024).write(to: targetUrl)
+        let firstExp = expectation(description: "Initial 1 KiB file")
+        cache.loadMetadata(forCardId: 10, path: targetUrl.path) { metadata in
+            XCTAssertEqual(metadata, FileCardMetadata(isDirectory: false, fileSizeBytes: 1024))
+            firstExp.fulfill()
+        }
+        wait(for: [firstExp], timeout: 5.0)
+
+        // 2) Overwrite with 8 KiB file and re-copy as card 11.
+        try Data(repeating: 0x22, count: 8192).write(to: targetUrl)
+        let secondExp = expectation(description: "Overwritten 8 KiB file")
+        cache.loadMetadata(forCardId: 11, path: targetUrl.path) { metadata in
+            XCTAssertEqual(metadata, FileCardMetadata(isDirectory: false, fileSizeBytes: 8192))
+            secondExp.fulfill()
+        }
+        wait(for: [secondExp], timeout: 5.0)
+
+        // 3) Replace path with a directory and re-copy as card 12.
+        try FileManager.default.removeItem(at: targetUrl)
+        try FileManager.default.createDirectory(at: targetUrl, withIntermediateDirectories: true)
+        let thirdExp = expectation(description: "Replaced by directory")
+        cache.loadMetadata(forCardId: 12, path: targetUrl.path) { metadata in
+            XCTAssertEqual(metadata, FileCardMetadata(isDirectory: true, fileSizeBytes: nil))
+            thirdExp.fulfill()
+        }
+        wait(for: [thirdExp], timeout: 5.0)
     }
 
     // MARK: - BottomGradientView & RichTextPreviewCache
@@ -271,26 +309,37 @@ final class CardDisplayParityTests: XCTestCase {
         XCTAssertNotEqual(midGrayColor, expectedDefault)
     }
 
-    func testRichTextPreviewCacheAppliesDefaultTextColorAndLineHeightMultipleToRtf() {
+    func testRichTextPreviewCacheAppliesDefaultTextColorFontFamilySizeAndPreservesExplicitRtfStyles() {
         let cache = RichTextPreviewCache()
-        let exp = expectation(description: "RTF styled with default ink and 1.25x line height")
-        let rtf = #"{\rtf1\ansi Plain RTF body}"#
+        let defaultExp = expectation(description: "Unstyled RTF adopts preview font, size, default ink, and bold trait")
+        let unstyledRtf = #"{\rtf1\ansi {\b Bold} and plain RTF body}"#
         let lightInk = Int32(bitPattern: 0xFFF0_F0F0)
 
         cache.loadAttributedString(
-            cacheKey: "rtf-parity-default-ink",
+            cacheKey: "rtf-parity-default-menlo",
             html: nil,
-            rtf: rtf,
+            rtf: unstyledRtf,
             fontSize: 14,
-            fontFamily: nil,
+            fontFamily: "Menlo",
             defaultTextColorArgb: lightInk
         ) { attributed in
             guard let attributed else {
                 XCTFail("Expected non-nil attributed string")
-                exp.fulfill()
+                defaultExp.fulfill()
                 return
             }
-            XCTAssertTrue(attributed.string.contains("Plain RTF body"))
+            XCTAssertTrue(attributed.string.contains("Bold and plain RTF body"))
+            let boldFont = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(boldFont?.familyName, "Menlo")
+            XCTAssertEqual(boldFont?.pointSize ?? 0, 14, accuracy: 0.1)
+            XCTAssertTrue(boldFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? false)
+
+            let plainIdx = (attributed.string as NSString).range(of: "plain").location
+            let plainFont = attributed.attribute(.font, at: plainIdx, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(plainFont?.familyName, "Menlo")
+            XCTAssertEqual(plainFont?.pointSize ?? 0, 14, accuracy: 0.1)
+            XCTAssertFalse(plainFont?.fontDescriptor.symbolicTraits.contains(.bold) ?? true)
+
             let fg = attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
             let srgb = fg?.usingColorSpace(.sRGB)
             XCTAssertNotNil(srgb)
@@ -301,10 +350,123 @@ final class CardDisplayParityTests: XCTestCase {
             }
             let para = attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
             XCTAssertEqual(para?.lineHeightMultiple ?? 0, 1.25, accuracy: 0.01)
-            exp.fulfill()
+            defaultExp.fulfill()
         }
 
+        let explicitExp = expectation(description: "Explicit RTF font table and font size are preserved")
+        let explicitRtf = #"{\rtf1\ansi{\fonttbl\f0\fmodern Courier;}\f0\fs36 Explicit Courier}"#
+        cache.loadAttributedString(
+            cacheKey: "rtf-parity-explicit-courier",
+            html: nil,
+            rtf: explicitRtf,
+            fontSize: 14,
+            fontFamily: "Menlo",
+            defaultTextColorArgb: lightInk
+        ) { attributed in
+            guard let attributed else {
+                XCTFail("Expected non-nil attributed string")
+                explicitExp.fulfill()
+                return
+            }
+            let font = attributed.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            XCTAssertEqual(font?.familyName, "Courier")
+            XCTAssertEqual(font?.pointSize ?? 0, 18, accuracy: 0.1)
+            explicitExp.fulfill()
+        }
+
+        wait(for: [defaultExp, explicitExp], timeout: 5.0)
+    }
+
+    func testLargeTwoMiBRtfIsTruncatedOffMainThreadAndConvertsWithinPreviewBudget() throws {
+        // Construct a ~2 MiB multi-paragraph styled RTF matching real large clipboard payloads.
+        var rtf = #"{\rtf1\ansi{\fonttbl\f0\fswiss Helvetica;}{\colortbl;\red37\green99\blue235;}"#
+        rtf.reserveCapacity(2_080_000)
+        for i in 0 ..< 24_000 {
+            rtf.append(#"\cf1 {\b Paragraph \#(i)}: styled body text with extra words for preview testing.\par "#)
+        }
+        rtf.append("}")
+        XCTAssertGreaterThan(rtf.utf8.count, 1_900_000)
+        XCTAssertLessThanOrEqual(rtf.utf8.count, RtfPreviewTruncator.maxInputBytes)
+
+        // Payloads exceeding maxInputBytes cleanly return nil (plain-text fallback).
+        let oversized = rtf + String(repeating: " ", count: 100_000)
+        XCTAssertNil(RtfPreviewTruncator.truncateForPreview(oversized))
+
+        let truncated = try XCTUnwrap(RtfPreviewTruncator.truncateForPreview(rtf))
+        XCTAssertLessThan(truncated.utf8.count, RtfPreviewTruncator.maxOutputBytes)
+        XCTAssertTrue(truncated.contains("Paragraph 0"))
+        XCTAssertFalse(truncated.contains("Paragraph 23999"))
+
+        // Embedded picture blobs are stripped before AppKit RTF import.
+        let rtfWithPict = #"{\rtf1\ansi{\pict\pngblip "# + String(repeating: "AABBCCDD", count: 5000) + #"}Hello after pict}"#
+        let strippedPict = try XCTUnwrap(RtfPreviewTruncator.truncateForPreview(rtfWithPict))
+        XCTAssertFalse(strippedPict.contains(#"\pict"#))
+        XCTAssertTrue(strippedPict.contains("Hello after pict"))
+
+        let cache = RichTextPreviewCache()
+        let exp = expectation(description: "Load bounded preview from 2 MiB RTF")
+        let startTime = CFAbsoluteTimeGetCurrent()
+        cache.loadAttributedString(
+            cacheKey: "rtf-large-2mb-preview",
+            html: nil,
+            rtf: rtf,
+            fontSize: 14,
+            fontFamily: nil,
+            defaultTextColorArgb: Int32(bitPattern: 0xFF11_1111)
+        ) { nsAttr in
+            guard let nsAttr else {
+                XCTFail("Expected bounded preview attributed string for 2 MiB RTF")
+                exp.fulfill()
+                return
+            }
+            XCTAssertLessThanOrEqual((nsAttr.string as NSString).length, RtfPreviewTruncator.maxPreviewChars)
+            XCTAssertTrue(nsAttr.string.contains("Paragraph 0"))
+            XCTAssertFalse(nsAttr.string.contains("Paragraph 23999"))
+            let convertStart = CFAbsoluteTimeGetCurrent()
+            let swiftAttr = try? AttributedString(nsAttr, including: \.appKit)
+            let convertMs = (CFAbsoluteTimeGetCurrent() - convertStart) * 1000.0
+            XCTAssertNotNil(swiftAttr)
+            XCTAssertLessThan(convertMs, 50.0, "Preview AttributedString conversion took \(convertMs) ms")
+            let totalMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
+            XCTAssertLessThan(totalMs, 500.0, "Total 2 MiB RTF preview load took \(totalMs) ms")
+            exp.fulfill()
+        }
         wait(for: [exp], timeout: 5.0)
+    }
+
+    @MainActor
+    func testRichTextSwiftUILineSpacingActuallyIncreasesRenderedHeight() throws {
+        let baseFont = NSFont.systemFont(ofSize: 14, weight: .regular)
+        let nsAttr = NSAttributedString(
+            string: "Line One\nLine Two",
+            attributes: [
+                .font: baseFont,
+                .foregroundColor: NSColor.black,
+            ]
+        )
+        let swiftAttr = try AttributedString(nsAttr, including: \.appKit)
+
+        let tightRenderer = ImageRenderer(
+            content: Text(swiftAttr)
+                .lineSpacing(0)
+                .fixedSize()
+        )
+        tightRenderer.scale = 1.0
+        let tightCG = try XCTUnwrap(tightRenderer.cgImage)
+
+        let spacedRenderer = ImageRenderer(
+            content: Text(swiftAttr)
+                .lineSpacing(PasteCardRowView.richTextPreviewLineSpacing)
+                .fixedSize()
+        )
+        spacedRenderer.scale = 1.0
+        let spacedCG = try XCTUnwrap(spacedRenderer.cgImage)
+
+        XCTAssertGreaterThanOrEqual(
+            spacedCG.height - tightCG.height,
+            3,
+            "Expected .lineSpacing(\(PasteCardRowView.richTextPreviewLineSpacing)) to increase 2-line height (tight=\(tightCG.height), spaced=\(spacedCG.height))"
+        )
     }
 
     // MARK: - Pixel / Snapshot Smoke Tests for All 6 Card Types
