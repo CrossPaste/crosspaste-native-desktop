@@ -209,10 +209,8 @@ impl PasteCardViewModel {
         };
 
         let rich_preview_html = match appear {
-            Some(PasteItem::Html(h))
-                if !h.html.is_empty() && h.html.len() <= MAX_RICH_PREVIEW_BYTES =>
-            {
-                Some(h.html.clone())
+            Some(PasteItem::Html(h)) => {
+                crate::rich_text::truncate_html_for_preview(&h.html, MAX_RICH_PREVIEW_BYTES)
             }
             _ => None,
         };
@@ -231,9 +229,17 @@ impl PasteCardViewModel {
             _ => None,
         };
 
+        // Kotlin `PasteFiles.getDirectChildrenCount()`: count top-level entries (`fileInfoTreeMap.size`)
+        // rather than recursive `files.count` so a single folder containing nested files is treated
+        // as 1 item (no multi-file badge or stacked icon).
         let file_count = match appear {
             Some(PasteItem::Files(files) | PasteItem::Images(files)) => {
-                u32::try_from(files.count).ok()
+                let direct_count = if !files.file_info_tree_map.is_empty() {
+                    files.file_info_tree_map.len()
+                } else {
+                    files.relative_path_list.len()
+                };
+                u32::try_from(direct_count).ok()
             }
             _ => None,
         };
@@ -655,5 +661,115 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(huge.effective_limit(), i64::from(MAX_HISTORY_LIMIT));
+    }
+
+    #[test]
+    fn file_count_uses_direct_children_not_recursive_descendant_count() {
+        use crosspaste_core::paste::{FileInfoTree, PasteCollection, create};
+        use indexmap::IndexMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+
+        let mut nested = IndexMap::new();
+        for i in 0..12 {
+            nested.insert(
+                format!("file_{i}.txt"),
+                FileInfoTree::File {
+                    size: 100,
+                    hash: format!("h{i}"),
+                },
+            );
+        }
+        let mut root_map = IndexMap::new();
+        root_map.insert(
+            "MyFolder".to_owned(),
+            FileInfoTree::Dir {
+                tree: nested,
+                size: 1200,
+                hash: "dirhash".to_owned(),
+            },
+        );
+        let folder_item = create::files(
+            vec!["application/x-java-file-list".into()],
+            Some(dir.path().to_string_lossy().into_owned()),
+            vec!["MyFolder".into()],
+            root_map,
+            None,
+        );
+        // Recursive count is 12, direct top-level children count is 1.
+        assert_eq!(folder_item.count, 12);
+
+        let paste = PasteData {
+            id: 42,
+            app_instance_id: "local".into(),
+            paste_appear_item: Some(PasteItem::Files(folder_item)),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::FILE.code,
+            size: 1200,
+            hash: "dirhash".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Finder".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        assert_eq!(card.file_count, Some(1));
+        assert_eq!(card.primary_file_name.as_deref(), Some("MyFolder"));
+    }
+
+    #[test]
+    fn large_html_paste_keeps_truncated_rich_preview() {
+        use crosspaste_core::paste::{PasteCollection, create};
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = UserDataPathProvider::new(dir.path().to_path_buf());
+
+        let mut large_html = String::from("<html><body style=\"background-color:#1E1E1E;\">");
+        for i in 0..250 {
+            large_html.push_str(&format!(
+                "<p><b>Item {i}</b>: <span style=\"color:#60A5FA;\">value_{i}</span> with extra copy content</p>"
+            ));
+        }
+        large_html.push_str("</body></html>");
+        assert!(large_html.len() > MAX_RICH_PREVIEW_BYTES);
+
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            properties::BACKGROUND.to_owned(),
+            serde_json::json!(0xFF1E_1E1E_u32 as i32),
+        );
+        let html_item = create::html(vec!["text/html".into()], large_html, Some(extra));
+        let paste = PasteData {
+            id: 99,
+            app_instance_id: "local".into(),
+            paste_appear_item: Some(PasteItem::Html(html_item)),
+            paste_collection: PasteCollection {
+                paste_items: Vec::new(),
+            },
+            paste_type: PasteType::HTML.code,
+            size: 30_000,
+            hash: "htmlhash".into(),
+            create_time: 1_700_000_000_000,
+            paste_state: paste_state::LOADED,
+            remote: false,
+            source: Some("Safari".into()),
+            favorite: false,
+            paste_search_content: None,
+        };
+
+        let card = PasteCardViewModel::from_paste_data(&paste, &paths);
+        let preview_html = card
+            .rich_preview_html
+            .expect("large HTML should retain a bounded rich preview");
+        assert!(preview_html.len() <= MAX_RICH_PREVIEW_BYTES);
+        assert!(preview_html.contains("Item 0"));
+        assert!(preview_html.contains("<b>"));
+        assert_eq!(card.rich_background_argb, Some(0xFF1E_1E1E_u32 as i32));
     }
 }
