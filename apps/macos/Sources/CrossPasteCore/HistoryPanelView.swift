@@ -1479,6 +1479,7 @@ public struct HistoryPanelView: View {
                                             connectedDevices: store.connectedDevices,
                                             pluginMenuItems: pluginsStore.contributedMenuItems(for: card.kind),
                                             isEditingTitle: store.editingCardTitlePasteId == card.id,
+                                            isSearchWindowVisible: store.isSubscribed,
                                             localeStore: localeStore,
                                             onSelect: {
                                                 store.select(pasteId: card.id, isShiftPressed: false)

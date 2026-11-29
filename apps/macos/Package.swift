@@ -48,6 +48,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("Network"),
+                .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Vision"),
             ]
