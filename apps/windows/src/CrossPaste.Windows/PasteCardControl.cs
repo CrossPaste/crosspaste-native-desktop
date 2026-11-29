@@ -642,23 +642,25 @@ internal sealed partial class PasteCardControl : UserControl
             }
             else
             {
+                var tagItemStyle = Application.Current.Resources["CrossPasteTagToggleMenuFlyoutItemStyle"] as Style;
                 foreach (var tag in _allTags)
                 {
                     var capturedTagId = tag.Id;
                     var dotIcon = new PathIcon
                     {
-                        Width = 16,
-                        Height = 16,
+                        Width = 14,
+                        Height = 14,
                         Data = new EllipseGeometry
                         {
-                            Center = new Point(8, 8),
-                            RadiusX = 5.5,
-                            RadiusY = 5.5,
+                            Center = new Point(7, 7),
+                            RadiusX = 4.5,
+                            RadiusY = 4.5,
                         },
                         Foreground = ThemeBrushHelper.BrushFromArgb(unchecked((uint)tag.Color)),
                     };
                     var toggleItem = new ToggleMenuFlyoutItem
                     {
+                        Style = tagItemStyle,
                         Text = tag.Name,
                         IsChecked = linkedTags.Contains(capturedTagId),
                         Icon = dotIcon,

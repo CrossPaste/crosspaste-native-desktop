@@ -1366,7 +1366,7 @@ public sealed partial class MainWindow : Window
         var textBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         var selectedRingBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
         var hoverRingBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.45);
-        var plainButtonStyle = Application.Current.Resources["CrossPastePlainButtonStyle"] as Style;
+        var plainToggleButtonStyle = Application.Current.Resources["CrossPastePlainToggleButtonStyle"] as Style;
 
         var presenterStyle = new Style(typeof(FlyoutPresenter));
         presenterStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(4)));
@@ -1459,12 +1459,13 @@ public sealed partial class MainWindow : Window
                 },
             };
 
-            var swatchBtn = new Button
+            var swatchBtn = new ToggleButton
             {
-                Style = plainButtonStyle,
+                Style = plainToggleButtonStyle,
                 Width = 22,
                 Height = 22,
                 CornerRadius = new CornerRadius(11),
+                IsChecked = isSelectedColor,
                 Content = ring,
             };
             AutomationProperties.SetName(swatchBtn, ColorFormatting.ToHexString(unchecked((int)swatchArgb)));
@@ -1477,6 +1478,7 @@ public sealed partial class MainWindow : Window
 
             swatchBtn.Click += (_, _) =>
             {
+                swatchBtn.IsChecked = true;
                 flyout.Hide();
                 _ = _historyStore.UpdateTagColorAsync(capturedId, swatchArgb);
             };
@@ -1494,6 +1496,7 @@ public sealed partial class MainWindow : Window
         {
             Orientation = Orientation.Vertical,
             Spacing = 0,
+            XYFocusKeyboardNavigation = XYFocusKeyboardNavigationMode.Enabled,
             RequestedTheme = _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light,
             FlowDirection = _localeStore.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
         };
