@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
@@ -266,11 +268,20 @@ public sealed class SmartImageDisplayStrategy
 
 // MARK: - Image & Video Display Helpers (1:1 with Kotlin FileUtils & ImageSidePreviewView)
 
+public readonly record struct DecodedTransformSizes(
+    uint TransformScaledWidth,
+    uint TransformScaledHeight,
+    int OutputOrientedWidth,
+    int OutputOrientedHeight,
+    bool NeedsScaling);
+
 public static class ImageCardDisplayHelper
 {
     public const double TransparentCheckerSquareSize = 5.0;
     public const uint TransparentCheckerLightArgb = 0xFFFF_FFFFu;
     public const uint TransparentCheckerGrayArgb = 0xFFE2_E2E2u;
+    public const int MinAnimationFrameDelayMs = 20;
+    public const int DefaultAnimationFrameDelayMs = 100;
 
     /// <summary>
     /// Exact Kotlin <c>FileUtils.videoExtensions</c> (excluding TypeScript <c>.ts</c>).
@@ -290,6 +301,125 @@ public static class ImageCardDisplayHelper
         }
         var ext = Path.GetExtension(path);
         return !string.IsNullOrEmpty(ext) && KotlinVideoExtensions.Contains(ext);
+    }
+
+    public static bool IsSvgFile(string? path) =>
+        !string.IsNullOrWhiteSpace(path)
+        && string.Equals(Path.GetExtension(path), ".svg", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Clamps an animated image frame delay in milliseconds, matching Kotlin/macOS's 20 ms floor
+    /// and 100 ms default when metadata reports 0 or missing delay.
+    /// </summary>
+    public static int ClampAnimationFrameDelayMs(int rawDelayMs) =>
+        rawDelayMs <= 0 ? DefaultAnimationFrameDelayMs : Math.Max(MinAnimationFrameDelayMs, rawDelayMs);
+
+    /// <summary>
+    /// Computes pre-rotation <c>BitmapTransform.ScaledWidth/ScaledHeight</c> and post-rotation
+    /// oriented output dimensions for WinRT <c>BitmapDecoder</c> when decoding with
+    /// <c>ExifOrientationMode.RespectExifOrientation</c>.
+    /// WinRT applies <c>BitmapTransform</c> scaling BEFORE EXIF orientation rotation, so scaling
+    /// must be calculated from raw <paramref name="rawWidth"/>/<paramref name="rawHeight"/> while
+    /// the returned pixel buffer has swapped dimensions for 90°/270° EXIF orientations (5–8).
+    /// </summary>
+    public static DecodedTransformSizes ComputeExifTransformSizes(
+        int rawWidth,
+        int rawHeight,
+        int orientedWidth,
+        int orientedHeight,
+        int maxPixelSize)
+    {
+        var safeRawW = Math.Max(1, rawWidth);
+        var safeRawH = Math.Max(1, rawHeight);
+        var safeOrientedW = Math.Max(1, orientedWidth);
+        var safeOrientedH = Math.Max(1, orientedHeight);
+        var swapped = safeRawW != safeOrientedW || safeRawH != safeOrientedH;
+
+        var maxDim = Math.Max(safeRawW, safeRawH);
+        if (maxPixelSize > 0 && maxDim > maxPixelSize)
+        {
+            var scale = maxPixelSize / (double)maxDim;
+            var scaledRawW = Math.Max(1, (int)Math.Round(safeRawW * scale));
+            var scaledRawH = Math.Max(1, (int)Math.Round(safeRawH * scale));
+            var outW = swapped ? scaledRawH : scaledRawW;
+            var outH = swapped ? scaledRawW : scaledRawH;
+            return new DecodedTransformSizes(
+                TransformScaledWidth: (uint)scaledRawW,
+                TransformScaledHeight: (uint)scaledRawH,
+                OutputOrientedWidth: outW,
+                OutputOrientedHeight: outH,
+                NeedsScaling: true);
+        }
+
+        return new DecodedTransformSizes(
+            TransformScaledWidth: (uint)safeRawW,
+            TransformScaledHeight: (uint)safeRawH,
+            OutputOrientedWidth: safeOrientedW,
+            OutputOrientedHeight: safeOrientedH,
+            NeedsScaling: false);
+    }
+
+    /// <summary>
+    /// Composites a BGRA8 premultiplied sub-frame onto a full-canvas BGRA8 premultiplied buffer
+    /// (used by multi-frame animated WebP decoding when frames specify sub-rectangles).
+    /// </summary>
+    public static void CompositePremultipliedBgraFrame(
+        byte[] canvas,
+        int canvasWidth,
+        int canvasHeight,
+        byte[] framePixels,
+        int frameWidth,
+        int frameHeight,
+        int offsetX,
+        int offsetY,
+        bool alphaBlend)
+    {
+        for (var y = 0; y < frameHeight; y++)
+        {
+            var dstY = offsetY + y;
+            if ((uint)dstY >= (uint)canvasHeight)
+            {
+                continue;
+            }
+            var srcRow = y * frameWidth * 4;
+            var dstRow = dstY * canvasWidth * 4;
+            for (var x = 0; x < frameWidth; x++)
+            {
+                var dstX = offsetX + x;
+                if ((uint)dstX >= (uint)canvasWidth)
+                {
+                    continue;
+                }
+                var si = srcRow + x * 4;
+                var di = dstRow + dstX * 4;
+                if (!alphaBlend)
+                {
+                    canvas[di] = framePixels[si];
+                    canvas[di + 1] = framePixels[si + 1];
+                    canvas[di + 2] = framePixels[si + 2];
+                    canvas[di + 3] = framePixels[si + 3];
+                }
+                else
+                {
+                    var sa = framePixels[si + 3];
+                    if (sa == 255)
+                    {
+                        canvas[di] = framePixels[si];
+                        canvas[di + 1] = framePixels[si + 1];
+                        canvas[di + 2] = framePixels[si + 2];
+                        canvas[di + 3] = 255;
+                    }
+                    else if (sa > 0)
+                    {
+                        var inv = 255 - sa;
+                        canvas[di] = (byte)Math.Min(255, framePixels[si] + (canvas[di] * inv + 127) / 255);
+                        canvas[di + 1] = (byte)Math.Min(255, framePixels[si + 1] + (canvas[di + 1] * inv + 127) / 255);
+                        canvas[di + 2] = (byte)Math.Min(255, framePixels[si + 2] + (canvas[di + 2] * inv + 127) / 255);
+                        canvas[di + 3] = (byte)Math.Min(255, sa + (canvas[di + 3] * inv + 127) / 255);
+                    }
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -772,6 +902,25 @@ public static class RichTextPreviewHelper
     public const int PreviewMaxLines = 20;
     public const int PreviewMaxChars = 1600;
     public const int MaxRtfInputBytes = 2 * 1024 * 1024;
+
+    /// <summary>
+    /// Computes a stable 64-bit hex digest of rich preview markup so equal-length edits (e.g.
+    /// <c>&lt;b&gt;Hello&lt;/b&gt;</c> -&gt; <c>&lt;i&gt;Hello&lt;/i&gt;</c>) invalidate both
+    /// <c>BodyContentSignature</c> and <c>RichTextPreviewCache</c>.
+    /// </summary>
+    public static string ComputeContentDigest(string? html, string? rtf)
+    {
+        if (string.IsNullOrEmpty(html) && string.IsNullOrEmpty(rtf))
+        {
+            return "0";
+        }
+        var payload = $"{html ?? string.Empty}\0{rtf ?? string.Empty}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(payload));
+        return Convert.ToHexString(hash.AsSpan(0, 8));
+    }
+
+    public static string ComputePreviewCacheKey(long cardId, long sizeBytes, string? html, string? rtf) =>
+        $"{cardId}-{sizeBytes}-{ComputeContentDigest(html, rtf)}";
 
     public static RichTextDocument TruncateForPreview(
         RichTextDocument? document,

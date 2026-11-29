@@ -22,18 +22,36 @@ internal sealed record DecodedBitmapEntry(
     int PixelWidth,
     int PixelHeight);
 
+internal sealed record AnimatedImageFrame(
+    WriteableBitmap Bitmap,
+    TimeSpan Delay);
+
+internal sealed record DecodedAnimatedSequence(
+    IReadOnlyList<AnimatedImageFrame> Frames,
+    int PixelWidth,
+    int PixelHeight);
+
+internal sealed record SvgLoadResult(
+    SvgImageSource? Source,
+    long FileSizeBytes);
+
 /// <summary>
-/// Off-UI-thread media metadata, decoded bitmap, rich-text preview, and Windows Shell icon /
-/// video-thumbnail caches for <see cref="PasteCardControl"/>.
+/// Off-UI-thread media metadata, decoded bitmap, animated WebP frame sequence, SVG, rich-text
+/// preview, and Windows Shell icon / video-thumbnail caches for <see cref="PasteCardControl"/>.
 /// </summary>
 internal static class CardMediaServices
 {
     private const int MaxMetadataEntries = 512;
     private const int MaxDecodedBitmapEntries = 192;
+    private const int MaxAnimatedSequenceEntries = 32;
     private const int MaxRichTextEntries = 128;
     private const int MaxShellIconEntries = 256;
     private const int MaxVideoThumbEntries = 128;
     private const long MaxAnimatedImageBytes = 32 * 1024 * 1024;
+    private const long MaxSvgBytes = 16 * 1024 * 1024;
+    private const int MaxDecodedAnimatedFrames = 120;
+    private const long MaxDecodedAnimatedPixelBytes = 32 * 1024 * 1024;
+    private const int MaxAnimatedFrameDimensionPx = 512;
 
     private readonly record struct CardPathKey(long CardId, string Path);
     private readonly record struct SmartImageKey(long CardId, string Path, int MaxPixelSize);
@@ -45,6 +63,9 @@ internal static class CardMediaServices
 
     private static readonly ConcurrentDictionary<SmartImageKey, DecodedBitmapEntry?> SmartImages = new();
     private static readonly ConcurrentDictionary<SmartImageKey, Task<DecodedBitmapEntry?>> InFlightSmartImages = new();
+
+    private static readonly ConcurrentDictionary<SmartImageKey, DecodedAnimatedSequence?> AnimatedSequences = new();
+    private static readonly ConcurrentDictionary<SmartImageKey, Task<DecodedAnimatedSequence?>> InFlightAnimatedSequences = new();
 
     private static readonly ConcurrentDictionary<string, RichTextDocument?> RichTextPreviews = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, Task<RichTextDocument?>> InFlightRichText = new(StringComparer.Ordinal);
@@ -257,6 +278,13 @@ internal static class CardMediaServices
                     CreateOptions = BitmapCreateOptions.None,
                 };
                 await bitmap.SetSourceAsync(ras);
+                // Only use native BitmapImage animation when WinUI actually animates the format
+                // (true for animated GIF; false for animated WebP, which uses frame-by-frame playback).
+                if (!bitmap.IsAnimatedBitmap)
+                {
+                    tcs.TrySetResult(null);
+                    return;
+                }
                 tcs.TrySetResult(bitmap);
             }
             catch
@@ -268,6 +296,438 @@ internal static class CardMediaServices
             tcs.TrySetResult(null);
         }
         return await tcs.Task;
+    }
+
+    /// <summary>
+    /// Decodes a multi-frame image (e.g. animated WebP where WinUI <see cref="BitmapImage.IsAnimatedBitmap"/>
+    /// is <c>false</c>) into a bounded sequence of <see cref="AnimatedImageFrame"/>s off the UI thread.
+    /// </summary>
+    public static Task<DecodedAnimatedSequence?> LoadAnimatedFramesAsync(
+        long cardId,
+        string path,
+        int maxPixelSize,
+        DispatcherQueue dispatcherQueue)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return Task.FromResult<DecodedAnimatedSequence?>(null);
+        }
+        var clampedMax = Math.Clamp(maxPixelSize, 64, MaxAnimatedFrameDimensionPx);
+        var key = new SmartImageKey(cardId, path, clampedMax);
+        if (AnimatedSequences.TryGetValue(key, out var cached))
+        {
+            return Task.FromResult(cached);
+        }
+        return InFlightAnimatedSequences.GetOrAdd(key, _ => DecodeAnimatedFramesInternalAsync(key, dispatcherQueue));
+    }
+
+    private static async Task<DecodedAnimatedSequence?> DecodeAnimatedFramesInternalAsync(
+        SmartImageKey key,
+        DispatcherQueue dispatcherQueue)
+    {
+        try
+        {
+            var decoded = await Task.Run(() => DecodeAnimatedFramesOffThreadAsync(key.Path, key.MaxPixelSize))
+                .ConfigureAwait(false);
+            if (decoded is null || decoded.Value.Frames.Count < 2)
+            {
+                CacheAnimatedSequence(key, null);
+                return null;
+            }
+
+            var (rawFrames, width, height) = decoded.Value;
+            var uiFrames = await CreateAnimatedFramesOnUiThreadAsync(dispatcherQueue, rawFrames, width, height);
+            if (uiFrames is null || uiFrames.Count < 2)
+            {
+                CacheAnimatedSequence(key, null);
+                return null;
+            }
+
+            var seq = new DecodedAnimatedSequence(uiFrames, width, height);
+            CacheAnimatedSequence(key, seq);
+            return seq;
+        }
+        catch
+        {
+            CacheAnimatedSequence(key, null);
+            return null;
+        }
+        finally
+        {
+            InFlightAnimatedSequences.TryRemove(key, out _);
+        }
+    }
+
+    private static void CacheAnimatedSequence(SmartImageKey key, DecodedAnimatedSequence? seq)
+    {
+        if (AnimatedSequences.Count >= MaxAnimatedSequenceEntries)
+        {
+            AnimatedSequences.Clear();
+        }
+        AnimatedSequences[key] = seq;
+    }
+
+    private static async Task<(List<(byte[] Pixels, TimeSpan Delay)> Frames, int Width, int Height)?> DecodeAnimatedFramesOffThreadAsync(
+        string path,
+        int maxPixelSize)
+    {
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+        var fileInfo = new FileInfo(path);
+        if (fileInfo.Length <= 0 || fileInfo.Length > MaxAnimatedImageBytes)
+        {
+            return null;
+        }
+
+        await using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete,
+            bufferSize: 8192,
+            useAsync: true);
+        using var ras = stream.AsRandomAccessStream();
+        var decoder = await BitmapDecoder.CreateAsync(ras);
+        var frameCount = (int)Math.Min(decoder.FrameCount, (uint)MaxDecodedAnimatedFrames);
+        if (frameCount < 2)
+        {
+            return null;
+        }
+
+        var canvasRawW = (int)decoder.PixelWidth;
+        var canvasRawH = (int)decoder.PixelHeight;
+        var canvasOrientedW = (int)decoder.OrientedPixelWidth;
+        var canvasOrientedH = (int)decoder.OrientedPixelHeight;
+        if (canvasRawW <= 0 || canvasRawH <= 0 || canvasOrientedW <= 0 || canvasOrientedH <= 0)
+        {
+            return null;
+        }
+
+        var canvasSizes = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            canvasRawW,
+            canvasRawH,
+            canvasOrientedW,
+            canvasOrientedH,
+            maxPixelSize);
+        var outW = canvasSizes.OutputOrientedWidth;
+        var outH = canvasSizes.OutputOrientedHeight;
+        var bytesPerFrame = (long)outW * outH * 4;
+        if (bytesPerFrame <= 0)
+        {
+            return null;
+        }
+
+        var maxFramesByMem = (int)Math.Max(2, MaxDecodedAnimatedPixelBytes / bytesPerFrame);
+        var effectiveFrameCount = Math.Min(frameCount, maxFramesByMem);
+        var scaleX = outW / (double)canvasOrientedW;
+        var scaleY = outH / (double)canvasOrientedH;
+
+        var canvas = new byte[outW * outH * 4];
+        var result = new List<(byte[] Pixels, TimeSpan Delay)>(effectiveFrameCount);
+
+        for (uint idx = 0; idx < (uint)effectiveFrameCount; idx++)
+        {
+            var frame = await decoder.GetFrameAsync(idx);
+            var delayMs = await ReadFrameDelayMsAsync(frame);
+            var (offsetX, offsetY, disposeToBackground, alphaBlend) = await ReadWebpFramePlacementAsync(frame);
+
+            var frameRawW = (int)frame.PixelWidth;
+            var frameRawH = (int)frame.PixelHeight;
+            var frameOrientedW = (int)frame.OrientedPixelWidth;
+            var frameOrientedH = (int)frame.OrientedPixelHeight;
+            if (frameRawW <= 0 || frameRawH <= 0 || frameOrientedW <= 0 || frameOrientedH <= 0)
+            {
+                continue;
+            }
+
+            var isFullCanvasFrame = offsetX == 0 && offsetY == 0
+                && frameOrientedW == canvasOrientedW && frameOrientedH == canvasOrientedH;
+
+            byte[] snapshot;
+            if (isFullCanvasFrame)
+            {
+                var transform = new BitmapTransform();
+                if (canvasSizes.NeedsScaling)
+                {
+                    transform.ScaledWidth = canvasSizes.TransformScaledWidth;
+                    transform.ScaledHeight = canvasSizes.TransformScaledHeight;
+                    transform.InterpolationMode = BitmapInterpolationMode.Fant;
+                }
+                var data = await frame.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+                var frameBytes = data.DetachPixelData();
+                if (frameBytes.Length < outW * outH * 4)
+                {
+                    continue;
+                }
+                if (alphaBlend && idx > 0)
+                {
+                    ImageCardDisplayHelper.CompositePremultipliedBgraFrame(
+                        canvas, outW, outH, frameBytes, outW, outH, 0, 0, alphaBlend: true);
+                }
+                else
+                {
+                    Buffer.BlockCopy(frameBytes, 0, canvas, 0, canvas.Length);
+                }
+                snapshot = (byte[])canvas.Clone();
+                if (disposeToBackground)
+                {
+                    Array.Clear(canvas, 0, canvas.Length);
+                }
+            }
+            else
+            {
+                var scaledSubW = Math.Max(1, (int)Math.Round(frameOrientedW * scaleX));
+                var scaledSubH = Math.Max(1, (int)Math.Round(frameOrientedH * scaleY));
+                var subMax = Math.Max(scaledSubW, scaledSubH);
+                var subSizes = ImageCardDisplayHelper.ComputeExifTransformSizes(
+                    frameRawW, frameRawH, frameOrientedW, frameOrientedH, subMax);
+                var transform = new BitmapTransform();
+                if (subSizes.NeedsScaling)
+                {
+                    transform.ScaledWidth = subSizes.TransformScaledWidth;
+                    transform.ScaledHeight = subSizes.TransformScaledHeight;
+                    transform.InterpolationMode = BitmapInterpolationMode.Fant;
+                }
+                var data = await frame.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+                var subBytes = data.DetachPixelData();
+                var scaledOffX = (int)Math.Round(offsetX * scaleX);
+                var scaledOffY = (int)Math.Round(offsetY * scaleY);
+                ImageCardDisplayHelper.CompositePremultipliedBgraFrame(
+                    canvas,
+                    outW,
+                    outH,
+                    subBytes,
+                    subSizes.OutputOrientedWidth,
+                    subSizes.OutputOrientedHeight,
+                    scaledOffX,
+                    scaledOffY,
+                    alphaBlend);
+                snapshot = (byte[])canvas.Clone();
+                if (disposeToBackground)
+                {
+                    ClearCanvasRect(canvas, outW, outH, scaledOffX, scaledOffY,
+                        subSizes.OutputOrientedWidth, subSizes.OutputOrientedHeight);
+                }
+            }
+
+            result.Add((snapshot, TimeSpan.FromMilliseconds(delayMs)));
+        }
+
+        return (result, outW, outH);
+    }
+
+    private static void ClearCanvasRect(
+        byte[] canvas,
+        int canvasWidth,
+        int canvasHeight,
+        int offsetX,
+        int offsetY,
+        int width,
+        int height)
+    {
+        for (var y = 0; y < height; y++)
+        {
+            var dstY = offsetY + y;
+            if ((uint)dstY >= (uint)canvasHeight)
+            {
+                continue;
+            }
+            var startX = Math.Max(0, offsetX);
+            var endX = Math.Min(canvasWidth, offsetX + width);
+            if (endX <= startX)
+            {
+                continue;
+            }
+            Array.Clear(canvas, (dstY * canvasWidth + startX) * 4, (endX - startX) * 4);
+        }
+    }
+
+    private static async Task<int> ReadFrameDelayMsAsync(BitmapFrame frame)
+    {
+        foreach (var query in new[] { "/anmf/FrameDuration", "/FrameDuration" })
+        {
+            try
+            {
+                var webpProps = await frame.BitmapProperties.GetPropertiesAsync([query]);
+                if (webpProps.TryGetValue(query, out var durProp) && durProp.Value is not null)
+                {
+                    var ms = Convert.ToInt32(durProp.Value);
+                    return ImageCardDisplayHelper.ClampAnimationFrameDelayMs(ms);
+                }
+            }
+            catch
+            {
+                // Try next metadata path.
+            }
+        }
+
+        try
+        {
+            var gifProps = await frame.BitmapProperties.GetPropertiesAsync(["/grctlext/Delay"]);
+            if (gifProps.TryGetValue("/grctlext/Delay", out var delayProp) && delayProp.Value is not null)
+            {
+                var centiseconds = Convert.ToInt32(delayProp.Value);
+                return ImageCardDisplayHelper.ClampAnimationFrameDelayMs(centiseconds * 10);
+            }
+        }
+        catch
+        {
+            // Fall through to default delay.
+        }
+
+        return ImageCardDisplayHelper.DefaultAnimationFrameDelayMs;
+    }
+
+    private static async Task<(int OffsetX, int OffsetY, bool DisposeToBackground, bool AlphaBlend)> ReadWebpFramePlacementAsync(
+        BitmapFrame frame)
+    {
+        try
+        {
+            var props = await frame.BitmapProperties.GetPropertiesAsync(
+            [
+                "/anmf/FrameOffsetX",
+                "/anmf/FrameOffsetY",
+                "/anmf/DisposalMethod",
+                "/anmf/AlphaBlending",
+            ]);
+            var offX = props.TryGetValue("/anmf/FrameOffsetX", out var xProp) && xProp.Value is not null
+                ? Convert.ToInt32(xProp.Value)
+                : 0;
+            var offY = props.TryGetValue("/anmf/FrameOffsetY", out var yProp) && yProp.Value is not null
+                ? Convert.ToInt32(yProp.Value)
+                : 0;
+            var dispose = props.TryGetValue("/anmf/DisposalMethod", out var dProp) && dProp.Value is not null
+                && Convert.ToInt32(dProp.Value) != 0;
+            // Default to false (replace): Windows WIC's WebP decoder outputs pre-composited
+            // full-canvas frames and only exposes /anmf/FrameDuration.
+            var blend = props.TryGetValue("/anmf/AlphaBlending", out var bProp) && bProp.Value is not null
+                && Convert.ToInt32(bProp.Value) != 0;
+            return (offX, offY, dispose, blend);
+        }
+        catch
+        {
+            return (0, 0, false, false);
+        }
+    }
+
+    private static Task<List<AnimatedImageFrame>?> CreateAnimatedFramesOnUiThreadAsync(
+        DispatcherQueue dispatcherQueue,
+        List<(byte[] Pixels, TimeSpan Delay)> rawFrames,
+        int width,
+        int height)
+    {
+        var tcs = new TaskCompletionSource<List<AnimatedImageFrame>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dispatcherQueue.TryEnqueue(() =>
+        {
+            try
+            {
+                var list = new List<AnimatedImageFrame>(rawFrames.Count);
+                foreach (var (pixels, delay) in rawFrames)
+                {
+                    var wb = new WriteableBitmap(width, height);
+                    using (var s = wb.PixelBuffer.AsStream())
+                    {
+                        s.Write(pixels, 0, pixels.Length);
+                    }
+                    wb.Invalidate();
+                    list.Add(new AnimatedImageFrame(wb, delay));
+                }
+                tcs.TrySetResult(list);
+            }
+            catch
+            {
+                tcs.TrySetResult(null);
+            }
+        }))
+        {
+            tcs.TrySetResult(null);
+        }
+        return tcs.Task;
+    }
+
+    /// <summary>
+    /// Loads a vector <c>.svg</c> image via WinUI 3 <see cref="SvgImageSource"/> off an in-memory
+    /// buffer (matching macOS SVG preview support).
+    /// </summary>
+    public static async Task<SvgLoadResult> LoadSvgImageSourceAsync(
+        string path,
+        double targetWidthPx,
+        double targetHeightPx,
+        DispatcherQueue dispatcherQueue)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return new SvgLoadResult(null, 0);
+        }
+
+        byte[]? bytes;
+        long fileSize = 0;
+        try
+        {
+            var read = await Task.Run(() =>
+            {
+                if (!File.Exists(path))
+                {
+                    return ((byte[]?)null, 0L);
+                }
+                var info = new FileInfo(path);
+                if (info.Length <= 0 || info.Length > MaxSvgBytes)
+                {
+                    return ((byte[]?)null, info.Length);
+                }
+                return ((byte[]?)File.ReadAllBytes(path), info.Length);
+            }).ConfigureAwait(false);
+            bytes = read.Item1;
+            fileSize = read.Item2;
+        }
+        catch
+        {
+            return new SvgLoadResult(null, 0);
+        }
+
+        if (bytes is null || bytes.Length == 0)
+        {
+            return new SvgLoadResult(null, fileSize);
+        }
+
+        var tcs = new TaskCompletionSource<SvgImageSource?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!dispatcherQueue.TryEnqueue(async () =>
+        {
+            try
+            {
+                using var ms = new MemoryStream(bytes, writable: false);
+                using var ras = ms.AsRandomAccessStream();
+                var svg = new SvgImageSource
+                {
+                    RasterizePixelWidth = Math.Clamp(Math.Ceiling(targetWidthPx), 64.0, 1024.0),
+                    RasterizePixelHeight = Math.Clamp(Math.Ceiling(targetHeightPx), 64.0, 1024.0),
+                };
+                var status = await svg.SetSourceAsync(ras);
+                tcs.TrySetResult(status == SvgImageSourceLoadStatus.Success ? svg : null);
+            }
+            catch
+            {
+                tcs.TrySetResult(null);
+            }
+        }))
+        {
+            tcs.TrySetResult(null);
+        }
+
+        var source = await tcs.Task;
+        return new SvgLoadResult(source, fileSize);
     }
 
     // MARK: - Rich Text Preview Cache (off-UI-thread HTML & RTF -> RichTextDocument)
@@ -596,24 +1056,26 @@ internal static class CardMediaServices
         int maxPixelSize)
     {
         var decoder = await BitmapDecoder.CreateAsync(ras);
-        var srcWidth = (int)decoder.OrientedPixelWidth;
-        var srcHeight = (int)decoder.OrientedPixelHeight;
-        if (srcWidth <= 0 || srcHeight <= 0)
+        var rawWidth = (int)decoder.PixelWidth;
+        var rawHeight = (int)decoder.PixelHeight;
+        var orientedWidth = (int)decoder.OrientedPixelWidth;
+        var orientedHeight = (int)decoder.OrientedPixelHeight;
+        if (rawWidth <= 0 || rawHeight <= 0 || orientedWidth <= 0 || orientedHeight <= 0)
         {
             return null;
         }
 
+        var sizes = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            rawWidth,
+            rawHeight,
+            orientedWidth,
+            orientedHeight,
+            maxPixelSize);
         var transform = new BitmapTransform();
-        var targetWidth = srcWidth;
-        var targetHeight = srcHeight;
-        var maxDim = Math.Max(srcWidth, srcHeight);
-        if (maxPixelSize > 0 && maxDim > maxPixelSize)
+        if (sizes.NeedsScaling)
         {
-            var scale = maxPixelSize / (double)maxDim;
-            targetWidth = Math.Max(1, (int)Math.Round(srcWidth * scale));
-            targetHeight = Math.Max(1, (int)Math.Round(srcHeight * scale));
-            transform.ScaledWidth = (uint)targetWidth;
-            transform.ScaledHeight = (uint)targetHeight;
+            transform.ScaledWidth = sizes.TransformScaledWidth;
+            transform.ScaledHeight = sizes.TransformScaledHeight;
             transform.InterpolationMode = BitmapInterpolationMode.Fant;
         }
 
@@ -624,6 +1086,8 @@ internal static class CardMediaServices
             ExifOrientationMode.RespectExifOrientation,
             ColorManagementMode.DoNotColorManage);
         var bytes = pixelData.DetachPixelData();
+        var targetWidth = sizes.OutputOrientedWidth;
+        var targetHeight = sizes.OutputOrientedHeight;
         if (bytes.Length < targetWidth * targetHeight * 4)
         {
             return null;

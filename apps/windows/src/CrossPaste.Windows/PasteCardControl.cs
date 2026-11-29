@@ -71,6 +71,7 @@ internal sealed partial class PasteCardControl : UserControl
     private PasteSyncProgressItem? _syncProgress;
     private PreSidePreviewView? _loadingView;
     private BitmapImage? _activeAnimatedBitmap;
+    private AnimatedFramePlayer? _activeFramePlayer;
 
     private uint? _extractedHeaderArgb;
     private int _headerIconLoadGeneration;
@@ -102,8 +103,7 @@ internal sealed partial class PasteCardControl : UserControl
         string? Preview,
         int? ColorArgb,
         int? RichBackgroundArgb,
-        int RichPreviewHtmlLen,
-        int RichPreviewRtfLen,
+        string RichPreviewDigest,
         uint? CharCount,
         string? ThumbnailPath,
         string? UrlTitle,
@@ -288,6 +288,8 @@ internal sealed partial class PasteCardControl : UserControl
         };
         PointerPressed += Card_PointerPressed;
         DoubleTapped += Card_DoubleTapped;
+        Loaded += Card_Loaded;
+        Unloaded += Card_Unloaded;
 
         var flyout = new MenuFlyout();
         flyout.Opening += ContextFlyout_Opening;
@@ -369,11 +371,7 @@ internal sealed partial class PasteCardControl : UserControl
                 _loadingView.SetPanelVisibility(_isPanelVisible);
             }
 
-            if (_activeAnimatedBitmap is not null)
-            {
-                _activeAnimatedBitmap.Stop();
-                _activeAnimatedBitmap = null;
-            }
+            StopAndClearAnimatedMedia();
         }
         else
         {
@@ -423,8 +421,7 @@ internal sealed partial class PasteCardControl : UserControl
                 card.Preview,
                 card.ColorArgb,
                 card.RichBackgroundArgb,
-                card.RichPreviewHtml?.Length ?? 0,
-                card.RichPreviewRtf?.Length ?? 0,
+                RichTextPreviewHelper.ComputeContentDigest(card.RichPreviewHtml, card.RichPreviewRtf),
                 card.CharCount,
                 card.ThumbnailPath,
                 card.UrlTitle,
@@ -476,10 +473,25 @@ internal sealed partial class PasteCardControl : UserControl
     public void SetPanelVisibility(bool isVisible)
     {
         _isPanelVisible = isVisible;
-        _loadingView?.SetPanelVisibility(isVisible && _card.IsLoading);
+        ApplyAnimationPlaybackState(isVisible);
+    }
+
+    private void Card_Loaded(object sender, RoutedEventArgs e)
+    {
+        ApplyAnimationPlaybackState(_isPanelVisible);
+    }
+
+    private void Card_Unloaded(object sender, RoutedEventArgs e)
+    {
+        ApplyAnimationPlaybackState(isPlaying: false);
+    }
+
+    private void ApplyAnimationPlaybackState(bool isPlaying)
+    {
+        _loadingView?.SetPanelVisibility(isPlaying && _card.IsLoading);
         if (_activeAnimatedBitmap is not null)
         {
-            if (isVisible)
+            if (isPlaying)
             {
                 _activeAnimatedBitmap.Play();
             }
@@ -487,6 +499,31 @@ internal sealed partial class PasteCardControl : UserControl
             {
                 _activeAnimatedBitmap.Stop();
             }
+        }
+        if (_activeFramePlayer is not null)
+        {
+            if (isPlaying)
+            {
+                _activeFramePlayer.Start();
+            }
+            else
+            {
+                _activeFramePlayer.Stop();
+            }
+        }
+    }
+
+    private void StopAndClearAnimatedMedia()
+    {
+        if (_activeAnimatedBitmap is not null)
+        {
+            _activeAnimatedBitmap.Stop();
+            _activeAnimatedBitmap = null;
+        }
+        if (_activeFramePlayer is not null)
+        {
+            _activeFramePlayer.Dispose();
+            _activeFramePlayer = null;
         }
     }
 
@@ -916,11 +953,7 @@ internal sealed partial class PasteCardControl : UserControl
         SearchWindowMetrics metrics)
     {
         var generation = ++_bodyLoadGeneration;
-        if (_activeAnimatedBitmap is not null)
-        {
-            _activeAnimatedBitmap.Stop();
-            _activeAnimatedBitmap = null;
-        }
+        StopAndClearAnimatedMedia();
 
         return card.Kind switch
         {
@@ -1004,7 +1037,11 @@ internal sealed partial class PasteCardControl : UserControl
         };
         container.Children.Add(textHost);
 
-        var cacheKey = $"{card.Id}-{card.SizeBytes}-{card.RichPreviewHtml?.Length ?? 0}-{card.RichPreviewRtf?.Length ?? 0}";
+        var cacheKey = RichTextPreviewHelper.ComputePreviewCacheKey(
+            card.Id,
+            card.SizeBytes,
+            card.RichPreviewHtml,
+            card.RichPreviewRtf);
         if (CardMediaServices.TryGetRichTextPreview(cacheKey, out var cachedDoc) && cachedDoc is not null)
         {
             textHost.Content = CardVisualBuilders.BuildRichTextBlock(cachedDoc, textArgb, FontFamily);
@@ -1299,7 +1336,9 @@ internal sealed partial class PasteCardControl : UserControl
             contentWidth * dpiScale,
             contentHeight * dpiScale);
 
-        if (cachedMeta is { IsAnimated: false }
+        var isSvg = ImageCardDisplayHelper.IsSvgFile(card.ThumbnailPath);
+        if (!isSvg
+            && cachedMeta is { IsAnimated: false }
             && CardMediaServices.TryGetSmartImage(card.Id, card.ThumbnailPath, initialDecodeMaxPx, out var cachedBitmap))
         {
             if (cachedBitmap is not null)
@@ -1349,6 +1388,43 @@ internal sealed partial class PasteCardControl : UserControl
         int generation)
     {
         var path = card.ThumbnailPath!;
+        if (ImageCardDisplayHelper.IsSvgFile(path))
+        {
+            var svgResult = await CardMediaServices.LoadSvgImageSourceAsync(
+                path,
+                contentWidth * dpiScale,
+                contentHeight * dpiScale,
+                DispatcherQueue);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+
+            var svgWidth = card.ImageWidth is uint sw && sw > 0 ? (int)sw : (int?)null;
+            var svgHeight = card.ImageHeight is uint sh && sh > 0 ? (int)sh : (int?)null;
+            var svgSize = svgResult.FileSizeBytes > 0 ? svgResult.FileSizeBytes : card.SizeBytes;
+            var svgLabels = ImageCardDisplayHelper.BuildImageInfoLabels(
+                externalFolderLabel,
+                fileFormat ?? ".svg",
+                svgWidth,
+                svgHeight,
+                svgSize);
+            infoLayer.Content = svgLabels.Count > 0
+                ? CardVisualBuilders.BuildImageInfoLabels(svgLabels, contentWidth)
+                : null;
+
+            if (svgResult.Source is not null)
+            {
+                MountSvgWithCheckerboard(imageLayer, svgResult.Source, contentWidth, contentHeight, dpiScale);
+            }
+            else
+            {
+                imageLayer.Children.Clear();
+                imageLayer.Children.Add(CardVisualBuilders.BuildBrokenImageFallback(contentHeight, palette));
+            }
+            return;
+        }
+
         var meta = await CardMediaServices.LoadImageMetadataAsync(card.Id, path);
         if (generation != _bodyLoadGeneration || _card.Id != card.Id)
         {
@@ -1383,6 +1459,7 @@ internal sealed partial class PasteCardControl : UserControl
             }
             if (animBitmap is not null)
             {
+                StopAndClearAnimatedMedia();
                 _activeAnimatedBitmap = animBitmap;
                 if (!_isPanelVisible)
                 {
@@ -1396,6 +1473,37 @@ internal sealed partial class PasteCardControl : UserControl
                     contentWidth,
                     contentHeight,
                     dpiScale);
+                return;
+            }
+
+            // WinUI BitmapImage.IsAnimatedBitmap is false for animated WebP even when WIC reports
+            // FrameCount > 1; decode frames via WIC and drive playback with AnimatedFramePlayer.
+            var animDecodeMaxPx = SmartImageDisplayStrategy.Default.ComputeDecodeMaxPixelSize(
+                effWidth,
+                effHeight,
+                contentWidth * dpiScale,
+                contentHeight * dpiScale);
+            var seq = await CardMediaServices.LoadAnimatedFramesAsync(card.Id, path, animDecodeMaxPx, DispatcherQueue);
+            if (generation != _bodyLoadGeneration || _card.Id != card.Id)
+            {
+                return;
+            }
+            if (seq is not null && seq.Frames.Count >= 2)
+            {
+                StopAndClearAnimatedMedia();
+                var targetImage = MountImageWithCheckerboard(
+                    imageLayer,
+                    seq.Frames[0].Bitmap,
+                    effWidth ?? seq.PixelWidth,
+                    effHeight ?? seq.PixelHeight,
+                    contentWidth,
+                    contentHeight,
+                    dpiScale);
+                _activeFramePlayer = new AnimatedFramePlayer(targetImage, seq.Frames);
+                if (_isPanelVisible)
+                {
+                    _activeFramePlayer.Start();
+                }
                 return;
             }
         }
@@ -1429,7 +1537,7 @@ internal sealed partial class PasteCardControl : UserControl
         }
     }
 
-    private static void MountImageWithCheckerboard(
+    private static Image MountImageWithCheckerboard(
         Grid imageLayer,
         ImageSource source,
         double srcWidth,
@@ -1449,6 +1557,28 @@ internal sealed partial class PasteCardControl : UserControl
             source,
             srcWidth,
             srcHeight,
+            contentWidth,
+            contentHeight,
+            out var image));
+        return image;
+    }
+
+    private static void MountSvgWithCheckerboard(
+        Grid imageLayer,
+        SvgImageSource source,
+        double contentWidth,
+        double contentHeight,
+        double dpiScale)
+    {
+        imageLayer.Children.Clear();
+        imageLayer.Children.Add(new Image
+        {
+            Source = CardMediaServices.GetOrCreateCheckerboard(contentWidth, contentHeight, dpiScale),
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false,
+        });
+        imageLayer.Children.Add(CardVisualBuilders.BuildSvgImageHost(
+            source,
             contentWidth,
             contentHeight));
     }

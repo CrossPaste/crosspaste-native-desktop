@@ -201,6 +201,9 @@ internal sealed partial class PreSidePreviewView : Grid
             To = 1.0,
             Duration = new Duration(TimeSpan.FromMilliseconds(1200)),
             RepeatBehavior = RepeatBehavior.Forever,
+            // Animating LinearGradientBrush.RelativeTransform is a WinUI dependent animation
+            // and is silently skipped unless EnableDependentAnimation is explicitly enabled.
+            EnableDependentAnimation = true,
         };
         Storyboard.SetTarget(anim, brush.RelativeTransform);
         Storyboard.SetTargetProperty(anim, "X");
@@ -208,6 +211,78 @@ internal sealed partial class PreSidePreviewView : Grid
         var sb = new Storyboard();
         sb.Children.Add(anim);
         return sb;
+    }
+}
+
+/// <summary>
+/// UI-thread <see cref="DispatcherTimer"/> frame player for multi-frame images (such as animated
+/// WebP) where WinUI <see cref="BitmapImage.IsAnimatedBitmap"/> is <c>false</c>.
+/// </summary>
+internal sealed class AnimatedFramePlayer : IDisposable
+{
+    private readonly Image _target;
+    private readonly IReadOnlyList<AnimatedImageFrame> _frames;
+    private readonly DispatcherTimer _timer;
+    private int _frameIndex;
+    private bool _disposed;
+
+    public AnimatedFramePlayer(Image target, IReadOnlyList<AnimatedImageFrame> frames)
+    {
+        _target = target;
+        _frames = frames;
+        _timer = new DispatcherTimer();
+        _timer.Tick += OnTick;
+        if (_frames.Count > 0)
+        {
+            _target.Source = _frames[0].Bitmap;
+            _timer.Interval = _frames[0].Delay;
+        }
+    }
+
+    public void Start()
+    {
+        if (_disposed || _frames.Count < 2 || _timer.IsEnabled)
+        {
+            return;
+        }
+        _timer.Interval = _frames[_frameIndex].Delay;
+        _timer.Start();
+    }
+
+    public void Stop()
+    {
+        if (_timer.IsEnabled)
+        {
+            _timer.Stop();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        _timer.Stop();
+        _timer.Tick -= OnTick;
+    }
+
+    private void OnTick(object? sender, object e)
+    {
+        if (_disposed || _frames.Count < 2)
+        {
+            _timer.Stop();
+            return;
+        }
+
+        _frameIndex = (_frameIndex + 1) % _frames.Count;
+        var next = _frames[_frameIndex];
+        _target.Source = next.Bitmap;
+        if (_timer.Interval != next.Delay)
+        {
+            _timer.Interval = next.Delay;
+        }
     }
 }
 
@@ -672,12 +747,22 @@ internal static class CardVisualBuilders
         double srcHeight,
         double containerWidth,
         double containerHeight,
+        SmartImageDisplayStrategy? strategy = null) =>
+        BuildSmartImageHost(source, srcWidth, srcHeight, containerWidth, containerHeight, out _, strategy);
+
+    public static Grid BuildSmartImageHost(
+        ImageSource source,
+        double srcWidth,
+        double srcHeight,
+        double containerWidth,
+        double containerHeight,
+        out Image image,
         SmartImageDisplayStrategy? strategy = null)
     {
         var strat = strategy ?? SmartImageDisplayStrategy.Default;
         var mode = strat.Compute(srcWidth, srcHeight, containerWidth, containerHeight);
 
-        var image = new Image { Source = source };
+        image = new Image { Source = source };
         switch (mode.ContentScale)
         {
             case SmartImageContentScale.FillWidth:
@@ -702,6 +787,31 @@ internal static class CardVisualBuilders
                 break;
         }
 
+        return new Grid
+        {
+            Width = containerWidth,
+            Height = containerHeight,
+            Clip = new RectangleGeometry { Rect = new Rect(0, 0, containerWidth, containerHeight) },
+            Children = { image },
+        };
+    }
+
+    /// <summary>
+    /// Wraps a vector <see cref="SvgImageSource"/> centered inside the card content bounds while
+    /// preserving the SVG's intrinsic aspect ratio.
+    /// </summary>
+    public static Grid BuildSvgImageHost(
+        SvgImageSource source,
+        double containerWidth,
+        double containerHeight)
+    {
+        var image = new Image
+        {
+            Source = source,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         return new Grid
         {
             Width = containerWidth,

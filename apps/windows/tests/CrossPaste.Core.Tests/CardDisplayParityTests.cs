@@ -318,4 +318,108 @@ public sealed class CardDisplayParityTests
         Assert.True(host.LastSyncProgressSubscription!.Cancelled);
         Assert.Null(store.GetSyncProgress(101));
     }
+
+    [Fact]
+    public void ImageCardDisplayHelper_ComputesPreRotationExifTransformSizesAndSvgHelpers()
+    {
+        // EXIF-rotated 90°/270° (raw 1200x600 -> oriented 600x1200): BitmapTransform scales raw axes
+        // BEFORE RespectExifOrientation rotates, so ScaledWidth/Height stay 160x80 while output is 80x160.
+        var rotated = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            rawWidth: 1200,
+            rawHeight: 600,
+            orientedWidth: 600,
+            orientedHeight: 1200,
+            maxPixelSize: 160);
+        Assert.True(rotated.NeedsScaling);
+        Assert.Equal(160u, rotated.TransformScaledWidth);
+        Assert.Equal(80u, rotated.TransformScaledHeight);
+        Assert.Equal(80, rotated.OutputOrientedWidth);
+        Assert.Equal(160, rotated.OutputOrientedHeight);
+
+        // Unrotated landscape (raw 1200x600 == oriented 1200x600): both transform and output are 160x80.
+        var unrotated = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            rawWidth: 1200,
+            rawHeight: 600,
+            orientedWidth: 1200,
+            orientedHeight: 600,
+            maxPixelSize: 160);
+        Assert.True(unrotated.NeedsScaling);
+        Assert.Equal(160u, unrotated.TransformScaledWidth);
+        Assert.Equal(80u, unrotated.TransformScaledHeight);
+        Assert.Equal(160, unrotated.OutputOrientedWidth);
+        Assert.Equal(80, unrotated.OutputOrientedHeight);
+
+        // Image already within maxPixelSize needs no scaling while preserving rotated output dimensions.
+        var fits = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            rawWidth: 120,
+            rawHeight: 60,
+            orientedWidth: 60,
+            orientedHeight: 120,
+            maxPixelSize: 200);
+        Assert.False(fits.NeedsScaling);
+        Assert.Equal(120u, fits.TransformScaledWidth);
+        Assert.Equal(60u, fits.TransformScaledHeight);
+        Assert.Equal(60, fits.OutputOrientedWidth);
+        Assert.Equal(120, fits.OutputOrientedHeight);
+
+        // SVG detection.
+        Assert.True(ImageCardDisplayHelper.IsSvgFile(@"C:\icons\logo.svg"));
+        Assert.True(ImageCardDisplayHelper.IsSvgFile(@"C:\icons\LOGO.SVG"));
+        Assert.False(ImageCardDisplayHelper.IsSvgFile(@"C:\icons\logo.png"));
+        Assert.False(ImageCardDisplayHelper.IsSvgFile(null));
+
+        // Animation frame delay clamping.
+        Assert.Equal(100, ImageCardDisplayHelper.ClampAnimationFrameDelayMs(0));
+        Assert.Equal(100, ImageCardDisplayHelper.ClampAnimationFrameDelayMs(-5));
+        Assert.Equal(20, ImageCardDisplayHelper.ClampAnimationFrameDelayMs(10));
+        Assert.Equal(20, ImageCardDisplayHelper.ClampAnimationFrameDelayMs(20));
+        Assert.Equal(125, ImageCardDisplayHelper.ClampAnimationFrameDelayMs(125));
+
+        // BGRA premultiplied canvas compositing (alpha blend + opaque replace + bounds clip).
+        var canvas = new byte[2 * 2 * 4];
+        // Fill pixel (1, 0) with opaque blue (B=255, G=0, R=0, A=255).
+        canvas[4] = 255;
+        canvas[7] = 255;
+        // 50% premultiplied red 1x1 subframe (B=0, G=0, R=128, A=128).
+        var halfRed = new byte[] { 0, 0, 128, 128 };
+        ImageCardDisplayHelper.CompositePremultipliedBgraFrame(
+            canvas, 2, 2, halfRed, 1, 1, offsetX: 1, offsetY: 0, alphaBlend: true);
+        Assert.InRange(canvas[4], 126, 128); // blue attenuated ~50%
+        Assert.Equal(128, canvas[6]);        // red added
+        Assert.Equal(255, canvas[7]);        // alpha stays opaque
+
+        // Opaque replace overwrites pixel (1, 0) directly and clips safely when offset is out of bounds.
+        ImageCardDisplayHelper.CompositePremultipliedBgraFrame(
+            canvas, 2, 2, halfRed, 1, 1, offsetX: 1, offsetY: 0, alphaBlend: false);
+        Assert.Equal(0, canvas[4]);
+        Assert.Equal(128, canvas[6]);
+        Assert.Equal(128, canvas[7]);
+        ImageCardDisplayHelper.CompositePremultipliedBgraFrame(
+            canvas, 2, 2, halfRed, 1, 1, offsetX: -5, offsetY: 10, alphaBlend: true);
+    }
+
+    [Fact]
+    public void RichTextPreviewHelper_EqualLengthContentChangesProduceDistinctDigestsAndCacheKeys()
+    {
+        const string boldHtml = "<b>Hello</b>";
+        const string italicHtml = "<i>Hello</i>";
+        Assert.Equal(boldHtml.Length, italicHtml.Length);
+
+        var boldDigest = RichTextPreviewHelper.ComputeContentDigest(boldHtml, null);
+        var italicDigest = RichTextPreviewHelper.ComputeContentDigest(italicHtml, null);
+        Assert.NotEqual(boldDigest, italicDigest);
+        Assert.Equal(boldDigest, RichTextPreviewHelper.ComputeContentDigest(boldHtml, null));
+        Assert.Equal("0", RichTextPreviewHelper.ComputeContentDigest(null, null));
+
+        var boldKey = RichTextPreviewHelper.ComputePreviewCacheKey(42, 12, boldHtml, null);
+        var italicKey = RichTextPreviewHelper.ComputePreviewCacheKey(42, 12, italicHtml, null);
+        Assert.NotEqual(boldKey, italicKey);
+
+        const string boldRtf = @"{\rtf1 {\b Hi}}";
+        const string italicRtf = @"{\rtf1 {\i Hi}}";
+        Assert.Equal(boldRtf.Length, italicRtf.Length);
+        Assert.NotEqual(
+            RichTextPreviewHelper.ComputePreviewCacheKey(42, 15, null, boldRtf),
+            RichTextPreviewHelper.ComputePreviewCacheKey(42, 15, null, italicRtf));
+    }
 }
