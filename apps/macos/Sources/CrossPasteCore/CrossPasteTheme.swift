@@ -146,6 +146,7 @@ public enum CrossPasteUISize {
     public static let xxxxLarge: CGFloat = 48
     public static let huge: CGFloat = 60
     public static let giant: CGFloat = 72
+    public static let gigantic: CGFloat = 144
 
     /// Card corner radius (`MaterialTheme.shapes.large` = `16 dp`).
     public static let sectionCardCornerRadius: CGFloat = 16

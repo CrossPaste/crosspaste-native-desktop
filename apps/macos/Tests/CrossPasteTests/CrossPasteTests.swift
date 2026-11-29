@@ -1589,7 +1589,8 @@ final class CrossPasteTests: XCTestCase {
 
         let metrics = SearchWindowMetrics(searchWindowHeight: SearchWindowMetrics.defaultHeight)
 
-        // 2) Small 24x24 animated image snapshot must not upscale to fill the content area.
+        // 2) Small 24x24 animated image snapshot applies Kotlin SmartImageDisplayStrategy (.crop
+        // for 1:1 in 252x192 where ratioDifference = 0.238 < 0.3) so it fills the full card width.
         let smallGifCard = PasteCardViewModel(
             id: 955,
             createdAtMs: 1_700_000_000_000,
@@ -1646,7 +1647,7 @@ final class CrossPasteTests: XCTestCase {
         let greenWidth = try matchingPixelBoundingWidth(in: animatedSnapshot) { r, g, b in
             g > 200 && r < 40 && b < 40
         }
-        XCTAssertEqual(greenWidth, 24, accuracy: 2, "Small animated GIF must keep its native 24pt width in drag snapshot")
+        XCTAssertEqual(greenWidth, Int(metrics.cardSize), accuracy: 2, "Square 24x24 animated GIF must crop-fill the full card width matching Kotlin SmartImageDisplayStrategy")
 
         // 3) Static image snapshot must reuse loadedThumbnail even when ImageCache.shared has no entry.
         let staticCard = PasteCardViewModel(

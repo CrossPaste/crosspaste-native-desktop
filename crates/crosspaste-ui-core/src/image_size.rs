@@ -143,6 +143,10 @@ fn parse_tiff_header(data: &[u8]) -> Option<(bool, u32)> {
     Some((little_endian, ifd_offset))
 }
 
+fn orientation_swaps_dimensions(orientation: u32) -> bool {
+    (5..=8).contains(&orientation)
+}
+
 fn parse_tiff_ifd(ifd: &[u8], little_endian: bool) -> Option<(u32, u32)> {
     let read_u16 = |offset: usize| -> Option<u16> {
         let bytes: [u8; 2] = ifd.get(offset..offset + 2)?.try_into().ok()?;
@@ -164,6 +168,7 @@ fn parse_tiff_ifd(ifd: &[u8], little_endian: bool) -> Option<(u32, u32)> {
     let entry_count = usize::from(read_u16(0)?).min(MAX_TIFF_IFD_ENTRIES);
     let mut width = None;
     let mut height = None;
+    let mut orientation = None;
 
     for idx in 0..entry_count {
         let entry_offset = 2usize.checked_add(idx.checked_mul(12)?)?;
@@ -182,13 +187,69 @@ fn parse_tiff_ifd(ifd: &[u8], little_endian: bool) -> Option<(u32, u32)> {
             _ => continue,
         };
         match tag {
-            256 => width = Some(value),  // ImageWidth
-            257 => height = Some(value), // ImageLength
+            256 => width = Some(value),       // ImageWidth
+            257 => height = Some(value),      // ImageLength
+            274 => orientation = Some(value), // Orientation
             _ => {}
         }
-        if let (Some(w), Some(h)) = (width, height) {
-            return (w > 0 && h > 0).then_some((w, h));
+        if width.is_some() && height.is_some() && orientation.is_some() {
+            break;
         }
+    }
+    let (w, h) = (width?, height?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if orientation.is_some_and(orientation_swaps_dimensions) {
+        Some((h, w))
+    } else {
+        Some((w, h))
+    }
+}
+
+fn parse_exif_orientation(exif_payload: &[u8]) -> Option<u32> {
+    let tiff = exif_payload.strip_prefix(b"Exif\0\0")?;
+    let (little_endian, ifd_offset) = parse_tiff_header(tiff)?;
+    let ifd_offset = usize::try_from(ifd_offset).ok()?;
+    let ifd = tiff.get(ifd_offset..)?;
+
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes: [u8; 2] = ifd.get(offset..offset + 2)?.try_into().ok()?;
+        Some(if little_endian {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = ifd.get(offset..offset + 4)?.try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+
+    let entry_count = usize::from(read_u16(0)?).min(MAX_TIFF_IFD_ENTRIES);
+    for idx in 0..entry_count {
+        let entry_offset = 2usize.checked_add(idx.checked_mul(12)?)?;
+        if entry_offset + 12 > ifd.len() {
+            break;
+        }
+        let tag = read_u16(entry_offset)?;
+        if tag != 274 {
+            continue;
+        }
+        let field_type = read_u16(entry_offset + 2)?;
+        let count = read_u32(entry_offset + 4)?;
+        if count != 1 {
+            continue;
+        }
+        return match field_type {
+            3 => Some(u32::from(read_u16(entry_offset + 8)?)),
+            4 => Some(read_u32(entry_offset + 8)?),
+            _ => None,
+        };
     }
     None
 }
@@ -198,6 +259,9 @@ fn parse_jpeg(data: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let mut i = 2;
+    let mut dimensions: Option<(u32, u32)> = None;
+    let mut orientation: Option<u32> = None;
+
     while i + 1 < data.len() {
         while i < data.len() && data[i] != 0xFF {
             i += 1;
@@ -224,18 +288,33 @@ fn parse_jpeg(data: &[u8]) -> Option<(u32, u32)> {
         if seg_len < 2 || i + seg_len > data.len() {
             break;
         }
+        if marker == 0xE1 && orientation.is_none() {
+            let payload = &data[i + 2..i + seg_len];
+            orientation = parse_exif_orientation(payload);
+        }
         let is_sof = matches!(
             marker,
             0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
         );
-        if is_sof && seg_len >= 7 {
+        if is_sof && dimensions.is_none() && seg_len >= 7 {
             let height = u32::from(u16::from_be_bytes([data[i + 3], data[i + 4]]));
             let width = u32::from(u16::from_be_bytes([data[i + 5], data[i + 6]]));
-            return (width > 0 && height > 0).then_some((width, height));
+            if width > 0 && height > 0 {
+                dimensions = Some((width, height));
+            }
+        }
+        if dimensions.is_some() && orientation.is_some() {
+            break;
         }
         i += seg_len;
     }
-    None
+
+    let (width, height) = dimensions?;
+    if orientation.is_some_and(orientation_swaps_dimensions) {
+        Some((height, width))
+    } else {
+        Some((width, height))
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +429,102 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         assert_eq!(read_image_size(&path), Some((640, 640)));
+    }
+
+    fn jpeg_with_exif_orientation(
+        width: u16,
+        height: u16,
+        orientation: u16,
+        little_endian: bool,
+    ) -> Vec<u8> {
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        if little_endian {
+            exif.extend_from_slice(b"II");
+            exif.extend_from_slice(&42u16.to_le_bytes());
+            exif.extend_from_slice(&8u32.to_le_bytes());
+            exif.extend_from_slice(&1u16.to_le_bytes());
+            exif.extend_from_slice(&274u16.to_le_bytes());
+            exif.extend_from_slice(&3u16.to_le_bytes());
+            exif.extend_from_slice(&1u32.to_le_bytes());
+            exif.extend_from_slice(&orientation.to_le_bytes());
+            exif.extend_from_slice(&0u16.to_le_bytes());
+        } else {
+            exif.extend_from_slice(b"MM");
+            exif.extend_from_slice(&42u16.to_be_bytes());
+            exif.extend_from_slice(&8u32.to_be_bytes());
+            exif.extend_from_slice(&1u16.to_be_bytes());
+            exif.extend_from_slice(&274u16.to_be_bytes());
+            exif.extend_from_slice(&3u16.to_be_bytes());
+            exif.extend_from_slice(&1u32.to_be_bytes());
+            exif.extend_from_slice(&orientation.to_be_bytes());
+            exif.extend_from_slice(&0u16.to_be_bytes());
+        }
+
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        let app1_len = u16::try_from(exif.len() + 2).unwrap();
+        jpeg.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg.extend_from_slice(&exif);
+        // SOF0
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        jpeg.extend_from_slice(&height.to_be_bytes());
+        jpeg.extend_from_slice(&width.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        jpeg
+    }
+
+    #[test]
+    fn jpeg_swaps_dimensions_for_rotated_exif_orientations() {
+        for orientation in 1..=4 {
+            let le = jpeg_with_exif_orientation(4032, 3024, orientation, true);
+            assert_eq!(
+                parse_image_size(&le),
+                Some((4032, 3024)),
+                "LE orientation {orientation}"
+            );
+        }
+        for orientation in 5..=8 {
+            let le = jpeg_with_exif_orientation(4032, 3024, orientation, true);
+            assert_eq!(
+                parse_image_size(&le),
+                Some((3024, 4032)),
+                "LE orientation {orientation}"
+            );
+            let be = jpeg_with_exif_orientation(4032, 3024, orientation, false);
+            assert_eq!(
+                parse_image_size(&be),
+                Some((3024, 4032)),
+                "BE orientation {orientation}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiff_swaps_dimensions_for_rotated_orientation() {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        // Tag 256 (ImageWidth) = 1920
+        tiff.extend_from_slice(&256u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&1920u32.to_le_bytes());
+        // Tag 257 (ImageLength) = 1080
+        tiff.extend_from_slice(&257u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&1080u32.to_le_bytes());
+        // Tag 274 (Orientation) = 6 (Rotate 90 CW)
+        tiff.extend_from_slice(&274u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+
+        assert_eq!(parse_image_size(&tiff), Some((1080, 1920)));
     }
 }

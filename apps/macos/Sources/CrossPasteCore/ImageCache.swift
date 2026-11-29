@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import QuickLookThumbnailing
 import SwiftUI
 
 /// Lightweight in-memory image cache that decodes thumbnails and source app icons off the main thread.
@@ -140,14 +141,71 @@ public final class ImageCache: @unchecked Sendable {
                 return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
             }
         }
-        guard let fallback = NSImage(contentsOfFile: path) else { return nil }
-        if transform != .none,
-           let cgImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        {
-            let output = SourceIconCropper.apply(transform, to: cgImage)
-            return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+        if let fallback = NSImage(contentsOfFile: path) {
+            if transform != .none,
+               let cgImage = fallback.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            {
+                let output = SourceIconCropper.apply(transform, to: cgImage)
+                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+            }
+            return fallback
         }
-        return fallback
+        if (path as NSString).pathExtension.lowercased() == "svg",
+           let svgImage = decodeSVGViaQuickLook(url: url, maxPixelSize: maxPixelSize)
+        {
+            if transform != .none,
+               let cgImage = svgImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            {
+                let output = SourceIconCropper.apply(transform, to: cgImage)
+                return NSImage(cgImage: output, size: NSSize(width: output.width, height: output.height))
+            }
+            return svgImage
+        }
+        return nil
+    }
+
+    /// Renders `.svg` files via macOS's built-in QuickLookThumbnailing service (no WebKit in-process)
+    /// when ImageIO cannot decode SVG directly, matching Kotlin's `UserImageFetcher` SVG support.
+    private static func decodeSVGViaQuickLook(url: URL, maxPixelSize: Int) -> NSImage? {
+        final class ResultBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var image: NSImage?
+
+            func set(_ image: NSImage?) {
+                lock.lock()
+                self.image = image
+                lock.unlock()
+            }
+
+            func get() -> NSImage? {
+                lock.lock()
+                defer { lock.unlock() }
+                return image
+            }
+        }
+
+        let edge = CGFloat(max(maxPixelSize, 64))
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: edge, height: edge),
+            scale: 1.0,
+            representationTypes: .thumbnail
+        )
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, _ in
+            if let cgImage = representation?.cgImage {
+                box.set(
+                    NSImage(
+                        cgImage: cgImage,
+                        size: NSSize(width: cgImage.width, height: cgImage.height)
+                    )
+                )
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 1.5)
+        return box.get()
     }
 }
 

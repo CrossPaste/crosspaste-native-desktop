@@ -79,9 +79,25 @@ public enum ColorFormatting {
         return Int32(bitPattern: (a << 24) | (r << 16) | (g << 8) | b)
     }
 
+    /// Formats byte sizes identically to Kotlin `FileUtils.formatBytes`: binary 1024-based units
+    /// (`B`, `KB`, `MB`, `GB`, `TB`) truncated to at most one decimal place without trailing `.0`.
     public static func formatByteCount(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var value = Double(bytes)
+        var unitIndex = 0
+        while value >= 1024 && unitIndex < units.count - 1 {
+            value /= 1024
+            unitIndex += 1
+        }
+        let scaledTenths = Int64(value * 10.0)
+        let whole = scaledTenths / 10
+        let frac = scaledTenths % 10
+        let formattedValue = frac == 0 ? "\(whole)" : "\(whole).\(frac)"
+        return "\(formattedValue) \(units[unitIndex])"
     }
 
     public static func formatTimestamp(ms: Int64, now: Date = Date()) -> String {
