@@ -1,0 +1,845 @@
+import AppKit
+import CrossPasteFFI
+import Foundation
+import SwiftUI
+
+// MARK: - Color Accessibility (1:1 with Kotlin ColorAccessibility.kt + RichTextSidePreviewView.kt)
+
+public enum CardColorAccessibility {
+    public static let blackArgb: UInt32 = 0xFF00_0000
+    public static let whiteArgb: UInt32 = 0xFFFF_FFFF
+    public static let enhancedDarkTextArgb: UInt32 = 0xFF1A_1A1A
+    public static let enhancedLightTextArgb: UInt32 = 0xFFF5_F5F5
+
+    /// Relative luminance matching Jetpack Compose `Color.luminance()` (WCAG 2.0 sRGB linearization).
+    public static func relativeLuminance(argb: UInt32) -> Double {
+        let r = Double((argb >> 16) & 0xFF) / 255.0
+        let g = Double((argb >> 8) & 0xFF) / 255.0
+        let b = Double(argb & 0xFF) / 255.0
+        func linearize(_ channel: Double) -> Double {
+            channel <= 0.04045 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
+
+    /// Exact port of Kotlin `ColorAccessibility.isDarkColor(color)`: `luminance < 0.5`.
+    public static func isDarkColor(argb: UInt32) -> Bool {
+        relativeLuminance(argb: argb) < 0.5
+    }
+
+    /// WCAG 2.0 contrast ratio between two opaque ARGB colors.
+    public static func contrastRatio(_ argb1: UInt32, _ argb2: UInt32) -> Double {
+        let lum1 = relativeLuminance(argb: argb1)
+        let lum2 = relativeLuminance(argb: argb2)
+        let brightest = max(lum1, lum2)
+        let darkest = min(lum1, lum2)
+        return (brightest + 0.05) / (darkest + 0.05)
+    }
+
+    /// Exact 1:1 port of Kotlin `ColorAccessibility.getBestTextColor()`.
+    public static func bestTextColorArgb(forBackgroundArgb argb: UInt32) -> UInt32 {
+        let bgLuminance = relativeLuminance(argb: argb)
+        let baseTextColor: UInt32 = bgLuminance > 0.5 ? blackArgb : whiteArgb
+
+        if bgLuminance >= 0.4 && bgLuminance <= 0.6 {
+            let contrastWithBlack = contrastRatio(argb, blackArgb)
+            let contrastWithWhite = contrastRatio(argb, whiteArgb)
+            let minContrast = 4.5
+
+            if contrastWithBlack >= minContrast && contrastWithWhite >= minContrast {
+                return contrastWithBlack > contrastWithWhite ? blackArgb : whiteArgb
+            }
+            if contrastWithBlack >= minContrast {
+                return blackArgb
+            }
+            if contrastWithWhite >= minContrast {
+                return whiteArgb
+            }
+            return bgLuminance > 0.5 ? enhancedDarkTextArgb : enhancedLightTextArgb
+        }
+
+        return baseTextColor
+    }
+
+    public static func bestTextColor(forBackgroundArgb argb: UInt32) -> Color {
+        Color(argb: bestTextColorArgb(forBackgroundArgb: argb))
+    }
+
+    public static func bestTextColor(forBackgroundArgb argb: Int32) -> Color {
+        bestTextColor(forBackgroundArgb: UInt32(bitPattern: argb))
+    }
+
+    public static func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {
+        NSColor(argb: bestTextColorArgb(forBackgroundArgb: UInt32(bitPattern: argb)))
+    }
+
+    /// Exact 1:1 port of Kotlin `RichTextSidePreviewView.kt` lines 52-66:
+    /// composites translucent extracted background over `theme.palette.scheme.background` and picks
+    /// `onBackground` when dark-mode polarity matches the active theme, or `background` when inverted.
+    public static func resolveRichTextColors(
+        richBackgroundArgb: Int32?,
+        theme: CrossPasteTheme
+    ) -> (backgroundArgb: UInt32, textArgb: UInt32) {
+        let themeBg = theme.palette.scheme.background
+        let itemBg: UInt32
+        if let rawBg = richBackgroundArgb {
+            let rawBits = UInt32(bitPattern: rawBg)
+            let alpha = (rawBits >> 24) & 0xFF
+            if alpha == 0 {
+                itemBg = themeBg
+            } else if alpha == 0xFF {
+                itemBg = rawBits
+            } else {
+                itemBg = TagChipPalette.compositeOver(foregroundArgb: rawBits, backgroundArgb: themeBg)
+            }
+        } else {
+            itemBg = themeBg
+        }
+
+        let isBgDark = isDarkColor(argb: itemBg)
+        let textArgb = (isBgDark == theme.isDark)
+            ? theme.palette.scheme.onBackground
+            : theme.palette.scheme.background
+        return (itemBg, textArgb)
+    }
+}
+
+// MARK: - URL Scheme Stripping & Middle Ellipsis (1:1 with Kotlin UrlUtils.kt)
+
+public final class UrlMiddleEllipsisFormatter: @unchecked Sendable {
+    public static let shared = UrlMiddleEllipsisFormatter()
+
+    private let cache = NSCache<NSString, NSString>()
+
+    public init(countLimit: Int = 512) {
+        cache.countLimit = countLimit
+    }
+
+    /// Exact port of Kotlin `UrlUtils.removeUrlScheme(url)`.
+    public static func removeUrlScheme(_ url: String) -> String {
+        guard let range = url.range(of: "://") else {
+            return url
+        }
+        return String(url[range.upperBound...])
+    }
+
+    /// Exact 1:1 port of Kotlin `UrlUtils.createMiddleEllipsisText`:
+    /// strips the URL scheme (`://`), preserves earlier lines intact when `maxLines > 1`, and
+    /// applies a binary-searched middle ellipsis (`…`) at `ellipsisPosition` (default `0.6`) on
+    /// the last visible line so both host and trailing path remain readable.
+    public func format(
+        url: String,
+        maxLines: Int,
+        availableWidth: CGFloat,
+        font: NSFont,
+        ellipsisPosition: CGFloat = 0.6
+    ) -> String {
+        let clampedLines = max(1, maxLines)
+        let text = Self.removeUrlScheme(url)
+        guard !text.isEmpty, availableWidth > 1 else {
+            return text
+        }
+
+        let widthBucket = Int((availableWidth * 2).rounded())
+        let posBucket = Int((ellipsisPosition * 100).rounded())
+        let key = "\(text)#\(clampedLines)#\(widthBucket)#\(font.fontName)#\(Int((font.pointSize * 10).rounded()))#\(posBucket)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached as String
+        }
+
+        let result = Self.computeMiddleEllipsis(
+            text: text,
+            maxLines: clampedLines,
+            availableWidth: availableWidth,
+            font: font,
+            ellipsisPosition: ellipsisPosition
+        )
+        cache.setObject(result as NSString, forKey: key)
+        return result
+    }
+
+    private struct LayoutMetrics {
+        let lineCount: Int
+        let hasVisualOverflow: Bool
+        let lineEndOffsets: [Int] // UTF-16 end offsets per line
+    }
+
+    private static func measure(
+        _ text: String,
+        maxLines: Int,
+        availableWidth: CGFloat,
+        font: NSFont
+    ) -> LayoutMetrics {
+        let paragraphStyle = NSMutableParagraphStyle()
+        paragraphStyle.lineBreakMode = .byWordWrapping
+
+        let storage = NSTextStorage(
+            string: text,
+            attributes: [
+                .font: font,
+                .paragraphStyle: paragraphStyle,
+            ]
+        )
+        let container = NSTextContainer(size: NSSize(width: availableWidth, height: CGFloat.greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        container.maximumNumberOfLines = maxLines
+        container.lineBreakMode = .byWordWrapping
+
+        let layoutManager = NSLayoutManager()
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+
+        let totalGlyphs = layoutManager.numberOfGlyphs
+        var lineEnds: [Int] = []
+        var glyphIndex = 0
+        var lastDisplayedGlyphEnd = 0
+        while glyphIndex < totalGlyphs {
+            var lineRange = NSRange(location: 0, length: 0)
+            let rect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &lineRange)
+            if lineRange.length == 0 {
+                break
+            }
+            if rect.width <= 0 && rect.height <= 0 {
+                break
+            }
+            let charRange = layoutManager.characterRange(forGlyphRange: lineRange, actualGlyphRange: nil)
+            lineEnds.append(charRange.location + charRange.length)
+            lastDisplayedGlyphEnd = lineRange.location + lineRange.length
+            glyphIndex = lastDisplayedGlyphEnd
+            if lineEnds.count >= maxLines {
+                break
+            }
+        }
+
+        let visibleCharEnd = lineEnds.last ?? 0
+        let totalUTF16 = (text as NSString).length
+        let hasOverflow = lastDisplayedGlyphEnd < totalGlyphs || visibleCharEnd < totalUTF16
+        return LayoutMetrics(
+            lineCount: lineEnds.count,
+            hasVisualOverflow: hasOverflow,
+            lineEndOffsets: lineEnds
+        )
+    }
+
+    private static func computeMiddleEllipsis(
+        text: String,
+        maxLines: Int,
+        availableWidth: CGFloat,
+        font: NSFont,
+        ellipsisPosition: CGFloat
+    ) -> String {
+        let full = measure(text, maxLines: maxLines, availableWidth: availableWidth, font: font)
+        if !full.hasVisualOverflow {
+            return text
+        }
+
+        let chars = Array(text)
+        guard chars.count > 2 else { return text }
+
+        if maxLines == 1 {
+            return singleLineEllipsis(
+                chars: chars,
+                availableWidth: availableWidth,
+                font: font,
+                ellipsisPosition: ellipsisPosition
+            )
+        }
+
+        return multiLineEllipsis(
+            text: text,
+            chars: chars,
+            maxLines: maxLines,
+            availableWidth: availableWidth,
+            font: font,
+            ellipsisPosition: ellipsisPosition
+        )
+    }
+
+    private static func singleLineEllipsis(
+        chars: [Character],
+        availableWidth: CGFloat,
+        font: NSFont,
+        ellipsisPosition: CGFloat
+    ) -> String {
+        let ellipsis = "…"
+        var left = 1
+        var right = chars.count
+        var bestFit = ellipsis
+
+        while left <= right {
+            let totalLength = (left + right) / 2
+            let availableForText = totalLength - 1
+            if availableForText <= 0 {
+                left = totalLength + 1
+                continue
+            }
+
+            let prefixLength = max(1, Int(CGFloat(availableForText) * ellipsisPosition))
+            let suffixLength = max(0, availableForText - prefixLength)
+
+            var candidate = String(chars.prefix(prefixLength))
+            candidate.append(ellipsis)
+            if suffixLength > 0 && prefixLength + suffixLength <= chars.count {
+                candidate.append(contentsOf: chars.suffix(suffixLength))
+            }
+
+            let metrics = measure(candidate, maxLines: 1, availableWidth: availableWidth, font: font)
+            if !metrics.hasVisualOverflow && metrics.lineCount <= 1 {
+                bestFit = candidate
+                left = totalLength + 1
+            } else {
+                right = totalLength - 1
+            }
+        }
+
+        return bestFit
+    }
+
+    private static func multiLineEllipsis(
+        text: String,
+        chars: [Character],
+        maxLines: Int,
+        availableWidth: CGFloat,
+        font: NSFont,
+        ellipsisPosition: CGFloat
+    ) -> String {
+        let ellipsis = "…"
+        let prior = measure(text, maxLines: maxLines - 1, availableWidth: availableWidth, font: font)
+        guard let splitUTF16 = prior.lineEndOffsets.last, splitUTF16 > 0 else {
+            return singleLineEllipsis(
+                chars: chars,
+                availableWidth: availableWidth,
+                font: font,
+                ellipsisPosition: ellipsisPosition
+            )
+        }
+
+        let nsText = text as NSString
+        let safeSplit = min(splitUTF16, nsText.length)
+        let preservedText = nsText.substring(to: safeSplit)
+        let remainingText = nsText.substring(from: safeSplit).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainingText.isEmpty else {
+            return text
+        }
+
+        let remainingChars = Array(remainingText)
+        var left = 1
+        var right = remainingChars.count + 1
+        var bestFit = preservedText + ellipsis
+
+        while left <= right {
+            let totalLastLineLength = (left + right) / 2
+            let availableForText = totalLastLineLength - 1
+            if availableForText <= 0 {
+                left = totalLastLineLength + 1
+                continue
+            }
+
+            let lastLinePrefixLength = max(1, Int(CGFloat(availableForText) * ellipsisPosition))
+            let lastLineSuffixLength = max(0, availableForText - lastLinePrefixLength)
+
+            var candidate = preservedText
+            candidate.append(contentsOf: remainingChars.prefix(lastLinePrefixLength))
+            candidate.append(ellipsis)
+            if lastLineSuffixLength > 0 {
+                candidate.append(contentsOf: chars.suffix(min(lastLineSuffixLength, chars.count)))
+            }
+
+            let metrics = measure(candidate, maxLines: maxLines, availableWidth: availableWidth, font: font)
+            if !metrics.hasVisualOverflow && metrics.lineCount <= maxLines {
+                bestFit = candidate
+                left = totalLastLineLength + 1
+            } else {
+                right = totalLastLineLength - 1
+            }
+        }
+
+        return bestFit
+    }
+}
+
+// MARK: - Off-Main File Metadata Cache & FileBottomSolid Resolver (1:1 with FileBottomSolid.kt)
+
+public struct FileCardMetadata: Equatable, Sendable {
+    public let isDirectory: Bool
+    public let fileSizeBytes: Int64?
+
+    public init(isDirectory: Bool, fileSizeBytes: Int64?) {
+        self.isDirectory = isDirectory
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
+private final class CachedFileCardMetadataBox: NSObject {
+    let metadata: FileCardMetadata
+
+    init(_ metadata: FileCardMetadata) {
+        self.metadata = metadata
+    }
+}
+
+/// Off-main-thread `FileManager` stat cache for File paste cards so directory detection and exact
+/// file size reads never block the UI thread during horizontal scrolling.
+public final class FileCardMetadataCache: @unchecked Sendable {
+    public static let shared = FileCardMetadataCache()
+
+    private let cache = NSCache<NSString, CachedFileCardMetadataBox>()
+    private let lock = NSLock()
+    private var inFlight: [String: [@MainActor (FileCardMetadata?) -> Void]] = [:]
+    private let queue = DispatchQueue(
+        label: "com.crosspaste.macos.file-card-metadata",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    public init(countLimit: Int = 512) {
+        cache.countLimit = countLimit
+    }
+
+    public func cachedMetadata(forPath path: String) -> FileCardMetadata? {
+        cache.object(forKey: path as NSString)?.metadata
+    }
+
+    public func loadMetadata(
+        forPath path: String,
+        completion: @escaping @MainActor (FileCardMetadata?) -> Void
+    ) {
+        if let cached = cachedMetadata(forPath: path) {
+            Task { @MainActor in
+                completion(cached)
+            }
+            return
+        }
+
+        lock.lock()
+        if inFlight[path] != nil {
+            inFlight[path]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[path] = [completion]
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let metadata = Self.readMetadata(atPath: path)
+            if let metadata {
+                self.cache.setObject(CachedFileCardMetadataBox(metadata), forKey: path as NSString)
+            }
+
+            self.lock.lock()
+            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            self.lock.unlock()
+
+            Task { @MainActor in
+                for callback in callbacks {
+                    callback(metadata)
+                }
+            }
+        }
+    }
+
+    public static func readMetadata(atPath path: String) -> FileCardMetadata? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else {
+            return nil
+        }
+        if isDir.boolValue {
+            return FileCardMetadata(isDirectory: true, fileSizeBytes: nil)
+        }
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value
+        return FileCardMetadata(isDirectory: false, fileSizeBytes: size)
+    }
+}
+
+/// 1:1 port of Kotlin `FileDisplayInfo` + `getFileDisplayInfo` + `FilesPreviewBottomBar`
+/// (`FileBottomSolid.kt`, `FilesSidePreviewView.kt`).
+public struct FileCardDisplayInfo: Equatable, Sendable {
+    public let title: String?
+    public let subtitle: String
+
+    public init(title: String?, subtitle: String) {
+        self.title = title
+        self.subtitle = subtitle
+    }
+
+    public static func resolve(
+        fileCount: Int,
+        primaryFileName: String?,
+        primaryFilePath: String?,
+        preview: String,
+        externalFolderName: String?,
+        fallbackSizeBytes: Int64,
+        metadata: FileCardMetadata?,
+        folderLabel: String,
+        inFolderFormatter: (String) -> String
+    ) -> FileCardDisplayInfo {
+        let title: String?
+        let baseSubtitle: String
+
+        if fileCount > 1 {
+            title = nil
+            let trimmedPreview = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            baseSubtitle = trimmedPreview.isEmpty ? (primaryFileName ?? "") : trimmedPreview
+        } else {
+            let resolvedName: String? = {
+                if let name = primaryFileName, !name.isEmpty { return name }
+                if let path = primaryFilePath, !path.isEmpty { return (path as NSString).lastPathComponent }
+                let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }()
+            title = resolvedName
+            if metadata?.isDirectory == true {
+                baseSubtitle = folderLabel
+            } else {
+                let effectiveBytes = metadata?.fileSizeBytes ?? fallbackSizeBytes
+                baseSubtitle = ColorFormatting.formatByteCount(effectiveBytes)
+            }
+        }
+
+        let subtitleParts = [
+            externalFolderName.flatMap { $0.isEmpty ? nil : inFolderFormatter($0) },
+            baseSubtitle.isEmpty ? nil : baseSubtitle,
+        ].compactMap { $0 }
+
+        return FileCardDisplayInfo(
+            title: title,
+            subtitle: subtitleParts.joined(separator: " · ")
+        )
+    }
+}
+
+// MARK: - BottomGradientView (1:1 with Kotlin BottomGradient.kt)
+
+public struct BottomGradientView: View {
+    public static let defaultTextArgb: UInt32 = 0x8A8A_8A8A
+
+    public let text: String
+    public let backgroundArgb: UInt32
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(text: String, backgroundArgb: UInt32) {
+        self.text = text
+        self.backgroundArgb = backgroundArgb
+    }
+
+    public static func resolvedTextColor(forBackgroundArgb backgroundArgb: UInt32) -> Color {
+        let lum = CardColorAccessibility.relativeLuminance(argb: backgroundArgb)
+        // Kotlin `Color(0x8A8A8A8A)` blends into mid-gray HTML backgrounds (~0.22..0.44 luminance).
+        // Preserve the exact Kotlin color on standard light/dark surfaces while guaranteeing legibility
+        // on mid-gray extracted HTML backgrounds.
+        if lum >= 0.18 && lum <= 0.45 {
+            return Color(argb: CardColorAccessibility.bestTextColorArgb(forBackgroundArgb: backgroundArgb)).opacity(0.72)
+        }
+        return Color(argb: Self.defaultTextArgb)
+    }
+
+    public var body: some View {
+        let bg = Color(argb: backgroundArgb)
+        ZStack {
+            LinearGradient(
+                colors: [
+                    bg.opacity(0.2),
+                    bg.opacity(0.8),
+                    bg.opacity(0.9),
+                    bg,
+                    bg,
+                    bg,
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+
+            Text(text)
+                .font(theme.font(size: 12, weight: .medium))
+                .foregroundStyle(Self.resolvedTextColor(forBackgroundArgb: backgroundArgb))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, CrossPasteUISize.medium)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: CrossPasteUISize.xxxLarge)
+    }
+}
+
+// MARK: - URL & File Bottom Solid Bars (1:1 with UrlBottomSolid.kt & FileBottomSolid.kt)
+
+public struct UrlBottomSolidView: View {
+    public let title: String?
+    public let url: String
+    public let cardWidth: CGFloat
+    public let maxLines: Int
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(title: String?, url: String, cardWidth: CGFloat, maxLines: Int = 2) {
+        self.title = title
+        self.url = url
+        self.cardWidth = cardWidth
+        self.maxLines = maxLines
+    }
+
+    public var body: some View {
+        let hasTitle = title.map { !$0.isEmpty } ?? false
+        let displayMaxLines = max(1, hasTitle ? maxLines - 1 : maxLines)
+        let availableWidth = max(1, cardWidth - CrossPasteUISize.tiny * 2)
+        let urlNSFont = CrossPasteFontResolver.nsFont(familyName: theme.fontFamily, size: 12, weight: .regular)
+        let formattedUrl = UrlMiddleEllipsisFormatter.shared.format(
+            url: url,
+            maxLines: displayMaxLines,
+            availableWidth: availableWidth,
+            font: urlNSFont,
+            ellipsisPosition: 0.6
+        )
+
+        VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(theme.font(size: 14, weight: .bold))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Text(formattedUrl)
+                .font(theme.font(size: 12, weight: .regular))
+                .foregroundStyle(theme.onSurface.opacity(0.65))
+                .lineLimit(displayMaxLines)
+                .truncationMode(.tail)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, CrossPasteUISize.tiny)
+        .frame(width: cardWidth, height: CrossPasteUISize.huge, alignment: .leading)
+        .background(theme.topBackground)
+    }
+}
+
+public struct FileBottomSolidView: View {
+    public let displayInfo: FileCardDisplayInfo
+    public let cardWidth: CGFloat
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(displayInfo: FileCardDisplayInfo, cardWidth: CGFloat) {
+        self.displayInfo = displayInfo
+        self.cardWidth = cardWidth
+    }
+
+    public var body: some View {
+        let hasTitle = displayInfo.title.map { !$0.isEmpty } ?? false
+        let subtitleMaxLines = hasTitle ? 1 : 2
+
+        VStack(alignment: .leading, spacing: CrossPasteUISize.tiny4X) {
+            if let title = displayInfo.title, !title.isEmpty {
+                Text(title)
+                    .font(theme.font(size: 14, weight: .bold))
+                    .foregroundStyle(theme.onSurface)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            if !displayInfo.subtitle.isEmpty {
+                Text(displayInfo.subtitle)
+                    .font(theme.font(size: 12, weight: .regular))
+                    .foregroundStyle(theme.onSurface.opacity(0.65))
+                    .lineLimit(subtitleMaxLines)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .padding(CrossPasteUISize.tiny)
+        .frame(width: cardWidth, height: CrossPasteUISize.huge, alignment: .leading)
+        .background(theme.topBackground)
+    }
+}
+
+// MARK: - URL Fallback Icon & Smart OpenGraph Preview (1:1 with PasteUrlIcon.kt + UrlSidePreviewView.kt)
+
+/// 1:1 port of Kotlin `PasteUrlIcon(size = xxxxLarge)` fallback (`urlTypeIconData.IconContent()`):
+/// `36 × 36` rounded-`10` container (`url` pastel bg + `18 pt` `.link` glyph) centered in `48 × 48`.
+public struct UrlPreviewFallbackIconView: View {
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init() {}
+
+    public var body: some View {
+        let urlColors = theme.palette.pasteTypeIcons.url
+        let iconSize = CrossPasteUISize.large // 18 pt
+        let badgeSize = iconSize * 2 // 36 pt
+        ZStack {
+            RoundedRectangle(cornerRadius: CrossPasteUISize.small3X, style: .continuous)
+                .fill(Color(argb: urlColors.bgColor))
+                .frame(width: badgeSize, height: badgeSize)
+            CrossPasteIconView(.link, size: iconSize)
+                .foregroundStyle(Color(argb: urlColors.color))
+        }
+        .frame(width: CrossPasteUISize.xxxxLarge, height: CrossPasteUISize.xxxxLarge)
+    }
+}
+
+/// 1:1 port of Kotlin `UrlSidePreviewView.kt` OpenGraph preview box using `SmartImageDisplayStrategy`.
+public struct SmartUrlPreviewView: View {
+    private enum LoadState {
+        case loading
+        case loaded(NSImage)
+        case failed
+    }
+
+    public let openGraphPath: String?
+    public let containerSize: CGSize
+    public let displayScale: CGFloat
+    public let strategy: SmartImageDisplayStrategy
+    public let forDragSnapshot: Bool
+    public let preloadedSnapshotImage: NSImage?
+    public let onImageResolved: ((NSImage) -> Void)?
+
+    @State private var state: LoadState = .loading
+
+    public init(
+        openGraphPath: String?,
+        containerSize: CGSize,
+        displayScale: CGFloat,
+        strategy: SmartImageDisplayStrategy = .default,
+        forDragSnapshot: Bool = false,
+        preloadedSnapshotImage: NSImage? = nil,
+        onImageResolved: ((NSImage) -> Void)? = nil
+    ) {
+        self.openGraphPath = openGraphPath
+        self.containerSize = containerSize
+        self.displayScale = displayScale
+        self.strategy = strategy
+        self.forDragSnapshot = forDragSnapshot
+        self.preloadedSnapshotImage = preloadedSnapshotImage
+        self.onImageResolved = onImageResolved
+    }
+
+    private var decodeMaxPixelSize: Int {
+        let scale = max(displayScale, 1.0)
+        let targetPx = CGSize(width: containerSize.width * scale, height: containerSize.height * scale)
+        return strategy.computeDecodeMaxPixelSize(srcSize: nil, targetSizePx: targetPx)
+    }
+
+    @ViewBuilder
+    private func renderSmartImage(_ image: NSImage) -> some View {
+        SmartScaledImageView(
+            image: image,
+            sourcePixelSize: nil,
+            containerSize: containerSize,
+            strategy: strategy
+        )
+        .frame(width: containerSize.width, height: containerSize.height)
+        .clipped()
+    }
+
+    public var body: some View {
+        ZStack {
+            if let path = openGraphPath {
+                let maxPx = decodeMaxPixelSize
+                if forDragSnapshot {
+                    if let resolved = preloadedSnapshotImage ?? ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                        renderSmartImage(resolved)
+                    } else {
+                        UrlPreviewFallbackIconView()
+                    }
+                } else if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                    let _ = onImageResolved?(cached)
+                    renderSmartImage(cached)
+                } else {
+                    Group {
+                        switch state {
+                        case .loading, .failed:
+                            UrlPreviewFallbackIconView()
+                        case let .loaded(image):
+                            let _ = onImageResolved?(image)
+                            renderSmartImage(image)
+                        }
+                    }
+                    .task(id: "\(path)#\(maxPx)") {
+                        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: maxPx) {
+                            onImageResolved?(cached)
+                            state = .loaded(cached)
+                            return
+                        }
+                        state = .loading
+                        let expectedPath = path
+                        let expectedPx = maxPx
+                        ImageCache.shared.loadImage(
+                            path: expectedPath,
+                            maxPixelSize: expectedPx
+                        ) { image in
+                            guard openGraphPath == expectedPath && decodeMaxPixelSize == expectedPx else { return }
+                            if let image {
+                                onImageResolved?(image)
+                                state = .loaded(image)
+                            } else {
+                                state = .failed
+                            }
+                        }
+                    }
+                }
+            } else {
+                UrlPreviewFallbackIconView()
+            }
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .clipped()
+    }
+}
+
+// MARK: - Video File Preview (1:1 with Kotlin VideoFilePreviewContent.kt)
+
+/// 1:1 port of Kotlin `VideoFilePreviewContent.kt`:
+/// - Renders the video thumbnail using `SmartImageDisplayStrategy` when available
+/// - Falls back to `NativeMultiFileIconView` (`96 pt`, `AppUISize.massive`) while loading/missing
+/// - Always centers a `60 pt` (`huge`) circular `black @ 0.5` play badge with a `48 pt` (`xxxxLarge`)
+///   white `Play_arrow` glyph over both the thumbnail and the fallback icon.
+public struct VideoFilePreviewView: View {
+    public let videoPath: String
+    public let thumbnail: NSImage?
+    public let containerSize: CGSize
+    public let strategy: SmartImageDisplayStrategy
+
+    public init(
+        videoPath: String,
+        thumbnail: NSImage?,
+        containerSize: CGSize,
+        strategy: SmartImageDisplayStrategy = .default
+    ) {
+        self.videoPath = videoPath
+        self.thumbnail = thumbnail
+        self.containerSize = containerSize
+        self.strategy = strategy
+    }
+
+    public var body: some View {
+        ZStack {
+            if let thumbnail {
+                SmartScaledImageView(
+                    image: thumbnail,
+                    sourcePixelSize: nil,
+                    containerSize: containerSize,
+                    strategy: strategy
+                )
+            } else {
+                NativeMultiFileIconView(
+                    filePaths: [videoPath],
+                    fileCount: 1,
+                    size: CrossPasteUISize.massive
+                )
+            }
+
+            ZStack {
+                Circle()
+                    .fill(Color.black.opacity(0.5))
+                    .frame(width: CrossPasteUISize.huge, height: CrossPasteUISize.huge)
+                CrossPasteIconView(.playArrow, size: CrossPasteUISize.xxxxLarge)
+                    .foregroundStyle(Color.white)
+            }
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .clipped()
+    }
+}

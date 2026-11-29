@@ -3,6 +3,7 @@ import AVFoundation
 import CrossPasteFFI
 import Foundation
 import ImageIO
+import QuickLookThumbnailing
 import SwiftUI
 import UniformTypeIdentifiers
 import Vision
@@ -48,7 +49,8 @@ public final class RichTextPreviewCache: @unchecked Sendable {
         cacheKey: String,
         html: String?,
         rtf: String?,
-        fontSize: CGFloat = 13,
+        fontSize: CGFloat = 14,
+        fontFamily: String? = nil,
         defaultTextColorArgb: Int32? = nil,
         completion: @escaping @MainActor (NSAttributedString?) -> Void
     ) {
@@ -64,13 +66,13 @@ public final class RichTextPreviewCache: @unchecked Sendable {
             if let cachedBox = htmlDocumentCache.object(forKey: docCacheKey) {
                 let document = cachedBox.document
                 Task { @MainActor [weak self] in
-                    let baseFont = NSFont.systemFont(ofSize: fontSize)
+                    let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
                     let rendered = RichTextAttributedAdapter.toAttributedString(
                         document: document,
                         baseFont: baseFont,
                         defaultTextColor: defaultTextColor,
-                        lineHeightMultiple: 1.2
+                        lineHeightMultiple: 1.25
                     )
                     self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
                     completion(rendered)
@@ -82,13 +84,13 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                 let document = CrossPasteFFI.parseHtmlToRichText(html: html)
                 self?.htmlDocumentCache.setObject(CachedRichTextDocumentBox(document), forKey: docCacheKey)
                 Task { @MainActor [weak self] in
-                    let baseFont = NSFont.systemFont(ofSize: fontSize)
+                    let baseFont = CrossPasteFontResolver.nsFont(familyName: fontFamily, size: fontSize, weight: .regular)
                     let defaultTextColor = defaultTextColorArgb.map { NSColor(argb: UInt32(bitPattern: $0)) } ?? .labelColor
                     let rendered = RichTextAttributedAdapter.toAttributedString(
                         document: document,
                         baseFont: baseFont,
                         defaultTextColor: defaultTextColor,
-                        lineHeightMultiple: 1.2
+                        lineHeightMultiple: 1.25
                     )
                     self?.attributedCache.setObject(rendered, forKey: cacheKey as NSString)
                     completion(rendered)
@@ -105,10 +107,30 @@ public final class RichTextPreviewCache: @unchecked Sendable {
                     options: [.documentType: NSAttributedString.DocumentType.rtf],
                     documentAttributes: nil
                 )
-                if let parsed {
-                    self?.attributedCache.setObject(parsed, forKey: cacheKey as NSString)
+                let finalResult: NSAttributedString? = parsed.map { raw in
+                    let mutable = NSMutableAttributedString(attributedString: raw)
+                    let fullRange = NSRange(location: 0, length: mutable.length)
+                    if let defaultTextColorArgb {
+                        let defaultColor = NSColor(argb: UInt32(bitPattern: defaultTextColorArgb))
+                        mutable.enumerateAttribute(.foregroundColor, in: fullRange, options: []) { value, range, _ in
+                            if value == nil {
+                                mutable.addAttribute(.foregroundColor, value: defaultColor, range: range)
+                            }
+                        }
+                    }
+                    mutable.enumerateAttribute(.paragraphStyle, in: fullRange, options: []) { value, range, _ in
+                        let style = (value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle ?? NSMutableParagraphStyle()
+                        if style.lineHeightMultiple == 0 {
+                            style.lineHeightMultiple = 1.25
+                            mutable.addAttribute(.paragraphStyle, value: style, range: range)
+                        }
+                    }
+                    return mutable
                 }
-                completion(parsed)
+                if let finalResult {
+                    self?.attributedCache.setObject(finalResult, forKey: cacheKey as NSString)
+                }
+                completion(finalResult)
             }
             return
         }
@@ -320,6 +342,8 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     ]
 
     private let cache = NSCache<NSString, NSImage>()
+    private let lock = NSLock()
+    private var inFlight: [String: [@MainActor (NSImage?) -> Void]] = [:]
     private let queue = DispatchQueue(
         label: "com.crosspaste.macos.video-thumb",
         qos: .userInitiated,
@@ -339,6 +363,10 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         cache.object(forKey: path as NSString)
     }
 
+    /// Generates a video thumbnail off the main thread using `QLThumbnailGenerator` first
+    /// (1:1 with Kotlin `MacosApi.swift:createVideoThumbnail`, supporting MKV/AVI/WebM/FLV/etc.
+    /// when QuickLook plugins exist) with `AVAssetImageGenerator` fallback, coalescing concurrent
+    /// requests for the same path.
     public func loadThumbnail(
         path: String,
         maxPixelSize: CGFloat = 512,
@@ -351,26 +379,82 @@ public final class VideoThumbnailCache: @unchecked Sendable {
             return
         }
 
+        lock.lock()
+        if inFlight[path] != nil {
+            inFlight[path]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[path] = [completion]
+        lock.unlock()
+
         queue.async { [weak self] in
+            guard let self else { return }
             let url = URL(fileURLWithPath: path)
-            let asset = AVURLAsset(url: url)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
-            let time = CMTime(seconds: 0.1, preferredTimescale: 600)
-            let image: NSImage?
-            if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
-                image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-            } else {
-                image = nil
-            }
+            let image = Self.generateViaQuickLook(url: url, maxPixelSize: maxPixelSize)
+                ?? Self.generateViaAVFoundation(url: url, maxPixelSize: maxPixelSize)
             if let image {
-                self?.cache.setObject(image, forKey: path as NSString)
+                self.cache.setObject(image, forKey: path as NSString)
             }
+
+            self.lock.lock()
+            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            self.lock.unlock()
+
             Task { @MainActor in
-                completion(image)
+                for callback in callbacks {
+                    callback(image)
+                }
             }
         }
+    }
+
+    private static func generateViaQuickLook(url: URL, maxPixelSize: CGFloat) -> NSImage? {
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var image: NSImage?
+            func set(_ img: NSImage?) {
+                lock.lock()
+                image = img
+                lock.unlock()
+            }
+            func get() -> NSImage? {
+                lock.lock()
+                defer { lock.unlock() }
+                return image
+            }
+        }
+
+        let edge = max(maxPixelSize, 200)
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: edge, height: edge),
+            scale: 1.0,
+            representationTypes: .thumbnail
+        )
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = Box()
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+            if let rep, rep.type == .thumbnail {
+                let cg = rep.cgImage
+                box.set(NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + 3.0)
+        return box.get()
+    }
+
+    private static func generateViaAVFoundation(url: URL, maxPixelSize: CGFloat) -> NSImage? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        let time = CMTime(seconds: 0.1, preferredTimescale: 600)
+        guard let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }
 

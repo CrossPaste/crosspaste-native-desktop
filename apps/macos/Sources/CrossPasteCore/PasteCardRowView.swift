@@ -306,6 +306,7 @@ public struct PasteCardRowView: View {
     @State private var richAttributedPreview: AttributedString?
     @State private var videoThumbnail: NSImage?
     @State private var imageMetadata: ImageFileMetadata?
+    @State private var fileMetadata: FileCardMetadata?
     @State private var cachedMultiFileURLs: [URL] = []
     @State private var thumbnailSnapshotBox = SnapshotImageBox()
 
@@ -395,13 +396,32 @@ public struct PasteCardRowView: View {
         resolvedImageMetadata?.isAnimated ?? false
     }
 
+    private var resolvedFileMetadata: FileCardMetadata? {
+        guard card.kind == .file, (card.fileCount ?? 1) <= 1, let path = card.primaryFilePath else {
+            return nil
+        }
+        return fileMetadata ?? FileCardMetadataCache.shared.cachedMetadata(forPath: path)
+    }
+
+    private var singleVideoFilePath: String? {
+        guard card.kind == .file,
+              (card.fileCount ?? 1) == 1,
+              let path = card.primaryFilePath,
+              VideoThumbnailCache.isVideoFile(path: path),
+              resolvedFileMetadata?.isDirectory != true
+        else {
+            return nil
+        }
+        return path
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
 
         ZStack(alignment: .bottomLeading) {
             ZStack {
                 shape
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .fill(theme.pasteBackground)
                     .shadow(color: .black.opacity(isHovered ? 0.18 : 0.08), radius: isHovered ? 4 : 1.5, y: 1)
 
                 CardInteractionOverlay(
@@ -422,7 +442,9 @@ public struct PasteCardRowView: View {
                             videoThumbnail: videoThumbnail,
                             loadedThumbnail: thumbnailSnapshotBox.image(forPath: card.thumbnailPath),
                             isAnimatedImage: resolvedImageIsAnimated,
-                            imageMetadata: resolvedImageMetadata
+                            imageMetadata: resolvedImageMetadata,
+                            fileMetadata: resolvedFileMetadata,
+                            fileIconPaths: resolvedFileIconPaths
                         )
                         return CardDragProvider.makeDraggingItems(
                             for: card,
@@ -458,6 +480,8 @@ public struct PasteCardRowView: View {
                                 loadedThumbnail: nil,
                                 animatedImage: resolvedImageIsAnimated,
                                 imageMetadata: resolvedImageMetadata,
+                                fileMetadata: resolvedFileMetadata,
+                                fileIconPaths: resolvedFileIconPaths,
                                 resolvedTheme: theme,
                                 displayScale: displayScale,
                                 forDragSnapshot: false
@@ -471,7 +495,7 @@ public struct PasteCardRowView: View {
 
                 shape
                     .strokeBorder(
-                        isSelected ? Color.accentColor : Color.primary.opacity(isHovered ? 0.22 : 0.10),
+                        isSelected ? theme.importantColor : (isHovered ? theme.outline.opacity(0.24) : theme.lightBorderColor),
                         lineWidth: isSelected ? SearchWindowMetrics.selectionBorderWidth : 0.5
                     )
                     .allowsHitTesting(false)
@@ -479,7 +503,7 @@ public struct PasteCardRowView: View {
             .frame(width: metrics.cardSize, height: metrics.cardSize)
 
             if showTop9 && index < 9 {
-                top9Badge
+                top9Badge(resolvedTheme: theme)
                     .allowsHitTesting(false)
             }
         }
@@ -524,33 +548,62 @@ public struct PasteCardRowView: View {
                 extractedHeaderArgb = argb
             }
         }
-        .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(colorScheme == .dark ? 1 : 0)") {
+        .task(id: "\(card.id)#\(card.sizeBytes)#\(card.richPreviewHtml?.count ?? 0)#\(card.richPreviewRtf?.count ?? 0)#\(card.richBackgroundArgb ?? 0)#\(theme.isDark ? 1 : 0)#\(theme.fontFamily ?? "")") {
             guard card.kind == .html || card.kind == .rtf else {
                 richAttributedPreview = nil
                 return
             }
-            guard card.richPreviewHtml != nil || card.richPreviewRtf != nil else {
-                richAttributedPreview = nil
-                return
-            }
-            let defaultTextColorArgb: Int32? = card.richBackgroundArgb.map { argb in
-                SearchWindowMetrics.bestTextColor(forBackgroundArgb: argb) == .white
-                    ? Int32(bitPattern: 0xFFFF_FFFF)
-                    : Int32(bitPattern: 0xFF00_0000)
-            }
-            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb ?? 0)-\(colorScheme == .dark ? "d" : "l")"
+            let resolvedColors = CardColorAccessibility.resolveRichTextColors(
+                richBackgroundArgb: card.richBackgroundArgb,
+                theme: theme
+            )
+            let defaultTextColorArgb = Int32(bitPattern: resolvedColors.textArgb)
+            let fontFamily = theme.fontFamily
+            let key = "\(card.id)-\(card.sizeBytes)-\(defaultTextColorArgb)-\(theme.isDark ? "d" : "l")-\(fontFamily ?? "")"
             if let cached = RichTextPreviewCache.shared.cached(key: key) {
                 richAttributedPreview = try? AttributedString(cached, including: \.appKit)
                 return
             }
-            RichTextPreviewCache.shared.loadAttributedString(
-                cacheKey: key,
-                html: card.richPreviewHtml,
-                rtf: card.richPreviewRtf,
-                fontSize: 13,
-                defaultTextColorArgb: defaultTextColorArgb
-            ) { nsAttr in
-                if let nsAttr {
+
+            if card.richPreviewHtml != nil || card.richPreviewRtf != nil {
+                RichTextPreviewCache.shared.loadAttributedString(
+                    cacheKey: key,
+                    html: card.richPreviewHtml,
+                    rtf: card.richPreviewRtf,
+                    fontSize: 14,
+                    fontFamily: fontFamily,
+                    defaultTextColorArgb: defaultTextColorArgb
+                ) { nsAttr in
+                    if let nsAttr {
+                        richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
+                    }
+                }
+                return
+            }
+
+            // Large RTF (> 16 KiB omitted from lightweight HistorySnapshot): load on demand up to 2 MiB
+            // so rich-text previews still render without bloating every history snapshot.
+            guard card.kind == .rtf else {
+                richAttributedPreview = nil
+                return
+            }
+            let expectedCardId = card.id
+            onLoadDetailForDragAsync { detail in
+                guard let fullRtf = detail?.rtf,
+                      !fullRtf.isEmpty,
+                      fullRtf.utf8.count <= 2 * 1024 * 1024
+                else {
+                    return
+                }
+                RichTextPreviewCache.shared.loadAttributedString(
+                    cacheKey: key,
+                    html: nil,
+                    rtf: fullRtf,
+                    fontSize: 14,
+                    fontFamily: fontFamily,
+                    defaultTextColorArgb: defaultTextColorArgb
+                ) { nsAttr in
+                    guard card.id == expectedCardId, let nsAttr else { return }
                     richAttributedPreview = try? AttributedString(nsAttr, including: \.appKit)
                 }
             }
@@ -571,12 +624,28 @@ public struct PasteCardRowView: View {
                 imageMetadata = metadata
             }
         }
-        .task(id: card.primaryFilePath) {
+        .task(id: "\(card.id)#\(card.primaryFilePath ?? "")#\(card.fileCount ?? 0)") {
             guard card.kind == .file,
-                  (card.fileCount ?? 1) == 1,
+                  (card.fileCount ?? 1) <= 1,
                   let path = card.primaryFilePath,
-                  VideoThumbnailCache.isVideoFile(path: path)
+                  !path.isEmpty
             else {
+                fileMetadata = nil
+                return
+            }
+            if let cached = FileCardMetadataCache.shared.cachedMetadata(forPath: path) {
+                fileMetadata = cached
+                return
+            }
+            fileMetadata = nil
+            let expectedPath = path
+            FileCardMetadataCache.shared.loadMetadata(forPath: expectedPath) { metadata in
+                guard card.primaryFilePath == expectedPath else { return }
+                fileMetadata = metadata
+            }
+        }
+        .task(id: "\(singleVideoFilePath ?? "")#\(Int((metrics.cardSize * max(displayScale, 1.0)).rounded()))") {
+            guard let path = singleVideoFilePath else {
                 videoThumbnail = nil
                 return
             }
@@ -584,7 +653,10 @@ public struct PasteCardRowView: View {
                 videoThumbnail = cached
                 return
             }
-            VideoThumbnailCache.shared.loadThumbnail(path: path) { image in
+            let expectedPath = path
+            let maxPx = max(metrics.cardSize * max(displayScale, 1.0), 400)
+            VideoThumbnailCache.shared.loadThumbnail(path: expectedPath, maxPixelSize: maxPx) { image in
+                guard singleVideoFilePath == expectedPath else { return }
                 videoThumbnail = image
             }
         }
@@ -813,16 +885,21 @@ public struct PasteCardRowView: View {
         videoThumbnail videoThumb: NSImage?,
         loadedThumbnail: NSImage?,
         isAnimatedImage animatedImage: Bool,
-        imageMetadata snapshotImageMetadata: ImageFileMetadata?
+        imageMetadata snapshotImageMetadata: ImageFileMetadata?,
+        fileMetadata snapshotFileMetadata: FileCardMetadata?,
+        fileIconPaths snapshotFileIconPaths: [String]
     ) -> some View {
         let shape = RoundedRectangle(cornerRadius: SearchWindowMetrics.cardCornerRadius, style: .continuous)
         let resolvedTheme = CrossPasteTheme.resolve(isDark: targetColorScheme == .dark, fontFamily: targetFontFamily)
         let effectiveMetadata = snapshotImageMetadata
             ?? card.thumbnailPath.flatMap { ImageMetadataCache.shared.cachedMetadata(forPath: $0) }
+        let effectiveFileMetadata = snapshotFileMetadata
+            ?? card.primaryFilePath.flatMap { FileCardMetadataCache.shared.cachedMetadata(forPath: $0) }
+        let effectiveFileIconPaths = Self.fallbackFileIconPaths(for: card, preferred: snapshotFileIconPaths)
         return ZStack(alignment: .bottomLeading) {
             ZStack {
                 shape
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .fill(resolvedTheme.pasteBackground)
 
                 Group {
                     if card.isLoading {
@@ -845,6 +922,8 @@ public struct PasteCardRowView: View {
                                 loadedThumbnail: loadedThumbnail,
                                 animatedImage: animatedImage,
                                 imageMetadata: effectiveMetadata,
+                                fileMetadata: effectiveFileMetadata,
+                                fileIconPaths: effectiveFileIconPaths,
                                 resolvedTheme: resolvedTheme,
                                 displayScale: targetDisplayScale,
                                 forDragSnapshot: true
@@ -857,14 +936,14 @@ public struct PasteCardRowView: View {
 
                 shape
                     .strokeBorder(
-                        Color.primary.opacity(0.14),
+                        resolvedTheme.lightBorderColor,
                         lineWidth: 0.5
                     )
             }
             .frame(width: metrics.cardSize, height: metrics.cardSize)
 
             if showTop9 && index < 9 {
-                top9Badge
+                top9Badge(resolvedTheme: resolvedTheme)
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardSize)
@@ -902,7 +981,9 @@ public struct PasteCardRowView: View {
         videoThumbnail videoThumb: NSImage? = nil,
         loadedThumbnail: NSImage? = nil,
         isAnimatedImage animatedImage: Bool = false,
-        imageMetadata snapshotImageMetadata: ImageFileMetadata? = nil
+        imageMetadata snapshotImageMetadata: ImageFileMetadata? = nil,
+        fileMetadata snapshotFileMetadata: FileCardMetadata? = nil,
+        fileIconPaths snapshotFileIconPaths: [String] = []
     ) -> NSImage? {
         let size = NSSize(width: metrics.cardSize, height: metrics.cardSize)
         guard size.width > 0, size.height > 0 else {
@@ -923,7 +1004,9 @@ public struct PasteCardRowView: View {
                     videoThumbnail: videoThumb,
                     loadedThumbnail: loadedThumbnail,
                     isAnimatedImage: animatedImage,
-                    imageMetadata: snapshotImageMetadata
+                    imageMetadata: snapshotImageMetadata,
+                    fileMetadata: snapshotFileMetadata,
+                    fileIconPaths: snapshotFileIconPaths
                 )
             )
             renderer.proposedSize = ProposedViewSize(width: size.width, height: size.height)
@@ -953,8 +1036,8 @@ public struct PasteCardRowView: View {
             IconColorExtractor.shared.cachedColorArgb(forPath: $0) ?? nil
         }
         let bgArgb = cachedHeaderArgb ?? headerArgbOverride ?? SearchWindowMetrics.headerBackgroundArgb(for: card.kind, isDark: isDark)
-        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: bgArgb)
-        let nsFg = bestNSColor(forBackgroundArgb: bgArgb)
+        let fg = CardColorAccessibility.bestTextColor(forBackgroundArgb: bgArgb)
+        let nsFg = CardColorAccessibility.bestNSColor(forBackgroundArgb: bgArgb)
 
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
@@ -985,16 +1068,16 @@ public struct PasteCardRowView: View {
                             onEndTitleEdit()
                         }
                     )
-                    .frame(height: 18)
+                    .frame(height: 20)
                 } else if forDragSnapshot {
                     Text(displayTitle)
-                        .crossPasteFont(size: 14, weight: .semibold)
+                        .crossPasteFont(size: 15, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } else {
                     Text(displayTitle)
-                        .crossPasteFont(size: 14, weight: .semibold)
+                        .crossPasteFont(size: 15, weight: .medium)
                         .foregroundStyle(fg)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -1016,9 +1099,10 @@ public struct PasteCardRowView: View {
 
                 if !relativeTime.isEmpty {
                     Text(relativeTime)
-                        .crossPasteFont(size: 11, weight: .light)
-                        .foregroundStyle(fg.opacity(0.85))
+                        .crossPasteFont(size: 12, weight: .light)
+                        .foregroundStyle(fg)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .allowsHitTesting(false)
                 }
             }
@@ -1041,15 +1125,6 @@ public struct PasteCardRowView: View {
             .fill(ColorFormatting.swiftUIColor(fromArgb: bgArgb))
             .allowsHitTesting(false)
         )
-    }
-
-    private func bestNSColor(forBackgroundArgb argb: Int32) -> NSColor {
-        let c = ColorFormatting.components(fromArgb: argb)
-        func linearize(_ channel: Double) -> Double {
-            channel <= 0.03928 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
-        }
-        let luminance = 0.2126 * linearize(c.red) + 0.7152 * linearize(c.green) + 0.0722 * linearize(c.blue)
-        return luminance > 0.45 ? NSColor.black.withAlphaComponent(0.88) : NSColor.white
     }
 
     @ViewBuilder
@@ -1079,10 +1154,8 @@ public struct PasteCardRowView: View {
     private func defaultSideTypeIcon(isDark: Bool) -> some View {
         let iconColors = SearchWindowMetrics.defaultTypeIconColors(for: card.kind, isDark: isDark)
         let iconBoxSize = min(SearchWindowMetrics.defaultSideIconSize, metrics.cardTitleHeight)
-        return Image(systemName: SearchWindowMetrics.symbolName(for: card.kind))
-            .font(.system(size: min(30, iconBoxSize * 0.62), weight: .regular))
+        return CrossPasteIconView(SearchWindowMetrics.icon(for: card.kind), size: iconBoxSize)
             .foregroundStyle(ColorFormatting.swiftUIColor(fromArgb: iconColors.foregroundArgb))
-            .frame(width: iconBoxSize, height: iconBoxSize)
             .padding(.horizontal, SearchWindowMetrics.defaultSideIconHorizontalPadding)
             .frame(height: metrics.cardTitleHeight)
             .background(
@@ -1106,13 +1179,15 @@ public struct PasteCardRowView: View {
         loadedThumbnail: NSImage?,
         animatedImage: Bool,
         imageMetadata: ImageFileMetadata?,
+        fileMetadata: FileCardMetadata?,
+        fileIconPaths: [String],
         resolvedTheme: CrossPasteTheme,
         displayScale targetDisplayScale: CGFloat,
         forDragSnapshot: Bool
     ) -> some View {
         switch card.kind {
         case .color:
-            colorContent
+            colorContent(resolvedTheme: resolvedTheme)
         case .image:
             imageContent(
                 animatedImage: animatedImage,
@@ -1125,84 +1200,115 @@ public struct PasteCardRowView: View {
         case .url:
             urlContent(
                 loadedThumbnail: loadedThumbnail,
+                resolvedTheme: resolvedTheme,
+                displayScale: targetDisplayScale,
                 forDragSnapshot: forDragSnapshot
             )
         case .file:
-            fileContent(videoThumb: videoThumb)
+            fileContent(
+                videoThumb: videoThumb,
+                fileMetadata: fileMetadata,
+                fileIconPaths: fileIconPaths,
+                resolvedTheme: resolvedTheme
+            )
         case .html, .rtf:
-            richTextContent(richPreview: richPreview)
+            richTextContent(
+                richPreview: richPreview,
+                resolvedTheme: resolvedTheme
+            )
         case .text, .unknown:
-            textContent
+            textContent(resolvedTheme: resolvedTheme)
         }
     }
 
-    private var textContent: some View {
+    /// 1:1 with `TextSidePreviewView.kt`: `12 pt` padding, `15..16 pt` auto-sized `pasteTextStyle`,
+    /// `9` max lines with ellipsis, and `BottomGradient` character count.
+    private func textContent(resolvedTheme: CrossPasteTheme) -> some View {
         ZStack(alignment: .bottom) {
             Text(card.preview)
-                .crossPasteFont(size: 13)
-                .foregroundStyle(.primary)
+                .font(resolvedTheme.font(size: 16, weight: .regular))
+                .minimumScaleFactor(15.0 / 16.0)
+                .lineSpacing(4)
+                .foregroundStyle(resolvedTheme.onBackground)
                 .lineLimit(9)
+                .truncationMode(.tail)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(12)
+                .padding(CrossPasteUISize.small2X)
 
             if let charCount = card.charCount {
-                bottomGradientBar(
+                BottomGradientView(
                     text: localeStore.t("character_count", ["count": "\(charCount)"]),
-                    backgroundColor: Color(nsColor: .controlBackgroundColor)
+                    backgroundArgb: resolvedTheme.palette.ui.pasteBackground
                 )
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
+        .background(resolvedTheme.pasteBackground)
     }
 
-    /// 1:1 with `RichTextSidePreviewView.kt`: renders styled HTML/RTF preview with extracted background color.
-    private func richTextContent(richPreview: AttributedString?) -> some View {
-        let bgColor: Color = card.richBackgroundArgb.map {
-            ColorFormatting.swiftUIColor(fromArgb: $0)
-        } ?? Color(nsColor: .controlBackgroundColor)
-        let fallbackFg: Color = card.richBackgroundArgb.map {
-            SearchWindowMetrics.bestTextColor(forBackgroundArgb: $0)
-        } ?? .primary
+    /// 1:1 with `RichTextSidePreviewView.kt`: composites translucent extracted HTML/RTF background
+    /// over `theme.background`, picks theme-polarity-matched ink, and matches `BottomGradient` to it.
+    private func richTextContent(
+        richPreview: AttributedString?,
+        resolvedTheme: CrossPasteTheme
+    ) -> some View {
+        let resolvedColors = CardColorAccessibility.resolveRichTextColors(
+            richBackgroundArgb: card.richBackgroundArgb,
+            theme: resolvedTheme
+        )
+        let bgColor = Color(argb: resolvedColors.backgroundArgb)
+        let fallbackFg = Color(argb: resolvedColors.textArgb)
 
         return ZStack(alignment: .bottom) {
             Group {
                 if let attributed = richPreview {
                     Text(attributed)
                         .lineLimit(9)
+                        .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .padding(12)
+                        .padding(CrossPasteUISize.small2X)
                 } else {
                     Text(card.preview)
-                        .crossPasteFont(size: 13)
+                        .font(resolvedTheme.font(size: 14, weight: .regular))
                         .foregroundStyle(fallbackFg)
                         .lineLimit(9)
+                        .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        .padding(12)
+                        .padding(CrossPasteUISize.small2X)
                 }
             }
             .background(bgColor)
 
             if let charCount = card.charCount {
-                bottomGradientBar(
+                BottomGradientView(
                     text: localeStore.t("character_count", ["count": "\(charCount)"]),
-                    backgroundColor: bgColor
+                    backgroundArgb: resolvedColors.backgroundArgb
                 )
             }
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
-    private var colorContent: some View {
+    /// 1:1 with `ColorSidePreviewView.kt`: full-bleed color over `pasteBackground` with centered
+    /// `headlineSmall` (`24 pt`) `#RRGGBBAA` hex string in WCAG contrast text color.
+    private func colorContent(resolvedTheme: CrossPasteTheme) -> some View {
         let argb = card.colorArgb ?? Int32(bitPattern: 0xFF80_8080)
-        let color = ColorFormatting.swiftUIColor(fromArgb: argb)
-        let fg = SearchWindowMetrics.bestTextColor(forBackgroundArgb: argb)
+        let rawBits = UInt32(bitPattern: argb)
+        let compositedBits = ((rawBits >> 24) & 0xFF) == 0xFF
+            ? rawBits
+            : TagChipPalette.compositeOver(
+                foregroundArgb: rawBits,
+                backgroundArgb: resolvedTheme.palette.ui.pasteBackground
+            )
+        let fg = CardColorAccessibility.bestTextColor(forBackgroundArgb: compositedBits)
         return ZStack {
-            color
-            Text(ColorFormatting.hexString(fromArgb: argb))
-                .font(.system(size: 20, weight: .semibold, design: .monospaced))
+            resolvedTheme.pasteBackground
+            ColorFormatting.swiftUIColor(fromArgb: argb)
+            Text(ColorFormatting.kotlinColorHexString(fromArgb: argb))
+                .font(resolvedTheme.font(size: 24, weight: .regular))
                 .foregroundStyle(fg)
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
@@ -1323,98 +1429,104 @@ public struct PasteCardRowView: View {
         .clipped()
     }
 
-    /// 1:1 with `UrlSidePreviewView.kt`: OpenGraph thumbnail above `60pt` bottom solid bar, globe fallback.
-    private func urlContent(loadedThumbnail: NSImage?, forDragSnapshot: Bool) -> some View {
-        VStack(spacing: 0) {
-            ZStack {
-                if let ogPath = card.thumbnailPath {
-                    if forDragSnapshot {
-                        if let image = loadedThumbnail
-                            ?? ImageCache.shared.cachedImage(forPath: ogPath, maxPixelSize: 512)
-                        {
-                            Image(nsImage: image)
-                                .resizable()
-                                .interpolation(.high)
-                                .scaledToFit()
-                        } else {
-                            Image(systemName: "globe")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.secondary.opacity(0.65))
-                        }
-                    } else {
-                        AsyncCachedImage(
-                            path: ogPath,
-                            maxPixelSize: 512,
-                            onImageResolved: { image in
-                                thumbnailSnapshotBox.store(image, forPath: ogPath)
-                            },
-                            placeholder: {
-                                Image(systemName: "globe")
-                                    .font(.system(size: 40))
-                                    .foregroundStyle(.secondary.opacity(0.65))
-                            },
-                            failure: {
-                                Image(systemName: "globe")
-                                    .font(.system(size: 40))
-                                    .foregroundStyle(.secondary.opacity(0.65))
-                            }
-                        )
-                    }
-                } else {
-                    Image(systemName: "globe")
-                        .font(.system(size: 40))
-                        .foregroundStyle(.secondary.opacity(0.65))
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+    /// 1:1 with `UrlSidePreviewView.kt` + `UrlBottomSolid.kt`: OpenGraph thumbnail rendered with
+    /// `SmartImageDisplayStrategy` above `60 pt` `topBackground` bottom solid bar with scheme-stripped
+    /// 60% middle ellipsis and `PasteUrlIcon` fallback.
+    private func urlContent(
+        loadedThumbnail: NSImage?,
+        resolvedTheme: CrossPasteTheme,
+        displayScale targetDisplayScale: CGFloat,
+        forDragSnapshot: Bool
+    ) -> some View {
+        let previewHeight = max(1, metrics.cardContentHeight - CrossPasteUISize.huge)
+        let previewSize = CGSize(width: metrics.cardSize, height: previewHeight)
 
-            VStack(alignment: .leading, spacing: 2) {
-                if let urlTitle = card.urlTitle, !urlTitle.isEmpty {
-                    Text(urlTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        return VStack(spacing: 0) {
+            SmartUrlPreviewView(
+                openGraphPath: card.thumbnailPath,
+                containerSize: previewSize,
+                displayScale: targetDisplayScale,
+                strategy: .default,
+                forDragSnapshot: forDragSnapshot,
+                preloadedSnapshotImage: loadedThumbnail,
+                onImageResolved: { image in
+                    if let ogPath = card.thumbnailPath {
+                        thumbnailSnapshotBox.store(image, forPath: ogPath)
+                    }
                 }
-                Text(card.urlRaw ?? card.preview)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(card.urlTitle == nil ? 2 : 1)
-            }
-            .padding(.horizontal, 8)
-            .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
-            .background(Color.primary.opacity(0.05))
+            )
+            .background(resolvedTheme.pasteBackground)
+
+            UrlBottomSolidView(
+                title: card.urlTitle,
+                url: card.urlRaw ?? card.preview,
+                cardWidth: metrics.cardSize,
+                maxLines: 2
+            )
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
-    /// 1:1 with `FilesSidePreviewView.kt`: single-video thumbnail or file icon + count badge + bottom solid bar.
-    private func fileContent(videoThumb: NSImage?) -> some View {
-        VStack(spacing: 0) {
+    /// 1:1 with `FilesSidePreviewView.kt` + `VideoFilePreviewContent.kt` + `FileBottomSolid.kt`:
+    /// single-video smart thumbnail + centered `60 pt` play overlay or `96 pt` stacked native file
+    /// icons + Material 3 count badge + `60 pt` `topBackground` bottom bar with size/folder/multi-file list.
+    private func fileContent(
+        videoThumb: NSImage?,
+        fileMetadata: FileCardMetadata?,
+        fileIconPaths: [String],
+        resolvedTheme: CrossPasteTheme
+    ) -> some View {
+        let previewHeight = max(1, metrics.cardContentHeight - CrossPasteUISize.huge)
+        let previewSize = CGSize(width: metrics.cardSize, height: previewHeight)
+        let count = Int(card.fileCount ?? 1)
+        let isSingleVideo: Bool = {
+            guard count == 1,
+                  let path = card.primaryFilePath,
+                  VideoThumbnailCache.isVideoFile(path: path),
+                  fileMetadata?.isDirectory != true
+            else {
+                return false
+            }
+            return true
+        }()
+        let displayInfo = FileCardDisplayInfo.resolve(
+            fileCount: count,
+            primaryFileName: card.primaryFileName,
+            primaryFilePath: card.primaryFilePath,
+            preview: card.preview,
+            externalFolderName: card.externalFolderName,
+            fallbackSizeBytes: card.sizeBytes,
+            metadata: fileMetadata,
+            folderLabel: localeStore.t("folder"),
+            inFolderFormatter: { folder in
+                localeStore.t("in_folder", ["folder": folder])
+            }
+        )
+
+        return VStack(spacing: 0) {
             ZStack {
-                if let videoImage = videoThumb {
-                    Image(nsImage: videoImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipped()
-                    Image(systemName: "play.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .shadow(color: .black.opacity(0.45), radius: 4)
+                resolvedTheme.pasteBackground
+
+                if isSingleVideo, let videoPath = card.primaryFilePath {
+                    VideoFilePreviewView(
+                        videoPath: videoPath,
+                        thumbnail: videoThumb,
+                        containerSize: previewSize,
+                        strategy: .default
+                    )
                 } else {
                     NativeMultiFileIconView(
-                        filePaths: resolvedFileIconPaths,
-                        fileCount: Int(card.fileCount ?? 1),
-                        size: 76
+                        filePaths: fileIconPaths,
+                        fileCount: count,
+                        size: CrossPasteUISize.massive
                     )
                 }
 
-                if let count = card.fileCount, count > 1 {
+                if count > 1 {
                     VStack {
                         HStack {
                             Spacer()
-                            ImageCountBadgeView(count: count)
+                            ImageCountBadgeView(count: UInt32(count))
                                 .padding(.top, CrossPasteUISize.medium)
                                 .padding(.trailing, CrossPasteUISize.medium)
                         }
@@ -1422,32 +1534,24 @@ public struct PasteCardRowView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(width: previewSize.width, height: previewSize.height)
             .clipped()
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(card.primaryFileName ?? card.preview)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(card.externalFolderName == nil ? 2 : 1)
-
-                if let folder = card.externalFolderName {
-                    Text(localeStore.t("in_folder", ["folder": folder]))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(width: metrics.cardSize, height: SearchWindowMetrics.bottomBarHeight, alignment: .leading)
-            .background(Color.primary.opacity(0.05))
+            FileBottomSolidView(
+                displayInfo: displayInfo,
+                cardWidth: metrics.cardSize
+            )
         }
         .frame(width: metrics.cardSize, height: metrics.cardContentHeight)
     }
 
     private var resolvedFileIconPaths: [String] {
-        if !cachedMultiFileURLs.isEmpty {
-            return cachedMultiFileURLs.map(\.path)
+        Self.fallbackFileIconPaths(for: card, preferred: cachedMultiFileURLs.map(\.path))
+    }
+
+    private static func fallbackFileIconPaths(for card: PasteCardViewModel, preferred: [String]) -> [String] {
+        if !preferred.isEmpty {
+            return preferred
         }
         if let primary = card.primaryFilePath, !primary.isEmpty {
             return [primary]
@@ -1458,31 +1562,13 @@ public struct PasteCardRowView: View {
         return []
     }
 
-    private func bottomGradientBar(text: String, backgroundColor: Color) -> some View {
-        Text(text)
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .background(
-                LinearGradient(
-                    colors: [
-                        backgroundColor.opacity(0),
-                        backgroundColor.opacity(0.92),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-    }
-
-    private var top9Badge: some View {
+    private func top9Badge(resolvedTheme: CrossPasteTheme) -> some View {
         Text("#\(index + 1)")
-            .font(.system(size: 10, weight: .bold, design: .monospaced))
-            .foregroundStyle(.white)
+            .font(resolvedTheme.font(size: 12, weight: .medium))
+            .foregroundStyle(resolvedTheme.onPrimary)
             .frame(minWidth: 20, minHeight: 16)
             .padding(.horizontal, 2)
-            .background(Color.accentColor)
+            .background(resolvedTheme.importantColor)
             .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
             .padding(.leading, 16)
             .padding(.bottom, 8)

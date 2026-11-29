@@ -101,12 +101,7 @@ public struct SearchWindowMetrics: Equatable, Sendable {
     /// Returns black or white for best readability against an ARGB background, matching Kotlin
     /// `ColorAccessibility.getBestTextColor()`.
     public static func bestTextColor(forBackgroundArgb argb: Int32) -> Color {
-        let c = ColorFormatting.components(fromArgb: argb)
-        func linearize(_ channel: Double) -> Double {
-            channel <= 0.03928 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
-        }
-        let luminance = 0.2126 * linearize(c.red) + 0.7152 * linearize(c.green) + 0.0722 * linearize(c.blue)
-        return luminance > 0.45 ? Color.black.opacity(0.88) : Color.white
+        CardColorAccessibility.bestTextColor(forBackgroundArgb: argb)
     }
 
     public static func defaultTypeTitle(for kind: PasteKind) -> String {

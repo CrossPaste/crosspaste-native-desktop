@@ -50,6 +50,17 @@ public enum ColorFormatting {
         return String(format: "#%02X%02X%02X%02X", r, g, b, a)
     }
 
+    /// Formats a signed 32-bit ARGB integer (`0xAARRGGBB`) identically to Kotlin
+    /// `PasteColor.toHexString()`: always 8 uppercase hex digits `#RRGGBBAA` (alpha last).
+    public static func kotlinColorHexString(fromArgb argb: Int32) -> String {
+        let bits = UInt32(bitPattern: argb)
+        let a = (bits >> 24) & 0xFF
+        let r = (bits >> 16) & 0xFF
+        let g = (bits >> 8) & 0xFF
+        let b = bits & 0xFF
+        return String(format: "#%02X%02X%02X%02X", r, g, b, a)
+    }
+
     /// Parses `#RRGGBB` (alpha = `0xFF`) or `#RRGGBBAA` (alpha last) into a signed 32-bit ARGB integer,
     /// matching Kotlin `PasteContentEditor.parseColorHex`.
     public static func parseHexColor(_ raw: String) -> Int32? {

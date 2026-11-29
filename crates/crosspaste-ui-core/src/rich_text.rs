@@ -705,6 +705,177 @@ fn paragraph_needs_pre_wrap(paragraph: &RichTextParagraph) -> bool {
     ends_with_space
 }
 
+/// Kotlin `HtmlUtils.PREVIEW_MAX_LINES`: maximum estimated visual lines kept in an HTML card preview.
+pub const PREVIEW_MAX_LINES: usize = 20;
+/// Kotlin `HtmlUtils.PREVIEW_CHARS_PER_LINE`: estimated characters per visual line for preview truncation.
+pub const PREVIEW_CHARS_PER_LINE: usize = 80;
+/// Upper byte bound for parsing large clipboard HTML during history snapshot generation.
+pub const MAX_HTML_PREVIEW_PARSE_BYTES: usize = 512 * 1024;
+/// Maximum open-tag nesting depth allowed before skipping `html5ever` preview truncation to avoid
+/// quadratic tree construction on pathological input.
+const MAX_PREVIEW_HTML_NESTING_DEPTH: usize = 256;
+
+/// Truncates a [`RichTextDocument`] to fit within `max_lines` estimated visual lines at
+/// `chars_per_line` characters per line, mirroring Kotlin `HtmlUtils.truncateForPreview`.
+pub fn truncate_rich_text_for_preview(
+    doc: &RichTextDocument,
+    max_lines: usize,
+    chars_per_line: usize,
+) -> RichTextDocument {
+    let chars_per_line = chars_per_line.max(1);
+    if max_lines == 0 {
+        return RichTextDocument::default().normalized();
+    }
+
+    let normalized = doc.normalized();
+    let mut out_paragraphs: Vec<RichTextParagraph> = Vec::new();
+    let mut used_lines = 0usize;
+
+    for para in &normalized.paragraphs {
+        if used_lines >= max_lines {
+            break;
+        }
+        let remaining_lines = max_lines - used_lines;
+        let para_chars: usize = para.runs.iter().map(|r| r.text.chars().count()).sum();
+        if para_chars == 0 {
+            out_paragraphs.push(RichTextParagraph::default());
+            used_lines += 1;
+            continue;
+        }
+
+        let estimated_lines = para_chars.div_ceil(chars_per_line).max(1);
+        if estimated_lines <= remaining_lines {
+            out_paragraphs.push(para.clone());
+            used_lines += estimated_lines;
+        } else {
+            let mut char_budget = remaining_lines.saturating_mul(chars_per_line);
+            let mut truncated_runs = Vec::new();
+            for run in &para.runs {
+                if char_budget == 0 {
+                    break;
+                }
+                let run_len = run.text.chars().count();
+                if run_len <= char_budget {
+                    truncated_runs.push(run.clone());
+                    char_budget -= run_len;
+                } else {
+                    let prefix: String = run.text.chars().take(char_budget).collect();
+                    if !prefix.is_empty() {
+                        truncated_runs.push(RichTextRun::new(prefix, run.style));
+                    }
+                    char_budget = 0;
+                }
+            }
+            out_paragraphs.push(RichTextParagraph {
+                runs: truncated_runs,
+            });
+            break;
+        }
+    }
+
+    RichTextDocument {
+        paragraphs: out_paragraphs,
+    }
+    .normalized()
+}
+
+/// Linear-time heuristic checking whether `html` appears to nest tags deeper than `max_depth`,
+/// guarding `html5ever` against quadratic tree-builder slowdown on pathological markup.
+fn exceeds_html_nesting_depth(html: &str, max_depth: usize) -> bool {
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'/' => {
+                    depth = depth.saturating_sub(1);
+                }
+                b'!' | b'?' => {}
+                b if b.is_ascii_alphabetic() => {
+                    let name_start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-')
+                    {
+                        i += 1;
+                    }
+                    let tag = &bytes[name_start..i];
+                    let is_void = matches!(
+                        tag.to_ascii_lowercase().as_slice(),
+                        b"area"
+                            | b"base"
+                            | b"br"
+                            | b"col"
+                            | b"embed"
+                            | b"hr"
+                            | b"img"
+                            | b"input"
+                            | b"link"
+                            | b"meta"
+                            | b"param"
+                            | b"source"
+                            | b"track"
+                            | b"wbr"
+                    );
+                    let mut self_closing = false;
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                            self_closing = true;
+                        }
+                        i += 1;
+                    }
+                    if !is_void && !self_closing {
+                        depth += 1;
+                        if depth > max_depth {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Produces a compact HTML preview string bounded to `max_output_bytes` (matching Kotlin
+/// `HtmlUtils.truncateForPreview`), allowing HTML payloads larger than `16 KiB` (such as styled
+/// browser or IDE selections) to keep rich-text card previews instead of degrading to plain text.
+pub fn truncate_html_for_preview(html: &str, max_output_bytes: usize) -> Option<String> {
+    if html.is_empty() || max_output_bytes == 0 {
+        return None;
+    }
+    if html.len() <= max_output_bytes {
+        return Some(html.to_owned());
+    }
+    if html.len() > MAX_HTML_PREVIEW_PARSE_BYTES
+        || exceeds_html_nesting_depth(html, MAX_PREVIEW_HTML_NESTING_DEPTH)
+    {
+        return None;
+    }
+
+    let doc = parse_html_to_rich_text(html);
+    for (lines, chars_per_line) in [
+        (PREVIEW_MAX_LINES, PREVIEW_CHARS_PER_LINE),
+        (10, PREVIEW_CHARS_PER_LINE),
+        (5, 60),
+    ] {
+        let truncated = truncate_rich_text_for_preview(&doc, lines, chars_per_line);
+        if truncated.plain_text().trim().is_empty() {
+            return None;
+        }
+        let serialized = rich_text_to_html(&truncated);
+        if serialized.len() <= max_output_bytes {
+            return Some(serialized);
+        }
+    }
+    None
+}
+
 /// Serializes a [`RichTextDocument`] into clean, escaped HTML (`<p>...</p>` per paragraph).
 ///
 /// Escapes literal `<`, `>`, and `&` in run text so markup-like text round-trips literally without
@@ -1097,5 +1268,47 @@ mod tests {
             Some(0xFF56_9CD6_u32 as i32)
         );
         assert_eq!(doc.paragraphs[0].runs[1].style.background_argb, None);
+    }
+
+    #[test]
+    fn truncate_html_for_preview_passes_through_small_html_and_truncates_large_styled_html() {
+        let small = "<p><b>Hello</b> world</p>";
+        assert_eq!(
+            truncate_html_for_preview(small, 16_384).as_deref(),
+            Some(small)
+        );
+        assert_eq!(truncate_html_for_preview("", 16_384), None);
+
+        // Construct a >24 KiB styled HTML document (simulating browser/IDE selection).
+        let mut large = String::from("<html><body>");
+        for i in 0..300 {
+            large.push_str(&format!(
+                "<p><strong style=\"color: #2563EB;\">Heading {i}</strong> and body text with extra styling content.</p>"
+            ));
+        }
+        large.push_str("</body></html>");
+        assert!(large.len() > 16_384);
+
+        let truncated = truncate_html_for_preview(&large, 16_384)
+            .expect("large styled HTML should yield a compact rich preview");
+        assert!(truncated.len() <= 16_384);
+        assert!(truncated.contains("Heading 0"));
+        assert!(truncated.contains("<b>"));
+        assert!(truncated.contains("#2563EB"));
+        assert!(!truncated.contains("Heading 299"));
+    }
+
+    #[test]
+    fn truncate_html_for_preview_skips_pathologically_deep_nesting() {
+        let mut deep = String::new();
+        for _ in 0..400 {
+            deep.push_str("<div>");
+        }
+        deep.push_str(&"x".repeat(20_000));
+        for _ in 0..400 {
+            deep.push_str("</div>");
+        }
+        assert!(deep.len() > 16_384);
+        assert_eq!(truncate_html_for_preview(&deep, 16_384), None);
     }
 }
