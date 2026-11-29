@@ -207,6 +207,22 @@ final class ImageClipboardParityTests: XCTestCase {
         XCTAssertEqual(meta.pixelHeight, 480)
         XCTAssertGreaterThan(meta.fileSizeBytes, 0)
         XCTAssertFalse(meta.isAnimated)
+
+        // Out-of-range (> Int.max), infinite (> 1e308), and sub-pixel (< 0.5) SVG dimensions must
+        // never crash and should safely omit dimensions.
+        let hugeDigits = String(repeating: "9", count: 30)
+        let infiniteDigits = String(repeating: "9", count: 320)
+        XCTAssertNil(ImageMetadataCache.parseSVGDimensions(fromHeader: #"<svg width="\#(hugeDigits)" height="100"></svg>"#))
+        XCTAssertNil(ImageMetadataCache.parseSVGDimensions(fromHeader: #"<svg viewBox="0 0 \#(infiniteDigits) 100"></svg>"#))
+        XCTAssertNil(ImageMetadataCache.parseSVGDimensions(fromHeader: #"<svg width="0.2" height="0.2"></svg>"#))
+
+        let hugeSvgURL = dir.appendingPathComponent("huge.svg")
+        try #"<svg xmlns="http://www.w3.org/2000/svg" width="\#(hugeDigits)" height="\#(hugeDigits)"></svg>"#
+            .write(to: hugeSvgURL, atomically: true, encoding: .utf8)
+        let hugeMeta = try XCTUnwrap(ImageMetadataCache.readSync(atPath: hugeSvgURL.path))
+        XCTAssertNil(hugeMeta.pixelWidth)
+        XCTAssertNil(hugeMeta.pixelHeight)
+        XCTAssertGreaterThan(hugeMeta.fileSizeBytes, 0)
     }
 
     func testHeicsSequenceDetectedAsAnimatedInMetadataCache() throws {

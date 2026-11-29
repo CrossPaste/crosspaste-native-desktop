@@ -401,8 +401,20 @@ public final class ImageMetadataCache: @unchecked Sendable {
             return Double(tag[valueRange])
         }
 
-        if let w = numericAttribute("width"), let h = numericAttribute("height"), w > 0, h > 0 {
-            return (Int(w.rounded()), Int(h.rounded()))
+        func toPositiveInt(_ value: Double) -> Int? {
+            guard value.isFinite, value > 0 else { return nil }
+            guard let rounded = Int(exactly: value.rounded()), rounded > 0 else {
+                return nil
+            }
+            return rounded
+        }
+
+        if let rawW = numericAttribute("width"),
+           let rawH = numericAttribute("height"),
+           let w = toPositiveInt(rawW),
+           let h = toPositiveInt(rawH)
+        {
+            return (w, h)
         }
 
         let viewBoxPattern = #"\bviewBox\s*=\s*["']\s*[-+0-9.]+\s*[,\s]\s*[-+0-9.]+\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*["']"#
@@ -410,12 +422,12 @@ public final class ImageMetadataCache: @unchecked Sendable {
            let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
            let wRange = Range(match.range(at: 1), in: tag),
            let hRange = Range(match.range(at: 2), in: tag),
-           let w = Double(tag[wRange]),
-           let h = Double(tag[hRange]),
-           w > 0,
-           h > 0
+           let rawW = Double(tag[wRange]),
+           let rawH = Double(tag[hRange]),
+           let w = toPositiveInt(rawW),
+           let h = toPositiveInt(rawH)
         {
-            return (Int(w.rounded()), Int(h.rounded()))
+            return (w, h)
         }
         return nil
     }
