@@ -85,6 +85,71 @@ final class HistoryListenerBridge: HistoryListener, @unchecked Sendable {
     }
 }
 
+/// Latest-value coalescing bridge between Rust's background `SyncProgressListener` callbacks and
+/// the Swift `@MainActor`. Drops queued snapshots immediately once `invalidate()` is called.
+final class SyncProgressListenerBridge: SyncProgressListener, @unchecked Sendable {
+    private let lock = NSLock()
+    private var pendingSnapshot: SyncProgressSnapshot?
+    private var drainScheduled = false
+    private var isActive = true
+    private let onDeliver: @MainActor (SyncProgressSnapshot) -> Void
+
+    init(onDeliver: @escaping @MainActor (SyncProgressSnapshot) -> Void) {
+        self.onDeliver = onDeliver
+    }
+
+    func invalidate() {
+        lock.lock()
+        isActive = false
+        pendingSnapshot = nil
+        lock.unlock()
+    }
+
+    func onSnapshot(snapshot: SyncProgressSnapshot) {
+        let shouldSchedule: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard isActive else { return false }
+            pendingSnapshot = snapshot
+            if drainScheduled {
+                return false
+            }
+            drainScheduled = true
+            return true
+        }()
+
+        guard shouldSchedule else { return }
+
+        Task { @MainActor [weak self] in
+            self?.drainOnMainActor()
+        }
+    }
+
+    @MainActor
+    private func drainOnMainActor() {
+        while true {
+            let next: SyncProgressSnapshot? = {
+                lock.lock()
+                defer { lock.unlock() }
+                guard isActive else {
+                    pendingSnapshot = nil
+                    drainScheduled = false
+                    return nil
+                }
+                if let snapshot = pendingSnapshot {
+                    pendingSnapshot = nil
+                    return snapshot
+                }
+                drainScheduled = false
+                return nil
+            }()
+
+            guard let snapshot = next else { return }
+            onDeliver(snapshot)
+        }
+    }
+}
+
 private struct TailRefreshRequest: Sendable {
     let firstPageItems: [PasteCardViewModel]
     let initialCursor: HistoryCursor
@@ -257,6 +322,7 @@ public final class HistoryStore: ObservableObject {
     @Published public private(set) var pasteTagIdsByPasteId: [Int64: Set<Int64>] = [:]
     @Published public private(set) var failedPasteTagLoads: Set<Int64> = []
     @Published public private(set) var relativeTimeLabels: [Int64: String] = [:]
+    @Published public private(set) var syncProgressByPasteId: [Int64: Float] = [:]
     @Published public var activeDetail: PasteDetailViewModel?
     @Published public var activeColorEdit: ColorEditTarget?
     @Published public private(set) var isLoadingDetail: Bool = false
@@ -352,6 +418,9 @@ public final class HistoryStore: ObservableObject {
     private var host: AppHostProtocol?
     private var subscriptionHandle: SubscriptionHandleProtocol?
     private var listenerBridge: HistoryListenerBridge?
+    private var syncProgressSubscriptionHandle: SyncProgressSubscriptionHandleProtocol?
+    private var syncProgressListenerBridge: SyncProgressListenerBridge?
+    private var lastAppliedSyncProgressRevision: UInt64 = 0
     private var subscriptionEpoch: UInt64 = 0
     private var extraPagesItems: [PasteCardViewModel] = []
     private var nextCursor: HistoryCursor?
@@ -421,6 +490,11 @@ public final class HistoryStore: ObservableObject {
         syncStatus = status
     }
 
+    /// Returns the active file/image sync transfer fraction (`0.0...1.0`) for `pasteId`, if any.
+    public func syncProgress(for pasteId: Int64) -> Float? {
+        syncProgressByPasteId[pasteId]
+    }
+
     public func activateSubscription(host: AppHostProtocol) {
         deactivateSubscription()
 
@@ -436,6 +510,8 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
+        lastAppliedSyncProgressRevision = 0
+        syncProgressByPasteId = [:]
         startRelativeTimeTimer()
         startConnectedDevicesTimer()
         refreshTags()
@@ -452,7 +528,29 @@ public final class HistoryStore: ObservableObject {
         }
         listenerBridge = bridge
 
+        let progressBridge = SyncProgressListenerBridge { [weak self] snapshot in
+            self?.applySyncProgressSnapshot(snapshot)
+        }
+        syncProgressListenerBridge = progressBridge
+
         controlQueue.async { [weak self] in
+            if let progressHandle = try? host.subscribeSyncProgress(listener: progressBridge) {
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        progressHandle.cancel()
+                        return
+                    }
+                    guard self.isSubscribed,
+                          self.subscriptionEpoch == epoch,
+                          self.syncProgressListenerBridge === progressBridge
+                    else {
+                        progressHandle.cancel()
+                        return
+                    }
+                    self.syncProgressSubscriptionHandle = progressHandle
+                }
+            }
+
             do {
                 let handle = try host.subscribeHistory(initialQuery: initialQuery, listener: bridge)
                 Task { @MainActor [weak self] in
@@ -503,6 +601,8 @@ public final class HistoryStore: ObservableObject {
         pendingLoadMore = false
         tailRefreshRetryRequest = nil
         lastAppliedTagVersion = 0
+        lastAppliedSyncProgressRevision = 0
+        syncProgressByPasteId = [:]
         pasteTagIdsByPasteId = [:]
         failedPasteTagLoads = []
         inFlightPasteTagLoads = []
@@ -513,6 +613,24 @@ public final class HistoryStore: ObservableObject {
         listenerBridge = nil
         subscriptionHandle?.cancel()
         subscriptionHandle = nil
+        syncProgressListenerBridge?.invalidate()
+        syncProgressListenerBridge = nil
+        syncProgressSubscriptionHandle?.cancel()
+        syncProgressSubscriptionHandle = nil
+    }
+
+    func applySyncProgressSnapshot(_ snapshot: SyncProgressSnapshot) {
+        guard isSubscribed else { return }
+        guard snapshot.revision > lastAppliedSyncProgressRevision else { return }
+        lastAppliedSyncProgressRevision = snapshot.revision
+        var next: [Int64: Float] = [:]
+        next.reserveCapacity(snapshot.items.count)
+        for item in snapshot.items {
+            next[item.pasteId] = PasteProgressBarMetrics.clampedFraction(item.progress)
+        }
+        if syncProgressByPasteId != next {
+            syncProgressByPasteId = next
+        }
     }
 
     public func updateSearchText(_ newText: String) {

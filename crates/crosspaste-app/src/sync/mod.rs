@@ -8,6 +8,7 @@ pub mod paste_pull_service;
 pub mod paste_pull_trigger;
 pub mod paste_receive;
 pub mod paste_sync_service;
+pub mod progress;
 pub mod push_session_manager;
 mod source_icon_pull;
 pub mod sync_device_manager;

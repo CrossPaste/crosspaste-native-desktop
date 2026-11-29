@@ -58,6 +58,9 @@ use crate::storage::{
     ExportRequest, ExportResult, ImportResult, StorageStatisticsViewModel,
     StorageTransferCoordinator, TransferProgressListener,
 };
+use crate::sync_progress::{
+    SyncProgressListener, SyncProgressService, SyncProgressSnapshot, SyncProgressSubscriptionHandle,
+};
 
 /// Long-lived in-process GUI application host.
 ///
@@ -77,6 +80,7 @@ pub struct AppHost {
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     network_interfaces: Mutex<Option<Arc<NetworkInterfacesService>>>,
+    sync_progress: Mutex<Option<Arc<SyncProgressService>>>,
     shortcuts: Arc<ShortcutsService>,
     devices: Mutex<Option<Arc<DevicesService>>>,
     plugins: Mutex<Option<Arc<PluginsService>>>,
@@ -152,6 +156,10 @@ impl AppHost {
         );
         let network_interfaces = Arc::new(NetworkInterfacesService::new(
             app.network_interface_service().clone(),
+            runtime.clone(),
+        ));
+        let sync_progress = Arc::new(SyncProgressService::new(
+            app.sync_progress().clone(),
             runtime.clone(),
         ));
         let shortcuts = Arc::new(ShortcutsService::new(
@@ -289,6 +297,7 @@ impl AppHost {
             notification_center,
             settings,
             network_interfaces: Mutex::new(Some(network_interfaces)),
+            sync_progress: Mutex::new(Some(sync_progress)),
             shortcuts,
             devices: Mutex::new(Some(devices)),
             plugins: Mutex::new(Some(plugins)),
@@ -437,6 +446,32 @@ impl AppHost {
         listener: Arc<dyn NetworkInterfacesListener>,
     ) -> Result<NetworkInterfacesSubscriptionHandle, UiError> {
         Ok(self.network_interfaces_service()?.subscribe(listener))
+    }
+
+    // MARK: - Sync Transfer Progress
+
+    fn sync_progress_service(&self) -> Result<Arc<SyncProgressService>, UiError> {
+        if !self.is_running() {
+            return Err(UiError::HostStopped);
+        }
+        self.sync_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or(UiError::HostStopped)
+    }
+
+    /// Returns the current ordered list of active file/image sync transfer progress items.
+    pub fn current_sync_progress(&self) -> Result<SyncProgressSnapshot, UiError> {
+        Ok(self.sync_progress_service()?.current_snapshot())
+    }
+
+    /// Subscribes to live, coalesced file/image sync transfer progress snapshots.
+    pub fn subscribe_sync_progress(
+        &self,
+        listener: Arc<dyn SyncProgressListener>,
+    ) -> Result<SyncProgressSubscriptionHandle, UiError> {
+        Ok(self.sync_progress_service()?.subscribe(listener))
     }
 
     /// Notifies the host that the OS reported a network state change (e.g. macOS `NWPathMonitor`).
@@ -1911,6 +1946,14 @@ impl AppHost {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        if let Some(sync_progress) = self
+            .sync_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            sync_progress.shutdown();
+        }
         self.localization.shutdown();
         if let Some(history) = self
             .history
@@ -3839,5 +3882,79 @@ mod tests {
         );
 
         host.shutdown();
+    }
+
+    #[test]
+    fn sync_progress_snapshot_and_subscription_track_transfers_and_release_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let initial = host.current_sync_progress().unwrap();
+        assert!(initial.items.is_empty());
+
+        struct ProgressCollector {
+            snapshots: Mutex<Vec<SyncProgressSnapshot>>,
+            notify: Condvar,
+        }
+        impl SyncProgressListener for ProgressCollector {
+            fn on_snapshot(&self, snapshot: SyncProgressSnapshot) {
+                let mut guard = self.snapshots.lock().unwrap();
+                guard.push(snapshot);
+                self.notify.notify_all();
+            }
+        }
+
+        let listener = Arc::new(ProgressCollector {
+            snapshots: Mutex::new(Vec::new()),
+            notify: Condvar::new(),
+        });
+        let weak = Arc::downgrade(&listener);
+        let _handle = host.subscribe_sync_progress(listener.clone()).unwrap();
+
+        let progress_manager = {
+            let guard = host.service_host.read().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .app()
+                .unwrap()
+                .sync_progress()
+                .clone()
+        };
+        let transfer = progress_manager.start(55, 2);
+        transfer.mark_step(0);
+
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut snaps = listener.snapshots.lock().unwrap();
+            while !snaps.iter().any(|s| {
+                s.items
+                    .iter()
+                    .any(|item| item.paste_id == 55 && (item.progress - 0.5).abs() < f32::EPSILON)
+            }) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "timed out waiting for 50% progress");
+                snaps = listener.notify.wait_timeout(snaps, remaining).unwrap().0;
+            }
+        }
+
+        assert_eq!(host.current_sync_progress().unwrap().items.len(), 1);
+        drop(transfer);
+        assert!(host.current_sync_progress().unwrap().items.is_empty());
+
+        drop(listener);
+        host.shutdown();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak.upgrade().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "AppHost::shutdown must release sync progress listener"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(
+            host.current_sync_progress(),
+            Err(UiError::HostStopped)
+        ));
     }
 }

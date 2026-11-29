@@ -1473,6 +1473,7 @@ public struct HistoryPanelView: View {
                                             isSelected: store.isCardSelected(card.id),
                                             showTop9: store.showTop9Badges,
                                             relativeTime: store.relativeTimeLabel(for: card.id),
+                                            syncProgress: store.syncProgress(for: card.id),
                                             tags: store.tags,
                                             pasteTagsState: store.pasteTagsState(for: card.id),
                                             connectedDevices: store.connectedDevices,
