@@ -154,11 +154,10 @@ internal sealed class BubbleEditorWindow : Window
 
         // Keep the outer bubble shell in physical left-to-right coordinates so the XAML bubble
         // silhouette and Win32 GDI SetWindowRgn stay aligned in RTL locales; RTL is applied only
-        // to the inner editor host (_bodyHost).
+        // to the inner editor host (_bodyHost). Stretch edge-to-edge so fractional DPI rounding
+        // never exposes the raw white WinUI window surface along the bubble perimeter.
         _rootGrid = new Grid
         {
-            Width = BubbleWindowMetrics.WindowWidth,
-            Height = BubbleWindowMetrics.WindowHeight,
             FlowDirection = FlowDirection.LeftToRight,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
@@ -247,15 +246,24 @@ internal sealed class BubbleEditorWindow : Window
         _store.TailCenterFraction = placement.TailCenterFraction;
 
         UpdateBubblePaths();
-        ApplyBubbleRegion(_lastWindowRect, _lastDpiScale, _tailCenterFraction);
 
         if (showAndActivate || _isVisible)
         {
+            Win32Interop.ApplyBubbleWindowStyle(_hwnd, _ownerSearchHwnd);
+            ApplyBubbleRegion(_lastWindowRect, _lastDpiScale, _tailCenterFraction);
             Win32Interop.PositionBubbleWindow(_hwnd, _lastWindowRect, show: showAndActivate, activate: showAndActivate);
             if (showAndActivate)
             {
                 Activate();
+                // WinUI 3 can re-assert default non-client frame attributes on first activation;
+                // re-apply borderless styles and region immediately after Activate().
+                Win32Interop.ApplyBubbleWindowStyle(_hwnd, _ownerSearchHwnd);
+                ApplyBubbleRegion(_lastWindowRect, _lastDpiScale, _tailCenterFraction);
             }
+        }
+        else
+        {
+            ApplyBubbleRegion(_lastWindowRect, _lastDpiScale, _tailCenterFraction);
         }
     }
 
@@ -343,7 +351,9 @@ internal sealed class BubbleEditorWindow : Window
 
         Win32Interop.ApplyBubbleImmersiveDarkMode(_hwnd, palette.IsDark);
 
-        _backgroundPath.Fill = ThemeBrushHelper.BrushFromArgb(palette.Ui.ContentBackground);
+        var bubbleBg = ThemeBrushHelper.BrushFromArgb(palette.Ui.ContentBackground);
+        _rootGrid.Background = bubbleBg;
+        _backgroundPath.Fill = bubbleBg;
         _borderPath.Stroke = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, 0.65);
         _attentionFlashPath.Stroke = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Primary);
 
@@ -559,29 +569,39 @@ internal sealed class BubbleEditorWindow : Window
 
     private void UpdateBubblePaths()
     {
+        var dipWidth = _lastWindowRect.Width > 0 && _lastDpiScale > 0
+            ? _lastWindowRect.Width / _lastDpiScale
+            : BubbleWindowMetrics.WindowWidth;
+        var dipHeight = _lastWindowRect.Height > 0 && _lastDpiScale > 0
+            ? _lastWindowRect.Height / _lastDpiScale
+            : BubbleWindowMetrics.WindowHeight;
+
         _backgroundPath.Data = CreateBubbleGeometry(
-            BubbleWindowMetrics.WindowWidth,
-            BubbleWindowMetrics.WindowHeight,
+            dipWidth,
+            dipHeight,
             BubbleWindowMetrics.CornerRadius,
             BubbleWindowMetrics.TailWidth,
             BubbleWindowMetrics.TailHeight,
-            _tailCenterFraction);
+            _tailCenterFraction,
+            inset: 0.0);
 
         _borderPath.Data = CreateBubbleGeometry(
-            BubbleWindowMetrics.WindowWidth,
-            BubbleWindowMetrics.WindowHeight,
+            dipWidth,
+            dipHeight,
             BubbleWindowMetrics.CornerRadius,
             BubbleWindowMetrics.TailWidth,
             BubbleWindowMetrics.TailHeight,
-            _tailCenterFraction);
+            _tailCenterFraction,
+            inset: 0.5);
 
         _attentionFlashPath.Data = CreateBubbleGeometry(
-            BubbleWindowMetrics.WindowWidth,
-            BubbleWindowMetrics.WindowHeight,
+            dipWidth,
+            dipHeight,
             BubbleWindowMetrics.CornerRadius,
             BubbleWindowMetrics.TailWidth,
             BubbleWindowMetrics.TailHeight,
-            _tailCenterFraction);
+            _tailCenterFraction,
+            inset: 0.0);
     }
 
     private static PathGeometry CreateBubbleGeometry(
@@ -590,55 +610,65 @@ internal sealed class BubbleEditorWindow : Window
         double cornerRadius,
         double tailWidth,
         double tailHeight,
-        double tailCenterFraction)
+        double tailCenterFraction,
+        double inset = 0.0)
     {
-        var cr = Math.Min(cornerRadius, Math.Min(width / 2.0, Math.Max(0.0, (height - tailHeight) / 2.0)));
-        var bodyBottom = Math.Max(cr * 2.0, height - tailHeight);
+        var left = inset;
+        var top = inset;
+        var right = Math.Max(left + 1.0, width - inset);
+        var bottom = Math.Max(top + 1.0, height - inset);
+        var innerWidth = right - left;
+        var innerHeight = bottom - top;
+
+        var cr = Math.Min(
+            Math.Max(0.0, cornerRadius - inset),
+            Math.Min(innerWidth / 2.0, Math.Max(0.0, (innerHeight - tailHeight) / 2.0)));
+        var bodyBottom = Math.Max(top + cr * 2.0, bottom - tailHeight);
         var halfTail = tailWidth / 2.0;
-        var cx = BubbleWindowMetrics.ComputeTailCenterX(width, cr, tailWidth, tailCenterFraction);
+        var cx = left + BubbleWindowMetrics.ComputeTailCenterX(innerWidth, cr, tailWidth, tailCenterFraction);
 
         var figure = new PathFigure
         {
-            StartPoint = new Point(cr, 0),
+            StartPoint = new Point(left + cr, top),
             IsClosed = true,
             IsFilled = true,
         };
 
         // Top edge -> top-right corner
-        figure.Segments.Add(new LineSegment { Point = new Point(width - cr, 0) });
+        figure.Segments.Add(new LineSegment { Point = new Point(right - cr, top) });
         figure.Segments.Add(new ArcSegment
         {
-            Point = new Point(width, cr),
+            Point = new Point(right, top + cr),
             Size = new Size(cr, cr),
             SweepDirection = SweepDirection.Clockwise,
         });
 
         // Right edge -> bottom-right corner
-        figure.Segments.Add(new LineSegment { Point = new Point(width, bodyBottom - cr) });
+        figure.Segments.Add(new LineSegment { Point = new Point(right, bodyBottom - cr) });
         figure.Segments.Add(new ArcSegment
         {
-            Point = new Point(width - cr, bodyBottom),
+            Point = new Point(right - cr, bodyBottom),
             Size = new Size(cr, cr),
             SweepDirection = SweepDirection.Clockwise,
         });
 
         // Bottom edge right of tail -> tail tip -> bottom edge left of tail
         figure.Segments.Add(new LineSegment { Point = new Point(cx + halfTail, bodyBottom) });
-        figure.Segments.Add(new LineSegment { Point = new Point(cx, height) });
+        figure.Segments.Add(new LineSegment { Point = new Point(cx, bottom) });
         figure.Segments.Add(new LineSegment { Point = new Point(cx - halfTail, bodyBottom) });
-        figure.Segments.Add(new LineSegment { Point = new Point(cr, bodyBottom) });
+        figure.Segments.Add(new LineSegment { Point = new Point(left + cr, bodyBottom) });
 
         // Bottom-left corner -> left edge -> top-left corner
         figure.Segments.Add(new ArcSegment
         {
-            Point = new Point(0, bodyBottom - cr),
+            Point = new Point(left, bodyBottom - cr),
             Size = new Size(cr, cr),
             SweepDirection = SweepDirection.Clockwise,
         });
-        figure.Segments.Add(new LineSegment { Point = new Point(0, cr) });
+        figure.Segments.Add(new LineSegment { Point = new Point(left, top + cr) });
         figure.Segments.Add(new ArcSegment
         {
-            Point = new Point(cr, 0),
+            Point = new Point(left + cr, top),
             Size = new Size(cr, cr),
             SweepDirection = SweepDirection.Clockwise,
         });
@@ -2039,6 +2069,7 @@ internal sealed class BubbleEditorWindow : Window
 
     private static void ApplyBorderlessTextInputResources(Control control, uint textColorArgb)
     {
+        control.UseSystemFocusVisuals = false;
         var transparent = new SolidColorBrush(Colors.Transparent);
         var textBrush = ThemeBrushHelper.BrushFromArgb(textColorArgb);
 

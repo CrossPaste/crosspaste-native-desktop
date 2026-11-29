@@ -1338,31 +1338,7 @@ public sealed partial class MainWindow : Window
             _historyStore.EditingTagId = capturedId;
         };
 
-        var menu = new MenuFlyout();
-        var renameItem = new MenuFlyoutItem { Text = _localeStore.T("rename") };
-        renameItem.Click += (_, _) => _historyStore.EditingTagId = capturedId;
-        menu.Items.Add(renameItem);
-
-        var colorSub = new MenuFlyoutSubItem { Text = _localeStore.T("color") };
-        for (var c = 0; c < SearchWindowMetrics.DefaultTagColors.Length; c++)
-        {
-            var swatchArgb = SearchWindowMetrics.DefaultTagColors[c];
-            var swatchItem = new ToggleMenuFlyoutItem
-            {
-                Text = ColorFormatting.ToHexString(unchecked((int)swatchArgb)),
-                IsChecked = tag.Color == swatchArgb,
-            };
-            swatchItem.Click += (_, _) => _ = _historyStore.UpdateTagColorAsync(capturedId, swatchArgb);
-            colorSub.Items.Add(swatchItem);
-        }
-        menu.Items.Add(colorSub);
-
-        menu.Items.Add(new MenuFlyoutSeparator());
-        var deleteItem = new MenuFlyoutItem { Text = _localeStore.T("delete") };
-        deleteItem.Click += (_, _) => _ = _historyStore.DeleteTagAsync(capturedId);
-        menu.Items.Add(deleteItem);
-
-        chip.ContextFlyout = menu;
+        chip.ContextFlyout = BuildTagContextFlyout(tag);
 
         return new Border
         {
@@ -1374,6 +1350,160 @@ public sealed partial class MainWindow : Window
             Padding = new Thickness(1),
             Child = chip,
         };
+    }
+
+    /// <summary>
+    /// Builds a WYSIWYG tag right-click context menu matching macOS <c>TagChipInteractionNSView</c>:
+    /// Rename, an inline horizontal row of 8 circular color swatches, a separator, and Delete.
+    /// </summary>
+    private Flyout BuildTagContextFlyout(PasteTagViewModel tag)
+    {
+        var capturedId = tag.Id;
+        var fontUri = _settingsStore.Snapshot.Font;
+        var transparent = new SolidColorBrush(Colors.Transparent);
+        var hoverBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.06);
+        var pressedBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.12);
+        var textBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        var selectedRingBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface);
+        var hoverRingBrush = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface, 0.45);
+        var plainButtonStyle = Application.Current.Resources["CrossPastePlainButtonStyle"] as Style;
+
+        var presenterStyle = new Style(typeof(FlyoutPresenter));
+        presenterStyle.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(4)));
+        presenterStyle.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 0.0));
+        presenterStyle.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 0.0));
+        presenterStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(8)));
+        presenterStyle.Setters.Add(new Setter(Control.BackgroundProperty, ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHigh)));
+        presenterStyle.Setters.Add(new Setter(Control.BorderBrushProperty, ThemeBrushHelper.BrushFromArgb(_palette.Ui.LightBorderColor)));
+        presenterStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+
+        var flyout = new Flyout
+        {
+            ShouldConstrainToRootBounds = false,
+            FlyoutPresenterStyle = presenterStyle,
+        };
+
+        Button BuildActionRow(string labelText, Action onClick)
+        {
+            var label = new TextBlock
+            {
+                Text = labelText,
+                FontSize = 13,
+                Foreground = textBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            ThemeBrushHelper.ApplyFontFamily(label, fontUri);
+
+            var btn = new Button
+            {
+                Height = 32,
+                MinHeight = 32,
+                MinWidth = 0,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(10, 0, 10, 0),
+                CornerRadius = new CornerRadius(4),
+                BorderThickness = new Thickness(0),
+                Background = transparent,
+                BorderBrush = transparent,
+                Foreground = textBrush,
+                Content = label,
+            };
+            btn.Resources["ButtonBackground"] = transparent;
+            btn.Resources["ButtonBackgroundPointerOver"] = hoverBrush;
+            btn.Resources["ButtonBackgroundPressed"] = pressedBrush;
+            btn.Resources["ButtonBorderBrush"] = transparent;
+            btn.Resources["ButtonBorderBrushPointerOver"] = transparent;
+            btn.Resources["ButtonBorderBrushPressed"] = transparent;
+            btn.Resources["ButtonForeground"] = textBrush;
+            btn.Resources["ButtonForegroundPointerOver"] = textBrush;
+            btn.Resources["ButtonForegroundPressed"] = textBrush;
+            AutomationProperties.SetName(btn, labelText);
+            btn.Click += (_, _) =>
+            {
+                flyout.Hide();
+                onClick();
+            };
+            return btn;
+        }
+
+        var swatchRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Padding = new Thickness(10, 6, 10, 6),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        for (var c = 0; c < SearchWindowMetrics.DefaultTagColors.Length; c++)
+        {
+            var swatchArgb = SearchWindowMetrics.DefaultTagColors[c];
+            var isSelectedColor = tag.Color == swatchArgb;
+
+            var ring = new Border
+            {
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                BorderThickness = new Thickness(isSelectedColor ? 1.8 : 1.2),
+                BorderBrush = isSelectedColor ? selectedRingBrush : transparent,
+                Background = transparent,
+                Child = new Ellipse
+                {
+                    Width = 15,
+                    Height = 15,
+                    Fill = ThemeBrushHelper.BrushFromArgb(unchecked((uint)swatchArgb)),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                },
+            };
+
+            var swatchBtn = new Button
+            {
+                Style = plainButtonStyle,
+                Width = 22,
+                Height = 22,
+                CornerRadius = new CornerRadius(11),
+                Content = ring,
+            };
+            AutomationProperties.SetName(swatchBtn, ColorFormatting.ToHexString(unchecked((int)swatchArgb)));
+
+            if (!isSelectedColor)
+            {
+                swatchBtn.PointerEntered += (_, _) => ring.BorderBrush = hoverRingBrush;
+                swatchBtn.PointerExited += (_, _) => ring.BorderBrush = transparent;
+            }
+
+            swatchBtn.Click += (_, _) =>
+            {
+                flyout.Hide();
+                _ = _historyStore.UpdateTagColorAsync(capturedId, swatchArgb);
+            };
+            swatchRow.Children.Add(swatchBtn);
+        }
+
+        var separator = new Border
+        {
+            Height = 1,
+            Margin = new Thickness(6, 4, 6, 4),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant, 0.45),
+        };
+
+        var menuRoot = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 0,
+            RequestedTheme = _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light,
+            FlowDirection = _localeStore.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+        };
+        menuRoot.Children.Add(BuildActionRow(_localeStore.T("rename"), () => _historyStore.EditingTagId = capturedId));
+        menuRoot.Children.Add(swatchRow);
+        menuRoot.Children.Add(separator);
+        menuRoot.Children.Add(BuildActionRow(_localeStore.T("delete"), () => _ = _historyStore.DeleteTagAsync(capturedId)));
+
+        flyout.Content = menuRoot;
+        return flyout;
     }
 
     private UIElement BuildInlineTagEditor(

@@ -28,9 +28,10 @@ internal static unsafe partial class Win32Interop
     private static partial bool MessageBeep(uint uType);
 
     /// <summary>
-    /// Configures the Bubble Editor HWND as a tool window owned by the Search Window so it stays
-    /// strictly above the Search Window in Z-order and never appears in the taskbar, and disables
-    /// Windows 11 automatic rectangular corner rounding so the custom speech-bubble region renders cleanly.
+    /// Configures the Bubble Editor HWND as a truly borderless tool window owned by the Search
+    /// Window so it stays strictly above the Search Window in Z-order, never appears in the
+    /// taskbar, and carries zero residual Win32 non-client frame or Windows 11 DWM border around
+    /// the custom speech-bubble region.
     /// </summary>
     public static void ApplyBubbleWindowStyle(nint bubbleHwnd, nint ownerSearchHwnd)
     {
@@ -39,15 +40,36 @@ internal static unsafe partial class Win32Interop
             return;
         }
 
-        ApplyToolWindowStyle(bubbleHwnd);
+        var style = GetWindowLongPtr(bubbleHwnd, GwlStyle);
+        var cleanStyle = style & ~(WsCaption | WsThickFrame | WsBorder | WsDlgFrame | WsSysMenu);
+        if (cleanStyle != style)
+        {
+            _ = SetWindowLongPtr(bubbleHwnd, GwlStyle, cleanStyle);
+        }
+
+        var exStyle = GetWindowLongPtr(bubbleHwnd, GwlExStyle);
+        var cleanExStyle = (exStyle & ~(WsExWindowEdge | WsExDlgModalFrame | WsExClientEdge | WsExStaticEdge))
+            | WsExToolWindow;
+        if (cleanExStyle != exStyle)
+        {
+            _ = SetWindowLongPtr(bubbleHwnd, GwlExStyle, cleanExStyle);
+        }
 
         if (ownerSearchHwnd != 0 && ownerSearchHwnd != bubbleHwnd)
         {
             _ = SetWindowLongPtr(bubbleHwnd, GwlpHwndParent, ownerSearchHwnd);
         }
 
-        var cornerPreference = DwmwcpDoNotRound;
-        _ = DwmSetWindowAttribute(bubbleHwnd, DwmwaWindowCornerPreference, &cornerPreference, sizeof(int));
+        ApplySearchWindowDwmBorderless(bubbleHwnd);
+
+        _ = SetWindowPos(
+            bubbleHwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged);
     }
 
     public static void ApplyBubbleImmersiveDarkMode(nint bubbleHwnd, bool isDark)
@@ -59,6 +81,7 @@ internal static unsafe partial class Win32Interop
 
         var darkValue = isDark ? 1 : 0;
         _ = DwmSetWindowAttribute(bubbleHwnd, DwmwaUseImmersiveDarkMode, &darkValue, sizeof(int));
+        ApplySearchWindowDwmBorderless(bubbleHwnd);
     }
 
     /// <summary>

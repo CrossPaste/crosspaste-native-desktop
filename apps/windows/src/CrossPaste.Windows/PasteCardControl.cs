@@ -645,10 +645,23 @@ internal sealed partial class PasteCardControl : UserControl
                 foreach (var tag in _allTags)
                 {
                     var capturedTagId = tag.Id;
+                    var dotIcon = new PathIcon
+                    {
+                        Width = 16,
+                        Height = 16,
+                        Data = new EllipseGeometry
+                        {
+                            Center = new Point(8, 8),
+                            RadiusX = 5.5,
+                            RadiusY = 5.5,
+                        },
+                        Foreground = ThemeBrushHelper.BrushFromArgb(unchecked((uint)tag.Color)),
+                    };
                     var toggleItem = new ToggleMenuFlyoutItem
                     {
                         Text = tag.Name,
                         IsChecked = linkedTags.Contains(capturedTagId),
+                        Icon = dotIcon,
                     };
                     toggleItem.Click += (_, _) => _ = _callbacks.OnTogglePasteTagAsync(_card.Id, capturedTagId);
                     tagsSub.Items.Add(toggleItem);
