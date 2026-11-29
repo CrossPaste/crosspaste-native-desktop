@@ -63,6 +63,7 @@ public sealed partial class MainWindow : Window
     private long? _activeBubblePasteId;
     private nint _previousForegroundHwnd;
     private string? _previousForegroundAppName;
+    private readonly PreviousAppFocusTracker _focusTracker = new();
     private long _panelSessionId;
     private bool _isPanelVisible;
     private bool _isShowingHeightPreview;
@@ -238,14 +239,13 @@ public sealed partial class MainWindow : Window
         _lastTaskbarDeactivateHideTickMs = 0;
 
         var currentForeground = Win32Interop.GetForegroundWindow();
-        if (currentForeground != 0
-            && currentForeground != _hwnd
-            && (_bubbleWindow is null || currentForeground != _bubbleWindow.Hwnd)
-            && !_pastePanelController.OwnsWindowHandle(currentForeground))
-        {
-            _previousForegroundHwnd = currentForeground;
-            _previousForegroundAppName = Win32Interop.GetWindowAppName(currentForeground);
-        }
+        var resolvedTarget = _focusTracker.ResolveTargetForPanelOpen(
+            Win32Interop.InspectForegroundWindow(currentForeground),
+            Win32Interop.InspectForegroundWindow);
+        _previousForegroundHwnd = resolvedTarget;
+        _previousForegroundAppName = resolvedTarget != 0
+            ? Win32Interop.GetWindowAppName(resolvedTarget)
+            : null;
 
         if (_lifecycle.ActiveHost is ICrossPasteHost host)
         {
@@ -304,6 +304,18 @@ public sealed partial class MainWindow : Window
 
     private void HidePanelCore(bool restorePreviousFocus, bool endSession)
     {
+        PrepareHidePanelState(endSession);
+
+        if (restorePreviousFocus)
+        {
+            RestoreForegroundWindow(_previousForegroundHwnd);
+        }
+
+        Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+    }
+
+    private void PrepareHidePanelState(bool endSession)
+    {
         if (endSession)
         {
             Interlocked.Increment(ref _panelSessionId);
@@ -315,12 +327,6 @@ public sealed partial class MainWindow : Window
         _isPanelVisible = false;
         _historyStore.ShowTop9Badges = false;
         _historyStore.Detach();
-        Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
-
-        if (restorePreviousFocus)
-        {
-            RestoreForegroundWindow(_previousForegroundHwnd);
-        }
     }
 
     private void FlushPendingInlineEdits()
@@ -594,12 +600,17 @@ public sealed partial class MainWindow : Window
         }
         _platformHooksInstalled = true;
 
+        _ = Win32Interop.InstallForegroundFocusHook(OnSystemForegroundWindowChanged);
+        _focusTracker.RecordForeground(
+            Win32Interop.InspectForegroundWindow(Win32Interop.GetForegroundWindow()));
         _hotKeyManager.Apply(_shortcutsStore.Snapshot);
         _trayIconAdded = Win32Interop.AddTrayIcon(_hwnd, TrayIconId, _trayTooltip);
     }
 
     private void CleanupPlatformHooks()
     {
+        Win32Interop.RemoveForegroundFocusHook();
+        _focusTracker.Reset();
         _hotKeyManager.UnregisterAll();
         if (_trayIconAdded)
         {
@@ -608,6 +619,16 @@ public sealed partial class MainWindow : Window
         }
         _platformHooksInstalled = false;
         Win32Interop.RemoveWindowMessageHook(_hwnd);
+    }
+
+    private void OnSystemForegroundWindowChanged(nint hwnd)
+    {
+        if (_isQuitting || hwnd == 0)
+        {
+            return;
+        }
+
+        _focusTracker.RecordForeground(Win32Interop.InspectForegroundWindow(hwnd));
     }
 
     private bool HandleWindowMessage(uint msg, nuint wParam, nint lParam)
@@ -2333,6 +2354,7 @@ public sealed partial class MainWindow : Window
 
         var targetHwnd = _previousForegroundHwnd;
         var sessionId = Volatile.Read(ref _panelSessionId);
+        var preparedHideForSession = false;
 
         _pasteController.PerformPaste(
             pasteId,
@@ -2342,21 +2364,31 @@ public sealed partial class MainWindow : Window
             {
                 if (Volatile.Read(ref _panelSessionId) == sessionId && _isPanelVisible)
                 {
-                    HidePanelCore(restorePreviousFocus: false, endSession: false);
+                    PrepareHidePanelState(endSession: false);
+                    preparedHideForSession = true;
                 }
             },
             restoreFocus: () =>
             {
-                if (Volatile.Read(ref _panelSessionId) != sessionId)
+                try
                 {
-                    return false;
+                    if (Volatile.Read(ref _panelSessionId) != sessionId)
+                    {
+                        return false;
+                    }
+                    return RestoreForegroundWindow(targetHwnd);
                 }
-                return RestoreForegroundWindow(targetHwnd);
+                finally
+                {
+                    if (preparedHideForSession)
+                    {
+                        Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
+                    }
+                }
             },
             isTargetForeground: () =>
                 Volatile.Read(ref _panelSessionId) == sessionId
-                && targetHwnd != 0
-                && Win32Interop.GetForegroundWindow() == targetHwnd,
+                && Win32Interop.IsTargetWindowForeground(targetHwnd),
             onComplete: OnPasteCompleted,
             pasteSpec: _shortcutsStore.PasteKeySpec,
             onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily());

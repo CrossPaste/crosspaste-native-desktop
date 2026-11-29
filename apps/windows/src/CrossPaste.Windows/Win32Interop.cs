@@ -92,6 +92,11 @@ internal static unsafe partial class Win32Interop
     private const uint KeyeventfKeyup = 0x0002;
     private const int WhKeyboardLl = 13;
     private const uint LlkhfInjected = 0x10;
+    private const uint EventSystemForeground = 0x0003;
+    private const uint WineventOutOfContext = 0x0000;
+    private const uint WineventSkipOwnProcess = 0x0002;
+    private const uint GaRoot = 2;
+    private const uint GaRootOwner = 3;
 
     private const uint NimAdd = 0x00000000;
     private const uint NimModify = 0x00000001;
@@ -130,6 +135,10 @@ internal static unsafe partial class Win32Interop
     private static Action<uint, bool, bool, bool, bool>? _shortcutCaptureCallback;
     private static uint _captureModifierMask;
     private static readonly HashSet<uint> SwallowedCaptureVks = new();
+
+    private static readonly object ForegroundHookLock = new();
+    private static nint _foregroundEventHook;
+    private static Action<nint>? _foregroundChangedCallback;
 
     private const uint CaptureMaskLCtrl = 1u << 0;
     private const uint CaptureMaskRCtrl = 1u << 1;
@@ -210,6 +219,23 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport("user32.dll")]
     private static partial nint CallNextHookEx(nint hhk, int nCode, nuint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint SetWinEventHook(
+        uint eventMin,
+        uint eventMax,
+        nint hmodWinEventProc,
+        delegate* unmanaged[Stdcall]<nint, uint, nint, int, int, uint, uint, void> pfnWinEventProc,
+        uint idProcess,
+        uint idThread,
+        uint dwFlags);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UnhookWinEvent(nint hWinEventHook);
+
+    [LibraryImport("user32.dll")]
+    private static partial nint GetAncestor(nint hWnd, uint gaFlags);
 
     [LibraryImport("comctl32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -506,6 +532,18 @@ internal static unsafe partial class Win32Interop
             SwpNoMove | SwpNoSize | SwpNoActivate);
     }
 
+    public static string? GetWindowClassName(nint hWnd)
+    {
+        if (hWnd == 0)
+        {
+            return null;
+        }
+
+        var classBuf = stackalloc char[128];
+        var classLen = GetClassName(hWnd, classBuf, 128);
+        return classLen > 0 ? new string(classBuf, 0, classLen).Trim() : null;
+    }
+
     public static bool IsTaskbarOrTrayWindow(nint hWnd)
     {
         if (hWnd == 0)
@@ -513,18 +551,166 @@ internal static unsafe partial class Win32Interop
             return false;
         }
 
-        var classBuf = stackalloc char[128];
-        var classLen = GetClassName(hWnd, classBuf, 128);
-        if (classLen <= 0)
+        if (PreviousAppFocusTracker.IsIgnoredTaskbarOrTrayClassName(GetWindowClassName(hWnd)))
+        {
+            return true;
+        }
+
+        var root = GetAncestor(hWnd, GaRoot);
+        return root != 0
+            && root != hWnd
+            && PreviousAppFocusTracker.IsIgnoredTaskbarOrTrayClassName(GetWindowClassName(root));
+    }
+
+    public static ForegroundWindowInfo InspectForegroundWindow(nint hWnd)
+    {
+        if (hWnd == 0 || !IsWindow(hWnd))
+        {
+            return new ForegroundWindowInfo(
+                Hwnd: hWnd,
+                IsWindow: false,
+                IsVisible: false,
+                IsIconic: false,
+                IsOwnedByCurrentProcess: false,
+                ClassName: null,
+                RootClassName: null);
+        }
+
+        var isVisible = IsWindowVisible(hWnd);
+        var isIconic = IsIconic(hWnd);
+        var isOwned = IsWindowOwnedByCurrentProcess(hWnd);
+        var className = GetWindowClassName(hWnd);
+        var root = GetAncestor(hWnd, GaRoot);
+        var rootClassName = root != 0 && root != hWnd ? GetWindowClassName(root) : null;
+
+        return new ForegroundWindowInfo(
+            Hwnd: hWnd,
+            IsWindow: true,
+            IsVisible: isVisible,
+            IsIconic: isIconic,
+            IsOwnedByCurrentProcess: isOwned,
+            ClassName: className,
+            RootClassName: rootClassName);
+    }
+
+    public static bool IsTargetWindowForeground(nint targetHwnd)
+    {
+        if (targetHwnd == 0)
         {
             return false;
         }
 
-        var className = new string(classBuf, 0, classLen).Trim();
-        return string.Equals(className, "Shell_TrayWnd", StringComparison.Ordinal)
-            || string.Equals(className, "Shell_SecondaryTrayWnd", StringComparison.Ordinal)
-            || string.Equals(className, "NotifyIconOverflowWindow", StringComparison.Ordinal)
-            || string.Equals(className, "TopLevelWindowForOverflowXamlIsland", StringComparison.Ordinal);
+        var foreground = GetForegroundWindow();
+        if (foreground == 0)
+        {
+            return false;
+        }
+
+        if (foreground == targetHwnd)
+        {
+            return true;
+        }
+
+        _ = GetWindowThreadProcessId(targetHwnd, out var targetPid);
+        _ = GetWindowThreadProcessId(foreground, out var foregroundPid);
+        var targetRootOwner = GetAncestor(targetHwnd, GaRootOwner);
+        var foregroundRootOwner = GetAncestor(foreground, GaRootOwner);
+        var fgClassName = GetWindowClassName(foreground);
+        var fgRoot = GetAncestor(foreground, GaRoot);
+        var fgRootClassName = fgRoot != 0 && fgRoot != foreground ? GetWindowClassName(fgRoot) : null;
+
+        return PreviousAppFocusTracker.IsTargetForeground(
+            targetHwnd: targetHwnd,
+            targetRootOwnerHwnd: targetRootOwner,
+            targetProcessId: targetPid,
+            foregroundHwnd: foreground,
+            foregroundRootOwnerHwnd: foregroundRootOwner,
+            foregroundProcessId: foregroundPid,
+            currentProcessId: (uint)Environment.ProcessId,
+            foregroundClassName: fgClassName,
+            foregroundRootClassName: fgRootClassName);
+    }
+
+    public static bool InstallForegroundFocusHook(Action<nint> onForegroundChanged)
+    {
+        RemoveForegroundFocusHook();
+        if (onForegroundChanged is null)
+        {
+            return false;
+        }
+
+        lock (ForegroundHookLock)
+        {
+            _foregroundChangedCallback = onForegroundChanged;
+            var hook = SetWinEventHook(
+                EventSystemForeground,
+                EventSystemForeground,
+                0,
+                &ForegroundEventHookProc,
+                0,
+                0,
+                WineventOutOfContext | WineventSkipOwnProcess);
+            if (hook == 0)
+            {
+                _foregroundChangedCallback = null;
+                return false;
+            }
+
+            _foregroundEventHook = hook;
+            return true;
+        }
+    }
+
+    public static void RemoveForegroundFocusHook()
+    {
+        nint hookToRemove;
+        lock (ForegroundHookLock)
+        {
+            hookToRemove = _foregroundEventHook;
+            _foregroundEventHook = 0;
+            _foregroundChangedCallback = null;
+        }
+
+        if (hookToRemove != 0)
+        {
+            _ = UnhookWinEvent(hookToRemove);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void ForegroundEventHookProc(
+        nint hWinEventHook,
+        uint eventType,
+        nint hWnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        if (eventType != EventSystemForeground || hWnd == 0)
+        {
+            return;
+        }
+
+        Action<nint>? callback;
+        lock (ForegroundHookLock)
+        {
+            callback = _foregroundChangedCallback;
+        }
+
+        if (callback is null)
+        {
+            return;
+        }
+
+        try
+        {
+            callback(hWnd);
+        }
+        catch
+        {
+            // Never throw out of a Win32 WinEvent hook callback.
+        }
     }
 
     public static void ApplyWindowsBlurBackdrop(nint hWnd, bool isDark)

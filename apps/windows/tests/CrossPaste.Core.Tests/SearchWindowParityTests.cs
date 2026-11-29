@@ -338,4 +338,154 @@ public sealed class SearchWindowParityTests
         Assert.Equal(46.0, ThemeModeSliderMetrics.ThumbOffsetX(ThemeMode.System));
         Assert.Equal(92.0, ThemeModeSliderMetrics.ThumbOffsetX(ThemeMode.Dark));
     }
+
+    [Fact]
+    public void PreviousAppFocusTracker_IgnoresTaskbarTrayOverflowAndOwnWindowsButKeepsBrowser()
+    {
+        const nint browserHwnd = 0x1001;
+        const nint trayHwnd = 0x2001;
+        const nint secondaryTrayHwnd = 0x2002;
+        const nint win10OverflowHwnd = 0x2003;
+        const nint win11OverflowHwnd = 0x2004;
+        const nint trayChildHwnd = 0x2005;
+        const nint ownSearchHwnd = 0x3001;
+        const nint hiddenHwnd = 0x4001;
+        const nint minimizedHwnd = 0x4002;
+
+        var browserInfo = new ForegroundWindowInfo(browserHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Chrome_WidgetWin_1");
+        var trayInfo = new ForegroundWindowInfo(trayHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Shell_TrayWnd");
+        var secondaryTrayInfo = new ForegroundWindowInfo(secondaryTrayHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Shell_SecondaryTrayWnd");
+        var win10OverflowInfo = new ForegroundWindowInfo(win10OverflowHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "NotifyIconOverflowWindow");
+        var win11OverflowInfo = new ForegroundWindowInfo(win11OverflowHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "TopLevelWindowForOverflowXamlIsland");
+        var trayChildInfo = new ForegroundWindowInfo(trayChildHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Windows.UI.Input.InputSite.WindowClass", RootClassName: "Shell_TrayWnd");
+        var ownInfo = new ForegroundWindowInfo(ownSearchHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: true, ClassName: "WinUIDesktopWin32WindowClass");
+        var hiddenInfo = new ForegroundWindowInfo(hiddenHwnd, IsWindow: true, IsVisible: false, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Notepad");
+        var minimizedInfo = new ForegroundWindowInfo(minimizedHwnd, IsWindow: true, IsVisible: true, IsIconic: true, IsOwnedByCurrentProcess: false, ClassName: "Notepad");
+
+        var tracker = new PreviousAppFocusTracker();
+
+        // User focuses browser input box.
+        Assert.True(tracker.RecordForeground(browserInfo));
+        Assert.Equal(browserHwnd, tracker.LastTargetHwnd);
+
+        // User clicks taskbar / system tray / overflow flyout / CrossPaste's own window.
+        Assert.False(tracker.RecordForeground(trayInfo));
+        Assert.False(tracker.RecordForeground(secondaryTrayInfo));
+        Assert.False(tracker.RecordForeground(win10OverflowInfo));
+        Assert.False(tracker.RecordForeground(win11OverflowInfo));
+        Assert.False(tracker.RecordForeground(trayChildInfo));
+        Assert.False(tracker.RecordForeground(ownInfo));
+        Assert.False(tracker.RecordForeground(hiddenInfo));
+        Assert.False(tracker.RecordForeground(minimizedInfo));
+
+        // Recorded paste target remains the browser.
+        Assert.Equal(browserHwnd, tracker.LastTargetHwnd);
+
+        // Opening Search Window while taskbar holds foreground resolves back to the browser.
+        var resolved = tracker.ResolveTargetForPanelOpen(
+            trayInfo,
+            hwnd => hwnd == browserHwnd ? browserInfo : default);
+        Assert.Equal(browserHwnd, resolved);
+    }
+
+    [Fact]
+    public void PreviousAppFocusTracker_AcceptsFileExplorerAndClearsClosedTargetOnPanelOpen()
+    {
+        const nint explorerFileWindowHwnd = 0x5001;
+        const nint editorHwnd = 0x5002;
+        const nint trayHwnd = 0x5003;
+
+        var fileExplorerInfo = new ForegroundWindowInfo(explorerFileWindowHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "CabinetWClass");
+        var editorInfo = new ForegroundWindowInfo(editorHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Notepad");
+        var trayInfo = new ForegroundWindowInfo(trayHwnd, IsWindow: true, IsVisible: true, IsIconic: false, IsOwnedByCurrentProcess: false, ClassName: "Shell_TrayWnd");
+
+        var tracker = new PreviousAppFocusTracker();
+
+        // Real File Explorer windows (CabinetWClass) remain valid paste targets.
+        Assert.True(tracker.RecordForeground(fileExplorerInfo));
+        Assert.Equal(explorerFileWindowHwnd, tracker.LastTargetHwnd);
+
+        // Opening via global shortcut while another eligible window is live updates the target immediately.
+        var resolvedEditor = tracker.ResolveTargetForPanelOpen(
+            editorInfo,
+            _ => fileExplorerInfo);
+        Assert.Equal(editorHwnd, resolvedEditor);
+        Assert.Equal(editorHwnd, tracker.LastTargetHwnd);
+
+        // If the previously recorded target window was closed before clicking the tray icon, return 0.
+        var closedEditorInfo = editorInfo with { IsWindow = false, IsVisible = false };
+        var resolvedAfterClose = tracker.ResolveTargetForPanelOpen(
+            trayInfo,
+            _ => closedEditorInfo);
+        Assert.Equal(0, resolvedAfterClose);
+        Assert.Equal(0, tracker.LastTargetHwnd);
+    }
+
+    [Fact]
+    public void PreviousAppFocusTracker_IsTargetForeground_RequiresExactHandleOrSharedRootOwner()
+    {
+        const uint ownPid = 100;
+        const uint browserPid = 200;
+        const uint explorerPid = 300;
+        const nint browserMainHwnd = 0x1100;
+        const nint browserOwnedDialogHwnd = 0x1101;
+        const nint secondBrowserWindowHwnd = 0x1200;
+        const nint fileExplorerDirAHwnd = 0x2100;
+        const nint fileExplorerDirBHwnd = 0x2200;
+        const nint taskbarHwnd = 0x2300;
+        const nint ownHwnd = 0x3100;
+
+        // Exact handle match.
+        Assert.True(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
+
+        // Owned dialog sharing the target's GA_ROOTOWNER in the same process is accepted.
+        Assert.True(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserOwnedDialogHwnd, browserMainHwnd, browserPid,
+            ownPid, "#32770"));
+
+        // Independent sibling top-level window of the same process (e.g. second File Explorer
+        // folder window or second browser window) has its own GA_ROOTOWNER and MUST be rejected.
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            fileExplorerDirBHwnd, fileExplorerDirBHwnd, explorerPid,
+            ownPid, "CabinetWClass"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            secondBrowserWindowHwnd, secondBrowserWindowHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
+
+        // Cross-process window claiming the same root owner must still be rejected.
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            browserOwnedDialogHwnd, browserMainHwnd, explorerPid,
+            ownPid, "#32770"));
+
+        // Taskbar and its child windows never satisfy target focus even if sharing explorer PID.
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            taskbarHwnd, taskbarHwnd, explorerPid,
+            ownPid, "Shell_TrayWnd"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            fileExplorerDirAHwnd, fileExplorerDirAHwnd, explorerPid,
+            0x2301, fileExplorerDirAHwnd, explorerPid,
+            ownPid, "MSTaskSwWClass", "Shell_TrayWnd"));
+
+        // Own process, zero root owner, or zero handles never satisfy target focus.
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownHwnd, ownHwnd, ownPid,
+            ownPid, "WinUIDesktopWin32WindowClass"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            browserMainHwnd, 0, browserPid,
+            browserOwnedDialogHwnd, 0, browserPid,
+            ownPid, "#32770"));
+        Assert.False(PreviousAppFocusTracker.IsTargetForeground(
+            0, 0, 0,
+            browserMainHwnd, browserMainHwnd, browserPid,
+            ownPid, "Chrome_WidgetWin_1"));
+    }
 }
