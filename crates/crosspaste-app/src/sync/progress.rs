@@ -45,26 +45,25 @@ impl TaskTracker {
         true
     }
 
-    fn progress(&self) -> f32 {
-        if self.completed.is_empty() {
-            return 0.0;
-        }
-        (self.completed_count as f32 / self.completed.len() as f32).clamp(0.0, 1.0)
+    fn progress_counts(&self) -> (usize, usize) {
+        (self.completed_count, self.completed.len())
     }
 }
 
 /// Shared registry of active file/image transfer progress keyed by `paste_id`.
 ///
-/// Mirrors Kotlin `DefaultPasteSyncProcessManager`:
+/// Mirrors Kotlin `DefaultPasteSyncProcessManager` while additionally supporting multiple
+/// concurrent transfers for the same `paste_id` (e.g. parallel `Sync to` uploads to multiple
+/// connected peers):
 /// - Each transfer registers a bounded step count (`chunk_count` or file count) and receives an
-///   RAII [`ProgressGuard`].
-/// - Completing a step updates the item's fraction (`completed / total`) deduplicated by step
-///   index (so retried chunks never over-count).
-/// - Calling [`ProgressGuard::clear`] or dropping the guard removes the entry (scoped by an
-///   internal generation token so an older cancelled transfer can never erase a newer transfer
-///   for the same `paste_id`).
+///   RAII [`ProgressGuard`] identified by a unique monotonic token.
+/// - Completing a step updates that transfer's fraction deduplicated by step index (so retried
+///   chunks never over-count), and the published per-`paste_id` progress aggregates across all
+///   currently active transfers for that item.
+/// - Calling [`ProgressGuard::clear`] or dropping the guard removes only that transfer's token,
+///   preserving any other still-active transfer for the same `paste_id`.
 pub struct PasteSyncProgressManager {
-    tasks: Mutex<BTreeMap<i64, TaskTracker>>,
+    tasks: Mutex<BTreeMap<i64, Vec<TaskTracker>>>,
     next_token: AtomicU64,
     tx: watch::Sender<Arc<Vec<PasteSyncProgressEntry>>>,
 }
@@ -87,11 +86,14 @@ impl PasteSyncProgressManager {
 
     /// Starts tracking a transfer for `paste_id` consisting of `total_steps` discrete steps
     /// (typically chunk count or whole-file count). Returns an RAII guard that automatically
-    /// clears the entry on completion, failure, or cancellation.
+    /// clears only this transfer's entry on completion, failure, or cancellation.
     pub fn start(self: &Arc<Self>, paste_id: i64, total_steps: usize) -> ProgressGuard {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.insert(paste_id, TaskTracker::new(token, total_steps));
+        tasks
+            .entry(paste_id)
+            .or_default()
+            .push(TaskTracker::new(token, total_steps));
         self.publish_locked(&tasks);
         ProgressGuard {
             manager: Arc::clone(self),
@@ -123,12 +125,12 @@ impl PasteSyncProgressManager {
 
     fn mark_step(&self, paste_id: i64, token: u64, index: usize) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(tracker) = tasks.get_mut(&paste_id) else {
+        let Some(trackers) = tasks.get_mut(&paste_id) else {
             return;
         };
-        if tracker.token != token {
+        let Some(tracker) = trackers.iter_mut().find(|t| t.token == token) else {
             return;
-        }
+        };
         if tracker.mark_step(index) {
             self.publish_locked(&tasks);
         }
@@ -136,18 +138,38 @@ impl PasteSyncProgressManager {
 
     fn finish(&self, paste_id: i64, token: u64) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if tasks.get(&paste_id).is_some_and(|t| t.token == token) {
-            tasks.remove(&paste_id);
-            self.publish_locked(&tasks);
+        let Some(trackers) = tasks.get_mut(&paste_id) else {
+            return;
+        };
+        let before = trackers.len();
+        trackers.retain(|t| t.token != token);
+        if trackers.len() == before {
+            return;
         }
+        if trackers.is_empty() {
+            tasks.remove(&paste_id);
+        }
+        self.publish_locked(&tasks);
     }
 
-    fn publish_locked(&self, tasks: &BTreeMap<i64, TaskTracker>) {
+    fn publish_locked(&self, tasks: &BTreeMap<i64, Vec<TaskTracker>>) {
         let entries: Vec<PasteSyncProgressEntry> = tasks
             .iter()
-            .map(|(&paste_id, tracker)| PasteSyncProgressEntry {
-                paste_id,
-                progress: tracker.progress(),
+            .filter_map(|(&paste_id, trackers)| {
+                if trackers.is_empty() {
+                    return None;
+                }
+                let (completed, total) =
+                    trackers.iter().fold((0usize, 0usize), |(c, n), tracker| {
+                        let (tc, tn) = tracker.progress_counts();
+                        (c.saturating_add(tc), n.saturating_add(tn))
+                    });
+                let progress = if total == 0 {
+                    0.0
+                } else {
+                    (completed as f32 / total as f32).clamp(0.0, 1.0)
+                };
+                Some(PasteSyncProgressEntry { paste_id, progress })
             })
             .collect();
         let _ = self.tx.send_replace(Arc::new(entries));
@@ -231,20 +253,34 @@ mod tests {
     }
 
     #[test]
-    fn stale_guard_does_not_overwrite_or_clear_newer_transfer_for_same_paste() {
+    fn concurrent_transfers_for_same_paste_stay_isolated_until_all_finish() {
         let manager = Arc::new(PasteSyncProgressManager::new());
-        let first = manager.start(7, 2);
-        let second = manager.start(7, 4);
-
-        // Stale guard actions must be ignored once replaced by a newer token.
+        let first = manager.start(7, 4);
         first.mark_step(0);
-        assert_eq!(manager.snapshot()[0].progress, 0.0);
-        drop(first);
+        first.mark_step(1);
         assert_eq!(manager.snapshot().len(), 1);
+        assert!((manager.snapshot()[0].progress - 0.5).abs() < f32::EPSILON);
 
+        // Start a second parallel transfer for the same paste_id (e.g., Sync to a second device).
+        let second = manager.start(7, 2);
+        assert_eq!(manager.snapshot().len(), 1);
+        // Combined steps: (2 + 0) / (4 + 2) = 1/3.
+        assert!((manager.snapshot()[0].progress - (2.0 / 6.0)).abs() < 1e-6);
+
+        // Second transfer finishes first and drops; first transfer must remain active at 2/4.
+        second.mark_step(0);
         second.mark_step(1);
-        assert_eq!(manager.snapshot()[0].progress, 0.25);
-        second.clear();
+        drop(second);
+        assert_eq!(manager.snapshot().len(), 1);
+        assert_eq!(manager.snapshot()[0].paste_id, 7);
+        assert!((manager.snapshot()[0].progress - 0.5).abs() < f32::EPSILON);
+
+        // First transfer continues reporting progress and clears only when it completes.
+        first.mark_step(2);
+        assert!((manager.snapshot()[0].progress - 0.75).abs() < f32::EPSILON);
+        first.clear();
+        // Idempotent second clear is a no-op.
+        first.clear();
         assert!(manager.snapshot().is_empty());
     }
 }

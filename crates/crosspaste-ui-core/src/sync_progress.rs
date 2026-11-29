@@ -1,9 +1,12 @@
 //! Live observable per-paste file/image sync progress stream for native UI shells.
 //!
-//! Wraps [`crosspaste_app::sync::progress::PasteSyncProgressManager`] with:
-//! - Immediate snapshot delivery on subscribe, transfer start, completion (`1.0`), and removal.
-//! - Lightweight ~33 ms coalescing for rapid mid-transfer chunk progress ticks so high-throughput
-//!   transfers never flood the FFI bridge or UI main actor while never dropping the latest value.
+//! Wraps [`crosspaste_app::sync::progress::PasteSyncProgressManager`] using latest-value `watch`
+//! state-convergence semantics (matching Kotlin `DefaultPasteSyncProcessManager`'s
+//! `MutableStateFlow`):
+//! - Delivers the current snapshot immediately on subscribe and bypasses the ~33 ms throttle
+//!   whenever the latest observed snapshot changes the active `paste_id` set or reaches `1.0`.
+//! - Coalesces rapid mid-transfer chunk progress ticks (~33 ms) so high-throughput transfers never
+//!   flood the FFI bridge or UI main actor while always converging on the latest state.
 //! - Cooperative cancellation on both per-handle `cancel()` / `Drop` and `AppHost::shutdown()`.
 
 use std::sync::Arc;
