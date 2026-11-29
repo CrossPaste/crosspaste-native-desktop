@@ -1,0 +1,1092 @@
+import AppKit
+import Foundation
+import ImageIO
+import SwiftUI
+
+// MARK: - Smart Image Display Strategy (1:1 with SmartImageDisplayStrategy.kt)
+
+/// 1:1 port of Kotlin `SmartImageDisplayStrategy.kt`:
+/// - Long screenshots (`height / width > 3.0` and `height > 2000 px`): `fillWidth` + `top` (`TopCenter`)
+/// - Similar aspect ratios (`|scaleX - scaleY| / max(scaleX, scaleY) < 0.3`): `crop` + `center`
+/// - Very different aspect ratios (`>= 0.3`): `fit` + `center`
+public struct SmartImageDisplayStrategy: Equatable, Sendable {
+    public enum ContentScaleMode: Equatable, Sendable {
+        case fillWidth
+        case crop
+        case fit
+    }
+
+    public struct DisplayResult: Equatable, Sendable {
+        public let contentScale: ContentScaleMode
+        public let alignment: Alignment
+
+        public init(contentScale: ContentScaleMode, alignment: Alignment = .center) {
+            self.contentScale = contentScale
+            self.alignment = alignment
+        }
+    }
+
+    public static let `default` = SmartImageDisplayStrategy()
+
+    public let longScreenshotThreshold: CGFloat
+    public let longScreenshotMinHeight: CGFloat
+    public let aspectRatioDifferenceThreshold: CGFloat
+
+    public init(
+        longScreenshotThreshold: CGFloat = 3.0,
+        longScreenshotMinHeight: CGFloat = 2000.0,
+        aspectRatioDifferenceThreshold: CGFloat = 0.3
+    ) {
+        self.longScreenshotThreshold = longScreenshotThreshold
+        self.longScreenshotMinHeight = longScreenshotMinHeight
+        self.aspectRatioDifferenceThreshold = aspectRatioDifferenceThreshold
+    }
+
+    public func compute(srcSize: CGSize, dstSize: CGSize) -> DisplayResult {
+        guard srcSize.width > 0, srcSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
+            return DisplayResult(contentScale: .fit, alignment: .center)
+        }
+
+        let aspectRatio = srcSize.height / srcSize.width
+        if aspectRatio > longScreenshotThreshold && srcSize.height > longScreenshotMinHeight {
+            return DisplayResult(contentScale: .fillWidth, alignment: .top)
+        }
+
+        let scaleX = dstSize.width / srcSize.width
+        let scaleY = dstSize.height / srcSize.height
+        let maxScale = max(scaleX, scaleY)
+        guard maxScale > 0 else {
+            return DisplayResult(contentScale: .fit, alignment: .center)
+        }
+        let ratioDifference = abs(scaleX - scaleY) / maxScale
+
+        if ratioDifference < aspectRatioDifferenceThreshold {
+            return DisplayResult(contentScale: .crop, alignment: .center)
+        }
+        return DisplayResult(contentScale: .fit, alignment: .center)
+    }
+
+    /// Exact port of Kotlin `SmartImageDisplayStrategy.computeRequestSize`.
+    public func computeRequestSize(srcSize: CGSize, dstSize: CGSize) -> CGSize {
+        guard srcSize.width > 0, srcSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
+            return dstSize
+        }
+        let scaleX = dstSize.width / srcSize.width
+        let scaleY = dstSize.height / srcSize.height
+        let maxScale = max(scaleX, scaleY)
+        guard maxScale > 0 else {
+            return dstSize
+        }
+        let ratioDifference = abs(scaleX - scaleY) / maxScale
+        let scale = ratioDifference < aspectRatioDifferenceThreshold ? maxScale : min(scaleX, scaleY)
+        return CGSize(width: srcSize.width * scale, height: srcSize.height * scale)
+    }
+
+    /// Computes the ImageIO `kCGImageSourceThumbnailMaxPixelSize` needed for sharp Retina display
+    /// under `compute(srcSize:dstSize:)`, including long screenshots rendered with `.fillWidth`,
+    /// without upscaling past native pixels or exceeding `maxCap`.
+    public func computeDecodeMaxPixelSize(
+        srcSize: CGSize?,
+        targetSizePx: CGSize,
+        maxCap: Int = 4096
+    ) -> Int {
+        let safeCap = max(maxCap, 1)
+        let targetMax = max(targetSizePx.width, targetSizePx.height)
+        guard let srcSize, srcSize.width > 0, srcSize.height > 0 else {
+            return max(1, min(safeCap, Int(ceil(max(targetMax * 1.5, 512)))))
+        }
+
+        let display = compute(srcSize: srcSize, dstSize: targetSizePx)
+        let desiredEdge: CGFloat
+        switch display.contentScale {
+        case .fillWidth:
+            let widthScale = targetSizePx.width / srcSize.width
+            desiredEdge = max(targetSizePx.width, srcSize.height * widthScale)
+        case .crop, .fit:
+            let req = computeRequestSize(srcSize: srcSize, dstSize: targetSizePx)
+            desiredEdge = max(req.width, req.height)
+        }
+
+        let nativeMax = max(srcSize.width, srcSize.height)
+        let bounded = min(desiredEdge, nativeMax)
+        return max(1, min(safeCap, Int(ceil(bounded))))
+    }
+
+    /// Computes the exact SwiftUI rendered frame size for `bitmapSize` inside `dstSize` under `scaleMode`.
+    public func renderedSize(
+        forBitmapSize bitmapSize: CGSize,
+        in dstSize: CGSize,
+        scaleMode: ContentScaleMode
+    ) -> CGSize {
+        guard bitmapSize.width > 0, bitmapSize.height > 0, dstSize.width > 0, dstSize.height > 0 else {
+            return .zero
+        }
+        let scale: CGFloat
+        switch scaleMode {
+        case .fillWidth:
+            scale = dstSize.width / bitmapSize.width
+        case .crop:
+            scale = max(dstSize.width / bitmapSize.width, dstSize.height / bitmapSize.height)
+        case .fit:
+            scale = min(dstSize.width / bitmapSize.width, dstSize.height / bitmapSize.height)
+        }
+        return CGSize(width: bitmapSize.width * scale, height: bitmapSize.height * scale)
+    }
+}
+
+// MARK: - Transparent Checkerboard Background (1:1 with TransparentBackgroundView.kt)
+
+/// 1:1 port of Kotlin `TransparentBackground` (`TransparentBackgroundView.kt`):
+/// `5 pt` checkerboard tiles alternating `#E2E2E2` on `(col + row) % 2 == 0` and `#FFFFFF` otherwise.
+public struct TransparentBackgroundView: View {
+    public static let stepSize: CGFloat = 5
+    public static let grayArgb: UInt32 = 0xFFE2_E2E2
+    public static let whiteArgb: UInt32 = 0xFFFF_FFFF
+
+    public init() {}
+
+    public var body: some View {
+        Canvas(opaque: true, colorMode: .nonLinear, rendersAsynchronously: false) { context, size in
+            guard size.width > 0, size.height > 0 else { return }
+            let step = Self.stepSize
+            let whiteColor = Color(argb: Self.whiteArgb)
+            let grayColor = Color(argb: Self.grayArgb)
+
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(whiteColor))
+
+            let columns = Int(ceil(size.width / step))
+            let rows = Int(ceil(size.height / step))
+            var grayPath = Path()
+            for row in 0 ..< rows {
+                let y = CGFloat(row) * step
+                let h = min(size.height - y, step)
+                guard h > 0 else { continue }
+                for col in 0 ..< columns where (row + col) % 2 == 0 {
+                    let x = CGFloat(col) * step
+                    let w = min(size.width - x, step)
+                    guard w > 0 else { continue }
+                    grayPath.addRect(CGRect(x: x, y: y, width: w, height: h))
+                }
+            }
+            context.fill(grayPath, with: .color(grayColor))
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Header-Only Image Metadata Cache (EXIF Orientation + Per-File Size + Animation Check)
+
+public struct ImageFileMetadata: Equatable, Sendable {
+    public let pixelWidth: Int?
+    public let pixelHeight: Int?
+    public let fileSizeBytes: Int64
+    public let frameCount: Int
+    public let isAnimated: Bool
+
+    public init(
+        pixelWidth: Int?,
+        pixelHeight: Int?,
+        fileSizeBytes: Int64,
+        frameCount: Int,
+        isAnimated: Bool
+    ) {
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.fileSizeBytes = fileSizeBytes
+        self.frameCount = frameCount
+        self.isAnimated = isAnimated
+    }
+
+    public var pixelSize: CGSize? {
+        guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else { return nil }
+        return CGSize(width: CGFloat(w), height: CGFloat(h))
+    }
+}
+
+private final class CachedImageMetadataBox: NSObject {
+    let metadata: ImageFileMetadata
+
+    init(_ metadata: ImageFileMetadata) {
+        self.metadata = metadata
+    }
+}
+
+/// Off-main-thread header-only metadata reader and cache for image paste cards.
+///
+/// Uses Apple's ImageIO (`CGImageSourceCopyPropertiesAtIndex` + `CGImageSourceGetCount`) to read
+/// EXIF-oriented pixel dimensions for PNG, JPEG, GIF, WebP, BMP, TIFF, HEIC, HEIF, AVIF, PSD, and
+/// ICO without decoding pixel buffers, plus per-file byte size and multi-frame animation detection.
+public final class ImageMetadataCache: @unchecked Sendable {
+    public static let shared = ImageMetadataCache()
+
+    private static let animatedCapableExtensions: Set<String> = [
+        "gif", "webp", "apng", "png", "heic", "heif", "heics",
+    ]
+
+    private let cache = NSCache<NSString, CachedImageMetadataBox>()
+    private let lock = NSLock()
+    private var inFlight: [String: [@MainActor (ImageFileMetadata?) -> Void]] = [:]
+    private let queue = DispatchQueue(
+        label: "com.crosspaste.macos.image-metadata",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    public init(countLimit: Int = 512) {
+        cache.countLimit = countLimit
+    }
+
+    public func cachedMetadata(forPath path: String) -> ImageFileMetadata? {
+        cache.object(forKey: path as NSString)?.metadata
+    }
+
+    public func loadMetadata(
+        forPath path: String,
+        completion: @escaping @MainActor (ImageFileMetadata?) -> Void
+    ) {
+        if let cached = cachedMetadata(forPath: path) {
+            Task { @MainActor in
+                completion(cached)
+            }
+            return
+        }
+
+        lock.lock()
+        if inFlight[path] != nil {
+            inFlight[path]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inFlight[path] = [completion]
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let metadata = Self.readSync(atPath: path)
+            if let metadata {
+                self.cache.setObject(CachedImageMetadataBox(metadata), forKey: path as NSString)
+            }
+            self.lock.lock()
+            let callbacks = self.inFlight.removeValue(forKey: path) ?? []
+            self.lock.unlock()
+
+            Task { @MainActor in
+                for callback in callbacks {
+                    callback(metadata)
+                }
+            }
+        }
+    }
+
+    /// Reads image header dimensions (with EXIF orientation swap for orientations 5..8, matching
+    /// Kotlin `DesktopImageHandler.readSize`), per-file byte size, and frame count synchronously.
+    public static func readSync(atPath path: String) -> ImageFileMetadata? {
+        guard FileManager.default.fileExists(atPath: path) else {
+            return nil
+        }
+
+        let fileSize: Int64 = {
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                  let number = attrs[.size] as? NSNumber
+            else {
+                return 0
+            }
+            return max(0, number.int64Value)
+        }()
+
+        let ext = (path as NSString).pathExtension.lowercased()
+        let url = URL(fileURLWithPath: path)
+
+        if let source = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let frameCount = CGImageSourceGetCount(source)
+            var width: Int?
+            var height: Int?
+
+            if frameCount > 0,
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            {
+                let rawWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue
+                let rawHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue
+                let orientation = Self.extractOrientation(from: props)
+                let swaps = (5 ... 8).contains(orientation ?? 1)
+                if let w = rawWidth, let h = rawHeight, w > 0, h > 0 {
+                    width = swaps ? h : w
+                    height = swaps ? w : h
+                }
+            }
+
+            if ext == "svg", width == nil || height == nil {
+                if let svgSize = Self.parseSVGDimensions(atPath: path) {
+                    width = svgSize.width
+                    height = svgSize.height
+                }
+                return ImageFileMetadata(
+                    pixelWidth: width,
+                    pixelHeight: height,
+                    fileSizeBytes: fileSize,
+                    frameCount: max(frameCount, 1),
+                    isAnimated: false
+                )
+            }
+
+            let isAnimated = frameCount > 1 && animatedCapableExtensions.contains(ext)
+            return ImageFileMetadata(
+                pixelWidth: width,
+                pixelHeight: height,
+                fileSizeBytes: fileSize,
+                frameCount: frameCount,
+                isAnimated: isAnimated
+            )
+        }
+
+        if ext == "svg" {
+            let svgSize = Self.parseSVGDimensions(atPath: path)
+            return ImageFileMetadata(
+                pixelWidth: svgSize?.width,
+                pixelHeight: svgSize?.height,
+                fileSizeBytes: fileSize,
+                frameCount: 1,
+                isAnimated: false
+            )
+        }
+
+        return ImageFileMetadata(
+            pixelWidth: nil,
+            pixelHeight: nil,
+            fileSizeBytes: fileSize,
+            frameCount: 0,
+            isAnimated: false
+        )
+    }
+
+    private static func extractOrientation(from props: [CFString: Any]) -> Int? {
+        if let top = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue {
+            return top
+        }
+        if let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any],
+           let tiffOrientation = (tiff[kCGImagePropertyTIFFOrientation] as? NSNumber)?.intValue
+        {
+            return tiffOrientation
+        }
+        return nil
+    }
+
+    /// Lightweight `<svg>` root header parser for `width`/`height` or `viewBox` dimensions.
+    public static func parseSVGDimensions(atPath path: String) -> (width: Int, height: Int)? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        let headerData = (try? handle.read(upToCount: 4096)) ?? Data()
+        guard let text = String(data: headerData, encoding: .utf8) else { return nil }
+        return parseSVGDimensions(fromHeader: text)
+    }
+
+    public static func parseSVGDimensions(fromHeader text: String) -> (width: Int, height: Int)? {
+        guard let svgRange = text.range(of: "<svg", options: [.caseInsensitive]) else {
+            return nil
+        }
+        let afterTag = text[svgRange.lowerBound...]
+        guard let endTag = afterTag.firstIndex(of: ">") else {
+            return nil
+        }
+        let tag = String(afterTag[...endTag])
+
+        func numericAttribute(_ name: String) -> Double? {
+            let pattern = #"\b\#(name)\s*=\s*["']\s*([0-9]+(?:\.[0-9]+)?)(?:px)?\s*["']"#
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                  let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+                  let valueRange = Range(match.range(at: 1), in: tag)
+            else {
+                return nil
+            }
+            return Double(tag[valueRange])
+        }
+
+        func toPositiveInt(_ value: Double) -> Int? {
+            guard value.isFinite, value > 0 else { return nil }
+            guard let rounded = Int(exactly: value.rounded()), rounded > 0 else {
+                return nil
+            }
+            return rounded
+        }
+
+        if let rawW = numericAttribute("width"),
+           let rawH = numericAttribute("height"),
+           let w = toPositiveInt(rawW),
+           let h = toPositiveInt(rawH)
+        {
+            return (w, h)
+        }
+
+        let viewBoxPattern = #"\bviewBox\s*=\s*["']\s*[-+0-9.]+\s*[,\s]\s*[-+0-9.]+\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*[,\s]\s*([0-9]+(?:\.[0-9]+)?)\s*["']"#
+        if let regex = try? NSRegularExpression(pattern: viewBoxPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)),
+           let wRange = Range(match.range(at: 1), in: tag),
+           let hRange = Range(match.range(at: 2), in: tag),
+           let rawW = Double(tag[wRange]),
+           let rawH = Double(tag[hRange]),
+           let w = toPositiveInt(rawW),
+           let h = toPositiveInt(rawH)
+        {
+            return (w, h)
+        }
+        return nil
+    }
+}
+
+// MARK: - Animated Image Frame Decoder & Preview (1:1 with SkiaAnimatedImageView.kt)
+
+/// On-demand ImageIO frame decoder for GIF, animated WebP, APNG, and HEICS sequences.
+/// Decodes one frame at a time off the main thread instead of buffering all frames in memory,
+/// matching Kotlin `SkiaAnimatedImageView.kt` (`MIN_FRAME_DURATION_MS = 20`).
+public final class AnimatedImageFrameDecoder: @unchecked Sendable {
+    public static let minFrameDurationMs: Int = 20
+
+    private let source: CGImageSource
+    private let decodeLock = NSLock()
+    public let frameCount: Int
+    public let sourcePixelSize: CGSize
+    public let maxPixelSize: Int
+    private let frameDelaysMs: [Int]
+
+    public static func clampedFrameDurationMs(_ rawDurationMs: Int?) -> Int {
+        max(rawDurationMs ?? minFrameDurationMs, minFrameDurationMs)
+    }
+
+    public init?(path: String, maxPixelSize: Int) {
+        let url = URL(fileURLWithPath: path)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let count = CGImageSourceGetCount(source)
+        guard count > 0 else {
+            return nil
+        }
+
+        self.source = source
+        self.frameCount = count
+        self.maxPixelSize = max(maxPixelSize, 1)
+
+        var resolvedSize = CGSize.zero
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+           let rawW = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+           let rawH = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+           rawW > 0,
+           rawH > 0
+        {
+            let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            if (5 ... 8).contains(orientation) {
+                resolvedSize = CGSize(width: rawH, height: rawW)
+            } else {
+                resolvedSize = CGSize(width: rawW, height: rawH)
+            }
+        }
+        self.sourcePixelSize = resolvedSize
+
+        var delays: [Int] = []
+        delays.reserveCapacity(count)
+        for idx in 0 ..< count {
+            delays.append(Self.extractFrameDelayMs(source: source, index: idx))
+        }
+        self.frameDelaysMs = delays
+    }
+
+    public func frameDelayMs(at index: Int) -> Int {
+        guard index >= 0, index < frameDelaysMs.count else {
+            return Self.minFrameDurationMs
+        }
+        return frameDelaysMs[index]
+    }
+
+    public func decodeFrame(at index: Int) -> NSImage? {
+        guard index >= 0, index < frameCount else { return nil }
+        decodeLock.lock()
+        defer { decodeLock.unlock() }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        if let cgImage = CGImageSourceCreateImageAtIndex(source, index, nil) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return nil
+    }
+
+    private static func extractFrameDelayMs(source: CGImageSource, index: Int) -> Int {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any] else {
+            return minFrameDurationMs
+        }
+
+        func delayFrom(
+            dictKey: CFString,
+            unclampedKey: CFString,
+            clampedKey: CFString
+        ) -> Double? {
+            guard let dict = props[dictKey] as? [CFString: Any] else { return nil }
+            if let unclamped = (dict[unclampedKey] as? NSNumber)?.doubleValue,
+               unclamped.isFinite,
+               unclamped >= 0
+            {
+                return unclamped
+            }
+            if let clamped = (dict[clampedKey] as? NSNumber)?.doubleValue,
+               clamped.isFinite,
+               clamped >= 0
+            {
+                return clamped
+            }
+            return nil
+        }
+
+        let delaySeconds =
+            delayFrom(
+                dictKey: kCGImagePropertyGIFDictionary,
+                unclampedKey: kCGImagePropertyGIFUnclampedDelayTime,
+                clampedKey: kCGImagePropertyGIFDelayTime
+            )
+            ?? delayFrom(
+                dictKey: kCGImagePropertyWebPDictionary,
+                unclampedKey: kCGImagePropertyWebPUnclampedDelayTime,
+                clampedKey: kCGImagePropertyWebPDelayTime
+            )
+            ?? delayFrom(
+                dictKey: kCGImagePropertyPNGDictionary,
+                unclampedKey: kCGImagePropertyAPNGUnclampedDelayTime,
+                clampedKey: kCGImagePropertyAPNGDelayTime
+            )
+            ?? delayFrom(
+                dictKey: kCGImagePropertyHEICSDictionary,
+                unclampedKey: kCGImagePropertyHEICSUnclampedDelayTime,
+                clampedKey: kCGImagePropertyHEICSDelayTime
+            )
+
+        guard let delaySeconds else {
+            return minFrameDurationMs
+        }
+        return clampedFrameDurationMs(Int((delaySeconds * 1000.0).rounded()))
+    }
+}
+
+// MARK: - Shared Smart-Scaled Image View & Broken Placeholder
+
+/// Renders a decoded `NSImage` with Kotlin `SmartImageDisplayStrategy` scaling and alignment,
+/// clipped strictly to `containerSize` (no inner padding).
+public struct SmartScaledImageView: View {
+    public let image: NSImage
+    public let sourcePixelSize: CGSize?
+    public let containerSize: CGSize
+    public let strategy: SmartImageDisplayStrategy
+
+    public init(
+        image: NSImage,
+        sourcePixelSize: CGSize?,
+        containerSize: CGSize,
+        strategy: SmartImageDisplayStrategy = .default
+    ) {
+        self.image = image
+        self.sourcePixelSize = sourcePixelSize
+        self.containerSize = containerSize
+        self.strategy = strategy
+    }
+
+    public var body: some View {
+        let decisionSize = (sourcePixelSize.flatMap { ($0.width > 0 && $0.height > 0) ? $0 : nil }) ?? image.size
+        let displayResult = strategy.compute(srcSize: decisionSize, dstSize: containerSize)
+        let rendered = strategy.renderedSize(
+            forBitmapSize: image.size,
+            in: containerSize,
+            scaleMode: displayResult.contentScale
+        )
+
+        Image(nsImage: image)
+            .resizable()
+            .interpolation(.high)
+            .frame(width: rendered.width, height: rendered.height)
+            .frame(width: containerSize.width, height: containerSize.height, alignment: displayResult.alignment)
+            .clipped()
+    }
+}
+
+/// 1:1 port of Kotlin `StaticBrokenIcon` / `SkiaAnimatedImageView.BrokenIcon`:
+/// `MaterialSymbols.Rounded.Broken_image` (`144 pt` capped gracefully for compact heights), tinted `onBackground`.
+public struct BrokenImagePlaceholderView: View {
+    public let contentHeight: CGFloat
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(contentHeight: CGFloat) {
+        self.contentHeight = contentHeight
+    }
+
+    public var body: some View {
+        let iconSize = max(24, min(CrossPasteUISize.gigantic, contentHeight * 0.75))
+        CrossPasteIconView(.brokenImage, size: iconSize)
+            .foregroundStyle(theme.onBackground)
+    }
+}
+
+// MARK: - Static & Animated Side Preview Views
+
+/// 1:1 port of Kotlin `StaticImageSidePreview.kt`:
+/// - Decodes via `ImageCache` at `SmartImageDisplayStrategy` Retina pixel size
+/// - Shows centered `ProgressView` while loading, `BrokenImagePlaceholderView` on failure
+/// - Renders `TransparentBackgroundView` behind the smart-scaled image when loaded
+public struct StaticImageSidePreviewView: View {
+    private enum LoadState {
+        case loading
+        case loaded(NSImage)
+        case failed
+    }
+
+    public let path: String
+    public let sourcePixelSize: CGSize?
+    public let containerSize: CGSize
+    public let displayScale: CGFloat
+    public let strategy: SmartImageDisplayStrategy
+    public let onImageResolved: ((NSImage) -> Void)?
+
+    @State private var state: LoadState = .loading
+
+    public init(
+        path: String,
+        sourcePixelSize: CGSize?,
+        containerSize: CGSize,
+        displayScale: CGFloat,
+        strategy: SmartImageDisplayStrategy = .default,
+        onImageResolved: ((NSImage) -> Void)? = nil
+    ) {
+        self.path = path
+        self.sourcePixelSize = sourcePixelSize
+        self.containerSize = containerSize
+        self.displayScale = displayScale
+        self.strategy = strategy
+        self.onImageResolved = onImageResolved
+    }
+
+    private var maxPixelSize: Int {
+        let scale = max(displayScale, 1.0)
+        let targetPx = CGSize(width: containerSize.width * scale, height: containerSize.height * scale)
+        return strategy.computeDecodeMaxPixelSize(srcSize: sourcePixelSize, targetSizePx: targetPx)
+    }
+
+    @ViewBuilder
+    private func loadedContent(_ image: NSImage) -> some View {
+        ZStack {
+            TransparentBackgroundView()
+            SmartScaledImageView(
+                image: image,
+                sourcePixelSize: sourcePixelSize,
+                containerSize: containerSize,
+                strategy: strategy
+            )
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .clipped()
+    }
+
+    public var body: some View {
+        let requestedPixels = maxPixelSize
+        if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: requestedPixels) {
+            let _ = onImageResolved?(cached)
+            loadedContent(cached)
+        } else {
+            Group {
+                switch state {
+                case .loading:
+                    ProgressView()
+                        .controlSize(.regular)
+                        .frame(width: containerSize.width, height: containerSize.height)
+                case let .loaded(image):
+                    let _ = onImageResolved?(image)
+                    loadedContent(image)
+                case .failed:
+                    BrokenImagePlaceholderView(contentHeight: containerSize.height)
+                        .frame(width: containerSize.width, height: containerSize.height)
+                }
+            }
+            .task(id: "\(path)#\(requestedPixels)") {
+                if let cached = ImageCache.shared.cachedImage(forPath: path, maxPixelSize: requestedPixels) {
+                    onImageResolved?(cached)
+                    state = .loaded(cached)
+                    return
+                }
+                state = .loading
+                let expectedPath = path
+                let expectedSize = requestedPixels
+                ImageCache.shared.loadImage(
+                    path: expectedPath,
+                    maxPixelSize: expectedSize
+                ) { image in
+                    guard path == expectedPath && maxPixelSize == expectedSize else { return }
+                    if let image {
+                        onImageResolved?(image)
+                        state = .loaded(image)
+                    } else {
+                        state = .failed
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `AnimatedImageSidePreview.kt` + `SkiaAnimatedImageView.kt`:
+/// - Plays GIF, animated WebP, APNG, and HEICS sequences frame-by-frame off the main thread
+/// - Renders `TransparentBackgroundView` + `SmartImageDisplayStrategy` scaling/alignment
+/// - Suspends frame loop completely when `isPlaying == false` (search panel hidden) or Reduce Motion is on
+public struct AnimatedImageSidePreviewView: View {
+    private enum FrameState {
+        case loading
+        case failed
+        case ready(NSImage)
+    }
+
+    private struct PlaybackTaskKey: Equatable {
+        let path: String
+        let maxPixelSize: Int
+        let shouldPlay: Bool
+        let decoderGeneration: UInt64
+    }
+
+    public let path: String
+    public let sourcePixelSize: CGSize?
+    public let containerSize: CGSize
+    public let displayScale: CGFloat
+    public let isPlaying: Bool
+    public let strategy: SmartImageDisplayStrategy
+    public let onFrameResolved: ((NSImage) -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var frameState: FrameState = .loading
+    @State private var decoder: AnimatedImageFrameDecoder?
+    @State private var decoderGeneration: UInt64 = 0
+    @State private var currentFrameIndex: Int = 0
+
+    public init(
+        path: String,
+        sourcePixelSize: CGSize?,
+        containerSize: CGSize,
+        displayScale: CGFloat,
+        isPlaying: Bool,
+        strategy: SmartImageDisplayStrategy = .default,
+        onFrameResolved: ((NSImage) -> Void)? = nil
+    ) {
+        self.path = path
+        self.sourcePixelSize = sourcePixelSize
+        self.containerSize = containerSize
+        self.displayScale = displayScale
+        self.isPlaying = isPlaying
+        self.strategy = strategy
+        self.onFrameResolved = onFrameResolved
+    }
+
+    private var maxPixelSize: Int {
+        let scale = max(displayScale, 1.0)
+        let targetPx = CGSize(width: containerSize.width * scale, height: containerSize.height * scale)
+        return strategy.computeDecodeMaxPixelSize(srcSize: sourcePixelSize, targetSizePx: targetPx)
+    }
+
+    private var shouldAnimate: Bool {
+        isPlaying && !reduceMotion
+    }
+
+    public var body: some View {
+        let requestedPixels = maxPixelSize
+        ZStack {
+            switch frameState {
+            case .loading:
+                ProgressView()
+                    .controlSize(.regular)
+            case .failed:
+                BrokenImagePlaceholderView(contentHeight: containerSize.height)
+            case let .ready(frameImage):
+                let effectiveSourceSize = sourcePixelSize
+                    ?? (decoder.flatMap { ($0.sourcePixelSize.width > 0 && $0.sourcePixelSize.height > 0) ? $0.sourcePixelSize : nil })
+                TransparentBackgroundView()
+                SmartScaledImageView(
+                    image: frameImage,
+                    sourcePixelSize: effectiveSourceSize,
+                    containerSize: containerSize,
+                    strategy: strategy
+                )
+            }
+        }
+        .frame(width: containerSize.width, height: containerSize.height)
+        .clipped()
+        .task(id: "\(path)#\(requestedPixels)") {
+            frameState = .loading
+            decoder = nil
+            currentFrameIndex = 0
+            let targetPath = path
+            let targetPixels = requestedPixels
+
+            let loaded: (AnimatedImageFrameDecoder, NSImage)? = await Task.detached(priority: .userInitiated) {
+                guard let decoded = AnimatedImageFrameDecoder(path: targetPath, maxPixelSize: targetPixels),
+                      let firstFrame = decoded.decodeFrame(at: 0)
+                else {
+                    return nil
+                }
+                return (decoded, firstFrame)
+            }.value
+
+            guard !Task.isCancelled else { return }
+            guard let (resolvedDecoder, firstFrame) = loaded else {
+                frameState = .failed
+                return
+            }
+            decoder = resolvedDecoder
+            decoderGeneration &+= 1
+            currentFrameIndex = 0
+            frameState = .ready(firstFrame)
+            onFrameResolved?(firstFrame)
+        }
+        .task(
+            id: PlaybackTaskKey(
+                path: path,
+                maxPixelSize: requestedPixels,
+                shouldPlay: shouldAnimate,
+                decoderGeneration: decoderGeneration
+            )
+        ) {
+            guard shouldAnimate, let activeDecoder = decoder, activeDecoder.frameCount > 1 else {
+                return
+            }
+
+            var frameIndex = currentFrameIndex
+            while !Task.isCancelled {
+                let delayMs = activeDecoder.frameDelayMs(at: frameIndex)
+                let delayNs = UInt64(max(delayMs, AnimatedImageFrameDecoder.minFrameDurationMs)) * 1_000_000
+                do {
+                    try await Task.sleep(nanoseconds: delayNs)
+                } catch {
+                    break
+                }
+                if Task.isCancelled { break }
+
+                let nextIndex = (frameIndex + 1) % activeDecoder.frameCount
+                let nextFrame: NSImage? = await Task.detached(priority: .userInitiated) {
+                    activeDecoder.decodeFrame(at: nextIndex)
+                }.value
+
+                if Task.isCancelled { break }
+                if let nextFrame {
+                    frameIndex = nextIndex
+                    currentFrameIndex = nextIndex
+                    frameState = .ready(nextFrame)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Centered Flow Layout & Image Info Labels (1:1 with ImageSidePreviewView.kt)
+
+/// SwiftUI `Layout` matching Compose `FlowRow(horizontalArrangement = Arrangement.spacedBy(h, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(v))`.
+public struct CenteredFlowLayout: Layout {
+    public let horizontalSpacing: CGFloat
+    public let verticalSpacing: CGFloat
+
+    public init(horizontalSpacing: CGFloat = CrossPasteUISize.tiny3X, verticalSpacing: CGFloat = CrossPasteUISize.tiny3X) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    private struct Row {
+        var indices: [Int] = []
+        var sizes: [CGSize] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        guard !subviews.isEmpty else { return [] }
+        let limitWidth = maxWidth.isFinite && maxWidth > 0 ? maxWidth : .greatestFiniteMagnitude
+        var rows: [Row] = []
+        var current = Row()
+
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(ProposedViewSize(width: limitWidth, height: nil))
+            let addedWidth = current.indices.isEmpty ? size.width : (current.width + horizontalSpacing + size.width)
+            if !current.indices.isEmpty && addedWidth > limitWidth {
+                rows.append(current)
+                current = Row(indices: [index], sizes: [size], width: size.width, height: size.height)
+            } else {
+                current.indices.append(index)
+                current.sizes.append(size)
+                current.width = addedWidth
+                current.height = max(current.height, size.height)
+            }
+        }
+        if !current.indices.isEmpty {
+            rows.append(current)
+        }
+        return rows
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let rows = computeRows(maxWidth: proposal.width ?? .greatestFiniteMagnitude, subviews: subviews)
+        guard !rows.isEmpty else { return .zero }
+        let maxRowWidth = rows.map(\.width).max() ?? 0
+        let totalHeight = rows.reduce(0) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        let resolvedWidth = proposal.width.map { min($0, maxRowWidth) } ?? maxRowWidth
+        return CGSize(width: max(resolvedWidth, maxRowWidth), height: totalHeight)
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX + max(0, (bounds.width - row.width) / 2.0)
+            for (idx, subviewIndex) in row.indices.enumerated() {
+                let size = row.sizes[idx]
+                let itemY = y + (row.height - size.height) / 2.0
+                subviews[subviewIndex].place(
+                    at: CGPoint(x: x, y: itemY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(size)
+                )
+                x += size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `ImageInfoLabel.kt` + `AppUIFont.imageResolutionTextStyle`.
+public struct ImageInfoLabelView: View {
+    public let text: String
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(text: String) {
+        self.text = text
+    }
+
+    public var body: some View {
+        Text(text)
+            .font(theme.font(size: 12, weight: .medium))
+            .tracking(0.5)
+            .foregroundStyle(Color.white.opacity(0.9))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, CrossPasteUISize.tiny)
+            .padding(.vertical, CrossPasteUISize.tiny3X)
+            .background(Color.black.opacity(0.5))
+            .clipShape(RoundedRectangle(cornerRadius: CrossPasteUISize.tiny2X, style: .continuous))
+    }
+}
+
+/// 1:1 port of Kotlin `ImageInfoLabels` (`ImageSidePreviewView.kt`):
+/// bottom-center column with optional external folder pill above a centered `FlowRow`
+/// of format (`PNG`), resolution (`1920 × 1080`), and file size (`1.5 MB`).
+public struct ImageInfoLabelsView: View {
+    public let externalFolderLabel: String?
+    public let fileFormat: String?
+    public let pixelWidth: Int?
+    public let pixelHeight: Int?
+    public let fileSizeBytes: Int64
+
+    public init(
+        externalFolderLabel: String?,
+        fileFormat: String?,
+        pixelWidth: Int?,
+        pixelHeight: Int?,
+        fileSizeBytes: Int64
+    ) {
+        self.externalFolderLabel = externalFolderLabel
+        self.fileFormat = fileFormat
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.fileSizeBytes = fileSizeBytes
+    }
+
+    public static func formatLabel(from format: String?) -> String? {
+        guard let trimmed = format?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed.uppercased()
+    }
+
+    public static func resolutionLabel(width: Int?, height: Int?) -> String? {
+        guard let w = width, let h = height, w > 0, h > 0 else { return nil }
+        return "\(w) × \(h)"
+    }
+
+    public static func fileSizeLabel(bytes: Int64) -> String? {
+        guard bytes > 0 else { return nil }
+        let formatted = ColorFormatting.formatByteCount(bytes)
+        return formatted.isEmpty ? nil : formatted
+    }
+
+    public var body: some View {
+        let formatChip = Self.formatLabel(from: fileFormat)
+        let resolutionChip = Self.resolutionLabel(width: pixelWidth, height: pixelHeight)
+        let sizeChip = Self.fileSizeLabel(bytes: fileSizeBytes)
+        let chips = [formatChip, resolutionChip, sizeChip].compactMap { $0 }
+
+        if externalFolderLabel != nil || !chips.isEmpty {
+            VStack(spacing: CrossPasteUISize.tiny3X) {
+                if let folder = externalFolderLabel, !folder.isEmpty {
+                    ImageInfoLabelView(text: folder)
+                }
+                if !chips.isEmpty {
+                    CenteredFlowLayout(
+                        horizontalSpacing: CrossPasteUISize.tiny3X,
+                        verticalSpacing: CrossPasteUISize.tiny3X
+                    ) {
+                        ForEach(Array(chips.enumerated()), id: \.offset) { _, chip in
+                            ImageInfoLabelView(text: chip)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, CrossPasteUISize.tiny)
+            .padding(.bottom, CrossPasteUISize.small2X)
+        }
+    }
+}
+
+/// 1:1 port of Kotlin `ImageCountBadge` / Material 3 `Badge` (`ImageSidePreviewView.kt`, `FilesSidePreviewView.kt`):
+/// `error` container with `onError` label, capped at `"99+"`, placed top-trailing with `16 pt` inset.
+public struct ImageCountBadgeView: View {
+    public let count: UInt32
+
+    @Environment(\.crossPasteTheme) private var theme
+
+    public init(count: UInt32) {
+        self.count = count
+    }
+
+    public static func formattedLabel(for count: UInt32) -> String {
+        count > 99 ? "99+" : "\(count)"
+    }
+
+    public var body: some View {
+        if count > 1 {
+            Text(Self.formattedLabel(for: count))
+                .font(theme.font(size: 11, weight: .medium))
+                .foregroundStyle(theme.onError)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .frame(minWidth: 16, minHeight: 16)
+                .background(theme.error)
+                .clipShape(Capsule())
+        }
+    }
+}

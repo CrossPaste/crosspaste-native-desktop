@@ -17,6 +17,7 @@ public struct PasteDetailSheetView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
+    @State private var imageMetadata: ImageFileMetadata?
 
     @MainActor
     public init(
@@ -77,10 +78,18 @@ public struct PasteDetailSheetView: View {
                     if let source = detail.sourceApp, !source.isEmpty {
                         Text("· \(source)")
                     }
-                    if let width = detail.imageWidth, let height = detail.imageHeight {
-                        Text("· \(width)×\(height) px")
+                    let resolvedWidth = imageMetadata?.pixelWidth ?? detail.imageWidth.map { Int($0) }
+                    let resolvedHeight = imageMetadata?.pixelHeight ?? detail.imageHeight.map { Int($0) }
+                    if let width = resolvedWidth, let height = resolvedHeight, width > 0, height > 0 {
+                        Text("· \(width) × \(height)")
                     }
-                    let sizeText = ColorFormatting.formatByteCount(detail.sizeBytes)
+                    let effectiveBytes: Int64 = {
+                        if let fileBytes = imageMetadata?.fileSizeBytes, fileBytes > 0 {
+                            return fileBytes
+                        }
+                        return detail.sizeBytes
+                    }()
+                    let sizeText = ColorFormatting.formatByteCount(effectiveBytes)
                     if !sizeText.isEmpty {
                         Text("· \(sizeText)")
                     }
@@ -143,29 +152,48 @@ public struct PasteDetailSheetView: View {
 
                 case .image:
                     if let path = detail.imagePath {
+                        let resolvedMeta = imageMetadata ?? ImageMetadataCache.shared.cachedMetadata(forPath: path)
+                        let isAnimated = resolvedMeta?.isAnimated ?? false
+                        let previewSize = CGSize(width: 488, height: 240)
+                        let fitStrategy = SmartImageDisplayStrategy(
+                            longScreenshotThreshold: .greatestFiniteMagnitude,
+                            longScreenshotMinHeight: .greatestFiniteMagnitude,
+                            aspectRatioDifferenceThreshold: 0
+                        )
                         HStack {
                             Spacer(minLength: 0)
-                            AsyncCachedImage(
-                                path: path,
-                                maxPixelSize: 1024,
-                                placeholder: {
-                                    ProgressView()
-                                },
-                                failure: {
-                                    VStack(spacing: 6) {
-                                        Image(systemName: "photo")
-                                            .font(.system(size: 36))
-                                            .foregroundStyle(.secondary)
-                                        Text("Preview unavailable")
-                                            .font(.system(size: 12))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .frame(height: 120)
-                                }
-                            )
-                            .frame(maxHeight: 240)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            if isAnimated {
+                                AnimatedImageSidePreviewView(
+                                    path: path,
+                                    sourcePixelSize: resolvedMeta?.pixelSize,
+                                    containerSize: previewSize,
+                                    displayScale: displayScale,
+                                    isPlaying: true,
+                                    strategy: fitStrategy
+                                )
+                                .frame(width: previewSize.width, height: previewSize.height)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            } else {
+                                StaticImageSidePreviewView(
+                                    path: path,
+                                    sourcePixelSize: resolvedMeta?.pixelSize,
+                                    containerSize: previewSize,
+                                    displayScale: displayScale,
+                                    strategy: fitStrategy
+                                )
+                                .frame(width: previewSize.width, height: previewSize.height)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
                             Spacer(minLength: 0)
+                        }
+                        .task(id: path) {
+                            if let cached = ImageMetadataCache.shared.cachedMetadata(forPath: path) {
+                                imageMetadata = cached
+                                return
+                            }
+                            ImageMetadataCache.shared.loadMetadata(forPath: path) { meta in
+                                imageMetadata = meta
+                            }
                         }
                     }
                     if !detail.filePaths.isEmpty {
