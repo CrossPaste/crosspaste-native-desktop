@@ -46,11 +46,13 @@ public static class WindowsOcrEligibility
 {
     /// <summary>
     /// Returns <see langword="true"/> when the card should offer the "Extract text" context menu
-    /// action. Single-image <c>.svg</c> cards are excluded because Windows WIC
-    /// <c>BitmapDecoder</c> only decodes raster formats; multi-image cards remain eligible so
-    /// mixed raster + SVG batches can still extract text from raster members.
+    /// action. Single-image <c>.svg</c> cards and pure-<c>.svg</c> multi-image batches are excluded
+    /// because Windows WIC <c>BitmapDecoder</c> only decodes raster formats; mixed raster + SVG
+    /// batches remain eligible so text can still be extracted from raster members.
     /// </summary>
-    public static bool CanExtractText(PasteCardViewModel card)
+    public static bool CanExtractText(
+        PasteCardViewModel card,
+        IReadOnlyList<string>? batchFilePaths = null)
     {
         if (card.IsLoading || card.Kind != PasteKind.Image)
         {
@@ -59,9 +61,23 @@ public static class WindowsOcrEligibility
 
         var hasImageReference = !string.IsNullOrEmpty(card.ThumbnailPath)
             || !string.IsNullOrEmpty(card.PrimaryFilePath)
-            || (card.FileCount ?? 0) > 0;
+            || (card.FileCount ?? 0) > 0
+            || (batchFilePaths is not null && batchFilePaths.Count > 0);
         if (!hasImageReference)
         {
+            return false;
+        }
+
+        if (batchFilePaths is not null && batchFilePaths.Count > 0)
+        {
+            for (var i = 0; i < batchFilePaths.Count; i++)
+            {
+                var path = batchFilePaths[i];
+                if (!string.IsNullOrWhiteSpace(path) && !ImageCardDisplayHelper.IsSvgFile(path))
+                {
+                    return true;
+                }
+            }
             return false;
         }
 

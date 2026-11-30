@@ -1282,7 +1282,7 @@ internal sealed partial class OcrSettingsPageView : Grid
 
     private ThemePalette _palette;
     private IReadOnlyList<WindowsOcrLanguageInfo> _availableLanguages = Array.Empty<WindowsOcrLanguageInfo>();
-    private WindowsOcrLanguageInfo? _userProfileLanguage;
+    private WindowsOcrLanguageInfo? _fallbackLanguage;
     private WindowsOcrLanguageMode _mode = WindowsOcrLanguageMode.Auto;
     private string? _selectedLanguageTag;
     private string? _missingLanguageTag;
@@ -1352,7 +1352,7 @@ internal sealed partial class OcrSettingsPageView : Grid
     private void ReloadSystemLanguagesAndPreferences()
     {
         _availableLanguages = WindowsOcrService.GetAvailableLanguages();
-        _userProfileLanguage = WindowsOcrService.GetUserProfileLanguageInfo();
+        _fallbackLanguage = WindowsOcrService.GetEffectiveFallbackLanguageInfo();
         LoadPreferencesForCurrentLanguages();
     }
 
@@ -1407,11 +1407,11 @@ internal sealed partial class OcrSettingsPageView : Grid
             TextWrapping = TextWrapping.Wrap,
         });
 
-        if (_mode == WindowsOcrLanguageMode.Auto && _userProfileLanguage is not null)
+        if (_mode == WindowsOcrLanguageMode.Auto && _fallbackLanguage is not null)
         {
             modeContent.Children.Add(new TextBlock
             {
-                Text = $"{_userProfileLanguage.DisplayName} ({_userProfileLanguage.LanguageTag})",
+                Text = $"{_fallbackLanguage.DisplayName} ({_fallbackLanguage.LanguageTag})",
                 FontFamily = new FontFamily("Consolas, Cascadia Mono, Courier New"),
                 FontSize = 11,
                 Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
@@ -1431,7 +1431,7 @@ internal sealed partial class OcrSettingsPageView : Grid
         {
             if (!string.IsNullOrWhiteSpace(_missingLanguageTag))
             {
-                var fallbackInfo = _userProfileLanguage ?? _availableLanguages[0];
+                var fallbackInfo = _fallbackLanguage ?? _availableLanguages[0];
                 var fallbackDisplay = $"{fallbackInfo.DisplayName} ({fallbackInfo.LanguageTag})";
                 root.Children.Add(BuildWarningBanner(
                     _localeStore.T(
@@ -1566,7 +1566,7 @@ internal sealed partial class OcrSettingsPageView : Grid
                 else
                 {
                     var chosen = _selectedLanguageTag
-                        ?? _userProfileLanguage?.LanguageTag
+                        ?? _fallbackLanguage?.LanguageTag
                         ?? (_availableLanguages.Count > 0 ? _availableLanguages[0].LanguageTag : null);
                     if (!WindowsOcrPreferencesStore.Default.TrySaveCustomLanguage(chosen, out var saveError))
                     {

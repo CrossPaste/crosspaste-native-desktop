@@ -386,6 +386,12 @@ public sealed class OcrAndPluginsParityTests
 
         Assert.True(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\photo.png", @"C:\img\photo.png", "photo.png", 1)));
         Assert.True(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\logo.svg", @"C:\img\logo.svg", "logo.svg", 2)));
+
+        // Multi-image batch inspection: pure SVG batches are hidden, mixed raster+SVG batches remain eligible.
+        var multiSvgCard = MakeImageCard(@"C:\img\a.svg", @"C:\img\a.svg", "a.svg", 2);
+        Assert.False(WindowsOcrEligibility.CanExtractText(multiSvgCard, [@"C:\img\a.svg", @"C:\img\b.SVG"]));
+        Assert.True(WindowsOcrEligibility.CanExtractText(multiSvgCard, [@"C:\img\a.svg", @"C:\img\b.png"]));
+        Assert.True(WindowsOcrEligibility.CanExtractText(multiSvgCard, [@"C:\img\a.png", @"C:\img\b.jpg"]));
     }
 
     [Fact]

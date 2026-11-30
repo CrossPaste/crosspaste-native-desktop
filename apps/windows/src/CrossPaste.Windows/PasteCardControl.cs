@@ -915,17 +915,38 @@ internal sealed partial class PasteCardControl : UserControl
         {
             _callbacks.OnSelect(_card.Id, false);
         }
-        var tagsTask = _callbacks.OnLoadPasteTagsAsync(_card.Id);
+        var cardId = _card.Id;
+        var tagsTask = _callbacks.OnLoadPasteTagsAsync(cardId);
         var devicesTask = _callbacks.OnLoadConnectedDevicesAsync();
-        await Task.WhenAll(tagsTask, devicesTask);
+        Task<PasteDetailViewModel?>? detailTask = !_card.IsLoading
+            && _card.Kind == PasteKind.Image
+            && (_card.FileCount ?? 1) > 1
+            ? _callbacks.OnLoadPasteDetailAsync(cardId)
+            : null;
+
+        if (detailTask is not null)
+        {
+            await Task.WhenAll(tagsTask, devicesTask, detailTask);
+        }
+        else
+        {
+            await Task.WhenAll(tagsTask, devicesTask);
+        }
+
+        if (_card.Id != cardId)
+        {
+            return;
+        }
+
         _connectedDevices = devicesTask.Result;
-        RebuildContextMenu(flyout, tagsTask.Result, _connectedDevices);
+        RebuildContextMenu(flyout, tagsTask.Result, _connectedDevices, detailTask?.Result?.FilePaths);
     }
 
     private void RebuildContextMenu(
         MenuFlyout flyout,
         IReadOnlySet<long> linkedTags,
-        IReadOnlyList<ConnectedDeviceViewModel> connectedDevices)
+        IReadOnlyList<ConnectedDeviceViewModel> connectedDevices,
+        IReadOnlyList<string>? batchImagePaths = null)
     {
         flyout.Items.Clear();
 
@@ -960,7 +981,7 @@ internal sealed partial class PasteCardControl : UserControl
 
             // 1b. Contributed actions (ordered 1:1 with Kotlin DesktopPasteComponentModule:
             // ExtractTextMenuContributor followed by PluginMenuContributor).
-            if (WindowsOcrEligibility.CanExtractText(_card))
+            if (WindowsOcrEligibility.CanExtractText(_card, batchImagePaths))
             {
                 AddMenuItem(flyout, _localeStore.T("extract_text"), () => _callbacks.OnExtractText(_card.Id));
             }

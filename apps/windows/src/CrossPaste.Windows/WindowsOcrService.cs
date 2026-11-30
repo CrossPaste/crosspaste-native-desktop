@@ -39,15 +39,10 @@ internal static class WindowsOcrService
             var list = new List<WindowsOcrLanguageInfo>(available.Count);
             foreach (var lang in available)
             {
-                if (string.IsNullOrWhiteSpace(lang.LanguageTag))
+                if (ToLanguageInfo(lang) is WindowsOcrLanguageInfo info)
                 {
-                    continue;
+                    list.Add(info);
                 }
-
-                list.Add(new WindowsOcrLanguageInfo(
-                    LanguageTag: lang.LanguageTag,
-                    DisplayName: !string.IsNullOrWhiteSpace(lang.DisplayName) ? lang.DisplayName : lang.LanguageTag,
-                    NativeName: !string.IsNullOrWhiteSpace(lang.NativeName) ? lang.NativeName : lang.LanguageTag));
             }
 
             list.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase));
@@ -59,21 +54,19 @@ internal static class WindowsOcrService
         }
     }
 
-    public static WindowsOcrLanguageInfo? GetUserProfileLanguageInfo()
+    /// <summary>
+    /// Resolves the exact fallback language that <see cref="CreateEngine"/> uses when Auto mode is
+    /// active or when a saved custom language pack is no longer installed: first
+    /// <see cref="OcrEngine.TryCreateFromUserProfileLanguages"/>, then the first creatable engine
+    /// in WinRT <see cref="OcrEngine.AvailableRecognizerLanguages"/> order.
+    /// </summary>
+    public static WindowsOcrLanguageInfo? GetEffectiveFallbackLanguageInfo()
     {
         try
         {
-            var engine = OcrEngine.TryCreateFromUserProfileLanguages();
-            var lang = engine?.RecognizerLanguage;
-            if (lang is null || string.IsNullOrWhiteSpace(lang.LanguageTag))
-            {
-                return null;
-            }
-
-            return new WindowsOcrLanguageInfo(
-                LanguageTag: lang.LanguageTag,
-                DisplayName: !string.IsNullOrWhiteSpace(lang.DisplayName) ? lang.DisplayName : lang.LanguageTag,
-                NativeName: !string.IsNullOrWhiteSpace(lang.NativeName) ? lang.NativeName : lang.LanguageTag);
+            var available = OcrEngine.AvailableRecognizerLanguages;
+            var engine = TryCreateFallbackEngine(available);
+            return ToLanguageInfo(engine?.RecognizerLanguage);
         }
         catch
         {
@@ -185,10 +178,20 @@ internal static class WindowsOcrService
             }
         }
 
+        return (TryCreateFallbackEngine(available), false);
+    }
+
+    private static OcrEngine? TryCreateFallbackEngine(IReadOnlyList<Language>? available)
+    {
         var profileEngine = OcrEngine.TryCreateFromUserProfileLanguages();
         if (profileEngine is not null)
         {
-            return (profileEngine, false);
+            return profileEngine;
+        }
+
+        if (available is null)
+        {
+            return null;
         }
 
         foreach (var lang in available)
@@ -196,11 +199,24 @@ internal static class WindowsOcrService
             var fallback = OcrEngine.TryCreateFromLanguage(lang);
             if (fallback is not null)
             {
-                return (fallback, false);
+                return fallback;
             }
         }
 
-        return (null, false);
+        return null;
+    }
+
+    private static WindowsOcrLanguageInfo? ToLanguageInfo(Language? lang)
+    {
+        if (lang is null || string.IsNullOrWhiteSpace(lang.LanguageTag))
+        {
+            return null;
+        }
+
+        return new WindowsOcrLanguageInfo(
+            LanguageTag: lang.LanguageTag,
+            DisplayName: !string.IsNullOrWhiteSpace(lang.DisplayName) ? lang.DisplayName : lang.LanguageTag,
+            NativeName: !string.IsNullOrWhiteSpace(lang.NativeName) ? lang.NativeName : lang.LanguageTag);
     }
 
     private static async Task<string> RecognizeSingleImageAsync(OcrEngine engine, string path)
