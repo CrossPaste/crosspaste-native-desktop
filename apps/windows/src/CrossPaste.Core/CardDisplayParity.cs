@@ -275,6 +275,10 @@ public readonly record struct DecodedTransformSizes(
     int OutputOrientedHeight,
     bool NeedsScaling);
 
+public readonly record struct AnimatedFrameSamplingPlan(
+    int[] KeptFrameIndices,
+    int[] MergedFrameDelaysMs);
+
 public static class ImageCardDisplayHelper
 {
     public const double TransparentCheckerSquareSize = 5.0;
@@ -313,6 +317,68 @@ public static class ImageCardDisplayHelper
     /// </summary>
     public static int ClampAnimationFrameDelayMs(int rawDelayMs) =>
         rawDelayMs <= 0 ? DefaultAnimationFrameDelayMs : Math.Max(MinAnimationFrameDelayMs, rawDelayMs);
+
+    /// <summary>
+    /// Builds a bounded frame-sampling plan covering the entire animation timeline
+    /// (<c>0 .. frameDelaysMs.Count - 1</c>). When all frames fit within <paramref name="maxKeptFrames"/>,
+    /// every frame is kept verbatim. Otherwise <paramref name="maxKeptFrames"/> evenly spaced frames
+    /// (always including frame <c>0</c> and the final frame <c>Count - 1</c>) are retained and each
+    /// skipped frame's clamped delay is merged into its preceding kept frame so total loop duration
+    /// matches the original animation exactly.
+    /// </summary>
+    public static AnimatedFrameSamplingPlan BuildAnimatedFrameSamplingPlan(
+        IReadOnlyList<int> frameDelaysMs,
+        int maxKeptFrames)
+    {
+        var count = frameDelaysMs.Count;
+        if (count == 0 || maxKeptFrames <= 0)
+        {
+            return new AnimatedFrameSamplingPlan(Array.Empty<int>(), Array.Empty<int>());
+        }
+
+        if (count <= maxKeptFrames)
+        {
+            var allIndices = new int[count];
+            var allDelays = new int[count];
+            for (var i = 0; i < count; i++)
+            {
+                allIndices[i] = i;
+                allDelays[i] = ClampAnimationFrameDelayMs(frameDelaysMs[i]);
+            }
+            return new AnimatedFrameSamplingPlan(allIndices, allDelays);
+        }
+
+        if (maxKeptFrames == 1)
+        {
+            long totalMs = 0;
+            for (var i = 0; i < count; i++)
+            {
+                totalMs += ClampAnimationFrameDelayMs(frameDelaysMs[i]);
+            }
+            return new AnimatedFrameSamplingPlan([0], [(int)Math.Min(totalMs, int.MaxValue)]);
+        }
+
+        var indices = new int[maxKeptFrames];
+        var delays = new int[maxKeptFrames];
+        for (var slot = 0; slot < maxKeptFrames; slot++)
+        {
+            indices[slot] = (int)((long)slot * (count - 1) / (maxKeptFrames - 1));
+        }
+
+        for (var slot = 0; slot < maxKeptFrames; slot++)
+        {
+            var start = indices[slot];
+            var endExclusive = slot + 1 < maxKeptFrames ? indices[slot + 1] : count;
+            long sumMs = 0;
+            for (var i = start; i < endExclusive; i++)
+            {
+                sumMs += ClampAnimationFrameDelayMs(frameDelaysMs[i]);
+            }
+            delays[slot] = (int)Math.Min(sumMs, int.MaxValue);
+        }
+
+        return new AnimatedFrameSamplingPlan(indices, delays);
+    }
 
     /// <summary>
     /// Computes pre-rotation <c>BitmapTransform.ScaledWidth/ScaledHeight</c> and post-rotation

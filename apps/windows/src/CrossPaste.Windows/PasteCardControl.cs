@@ -470,15 +470,29 @@ internal sealed partial class PasteCardControl : UserControl
         }
     }
 
+    private bool ShouldPlayAnimations => _isPanelVisible && IsLoaded;
+
     public void SetPanelVisibility(bool isVisible)
     {
         _isPanelVisible = isVisible;
-        ApplyAnimationPlaybackState(isVisible);
+        ApplyAnimationPlaybackState(ShouldPlayAnimations);
+    }
+
+    /// <summary>
+    /// Cancels in-flight asynchronous media loads and stops/disposes any active animations when
+    /// the card is permanently evicted from the strip.
+    /// </summary>
+    public void DetachFromStrip()
+    {
+        _headerIconLoadGeneration++;
+        _bodyLoadGeneration++;
+        StopAndClearAnimatedMedia();
+        _loadingView?.SetPanelVisibility(false);
     }
 
     private void Card_Loaded(object sender, RoutedEventArgs e)
     {
-        ApplyAnimationPlaybackState(_isPanelVisible);
+        ApplyAnimationPlaybackState(ShouldPlayAnimations);
     }
 
     private void Card_Unloaded(object sender, RoutedEventArgs e)
@@ -488,10 +502,11 @@ internal sealed partial class PasteCardControl : UserControl
 
     private void ApplyAnimationPlaybackState(bool isPlaying)
     {
-        _loadingView?.SetPanelVisibility(isPlaying && _card.IsLoading);
+        var shouldPlay = isPlaying && IsLoaded;
+        _loadingView?.SetPanelVisibility(shouldPlay && _card.IsLoading);
         if (_activeAnimatedBitmap is not null)
         {
-            if (isPlaying)
+            if (shouldPlay)
             {
                 _activeAnimatedBitmap.Play();
             }
@@ -502,7 +517,7 @@ internal sealed partial class PasteCardControl : UserControl
         }
         if (_activeFramePlayer is not null)
         {
-            if (isPlaying)
+            if (shouldPlay)
             {
                 _activeFramePlayer.Start();
             }
@@ -1451,7 +1466,7 @@ internal sealed partial class PasteCardControl : UserControl
 
         if (meta is { IsAnimated: true })
         {
-            var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(path, _isPanelVisible, DispatcherQueue);
+            var animBitmap = await CardMediaServices.LoadAnimatedBitmapImageAsync(path, ShouldPlayAnimations, DispatcherQueue);
             if (generation != _bodyLoadGeneration || _card.Id != card.Id)
             {
                 animBitmap?.Stop();
@@ -1461,7 +1476,11 @@ internal sealed partial class PasteCardControl : UserControl
             {
                 StopAndClearAnimatedMedia();
                 _activeAnimatedBitmap = animBitmap;
-                if (!_isPanelVisible)
+                if (ShouldPlayAnimations)
+                {
+                    animBitmap.Play();
+                }
+                else
                 {
                     animBitmap.Stop();
                 }
@@ -1500,7 +1519,7 @@ internal sealed partial class PasteCardControl : UserControl
                     contentHeight,
                     dpiScale);
                 _activeFramePlayer = new AnimatedFramePlayer(targetImage, seq.Frames);
-                if (_isPanelVisible)
+                if (ShouldPlayAnimations)
                 {
                     _activeFramePlayer.Start();
                 }

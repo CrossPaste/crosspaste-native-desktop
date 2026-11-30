@@ -50,6 +50,7 @@ internal static class CardMediaServices
     private const long MaxAnimatedImageBytes = 32 * 1024 * 1024;
     private const long MaxSvgBytes = 16 * 1024 * 1024;
     private const int MaxDecodedAnimatedFrames = 120;
+    private const uint MaxScannedAnimatedFrames = 4096;
     private const long MaxDecodedAnimatedPixelBytes = 32 * 1024 * 1024;
     private const int MaxAnimatedFrameDimensionPx = 512;
 
@@ -390,8 +391,8 @@ internal static class CardMediaServices
             useAsync: true);
         using var ras = stream.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(ras);
-        var frameCount = (int)Math.Min(decoder.FrameCount, (uint)MaxDecodedAnimatedFrames);
-        if (frameCount < 2)
+        var totalFrames = (int)Math.Min(decoder.FrameCount, MaxScannedAnimatedFrames);
+        if (totalFrames < 2)
         {
             return null;
         }
@@ -420,32 +421,108 @@ internal static class CardMediaServices
         }
 
         var maxFramesByMem = (int)Math.Max(2, MaxDecodedAnimatedPixelBytes / bytesPerFrame);
-        var effectiveFrameCount = Math.Min(frameCount, maxFramesByMem);
+        var maxKeptFrames = Math.Min(MaxDecodedAnimatedFrames, maxFramesByMem);
+
+        // Pass 1: inspect frame delays & placement across the full timeline so long animations
+        // stay within the decoded-bitmap budget by uniformly sampling the entire sequence and
+        // merging skipped frame durations rather than truncating to the opening prefix.
+        var rawDelays = new int[totalFrames];
+        var placements = new (int OffsetX, int OffsetY, bool DisposeToBackground, bool AlphaBlend)[totalFrames];
+        var allFullCanvasReplace = true;
+        var placementPropsSupported = true;
+
+        for (var i = 0; i < totalFrames; i++)
+        {
+            var frame = await decoder.GetFrameAsync((uint)i);
+            rawDelays[i] = await ReadFrameDelayMsAsync(frame);
+            if (placementPropsSupported)
+            {
+                var (placement, supported) = await ReadWebpFramePlacementAsync(frame);
+                placements[i] = placement;
+                placementPropsSupported = supported;
+            }
+
+            var frameOrientedW = (int)frame.OrientedPixelWidth;
+            var frameOrientedH = (int)frame.OrientedPixelHeight;
+            var p = placements[i];
+            if (p.OffsetX != 0 || p.OffsetY != 0
+                || frameOrientedW != canvasOrientedW
+                || frameOrientedH != canvasOrientedH
+                || p.AlphaBlend)
+            {
+                allFullCanvasReplace = false;
+            }
+        }
+
+        var plan = ImageCardDisplayHelper.BuildAnimatedFrameSamplingPlan(rawDelays, maxKeptFrames);
+        if (plan.KeptFrameIndices.Length < 2)
+        {
+            return null;
+        }
+
+        var result = new List<(byte[] Pixels, TimeSpan Delay)>(plan.KeptFrameIndices.Length);
+        var expectedBytes = outW * outH * 4;
+
+        if (allFullCanvasReplace)
+        {
+            // Fast path (standard Windows WIC WebP output): frames are already full-canvas
+            // pre-composited, so decode pixels only for the sampled frames across the timeline.
+            for (var slot = 0; slot < plan.KeptFrameIndices.Length; slot++)
+            {
+                var frame = await decoder.GetFrameAsync((uint)plan.KeptFrameIndices[slot]);
+                var transform = new BitmapTransform();
+                if (canvasSizes.NeedsScaling)
+                {
+                    transform.ScaledWidth = canvasSizes.TransformScaledWidth;
+                    transform.ScaledHeight = canvasSizes.TransformScaledHeight;
+                    transform.InterpolationMode = BitmapInterpolationMode.Fant;
+                }
+                var data = await frame.GetPixelDataAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Premultiplied,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+                var frameBytes = data.DetachPixelData();
+                if (frameBytes.Length < expectedBytes)
+                {
+                    continue;
+                }
+                result.Add((frameBytes, TimeSpan.FromMilliseconds(plan.MergedFrameDelaysMs[slot])));
+            }
+
+            return (result, outW, outH);
+        }
+
+        // General compositing path (partial sub-frames or alpha-blended deltas): composite
+        // sequentially onto a single reusable canvas and snapshot only the sampled frames.
         var scaleX = outW / (double)canvasOrientedW;
         var scaleY = outH / (double)canvasOrientedH;
+        var canvas = new byte[expectedBytes];
+        var nextSlot = 0;
 
-        var canvas = new byte[outW * outH * 4];
-        var result = new List<(byte[] Pixels, TimeSpan Delay)>(effectiveFrameCount);
-
-        for (uint idx = 0; idx < (uint)effectiveFrameCount; idx++)
+        for (var idx = 0; idx < totalFrames && nextSlot < plan.KeptFrameIndices.Length; idx++)
         {
-            var frame = await decoder.GetFrameAsync(idx);
-            var delayMs = await ReadFrameDelayMsAsync(frame);
-            var (offsetX, offsetY, disposeToBackground, alphaBlend) = await ReadWebpFramePlacementAsync(frame);
+            var frame = await decoder.GetFrameAsync((uint)idx);
+            var (offsetX, offsetY, disposeToBackground, alphaBlend) = placements[idx];
 
             var frameRawW = (int)frame.PixelWidth;
             var frameRawH = (int)frame.PixelHeight;
             var frameOrientedW = (int)frame.OrientedPixelWidth;
             var frameOrientedH = (int)frame.OrientedPixelHeight;
+            var isKept = plan.KeptFrameIndices[nextSlot] == idx;
             if (frameRawW <= 0 || frameRawH <= 0 || frameOrientedW <= 0 || frameOrientedH <= 0)
             {
+                if (isKept)
+                {
+                    nextSlot++;
+                }
                 continue;
             }
 
             var isFullCanvasFrame = offsetX == 0 && offsetY == 0
                 && frameOrientedW == canvasOrientedW && frameOrientedH == canvasOrientedH;
 
-            byte[] snapshot;
             if (isFullCanvasFrame)
             {
                 var transform = new BitmapTransform();
@@ -462,8 +539,12 @@ internal static class CardMediaServices
                     ExifOrientationMode.RespectExifOrientation,
                     ColorManagementMode.DoNotColorManage);
                 var frameBytes = data.DetachPixelData();
-                if (frameBytes.Length < outW * outH * 4)
+                if (frameBytes.Length < expectedBytes)
                 {
+                    if (isKept)
+                    {
+                        nextSlot++;
+                    }
                     continue;
                 }
                 if (alphaBlend && idx > 0)
@@ -475,7 +556,11 @@ internal static class CardMediaServices
                 {
                     Buffer.BlockCopy(frameBytes, 0, canvas, 0, canvas.Length);
                 }
-                snapshot = (byte[])canvas.Clone();
+                if (isKept)
+                {
+                    result.Add(((byte[])canvas.Clone(), TimeSpan.FromMilliseconds(plan.MergedFrameDelaysMs[nextSlot])));
+                    nextSlot++;
+                }
                 if (disposeToBackground)
                 {
                     Array.Clear(canvas, 0, canvas.Length);
@@ -514,15 +599,17 @@ internal static class CardMediaServices
                     scaledOffX,
                     scaledOffY,
                     alphaBlend);
-                snapshot = (byte[])canvas.Clone();
+                if (isKept)
+                {
+                    result.Add(((byte[])canvas.Clone(), TimeSpan.FromMilliseconds(plan.MergedFrameDelaysMs[nextSlot])));
+                    nextSlot++;
+                }
                 if (disposeToBackground)
                 {
                     ClearCanvasRect(canvas, outW, outH, scaledOffX, scaledOffY,
                         subSizes.OutputOrientedWidth, subSizes.OutputOrientedHeight);
                 }
             }
-
-            result.Add((snapshot, TimeSpan.FromMilliseconds(delayMs)));
         }
 
         return (result, outW, outH);
@@ -590,7 +677,7 @@ internal static class CardMediaServices
         return ImageCardDisplayHelper.DefaultAnimationFrameDelayMs;
     }
 
-    private static async Task<(int OffsetX, int OffsetY, bool DisposeToBackground, bool AlphaBlend)> ReadWebpFramePlacementAsync(
+    private static async Task<((int OffsetX, int OffsetY, bool DisposeToBackground, bool AlphaBlend) Placement, bool Supported)> ReadWebpFramePlacementAsync(
         BitmapFrame frame)
     {
         try
@@ -614,11 +701,11 @@ internal static class CardMediaServices
             // full-canvas frames and only exposes /anmf/FrameDuration.
             var blend = props.TryGetValue("/anmf/AlphaBlending", out var bProp) && bProp.Value is not null
                 && Convert.ToInt32(bProp.Value) != 0;
-            return (offX, offY, dispose, blend);
+            return ((offX, offY, dispose, blend), props.Count > 0);
         }
         catch
         {
-            return (0, 0, false, false);
+            return ((0, 0, false, false), false);
         }
     }
 
@@ -634,12 +721,13 @@ internal static class CardMediaServices
             try
             {
                 var list = new List<AnimatedImageFrame>(rawFrames.Count);
+                var expectedBytes = width * height * 4;
                 foreach (var (pixels, delay) in rawFrames)
                 {
                     var wb = new WriteableBitmap(width, height);
                     using (var s = wb.PixelBuffer.AsStream())
                     {
-                        s.Write(pixels, 0, pixels.Length);
+                        s.Write(pixels, 0, Math.Min(pixels.Length, expectedBytes));
                     }
                     wb.Invalidate();
                     list.Add(new AnimatedImageFrame(wb, delay));

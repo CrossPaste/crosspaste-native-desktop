@@ -1176,7 +1176,10 @@ public sealed partial class MainWindow : Window
 
             foreach (var staleId in _cardControlsById.Keys.Where(id => !newIds.Contains(id)).ToList())
             {
-                _cardControlsById.Remove(staleId);
+                if (_cardControlsById.Remove(staleId, out var staleControl))
+                {
+                    staleControl.DetachFromStrip();
+                }
             }
 
             _renderedLoadingMore = _historyStore.IsLoadingMore;

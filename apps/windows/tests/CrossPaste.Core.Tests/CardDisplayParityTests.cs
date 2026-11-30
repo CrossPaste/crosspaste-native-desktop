@@ -422,4 +422,34 @@ public sealed class CardDisplayParityTests
             RichTextPreviewHelper.ComputePreviewCacheKey(42, 15, null, boldRtf),
             RichTextPreviewHelper.ComputePreviewCacheKey(42, 15, null, italicRtf));
     }
+
+    [Fact]
+    public void ImageCardDisplayHelper_AnimatedFrameSamplingCoversFullTimelineAndPreservesDuration()
+    {
+        // Short animation within budget: keeps every frame verbatim with clamped delays.
+        var shortPlan = ImageCardDisplayHelper.BuildAnimatedFrameSamplingPlan([0, 10, 40, 80], maxKeptFrames: 120);
+        Assert.Equal([0, 1, 2, 3], shortPlan.KeptFrameIndices);
+        Assert.Equal([100, 20, 40, 80], shortPlan.MergedFrameDelaysMs);
+
+        // Long 130-frame 33ms animation under 120-frame cap: covers 0..129 including final frame
+        // and preserves the exact 4290 ms loop duration.
+        var delays130 = Enumerable.Repeat(33, 130).ToArray();
+        var cap120Plan = ImageCardDisplayHelper.BuildAnimatedFrameSamplingPlan(delays130, maxKeptFrames: 120);
+        Assert.Equal(120, cap120Plan.KeptFrameIndices.Length);
+        Assert.Equal(0, cap120Plan.KeptFrameIndices[0]);
+        Assert.Equal(129, cap120Plan.KeptFrameIndices[^1]);
+        Assert.Equal(130 * 33, cap120Plan.MergedFrameDelaysMs.Sum());
+        for (var i = 1; i < cap120Plan.KeptFrameIndices.Length; i++)
+        {
+            Assert.True(cap120Plan.KeptFrameIndices[i] > cap120Plan.KeptFrameIndices[i - 1]);
+        }
+
+        // Tight memory budget (e.g. 32 frames at 512x512): still reaches final frame 129 and preserves total duration.
+        var cap32Plan = ImageCardDisplayHelper.BuildAnimatedFrameSamplingPlan(delays130, maxKeptFrames: 32);
+        Assert.Equal(32, cap32Plan.KeptFrameIndices.Length);
+        Assert.Equal(0, cap32Plan.KeptFrameIndices[0]);
+        Assert.Equal(129, cap32Plan.KeptFrameIndices[^1]);
+        Assert.Equal(130 * 33, cap32Plan.MergedFrameDelaysMs.Sum());
+        Assert.Equal(33, cap32Plan.MergedFrameDelaysMs[^1]);
+    }
 }
