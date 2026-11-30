@@ -35,6 +35,18 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+chardetng = "0.1"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+libc = "0.2"
+serde_json = { workspace = true }
+url = "2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
+
 [dependencies]
 tracing = { workspace = true }
 

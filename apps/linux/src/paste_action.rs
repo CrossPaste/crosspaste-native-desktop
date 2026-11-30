@@ -1,8 +1,8 @@
 //! Serialized paste/copy command dispatcher for the Linux GTK4 shell.
 //!
 //! Calls `AppHost::paste_selected` off the GTK main thread, prevents overlapping dispatches, and
-//! degrades cleanly to manual Ctrl+V paste (or surfaces `PasteboardUnavailable` while the Phase 6
-//! Linux clipboard adapter is pending).
+//! degrades cleanly to manual Ctrl+V paste (or surfaces `PasteboardUnavailable` when no Wayland
+//! data-control or X11 display is reachable).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -92,7 +92,7 @@ impl PasteActionController {
                     },
                     Err(UiError::PasteboardUnavailable) => {
                         PasteDispatchResult::PasteboardUnavailable {
-                            message: "System clipboard adapter is unavailable on Linux in this prototype (Phase 6 adapter pending).".into(),
+                            message: "System clipboard is unavailable in this session (no Wayland data-control or X11 display reachable).".into(),
                         }
                     }
                     Err(err) => PasteDispatchResult::Failed {
