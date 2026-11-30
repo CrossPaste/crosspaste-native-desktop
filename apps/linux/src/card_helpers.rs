@@ -411,6 +411,8 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
     let mut current_runs: Vec<RichTextRun> = Vec::new();
     let mut i = 0usize;
     let mut skip_chars_after_unicode = 0usize;
+    let mut pending_high_surrogate: Option<u16> = None;
+    let mut non_latin1_codepage = false;
 
     let push_str = |runs: &mut Vec<RichTextRun>, text: &str, style: RichTextStyle| {
         if text.is_empty() {
@@ -453,6 +455,7 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                             if skip_chars_after_unicode > 0 {
                                 skip_chars_after_unicode -= 1;
                             } else {
+                                pending_high_surrogate = None;
                                 let ch = next as char;
                                 push_str(&mut current_runs, &ch.to_string(), state.style);
                             }
@@ -465,12 +468,14 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                     }
                     b'~' => {
                         if !state.skip_group {
+                            pending_high_surrogate = None;
                             push_str(&mut current_runs, "\u{00A0}", state.style);
                         }
                         i += 1;
                     }
                     b'_' => {
                         if !state.skip_group {
+                            pending_high_surrogate = None;
                             push_str(&mut current_runs, "-", state.style);
                         }
                         i += 1;
@@ -485,6 +490,13 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                                     std::str::from_utf8(&bytes[i + 1..i + 3])
                                     && let Ok(val) = u8::from_str_radix(hex_str, 16)
                                 {
+                                    // Non-ASCII \'hh under a non-Latin1 codepage (or Windows-1252
+                                    // 0x80..=0x9F control range) cannot be decoded losslessly here;
+                                    // fall back to crosspaste-core's full RTF text preview.
+                                    if val >= 0x80 && (non_latin1_codepage || val <= 0x9F) {
+                                        return None;
+                                    }
+                                    pending_high_surrogate = None;
                                     let ch = char::from(val);
                                     push_str(&mut current_runs, &ch.to_string(), state.style);
                                 }
@@ -521,6 +533,20 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         // A single trailing space delimits a control word.
                         if i < bytes.len() && bytes[i] == b' ' {
                             i += 1;
+                        }
+
+                        if word == "ansicpg"
+                            && let Some(cp) = param
+                            && cp != 1252
+                            && cp != 28591
+                        {
+                            non_latin1_codepage = true;
+                        }
+                        if word == "fcharset"
+                            && let Some(cs) = param
+                            && cs != 0
+                        {
+                            non_latin1_codepage = true;
                         }
 
                         if matches!(
@@ -569,23 +595,49 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                             }
                             "u" => {
                                 if let Some(code) = param {
-                                    let cp = if code < 0 {
-                                        (code + 65536) as u32
+                                    let unit = if code < 0 {
+                                        (code + 65536) as u16
                                     } else {
-                                        code as u32
+                                        (code & 0xFFFF) as u16
                                     };
-                                    if let Some(ch) = char::from_u32(cp) {
-                                        push_str(&mut current_runs, &ch.to_string(), state.style);
+                                    if (0xD800..=0xDBFF).contains(&unit) {
+                                        pending_high_surrogate = Some(unit);
+                                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                        if let Some(hi) = pending_high_surrogate.take() {
+                                            let cp = 0x10000
+                                                + ((u32::from(hi - 0xD800) << 10)
+                                                    | u32::from(unit - 0xDC00));
+                                            if let Some(ch) = char::from_u32(cp) {
+                                                push_str(
+                                                    &mut current_runs,
+                                                    &ch.to_string(),
+                                                    state.style,
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        pending_high_surrogate = None;
+                                        if let Some(ch) = char::from_u32(u32::from(unit)) {
+                                            push_str(
+                                                &mut current_runs,
+                                                &ch.to_string(),
+                                                state.style,
+                                            );
+                                        }
                                     }
                                     skip_chars_after_unicode = state.uc_skip;
                                 }
                             }
                             "par" | "line" => {
+                                pending_high_surrogate = None;
                                 paragraphs.push(RichTextParagraph::new(std::mem::take(
                                     &mut current_runs,
                                 )));
                             }
-                            "tab" => push_str(&mut current_runs, "\t", state.style),
+                            "tab" => {
+                                pending_high_surrogate = None;
+                                push_str(&mut current_runs, "\t", state.style);
+                            }
                             _ => {}
                         }
                     }
@@ -609,6 +661,7 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                     if skip_chars_after_unicode > 0 {
                         skip_chars_after_unicode -= 1;
                     } else {
+                        pending_high_surrogate = None;
                         push_str(&mut current_runs, &ch.to_string(), state.style);
                     }
                 }
@@ -758,5 +811,17 @@ mod tests {
             doc.paragraphs[0].runs[1].style.foreground_argb,
             Some(0xFFFF_0000u32 as i32)
         );
+    }
+
+    #[test]
+    fn parses_rtf_utf16_surrogate_pairs_and_falls_back_on_non_latin1_hex() {
+        // U+1F600 (😀) = 0xD83D (-10179) + 0xDE00 (-8704)
+        let emoji_rtf = r#"{\rtf1\ansi\uc1 Hi \u-10179?\u-8704?!}"#;
+        let doc = parse_rtf_to_rich_text(emoji_rtf).expect("emoji RTF should decode");
+        assert_eq!(doc.plain_text(), "Hi 😀!");
+
+        // GBK Chinese hex escape under \ansicpg936 must fall back cleanly instead of mojibake.
+        let gbk_rtf = r#"{\rtf1\ansi\ansicpg936 \'c4\'e3\'ba\'c3}"#;
+        assert!(parse_rtf_to_rich_text(gbk_rtf).is_none());
     }
 }

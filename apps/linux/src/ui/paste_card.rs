@@ -8,8 +8,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use crosspaste_ui_core::{
-    ConnectedDeviceViewModel, PasteCardViewModel, PasteKind, PasteTagViewModel, ThemePalette,
-    parse_html_to_rich_text,
+    ConnectedDeviceViewModel, PasteCardViewModel, PasteDetailViewModel, PasteKind,
+    PasteTagViewModel, ThemePalette, parse_html_to_rich_text,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -45,6 +45,7 @@ pub struct CardCallbacks {
     pub on_rename_title: Rc<dyn Fn(i64, String)>,
     pub on_toggle_paste_tag: Rc<dyn Fn(i64, i64)>,
     pub on_sync_to_device: Rc<dyn Fn(i64, String)>,
+    pub get_paste_detail: Rc<dyn Fn(i64) -> Option<PasteDetailViewModel>>,
     pub get_paste_tags: Rc<dyn Fn(i64) -> Vec<i64>>,
     pub get_all_tags: Rc<dyn Fn() -> Vec<PasteTagViewModel>>,
     pub get_connected_devices: Rc<dyn Fn() -> Vec<ConnectedDeviceViewModel>>,
@@ -230,69 +231,129 @@ fn wire_card_interactions(outer: &gtk4::Box, card: &PasteCardViewModel, callback
         outer.add_controller(click);
     }
 
-    // Secondary button (right-click) context menu
+    // Secondary button (right-click) context menu (uses gesture.widget() to avoid reference cycle).
     {
-        let outer_ref = outer.clone();
         let cbs = callbacks.clone();
         let rclick = gtk4::GestureClick::new();
         rclick.set_button(3);
-        rclick.connect_pressed(move |_, _, x, y| {
+        rclick.connect_pressed(move |gesture, _, x, y| {
             (cbs.on_press)(paste_id, false);
-            show_paste_context_menu(
-                &outer_ref,
-                x,
-                y,
-                paste_id,
-                kind,
-                is_loading,
-                is_ref_files,
-                &cbs,
-            );
+            if let Some(anchor) = gesture.widget().and_downcast::<gtk4::Box>() {
+                show_paste_context_menu(
+                    &anchor,
+                    x,
+                    y,
+                    paste_id,
+                    kind,
+                    is_loading,
+                    is_ref_files,
+                    &cbs,
+                );
+            }
         });
         outer.add_controller(rclick);
     }
 
-    // Drag & Drop source to external apps (text / file URI list / URL)
+    // Drag & Drop source to external apps (loads full detail payload; uses source.widget() to avoid cycle).
     if !card.is_loading {
         let drag_source = gtk4::DragSource::new();
         drag_source.set_actions(gdk::DragAction::COPY);
         let drag_card = card.clone();
-        drag_source.connect_prepare(move |_, _, _| build_drag_content_provider(&drag_card));
-        let outer_for_icon = outer.clone();
+        let get_detail = callbacks.get_paste_detail.clone();
+        drag_source.connect_prepare(move |_, _, _| {
+            let detail = get_detail(paste_id);
+            build_drag_content_provider(&drag_card, detail.as_ref())
+        });
         drag_source.connect_drag_begin(move |source, _| {
-            let paintable = gtk4::WidgetPaintable::new(Some(&outer_for_icon));
-            source.set_icon(Some(&paintable), 24, 24);
+            if let Some(widget) = source.widget() {
+                let paintable = gtk4::WidgetPaintable::new(Some(&widget));
+                source.set_icon(Some(&paintable), 24, 24);
+            }
         });
         outer.add_controller(drag_source);
     }
 }
 
-fn build_drag_content_provider(card: &PasteCardViewModel) -> Option<gdk::ContentProvider> {
+fn build_drag_content_provider(
+    card: &PasteCardViewModel,
+    detail: Option<&PasteDetailViewModel>,
+) -> Option<gdk::ContentProvider> {
     match card.kind {
         PasteKind::File | PasteKind::Image => {
-            if let Some(path) = card.primary_file_path.as_deref() {
-                let file = gio::File::for_path(path);
-                let uri_list = format!("{}\r\n", file.uri());
-                let bytes = glib::Bytes::from_owned(uri_list.into_bytes());
-                return Some(gdk::ContentProvider::for_bytes("text/uri-list", &bytes));
+            let paths: Vec<&str> = detail
+                .map(|d| d.file_paths.iter().map(String::as_str).collect::<Vec<_>>())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| card.primary_file_path.as_deref().into_iter().collect());
+            if paths.is_empty() {
+                return None;
             }
-            None
+            let mut uri_list = String::new();
+            for path in paths {
+                let file = gio::File::for_path(path);
+                uri_list.push_str(&file.uri());
+                uri_list.push_str("\r\n");
+            }
+            let bytes = glib::Bytes::from_owned(uri_list.into_bytes());
+            Some(gdk::ContentProvider::for_bytes("text/uri-list", &bytes))
+        }
+        PasteKind::Html => {
+            let mut providers = Vec::new();
+            if let Some(html) = detail
+                .and_then(|d| d.html.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = glib::Bytes::from_owned(html.as_bytes().to_vec());
+                providers.push(gdk::ContentProvider::for_bytes("text/html", &bytes));
+            }
+            let plain = detail
+                .and_then(|d| d.full_text.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&card.preview);
+            if !plain.is_empty() {
+                providers.push(gdk::ContentProvider::for_value(&plain.to_value()));
+            }
+            combine_content_providers(providers)
+        }
+        PasteKind::Rtf => {
+            let mut providers = Vec::new();
+            if let Some(rtf) = detail
+                .and_then(|d| d.rtf.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                let bytes = glib::Bytes::from_owned(rtf.as_bytes().to_vec());
+                providers.push(gdk::ContentProvider::for_bytes("text/rtf", &bytes));
+            }
+            let plain = detail
+                .and_then(|d| d.full_text.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&card.preview);
+            if !plain.is_empty() {
+                providers.push(gdk::ContentProvider::for_value(&plain.to_value()));
+            }
+            combine_content_providers(providers)
         }
         PasteKind::Url => {
-            let text = card.url_raw.as_deref().unwrap_or(&card.preview);
-            if text.is_empty() {
-                None
-            } else {
-                Some(gdk::ContentProvider::for_value(&text.to_value()))
-            }
+            let text = detail
+                .and_then(|d| d.url.as_deref())
+                .or(card.url_raw.as_deref())
+                .unwrap_or(&card.preview);
+            (!text.is_empty()).then(|| gdk::ContentProvider::for_value(&text.to_value()))
         }
         _ => {
-            if card.preview.is_empty() {
-                None
-            } else {
-                Some(gdk::ContentProvider::for_value(&card.preview.to_value()))
-            }
+            let text = detail
+                .and_then(|d| d.full_text.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&card.preview);
+            (!text.is_empty()).then(|| gdk::ContentProvider::for_value(&text.to_value()))
         }
+    }
+}
+
+fn combine_content_providers(providers: Vec<gdk::ContentProvider>) -> Option<gdk::ContentProvider> {
+    match providers.len() {
+        0 => None,
+        1 => providers.into_iter().next(),
+        _ => Some(gdk::ContentProvider::new_union(&providers)),
     }
 }
 
@@ -657,12 +718,12 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     title_stack.add_named(&title_entry, Some("edit"));
     title_stack.set_visible_child_name("view");
 
-    // Click title to enter inline editing (CAS committer pattern).
+    // Click title to enter inline editing (CAS committer pattern; uses WeakRefs to avoid GTK cycles).
     let committed = Rc::new(Cell::new(false));
     let original_title = Rc::new(RefCell::new(safe_title));
     {
-        let stack_ref = title_stack.clone();
-        let entry_ref = title_entry.clone();
+        let stack_weak = title_stack.downgrade();
+        let entry_weak = title_entry.downgrade();
         let orig_ref = original_title.clone();
         let comm_ref = committed.clone();
         let click = gtk4::GestureClick::new();
@@ -675,19 +736,21 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
             {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 comm_ref.set(false);
-                entry_ref.set_text(&orig_ref.borrow());
-                stack_ref.set_visible_child_name("edit");
-                entry_ref.grab_focus();
-                entry_ref.select_region(0, -1);
+                if let (Some(stack), Some(entry)) = (stack_weak.upgrade(), entry_weak.upgrade()) {
+                    entry.set_text(&orig_ref.borrow());
+                    stack.set_visible_child_name("edit");
+                    entry.grab_focus();
+                    entry.select_region(0, -1);
+                }
             }
         });
         title_label.add_controller(click);
     }
 
     let finish_edit = {
-        let stack_ref = title_stack.clone();
-        let label_ref = title_label.clone();
-        let entry_ref = title_entry.clone();
+        let stack_weak = title_stack.downgrade();
+        let label_weak = title_label.downgrade();
+        let entry_weak = title_entry.downgrade();
         let orig_ref = original_title.clone();
         let comm_ref = committed.clone();
         let on_rename = ctx.callbacks.on_rename_title.clone();
@@ -696,24 +759,31 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
             if comm_ref.replace(true) {
                 return;
             }
+            let (Some(stack), Some(label), Some(entry)) = (
+                stack_weak.upgrade(),
+                label_weak.upgrade(),
+                entry_weak.upgrade(),
+            ) else {
+                return;
+            };
             if cancel {
-                stack_ref.set_visible_child_name("view");
+                stack.set_visible_child_name("view");
                 return;
             }
-            let edited = entry_ref.text().to_string();
+            let edited = entry.text().to_string();
             let prev = orig_ref.borrow().clone();
             match decide_title_edit(&prev, &edited) {
                 TitleEditDecision::Revert | TitleEditDecision::Unchanged => {
-                    entry_ref.set_text(&prev);
+                    entry.set_text(&prev);
                 }
                 TitleEditDecision::Commit(new_title) => {
-                    label_ref.set_text(&new_title);
-                    label_ref.set_tooltip_text(Some(&new_title));
+                    label.set_text(&new_title);
+                    label.set_tooltip_text(Some(&new_title));
                     *orig_ref.borrow_mut() = new_title.clone();
                     on_rename(paste_id, new_title);
                 }
             }
-            stack_ref.set_visible_child_name("view");
+            stack.set_visible_child_name("view");
         })
     };
 
@@ -1626,22 +1696,11 @@ fn texture_to_cairo_surface(tex: &gdk::Texture) -> Option<gtk4::cairo::ImageSurf
     let stride = gtk4::cairo::Format::ARgb32
         .stride_for_width(w as u32)
         .ok()? as usize;
-    let mut bgra = vec![0u8; stride * (h as usize)];
-    // GDK downloads straight B8G8R8A8; Cairo ARgb32 expects premultiplied native-endian BGRA (on little-endian).
-    tex.download(&mut bgra, stride);
-    for y in 0..(h as usize) {
-        let row = &mut bgra[y * stride..y * stride + (w as usize) * 4];
-        for px in row.as_chunks_mut::<4>().0 {
-            let a = u16::from(px[3]);
-            if a < 255 {
-                px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
-                px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
-                px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
-            }
-        }
-    }
+    let mut argb32 = vec![0u8; stride * (h as usize)];
+    // `gdk::Texture::download` writes native-endian premultiplied pixels matching `CAIRO_FORMAT_ARGB32` directly.
+    tex.download(&mut argb32, stride);
     gtk4::cairo::ImageSurface::create_for_data(
-        bgra,
+        argb32,
         gtk4::cairo::Format::ARgb32,
         w,
         h,

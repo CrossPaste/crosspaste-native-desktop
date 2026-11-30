@@ -41,7 +41,7 @@ cargo run -p crosspaste-linux -- --minimize
 - `Tab` / `Shift+Tab`: cycle the 5 Search Window focus zones (`Search Input` → `Type Filter` → `Tag Bar` → `Settings` → `Paste List`)
 - `←` / `→` (or `Ctrl+P` / `Ctrl+N`): move selection across the horizontal card strip
 - `↑` / `↓`: move focus between the search input and card strip (or move type filter highlight when open)
-- `↵` (`Enter`) / double-click / `QuickPasteView` keycaps: paste/copy selected item(s) (`Shift`+click toggles ordered multi-selection pasted at `1000 ms` intervals)
+- `↵` (`Enter`) / double-click / `QuickPasteView` keycaps: paste/copy selected item (`Shift`+click toggles ordered multi-selection; in manual Ctrl+V sessions, copying a multi-selection copies the first item and notifies instead of overwriting earlier items)
 - Hold `Ctrl` / `Ctrl+1..9`: display `#1..#9` badges and quick-paste top-9 cards
 - `Ctrl+Y`: open the full detail preview dialog for the selected item
 - `Esc`: dismiss open popups/inline editors/detail dialog, or hide the Search Window and cancel active history subscriptions

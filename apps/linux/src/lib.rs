@@ -15,3 +15,4 @@ pub mod paste_action;
 pub mod search_keys;
 pub mod session;
 pub mod ui;
+pub mod x11_window;

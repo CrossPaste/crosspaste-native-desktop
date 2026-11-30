@@ -74,6 +74,7 @@ impl HorizontalCardStrip {
             .hscrollbar_policy(gtk4::PolicyType::Automatic)
             .vscrollbar_policy(gtk4::PolicyType::Never)
             .overlay_scrolling(true)
+            .focusable(true)
             .hexpand(true)
             .vexpand(true)
             .child(&strip_inner)

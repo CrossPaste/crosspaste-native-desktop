@@ -25,6 +25,8 @@ use crate::color::{ArgbColor, extract_dominant_icon_color_from_bytes};
 pub const MIN_ANIMATION_FRAME_MS: u64 = 20;
 /// Maximum animated frames decoded per card to bound memory usage.
 const MAX_ANIMATED_FRAMES: usize = 120;
+/// Maximum total decoded thumbnail bytes retained for a single animated image (16 MiB).
+const MAX_ANIMATED_DECODED_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum pixel dimension allowed for off-thread decoded card images.
 const MAX_DECODE_DIM: u32 = 1024;
 /// Maximum inactive entries retained in each media cache.
@@ -389,45 +391,56 @@ fn decode_animated_frames(
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
 
-    let raw_frames: Vec<image::Frame> = match ext.as_str() {
+    match ext.as_str() {
         "gif" => {
             let decoder = GifDecoder::new(reader).ok()?;
-            decoder
-                .into_frames()
-                .take(MAX_ANIMATED_FRAMES)
-                .filter_map(Result::ok)
-                .collect()
+            stream_scale_animated_frames(
+                decoder.into_frames(),
+                target_w,
+                target_h,
+                file_size_bytes,
+                MAX_ANIMATED_DECODED_BYTES,
+            )
         }
         "webp" => {
             let decoder = WebPDecoder::new(reader).ok()?;
             if !decoder.has_animation() {
                 return None;
             }
-            decoder
-                .into_frames()
-                .take(MAX_ANIMATED_FRAMES)
-                .filter_map(Result::ok)
-                .collect()
+            stream_scale_animated_frames(
+                decoder.into_frames(),
+                target_w,
+                target_h,
+                file_size_bytes,
+                MAX_ANIMATED_DECODED_BYTES,
+            )
         }
-        _ => return None,
-    };
-
-    if raw_frames.len() <= 1 {
-        return None;
+        _ => None,
     }
+}
 
-    let first_buf = raw_frames[0].buffer();
-    let intrinsic_width = first_buf.width();
-    let intrinsic_height = first_buf.height();
-    let (req_w, req_h) = SmartImageDisplayStrategy::default().compute_request_size(
-        intrinsic_width as f32,
-        intrinsic_height as f32,
-        target_w.clamp(64, MAX_DECODE_DIM) as f32,
-        target_h.clamp(64, MAX_DECODE_DIM) as f32,
-    );
+/// Streams animation frames one at a time, immediately downscaling and dropping each full-size
+/// frame before decoding the next, and falls back to static first-frame decoding (`None`) when
+/// scaled frames exceed `max_total_bytes` or only a single frame is present.
+fn stream_scale_animated_frames<I>(
+    iter: I,
+    target_w: u32,
+    target_h: u32,
+    file_size_bytes: u64,
+    max_total_bytes: usize,
+) -> Option<DecodedCardImage>
+where
+    I: IntoIterator<Item = image::ImageResult<image::Frame>>,
+{
+    let mut frames: Vec<DecodedRgbaFrame> = Vec::new();
+    let mut intrinsic_dims: Option<(u32, u32)> = None;
+    let mut target_dims: Option<(u32, u32)> = None;
+    let mut total_bytes = 0usize;
 
-    let mut frames = Vec::with_capacity(raw_frames.len());
-    for frame in raw_frames {
+    for frame_res in iter.into_iter().take(MAX_ANIMATED_FRAMES) {
+        let Ok(frame) = frame_res else {
+            continue;
+        };
         let (numer, denom) = frame.delay().numer_denom_ms();
         let delay_ms = if denom == 0 {
             100
@@ -436,7 +449,17 @@ fn decode_animated_frames(
         };
         let delay = Duration::from_millis(delay_ms.max(MIN_ANIMATION_FRAME_MS));
         let buf = frame.into_buffer();
-        let rgba = if req_w < intrinsic_width || req_h < intrinsic_height {
+        let (iw, ih) = *intrinsic_dims.get_or_insert_with(|| (buf.width(), buf.height()));
+        let (req_w, req_h) = *target_dims.get_or_insert_with(|| {
+            SmartImageDisplayStrategy::default().compute_request_size(
+                iw as f32,
+                ih as f32,
+                target_w.clamp(64, MAX_DECODE_DIM) as f32,
+                target_h.clamp(64, MAX_DECODE_DIM) as f32,
+            )
+        });
+
+        let rgba = if req_w < buf.width() || req_h < buf.height() {
             image::DynamicImage::ImageRgba8(buf)
                 .resize_exact(req_w.max(1), req_h.max(1), FilterType::Triangle)
                 .to_rgba8()
@@ -444,15 +467,26 @@ fn decode_animated_frames(
             buf
         };
         let (w, h) = rgba.dimensions();
+        let pixels = rgba.into_raw();
+        total_bytes = total_bytes.saturating_add(pixels.len());
+        if total_bytes > max_total_bytes {
+            // Fall back to static first-frame decoding when animation exceeds memory budget.
+            return None;
+        }
         frames.push(DecodedRgbaFrame {
             width: w as i32,
             height: h as i32,
             rowstride: (w as usize) * 4,
-            pixels: rgba.into_raw(),
+            pixels,
             delay,
         });
     }
 
+    if frames.len() <= 1 {
+        return None;
+    }
+
+    let (intrinsic_width, intrinsic_height) = intrinsic_dims?;
     Some(DecodedCardImage {
         intrinsic_width,
         intrinsic_height,
@@ -632,4 +666,44 @@ fn rgb_to_rgba(src: &[u8], width: usize, height: usize, rowstride: usize) -> Vec
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_solid_frame(w: u32, h: u32, delay_ms: u32) -> image::ImageResult<image::Frame> {
+        let buf = image::RgbaImage::from_pixel(w, h, image::Rgba([10, 20, 30, 255]));
+        Ok(image::Frame::from_parts(
+            buf,
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(delay_ms, 1),
+        ))
+    }
+
+    #[test]
+    fn stream_scale_animated_frames_downscales_and_enforces_byte_budget() {
+        let frames = vec![
+            make_solid_frame(400, 400, 10),
+            make_solid_frame(400, 400, 50),
+        ];
+        let decoded = stream_scale_animated_frames(frames, 100, 100, 1024, 1024 * 1024)
+            .expect("should produce downscaled animated frames");
+        assert_eq!(decoded.intrinsic_width, 400);
+        assert_eq!(decoded.intrinsic_height, 400);
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!(decoded.frames[0].width, 100);
+        assert_eq!(decoded.frames[0].height, 100);
+        // Enforces 20 ms minimum delay floor.
+        assert_eq!(decoded.frames[0].delay, Duration::from_millis(20));
+        assert_eq!(decoded.frames[1].delay, Duration::from_millis(50));
+
+        // Exceeding byte budget falls back cleanly to static decode (`None`).
+        let over_budget = vec![
+            make_solid_frame(200, 200, 40),
+            make_solid_frame(200, 200, 40),
+        ];
+        assert!(stream_scale_animated_frames(over_budget, 100, 100, 1024, 1024).is_none());
+    }
 }

@@ -24,8 +24,9 @@ use crosspaste_ui_core::{
     AppHost, DEFAULT_HISTORY_LIMIT, DEFAULT_NOTIFICATION_DURATION_MS, GUIDE_GITHUB_URL,
     LayoutDirection, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle,
     NotificationListener, NotificationMessageType, NotificationSubscriptionHandle,
-    PasteCardViewModel, PasteKind, PasteTagViewModel, PasteWriteMode, SettingsListener,
-    SettingsSnapshot, SettingsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
+    PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
+    RichTextDocument, RichTextParagraph, RichTextRun, SettingsListener, SettingsSnapshot,
+    SettingsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
     SyncProgressSubscriptionHandle, SyncStatus, TextArg, ThemeMode, ThemePalette, UiError,
     UiNotification, resolve_theme_palette, translate_for_locale,
 };
@@ -46,7 +47,7 @@ use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
     resolve_search_window_key,
 };
-use crate::session::SessionCapabilities;
+use crate::session::{DisplayServer, SessionCapabilities};
 use crate::ui::card_strip::{CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
 use crate::ui::paste_card::{
@@ -54,6 +55,7 @@ use crate::ui::paste_card::{
 };
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+use crate::x11_window;
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
@@ -79,6 +81,7 @@ enum UiEvent {
     CutCancelled {
         result: Result<(), UiError>,
     },
+    EditSaved(Result<PasteEditOutcome, UiError>),
     SimpleError(String),
     OpenExternal(String),
     Tray(tray::TrayAction),
@@ -307,8 +310,8 @@ impl ShellController {
             );
         }
 
-        let monitor_width = primary_monitor_width().unwrap_or(1280);
-        let bounds = metrics.bottom_docked_bounds(0, 0, monitor_width, 1080);
+        let (mon_x, mon_y, mon_w, mon_h) = active_monitor_geometry(capabilities.display_server);
+        let bounds = metrics.bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
 
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
@@ -399,6 +402,14 @@ impl ShellController {
                         shell.store.borrow_mut().set_search_text(text);
                         shell.card_strip.scroll_to_start();
                         shell.refresh_empty_state();
+                    }
+                })
+            },
+            on_search_activate: {
+                let w = shell_weak.clone();
+                Rc::new(move || {
+                    if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        shell.trigger_paste_selected(PasteWriteMode::Default);
                     }
                 })
             },
@@ -604,6 +615,14 @@ impl ShellController {
             });
         }
 
+        // Dock to the active monitor bottom edge on X11 as soon as the window maps.
+        {
+            let shell = self.clone();
+            self.window.connect_map(move |_| {
+                shell.schedule_x11_bottom_dock();
+            });
+        }
+
         // Window close request: detach live subscriptions, hide if tray/background-held, else quit.
         {
             let shell = self.clone();
@@ -634,6 +653,7 @@ impl ShellController {
         self.card_strip.scroll_to_start();
 
         self.window.present();
+        self.schedule_x11_bottom_dock();
         self.set_focus_zone(FocusZone::SearchInput, false);
 
         if !self.capabilities.background_capture.is_available()
@@ -654,14 +674,36 @@ impl ShellController {
     }
 
     fn apply_window_size(&self) {
-        let monitor_width = primary_monitor_width().unwrap_or(1280);
+        let (mon_x, mon_y, mon_w, mon_h) =
+            active_monitor_geometry(self.capabilities.display_server);
         let bounds = self
             .metrics
             .get()
-            .bottom_docked_bounds(0, 0, monitor_width, 1080);
+            .bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
         self.window.set_default_size(bounds.width, bounds.height);
         self.window
             .set_size_request(bounds.width.min(840), bounds.height);
+        self.schedule_x11_bottom_dock();
+    }
+
+    fn schedule_x11_bottom_dock(&self) {
+        if self.capabilities.display_server != DisplayServer::X11 {
+            return;
+        }
+        let (mon_x, mon_y, mon_w, mon_h) = active_monitor_geometry(DisplayServer::X11);
+        let bounds = self
+            .metrics
+            .get()
+            .bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
+        let pid = std::process::id();
+        // Run once on idle after GTK submits map/resize, then once more after 30 ms to survive
+        // reparenting window managers (e.g. Openbox/KWin) that reposition newly mapped windows.
+        glib::idle_add_local_once(move || {
+            x11_window::dock_x11_window("CrossPaste Search", pid, bounds);
+        });
+        glib::timeout_add_local_once(Duration::from_millis(30), move || {
+            x11_window::dock_x11_window("CrossPaste Search", pid, bounds);
+        });
     }
 
     fn reopen_window(self: &Rc<Self>) {
@@ -853,6 +895,45 @@ impl ShellController {
                         );
                     }
                 }
+                UiEvent::EditSaved(result) => match result {
+                    Ok(PasteEditOutcome::Updated) => {
+                        if let Some(dlg) = self.detail_dialog.borrow_mut().take() {
+                            dlg.close();
+                        }
+                    }
+                    Ok(PasteEditOutcome::Conflict) => {
+                        self.show_toast(
+                            &self.translate("save_failed"),
+                            Some("The clipboard item changed concurrently."),
+                            NotificationMessageType::Warning,
+                            3_500,
+                        );
+                    }
+                    Ok(PasteEditOutcome::NotEditable) => {
+                        self.show_toast(
+                            &self.translate("save_failed"),
+                            Some("This item cannot be edited."),
+                            NotificationMessageType::Warning,
+                            3_000,
+                        );
+                    }
+                    Ok(PasteEditOutcome::InvalidContent { reason }) => {
+                        self.show_toast(
+                            &self.translate("save_failed"),
+                            Some(&reason),
+                            NotificationMessageType::Warning,
+                            3_500,
+                        );
+                    }
+                    Err(err) => {
+                        self.show_toast(
+                            &self.translate("save_failed"),
+                            Some(&err.to_string()),
+                            NotificationMessageType::Error,
+                            4_000,
+                        );
+                    }
+                },
                 UiEvent::SimpleError(msg) => {
                     self.show_toast(&msg, None, NotificationMessageType::Error, 4_000);
                 }
@@ -1178,6 +1259,7 @@ impl ShellController {
         let shell_ren = self.clone();
         let shell_ptag = self.clone();
         let shell_sync = self.clone();
+        let shell_gdetail = self.clone();
         let shell_gptags = self.clone();
         let shell_atags = self.clone();
         let shell_devs = self.clone();
@@ -1186,7 +1268,9 @@ impl ShellController {
 
         CardCallbacks {
             on_press: Rc::new(move |paste_id, shift| {
-                shell_press.focused_zone.set(FocusZone::PasteList);
+                // Move GTK focus onto the card strip so pressing Enter immediately pastes the
+                // clicked card instead of remaining trapped inside the search entry.
+                shell_press.set_focus_zone(FocusZone::PasteList, false);
                 let changed = shell_press
                     .store
                     .borrow_mut()
@@ -1198,12 +1282,17 @@ impl ShellController {
             }),
             on_double_tap: Rc::new(move |paste_id, shift| {
                 if !shift {
-                    shell_dbl.store.borrow_mut().select_id(paste_id);
-                    shell_dbl.trigger_paste_ids(vec![paste_id], PasteWriteMode::Default);
+                    let validated = shell_dbl.store.borrow().paste_id_for_action(paste_id);
+                    if let Some(valid_id) = validated {
+                        shell_dbl.store.borrow_mut().select_id(valid_id);
+                        shell_dbl.trigger_paste_ids(vec![valid_id], PasteWriteMode::Default);
+                    }
                 }
             }),
             on_copy: Rc::new(move |paste_id| {
-                shell_copy.trigger_paste_ids(vec![paste_id], PasteWriteMode::Default);
+                if let Some(valid_id) = shell_copy.store.borrow().paste_id_for_action(paste_id) {
+                    shell_copy.trigger_paste_ids(vec![valid_id], PasteWriteMode::Default);
+                }
             }),
             on_cut: Rc::new(move |paste_id| {
                 shell_cut.spawn_cut_paste(paste_id);
@@ -1225,6 +1314,12 @@ impl ShellController {
             }),
             on_sync_to_device: Rc::new(move |paste_id, device_id| {
                 shell_sync.spawn_sync_paste_to_device(paste_id, device_id);
+            }),
+            get_paste_detail: Rc::new(move |paste_id| {
+                shell_gdetail
+                    .lifecycle
+                    .active_host()
+                    .and_then(|h| h.get_paste_detail(paste_id).ok())
             }),
             get_paste_tags: Rc::new(move |paste_id| {
                 shell_gptags
@@ -1296,10 +1391,10 @@ impl ShellController {
                 }
                 return glib::Propagation::Stop;
             }
-            // Ctrl+1..9 quick paste top-9 card
+            // Ctrl+1..9 quick paste top-9 card (guarded by `is_display_current()` to avoid stale search results)
             if ctrl && let Some(digit) = gdk_key_to_digit_1_9(key) {
                 let idx = (digit - 1) as usize;
-                let target_id = self.store.borrow().items().get(idx).map(|c| c.id);
+                let target_id = self.store.borrow().paste_id_at_index_for_action(idx);
                 if let Some(id) = target_id {
                     self.trigger_paste_ids(vec![id], PasteWriteMode::Default);
                 }
@@ -1479,21 +1574,32 @@ impl ShellController {
         };
         let events = self.events.clone();
         self.paste_controller
-            .perform_paste_sequence(host, paste_ids, mode, move |result| {
+            .perform_manual_paste(host, paste_ids, mode, move |result| {
                 events.post(UiEvent::PasteFinished(result));
             });
     }
 
     fn handle_paste_result(&self, result: PasteDispatchResult) {
         match result {
-            PasteDispatchResult::CopiedManualPasteRequired { count, .. } => {
+            PasteDispatchResult::CopiedManualPasteRequired {
+                skipped_multi_count,
+                ..
+            } => {
                 let title = self.translate("copy_successful");
-                let msg = if count > 1 {
-                    format!("Copied {count} items — press Ctrl+V in your target application.")
+                let (msg, kind) = if skipped_multi_count > 0 {
+                    (
+                        format!(
+                            "Copied first selected item — manual Ctrl+V sessions cannot auto-paste {skipped_multi_count} additional item(s)."
+                        ),
+                        NotificationMessageType::Warning,
+                    )
                 } else {
-                    "Press Ctrl+V in your target application.".into()
+                    (
+                        "Press Ctrl+V in your target application.".into(),
+                        NotificationMessageType::Success,
+                    )
                 };
-                self.show_toast(&title, Some(&msg), NotificationMessageType::Success, 2_500);
+                self.show_toast(&title, Some(&msg), kind, 3_000);
             }
             PasteDispatchResult::PasteboardUnavailable { message } => {
                 self.show_toast(&message, None, NotificationMessageType::Warning, 4_000);
@@ -1705,7 +1811,7 @@ impl ShellController {
         });
     }
 
-    fn handle_edit_or_open(&self, paste_id: i64, is_edit: bool) {
+    fn handle_edit_or_open(self: &Rc<Self>, paste_id: i64, is_edit: bool) {
         let card: Option<PasteCardViewModel> = self
             .store
             .borrow()
@@ -1746,8 +1852,14 @@ impl ShellController {
                     });
                 }
             }
-            PasteKind::Text | PasteKind::Html | PasteKind::Color | PasteKind::Unknown => {
-                let _ = is_edit;
+            PasteKind::Text | PasteKind::Html => {
+                if is_edit {
+                    self.open_edit_dialog(paste_id);
+                } else {
+                    self.open_detail_dialog(paste_id);
+                }
+            }
+            PasteKind::Color | PasteKind::Unknown => {
                 self.open_detail_dialog(paste_id);
             }
         }
@@ -1764,7 +1876,165 @@ impl ShellController {
         }
     }
 
-    fn open_detail_dialog(&self, paste_id: i64) {
+    fn open_edit_dialog(self: &Rc<Self>, paste_id: i64) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let session = match host.load_paste_for_edit(paste_id) {
+            Ok(s) => s,
+            Err(err) => {
+                self.show_toast(
+                    &self.translate("edit"),
+                    Some(&err.to_string()),
+                    NotificationMessageType::Warning,
+                    3_000,
+                );
+                return;
+            }
+        };
+
+        if let Some(prev) = self.detail_dialog.borrow_mut().take() {
+            prev.close();
+        }
+
+        let dlg = gtk4::Window::builder()
+            .transient_for(&self.window)
+            .modal(false)
+            .title("CrossPaste Editor")
+            .default_width(480)
+            .default_height(360)
+            .build();
+
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        body.set_margin_top(16);
+        body.set_margin_bottom(16);
+        body.set_margin_start(16);
+        body.set_margin_end(16);
+
+        let initial_text = match session.kind {
+            PasteKind::Text => session.text.clone().unwrap_or_default(),
+            PasteKind::Html => session
+                .rich_document
+                .as_ref()
+                .map(RichTextDocument::plain_text)
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+
+        let text_view = gtk4::TextView::new();
+        text_view.set_editable(true);
+        text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        text_view
+            .buffer()
+            .set_text(&sanitize_for_gtk_label(&initial_text));
+
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hexpand(true)
+            .vexpand(true)
+            .child(&text_view)
+            .build();
+        body.append(&scrolled);
+
+        let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        btn_row.set_halign(gtk4::Align::End);
+
+        let cancel_btn = gtk4::Button::with_label("Cancel");
+        let save_btn = gtk4::Button::with_label("Save");
+        save_btn.add_css_class("suggested-action");
+
+        let dlg_weak_cancel = dlg.downgrade();
+        cancel_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_weak_cancel.upgrade() {
+                d.close();
+            }
+        });
+
+        let kind = session.kind;
+        let orig_hash = session.original_content_hash;
+        let save_action = {
+            let events = self.events.clone();
+            let host = host.clone();
+            let buf = text_view.buffer();
+            Rc::new(move || {
+                let text = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                let events = events.clone();
+                let host = host.clone();
+                let hash = orig_hash.clone();
+                std::thread::spawn(move || {
+                    let outcome = match kind {
+                        PasteKind::Html => {
+                            let paragraphs = text
+                                .split('\n')
+                                .map(|line| {
+                                    if line.is_empty() {
+                                        RichTextParagraph::default()
+                                    } else {
+                                        RichTextParagraph::new(vec![RichTextRun::plain(line)])
+                                    }
+                                })
+                                .collect();
+                            let doc = RichTextDocument { paragraphs }.normalized();
+                            host.update_paste_rich_text_content(paste_id, doc, hash)
+                        }
+                        _ => host.update_paste_text_content(paste_id, text, hash),
+                    };
+                    events.post(UiEvent::EditSaved(outcome));
+                });
+            })
+        };
+
+        {
+            let save_click = save_action.clone();
+            save_btn.connect_clicked(move |_| save_click());
+        }
+
+        btn_row.append(&cancel_btn);
+        btn_row.append(&save_btn);
+        body.append(&btn_row);
+
+        // Esc closes editor; Ctrl+S / Ctrl+Enter commits.
+        {
+            let dlg_weak = dlg.downgrade();
+            let save_key = save_action;
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, k, _, mods| {
+                if k == gdk::Key::Escape {
+                    if let Some(d) = dlg_weak.upgrade() {
+                        d.close();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if mods.contains(gdk::ModifierType::CONTROL_MASK)
+                    && matches!(
+                        k,
+                        gdk::Key::s | gdk::Key::S | gdk::Key::Return | gdk::Key::KP_Enter
+                    )
+                {
+                    save_key();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            dlg.add_controller(key_ctrl);
+        }
+
+        let shell_weak = Rc::downgrade(self);
+        dlg.connect_close_request(move |_| {
+            if let Some(shell) = shell_weak.upgrade() {
+                shell.detail_dialog.borrow_mut().take();
+            }
+            glib::Propagation::Proceed
+        });
+
+        dlg.set_child(Some(&body));
+        dlg.present();
+        text_view.grab_focus();
+        *self.detail_dialog.borrow_mut() = Some(dlg);
+    }
+
+    fn open_detail_dialog(self: &Rc<Self>, paste_id: i64) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
@@ -1811,9 +2081,38 @@ impl ShellController {
 
         let close_btn = gtk4::Button::with_label("Close");
         close_btn.set_halign(gtk4::Align::End);
-        let dlg_close = dlg.clone();
-        close_btn.connect_clicked(move |_| dlg_close.close());
+        let dlg_weak_btn = dlg.downgrade();
+        close_btn.connect_clicked(move |_| {
+            if let Some(d) = dlg_weak_btn.upgrade() {
+                d.close();
+            }
+        });
         body.append(&close_btn);
+
+        // Esc closes the focused detail window cleanly.
+        {
+            let dlg_weak = dlg.downgrade();
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, k, _, _| {
+                if k == gdk::Key::Escape {
+                    if let Some(d) = dlg_weak.upgrade() {
+                        d.close();
+                    }
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            dlg.add_controller(key_ctrl);
+        }
+
+        let shell_weak = Rc::downgrade(self);
+        dlg.connect_close_request(move |_| {
+            if let Some(shell) = shell_weak.upgrade() {
+                shell.detail_dialog.borrow_mut().take();
+            }
+            glib::Propagation::Proceed
+        });
 
         dlg.set_child(Some(&body));
         dlg.present();
@@ -1897,12 +2196,45 @@ fn detect_gtk_dark_preference() -> bool {
         .unwrap_or(false)
 }
 
-fn primary_monitor_width() -> Option<i32> {
-    let display = gdk::Display::default()?;
-    let monitors = display.monitors();
-    let monitor = monitors.item(0)?.downcast::<gdk::Monitor>().ok()?;
-    let geom = monitor.geometry();
-    (geom.width() > 0).then_some(geom.width())
+fn active_monitor_geometry(display_server: DisplayServer) -> (i32, i32, i32, i32) {
+    let pointer = if display_server == DisplayServer::X11 {
+        x11_window::query_x11_pointer_position()
+    } else {
+        None
+    };
+
+    if let Some(display) = gdk::Display::default() {
+        let monitors = display.monitors();
+        let mut fallback: Option<(i32, i32, i32, i32)> = None;
+        for idx in 0..monitors.n_items() {
+            if let Some(mon) = monitors
+                .item(idx)
+                .and_then(|obj| obj.downcast::<gdk::Monitor>().ok())
+            {
+                let g = mon.geometry();
+                if g.width() <= 0 || g.height() <= 0 {
+                    continue;
+                }
+                let rect = (g.x(), g.y(), g.width(), g.height());
+                if fallback.is_none() {
+                    fallback = Some(rect);
+                }
+                if let Some((px, py)) = pointer
+                    && px >= g.x()
+                    && px < g.x() + g.width()
+                    && py >= g.y()
+                    && py < g.y() + g.height()
+                {
+                    return rect;
+                }
+            }
+        }
+        if let Some(rect) = fallback {
+            return rect;
+        }
+    }
+
+    (0, 0, 1280, 1080)
 }
 
 fn gdk_key_to_digit_1_9(key: gdk::Key) -> Option<u8> {

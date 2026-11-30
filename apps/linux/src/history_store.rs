@@ -352,6 +352,27 @@ impl HistoryStore {
             .collect()
     }
 
+    /// Returns the paste ID at `index` (e.g. for `Ctrl+1..9`) only when the displayed rows match
+    /// the current search text and filters, preventing stale results from being copied during
+    /// debounce or an in-flight query.
+    pub fn paste_id_at_index_for_action(&self, index: usize) -> Option<i64> {
+        if !self.is_display_current() {
+            return None;
+        }
+        self.items.get(index).map(|item| item.id)
+    }
+
+    /// Validates an explicit `paste_id` against the settled visible result set before copying.
+    pub fn paste_id_for_action(&self, paste_id: i64) -> Option<i64> {
+        if !self.is_display_current() {
+            return None;
+        }
+        self.items
+            .iter()
+            .any(|item| item.id == paste_id)
+            .then_some(paste_id)
+    }
+
     pub fn selected_item(&self) -> Option<&PasteCardViewModel> {
         let selected_id = self.selected_id()?;
         self.items.iter().find(|item| item.id == selected_id)
@@ -1827,5 +1848,32 @@ mod tests {
         store.toggle_tag_filter(42);
         assert_eq!(store.tag_filter(), None);
         assert_eq!(host.last_query().tag_id, None);
+    }
+
+    #[test]
+    fn paste_id_at_index_for_action_blocks_stale_results_during_pending_search() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: vec![sample_card(10, "first"), sample_card(20, "second")],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.paste_id_at_index_for_action(0), Some(10));
+        assert_eq!(store.paste_id_for_action(20), Some(20));
+
+        // Typing immediately invalidates action lookups before debounce commits.
+        store.set_pending_search_text("nomatch".into());
+        assert_eq!(store.paste_id_at_index_for_action(0), None);
+        assert_eq!(store.paste_id_for_action(20), None);
+
+        // Committing query keeps actions blocked until matching generation snapshot arrives.
+        store.set_search_text("nomatch".into());
+        assert_eq!(store.paste_id_at_index_for_action(0), None);
     }
 }

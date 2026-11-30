@@ -837,6 +837,7 @@ dependencies = [
  "ksni",
  "tracing",
  "tracing-subscriber",
+ "x11rb",
 ]
 
 [[package]]

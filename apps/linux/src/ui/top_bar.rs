@@ -2,6 +2,7 @@
 //! `SearchTrailingIcon.kt`, and `SearchTagsView.kt`.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ pub struct TopBarCallbacks {
     pub on_tutorial_click: Rc<dyn Fn()>,
     pub on_search_changed: Rc<dyn Fn(String)>,
     pub on_search_committed: Rc<dyn Fn(String)>,
+    pub on_search_activate: Rc<dyn Fn()>,
     pub on_select_type: Rc<dyn Fn(Option<PasteKind>)>,
     pub on_toggle_tag: Rc<dyn Fn(i64)>,
     pub on_create_tag: Rc<dyn Fn(String, i64)>,
@@ -73,6 +75,8 @@ pub struct SearchTopBar {
     highlighted_tag_index: Cell<usize>,
     editing_tag_id: Cell<Option<i64>>,
     creating_new_tag: Cell<bool>,
+    active_inline_edit_finished: RefCell<Option<Rc<Cell<bool>>>>,
+    tag_chip_widgets: RefCell<HashMap<i64, gtk4::Box>>,
     drag_state: RefCell<TagDragReorderState>,
     focused_zone: Cell<FocusZone>,
     palette: Cell<ThemePalette>,
@@ -257,6 +261,8 @@ impl SearchTopBar {
             highlighted_tag_index: Cell::new(0),
             editing_tag_id: Cell::new(None),
             creating_new_tag: Cell::new(false),
+            active_inline_edit_finished: RefCell::new(None),
+            tag_chip_widgets: RefCell::new(HashMap::new()),
             drag_state: RefCell::new(TagDragReorderState::new(Vec::new())),
             focused_zone: Cell::new(FocusZone::SearchInput),
             palette: Cell::new(palette),
@@ -301,6 +307,14 @@ impl SearchTopBar {
                     (bar_timer.callbacks.on_search_committed)(text);
                 });
                 *bar.search_debounce_source.borrow_mut() = Some(source);
+            });
+        }
+        {
+            let bar = self.clone();
+            self.search_entry.connect_activate(move |_| {
+                if !bar.is_composing.get() {
+                    (bar.callbacks.on_search_activate)();
+                }
             });
         }
         {
@@ -368,6 +382,118 @@ impl SearchTopBar {
                 glib::Propagation::Stop
             });
             self.tags_scrolled.add_controller(scroll_ctrl);
+        }
+
+        // Single persistent 200 ms press-and-hold drag reorder gesture on `tags_box` so reordering
+        // chips in-place never destroys the active gesture before `drag_end` commits to SQLite.
+        self.wire_tag_drag_reorder();
+    }
+
+    fn wire_tag_drag_reorder(self: &Rc<Self>) {
+        let drag = gtk4::GestureDrag::new();
+        drag.set_button(1);
+        let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+        let last_offset_x = Rc::new(Cell::new(0.0f64));
+        let active_drag = Rc::new(Cell::new(false));
+        let candidate_tag_id = Rc::new(Cell::new(None::<i64>));
+
+        {
+            let bar = self.clone();
+            let timer_b = timer.clone();
+            let last_b = last_offset_x.clone();
+            let active_b = active_drag.clone();
+            let cand_b = candidate_tag_id.clone();
+            drag.connect_drag_begin(move |_, start_x, _| {
+                last_b.set(0.0);
+                active_b.set(false);
+                if let Some(old) = timer_b.borrow_mut().take() {
+                    old.remove();
+                }
+                if bar.is_tag_inline_editing() {
+                    cand_b.set(None);
+                    return;
+                }
+                let hit_id = bar
+                    .measure_tag_slots()
+                    .into_iter()
+                    .find(|&(_, left, w)| start_x >= left && start_x <= left + w)
+                    .map(|(id, _, _)| id);
+                cand_b.set(hit_id);
+                let Some(tag_id) = hit_id else {
+                    return;
+                };
+                let bar_t = bar.clone();
+                let active_t = active_b.clone();
+                let timer_t = timer_b.clone();
+                let last_t = last_b.clone();
+                let src = glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                    timer_t.borrow_mut().take();
+                    active_t.set(true);
+                    bar_t
+                        .drag_state
+                        .borrow_mut()
+                        .start_drag(tag_id, last_t.get());
+                    if let Some(chip) = bar_t.tag_chip_widgets.borrow().get(&tag_id) {
+                        chip.add_css_class("cp-dragging");
+                    }
+                });
+                *timer_b.borrow_mut() = Some(src);
+            });
+        }
+        {
+            let bar = self.clone();
+            let last_u = last_offset_x.clone();
+            let active_u = active_drag.clone();
+            drag.connect_drag_update(move |_, offset_x, _| {
+                let delta = offset_x - last_u.get();
+                last_u.set(offset_x);
+                if !active_u.get() {
+                    return;
+                }
+                let slots = bar.measure_tag_slots();
+                if bar.drag_state.borrow_mut().handle_drag_move(delta, &slots) {
+                    // Reorder existing GTK children in place without destroying the gesture host.
+                    bar.reorder_tag_widgets_in_place();
+                }
+            });
+        }
+        {
+            let bar = self.clone();
+            let timer_e = timer.clone();
+            let active_e = active_drag.clone();
+            let cand_e = candidate_tag_id;
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some(old) = timer_e.borrow_mut().take() {
+                    old.remove();
+                }
+                let dragged_id = cand_e.take();
+                if active_e.replace(false) {
+                    if let Some(id) = dragged_id
+                        && let Some(chip) = bar.tag_chip_widgets.borrow().get(&id)
+                    {
+                        chip.remove_css_class("cp-dragging");
+                    }
+                    let persisted: Vec<i64> = bar.tags.borrow().iter().map(|t| t.id).collect();
+                    let changed = bar.drag_state.borrow_mut().finalize_drag(&persisted);
+                    if let Some(new_order) = changed {
+                        (bar.callbacks.on_reorder_tags)(new_order);
+                    }
+                    bar.rebuild_tags();
+                }
+            });
+        }
+        self.tags_box.add_controller(drag);
+    }
+
+    fn reorder_tag_widgets_in_place(&self) {
+        let display_ids = self.drag_state.borrow().display_ids().to_vec();
+        let widgets = self.tag_chip_widgets.borrow();
+        let mut prev: Option<&gtk4::Box> = None;
+        for id in &display_ids {
+            if let Some(chip) = widgets.get(id) {
+                self.tags_box.reorder_child_after(chip, prev);
+                prev = Some(chip);
+            }
         }
     }
 
@@ -595,6 +721,11 @@ impl SearchTopBar {
     }
 
     pub fn cancel_tag_editing(self: &Rc<Self>) {
+        // Mark any active inline edit as finished BEFORE removing the focused Entry so GTK's
+        // resulting `focus-leave` signal does not commit cancelled text to SQLite.
+        if let Some(finished) = self.active_inline_edit_finished.borrow_mut().take() {
+            finished.set(true);
+        }
         if self.editing_tag_id.take().is_some() || self.creating_new_tag.replace(false) {
             self.rebuild_tags();
         }
@@ -642,6 +773,7 @@ impl SearchTopBar {
         while let Some(child) = self.tags_box.first_child() {
             self.tags_box.remove(&child);
         }
+        self.tag_chip_widgets.borrow_mut().clear();
 
         let tags_snapshot = self.tags.borrow().clone();
         let display_ids = self.drag_state.borrow().display_ids().to_vec();
@@ -675,6 +807,9 @@ impl SearchTopBar {
                 is_tag_bar_focused && highlight_idx == idx,
                 dragging_id == Some(tag.id),
             );
+            self.tag_chip_widgets
+                .borrow_mut()
+                .insert(tag.id, chip.clone());
             self.tags_box.append(&chip);
         }
 
@@ -714,15 +849,20 @@ impl SearchTopBar {
         entry.set_width_chars((initial.chars().count().clamp(6, 18)) as i32);
 
         let committed = Rc::new(Cell::new(false));
+        *self.active_inline_edit_finished.borrow_mut() = Some(committed.clone());
         let commit = {
             let bar = self.clone();
-            let entry_ref = entry.clone();
+            let entry_weak = entry.downgrade();
             let committed_ref = committed.clone();
             Rc::new(move |cancel: bool| {
                 if committed_ref.replace(true) {
                     return;
                 }
-                let text = entry_ref.text().trim().to_owned();
+                bar.active_inline_edit_finished.borrow_mut().take();
+                let text = entry_weak
+                    .upgrade()
+                    .map(|e| e.text().trim().to_owned())
+                    .unwrap_or_default();
                 bar.editing_tag_id.set(None);
                 bar.creating_new_tag.set(false);
                 if !cancel && !text.is_empty() {
@@ -823,92 +963,17 @@ impl SearchTopBar {
             chip.add_controller(click);
         }
 
-        // Right-click context menu: Rename, Color swatches, Delete.
+        // Right-click context menu: Rename, Color swatches, Delete (uses gesture.widget() to avoid cycle).
         {
             let bar = self.clone();
-            let chip_ref = chip.clone();
             let rclick = gtk4::GestureClick::new();
             rclick.set_button(3);
-            rclick.connect_pressed(move |_, _, _, _| {
-                bar.show_tag_context_menu(&chip_ref, tag_id, tag_color);
+            rclick.connect_pressed(move |gesture, _, _, _| {
+                if let Some(anchor) = gesture.widget().and_downcast::<gtk4::Box>() {
+                    bar.show_tag_context_menu(&anchor, tag_id, tag_color);
+                }
             });
             chip.add_controller(rclick);
-        }
-
-        // 200ms press-and-hold horizontal drag reorder (Kotlin `LONG_PRESS_TIMEOUT = 200ms`).
-        {
-            let bar = self.clone();
-            let drag = gtk4::GestureDrag::new();
-            let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-            let last_offset_x = Rc::new(Cell::new(0.0f64));
-            let active_drag = Rc::new(Cell::new(false));
-
-            {
-                let bar_b = bar.clone();
-                let timer_b = timer.clone();
-                let last_b = last_offset_x.clone();
-                let active_b = active_drag.clone();
-                drag.connect_drag_begin(move |_, _, _| {
-                    last_b.set(0.0);
-                    active_b.set(false);
-                    if let Some(old) = timer_b.borrow_mut().take() {
-                        old.remove();
-                    }
-                    let bar_t = bar_b.clone();
-                    let active_t = active_b.clone();
-                    let timer_t = timer_b.clone();
-                    let last_t = last_b.clone();
-                    let src = glib::timeout_add_local_once(Duration::from_millis(200), move || {
-                        timer_t.borrow_mut().take();
-                        active_t.set(true);
-                        bar_t
-                            .drag_state
-                            .borrow_mut()
-                            .start_drag(tag_id, last_t.get());
-                    });
-                    *timer_b.borrow_mut() = Some(src);
-                });
-            }
-            {
-                let bar_u = bar.clone();
-                let last_u = last_offset_x.clone();
-                let active_u = active_drag.clone();
-                drag.connect_drag_update(move |_, offset_x, _| {
-                    let delta = offset_x - last_u.get();
-                    last_u.set(offset_x);
-                    if !active_u.get() {
-                        return;
-                    }
-                    let slots = bar_u.measure_tag_slots();
-                    if bar_u
-                        .drag_state
-                        .borrow_mut()
-                        .handle_drag_move(delta, &slots)
-                    {
-                        bar_u.rebuild_tags();
-                    }
-                });
-            }
-            {
-                let bar_e = bar.clone();
-                let timer_e = timer.clone();
-                let active_e = active_drag.clone();
-                drag.connect_drag_end(move |_, _, _| {
-                    if let Some(old) = timer_e.borrow_mut().take() {
-                        old.remove();
-                    }
-                    if active_e.replace(false) {
-                        let persisted: Vec<i64> =
-                            bar_e.tags.borrow().iter().map(|t| t.id).collect();
-                        let changed = bar_e.drag_state.borrow_mut().finalize_drag(&persisted);
-                        if let Some(new_order) = changed {
-                            (bar_e.callbacks.on_reorder_tags)(new_order);
-                        }
-                        bar_e.rebuild_tags();
-                    }
-                });
-            }
-            chip.add_controller(drag);
         }
 
         chip
@@ -916,16 +981,14 @@ impl SearchTopBar {
 
     fn measure_tag_slots(&self) -> Vec<(i64, f64, f64)> {
         let ids = self.drag_state.borrow().display_ids().to_vec();
+        let widgets = self.tag_chip_widgets.borrow();
         let mut slots = Vec::with_capacity(ids.len());
-        let mut child = self.tags_box.first_child();
         for id in ids {
-            let Some(widget) = child else {
-                break;
-            };
-            if let Some(bounds) = widget.compute_bounds(&self.tags_box) {
+            if let Some(widget) = widgets.get(&id)
+                && let Some(bounds) = widget.compute_bounds(&self.tags_box)
+            {
                 slots.push((id, f64::from(bounds.x()), f64::from(bounds.width())));
             }
-            child = widget.next_sibling();
         }
         slots
     }
