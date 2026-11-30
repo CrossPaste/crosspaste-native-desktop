@@ -46,10 +46,30 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 /// Fallback chunk size for outgoing `INCR` transfers (256 KiB).
 const OUTGOING_INCR_CHUNK_BYTES: usize = 256 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionIdentity {
+    owner: Window,
+    timestamp: Option<u32>,
+}
+
+/// Returns whether the X11 selection identity remained unchanged across a clipboard read.
+///
+/// Rejects owner changes, cleared selections (`owner == 0`), and same-owner `TIMESTAMP` updates
+/// (when the owner advertised and answered `TIMESTAMP` before the read).
+fn selection_identity_unchanged(before: SelectionIdentity, after: SelectionIdentity) -> bool {
+    if before.owner == 0 || after.owner != before.owner {
+        return false;
+    }
+    if before.timestamp.is_some() && after.timestamp != before.timestamp {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TargetsProbeResult {
     /// Owner answered `TARGETS` with this exact list of advertised target names.
-    Ready(Vec<String>),
+    Ready { owner: Window, targets: Vec<String> },
     /// `CLIPBOARD` currently has no selection owner (`owner == 0`).
     NoOwner,
     /// `CLIPBOARD` had an owner (or display query failed), but `TARGETS` could not be read before
@@ -63,9 +83,6 @@ struct X11SnapshotMeta {
     own_written: bool,
     own_local_only: bool,
     active_app: Option<LinuxActiveApp>,
-    /// Cached `TARGETS` snapshot probed for `change_count`, so `change()` and `read()` evaluate
-    /// privacy/origin markers and select formats from the exact same `TARGETS` answer.
-    probed_targets: Option<Vec<String>>,
 }
 
 type SubscriberEntry = (u64, Arc<dyn Fn() + Send + Sync>);
@@ -170,6 +187,7 @@ struct OutgoingIncr {
 
 /// Active X11 clipboard backend running a dedicated XFixes + selection-owner event thread.
 pub(crate) struct X11Backend {
+    owner_window: Window,
     meta: Arc<Mutex<X11SnapshotMeta>>,
     subscribers: Arc<SubscriberRegistry>,
     alive: Arc<AtomicBool>,
@@ -244,7 +262,6 @@ impl X11Backend {
             own_written: false,
             own_local_only: false,
             active_app: None,
-            probed_targets: None,
         }));
         let subscribers = Arc::new(SubscriberRegistry::default());
         let alive = Arc::new(AtomicBool::new(true));
@@ -272,6 +289,7 @@ impl X11Backend {
             .ok()?;
 
         Some(Self {
+            owner_window,
             meta,
             subscribers,
             alive,
@@ -293,14 +311,9 @@ impl X11Backend {
     }
 
     pub(crate) fn change(&self, known: i64) -> PasteboardChange {
-        let (change_count, own_written, own_local_only, cached_targets) = {
+        let (change_count, own_written, own_local_only) = {
             let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.change_count,
-                guard.own_written,
-                guard.own_local_only,
-                guard.probed_targets.clone(),
-            )
+            (guard.change_count, guard.own_written, guard.own_local_only)
         };
         if change_count == known {
             return PasteboardChange {
@@ -319,42 +332,19 @@ impl X11Backend {
             };
         }
 
-        if let Some(targets) = cached_targets {
-            return PasteboardChange {
+        match probe_clipboard_targets(TARGETS_PROBE_TIMEOUT) {
+            TargetsProbeResult::Ready { targets, .. } => PasteboardChange {
                 change_count,
                 remote: RemoteSource::Local,
                 from_crosspaste: is_from_crosspaste(&targets),
                 concealed: is_concealed(&targets),
-            };
-        }
-
-        match probe_clipboard_targets(TARGETS_PROBE_TIMEOUT) {
-            TargetsProbeResult::Ready(targets) => {
-                let from_crosspaste = is_from_crosspaste(&targets);
-                let concealed = is_concealed(&targets);
-                let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.change_count == change_count && !guard.own_written {
-                    guard.probed_targets = Some(targets);
-                }
-                PasteboardChange {
-                    change_count,
-                    remote: RemoteSource::Local,
-                    from_crosspaste,
-                    concealed,
-                }
-            }
-            TargetsProbeResult::NoOwner => {
-                let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.change_count == change_count && !guard.own_written {
-                    guard.probed_targets = Some(Vec::new());
-                }
-                PasteboardChange {
-                    change_count,
-                    remote: RemoteSource::Local,
-                    from_crosspaste: false,
-                    concealed: false,
-                }
-            }
+            },
+            TargetsProbeResult::NoOwner => PasteboardChange {
+                change_count,
+                remote: RemoteSource::Local,
+                from_crosspaste: false,
+                concealed: false,
+            },
             TargetsProbeResult::Unavailable => {
                 // Fail safe: if `TARGETS` could not be inspected within the readiness window,
                 // never allow uninspected content (which may carry `x-kde-passwordManagerHint`)
@@ -397,12 +387,8 @@ impl X11Backend {
             return build_contents_from_reader(&mimes, |mime| map.get(mime).map(|b| b.to_vec()));
         }
 
-        let (expected_change_count, cached_targets) = {
-            let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.change_count, guard.probed_targets.clone())
-        };
-
-        let contents = read_external_clipboard(cached_targets)?;
+        let expected_change_count = self.change_count();
+        let contents = read_external_clipboard(self.owner_window)?;
         if self.change_count() != expected_change_count {
             return None;
         }
@@ -660,7 +646,6 @@ fn handle_write_selection(
     guard.own_written = true;
     guard.own_local_only = local_only;
     guard.active_app = None;
-    guard.probed_targets = None;
     Some(guard.change_count)
 }
 
@@ -685,18 +670,22 @@ fn handle_x11_event(
                 debug!("XFixesSelectionNotify echoed our own CLIPBOARD ownership");
                 return;
             }
-            let active_app = if ev.owner != 0 {
-                active_app_resolver.get_active_app()
-            } else {
-                None
-            };
-            {
+            // Advance `change_count` immediately before querying the active app over X11/IPC so
+            // any concurrent `read()` observes the ownership change without waiting on IPC.
+            let notified_count = {
                 let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
                 guard.change_count += 1;
                 guard.own_written = false;
                 guard.own_local_only = false;
-                guard.active_app = active_app;
-                guard.probed_targets = None;
+                guard.active_app = None;
+                guard.change_count
+            };
+            if ev.owner != 0 {
+                let active_app = active_app_resolver.get_active_app();
+                let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.change_count == notified_count {
+                    guard.active_app = active_app;
+                }
             }
             subscribers.notify_all();
         }
@@ -708,7 +697,6 @@ fn handle_x11_event(
             let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
             guard.own_written = false;
             guard.own_local_only = false;
-            guard.probed_targets = None;
         }
         Event::SelectionRequest(req) => {
             serve_selection_request(
@@ -993,48 +981,121 @@ fn probe_clipboard_targets(timeout: Duration) -> TargetsProbeResult {
     result
 }
 
-fn read_external_clipboard(cached_targets: Option<Vec<String>>) -> Option<PasteboardContents> {
-    if let Some(ref targets) = cached_targets
-        && !external_targets_allowed(targets)
-    {
-        return None;
-    }
-
+fn read_external_clipboard(our_owner_window: Window) -> Option<PasteboardContents> {
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots.get(screen_num)?.root;
     let clipboard = intern_atom(&conn, "CLIPBOARD")?;
     let targets_atom = intern_atom(&conn, "TARGETS")?;
+    let timestamp_atom = intern_atom(&conn, "TIMESTAMP")?;
     let incr_atom = intern_atom(&conn, "INCR")?;
     let probe_prop = intern_atom(&conn, "CROSSPASTE_TARGETS")?;
+    let timestamp_prop = intern_atom(&conn, "CROSSPASTE_TIMESTAMP")?;
     let data_prop = intern_atom(&conn, "CROSSPASTE_CLIPBOARD")?;
     let window = create_reader_window(&conn, root)?;
 
-    let target_names = match cached_targets {
-        Some(targets) => Some(targets),
-        None => match await_targets_on_conn(
-            &conn,
-            window,
-            clipboard,
-            targets_atom,
-            probe_prop,
-            TARGETS_PROBE_TIMEOUT,
-        ) {
-            TargetsProbeResult::Ready(targets) => Some(targets),
-            TargetsProbeResult::NoOwner | TargetsProbeResult::Unavailable => None,
-        },
-    };
+    let contents = match await_targets_on_conn(
+        &conn,
+        window,
+        clipboard,
+        targets_atom,
+        probe_prop,
+        TARGETS_PROBE_TIMEOUT,
+    ) {
+        TargetsProbeResult::Ready { owner, targets }
+            if owner != our_owner_window && external_targets_allowed(&targets) =>
+        {
+            let has_timestamp = targets.iter().any(|t| t == "TIMESTAMP");
+            let timestamp_before = if has_timestamp {
+                read_selection_timestamp(&conn, window, clipboard, timestamp_atom, timestamp_prop)
+            } else {
+                None
+            };
+            let before = SelectionIdentity {
+                owner,
+                timestamp: timestamp_before,
+            };
 
-    let contents = target_names
-        .filter(|targets| external_targets_allowed(targets))
-        .and_then(|targets| {
-            build_contents_from_reader(&targets, |target_name| {
+            let read_result = build_contents_from_reader(&targets, |target_name| {
                 convert_and_read_target(&conn, window, clipboard, target_name, data_prop, incr_atom)
+            });
+
+            read_result.filter(|_| {
+                let owner_after = current_selection_owner(&conn, clipboard).unwrap_or(0);
+                let timestamp_after = if timestamp_before.is_some() {
+                    read_selection_timestamp(
+                        &conn,
+                        window,
+                        clipboard,
+                        timestamp_atom,
+                        timestamp_prop,
+                    )
+                } else {
+                    None
+                };
+                let after = SelectionIdentity {
+                    owner: owner_after,
+                    timestamp: timestamp_after,
+                };
+                let unchanged = selection_identity_unchanged(before, after);
+                if !unchanged {
+                    debug!(
+                        ?before,
+                        ?after,
+                        "Discarding X11 clipboard read because selection identity changed mid-read"
+                    );
+                }
+                unchanged
             })
-        });
+        }
+        _ => None,
+    };
 
     let _ = conn.destroy_window(window);
     let _ = conn.flush();
     contents
+}
+
+fn current_selection_owner(conn: &RustConnection, clipboard: Atom) -> Option<Window> {
+    Some(
+        conn.get_selection_owner(clipboard)
+            .ok()?
+            .reply()
+            .ok()?
+            .owner,
+    )
+}
+
+fn read_selection_timestamp(
+    conn: &RustConnection,
+    window: Window,
+    clipboard: Atom,
+    timestamp_atom: Atom,
+    property: Atom,
+) -> Option<u32> {
+    let _ = conn.delete_property(window, property);
+    conn.convert_selection(
+        window,
+        clipboard,
+        timestamp_atom,
+        property,
+        x11rb::CURRENT_TIME,
+    )
+    .ok()?;
+    conn.flush().ok()?;
+
+    let ev = wait_for_selection_notify(conn, window, PROBE_NOTIFY_TIMEOUT)?;
+    if ev.property == x11rb::NONE {
+        return None;
+    }
+    let reply = conn
+        .get_property(true, window, ev.property, AtomEnum::ANY, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if reply.format != 32 {
+        return None;
+    }
+    reply.value32()?.next()
 }
 
 fn create_reader_window(conn: &RustConnection, root: Window) -> Option<Window> {
@@ -1100,7 +1161,10 @@ fn await_targets_on_conn(
         if let Some(ev) = wait_for_selection_notify(conn, window, wait_time)
             && ev.property != x11rb::NONE
         {
-            return TargetsProbeResult::Ready(read_atom_names(conn, window, ev.property));
+            let targets = read_atom_names(conn, window, ev.property);
+            if current_selection_owner(conn, clipboard) == Some(owner) {
+                return TargetsProbeResult::Ready { owner, targets };
+            }
         }
 
         let Some(left) = deadline.checked_duration_since(Instant::now()) else {
@@ -1370,5 +1434,65 @@ mod tests {
             "UTF8_STRING".into(),
             "text/plain;charset=utf-8".into(),
         ]));
+    }
+
+    #[test]
+    fn selection_identity_unchanged_detects_owner_clear_and_timestamp_changes() {
+        let base = SelectionIdentity {
+            owner: 42,
+            timestamp: Some(1000),
+        };
+        assert!(selection_identity_unchanged(base, base));
+
+        // Owner changed
+        assert!(!selection_identity_unchanged(
+            base,
+            SelectionIdentity {
+                owner: 99,
+                timestamp: Some(1000),
+            }
+        ));
+
+        // Selection cleared
+        assert!(!selection_identity_unchanged(
+            base,
+            SelectionIdentity {
+                owner: 0,
+                timestamp: None,
+            }
+        ));
+
+        // Same owner updated clipboard with a newer timestamp
+        assert!(!selection_identity_unchanged(
+            base,
+            SelectionIdentity {
+                owner: 42,
+                timestamp: Some(1005),
+            }
+        ));
+        assert!(!selection_identity_unchanged(
+            base,
+            SelectionIdentity {
+                owner: 42,
+                timestamp: None,
+            }
+        ));
+
+        // Owner did not expose TIMESTAMP: owner match still succeeds
+        let no_ts = SelectionIdentity {
+            owner: 42,
+            timestamp: None,
+        };
+        assert!(selection_identity_unchanged(no_ts, no_ts));
+        assert!(!selection_identity_unchanged(
+            SelectionIdentity {
+                owner: 0,
+                timestamp: None,
+            },
+            SelectionIdentity {
+                owner: 0,
+                timestamp: None,
+            }
+        ));
     }
 }
