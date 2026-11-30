@@ -46,6 +46,7 @@ public sealed partial class MainWindow : Window
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
+    private readonly PluginsStore _pluginsStore;
     private readonly PasteActionController _pasteController;
     private readonly PasteCardCallbacks _cardCallbacks;
     private readonly NotificationToastOverlay _searchToastOverlay;
@@ -128,6 +129,7 @@ public sealed partial class MainWindow : Window
         _storageStore = new StorageStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher);
         _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
+        _pluginsStore = new PluginsStore(_dispatcher, url => Win32Interop.OpenShellTarget(url));
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
         _bubbleStore = new BubbleEditorStore(_dispatcher);
         _bubbleStore.EditOutcomeReported += OnBubbleEditOutcome;
@@ -155,6 +157,9 @@ public sealed partial class MainWindow : Window
             OnEdit: HandleEditPaste,
             OnOpen: pasteId => _ = HandleOpenPasteAsync(pasteId),
             OnOpenDetail: pasteId => _ = HandleOpenDetailAsync(pasteId),
+            OnExtractText: pasteId => _ = HandleExtractTextAsync(pasteId),
+            GetPluginMenuItems: kind => _pluginsStore.ContributedMenuItems(kind),
+            OnRunPlugin: (dirPath, pasteId, actionId) => _pluginsStore.RunPlugin(dirPath, pasteId, actionId),
             OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
             OnEditingTitleChanged: pasteId => _historyStore.EditingCardTitlePasteId = pasteId,
             OnCommitTitleAsync: (pasteId, newTitle) => _historyStore.UpdatePasteTitleAsync(pasteId, newTitle),
@@ -445,6 +450,7 @@ public sealed partial class MainWindow : Window
         _storageStore.Dispose();
         _devicesStore.Dispose();
         _notificationStore.Dispose();
+        _pluginsStore.Dispose();
         _settingsStore.Dispose();
         _localeStore.Dispose();
         _historyStore.Dispose();
@@ -968,6 +974,7 @@ public sealed partial class MainWindow : Window
             _shortcutsStore.Attach(host);
             _notificationStore.Attach(host);
             _storageStore.Attach(host);
+            _pluginsStore.Attach(host);
             SyncPastePanelSettings();
             if (_isPanelVisible)
             {
@@ -988,6 +995,7 @@ public sealed partial class MainWindow : Window
 
         _notificationStore.Detach();
         _storageStore.Detach();
+        _pluginsStore.Detach();
         _devicesStore.Detach();
         _shortcutsStore.Detach();
         _settingsStore.Detach();
@@ -3351,6 +3359,101 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task HandleExtractTextAsync(long pasteId)
+    {
+        var card = _historyStore.Items.FirstOrDefault(i => i.Id == pasteId);
+        if (card is null)
+        {
+            return;
+        }
+
+        var fallbackPath = card.ThumbnailPath ?? card.PrimaryFilePath;
+        var fallbackPaths = !string.IsNullOrEmpty(fallbackPath)
+            ? new[] { fallbackPath }
+            : Array.Empty<string>();
+
+        IReadOnlyList<string> paths = fallbackPaths;
+        var needsDetailLookup = (card.FileCount ?? 1) > 1 || fallbackPaths.Length == 0;
+        if (needsDetailLookup)
+        {
+            var detail = await _historyStore.GetPasteDetailAsync(pasteId);
+            if (detail is null && _lifecycle.ActiveHost is ICrossPasteHost activeHost)
+            {
+                try
+                {
+                    detail = await Task.Run(() => activeHost.GetPasteDetail(pasteId));
+                }
+                catch
+                {
+                    detail = null;
+                }
+            }
+
+            if (detail is not null && detail.FilePaths.Length > 0)
+            {
+                var existing = detail.FilePaths.Where(File.Exists).ToArray();
+                paths = existing.Length > 0 ? existing : detail.FilePaths;
+            }
+        }
+
+        if (paths.Count == 0 || _isQuitting)
+        {
+            return;
+        }
+
+        var legacyOcrLanguage = _settingsStore.Snapshot.OcrLanguage;
+        var outcome = await WindowsOcrService.RecognizeTextAsync(paths, legacyOcrLanguage);
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        switch (outcome.Status)
+        {
+            case WindowsOcrStatus.NoLanguagePacksInstalled:
+                _notificationStore.PushLocal(
+                    title: _localeStore.T("ocr_windows_no_languages"),
+                    messageType: NotificationMessageType.Error,
+                    durationMs: 4_000);
+                if (_isPanelVisible)
+                {
+                    HidePanel(restorePreviousFocus: false);
+                }
+                OpenManagementWindow(MainWindowRoute.OcrSettings, MainWindowTrigger.System);
+                break;
+
+            case WindowsOcrStatus.Failed:
+                _notificationStore.PushLocal(
+                    title: !string.IsNullOrWhiteSpace(outcome.ErrorMessage)
+                        ? outcome.ErrorMessage
+                        : _localeStore.T("copy_failed"),
+                    messageType: NotificationMessageType.Error,
+                    durationMs: 3_500);
+                break;
+
+            case WindowsOcrStatus.Succeeded:
+                if (string.IsNullOrWhiteSpace(outcome.Text))
+                {
+                    break;
+                }
+
+                var writeOutcome = await _historyStore.RecordExtractedTextAsync(
+                    outcome.Text,
+                    hostOverride: _lifecycle.ActiveHost);
+                if (_isQuitting || writeOutcome is null)
+                {
+                    break;
+                }
+
+                _notificationStore.PushLocal(
+                    title: _localeStore.T(writeOutcome.WrittenToClipboard ? "copy_successful" : "copy_failed"),
+                    messageType: writeOutcome.WrittenToClipboard
+                        ? NotificationMessageType.Success
+                        : NotificationMessageType.Error);
+                break;
+        }
+    }
+
     private async Task HandleOpenDetailAsync(long pasteId)
     {
         if (!_isPanelVisible || _isQuitting || _isDetailDialogOpen)
@@ -3547,6 +3650,7 @@ public sealed partial class MainWindow : Window
             storageStore: _storageStore,
             notificationStore: _notificationStore,
             updateStore: _updateStore,
+            pluginsStore: _pluginsStore,
             systemThemeMonitor: _systemThemeMonitor,
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,

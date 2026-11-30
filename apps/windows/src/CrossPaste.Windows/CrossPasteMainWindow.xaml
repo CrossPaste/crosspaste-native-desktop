@@ -262,6 +262,9 @@
         <!-- Update Available & Notification Center Clear Confirmation Modal Overlay -->
         <Grid x:Name="UpdateModalOverlayHost" />
 
+        <!-- Plugin First-Enable Consent Modal Overlay -->
+        <Grid x:Name="PluginsModalOverlayHost" />
+
         <!-- Notification Toasts Overlay (mounted at top of Main Window below decoration) -->
         <Grid x:Name="NotificationOverlayHost" />
 

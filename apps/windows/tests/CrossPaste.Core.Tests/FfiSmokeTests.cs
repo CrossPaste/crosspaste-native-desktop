@@ -139,6 +139,20 @@ public sealed class FfiSmokeTests
                 var pluginsDir = host.PluginsDirectory();
                 Assert.False(string.IsNullOrWhiteSpace(pluginsDir));
 
+                // Verify live Plugins runtime & OCR RecordExtractedText FFI round-trip.
+                var reloadedPlugins = host.ReloadPlugins();
+                Assert.Equal(pluginsDir, reloadedPlugins.PluginsDirectory);
+                Assert.Contains(
+                    reloadedPlugins.Plugins,
+                    p => string.Equals(p.Id, "com.crosspaste.sample.translate", StringComparison.Ordinal)
+                        && !p.Enabled
+                        && p.Toggleable);
+
+                Assert.Null(host.RecordExtractedText("   "));
+                var ocrOutcome = host.RecordExtractedText("Windows OCR smoke text");
+                Assert.NotNull(ocrOutcome);
+                Assert.True(ocrOutcome!.PasteId > 0);
+
                 var endpoints = CrosspasteFfiMethods.UpdateEndpoints();
                 Assert.Contains("metadata.properties", endpoints.MetadataPropertiesUrl, StringComparison.Ordinal);
                 var eval = CrosspasteFfiMethods.EvaluateUpdateMetadataProperties(

@@ -33,6 +33,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
+    private readonly PluginsStore _pluginsStore;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
     private readonly MainWindowRouter _router;
     private readonly Action<double> _onPreviewSearchWindowHeight;
@@ -45,6 +46,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
     private readonly StorageModalOverlay _storageModalOverlay;
     private readonly UpdateAndNotificationModalOverlay _updateAndNotificationModalOverlay;
+    private readonly PluginsModalOverlay _pluginsModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
     private readonly List<Action> _activeRouteCleanups = new();
 
@@ -60,6 +62,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private ChangeLogPageView? _activeChangeLogView;
     private ExtensionHubPageView? _activeExtensionHubView;
     private McpSettingsPageView? _activeMcpSettingsView;
+    private OcrSettingsPageView? _activeOcrSettingsView;
     private CliToolPageView? _activeCliToolView;
     private PluginsPageView? _activePluginsView;
     private bool _hasShownOnce;
@@ -82,6 +85,7 @@ public sealed partial class CrossPasteMainWindow : Window
         StorageStore storageStore,
         NotificationStore notificationStore,
         UpdateCheckStore updateStore,
+        PluginsStore pluginsStore,
         WindowsSystemThemeMonitor systemThemeMonitor,
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
@@ -97,6 +101,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _storageStore = storageStore;
         _notificationStore = notificationStore;
         _updateStore = updateStore;
+        _pluginsStore = pluginsStore;
         _systemThemeMonitor = systemThemeMonitor;
         _router = new MainWindowRouter(initialRoute);
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
@@ -143,6 +148,14 @@ public sealed partial class CrossPasteMainWindow : Window
         _updateAndNotificationModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         UpdateModalOverlayHost.Children.Add(_updateAndNotificationModalOverlay);
 
+        _pluginsModalOverlay = new PluginsModalOverlay(
+            _localeStore,
+            _pluginsStore,
+            _palette,
+            initialFontUri);
+        _pluginsModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        PluginsModalOverlayHost.Children.Add(_pluginsModalOverlay);
+
         SplitGrid.GettingFocus += OnSplitGridGettingFocus;
 
         _toastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 68.0);
@@ -183,7 +196,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.IsModalOpen
         || _shortcutsModalOverlay.IsModalOpen
         || _storageModalOverlay.IsModalOpen
-        || _updateAndNotificationModalOverlay.IsModalOpen;
+        || _updateAndNotificationModalOverlay.IsModalOpen
+        || _pluginsModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
 
     public void ShowRoute(
@@ -228,6 +242,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsModalOverlay.Refresh();
         _storageModalOverlay.Refresh();
         _updateAndNotificationModalOverlay.Refresh();
+        _pluginsModalOverlay.Refresh();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
 
@@ -252,6 +267,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
         _shortcutsStore.EndEditing();
+        _pluginsModalOverlay.Dismiss();
         SyncPairingLifecycle();
         RunActiveRouteCleanups();
         _onEndSearchWindowHeightPreview();
@@ -265,17 +281,20 @@ public sealed partial class CrossPasteMainWindow : Window
         _isMinimized = false;
         _allowLocalPairingAcceptance = false;
         _shortcutsStore.EndEditing();
+        _pluginsModalOverlay.Dismiss();
         SyncPairingLifecycle();
         RunActiveRouteCleanups();
         _devicesModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _shortcutsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _storageModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _updateAndNotificationModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _pluginsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _shortcutsModalOverlay.Detach();
         _storageModalOverlay.Detach();
         _updateAndNotificationModalOverlay.Detach();
+        _pluginsModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
         _toastOverlay.Detach();
 
@@ -498,7 +517,12 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (_updateAndNotificationModalOverlay.IsModalOpen)
+        if (_pluginsModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _pluginsModalOverlay.FocusActiveModal();
+        }
+        else if (_updateAndNotificationModalOverlay.IsModalOpen)
         {
             args.TryCancel();
             _updateAndNotificationModalOverlay.FocusActiveModal();
@@ -715,6 +739,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
         _storageModalOverlay.UpdateAppearance(_palette, fontUri);
         _updateAndNotificationModalOverlay.UpdateAppearance(_palette, fontUri);
+        _pluginsModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
     }
 
@@ -1013,6 +1038,15 @@ public sealed partial class CrossPasteMainWindow : Window
             return;
         }
 
+        if (currentRoute == MainWindowRoute.OcrSettings
+            && isSameRoute
+            && _activeOcrSettingsView is not null
+            && ReferenceEquals(RouteContentHost.Content, _activeOcrSettingsView))
+        {
+            _activeOcrSettingsView.UpdateVisuals(_palette);
+            return;
+        }
+
         if (currentRoute == MainWindowRoute.CliTool
             && isSameRoute
             && _activeCliToolView is not null
@@ -1212,6 +1246,23 @@ public sealed partial class CrossPasteMainWindow : Window
             });
             nextContent = mcpView;
         }
+        else if (currentRoute == MainWindowRoute.OcrSettings)
+        {
+            var ocrView = new OcrSettingsPageView(
+                _localeStore,
+                _settingsStore,
+                _palette);
+            _activeOcrSettingsView = ocrView;
+            _activeRouteCleanups.Add(() =>
+            {
+                ocrView.Detach();
+                if (ReferenceEquals(_activeOcrSettingsView, ocrView))
+                {
+                    _activeOcrSettingsView = null;
+                }
+            });
+            nextContent = ocrView;
+        }
         else if (currentRoute == MainWindowRoute.CliTool)
         {
             var cliToolView = new CliToolPageView(
@@ -1235,6 +1286,8 @@ public sealed partial class CrossPasteMainWindow : Window
             var pluginsView = new PluginsPageView(
                 _localeStore,
                 _settingsStore,
+                _pluginsStore,
+                _pluginsModalOverlay.ShowEnableConsent,
                 _palette);
             _activePluginsView = pluginsView;
             _activeRouteCleanups.Add(() =>

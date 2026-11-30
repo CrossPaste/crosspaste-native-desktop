@@ -132,6 +132,11 @@ impl ProcessPluginExecutor {
             // process tree, matching Kotlin `killProcessTree`.
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn()?;
         let pid = child.id();
@@ -277,7 +282,23 @@ async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = pid
+        && pid > 0
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(mut killer) = kill_cmd.spawn() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), killer.wait()).await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 
     let _ = child.start_kill();
@@ -707,5 +728,61 @@ mod tests {
             !marker.exists(),
             "child process tree must be killed when cancel signal fires"
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_passes_stdin_env_and_captures_stdout_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ProcessPluginExecutor::default();
+        let script = r#"$text = [Console]::In.ReadToEnd(); [Console]::Out.Write("$text|$env:CROSSPASTE_LANGUAGE|$env:CROSSPASTE_ACTION"); [Console]::Error.WriteLine("err")"#;
+        let result = executor
+            .execute(
+                dir.path(),
+                &[
+                    "powershell".into(),
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    script.into(),
+                ],
+                "hello",
+                "zh",
+                None,
+                Some("ja"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "hello|zh|ja");
+        assert_eq!(result.stderr.trim(), "err");
+        assert!(!result.stdout_truncated);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_kills_process_tree_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_millis(300),
+            ..ProcessPluginExecutor::default()
+        };
+        let result = executor
+            .execute(
+                dir.path(),
+                &[
+                    "powershell".into(),
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 10".into(),
+                ],
+                "",
+                "en",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, None);
+        assert!(!result.cancelled);
     }
 }

@@ -63,6 +63,12 @@ internal sealed class FakeNotificationCenterSubscriptionHandle : INotificationCe
     public void Cancel() => Cancelled = true;
 }
 
+internal sealed class FakePluginsSubscriptionHandle : IPluginsSubscriptionHandle
+{
+    public bool Cancelled { get; private set; }
+    public void Cancel() => Cancelled = true;
+}
+
 internal sealed class FakeDevicesSubscriptionHandle : IDevicesSubscriptionHandle
 {
     public bool Cancelled { get; private set; }
@@ -248,6 +254,21 @@ internal sealed class FakeHost : ICrossPasteHost
             return OnPrepareRtfTempFile(pasteId);
         }
         return $@"C:\Temp\{pasteId}.rtf";
+    }
+
+    public Func<string, PasteWriteOutcome?>? OnRecordExtractedText { get; set; }
+    public List<string> RecordedExtractedTexts { get; } = new();
+
+    public PasteWriteOutcome? RecordExtractedText(string text)
+    {
+        RecordedExtractedTexts.Add(text);
+        if (OnRecordExtractedText is not null)
+        {
+            return OnRecordExtractedText(text);
+        }
+        return string.IsNullOrWhiteSpace(text)
+            ? null
+            : new PasteWriteOutcome(PasteId: 99, WrittenToClipboard: true, ReadyToPaste: true);
     }
 
     public void UpdatePasteTitle(long pasteId, string title) => UpdatedPasteTitles.Add((pasteId, title));
@@ -802,6 +823,41 @@ internal sealed class FakeHost : ICrossPasteHost
     public ChangelogEntry[] LoadChangelogEntries() => StoredChangelogEntries;
 
     public string PluginsDirectory() => StoredPluginsDirectory;
+
+    public PluginsListener? LastPluginsListener { get; private set; }
+    public FakePluginsSubscriptionHandle? LastPluginsSubscription { get; private set; }
+    public Func<PluginListSnapshot>? OnCurrentPlugins { get; set; }
+    public Func<PluginListSnapshot>? OnReloadPlugins { get; set; }
+    public Func<string, bool, PluginEnableApproval?, PluginListSnapshot>? OnSetPluginEnabled { get; set; }
+    public Func<string, long, string?, PluginRunResult>? OnRunPluginOnPaste { get; set; }
+
+    public PluginListSnapshot CurrentPlugins() =>
+        OnCurrentPlugins is not null
+            ? OnCurrentPlugins()
+            : new PluginListSnapshot(1, StoredPluginsDirectory, Array.Empty<PluginItemViewModel>());
+
+    public PluginListSnapshot ReloadPlugins() =>
+        OnReloadPlugins is not null
+            ? OnReloadPlugins()
+            : CurrentPlugins();
+
+    public PluginListSnapshot SetPluginEnabled(string directoryPath, bool enabled, PluginEnableApproval? approval) =>
+        OnSetPluginEnabled is not null
+            ? OnSetPluginEnabled(directoryPath, enabled, approval)
+            : CurrentPlugins();
+
+    public IPluginsSubscriptionHandle SubscribePlugins(PluginsListener listener)
+    {
+        LastPluginsListener = listener;
+        var handle = new FakePluginsSubscriptionHandle();
+        LastPluginsSubscription = handle;
+        return handle;
+    }
+
+    public PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId) =>
+        OnRunPluginOnPaste is not null
+            ? OnRunPluginOnPaste(directoryPath, pasteId, actionId)
+            : new PluginRunResult(OpenedUrl: null);
 
     public void Shutdown()
     {

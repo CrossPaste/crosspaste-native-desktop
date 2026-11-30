@@ -27,6 +27,9 @@ internal sealed record PasteCardCallbacks(
     Action<long> OnEdit,
     Action<long> OnOpen,
     Action<long> OnOpenDetail,
+    Action<long> OnExtractText,
+    Func<PasteKind, IReadOnlyList<PluginContributedMenuItem>> GetPluginMenuItems,
+    Action<string, long, string?> OnRunPlugin,
     Action<long> OnDelete,
     Action<long?> OnEditingTitleChanged,
     Func<long, string, Task<bool>> OnCommitTitleAsync,
@@ -954,6 +957,38 @@ internal sealed partial class PasteCardControl : UserControl
             }
 
             AddMenuItem(flyout, _localeStore.T("quick_preview"), () => _callbacks.OnOpenDetail(_card.Id));
+
+            // 1b. Contributed actions (ordered 1:1 with Kotlin DesktopPasteComponentModule:
+            // ExtractTextMenuContributor followed by PluginMenuContributor).
+            if (_card.Kind == PasteKind.Image
+                && (!string.IsNullOrEmpty(_card.ThumbnailPath)
+                    || !string.IsNullOrEmpty(_card.PrimaryFilePath)
+                    || (_card.FileCount ?? 0) > 0))
+            {
+                AddMenuItem(flyout, _localeStore.T("extract_text"), () => _callbacks.OnExtractText(_card.Id));
+            }
+
+            var pluginMenuItems = _callbacks.GetPluginMenuItems(_card.Kind);
+            foreach (var pluginItem in pluginMenuItems)
+            {
+                var capturedDir = pluginItem.DirectoryPath;
+                if (pluginItem.Actions.Count == 0)
+                {
+                    AddMenuItem(flyout, pluginItem.Label, () => _callbacks.OnRunPlugin(capturedDir, _card.Id, null));
+                }
+                else
+                {
+                    var pluginSub = new MenuFlyoutSubItem { Text = pluginItem.Label };
+                    foreach (var action in pluginItem.Actions)
+                    {
+                        var capturedActionId = action.Id;
+                        var actionItem = new MenuFlyoutItem { Text = action.Label };
+                        actionItem.Click += (_, _) => _callbacks.OnRunPlugin(capturedDir, _card.Id, capturedActionId);
+                        pluginSub.Items.Add(actionItem);
+                    }
+                    flyout.Items.Add(pluginSub);
+                }
+            }
         }
 
         // 2. Tags submenu
