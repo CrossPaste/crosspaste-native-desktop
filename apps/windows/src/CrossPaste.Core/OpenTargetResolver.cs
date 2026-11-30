@@ -37,15 +37,17 @@ public static class OpenTargetResolver
 
     private static readonly HashSet<string> PreviewableImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif",
     };
 
-    public static bool IsPreviewableMediaExtension(string path)
+    public static bool IsPreviewableImageExtension(string path)
     {
         var ext = Path.GetExtension(path);
-        return (!string.IsNullOrEmpty(ext) && PreviewableImageExtensions.Contains(ext))
-            || ImageCardDisplayHelper.IsVideoFile(path);
+        return !string.IsNullOrEmpty(ext) && PreviewableImageExtensions.Contains(ext);
     }
+
+    public static bool IsPreviewableMediaExtension(string path) =>
+        IsPreviewableImageExtension(path) || ImageCardDisplayHelper.IsVideoFile(path);
 
     public static ResolvedOpenTarget Resolve(
         PasteCardViewModel card,
@@ -101,7 +103,12 @@ public static class OpenTargetResolver
                 return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
             }
 
-            return new ResolvedOpenTarget(OpenTargetKind.OpenFileDirect, path);
+            if (IsPreviewableImageExtension(path))
+            {
+                return new ResolvedOpenTarget(OpenTargetKind.OpenFileDirect, path);
+            }
+
+            return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
         }
 
         if (card.Kind == PasteKind.File)

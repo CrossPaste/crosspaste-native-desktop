@@ -156,6 +156,9 @@ public sealed class HistoryStore : IDisposable
     private readonly IUiDispatcher _dispatcher;
     private readonly uint _pageLimit;
     private readonly SerialClipboardWriteQueue _clipboardWriteQueue;
+    private readonly SemaphoreSlim _tagReorderGate = new(1, 1);
+    private long _tagReorderVersion;
+    private long _inFlightTagReorders;
 
     private ICrossPasteHost? _host;
     private ISubscriptionHandle? _subscription;
@@ -963,6 +966,7 @@ public sealed class HistoryStore : IDisposable
         }
 
         var epoch = _subscriptionEpoch;
+        var startReorderVersion = Volatile.Read(ref _tagReorderVersion);
         return Task.Run(() =>
         {
             try
@@ -970,7 +974,9 @@ public sealed class HistoryStore : IDisposable
                 var tags = host.ListTags();
                 _dispatcher.TryEnqueue(() =>
                 {
-                    if (epoch != _subscriptionEpoch)
+                    if (epoch != _subscriptionEpoch
+                        || Volatile.Read(ref _tagReorderVersion) != startReorderVersion
+                        || Volatile.Read(ref _inFlightTagReorders) > 0)
                     {
                         return;
                     }
@@ -1118,15 +1124,20 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        var epoch = _subscriptionEpoch;
+        var orderCopy = orderedIds.ToArray();
+        var mutationVersion = Interlocked.Increment(ref _tagReorderVersion);
+        Interlocked.Increment(ref _inFlightTagReorders);
+
         // Optimistically apply the new order immediately so the tag bar never snaps back
-        // while the background database write completes (matching macOS HistoryStore.reorderTags).
+        // while the serialized background database write completes (matching macOS HistoryStore.reorderTags).
         var byId = new Dictionary<long, PasteTagViewModel>(_tags.Count);
         foreach (var tag in _tags)
         {
             byId[tag.Id] = tag;
         }
-        var optimistic = new List<PasteTagViewModel>(orderedIds.Length);
-        foreach (var id in orderedIds)
+        var optimistic = new List<PasteTagViewModel>(orderCopy.Length);
+        foreach (var id in orderCopy)
         {
             if (byId.TryGetValue(id, out var tag))
             {
@@ -1139,16 +1150,41 @@ public sealed class HistoryStore : IDisposable
             NotifyChanged();
         }
 
+        await _tagReorderGate.WaitAsync().ConfigureAwait(false);
+        string? errorMessage = null;
         try
         {
-            await Task.Run(() => host.ReorderTags(orderedIds));
-            await RefreshTagsAsync();
+            await Task.Run(() => host.ReorderTags(orderCopy)).ConfigureAwait(false);
         }
         catch (CrossPasteException error)
         {
-            _lastError = FfiErrorFormatter.Describe(error);
-            NotifyChanged();
-            await RefreshTagsAsync();
+            errorMessage = FfiErrorFormatter.Describe(error);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _inFlightTagReorders);
+            _tagReorderGate.Release();
+        }
+
+        var isLatest = Volatile.Read(ref _tagReorderVersion) == mutationVersion
+            && Volatile.Read(ref _inFlightTagReorders) == 0;
+
+        if (errorMessage is not null)
+        {
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (epoch != _subscriptionEpoch)
+                {
+                    return;
+                }
+                _lastError = errorMessage;
+                NotifyChanged();
+            });
+        }
+
+        if (isLatest)
+        {
+            await RefreshTagsAsync().ConfigureAwait(false);
         }
     }
 

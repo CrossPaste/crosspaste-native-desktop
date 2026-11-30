@@ -693,4 +693,178 @@ public sealed class InteractionAndOnboardingParityTests
             isColorPickerOpen: false,
             isCardDragActive: false));
     }
+
+    // =========================================================================
+    // 6. Codex PR #136 Review Regression Tests
+    // =========================================================================
+
+    [Theory]
+    [InlineData(@"C:\Sync\payload.exe")]
+    [InlineData(@"C:\Sync\script.ps1")]
+    [InlineData(@"C:\Sync\run.bat")]
+    [InlineData(@"C:\Sync\vector.svg")]
+    [InlineData(@"C:\Sync\doc.pdf")]
+    public void OpenTargetResolver_SingleImageRevealsNonImageAndExecutableAttachmentsInExplorer(string path)
+    {
+        var spoofedImage = MakeCard(99, PasteKind.Image) with
+        {
+            PrimaryFilePath = path,
+            FileCount = 1,
+        };
+
+        var resolved = OpenTargetResolver.Resolve(
+            spoofedImage,
+            fileExists: _ => true,
+            directoryExists: _ => false);
+
+        Assert.Equal(OpenTargetKind.RevealFileInExplorer, resolved.Kind);
+        Assert.Equal(path, resolved.Target);
+    }
+
+    [Fact]
+    public async Task PasteActionController_SequentialPasteStopsAndReportsFailureOnSubsequentWriteException()
+    {
+        var writtenIds = new ConcurrentQueue<long>();
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writtenIds.Enqueue(id);
+                if (id == 20L)
+                {
+                    throw new CrossPasteException.ClipboardWriteFailed("clipboard busy");
+                }
+                return new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true);
+            }
+        };
+        var keystrokes = new RecordingKeystrokeDispatcher();
+        var controller = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(5),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var completion = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformSequentialPaste(
+            [10L, 20L, 30L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => completion.TrySetResult(r)));
+
+        var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var failed = Assert.IsType<PasteDispatchResult.Failed>(result);
+        Assert.Contains("clipboard busy", failed.Message);
+        Assert.Equal([10L, 20L], writtenIds.ToArray());
+        Assert.Equal(1, Volatile.Read(ref keystrokes.SendCount));
+        Assert.False(controller.IsPasteInFlight);
+    }
+
+    [Fact]
+    public async Task PasteActionController_SequentialPasteStopsWhenSubsequentItemNotWrittenOrNotReady()
+    {
+        var hostNotWritten = new FakeHost
+        {
+            OnPasteSelected = (id, _) => id == 20L
+                ? new PasteWriteOutcome(id, WrittenToClipboard: false, ReadyToPaste: false)
+                : new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true),
+        };
+        var keystrokes1 = new RecordingKeystrokeDispatcher();
+        var controller1 = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes1,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(5),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var c1 = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller1.PerformSequentialPaste(
+            [10L, 20L, 30L],
+            PasteWriteMode.Default,
+            hostNotWritten,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => c1.TrySetResult(r));
+        Assert.IsType<PasteDispatchResult.Failed>(await c1.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, Volatile.Read(ref keystrokes1.SendCount));
+
+        var hostManual = new FakeHost
+        {
+            OnPasteSelected = (id, _) => id == 20L
+                ? new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: false)
+                : new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true),
+        };
+        var keystrokes2 = new RecordingKeystrokeDispatcher();
+        var controller2 = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes2,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(5),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var c2 = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller2.PerformSequentialPaste(
+            [10L, 20L, 30L],
+            PasteWriteMode.Default,
+            hostManual,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => c2.TrySetResult(r));
+        var manualResult = Assert.IsType<PasteDispatchResult.CopiedManualPasteRequired>(
+            await c2.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(20L, manualResult.PasteId);
+        Assert.Equal(1, Volatile.Read(ref keystrokes2.SendCount));
+    }
+
+    [Fact]
+    public async Task HistoryStore_ReorderTagsAsyncSerializesRapidDragsAndPreventsStaleOverwrite()
+    {
+        var firstEntered = new ManualResetEventSlim(false);
+        var allowFirstFinish = new ManualResetEventSlim(false);
+        var recordedOrders = new ConcurrentQueue<long[]>();
+
+        var host = new FakeHost();
+        host.StoredTags.Add(new PasteTagViewModel(1, "One", 1, 1));
+        host.StoredTags.Add(new PasteTagViewModel(2, "Two", 2, 2));
+        host.StoredTags.Add(new PasteTagViewModel(3, "Three", 3, 3));
+        host.OnReorderTags = ids =>
+        {
+            recordedOrders.Enqueue(ids.ToArray());
+            if (ids.SequenceEqual([2L, 1L, 3L]))
+            {
+                firstEntered.Set();
+                allowFirstFinish.Wait(TimeSpan.FromSeconds(5));
+            }
+        };
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+        await store.RefreshTagsAsync();
+
+        var firstDrag = store.ReorderTagsAsync([2L, 1L, 3L]);
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Second drag commits while the first DB write is still blocked
+        var secondDrag = store.ReorderTagsAsync([3L, 2L, 1L]);
+        Assert.Equal([3L, 2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+
+        // An unrelated concurrent RefreshTagsAsync while reorders are in flight must not revert optimistic UI order
+        await store.RefreshTagsAsync();
+        Assert.Equal([3L, 2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+
+        allowFirstFinish.Set();
+        await Task.WhenAll(firstDrag, secondDrag);
+
+        Assert.Equal([3L, 2L, 1L], host.StoredTags.Select(t => t.Id).ToArray());
+        Assert.Equal([3L, 2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+        var commits = recordedOrders.ToArray();
+        Assert.Equal(2, commits.Length);
+        Assert.Equal([2L, 1L, 3L], commits[0]);
+        Assert.Equal([3L, 2L, 1L], commits[1]);
+    }
 }

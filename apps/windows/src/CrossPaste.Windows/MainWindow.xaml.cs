@@ -2812,13 +2812,30 @@ public sealed partial class MainWindow : Window
                 break;
 
             case PasteDispatchResult.CopiedManualPasteRequired:
-                ShowNotice(
-                    _localeStore.T("paste_manually_required", ("shortcut", _shortcutsStore.PasteShortcutDisplayString)),
-                    InfoBarSeverity.Informational);
+            {
+                var message = _localeStore.T(
+                    "paste_manually_required",
+                    ("shortcut", _shortcutsStore.PasteShortcutDisplayString));
+                if (_isPanelVisible)
+                {
+                    ShowNotice(message, InfoBarSeverity.Informational);
+                }
+                else
+                {
+                    ShowGlobalShortcutFeedback(message, isError: false);
+                }
                 break;
+            }
 
             case PasteDispatchResult.Failed failed:
-                ShowNotice(failed.Message, InfoBarSeverity.Error);
+                if (_isPanelVisible)
+                {
+                    ShowNotice(failed.Message, InfoBarSeverity.Error);
+                }
+                else
+                {
+                    ShowGlobalShortcutFeedback(failed.Message, isError: true);
+                }
                 break;
         }
     }
@@ -2964,7 +2981,7 @@ public sealed partial class MainWindow : Window
                 ? triggerForegroundHwnd
                 : 0;
 
-        _pasteController.PerformGlobalShortcutPaste(
+        var started = _pasteController.PerformGlobalShortcutPaste(
             kind: kind,
             host: host,
             pasteSpec: _shortcutsStore.PasteKeySpec,
@@ -2996,6 +3013,11 @@ public sealed partial class MainWindow : Window
             isTargetForeground: () =>
                 validTargetHwnd != 0
                 && Win32Interop.GetForegroundWindow() == validTargetHwnd);
+
+        if (!started)
+        {
+            ShowGlobalShortcutFeedback("Paste already in progress…", isError: false);
+        }
     }
 
     private void ShowGlobalShortcutFeedback(string message, bool isError)

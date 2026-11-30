@@ -136,6 +136,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<long, RichTextDocument, string, PasteEditOutcome>? OnUpdatePasteRichTextContent { get; set; }
     public Func<long, int, int, PasteEditOutcome>? OnUpdatePasteColor { get; set; }
     public Func<long, string>? OnPrepareRtfTempFile { get; set; }
+    public Action<long[]>? OnReorderTags { get; set; }
 
     public string AppInstanceId() => InstanceId;
     public string AppVersion() => Version;
@@ -301,6 +302,7 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public void ReorderTags(long[] orderedIds)
     {
+        OnReorderTags?.Invoke(orderedIds);
         var byId = StoredTags.ToDictionary(t => t.Id);
         StoredTags.Clear();
         for (var i = 0; i < orderedIds.Length; i++)

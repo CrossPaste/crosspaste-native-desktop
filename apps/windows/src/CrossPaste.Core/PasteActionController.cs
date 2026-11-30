@@ -312,30 +312,24 @@ public sealed class PasteActionController
                         return;
                     }
 
-                    PasteWriteOutcome nextOutcome;
-                    try
-                    {
-                        nextOutcome = await _writeQueue
-                            .RunAsync(() => host.PasteSelected(nextId, mode), ct)
-                            .ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        return;
-                    }
-                    catch
-                    {
-                        continue;
-                    }
-
+                    var nextOutcome = await _writeQueue
+                        .RunAsync(() => host.PasteSelected(nextId, mode), ct)
+                        .ConfigureAwait(false);
                     if (!IsCurrentToken(token) || ct.IsCancellationRequested)
                     {
                         return;
                     }
 
-                    if (!nextOutcome.WrittenToClipboard || !nextOutcome.ReadyToPaste)
+                    if (!nextOutcome.WrittenToClipboard)
                     {
-                        continue;
+                        Complete(token, cts, onComplete, new PasteDispatchResult.Failed("Failed to write item to clipboard."));
+                        return;
+                    }
+
+                    if (!nextOutcome.ReadyToPaste)
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(nextId));
+                        return;
                     }
 
                     if (!isTargetForeground())
