@@ -97,6 +97,7 @@ ocr_windows_custom_desc = Reconnaît le texte à l'aide du module linguistique O
 ocr_windows_manage_languages = Paramètres de langue Windows
 ocr_windows_manage_languages_desc = Installer d'autres modules linguistiques OCR dans les paramètres Windows
 ocr_windows_no_languages = Aucun module linguistique OCR Windows n'est installé. Installez-en un dans les paramètres Windows pour activer l'OCR.
+ocr_windows_selected_language_missing = La langue OCR sélectionnée ({ $language }) n'est pas installée. { $fallback } sera utilisé jusqu'à sa réinstallation ou le choix d'une autre langue.
 open_network_settings = Ouvrir les paramètres réseau
 open_search_window = Ouvrir la fenêtre de recherche
 paste_manually_required = Appuyez sur { $shortcut } pour coller

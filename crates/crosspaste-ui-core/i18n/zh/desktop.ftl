@@ -97,6 +97,7 @@ ocr_windows_custom_desc = 使用选定的 Windows OCR 语言包进行文字识�
 ocr_windows_manage_languages = Windows 语言设置
 ocr_windows_manage_languages_desc = 在 Windows 设置中安装更多 OCR 语言包
 ocr_windows_no_languages = 未安装任何 Windows OCR 语言包。请在 Windows 设置中安装语言包以启用 OCR。
+ocr_windows_selected_language_missing = 已选的 OCR 语言（{ $language }）未安装，当前将回退使用 { $fallback }，请重新安装该语言包或改选其他语言。
 open_network_settings = 打开网络设置
 open_search_window = 打开搜索窗口
 paste_manually_required = 按 { $shortcut } 粘贴

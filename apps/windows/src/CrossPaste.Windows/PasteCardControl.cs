@@ -960,10 +960,7 @@ internal sealed partial class PasteCardControl : UserControl
 
             // 1b. Contributed actions (ordered 1:1 with Kotlin DesktopPasteComponentModule:
             // ExtractTextMenuContributor followed by PluginMenuContributor).
-            if (_card.Kind == PasteKind.Image
-                && (!string.IsNullOrEmpty(_card.ThumbnailPath)
-                    || !string.IsNullOrEmpty(_card.PrimaryFilePath)
-                    || (_card.FileCount ?? 0) > 0))
+            if (WindowsOcrEligibility.CanExtractText(_card))
             {
                 AddMenuItem(flyout, _localeStore.T("extract_text"), () => _callbacks.OnExtractText(_card.Id));
             }

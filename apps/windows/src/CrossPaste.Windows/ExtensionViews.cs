@@ -1277,6 +1277,7 @@ internal sealed partial class OcrSettingsPageView : Grid
 {
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
+    private readonly NotificationStore _notificationStore;
     private readonly ScrollViewer _scrollViewer;
 
     private ThemePalette _palette;
@@ -1284,15 +1285,18 @@ internal sealed partial class OcrSettingsPageView : Grid
     private WindowsOcrLanguageInfo? _userProfileLanguage;
     private WindowsOcrLanguageMode _mode = WindowsOcrLanguageMode.Auto;
     private string? _selectedLanguageTag;
+    private string? _missingLanguageTag;
     private bool _detached;
 
     public OcrSettingsPageView(
         LocaleStore localeStore,
         SettingsStore settingsStore,
+        NotificationStore notificationStore,
         ThemePalette palette)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
+        _notificationStore = notificationStore;
         _palette = palette;
 
         _scrollViewer = new ScrollViewer
@@ -1360,6 +1364,7 @@ internal sealed partial class OcrSettingsPageView : Grid
             installedTags);
         _mode = config.Mode;
         _selectedLanguageTag = config.SelectedLanguageTag;
+        _missingLanguageTag = config.MissingLanguageTag;
     }
 
     private void RebuildLayout()
@@ -1418,55 +1423,29 @@ internal sealed partial class OcrSettingsPageView : Grid
 
         if (_availableLanguages.Count == 0)
         {
-            var warningGrid = new Grid
-            {
-                ColumnSpacing = 10,
-                Padding = new Thickness(12),
-            };
-            warningGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            warningGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var warnIcon = new CrossPasteIconView
-            {
-                Icon = CrossPasteIcon.InfoFilled,
-                IconSize = 16,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
-                VerticalAlignment = VerticalAlignment.Top,
-                Margin = new Thickness(0, 1, 0, 0),
-            };
-            Grid.SetColumn(warnIcon, 0);
-            warningGrid.Children.Add(warnIcon);
-
-            var warnText = new TextBlock
-            {
-                Text = _localeStore.T("ocr_windows_no_languages"),
-                FontFamily = fontFamily,
-                FontSize = 12,
-                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
-                TextWrapping = TextWrapping.Wrap,
-            };
-            Grid.SetColumn(warnText, 1);
-            warningGrid.Children.Add(warnText);
-
-            root.Children.Add(new Border
-            {
-                Margin = new Thickness(0, 4, 0, 0),
-                CornerRadius = new CornerRadius(10),
-                Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error, 0.12),
-                Child = warningGrid,
-            });
+            root.Children.Add(BuildWarningBanner(
+                _localeStore.T("ocr_windows_no_languages"),
+                fontFamily));
         }
         else if (_mode == WindowsOcrLanguageMode.Custom)
         {
+            if (!string.IsNullOrWhiteSpace(_missingLanguageTag))
+            {
+                var fallbackInfo = _userProfileLanguage ?? _availableLanguages[0];
+                var fallbackDisplay = $"{fallbackInfo.DisplayName} ({fallbackInfo.LanguageTag})";
+                root.Children.Add(BuildWarningBanner(
+                    _localeStore.T(
+                        "ocr_windows_selected_language_missing",
+                        ("language", _missingLanguageTag),
+                        ("fallback", fallbackDisplay)),
+                    fontFamily));
+            }
+
             root.Children.Add(ExtensionUiHelpers.CreateSectionHeader(
                 _palette,
                 fontUri,
                 _localeStore.T("ocr_available_languages"),
                 topPadding: 16));
-
-            var effectiveTag = _selectedLanguageTag
-                ?? _userProfileLanguage?.LanguageTag
-                ?? _availableLanguages[0].LanguageTag;
 
             var langRows = new List<UIElement>(_availableLanguages.Count * 2);
             for (var i = 0; i < _availableLanguages.Count; i++)
@@ -1477,7 +1456,8 @@ internal sealed partial class OcrSettingsPageView : Grid
                 }
 
                 var lang = _availableLanguages[i];
-                var isSelected = string.Equals(lang.LanguageTag, effectiveTag, StringComparison.OrdinalIgnoreCase);
+                var isSelected = !string.IsNullOrEmpty(_selectedLanguageTag)
+                    && string.Equals(lang.LanguageTag, _selectedLanguageTag, StringComparison.OrdinalIgnoreCase);
                 langRows.Add(BuildLanguageOptionRow(lang, isSelected, fontFamily));
             }
 
@@ -1572,18 +1552,30 @@ internal sealed partial class OcrSettingsPageView : Grid
                     return;
                 }
 
-                _mode = entry.Mode;
-                if (_mode == WindowsOcrLanguageMode.Auto)
+                if (entry.Mode == WindowsOcrLanguageMode.Auto)
                 {
-                    WindowsOcrPreferencesStore.Default.SaveAuto(_selectedLanguageTag);
+                    var preserved = _selectedLanguageTag ?? _missingLanguageTag;
+                    if (!WindowsOcrPreferencesStore.Default.TrySaveAuto(preserved, out var saveError))
+                    {
+                        ReportPreferenceSaveError(saveError);
+                        return;
+                    }
+                    _mode = WindowsOcrLanguageMode.Auto;
+                    _missingLanguageTag = null;
                 }
                 else
                 {
                     var chosen = _selectedLanguageTag
                         ?? _userProfileLanguage?.LanguageTag
                         ?? (_availableLanguages.Count > 0 ? _availableLanguages[0].LanguageTag : null);
+                    if (!WindowsOcrPreferencesStore.Default.TrySaveCustomLanguage(chosen, out var saveError))
+                    {
+                        ReportPreferenceSaveError(saveError);
+                        return;
+                    }
+                    _mode = WindowsOcrLanguageMode.Custom;
                     _selectedLanguageTag = chosen;
-                    WindowsOcrPreferencesStore.Default.SaveCustomLanguage(chosen);
+                    _missingLanguageTag = null;
                 }
                 RebuildLayout();
             };
@@ -1673,12 +1665,67 @@ internal sealed partial class OcrSettingsPageView : Grid
         btn.MinHeight = 48;
         btn.Click += (_, _) =>
         {
+            if (!WindowsOcrPreferencesStore.Default.TrySaveCustomLanguage(lang.LanguageTag, out var saveError))
+            {
+                ReportPreferenceSaveError(saveError);
+                return;
+            }
             _mode = WindowsOcrLanguageMode.Custom;
             _selectedLanguageTag = lang.LanguageTag;
-            WindowsOcrPreferencesStore.Default.SaveCustomLanguage(lang.LanguageTag);
+            _missingLanguageTag = null;
             RebuildLayout();
         };
         return btn;
+    }
+
+    private Border BuildWarningBanner(string message, FontFamily fontFamily)
+    {
+        var warningGrid = new Grid
+        {
+            ColumnSpacing = 10,
+            Padding = new Thickness(12),
+        };
+        warningGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        warningGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var warnIcon = new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.InfoFilled,
+            IconSize = 16,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 1, 0, 0),
+        };
+        Grid.SetColumn(warnIcon, 0);
+        warningGrid.Children.Add(warnIcon);
+
+        var warnText = new TextBlock
+        {
+            Text = message,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurface),
+            TextWrapping = TextWrapping.Wrap,
+        };
+        Grid.SetColumn(warnText, 1);
+        warningGrid.Children.Add(warnText);
+
+        return new Border
+        {
+            Margin = new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(10),
+            Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error, 0.12),
+            Child = warningGrid,
+        };
+    }
+
+    private void ReportPreferenceSaveError(string? detail)
+    {
+        _notificationStore.PushLocal(
+            title: _localeStore.T("save_failed"),
+            message: detail,
+            messageType: NotificationMessageType.Error,
+            durationMs: 3_500);
     }
 }
 

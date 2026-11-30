@@ -97,6 +97,7 @@ ocr_windows_custom_desc = متن را با بستهٔ زبان OCR انتخاب�
 ocr_windows_manage_languages = تنظیمات زبان ویندوز
 ocr_windows_manage_languages_desc = نصب بسته‌های زبان OCR بیشتر در تنظیمات ویندوز
 ocr_windows_no_languages = هیچ بستهٔ زبان OCR ویندوز نصب نشده است. برای فعال‌سازی OCR، یک بستهٔ زبان در تنظیمات ویندوز نصب کنید.
+ocr_windows_selected_language_missing = زبان OCR انتخاب‌شده ({ $language }) نصب نیست. تا زمان نصب دوباره یا انتخاب زبانی دیگر، از { $fallback } استفاده می‌شود.
 open_network_settings = باز کردن تنظیمات شبکه
 open_search_window = باز کردن پنجرهٔ جستجو
 paste_manually_required = برای چسباندن { $shortcut } را بزنید

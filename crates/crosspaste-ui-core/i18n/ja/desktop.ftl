@@ -97,6 +97,7 @@ ocr_windows_custom_desc = 選択した Windows OCR 言語パックを使用し�
 ocr_windows_manage_languages = Windows の言語設定
 ocr_windows_manage_languages_desc = Windows の設定で追加の OCR 言語パックをインストールします
 ocr_windows_no_languages = Windows OCR 言語パックがインストールされていません。OCR を有効にするには Windows の設定で言語パックをインストールしてください。
+ocr_windows_selected_language_missing = 選択された OCR 言語（{ $language }）はインストールされていません。再インストールするか別の言語を選ぶまで { $fallback } を使用します。
 open_network_settings = ネットワーク設定を開く
 open_search_window = 検索ウインドウを開く
 paste_manually_required = { $shortcut } で貼り付け

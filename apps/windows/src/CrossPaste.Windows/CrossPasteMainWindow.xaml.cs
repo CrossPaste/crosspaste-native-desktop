@@ -1251,6 +1251,7 @@ public sealed partial class CrossPasteMainWindow : Window
             var ocrView = new OcrSettingsPageView(
                 _localeStore,
                 _settingsStore,
+                _notificationStore,
                 _palette);
             _activeOcrSettingsView = ocrView;
             _activeRouteCleanups.Add(() =>

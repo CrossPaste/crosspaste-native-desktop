@@ -292,6 +292,14 @@ public sealed class OcrAndPluginsParityTests
             var afterCustom = store.Load("chi_sim", installed);
             Assert.Equal(WindowsOcrLanguageMode.Custom, afterCustom.Mode);
             Assert.Equal("en-US", afterCustom.SelectedLanguageTag);
+            Assert.Null(afterCustom.MissingLanguageTag);
+
+            // When a previously saved custom language pack is uninstalled, Load preserves it in MissingLanguageTag.
+            store.SaveCustomLanguage("ja-JP");
+            var afterUninstall = store.Load("chi_sim", installed);
+            Assert.Equal(WindowsOcrLanguageMode.Custom, afterUninstall.Mode);
+            Assert.Null(afterUninstall.SelectedLanguageTag);
+            Assert.Equal("ja-JP", afterUninstall.MissingLanguageTag);
         }
         finally
         {
@@ -304,6 +312,80 @@ public sealed class OcrAndPluginsParityTests
                 // Ignore temp cleanup failure.
             }
         }
+    }
+
+    [Fact]
+    public void WindowsOcrPreferencesStore_TrySaveReturnsFalseWithoutThrowingWhenTargetIsUnwritable()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"crosspaste-win-ocr-unwritable-{Guid.NewGuid():N}");
+        // Create a directory at the target file path so File.Move/overwrite deterministically fails.
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var store = new WindowsOcrPreferencesStore(tempDir);
+            Assert.False(store.TrySaveAuto("en-US", out var autoError));
+            Assert.False(string.IsNullOrWhiteSpace(autoError));
+
+            Assert.False(store.TrySaveCustomLanguage("zh-Hans-CN", out var customError));
+            Assert.False(string.IsNullOrWhiteSpace(customError));
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+            catch
+            {
+                // Ignore temp cleanup failure.
+            }
+        }
+    }
+
+    [Fact]
+    public void WindowsOcrEligibility_ExcludesSingleSvgCardsAndAllowsRasterAndMultiImageCards()
+    {
+        static PasteCardViewModel MakeImageCard(
+            string? thumb,
+            string? primaryPath,
+            string? primaryName,
+            uint? fileCount,
+            bool isLoading = false,
+            PasteKind kind = PasteKind.Image) => new(
+            Id: 1,
+            CreatedAtMs: 0,
+            Kind: kind,
+            Preview: string.Empty,
+            Title: null,
+            SourceApp: null,
+            SourceIconPath: null,
+            ThumbnailPath: thumb,
+            ColorArgb: null,
+            FileCount: fileCount,
+            CharCount: null,
+            UrlTitle: null,
+            UrlRaw: null,
+            PrimaryFileName: primaryName,
+            PrimaryFilePath: primaryPath,
+            ExternalFolderName: null,
+            IsRefFiles: false,
+            ImageWidth: null,
+            ImageHeight: null,
+            RichBackgroundArgb: null,
+            RichPreviewHtml: null,
+            RichPreviewRtf: null,
+            SizeBytes: 128,
+            Favorite: false,
+            IsRemote: false,
+            IsLoading: isLoading);
+
+        Assert.False(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\logo.svg", @"C:\img\logo.svg", "logo.svg", 1)));
+        Assert.False(WindowsOcrEligibility.CanExtractText(MakeImageCard(null, @"C:\img\vector.SVG", "vector.SVG", null)));
+        Assert.False(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\photo.png", @"C:\img\photo.png", "photo.png", 1, isLoading: true)));
+        Assert.False(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\photo.png", @"C:\img\photo.png", "photo.png", 1, kind: PasteKind.File)));
+
+        Assert.True(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\photo.png", @"C:\img\photo.png", "photo.png", 1)));
+        Assert.True(WindowsOcrEligibility.CanExtractText(MakeImageCard(@"C:\img\logo.svg", @"C:\img\logo.svg", "logo.svg", 2)));
     }
 
     [Fact]

@@ -97,6 +97,7 @@ ocr_windows_custom_desc = Reconhece texto usando o pacote de idioma OCR do Windo
 ocr_windows_manage_languages = Configurações de idioma do Windows
 ocr_windows_manage_languages_desc = Instalar pacotes de idioma OCR adicionais nas Configurações do Windows
 ocr_windows_no_languages = Nenhum pacote de idioma OCR do Windows está instalado. Instale um pacote de idioma nas Configurações do Windows para ativar o OCR.
+ocr_windows_selected_language_missing = O idioma OCR selecionado ({ $language }) não está instalado. { $fallback } será usado até que você o reinstale ou escolha outro idioma.
 open_network_settings = Abrir configurações de rede
 open_search_window = Abrir janela de busca
 paste_manually_required = Pressione { $shortcut } para colar

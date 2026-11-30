@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
@@ -25,12 +26,56 @@ public sealed record WindowsOcrLanguageInfo(
 
 /// <summary>
 /// Effective Windows-local OCR configuration.
+/// When <see cref="Mode"/> is <see cref="WindowsOcrLanguageMode.Custom"/> and the previously saved
+/// language pack is no longer installed on Windows, <see cref="SelectedLanguageTag"/> is
+/// <see langword="null"/> and <see cref="MissingLanguageTag"/> preserves the saved tag so the UI
+/// can report the missing pack and active fallback instead of silently highlighting another entry.
 /// </summary>
 public sealed record WindowsOcrConfig(
     WindowsOcrLanguageMode Mode,
-    string? SelectedLanguageTag)
+    string? SelectedLanguageTag,
+    string? MissingLanguageTag = null)
 {
-    public static WindowsOcrConfig DefaultAuto => new(WindowsOcrLanguageMode.Auto, null);
+    public static WindowsOcrConfig DefaultAuto => new(WindowsOcrLanguageMode.Auto, null, null);
+}
+
+/// <summary>
+/// Determines whether a clipboard card can invoke Windows native raster OCR.
+/// </summary>
+public static class WindowsOcrEligibility
+{
+    /// <summary>
+    /// Returns <see langword="true"/> when the card should offer the "Extract text" context menu
+    /// action. Single-image <c>.svg</c> cards are excluded because Windows WIC
+    /// <c>BitmapDecoder</c> only decodes raster formats; multi-image cards remain eligible so
+    /// mixed raster + SVG batches can still extract text from raster members.
+    /// </summary>
+    public static bool CanExtractText(PasteCardViewModel card)
+    {
+        if (card.IsLoading || card.Kind != PasteKind.Image)
+        {
+            return false;
+        }
+
+        var hasImageReference = !string.IsNullOrEmpty(card.ThumbnailPath)
+            || !string.IsNullOrEmpty(card.PrimaryFilePath)
+            || (card.FileCount ?? 0) > 0;
+        if (!hasImageReference)
+        {
+            return false;
+        }
+
+        if ((card.FileCount ?? 1) <= 1)
+        {
+            var candidate = card.ThumbnailPath ?? card.PrimaryFilePath ?? card.PrimaryFileName;
+            if (ImageCardDisplayHelper.IsSvgFile(candidate))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 }
 
 /// <summary>
@@ -242,12 +287,17 @@ public sealed class WindowsOcrPreferencesStore
             var normalizedTag = WindowsOcrLanguageCatalog.ResolveInstalledLanguageTag(
                 stored.SelectedLanguageTag,
                 installedTags);
-            return new WindowsOcrConfig(stored.Mode, normalizedTag);
+            var missingTag = stored.Mode == WindowsOcrLanguageMode.Custom
+                && !string.IsNullOrWhiteSpace(stored.SelectedLanguageTag)
+                && normalizedTag is null
+                ? stored.SelectedLanguageTag
+                : null;
+            return new WindowsOcrConfig(stored.Mode, normalizedTag, missingTag);
         }
 
         var migrated = WindowsOcrLanguageCatalog.MigrateLegacyOcrLanguage(legacyOcrLanguage, installedTags);
         return migrated is not null
-            ? new WindowsOcrConfig(WindowsOcrLanguageMode.Custom, migrated)
+            ? new WindowsOcrConfig(WindowsOcrLanguageMode.Custom, migrated, null)
             : WindowsOcrConfig.DefaultAuto;
     }
 
@@ -306,6 +356,27 @@ public sealed class WindowsOcrPreferencesStore
 
     public void SaveCustomLanguage(string? languageTag) =>
         Save(new WindowsOcrConfig(WindowsOcrLanguageMode.Custom, languageTag));
+
+    public bool TrySave(WindowsOcrConfig config, out string? errorMessage)
+    {
+        try
+        {
+            Save(config);
+            errorMessage = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException)
+        {
+            errorMessage = ex.Message;
+            return false;
+        }
+    }
+
+    public bool TrySaveAuto(string? preservedLanguageTag, out string? errorMessage) =>
+        TrySave(new WindowsOcrConfig(WindowsOcrLanguageMode.Auto, preservedLanguageTag), out errorMessage);
+
+    public bool TrySaveCustomLanguage(string? languageTag, out string? errorMessage) =>
+        TrySave(new WindowsOcrConfig(WindowsOcrLanguageMode.Custom, languageTag), out errorMessage);
 
     private WindowsOcrConfig? TryReadStoredLocked()
     {
