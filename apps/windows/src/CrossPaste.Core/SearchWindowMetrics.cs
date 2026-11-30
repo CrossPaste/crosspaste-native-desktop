@@ -263,18 +263,8 @@ public readonly record struct SearchWindowMetrics
     /// Returns high-contrast dark or white foreground ARGB for a given background ARGB, matching
     /// Kotlin <c>ColorAccessibility.getBestTextColor()</c>.
     /// </summary>
-    public static uint BestTextColorArgb(uint backgroundArgb)
-    {
-        var r = ((backgroundArgb >> 16) & 0xFF) / 255.0;
-        var g = ((backgroundArgb >> 8) & 0xFF) / 255.0;
-        var b = (backgroundArgb & 0xFF) / 255.0;
-
-        static double Linearize(double channel) =>
-            channel <= 0.03928 ? channel / 12.92 : Math.Pow((channel + 0.055) / 1.055, 2.4);
-
-        var luminance = 0.2126 * Linearize(r) + 0.7152 * Linearize(g) + 0.0722 * Linearize(b);
-        return luminance > 0.45 ? 0xE000_0000u : 0xFFFF_FFFFu;
-    }
+    public static uint BestTextColorArgb(uint backgroundArgb) =>
+        CardColorAccessibility.BestTextColorArgb(backgroundArgb);
 
     public static string DefaultTypeTitle(PasteKind kind) => kind switch
     {

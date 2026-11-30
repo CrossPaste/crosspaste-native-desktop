@@ -166,28 +166,31 @@ internal static class CardImageCache
         using var ras = fileStream.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(ras);
 
-        var srcWidth = (int)decoder.OrientedPixelWidth;
-        var srcHeight = (int)decoder.OrientedPixelHeight;
-        if (srcWidth <= 0 || srcHeight <= 0)
+        var rawWidth = (int)decoder.PixelWidth;
+        var rawHeight = (int)decoder.PixelHeight;
+        var orientedWidth = (int)decoder.OrientedPixelWidth;
+        var orientedHeight = (int)decoder.OrientedPixelHeight;
+        if (rawWidth <= 0 || rawHeight <= 0 || orientedWidth <= 0 || orientedHeight <= 0)
         {
             return null;
         }
 
-        var transform = new BitmapTransform();
-        var targetWidth = srcWidth;
-        var targetHeight = srcHeight;
-
-        var maxDim = Math.Max(srcWidth, srcHeight);
         var maxDecodeDim = Math.Max(requestSizePx * 2, 160);
-        if (maxDim > maxDecodeDim)
+        var sizes = ImageCardDisplayHelper.ComputeExifTransformSizes(
+            rawWidth,
+            rawHeight,
+            orientedWidth,
+            orientedHeight,
+            maxDecodeDim);
+        var transform = new BitmapTransform();
+        if (sizes.NeedsScaling)
         {
-            var scale = maxDecodeDim / (double)maxDim;
-            targetWidth = Math.Max(1, (int)Math.Round(srcWidth * scale));
-            targetHeight = Math.Max(1, (int)Math.Round(srcHeight * scale));
-            transform.ScaledWidth = (uint)targetWidth;
-            transform.ScaledHeight = (uint)targetHeight;
+            transform.ScaledWidth = sizes.TransformScaledWidth;
+            transform.ScaledHeight = sizes.TransformScaledHeight;
             transform.InterpolationMode = BitmapInterpolationMode.Fant;
         }
+        var targetWidth = sizes.OutputOrientedWidth;
+        var targetHeight = sizes.OutputOrientedHeight;
 
         var pixelData = await decoder.GetPixelDataAsync(
             BitmapPixelFormat.Bgra8,

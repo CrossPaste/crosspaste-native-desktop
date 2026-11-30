@@ -34,16 +34,11 @@ public static class OpenTargetResolver
         ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif",
     };
 
-    private static readonly HashSet<string> VideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".webm", ".m4v", ".flv", ".ts", ".3gp",
-    };
-
     public static bool IsPreviewableMediaExtension(string path)
     {
         var ext = Path.GetExtension(path);
-        return !string.IsNullOrEmpty(ext)
-            && (PreviewableImageExtensions.Contains(ext) || VideoExtensions.Contains(ext));
+        return (!string.IsNullOrEmpty(ext) && PreviewableImageExtensions.Contains(ext))
+            || ImageCardDisplayHelper.IsVideoFile(path);
     }
 
     public static ResolvedOpenTarget Resolve(
