@@ -1083,7 +1083,14 @@ fn read_selection_timestamp(
     .ok()?;
     conn.flush().ok()?;
 
-    let ev = wait_for_selection_notify(conn, window, PROBE_NOTIFY_TIMEOUT)?;
+    let ev = wait_for_selection_notify(
+        conn,
+        window,
+        clipboard,
+        timestamp_atom,
+        property,
+        PROBE_NOTIFY_TIMEOUT,
+    )?;
     if ev.property == x11rb::NONE {
         return None;
     }
@@ -1158,7 +1165,8 @@ fn await_targets_on_conn(
             return TargetsProbeResult::Unavailable;
         };
         let wait_time = PROBE_NOTIFY_TIMEOUT.min(remaining);
-        if let Some(ev) = wait_for_selection_notify(conn, window, wait_time)
+        if let Some(ev) =
+            wait_for_selection_notify(conn, window, clipboard, targets_atom, property, wait_time)
             && ev.property != x11rb::NONE
         {
             let targets = read_atom_names(conn, window, ev.property);
@@ -1216,7 +1224,14 @@ fn convert_and_read_target(
         .ok()?;
     conn.flush().ok()?;
 
-    let ev = wait_for_selection_notify(conn, window, SELECTION_NOTIFY_TIMEOUT)?;
+    let ev = wait_for_selection_notify(
+        conn,
+        window,
+        clipboard,
+        target,
+        property,
+        SELECTION_NOTIFY_TIMEOUT,
+    )?;
     if ev.property == x11rb::NONE {
         return None;
     }
@@ -1335,27 +1350,59 @@ fn read_full_property_allow_empty(
     Some(out)
 }
 
+fn matches_selection_notify(
+    notify: &SelectionNotifyEvent,
+    window: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+) -> bool {
+    notify.requestor == window
+        && notify.selection == selection
+        && notify.target == target
+        && (notify.property == x11rb::NONE || notify.property == property)
+}
+
 fn wait_for_selection_notify(
     conn: &RustConnection,
     window: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
     timeout: Duration,
 ) -> Option<SelectionNotifyEvent> {
     let deadline = Instant::now() + timeout;
     loop {
         while let Ok(Some(ev)) = conn.poll_for_event() {
-            if let Event::SelectionNotify(notify) = ev
-                && notify.requestor == window
-            {
-                return Some(notify);
+            if let Event::SelectionNotify(notify) = ev {
+                if matches_selection_notify(&notify, window, selection, target, property) {
+                    return Some(notify);
+                }
+                if notify.requestor == window
+                    && notify.property != x11rb::NONE
+                    && notify.property != property
+                {
+                    let _ = conn.delete_property(window, notify.property);
+                }
             }
         }
         if !poll_x11_readable(conn, deadline) {
             return None;
         }
-        if let Ok(Event::SelectionNotify(notify)) = conn.wait_for_event()
-            && notify.requestor == window
-        {
-            return Some(notify);
+        match conn.wait_for_event() {
+            Ok(Event::SelectionNotify(notify)) => {
+                if matches_selection_notify(&notify, window, selection, target, property) {
+                    return Some(notify);
+                }
+                if notify.requestor == window
+                    && notify.property != x11rb::NONE
+                    && notify.property != property
+                {
+                    let _ = conn.delete_property(window, notify.property);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return None,
         }
     }
 }
@@ -1493,6 +1540,80 @@ mod tests {
                 owner: 0,
                 timestamp: None,
             }
+        ));
+    }
+
+    #[test]
+    fn matches_selection_notify_ignores_late_timestamp_and_mismatched_replies() {
+        let win = 100;
+        let clipboard = 10;
+        let primary = 11;
+        let timestamp_target = 20;
+        let utf8_target = 21;
+        let timestamp_prop = 30;
+        let data_prop = 31;
+
+        let make_notify = |requestor, selection, target, property| SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: 0,
+            requestor,
+            selection,
+            target,
+            property,
+        };
+
+        // Late TIMESTAMP reply must not match an in-flight UTF8_STRING request.
+        let late_timestamp = make_notify(win, clipboard, timestamp_target, timestamp_prop);
+        assert!(!matches_selection_notify(
+            &late_timestamp,
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
+        ));
+
+        // Exact UTF8_STRING reply matches.
+        let utf8_ok = make_notify(win, clipboard, utf8_target, data_prop);
+        assert!(matches_selection_notify(
+            &utf8_ok,
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
+        ));
+
+        // Refusal (property == NONE) for the requested target matches so the caller stops waiting.
+        let utf8_refused = make_notify(win, clipboard, utf8_target, x11rb::NONE);
+        assert!(matches_selection_notify(
+            &utf8_refused,
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
+        ));
+
+        // Mismatched selection, requestor, or non-NONE property are rejected.
+        assert!(!matches_selection_notify(
+            &make_notify(win, primary, utf8_target, data_prop),
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
+        ));
+        assert!(!matches_selection_notify(
+            &make_notify(win + 1, clipboard, utf8_target, data_prop),
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
+        ));
+        assert!(!matches_selection_notify(
+            &make_notify(win, clipboard, utf8_target, timestamp_prop),
+            win,
+            clipboard,
+            utf8_target,
+            data_prop
         ));
     }
 }
