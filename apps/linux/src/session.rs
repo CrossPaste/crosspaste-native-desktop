@@ -118,21 +118,24 @@ impl TraySupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundCaptureSupport {
-    /// Background clipboard capture is not yet wired in the Linux platform adapter (Phase 6)
-    /// and faces Wayland compositor restrictions on GNOME/KDE.
+    /// Background clipboard capture is active via native Wayland data-control or X11 XFixes.
+    Available { description: &'static str },
+    /// Background clipboard capture falls back to a limited bridge (for example XWayland on
+    /// GNOME Wayland, which does not expose data-control).
+    Limited { reason: &'static str },
+    /// Background clipboard capture is unavailable (no X11/Wayland display server detected).
     Unavailable { reason: &'static str },
 }
 
 impl BackgroundCaptureSupport {
     pub fn is_available(self) -> bool {
-        match self {
-            Self::Unavailable { .. } => false,
-        }
+        matches!(self, Self::Available { .. })
     }
 
     pub fn reason(self) -> &'static str {
         match self {
-            Self::Unavailable { reason } => reason,
+            Self::Available { description } => description,
+            Self::Limited { reason } | Self::Unavailable { reason } => reason,
         }
     }
 }
@@ -210,22 +213,33 @@ impl SessionCapabilities {
             _ => TraySupport::LauncherFallback,
         };
 
+        let has_x11_display = non_empty(get_env("DISPLAY")).is_some();
         let background_capture = match (display_server, &desktop_environment) {
+            (DisplayServer::Wayland, DesktopEnvironment::Gnome) if has_x11_display => {
+                BackgroundCaptureSupport::Limited {
+                    reason: "GNOME Wayland lacks data-control; using XWayland X11 clipboard fallback (some native Wayland copies may not be captured)",
+                }
+            }
             (DisplayServer::Wayland, DesktopEnvironment::Gnome) => {
                 BackgroundCaptureSupport::Unavailable {
-                    reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; GNOME Wayland restricts background clipboard access)",
+                    reason: "Background clipboard capture is unavailable on GNOME Wayland without XWayland (compositor does not expose data-control)",
                 }
             }
             (DisplayServer::Wayland, DesktopEnvironment::KdePlasma) => {
-                BackgroundCaptureSupport::Unavailable {
-                    reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; KDE Wayland requires data-control protocol)",
+                BackgroundCaptureSupport::Available {
+                    description: "Wayland data-control (ext-data-control-v1 / zwlr-data-control-v1) with X11 fallback",
                 }
             }
-            (DisplayServer::Wayland, _) => BackgroundCaptureSupport::Unavailable {
-                reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 adapter pending; Wayland requires wlr-data-control / ext-data-control)",
+            (DisplayServer::Wayland, DesktopEnvironment::WlrootsLike(_)) => {
+                BackgroundCaptureSupport::Available {
+                    description: "Wayland data-control (ext-data-control-v1 / zwlr-data-control-v1) with X11 fallback",
+                }
+            }
+            (DisplayServer::Wayland, _) => BackgroundCaptureSupport::Limited {
+                reason: "Wayland clipboard capture requires compositor support for ext-data-control-v1 / zwlr-data-control-v1 (falls back to XWayland X11 when available)",
             },
-            (DisplayServer::X11, _) => BackgroundCaptureSupport::Unavailable {
-                reason: "Background clipboard capture is unavailable in this prototype (Linux Phase 6 X11 clipboard adapter pending)",
+            (DisplayServer::X11, _) => BackgroundCaptureSupport::Available {
+                description: "X11 XFixes + ICCCM clipboard monitoring",
             },
             (DisplayServer::Unknown, _) => BackgroundCaptureSupport::Unavailable {
                 reason: "Background clipboard capture is unavailable (no X11/Wayland session detected)",
@@ -377,6 +391,22 @@ mod tests {
             WindowPlacementMode::LayerShellCandidateFallbackNormal
         );
         assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+        assert!(caps.background_capture.is_available());
+    }
+
+    #[test]
+    fn detects_gnome_wayland_with_xwayland_as_limited() {
+        let caps = probe(&[
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+            ("DISPLAY", ":0"),
+        ]);
+        assert!(matches!(
+            caps.background_capture,
+            BackgroundCaptureSupport::Limited { .. }
+        ));
+        assert!(!caps.background_capture.is_available());
     }
 
     #[test]
@@ -390,6 +420,7 @@ mod tests {
         assert_eq!(caps.window_placement, WindowPlacementMode::NormalWindow);
         assert_eq!(caps.shortcuts, ShortcutSupport::X11GrabCandidate);
         assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+        assert!(caps.background_capture.is_available());
     }
 
     #[test]
