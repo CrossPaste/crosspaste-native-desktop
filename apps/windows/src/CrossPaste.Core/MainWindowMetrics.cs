@@ -131,6 +131,7 @@ public enum MainWindowRoute
 
     // Extension sub-pages
     McpSettings,
+    OcrSettings,
     CliTool,
     Plugins,
 
@@ -162,6 +163,7 @@ public static class MainWindowRouteMetadata
         MainWindowRoute.NetworkSettings => "network_settings",
         MainWindowRoute.StorageSettings => "storage_settings",
         MainWindowRoute.McpSettings => "mcp_settings",
+        MainWindowRoute.OcrSettings => "ocr_settings",
         MainWindowRoute.CliTool => "command_line",
         MainWindowRoute.Plugins => "plugins",
         MainWindowRoute.NotificationCenter => "notification_center",
@@ -181,6 +183,7 @@ public static class MainWindowRouteMetadata
             or MainWindowRoute.NetworkSettings
             or MainWindowRoute.StorageSettings => MainWindowRoute.Settings,
         MainWindowRoute.McpSettings
+            or MainWindowRoute.OcrSettings
             or MainWindowRoute.CliTool
             or MainWindowRoute.Plugins => MainWindowRoute.Extension,
         _ => route,

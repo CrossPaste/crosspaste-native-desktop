@@ -132,6 +132,11 @@ impl ProcessPluginExecutor {
             // process tree, matching Kotlin `killProcessTree`.
             cmd.process_group(0);
         }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = cmd.spawn()?;
         let pid = child.id();
@@ -277,7 +282,23 @@ async fn kill_process_tree(child: &mut Child, pid: Option<u32>) {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(pid) = pid
+        && pid > 0
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut kill_cmd = Command::new("taskkill");
+        kill_cmd
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Ok(mut killer) = kill_cmd.spawn() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), killer.wait()).await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 
     let _ = child.start_kill();
@@ -706,6 +727,136 @@ mod tests {
         assert!(
             !marker.exists(),
             "child process tree must be killed when cancel signal fires"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_passes_stdin_env_and_captures_stdout_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = ProcessPluginExecutor::default();
+        let script = r#"$text = [Console]::In.ReadToEnd(); [Console]::Out.Write("$text|$env:CROSSPASTE_LANGUAGE|$env:CROSSPASTE_ACTION"); [Console]::Error.WriteLine("err")"#;
+        let result = executor
+            .execute(
+                dir.path(),
+                &[
+                    "powershell".into(),
+                    "-NoProfile".into(),
+                    "-Command".into(),
+                    script.into(),
+                ],
+                "hello",
+                "zh",
+                None,
+                Some("ja"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.stdout, "hello|zh|ja");
+        assert_eq!(result.stderr.trim(), "err");
+        assert!(!result.stdout_truncated);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_executor_kills_process_tree_on_timeout() {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+            TerminateProcess,
+        };
+
+        fn is_process_alive(pid: u32) -> bool {
+            // SAFETY: Standard Win32 query on the spawned grandchild PID.
+            unsafe {
+                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if handle.is_null() {
+                    return false;
+                }
+                let mut exit_code: u32 = 0;
+                let ok = GetExitCodeProcess(handle, &mut exit_code);
+                CloseHandle(handle);
+                ok != 0 && exit_code == STILL_ACTIVE as u32
+            }
+        }
+
+        fn force_cleanup_pid(pid: u32) {
+            // SAFETY: Best-effort test cleanup if the assertion fails so no orphan process remains.
+            unsafe {
+                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !handle.is_null() {
+                    TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let escaped_pid_file = pid_file.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$child = Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','ping -n 30 127.0.0.1 >nul' -WindowStyle Hidden -PassThru; \
+             [IO.File]::WriteAllText('{escaped_pid_file}', [string]$child.Id); \
+             Start-Sleep -Seconds 30"
+        );
+        let executor = ProcessPluginExecutor {
+            timeout: Duration::from_secs(3),
+            ..ProcessPluginExecutor::default()
+        };
+
+        let pid_file_for_watch = pid_file.clone();
+        let watch_task = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(text) = std::fs::read_to_string(&pid_file_for_watch)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                    && pid > 0
+                {
+                    return Some((pid, is_process_alive(pid)));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            None
+        });
+
+        let command = vec![
+            "powershell".into(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            script,
+        ];
+        let (exec_result, watch_result) = tokio::join!(
+            executor.execute(dir.path(), &command, "", "en", None, None),
+            watch_task,
+        );
+
+        let result = exec_result.unwrap();
+        assert_eq!(result.exit_code, None);
+        assert!(!result.cancelled);
+
+        let (grandchild_pid, alive_before_timeout) = watch_result
+            .unwrap()
+            .expect("grandchild process should start and write its PID before timeout");
+        assert!(
+            alive_before_timeout,
+            "grandchild process {grandchild_pid} should be running before timeout"
+        );
+
+        let mut still_alive = is_process_alive(grandchild_pid);
+        for _ in 0..10 {
+            if !still_alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            still_alive = is_process_alive(grandchild_pid);
+        }
+        if still_alive {
+            force_cleanup_pid(grandchild_pid);
+        }
+        assert!(
+            !still_alive,
+            "grandchild process {grandchild_pid} must exit when plugin process tree is killed on timeout"
         );
     }
 }

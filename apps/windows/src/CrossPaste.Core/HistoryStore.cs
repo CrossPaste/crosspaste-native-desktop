@@ -1419,6 +1419,39 @@ public sealed class HistoryStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Records OCR-extracted text as a CrossPaste-sourced local paste and writes it to the
+    /// clipboard (<c>local_only = true</c>), serialized through <see cref="_clipboardWriteQueue"/>.
+    /// Accepts an optional <paramref name="hostOverride"/> so background OCR triggered from the
+    /// Search Window still succeeds even if the Search Window was hidden while OCR was running.
+    /// </summary>
+    public async Task<PasteWriteOutcome?> RecordExtractedTextAsync(
+        string text,
+        ICrossPasteHost? hostOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        var host = hostOverride ?? _host;
+        if (host is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await _clipboardWriteQueue.RunAsync(() => host.RecordExtractedText(text));
+        }
+        catch (CrossPasteException error)
+        {
+            _lastError = FfiErrorFormatter.Describe(error);
+            NotifyChanged();
+            return null;
+        }
+    }
+
     public async Task CancelCutAsync()
     {
         var host = _host;

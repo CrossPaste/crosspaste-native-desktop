@@ -25,6 +25,7 @@ public interface ICrossPasteHost : IDisposable
     PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash);
     PasteEditOutcome UpdatePasteColor(long pasteId, int newColorArgb, int originalColorArgb);
     string PrepareRtfTempFile(long pasteId);
+    PasteWriteOutcome? RecordExtractedText(string text);
     void UpdatePasteTitle(long pasteId, string title);
     void DeletePaste(long pasteId);
 
@@ -117,6 +118,11 @@ public interface ICrossPasteHost : IDisposable
     SettingsSnapshot SeedChangelogVersionIfNeeded();
     ChangelogEntry[] LoadChangelogEntries();
     string PluginsDirectory();
+    PluginListSnapshot CurrentPlugins();
+    PluginListSnapshot ReloadPlugins();
+    PluginListSnapshot SetPluginEnabled(string directoryPath, bool enabled, PluginEnableApproval? approval);
+    IPluginsSubscriptionHandle SubscribePlugins(PluginsListener listener);
+    PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId);
 
     void Shutdown();
 }
@@ -163,6 +169,8 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.UpdatePasteColor(pasteId, newColorArgb, originalColorArgb);
     public string PrepareRtfTempFile(long pasteId)
         => _inner.PrepareRtfTempFile(pasteId);
+    public PasteWriteOutcome? RecordExtractedText(string text)
+        => _inner.RecordExtractedText(text);
     public void UpdatePasteTitle(long pasteId, string title) => _inner.UpdatePasteTitle(pasteId, title);
     public void DeletePaste(long pasteId) => _inner.DeletePaste(pasteId);
 
@@ -297,6 +305,14 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public SettingsSnapshot SeedChangelogVersionIfNeeded() => _inner.SeedChangelogVersionIfNeeded();
     public ChangelogEntry[] LoadChangelogEntries() => _inner.LoadChangelogEntries();
     public string PluginsDirectory() => _inner.PluginsDirectory();
+    public PluginListSnapshot CurrentPlugins() => _inner.CurrentPlugins();
+    public PluginListSnapshot ReloadPlugins() => _inner.ReloadPlugins();
+    public PluginListSnapshot SetPluginEnabled(string directoryPath, bool enabled, PluginEnableApproval? approval)
+        => _inner.SetPluginEnabled(directoryPath, enabled, approval);
+    public IPluginsSubscriptionHandle SubscribePlugins(PluginsListener listener)
+        => _inner.SubscribePlugins(listener);
+    public PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId)
+        => _inner.RunPluginOnPaste(directoryPath, pasteId, actionId);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();
