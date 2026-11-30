@@ -1,0 +1,226 @@
+using CrossPaste.Core;
+using CrossPaste.FFI;
+using Microsoft.UI;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using Windows.UI;
+
+namespace CrossPaste.Windows;
+
+/// <summary>
+/// Native WinUI 3 color picker dialog for editing a <see cref="PasteKind.Color"/> clipboard card,
+/// matching Kotlin <c>DesktopUISupport.openColorPicker</c> and macOS <c>ColorPickerSheetView</c>.
+/// </summary>
+internal static class ColorPickerDialog
+{
+    public static async Task<int?> ShowAsync(
+        XamlRoot xamlRoot,
+        int initialArgb,
+        ThemePalette palette,
+        LocaleStore localeStore,
+        ElementTheme requestedTheme = ElementTheme.Default)
+    {
+        var selectedArgb = initialArgb;
+        var isSyncing = false;
+        var isHexInvalid = false;
+
+        var initial = ColorFormatting.FromArgbInt32(initialArgb);
+        var initialUiColor = Color.FromArgb(initial.A, initial.R, initial.G, initial.B);
+
+        // Live checkerboard + color swatch preview
+        var checkerboardCanvas = new Canvas { IsHitTestVisible = false };
+        var swatchFill = new Border
+        {
+            Background = new SolidColorBrush(initialUiColor),
+        };
+        var hexOverlayLabel = new TextBlock
+        {
+            Text = ColorFormatting.ToKotlinRgbaHexString(initialArgb),
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = ThemeBrushHelper.BrushFromArgb(
+                CardColorAccessibility.ResolveColorCardTextArgb(
+                    initialArgb,
+                    palette.Ui.PasteBackground)),
+        };
+
+        var previewGrid = new Grid { Height = 76 };
+        previewGrid.Children.Add(checkerboardCanvas);
+        previewGrid.Children.Add(swatchFill);
+        previewGrid.Children.Add(hexOverlayLabel);
+        previewGrid.SizeChanged += (_, e) => RenderCheckerboard(checkerboardCanvas, e.NewSize.Width, e.NewSize.Height);
+
+        var previewBorder = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant),
+            Child = previewGrid,
+        };
+
+        var picker = new ColorPicker
+        {
+            Color = initialUiColor,
+            ColorSpectrumShape = ColorSpectrumShape.Box,
+            IsColorSpectrumVisible = true,
+            IsColorSliderVisible = true,
+            IsAlphaEnabled = true,
+            IsAlphaSliderVisible = true,
+            IsColorPreviewVisible = false,
+            IsColorChannelTextInputVisible = false,
+            IsAlphaTextInputVisible = false,
+            IsHexInputVisible = false,
+            IsMoreButtonVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+
+        var hexBox = new TextBox
+        {
+            Text = ColorFormatting.ToRgbaHexString(initialArgb),
+            PlaceholderText = "#RRGGBB",
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 13,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+
+        var contentStack = new StackPanel
+        {
+            Spacing = 12,
+            Width = 312,
+        };
+        contentStack.Children.Add(previewBorder);
+        contentStack.Children.Add(picker);
+        contentStack.Children.Add(hexBox);
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            RequestedTheme = requestedTheme,
+            FlowDirection = localeStore.IsRightToLeft ? FlowDirection.RightToLeft : FlowDirection.LeftToRight,
+            Title = localeStore.T("color_picker"),
+            Content = contentStack,
+            PrimaryButtonText = localeStore.T("save"),
+            CloseButtonText = localeStore.T("cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            IsPrimaryButtonEnabled = true,
+        };
+
+        void UpdatePreview(int argb)
+        {
+            var c = ColorFormatting.FromArgbInt32(argb);
+            swatchFill.Background = new SolidColorBrush(Color.FromArgb(c.A, c.R, c.G, c.B));
+            hexOverlayLabel.Text = ColorFormatting.ToKotlinRgbaHexString(argb);
+            hexOverlayLabel.Foreground = ThemeBrushHelper.BrushFromArgb(
+                CardColorAccessibility.ResolveColorCardTextArgb(
+                    argb,
+                    palette.Ui.PasteBackground));
+        }
+
+        picker.ColorChanged += (_, args) =>
+        {
+            if (isSyncing)
+            {
+                return;
+            }
+            var c = args.NewColor;
+            var nextArgb = ColorFormatting.PackArgb(c.A, c.R, c.G, c.B);
+            if (nextArgb == selectedArgb && !isHexInvalid)
+            {
+                return;
+            }
+            isSyncing = true;
+            try
+            {
+                selectedArgb = nextArgb;
+                isHexInvalid = false;
+                dialog.IsPrimaryButtonEnabled = true;
+                hexBox.Text = ColorFormatting.ToRgbaHexString(nextArgb);
+                hexBox.ClearValue(Control.BorderBrushProperty);
+                UpdatePreview(nextArgb);
+            }
+            finally
+            {
+                isSyncing = false;
+            }
+        };
+
+        hexBox.TextChanged += (_, _) =>
+        {
+            if (isSyncing)
+            {
+                return;
+            }
+            if (ColorFormatting.TryParseHexColor(hexBox.Text, out var parsedArgb))
+            {
+                isHexInvalid = false;
+                dialog.IsPrimaryButtonEnabled = true;
+                hexBox.ClearValue(Control.BorderBrushProperty);
+                if (parsedArgb != selectedArgb)
+                {
+                    isSyncing = true;
+                    try
+                    {
+                        selectedArgb = parsedArgb;
+                        var c = ColorFormatting.FromArgbInt32(parsedArgb);
+                        picker.Color = Color.FromArgb(c.A, c.R, c.G, c.B);
+                        UpdatePreview(parsedArgb);
+                    }
+                    finally
+                    {
+                        isSyncing = false;
+                    }
+                }
+            }
+            else
+            {
+                isHexInvalid = true;
+                dialog.IsPrimaryButtonEnabled = false;
+                hexBox.BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Error);
+            }
+        };
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary && !isHexInvalid && selectedArgb != initialArgb)
+        {
+            return selectedArgb;
+        }
+        return null;
+    }
+
+    private static void RenderCheckerboard(Canvas canvas, double width, double height)
+    {
+        canvas.Children.Clear();
+        if (width <= 0 || height <= 0)
+        {
+            return;
+        }
+
+        const double tile = 8.0;
+        var lightBrush = new SolidColorBrush(Color.FromArgb(230, 255, 255, 255));
+        var darkBrush = new SolidColorBrush(Color.FromArgb(72, 128, 128, 128));
+
+        var cols = (int)Math.Ceiling(width / tile);
+        var rows = (int)Math.Ceiling(height / tile);
+        for (var r = 0; r < rows; r++)
+        {
+            for (var c = 0; c < cols; c++)
+            {
+                var rect = new Rectangle
+                {
+                    Width = tile,
+                    Height = tile,
+                    Fill = ((r + c) & 1) == 0 ? lightBrush : darkBrush,
+                };
+                Canvas.SetLeft(rect, c * tile);
+                Canvas.SetTop(rect, r * tile);
+                canvas.Children.Add(rect);
+            }
+        }
+    }
+}
