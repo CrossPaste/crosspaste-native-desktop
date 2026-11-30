@@ -1,0 +1,1033 @@
+//! 1:1 GTK4 port of Kotlin `SideSearchInputView.kt`, `QuickPasteView.kt`,
+//! `SearchTrailingIcon.kt`, and `SearchTagsView.kt`.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use crosspaste_ui_core::{PasteKind, PasteTagViewModel, ThemePalette};
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+
+use crate::card_helpers::TagDragReorderState;
+use crate::color::ArgbColor;
+use crate::icons::CrossPasteIcon;
+use crate::layout_metrics::{
+    DEFAULT_TAG_COLORS, TOP_BAR_HEIGHT, TYPE_FILTER_CHOICES, next_default_tag_color,
+    paste_kind_i18n_key,
+};
+use crate::search_keys::FocusZone;
+use crate::ui::icons::icon_image;
+
+/// Callbacks dispatched from the top bar to the Search Window controller.
+#[derive(Clone)]
+pub struct TopBarCallbacks {
+    pub on_quick_paste: Rc<dyn Fn()>,
+    pub on_tutorial_click: Rc<dyn Fn()>,
+    pub on_search_changed: Rc<dyn Fn(String)>,
+    pub on_search_committed: Rc<dyn Fn(String)>,
+    pub on_select_type: Rc<dyn Fn(Option<PasteKind>)>,
+    pub on_toggle_tag: Rc<dyn Fn(i64)>,
+    pub on_create_tag: Rc<dyn Fn(String, i64)>,
+    pub on_rename_tag: Rc<dyn Fn(i64, String)>,
+    pub on_update_tag_color: Rc<dyn Fn(i64, i64)>,
+    pub on_delete_tag: Rc<dyn Fn(i64)>,
+    pub on_reorder_tags: Rc<dyn Fn(Vec<i64>)>,
+    pub on_cancel_cut: Rc<dyn Fn()>,
+    pub on_open_settings: Rc<dyn Fn()>,
+    pub on_focus_zone_changed: Rc<dyn Fn(FocusZone)>,
+    pub translate: Rc<dyn Fn(&str) -> String>,
+}
+
+/// Top bar widget and interactive state (`height = 64`).
+pub struct SearchTopBar {
+    pub root: gtk4::Box,
+    pub search_entry: gtk4::Entry,
+    search_box: gtk4::Box,
+    paste_to_box: gtk4::Box,
+    paste_to_label: gtk4::Label,
+    enter_keycap: gtk4::Button,
+    double_click_keycap: gtk4::Button,
+    tutorial_button: gtk4::Button,
+    type_filter_button: gtk4::Button,
+    type_filter_icon: gtk4::Image,
+    type_popover: gtk4::Popover,
+    type_rows_box: gtk4::Box,
+    type_row_buttons: RefCell<Vec<gtk4::Button>>,
+    tags_box: gtk4::Box,
+    tags_scrolled: gtk4::ScrolledWindow,
+    cancel_cut_button: gtk4::Button,
+    cancel_cut_label: gtk4::Label,
+    settings_button: gtk4::Button,
+    callbacks: TopBarCallbacks,
+
+    // Interactive state
+    search_debounce_source: RefCell<Option<glib::SourceId>>,
+    is_composing: Cell<bool>,
+    suppress_search_signal: Cell<bool>,
+    active_kind: Cell<Option<PasteKind>>,
+    type_menu_highlight: Cell<Option<usize>>,
+    tags: RefCell<Vec<PasteTagViewModel>>,
+    active_tag_id: Cell<Option<i64>>,
+    highlighted_tag_index: Cell<usize>,
+    editing_tag_id: Cell<Option<i64>>,
+    creating_new_tag: Cell<bool>,
+    drag_state: RefCell<TagDragReorderState>,
+    focused_zone: Cell<FocusZone>,
+    palette: Cell<ThemePalette>,
+}
+
+impl SearchTopBar {
+    pub fn new(palette: ThemePalette, callbacks: TopBarCallbacks) -> Rc<Self> {
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        root.add_css_class("cp-top-bar");
+        root.set_height_request(TOP_BAR_HEIGHT);
+        root.set_valign(gtk4::Align::Center);
+        root.set_hexpand(true);
+
+        // ============================================================
+        // 1. Left flexible region (weight 1, padding-start = 32)
+        // ============================================================
+        let left_region = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        left_region.set_hexpand(true);
+        left_region.set_halign(gtk4::Align::Fill);
+        left_region.set_valign(gtk4::Align::Center);
+        left_region.set_margin_start(32);
+
+        let paste_to_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        paste_to_box.set_valign(gtk4::Align::Center);
+        let paste_to_label = gtk4::Label::new(None);
+        paste_to_label.add_css_class("cp-tips-label");
+        paste_to_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        paste_to_label.set_max_width_chars(24);
+        paste_to_box.append(&paste_to_label);
+
+        let enter_keycap = gtk4::Button::with_label("↵");
+        enter_keycap.add_css_class("cp-quick-keycap");
+        enter_keycap.set_focusable(false);
+
+        let slash = gtk4::Label::new(Some("/"));
+        slash.add_css_class("cp-quick-slash");
+
+        let double_click_keycap = gtk4::Button::with_label(&(callbacks.translate)("double_click"));
+        double_click_keycap.add_css_class("cp-quick-keycap");
+        double_click_keycap.set_focusable(false);
+
+        paste_to_box.append(&enter_keycap);
+        paste_to_box.append(&slash);
+        paste_to_box.append(&double_click_keycap);
+        left_region.append(&paste_to_box);
+
+        let left_spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        left_spacer.set_hexpand(true);
+        left_region.append(&left_spacer);
+
+        let tutorial_button = gtk4::Button::new();
+        tutorial_button.add_css_class("cp-tutorial-btn");
+        tutorial_button.set_focusable(false);
+        tutorial_button.set_margin_end(18);
+        tutorial_button.set_visible(false);
+        let tut_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        tut_box.append(&icon_image(CrossPasteIcon::School, 14));
+        tut_box.append(&gtk4::Label::new(Some("Guide")));
+        tutorial_button.set_child(Some(&tut_box));
+        left_region.append(&tutorial_button);
+
+        // ============================================================
+        // 2. Center search field (width 600..800, vertical padding 12, radius 8)
+        // ============================================================
+        let search_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        search_box.add_css_class("cp-search-box");
+        search_box.set_size_request(600, 40);
+        search_box.set_valign(gtk4::Align::Center);
+        search_box.set_margin_top(12);
+        search_box.set_margin_bottom(12);
+
+        let search_icon = icon_image(CrossPasteIcon::Search, 18);
+        search_icon.add_css_class("cp-search-icon");
+        search_box.append(&search_icon);
+
+        let search_entry = gtk4::Entry::new();
+        search_entry.add_css_class("cp-search-entry");
+        search_entry.set_hexpand(true);
+        search_entry.set_placeholder_text(Some(&(callbacks.translate)("search_clipboard")));
+        search_box.append(&search_entry);
+
+        // Trailing Type Filter button + non-focusable Popover
+        let type_filter_icon = icon_image(CrossPasteIcon::Category, 18);
+        let type_filter_button = gtk4::Button::new();
+        type_filter_button.add_css_class("cp-icon-trigger");
+        type_filter_button.set_child(Some(&type_filter_icon));
+        type_filter_button.set_margin_start(4);
+        type_filter_button.set_margin_end(6);
+        type_filter_button.set_focusable(false);
+
+        let type_rows_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let type_popover = gtk4::Popover::new();
+        type_popover.add_css_class("cp-type-popover");
+        type_popover.set_has_arrow(false);
+        type_popover.set_autohide(true);
+        type_popover.set_position(gtk4::PositionType::Bottom);
+        type_popover.set_offset(0, 8);
+        type_popover.set_child(Some(&type_rows_box));
+        type_popover.set_parent(&type_filter_button);
+
+        search_box.append(&type_filter_button);
+
+        // ============================================================
+        // 3. Right flexible region (weight 1, padding-end = 32)
+        // ============================================================
+        let right_region = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        right_region.set_hexpand(true);
+        right_region.set_halign(gtk4::Align::Fill);
+        right_region.set_valign(gtk4::Align::Center);
+        right_region.set_margin_start(14);
+        right_region.set_margin_end(32);
+
+        let tags_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        tags_box.set_valign(gtk4::Align::Center);
+        tags_box.set_margin_start(4);
+        tags_box.set_margin_end(4);
+
+        let tags_scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .hexpand(true)
+            .vexpand(false)
+            .child(&tags_box)
+            .build();
+        tags_scrolled.set_min_content_height(36);
+        right_region.append(&tags_scrolled);
+
+        // Optional Cancel Cut pill (20px height, radius 4)
+        let cancel_cut_button = gtk4::Button::new();
+        cancel_cut_button.add_css_class("cp-cancel-cut-pill");
+        cancel_cut_button.set_focusable(false);
+        cancel_cut_button.set_margin_start(14);
+        cancel_cut_button.set_margin_end(14);
+        cancel_cut_button.set_visible(false);
+        let cut_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        cut_content.append(&icon_image(CrossPasteIcon::Undo, 14));
+        let cancel_cut_label = gtk4::Label::new(Some(&(callbacks.translate)("cancel_cut")));
+        cut_content.append(&cancel_cut_label);
+        cancel_cut_button.set_child(Some(&cut_content));
+        right_region.append(&cancel_cut_button);
+
+        // Settings button
+        let settings_button = gtk4::Button::new();
+        settings_button.add_css_class("cp-icon-trigger");
+        settings_button.set_child(Some(&icon_image(CrossPasteIcon::Settings, 20)));
+        settings_button.set_tooltip_text(Some(&(callbacks.translate)("settings")));
+        settings_button.set_margin_start(14);
+        settings_button.set_focusable(false);
+        right_region.append(&settings_button);
+
+        root.append(&left_region);
+        root.append(&search_box);
+        root.append(&right_region);
+
+        let bar = Rc::new(Self {
+            root,
+            search_entry: search_entry.clone(),
+            search_box,
+            paste_to_box,
+            paste_to_label,
+            enter_keycap: enter_keycap.clone(),
+            double_click_keycap: double_click_keycap.clone(),
+            tutorial_button: tutorial_button.clone(),
+            type_filter_button: type_filter_button.clone(),
+            type_filter_icon,
+            type_popover: type_popover.clone(),
+            type_rows_box,
+            type_row_buttons: RefCell::new(Vec::new()),
+            tags_box,
+            tags_scrolled,
+            cancel_cut_button: cancel_cut_button.clone(),
+            cancel_cut_label,
+            settings_button: settings_button.clone(),
+            callbacks,
+            search_debounce_source: RefCell::new(None),
+            is_composing: Cell::new(false),
+            suppress_search_signal: Cell::new(false),
+            active_kind: Cell::new(None),
+            type_menu_highlight: Cell::new(None),
+            tags: RefCell::new(Vec::new()),
+            active_tag_id: Cell::new(None),
+            highlighted_tag_index: Cell::new(0),
+            editing_tag_id: Cell::new(None),
+            creating_new_tag: Cell::new(false),
+            drag_state: RefCell::new(TagDragReorderState::new(Vec::new())),
+            focused_zone: Cell::new(FocusZone::SearchInput),
+            palette: Cell::new(palette),
+        });
+
+        bar.wire_signals();
+        bar.rebuild_type_menu();
+        bar.rebuild_tags();
+        bar
+    }
+
+    fn wire_signals(self: &Rc<Self>) {
+        // QuickPasteView keycaps
+        {
+            let cb = self.callbacks.on_quick_paste.clone();
+            self.enter_keycap.connect_clicked(move |_| cb());
+        }
+        {
+            let cb = self.callbacks.on_quick_paste.clone();
+            self.double_click_keycap.connect_clicked(move |_| cb());
+        }
+        {
+            let cb = self.callbacks.on_tutorial_click.clone();
+            self.tutorial_button.connect_clicked(move |_| cb());
+        }
+
+        // Search entry immediate changed + 150 ms debounced commit + IME preedit tracking.
+        {
+            let bar = self.clone();
+            self.search_entry.connect_changed(move |entry| {
+                if bar.suppress_search_signal.get() {
+                    return;
+                }
+                let text = entry.text().to_string();
+                (bar.callbacks.on_search_changed)(text.clone());
+                if let Some(id) = bar.search_debounce_source.borrow_mut().take() {
+                    id.remove();
+                }
+                let bar_timer = bar.clone();
+                let source = glib::timeout_add_local_once(Duration::from_millis(150), move || {
+                    bar_timer.search_debounce_source.borrow_mut().take();
+                    (bar_timer.callbacks.on_search_committed)(text);
+                });
+                *bar.search_debounce_source.borrow_mut() = Some(source);
+            });
+        }
+        {
+            let bar = self.clone();
+            if let Some(delegate) = self.search_entry.delegate() {
+                delegate.connect_local("preedit-changed", false, move |values| {
+                    let preedit = values
+                        .get(1)
+                        .and_then(|v| v.get::<&str>().ok())
+                        .unwrap_or("");
+                    bar.is_composing.set(!preedit.is_empty());
+                    None
+                });
+            }
+        }
+        {
+            let bar = self.clone();
+            let focus_ctrl = gtk4::EventControllerFocus::new();
+            focus_ctrl.connect_enter(move |_| {
+                bar.search_box.add_css_class("cp-focused");
+                (bar.callbacks.on_focus_zone_changed)(FocusZone::SearchInput);
+            });
+            let bar_leave = self.clone();
+            focus_ctrl.connect_leave(move |_| {
+                bar_leave.search_box.remove_css_class("cp-focused");
+            });
+            self.search_entry.add_controller(focus_ctrl);
+        }
+
+        // Type filter button & popover dismiss
+        {
+            let bar = self.clone();
+            self.type_filter_button.connect_clicked(move |_| {
+                (bar.callbacks.on_focus_zone_changed)(FocusZone::TypeFilter);
+                bar.open_type_menu();
+            });
+        }
+        {
+            let bar = self.clone();
+            self.type_popover.connect_closed(move |_| {
+                bar.type_menu_highlight.set(None);
+            });
+        }
+
+        // Cancel Cut pill & Settings button
+        {
+            let cb = self.callbacks.on_cancel_cut.clone();
+            self.cancel_cut_button.connect_clicked(move |_| cb());
+        }
+        {
+            let cb = self.callbacks.on_open_settings.clone();
+            self.settings_button.connect_clicked(move |_| cb());
+        }
+
+        // Translate vertical wheel over tags strip into horizontal scroll.
+        {
+            let scrolled = self.tags_scrolled.clone();
+            let scroll_ctrl =
+                gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+            scroll_ctrl.connect_scroll(move |_, _dx, dy| {
+                let hadj = scrolled.hadjustment();
+                let max_val = (hadj.upper() - hadj.page_size()).max(0.0);
+                let next = (hadj.value() + dy * 36.0).clamp(0.0, max_val);
+                hadj.set_value(next);
+                glib::Propagation::Stop
+            });
+            self.tags_scrolled.add_controller(scroll_ctrl);
+        }
+    }
+
+    pub fn is_search_caret_at_end(&self) -> bool {
+        if self.is_composing.get() {
+            return false;
+        }
+        let has_selection = self.search_entry.selection_bounds().is_some();
+        if has_selection {
+            return false;
+        }
+        let char_len = self.search_entry.text().chars().count() as i32;
+        self.search_entry.position() >= char_len
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.is_composing.get()
+    }
+
+    pub fn is_type_menu_open(&self) -> bool {
+        self.type_menu_highlight.get().is_some() && self.type_popover.is_visible()
+    }
+
+    pub fn is_tag_inline_editing(&self) -> bool {
+        self.editing_tag_id.get().is_some() || self.creating_new_tag.get()
+    }
+
+    pub fn set_search_text_silently(&self, text: &str) {
+        if let Some(id) = self.search_debounce_source.borrow_mut().take() {
+            id.remove();
+        }
+        self.suppress_search_signal.set(true);
+        self.search_entry.set_text(text);
+        self.search_entry.set_position(-1);
+        self.suppress_search_signal.set(false);
+    }
+
+    pub fn update_palette(&self, palette: ThemePalette) {
+        self.palette.set(palette);
+    }
+
+    pub fn set_prev_app_name(&self, app_name: Option<&str>) {
+        if let Some(name) = app_name.filter(|s| !s.trim().is_empty()) {
+            let prefix = (self.callbacks.translate)("paste_to");
+            self.paste_to_label.set_text(&format!("{prefix} {name}"));
+            self.paste_to_label.set_visible(true);
+            self.paste_to_box.set_visible(true);
+        } else {
+            // Keep QuickPaste keycaps clickable even when compositor hides previous app name.
+            self.paste_to_label.set_visible(false);
+            self.paste_to_box.set_visible(true);
+        }
+    }
+
+    pub fn set_tutorial_visible(&self, visible: bool) {
+        self.tutorial_button.set_visible(visible);
+    }
+
+    pub fn set_cancel_cut_visible(&self, visible: bool) {
+        self.cancel_cut_button.set_visible(visible);
+    }
+
+    pub fn refresh_translations(self: &Rc<Self>) {
+        self.search_entry
+            .set_placeholder_text(Some(&(self.callbacks.translate)("search_clipboard")));
+        self.double_click_keycap
+            .set_label(&(self.callbacks.translate)("double_click"));
+        self.cancel_cut_label
+            .set_text(&(self.callbacks.translate)("cancel_cut"));
+        self.settings_button
+            .set_tooltip_text(Some(&(self.callbacks.translate)("settings")));
+        self.rebuild_type_menu();
+    }
+
+    pub fn set_active_kind(self: &Rc<Self>, kind: Option<PasteKind>) {
+        self.active_kind.set(kind);
+        self.type_filter_icon
+            .set_icon_name(Some(kind_to_icon(kind).icon_name()));
+        self.rebuild_type_menu();
+    }
+
+    pub fn set_focused_zone(self: &Rc<Self>, zone: FocusZone, tag_at_end: bool) {
+        self.focused_zone.set(zone);
+        self.type_filter_button.remove_css_class("cp-kb-ring");
+        self.settings_button.remove_css_class("cp-kb-ring");
+        if zone != FocusZone::TypeFilter && self.is_type_menu_open() {
+            self.close_type_menu();
+        }
+        match zone {
+            FocusZone::SearchInput => {
+                self.search_entry.grab_focus();
+                self.search_entry.set_position(-1);
+            }
+            FocusZone::TypeFilter => {
+                self.type_filter_button.add_css_class("cp-kb-ring");
+            }
+            FocusZone::TagBar => {
+                let len = self.tags.borrow().len();
+                let target = if tag_at_end { len } else { 0 };
+                self.highlighted_tag_index.set(target);
+            }
+            FocusZone::Settings => {
+                self.settings_button.add_css_class("cp-kb-ring");
+            }
+            FocusZone::PasteList => {}
+        }
+        self.rebuild_tags();
+    }
+
+    // ---- Type filter popup keyboard controls ----
+
+    pub fn open_type_menu(self: &Rc<Self>) {
+        let current = self.active_kind.get();
+        let initial_idx = TYPE_FILTER_CHOICES
+            .iter()
+            .position(|&c| c == current)
+            .unwrap_or(0);
+        self.type_menu_highlight.set(Some(initial_idx));
+        self.sync_type_menu_highlight();
+        self.type_popover.popup();
+    }
+
+    pub fn close_type_menu(&self) {
+        self.type_menu_highlight.set(None);
+        if self.type_popover.is_visible() {
+            self.type_popover.popdown();
+        }
+    }
+
+    pub fn move_type_highlight(&self, delta: isize) {
+        let Some(current) = self.type_menu_highlight.get() else {
+            return;
+        };
+        let len = TYPE_FILTER_CHOICES.len();
+        let next = if delta < 0 {
+            (current + len - (delta.unsigned_abs() % len)) % len
+        } else {
+            (current + delta as usize) % len
+        };
+        self.type_menu_highlight.set(Some(next));
+        self.sync_type_menu_highlight();
+    }
+
+    pub fn confirm_type_highlight(self: &Rc<Self>) {
+        if let Some(idx) = self.type_menu_highlight.get()
+            && let Some(&kind) = TYPE_FILTER_CHOICES.get(idx)
+        {
+            self.close_type_menu();
+            self.set_active_kind(kind);
+            (self.callbacks.on_select_type)(kind);
+        }
+    }
+
+    fn rebuild_type_menu(self: &Rc<Self>) {
+        while let Some(child) = self.type_rows_box.first_child() {
+            self.type_rows_box.remove(&child);
+        }
+        let mut buttons = Vec::with_capacity(TYPE_FILTER_CHOICES.len());
+        let active_kind = self.active_kind.get();
+        let palette = self.palette.get();
+
+        for (idx, &choice) in TYPE_FILTER_CHOICES.iter().enumerate() {
+            let btn = gtk4::Button::new();
+            btn.add_css_class("cp-type-menu-row");
+            btn.set_focusable(false);
+            if choice == active_kind {
+                btn.add_css_class("cp-active");
+            }
+            if self.type_menu_highlight.get() == Some(idx) {
+                btn.add_css_class("cp-kb-ring");
+            }
+
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.set_halign(gtk4::Align::Start);
+            let icon = icon_image(kind_to_icon(choice), 18);
+            if let Some(kind) = choice {
+                let tint = palette.paste_type_icons.for_kind(kind).color;
+                apply_inline_css(
+                    &icon,
+                    &format!(
+                        "image {{ color: {}; }}",
+                        ArgbColor::from_u32(tint).to_css_rgba()
+                    ),
+                );
+            }
+            let label = gtk4::Label::new(Some(&(self.callbacks.translate)(paste_kind_i18n_key(
+                choice,
+            ))));
+            row.append(&icon);
+            row.append(&label);
+            btn.set_child(Some(&row));
+
+            let bar = self.clone();
+            btn.connect_clicked(move |_| {
+                bar.close_type_menu();
+                bar.set_active_kind(choice);
+                (bar.callbacks.on_select_type)(choice);
+            });
+
+            self.type_rows_box.append(&btn);
+            buttons.push(btn);
+        }
+        *self.type_row_buttons.borrow_mut() = buttons;
+    }
+
+    fn sync_type_menu_highlight(&self) {
+        let highlighted = self.type_menu_highlight.get();
+        for (idx, btn) in self.type_row_buttons.borrow().iter().enumerate() {
+            if highlighted == Some(idx) {
+                btn.add_css_class("cp-kb-ring");
+            } else {
+                btn.remove_css_class("cp-kb-ring");
+            }
+        }
+    }
+
+    // ---- Tag Bar management ----
+
+    pub fn set_tags(self: &Rc<Self>, tags: Vec<PasteTagViewModel>, active_tag_id: Option<i64>) {
+        let ids: Vec<i64> = tags.iter().map(|t| t.id).collect();
+        self.drag_state.borrow_mut().sync_from_source(ids);
+        *self.tags.borrow_mut() = tags;
+        self.active_tag_id.set(active_tag_id);
+        self.rebuild_tags();
+    }
+
+    pub fn cancel_tag_editing(self: &Rc<Self>) {
+        if self.editing_tag_id.take().is_some() || self.creating_new_tag.replace(false) {
+            self.rebuild_tags();
+        }
+    }
+
+    /// Moves tag highlight left/right; returns `Some(FocusZone)` if stepping past an edge.
+    pub fn move_tag_highlight(self: &Rc<Self>, delta: isize) -> Option<FocusZone> {
+        let total = self.tags.borrow().len() + 1; // tags + AddTagChip
+        let current = self
+            .highlighted_tag_index
+            .get()
+            .min(total.saturating_sub(1));
+        if delta < 0 {
+            if current == 0 {
+                return Some(FocusZone::TypeFilter);
+            }
+            self.highlighted_tag_index.set(current - 1);
+        } else {
+            if current + 1 >= total {
+                return Some(FocusZone::Settings);
+            }
+            self.highlighted_tag_index.set(current + 1);
+        }
+        self.rebuild_tags();
+        None
+    }
+
+    pub fn activate_highlighted_tag(self: &Rc<Self>) {
+        let idx = self.highlighted_tag_index.get();
+        let tag_id = self.tags.borrow().get(idx).map(|t| t.id);
+        if let Some(id) = tag_id {
+            (self.callbacks.on_toggle_tag)(id);
+        } else {
+            self.start_create_tag();
+        }
+    }
+
+    pub fn start_create_tag(self: &Rc<Self>) {
+        self.editing_tag_id.set(None);
+        self.creating_new_tag.set(true);
+        self.rebuild_tags();
+    }
+
+    fn rebuild_tags(self: &Rc<Self>) {
+        while let Some(child) = self.tags_box.first_child() {
+            self.tags_box.remove(&child);
+        }
+
+        let tags_snapshot = self.tags.borrow().clone();
+        let display_ids = self.drag_state.borrow().display_ids().to_vec();
+        let ordered_tags: Vec<PasteTagViewModel> = if display_ids.len() == tags_snapshot.len() {
+            display_ids
+                .iter()
+                .filter_map(|id| tags_snapshot.iter().find(|t| t.id == *id).cloned())
+                .collect()
+        } else {
+            tags_snapshot
+        };
+
+        let is_tag_bar_focused = self.focused_zone.get() == FocusZone::TagBar;
+        let highlight_idx = self.highlighted_tag_index.get().min(ordered_tags.len());
+        let active_tag_id = self.active_tag_id.get();
+        let editing_id = self.editing_tag_id.get();
+        let dragging_id = self.drag_state.borrow().dragging_id();
+
+        for (idx, tag) in ordered_tags.iter().enumerate() {
+            if editing_id == Some(tag.id) {
+                let entry = self.build_inline_tag_entry(&tag.name, Some(tag.id));
+                self.tags_box.append(&entry);
+                entry.grab_focus();
+                entry.select_region(0, -1);
+                continue;
+            }
+
+            let chip = self.build_tag_chip(
+                tag,
+                active_tag_id == Some(tag.id),
+                is_tag_bar_focused && highlight_idx == idx,
+                dragging_id == Some(tag.id),
+            );
+            self.tags_box.append(&chip);
+        }
+
+        if self.creating_new_tag.get() {
+            let default_name = (self.callbacks.translate)("unnamed");
+            let entry = self.build_inline_tag_entry(&default_name, None);
+            self.tags_box.append(&entry);
+            entry.grab_focus();
+            entry.select_region(0, -1);
+        }
+
+        // Trailing `+` circular AddTagChip (32px height)
+        let add_btn = gtk4::Button::new();
+        add_btn.add_css_class("cp-tag-add-btn");
+        add_btn.set_focusable(false);
+        add_btn.set_child(Some(&icon_image(CrossPasteIcon::Add, 16)));
+        if is_tag_bar_focused && highlight_idx == ordered_tags.len() {
+            add_btn.add_css_class("cp-kb-ring");
+        }
+        {
+            let bar = self.clone();
+            add_btn.connect_clicked(move |_| {
+                bar.start_create_tag();
+            });
+        }
+        self.tags_box.append(&add_btn);
+    }
+
+    fn build_inline_tag_entry(
+        self: &Rc<Self>,
+        initial: &str,
+        existing_tag_id: Option<i64>,
+    ) -> gtk4::Entry {
+        let entry = gtk4::Entry::new();
+        entry.add_css_class("cp-tag-inline-entry");
+        entry.set_text(initial);
+        entry.set_width_chars((initial.chars().count().clamp(6, 18)) as i32);
+
+        let committed = Rc::new(Cell::new(false));
+        let commit = {
+            let bar = self.clone();
+            let entry_ref = entry.clone();
+            let committed_ref = committed.clone();
+            Rc::new(move |cancel: bool| {
+                if committed_ref.replace(true) {
+                    return;
+                }
+                let text = entry_ref.text().trim().to_owned();
+                bar.editing_tag_id.set(None);
+                bar.creating_new_tag.set(false);
+                if !cancel && !text.is_empty() {
+                    if let Some(tag_id) = existing_tag_id {
+                        (bar.callbacks.on_rename_tag)(tag_id, text);
+                    } else {
+                        let color = next_default_tag_color(bar.tags.borrow().len());
+                        (bar.callbacks.on_create_tag)(text, color);
+                    }
+                }
+                bar.rebuild_tags();
+            })
+        };
+
+        {
+            let commit_enter = commit.clone();
+            entry.connect_activate(move |_| commit_enter(false));
+        }
+        {
+            let commit_blur = commit.clone();
+            let focus = gtk4::EventControllerFocus::new();
+            focus.connect_leave(move |_| commit_blur(false));
+            entry.add_controller(focus);
+        }
+        {
+            let commit_esc = commit;
+            let key = gtk4::EventControllerKey::new();
+            key.connect_key_pressed(move |_, k, _, _| {
+                if k == gdk::Key::Escape {
+                    commit_esc(true);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+            entry.add_controller(key);
+        }
+
+        entry
+    }
+
+    fn build_tag_chip(
+        self: &Rc<Self>,
+        tag: &PasteTagViewModel,
+        is_active: bool,
+        is_highlighted: bool,
+        is_dragging: bool,
+    ) -> gtk4::Box {
+        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        chip.add_css_class("cp-tag-chip");
+        chip.set_valign(gtk4::Align::Center);
+        if is_active {
+            chip.add_css_class("cp-active");
+        }
+        if is_highlighted {
+            chip.add_css_class("cp-kb-ring");
+        }
+        if is_dragging {
+            chip.add_css_class("cp-dragging");
+        }
+
+        // Colored dot
+        let dot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        dot.set_size_request(8, 8);
+        dot.set_valign(gtk4::Align::Center);
+        let dot_css = ArgbColor::from_argb_i64(tag.color).to_css_rgba();
+        apply_inline_css(
+            &dot,
+            &format!("box {{ border-radius: 999px; background-color: {dot_css}; }}"),
+        );
+        chip.append(&dot);
+
+        let label = gtk4::Label::new(Some(&tag.name));
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        label.set_max_width_chars(16);
+        chip.append(&label);
+
+        let tag_id = tag.id;
+        let tag_color = tag.color;
+
+        // Primary click: single-click toggles filter, double-click starts inline rename.
+        {
+            let bar = self.clone();
+            let click = gtk4::GestureClick::new();
+            click.set_button(1);
+            click.connect_released(move |_, n_press, _, _| {
+                if bar.drag_state.borrow().dragging_id().is_some() {
+                    return;
+                }
+                if n_press >= 2 {
+                    bar.editing_tag_id.set(Some(tag_id));
+                    bar.creating_new_tag.set(false);
+                    bar.rebuild_tags();
+                } else {
+                    (bar.callbacks.on_toggle_tag)(tag_id);
+                }
+            });
+            chip.add_controller(click);
+        }
+
+        // Right-click context menu: Rename, Color swatches, Delete.
+        {
+            let bar = self.clone();
+            let chip_ref = chip.clone();
+            let rclick = gtk4::GestureClick::new();
+            rclick.set_button(3);
+            rclick.connect_pressed(move |_, _, _, _| {
+                bar.show_tag_context_menu(&chip_ref, tag_id, tag_color);
+            });
+            chip.add_controller(rclick);
+        }
+
+        // 200ms press-and-hold horizontal drag reorder (Kotlin `LONG_PRESS_TIMEOUT = 200ms`).
+        {
+            let bar = self.clone();
+            let drag = gtk4::GestureDrag::new();
+            let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+            let last_offset_x = Rc::new(Cell::new(0.0f64));
+            let active_drag = Rc::new(Cell::new(false));
+
+            {
+                let bar_b = bar.clone();
+                let timer_b = timer.clone();
+                let last_b = last_offset_x.clone();
+                let active_b = active_drag.clone();
+                drag.connect_drag_begin(move |_, _, _| {
+                    last_b.set(0.0);
+                    active_b.set(false);
+                    if let Some(old) = timer_b.borrow_mut().take() {
+                        old.remove();
+                    }
+                    let bar_t = bar_b.clone();
+                    let active_t = active_b.clone();
+                    let timer_t = timer_b.clone();
+                    let last_t = last_b.clone();
+                    let src = glib::timeout_add_local_once(Duration::from_millis(200), move || {
+                        timer_t.borrow_mut().take();
+                        active_t.set(true);
+                        bar_t
+                            .drag_state
+                            .borrow_mut()
+                            .start_drag(tag_id, last_t.get());
+                    });
+                    *timer_b.borrow_mut() = Some(src);
+                });
+            }
+            {
+                let bar_u = bar.clone();
+                let last_u = last_offset_x.clone();
+                let active_u = active_drag.clone();
+                drag.connect_drag_update(move |_, offset_x, _| {
+                    let delta = offset_x - last_u.get();
+                    last_u.set(offset_x);
+                    if !active_u.get() {
+                        return;
+                    }
+                    let slots = bar_u.measure_tag_slots();
+                    if bar_u
+                        .drag_state
+                        .borrow_mut()
+                        .handle_drag_move(delta, &slots)
+                    {
+                        bar_u.rebuild_tags();
+                    }
+                });
+            }
+            {
+                let bar_e = bar.clone();
+                let timer_e = timer.clone();
+                let active_e = active_drag.clone();
+                drag.connect_drag_end(move |_, _, _| {
+                    if let Some(old) = timer_e.borrow_mut().take() {
+                        old.remove();
+                    }
+                    if active_e.replace(false) {
+                        let persisted: Vec<i64> =
+                            bar_e.tags.borrow().iter().map(|t| t.id).collect();
+                        let changed = bar_e.drag_state.borrow_mut().finalize_drag(&persisted);
+                        if let Some(new_order) = changed {
+                            (bar_e.callbacks.on_reorder_tags)(new_order);
+                        }
+                        bar_e.rebuild_tags();
+                    }
+                });
+            }
+            chip.add_controller(drag);
+        }
+
+        chip
+    }
+
+    fn measure_tag_slots(&self) -> Vec<(i64, f64, f64)> {
+        let ids = self.drag_state.borrow().display_ids().to_vec();
+        let mut slots = Vec::with_capacity(ids.len());
+        let mut child = self.tags_box.first_child();
+        for id in ids {
+            let Some(widget) = child else {
+                break;
+            };
+            if let Some(bounds) = widget.compute_bounds(&self.tags_box) {
+                slots.push((id, f64::from(bounds.x()), f64::from(bounds.width())));
+            }
+            child = widget.next_sibling();
+        }
+        slots
+    }
+
+    fn show_tag_context_menu(self: &Rc<Self>, anchor: &gtk4::Box, tag_id: i64, current_color: i64) {
+        let popover = gtk4::Popover::new();
+        popover.add_css_class("cp-context-popover");
+        popover.set_has_arrow(false);
+        popover.set_autohide(true);
+        popover.set_parent(anchor);
+
+        let menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        menu_box.set_margin_top(2);
+        menu_box.set_margin_bottom(2);
+
+        // Color swatches row
+        let swatches = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        swatches.set_margin_start(8);
+        swatches.set_margin_end(8);
+        swatches.set_margin_top(4);
+        swatches.set_margin_bottom(4);
+        for color_val in DEFAULT_TAG_COLORS {
+            let swatch = gtk4::Button::new();
+            swatch.set_size_request(20, 20);
+            let css_col = ArgbColor::from_argb_i64(color_val).to_css_rgba();
+            let border = if color_val == current_color {
+                "2px solid @accent_bg_color"
+            } else {
+                "1px solid rgba(128,128,128,0.3)"
+            };
+            apply_inline_css(
+                &swatch,
+                &format!(
+                    "button {{ min-width: 18px; min-height: 18px; padding: 0; border-radius: 999px; \
+                     background-color: {css_col}; border: {border}; }}"
+                ),
+            );
+            let bar = self.clone();
+            let pop = popover.clone();
+            swatch.connect_clicked(move |_| {
+                pop.popdown();
+                (bar.callbacks.on_update_tag_color)(tag_id, color_val);
+            });
+            swatches.append(&swatch);
+        }
+        menu_box.append(&swatches);
+
+        // Rename button
+        let rename_btn = gtk4::Button::with_label(&(self.callbacks.translate)("rename"));
+        rename_btn.add_css_class("cp-context-item");
+        {
+            let bar = self.clone();
+            let pop = popover.clone();
+            rename_btn.connect_clicked(move |_| {
+                pop.popdown();
+                bar.editing_tag_id.set(Some(tag_id));
+                bar.creating_new_tag.set(false);
+                bar.rebuild_tags();
+            });
+        }
+        menu_box.append(&rename_btn);
+
+        // Delete button
+        let delete_btn = gtk4::Button::with_label(&(self.callbacks.translate)("delete"));
+        delete_btn.add_css_class("cp-context-item");
+        delete_btn.add_css_class("cp-destructive");
+        {
+            let bar = self.clone();
+            let pop = popover.clone();
+            delete_btn.connect_clicked(move |_| {
+                pop.popdown();
+                (bar.callbacks.on_delete_tag)(tag_id);
+            });
+        }
+        menu_box.append(&delete_btn);
+
+        popover.set_child(Some(&menu_box));
+        popover.connect_closed(|p| {
+            p.unparent();
+        });
+        popover.popup();
+    }
+}
+
+pub fn kind_to_icon(kind: Option<PasteKind>) -> CrossPasteIcon {
+    match kind {
+        None => CrossPasteIcon::Category,
+        Some(PasteKind::Text | PasteKind::Unknown) => CrossPasteIcon::Title,
+        Some(PasteKind::Html) => CrossPasteIcon::Code,
+        Some(PasteKind::Rtf) => CrossPasteIcon::Article,
+        Some(PasteKind::Url) => CrossPasteIcon::Link,
+        Some(PasteKind::Image) => CrossPasteIcon::Image,
+        Some(PasteKind::File) => CrossPasteIcon::Folder,
+        Some(PasteKind::Color) => CrossPasteIcon::Palette,
+    }
+}
+
+pub fn apply_inline_css<W: IsA<gtk4::Widget>>(widget: &W, css: &str) {
+    let provider = gtk4::CssProvider::new();
+    provider.load_from_data(css);
+    #[allow(deprecated)]
+    widget
+        .style_context()
+        .add_provider(&provider, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
+}

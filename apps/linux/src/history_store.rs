@@ -180,6 +180,7 @@ pub struct HistoryStore {
     /// fires) so paste and Load more are blocked as soon as the user types.
     pending_search_text: String,
     kind_filter: Option<PasteKind>,
+    tag_filter: Option<i64>,
     page_size: u32,
     window_limit: u32,
     /// Strictly monotonic generation incremented on attach, search/filter changes, AND live window
@@ -203,7 +204,8 @@ pub struct HistoryStore {
     tail_target_pages: usize,
     /// Combined deduplicated view of `head_items` followed by `tail_items`.
     items: Vec<PasteCardViewModel>,
-    selected_id: Option<i64>,
+    /// Ordered selection (supports Shift+click multi-selection; first/primary item is anchor).
+    selected_ids: Vec<i64>,
     is_loading: bool,
     is_expanding_window: bool,
     next_tail_request_id: u64,
@@ -242,6 +244,7 @@ impl HistoryStore {
             search_text: String::new(),
             pending_search_text: String::new(),
             kind_filter: None,
+            tag_filter: None,
             page_size,
             window_limit: page_size,
             generation: 0,
@@ -256,7 +259,7 @@ impl HistoryStore {
             tail_has_more: false,
             tail_target_pages: 0,
             items: Vec::new(),
-            selected_id: None,
+            selected_ids: Vec::new(),
             is_loading: false,
             is_expanding_window: false,
             next_tail_request_id: 0,
@@ -284,6 +287,10 @@ impl HistoryStore {
         self.kind_filter
     }
 
+    pub fn tag_filter(&self) -> Option<i64> {
+        self.tag_filter
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -296,8 +303,18 @@ impl HistoryStore {
         &self.items
     }
 
+    /// Primary (first) selected paste ID.
     pub fn selected_id(&self) -> Option<i64> {
-        self.selected_id
+        self.selected_ids.first().copied()
+    }
+
+    /// All selected paste IDs in click order (for Shift+click multi-selection).
+    pub fn selected_ids(&self) -> &[i64] {
+        &self.selected_ids
+    }
+
+    pub fn is_selected(&self, paste_id: i64) -> bool {
+        self.selected_ids.contains(&paste_id)
     }
 
     /// Returns `true` when the displayed rows match the active search text and kind filter
@@ -320,18 +337,23 @@ impl HistoryStore {
     /// and active query AND the selected row is currently present in `items`, preventing
     /// accidental paste of stale rows or rows temporarily omitted during a boundary rebase.
     pub fn selected_paste_id_for_action(&self) -> Option<i64> {
+        self.selected_paste_ids_for_action().into_iter().next()
+    }
+
+    /// Returns all currently valid selected paste IDs in ordered multi-selection order.
+    pub fn selected_paste_ids_for_action(&self) -> Vec<i64> {
         if !self.is_display_current() {
-            return None;
+            return Vec::new();
         }
-        let selected_id = self.selected_id?;
-        self.items
+        self.selected_ids
             .iter()
-            .any(|item| item.id == selected_id)
-            .then_some(selected_id)
+            .copied()
+            .filter(|id| self.items.iter().any(|item| item.id == *id))
+            .collect()
     }
 
     pub fn selected_item(&self) -> Option<&PasteCardViewModel> {
-        let selected_id = self.selected_id?;
+        let selected_id = self.selected_id()?;
         self.items.iter().find(|item| item.id == selected_id)
     }
 
@@ -471,6 +493,44 @@ impl HistoryStore {
         }
         self.kind_filter = kind;
         self.submit_updated_query();
+    }
+
+    /// Updates the optional tag filter and submits a new generation-tagged query if attached.
+    pub fn set_tag_filter(&mut self, tag_id: Option<i64>) {
+        if self.tag_filter == tag_id {
+            return;
+        }
+        self.tag_filter = tag_id;
+        self.submit_updated_query();
+    }
+
+    /// Toggles `tag_id` as the active tag filter (clicking the active tag clears the filter).
+    pub fn toggle_tag_filter(&mut self, tag_id: i64) {
+        let next = if self.tag_filter == Some(tag_id) {
+            None
+        } else {
+            Some(tag_id)
+        };
+        self.set_tag_filter(next);
+    }
+
+    /// Resets search query text and selection to index 0 when the Search Window opens
+    /// (matching Kotlin `SideSearchInputView` + `SidePasteboardContentView`).
+    pub fn reset_for_window_open(&mut self) {
+        self.pending_search_text.clear();
+        if !self.search_text.is_empty() {
+            self.search_text.clear();
+            self.submit_updated_query();
+        }
+        self.select_first();
+    }
+
+    /// Selects the first card if available.
+    pub fn select_first(&mut self) {
+        self.selected_ids.clear();
+        if let Some(first) = self.items.first() {
+            self.selected_ids.push(first.id);
+        }
     }
 
     fn reset_pagination_state(&mut self) {
@@ -687,24 +747,52 @@ impl HistoryStore {
         true
     }
 
-    /// Selects a specific paste by stable ID if present in the current window.
+    /// Selects a single specific paste by stable ID if present in the current window.
     pub fn select_id(&mut self, paste_id: i64) -> bool {
-        if self.items.iter().any(|item| item.id == paste_id) && self.selected_id != Some(paste_id) {
-            self.selected_id = Some(paste_id);
+        if self.items.iter().any(|item| item.id == paste_id)
+            && self.selected_ids.as_slice() != [paste_id]
+        {
+            self.selected_ids.clear();
+            self.selected_ids.push(paste_id);
             true
         } else {
             false
         }
     }
 
-    /// Moves selection up (`delta < 0`) or down (`delta > 0`) within the current list bounds.
+    /// Handles card press with optional Shift modifier for ordered multi-selection,
+    /// keeping at least one card selected (matching Kotlin `PasteSelectionViewModel.clickSelectedIndex`).
+    pub fn click_select_id(&mut self, paste_id: i64, shift_pressed: bool) -> bool {
+        if !self.items.iter().any(|item| item.id == paste_id) {
+            return false;
+        }
+        if !shift_pressed {
+            return self.select_id(paste_id);
+        }
+        if let Some(pos) = self.selected_ids.iter().position(|&id| id == paste_id) {
+            if self.selected_ids.len() > 1 {
+                self.selected_ids.remove(pos);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.selected_ids.push(paste_id);
+            true
+        }
+    }
+
+    /// Moves selection backward (`delta < 0`) or forward (`delta > 0`) within the current list bounds,
+    /// collapsing any multi-selection to the newly highlighted card.
     pub fn move_selection(&mut self, delta: isize) -> bool {
         if self.items.is_empty() {
-            self.selected_id = None;
+            self.selected_ids.clear();
             return false;
         }
         let current_idx = self
-            .selected_id
+            .selected_ids
+            .last()
+            .copied()
             .and_then(|id| self.items.iter().position(|item| item.id == id))
             .unwrap_or(0);
         let max_idx = self.items.len() - 1;
@@ -714,8 +802,9 @@ impl HistoryStore {
             current_idx.saturating_add(delta as usize).min(max_idx)
         };
         let next_id = self.items[next_idx].id;
-        if self.selected_id != Some(next_id) {
-            self.selected_id = Some(next_id);
+        if self.selected_ids.as_slice() != [next_id] {
+            self.selected_ids.clear();
+            self.selected_ids.push(next_id);
             true
         } else {
             false
@@ -743,7 +832,7 @@ impl HistoryStore {
             search_text: self.search_text.clone(),
             kind_filter: self.kind_filter.into_iter().collect(),
             local_only: None,
-            tag_id: None,
+            tag_id: self.tag_filter,
             limit,
             after,
         }
@@ -766,12 +855,13 @@ impl HistoryStore {
     }
 
     fn reconcile_selection(&mut self) {
-        if let Some(selected_id) = self.selected_id
-            && self.items.iter().any(|item| item.id == selected_id)
+        self.selected_ids
+            .retain(|id| self.items.iter().any(|item| item.id == *id));
+        if self.selected_ids.is_empty()
+            && let Some(first) = self.items.first()
         {
-            return;
+            self.selected_ids.push(first.id);
         }
-        self.selected_id = self.items.first().map(|item| item.id);
     }
 }
 
@@ -1682,5 +1772,60 @@ mod tests {
         assert!(host.cancelled.load(Ordering::SeqCst));
         assert!(!store.drain_mailbox());
         assert!(store.items().is_empty());
+    }
+
+    #[test]
+    fn shift_click_preserves_ordered_multi_selection_and_keeps_at_least_one() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+
+        host.emit(HistorySnapshot {
+            revision: 1,
+            query_generation: 1,
+            items: vec![
+                sample_card(10, "first"),
+                sample_card(20, "second"),
+                sample_card(30, "third"),
+            ],
+            next_cursor: None,
+            has_more: false,
+        });
+        assert!(store.drain_mailbox());
+        assert_eq!(store.selected_ids(), &[10]);
+
+        // Shift+click appends in click order.
+        assert!(store.click_select_id(30, true));
+        assert!(store.click_select_id(20, true));
+        assert_eq!(store.selected_ids(), &[10, 30, 20]);
+        assert_eq!(store.selected_paste_ids_for_action(), vec![10, 30, 20]);
+
+        // Shift+click on already selected removes it while >1 remain.
+        assert!(store.click_select_id(30, true));
+        assert_eq!(store.selected_ids(), &[10, 20]);
+
+        // Normal click collapses to a single selection.
+        assert!(store.click_select_id(20, false));
+        assert_eq!(store.selected_ids(), &[20]);
+
+        // Shift+click on the sole selected item keeps it selected.
+        assert!(!store.click_select_id(20, true));
+        assert_eq!(store.selected_ids(), &[20]);
+    }
+
+    #[test]
+    fn tag_filter_toggles_and_propagates_to_query() {
+        let host = MockHost::new();
+        let mut store = HistoryStore::new(50);
+        store.attach(&host, || {}).unwrap();
+        assert_eq!(host.last_query().tag_id, None);
+
+        store.toggle_tag_filter(42);
+        assert_eq!(store.tag_filter(), Some(42));
+        assert_eq!(host.last_query().tag_id, Some(42));
+
+        store.toggle_tag_filter(42);
+        assert_eq!(store.tag_filter(), None);
+        assert_eq!(host.last_query().tag_id, None);
     }
 }

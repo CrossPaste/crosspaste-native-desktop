@@ -38,9 +38,13 @@ cargo run -p crosspaste-linux -- --minimize
 
 ## Controls
 
-- `↑` / `↓`: move selection in the history list
-- `↵` (`Enter`): paste/copy selected item (`⇧↵` for primary representation only)
-- `Esc`: close the window and cancel active history subscriptions
+- `Tab` / `Shift+Tab`: cycle the 5 Search Window focus zones (`Search Input` → `Type Filter` → `Tag Bar` → `Settings` → `Paste List`)
+- `←` / `→` (or `Ctrl+P` / `Ctrl+N`): move selection across the horizontal card strip
+- `↑` / `↓`: move focus between the search input and card strip (or move type filter highlight when open)
+- `↵` (`Enter`) / double-click / `QuickPasteView` keycaps: paste/copy selected item(s) (`Shift`+click toggles ordered multi-selection pasted at `1000 ms` intervals)
+- Hold `Ctrl` / `Ctrl+1..9`: display `#1..#9` badges and quick-paste top-9 cards
+- `Ctrl+Y`: open the full detail preview dialog for the selected item
+- `Esc`: dismiss open popups/inline editors/detail dialog, or hide the Search Window and cancel active history subscriptions
 - `Ctrl+Q`: quit CrossPaste cleanly (cancels subscriptions, shuts down `AppHost`, releases `app.lock`)
 
 ## System Tray & Desktop Launcher Entry
