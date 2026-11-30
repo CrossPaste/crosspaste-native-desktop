@@ -99,6 +99,103 @@ pub struct WindowBounds {
     pub height: i32,
 }
 
+impl WindowBounds {
+    /// Converts logical pixel bounds to X11 device (physical) pixels using `scale_factor`.
+    pub fn scaled(self, scale_factor: i32) -> Self {
+        let s = scale_factor.max(1);
+        Self {
+            x: self.x.saturating_mul(s),
+            y: self.y.saturating_mul(s),
+            width: self.width.saturating_mul(s),
+            height: self.height.saturating_mul(s),
+        }
+    }
+}
+
+/// Logical monitor geometry reported by GDK (`gdk::Monitor::geometry()`) paired with its
+/// integer scale factor (`gdk::Monitor::scale_factor()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale_factor: i32,
+}
+
+impl MonitorGeometry {
+    /// Default fallback geometry when GDK reports no monitors.
+    pub const FALLBACK: Self = Self {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 1080,
+        scale_factor: 1,
+    };
+
+    /// Returns this monitor's rectangle `(x, y, width, height)` in device (physical) pixels.
+    pub fn device_rect(self) -> (i32, i32, i32, i32) {
+        let s = self.scale_factor.max(1);
+        (
+            self.x.saturating_mul(s),
+            self.y.saturating_mul(s),
+            self.width.saturating_mul(s),
+            self.height.saturating_mul(s),
+        )
+    }
+
+    /// Returns whether an X11 pointer `(px, py)` in device pixels lies inside this monitor.
+    pub fn contains_device_point(self, px: i32, py: i32) -> bool {
+        let (dx, dy, dw, dh) = self.device_rect();
+        px >= dx && px < dx.saturating_add(dw) && py >= dy && py < dy.saturating_add(dh)
+    }
+
+    /// Computes bottom-docked X11 window bounds in device (physical) pixels, honoring a
+    /// realized/minimum logical height `min_logical_height` so GTK minimum size constraints
+    /// never push the window past the monitor's bottom edge.
+    pub fn bottom_docked_x11_bounds(
+        self,
+        metrics: SearchWindowMetrics,
+        min_logical_height: i32,
+    ) -> WindowBounds {
+        let logical = metrics.bottom_docked_bounds(self.x, self.y, self.width, self.height);
+        let effective_h = logical
+            .height
+            .max(min_logical_height)
+            .min(self.height.max(logical.height));
+        let adjusted = WindowBounds {
+            x: logical.x,
+            y: self.y + self.height - effective_h,
+            width: logical.width,
+            height: effective_h,
+        };
+        adjusted.scaled(self.scale_factor)
+    }
+}
+
+/// Selects the active monitor containing `pointer_device_px` (in X11 device pixels), falling back
+/// to the first valid monitor or [`MonitorGeometry::FALLBACK`].
+pub fn select_active_monitor(
+    monitors: &[MonitorGeometry],
+    pointer_device_px: Option<(i32, i32)>,
+) -> MonitorGeometry {
+    let mut fallback: Option<MonitorGeometry> = None;
+    for &mon in monitors {
+        if mon.width <= 0 || mon.height <= 0 {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(mon);
+        }
+        if let Some((px, py)) = pointer_device_px
+            && mon.contains_device_point(px, py)
+        {
+            return mon;
+        }
+    }
+    fallback.unwrap_or(MonitorGeometry::FALLBACK)
+}
+
 /// Picks the next default tag color given the existing tag count/order.
 pub fn next_default_tag_color(existing_count: usize) -> i64 {
     DEFAULT_TAG_COLORS[existing_count % DEFAULT_TAG_COLORS.len()]
@@ -185,5 +282,59 @@ mod tests {
         assert_eq!(TYPE_FILTER_CHOICES[5], Some(PasteKind::Image));
         assert_eq!(TYPE_FILTER_CHOICES[6], Some(PasteKind::File));
         assert_eq!(TYPE_FILTER_CHOICES[7], Some(PasteKind::Color));
+    }
+
+    #[test]
+    fn x11_hidpi_monitor_selection_and_bottom_dock_use_device_pixels() {
+        let left = MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 2,
+        };
+        let right = MonitorGeometry {
+            x: 1280,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 2,
+        };
+
+        // Pointer at X11 device pixel (2000, 1200) is inside the 2560x1600 left monitor,
+        // NOT the right monitor (which starts at logical 1280 == device 2560).
+        let picked_left = select_active_monitor(&[left, right], Some((2000, 1200)));
+        assert_eq!(picked_left, left);
+
+        // Pointer at X11 device pixel (3000, 500) selects the right monitor.
+        let picked_right = select_active_monitor(&[left, right], Some((3000, 500)));
+        assert_eq!(picked_right, right);
+
+        // Default 332 logical height on 2560x1600 @ 2x docks flush to device y=1600.
+        let m = SearchWindowMetrics::default();
+        let exact = left.bottom_docked_x11_bounds(m, 0);
+        assert_eq!(
+            exact,
+            WindowBounds {
+                x: 0,
+                y: 936,
+                width: 2560,
+                height: 664,
+            }
+        );
+        assert_eq!(exact.y + exact.height, 1600);
+
+        // When GTK minimum logical height is 340 (680 device px), bottom still stays flush at 1600.
+        let min_clamped = left.bottom_docked_x11_bounds(m, 340);
+        assert_eq!(
+            min_clamped,
+            WindowBounds {
+                x: 0,
+                y: 920,
+                width: 2560,
+                height: 680,
+            }
+        );
+        assert_eq!(min_clamped.y + min_clamped.height, 1600);
     }
 }

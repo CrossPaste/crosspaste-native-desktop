@@ -25,7 +25,7 @@ use crosspaste_ui_core::{
     LayoutDirection, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle,
     NotificationListener, NotificationMessageType, NotificationSubscriptionHandle,
     PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
-    RichTextDocument, RichTextParagraph, RichTextRun, SettingsListener, SettingsSnapshot,
+    RichTextDocument, RichTextStyle, SettingsListener, SettingsSnapshot,
     SettingsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
     SyncProgressSubscriptionHandle, SyncStatus, TextArg, ThemeMode, ThemePalette, UiError,
     UiNotification, resolve_theme_palette, translate_for_locale,
@@ -33,14 +33,16 @@ use crosspaste_ui_core::{
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
+use gtk4::pango;
 use gtk4::prelude::*;
 use tracing::{info, warn};
 
+use crate::card_helpers::{merge_rich_text_styles, rich_text_from_styled_segments};
 use crate::history_store::{
     HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
 };
 use crate::launch::LaunchOptions;
-use crate::layout_metrics::SearchWindowMetrics;
+use crate::layout_metrics::{MonitorGeometry, SearchWindowMetrics, select_active_monitor};
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
 use crate::paste_action::{PasteActionController, PasteDispatchResult};
 use crate::search_keys::{
@@ -81,7 +83,10 @@ enum UiEvent {
     CutCancelled {
         result: Result<(), UiError>,
     },
-    EditSaved(Result<PasteEditOutcome, UiError>),
+    EditSaved {
+        dialog_id: u64,
+        result: Result<PasteEditOutcome, UiError>,
+    },
     SimpleError(String),
     OpenExternal(String),
     Tray(tray::TrayAction),
@@ -252,7 +257,8 @@ struct ShellController {
     top_bar: Rc<SearchTopBar>,
     card_strip: Rc<HorizontalCardStrip>,
     toast_stack: gtk4::Box,
-    detail_dialog: RefCell<Option<gtk4::Window>>,
+    detail_dialog: RefCell<Option<(u64, gtk4::Window)>>,
+    next_detail_dialog_id: Cell<u64>,
     capabilities: SessionCapabilities,
     lifecycle: Arc<AppLifecycleController<AppHost>>,
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
@@ -310,8 +316,8 @@ impl ShellController {
             );
         }
 
-        let (mon_x, mon_y, mon_w, mon_h) = active_monitor_geometry(capabilities.display_server);
-        let bounds = metrics.bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
+        let mon = active_monitor_geometry(capabilities.display_server);
+        let bounds = metrics.bottom_docked_bounds(mon.x, mon.y, mon.width, mon.height);
 
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
@@ -540,6 +546,7 @@ impl ShellController {
             card_strip,
             toast_stack,
             detail_dialog: RefCell::new(None),
+            next_detail_dialog_id: Cell::new(0),
             capabilities,
             lifecycle,
             hold_guard,
@@ -674,12 +681,11 @@ impl ShellController {
     }
 
     fn apply_window_size(&self) {
-        let (mon_x, mon_y, mon_w, mon_h) =
-            active_monitor_geometry(self.capabilities.display_server);
+        let mon = active_monitor_geometry(self.capabilities.display_server);
         let bounds = self
             .metrics
             .get()
-            .bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
+            .bottom_docked_bounds(mon.x, mon.y, mon.width, mon.height);
         self.window.set_default_size(bounds.width, bounds.height);
         self.window
             .set_size_request(bounds.width.min(840), bounds.height);
@@ -690,20 +696,71 @@ impl ShellController {
         if self.capabilities.display_server != DisplayServer::X11 {
             return;
         }
-        let (mon_x, mon_y, mon_w, mon_h) = active_monitor_geometry(DisplayServer::X11);
-        let bounds = self
-            .metrics
-            .get()
-            .bottom_docked_bounds(mon_x, mon_y, mon_w, mon_h);
+        let mon = active_monitor_geometry(DisplayServer::X11);
+        let metrics = self.metrics.get();
         let pid = std::process::id();
+        let dock_once = move |win_weak: &glib::WeakRef<gtk4::ApplicationWindow>| {
+            let effective_min_h = win_weak
+                .upgrade()
+                .map(|w| {
+                    let (min_h, nat_h, _, _) = w.measure(gtk4::Orientation::Vertical, -1);
+                    let actual_h = w.height();
+                    if actual_h > 0 && actual_h <= min_h.max(nat_h) {
+                        min_h.max(actual_h)
+                    } else {
+                        min_h
+                    }
+                })
+                .unwrap_or(0);
+            let bounds = mon.bottom_docked_x11_bounds(metrics, effective_min_h);
+            x11_window::dock_x11_window("CrossPaste Search", pid, bounds);
+        };
+        let win_idle = self.window.downgrade();
+        let win_delay = self.window.downgrade();
         // Run once on idle after GTK submits map/resize, then once more after 30 ms to survive
         // reparenting window managers (e.g. Openbox/KWin) that reposition newly mapped windows.
         glib::idle_add_local_once(move || {
-            x11_window::dock_x11_window("CrossPaste Search", pid, bounds);
+            dock_once(&win_idle);
         });
         glib::timeout_add_local_once(Duration::from_millis(30), move || {
-            x11_window::dock_x11_window("CrossPaste Search", pid, bounds);
+            dock_once(&win_delay);
         });
+    }
+
+    fn next_dialog_id(&self) -> u64 {
+        let id = self.next_detail_dialog_id.get().wrapping_add(1).max(1);
+        self.next_detail_dialog_id.set(id);
+        id
+    }
+
+    /// Closes the tracked detail/edit dialog safely: releases the `RefCell` borrow BEFORE
+    /// calling `Window::close()`, since GTK synchronously emits `close-request`.
+    fn close_detail_dialog(&self) -> bool {
+        let prev = self.detail_dialog.borrow_mut().take();
+        if let Some((_, dlg)) = prev {
+            dlg.close();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Closes the tracked detail/edit dialog only if it matches `dialog_id`.
+    fn close_detail_dialog_if_id(&self, dialog_id: u64) {
+        let to_close = {
+            let mut slot = self.detail_dialog.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+            {
+                slot.take().map(|(_, dlg)| dlg)
+            } else {
+                None
+            }
+        };
+        if let Some(dlg) = to_close {
+            dlg.close();
+        }
     }
 
     fn reopen_window(self: &Rc<Self>) {
@@ -737,9 +794,7 @@ impl ShellController {
         self.window_visible.set(false);
         self.set_ctrl_held(false);
         self.top_bar.close_type_menu();
-        if let Some(dlg) = self.detail_dialog.borrow_mut().take() {
-            dlg.close();
-        }
+        self.close_detail_dialog();
         self.detach_history();
         if self.hold_guard.borrow().is_some() {
             self.window.set_visible(false);
@@ -895,11 +950,9 @@ impl ShellController {
                         );
                     }
                 }
-                UiEvent::EditSaved(result) => match result {
+                UiEvent::EditSaved { dialog_id, result } => match result {
                     Ok(PasteEditOutcome::Updated) => {
-                        if let Some(dlg) = self.detail_dialog.borrow_mut().take() {
-                            dlg.close();
-                        }
+                        self.close_detail_dialog_if_id(dialog_id);
                     }
                     Ok(PasteEditOutcome::Conflict) => {
                         self.show_toast(
@@ -1410,8 +1463,7 @@ impl ShellController {
                     self.top_bar.cancel_tag_editing();
                     return glib::Propagation::Stop;
                 }
-                if let Some(dlg) = self.detail_dialog.borrow_mut().take() {
-                    dlg.close();
+                if self.close_detail_dialog() {
                     return glib::Propagation::Stop;
                 }
                 self.close_or_hide_window();
@@ -1893,9 +1945,8 @@ impl ShellController {
             }
         };
 
-        if let Some(prev) = self.detail_dialog.borrow_mut().take() {
-            prev.close();
-        }
+        self.close_detail_dialog();
+        let dialog_id = self.next_dialog_id();
 
         let dlg = gtk4::Window::builder()
             .transient_for(&self.window)
@@ -1911,22 +1962,34 @@ impl ShellController {
         body.set_margin_start(16);
         body.set_margin_end(16);
 
-        let initial_text = match session.kind {
-            PasteKind::Text => session.text.clone().unwrap_or_default(),
-            PasteKind::Html => session
-                .rich_document
-                .as_ref()
-                .map(RichTextDocument::plain_text)
-                .unwrap_or_default(),
-            _ => String::new(),
-        };
-
         let text_view = gtk4::TextView::new();
         text_view.set_editable(true);
         text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
-        text_view
-            .buffer()
-            .set_text(&sanitize_for_gtk_label(&initial_text));
+
+        let initial_text = match session.kind {
+            PasteKind::Text => {
+                sanitize_for_gtk_label(session.text.as_deref().unwrap_or("")).into_owned()
+            }
+            _ => String::new(),
+        };
+        let initial_doc = match session.kind {
+            PasteKind::Html => session
+                .rich_document
+                .as_ref()
+                .map(RichTextDocument::normalized)
+                .unwrap_or_default(),
+            _ => RichTextDocument::default(),
+        };
+        let tag_styles: Rc<HashMap<String, RichTextStyle>> = match session.kind {
+            PasteKind::Html => {
+                Rc::new(populate_rich_text_buffer(&text_view.buffer(), &initial_doc))
+            }
+            _ => {
+                text_view.buffer().set_text(&initial_text);
+                Rc::new(HashMap::new())
+            }
+        };
+        text_view.buffer().set_modified(false);
 
         let scrolled = gtk4::ScrolledWindow::builder()
             .hexpand(true)
@@ -1955,33 +2018,58 @@ impl ShellController {
             let events = self.events.clone();
             let host = host.clone();
             let buf = text_view.buffer();
+            let dlg_weak_save = dlg.downgrade();
+            let tag_styles = tag_styles.clone();
             Rc::new(move || {
-                let text = buf
-                    .text(&buf.start_iter(), &buf.end_iter(), false)
-                    .to_string();
-                let events = events.clone();
-                let host = host.clone();
-                let hash = orig_hash.clone();
-                std::thread::spawn(move || {
-                    let outcome = match kind {
-                        PasteKind::Html => {
-                            let paragraphs = text
-                                .split('\n')
-                                .map(|line| {
-                                    if line.is_empty() {
-                                        RichTextParagraph::default()
-                                    } else {
-                                        RichTextParagraph::new(vec![RichTextRun::plain(line)])
-                                    }
-                                })
-                                .collect();
-                            let doc = RichTextDocument { paragraphs }.normalized();
-                            host.update_paste_rich_text_content(paste_id, doc, hash)
+                // Close immediately without touching storage if the user made no changes.
+                if !buf.is_modified() {
+                    if let Some(d) = dlg_weak_save.upgrade() {
+                        d.close();
+                    }
+                    return;
+                }
+                match kind {
+                    PasteKind::Html => {
+                        let doc = extract_rich_text_buffer(&buf, &tag_styles);
+                        if doc == initial_doc {
+                            if let Some(d) = dlg_weak_save.upgrade() {
+                                d.close();
+                            }
+                            return;
                         }
-                        _ => host.update_paste_text_content(paste_id, text, hash),
-                    };
-                    events.post(UiEvent::EditSaved(outcome));
-                });
+                        let events = events.clone();
+                        let host = host.clone();
+                        let hash = orig_hash.clone();
+                        std::thread::spawn(move || {
+                            let outcome = host.update_paste_rich_text_content(paste_id, doc, hash);
+                            events.post(UiEvent::EditSaved {
+                                dialog_id,
+                                result: outcome,
+                            });
+                        });
+                    }
+                    _ => {
+                        let text = buf
+                            .text(&buf.start_iter(), &buf.end_iter(), false)
+                            .to_string();
+                        if text == initial_text {
+                            if let Some(d) = dlg_weak_save.upgrade() {
+                                d.close();
+                            }
+                            return;
+                        }
+                        let events = events.clone();
+                        let host = host.clone();
+                        let hash = orig_hash.clone();
+                        std::thread::spawn(move || {
+                            let outcome = host.update_paste_text_content(paste_id, text, hash);
+                            events.post(UiEvent::EditSaved {
+                                dialog_id,
+                                result: outcome,
+                            });
+                        });
+                    }
+                }
             })
         };
 
@@ -2022,16 +2110,21 @@ impl ShellController {
 
         let shell_weak = Rc::downgrade(self);
         dlg.connect_close_request(move |_| {
-            if let Some(shell) = shell_weak.upgrade() {
-                shell.detail_dialog.borrow_mut().take();
+            if let Some(shell) = shell_weak.upgrade()
+                && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
+                && slot
+                    .as_ref()
+                    .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+            {
+                slot.take();
             }
             glib::Propagation::Proceed
         });
 
         dlg.set_child(Some(&body));
+        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg.clone()));
         dlg.present();
         text_view.grab_focus();
-        *self.detail_dialog.borrow_mut() = Some(dlg);
     }
 
     fn open_detail_dialog(self: &Rc<Self>, paste_id: i64) {
@@ -2042,9 +2135,8 @@ impl ShellController {
             return;
         };
 
-        if let Some(prev) = self.detail_dialog.borrow_mut().take() {
-            prev.close();
-        }
+        self.close_detail_dialog();
+        let dialog_id = self.next_dialog_id();
 
         let dlg = gtk4::Window::builder()
             .transient_for(&self.window)
@@ -2108,15 +2200,20 @@ impl ShellController {
 
         let shell_weak = Rc::downgrade(self);
         dlg.connect_close_request(move |_| {
-            if let Some(shell) = shell_weak.upgrade() {
-                shell.detail_dialog.borrow_mut().take();
+            if let Some(shell) = shell_weak.upgrade()
+                && let Ok(mut slot) = shell.detail_dialog.try_borrow_mut()
+                && slot
+                    .as_ref()
+                    .is_some_and(|(cur_id, _)| *cur_id == dialog_id)
+            {
+                slot.take();
             }
             glib::Propagation::Proceed
         });
 
         dlg.set_child(Some(&body));
+        *self.detail_dialog.borrow_mut() = Some((dialog_id, dlg.clone()));
         dlg.present();
-        *self.detail_dialog.borrow_mut() = Some(dlg);
     }
 
     // ========================================================================
@@ -2196,16 +2293,128 @@ fn detect_gtk_dark_preference() -> bool {
         .unwrap_or(false)
 }
 
-fn active_monitor_geometry(display_server: DisplayServer) -> (i32, i32, i32, i32) {
+fn argb_to_gdk_rgba(argb: i32) -> gdk::RGBA {
+    let u = argb as u32;
+    let a = ((u >> 24) & 0xFF) as f32 / 255.0;
+    let r = ((u >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((u >> 8) & 0xFF) as f32 / 255.0;
+    let b = (u & 0xFF) as f32 / 255.0;
+    gdk::RGBA::new(r, g, b, a)
+}
+
+/// Populates a `gtk4::TextBuffer` from a normalized [`RichTextDocument`], registering
+/// `gtk4::TextTag`s for every non-plain [`RichTextStyle`] so formatting displays visually
+/// and round-trips losslessly back to [`RichTextDocument`].
+fn populate_rich_text_buffer(
+    buf: &gtk4::TextBuffer,
+    doc: &RichTextDocument,
+) -> HashMap<String, RichTextStyle> {
+    buf.set_text("");
+    let tag_table = buf.tag_table();
+    let mut style_to_name: HashMap<RichTextStyle, String> = HashMap::new();
+    let mut name_to_style: HashMap<String, RichTextStyle> = HashMap::new();
+
+    for (p_idx, para) in doc.paragraphs.iter().enumerate() {
+        if p_idx > 0 {
+            let mut end = buf.end_iter();
+            buf.insert(&mut end, "\n");
+        }
+        for run in &para.runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            let sanitized = sanitize_for_gtk_label(&run.text);
+            let start_offset = buf.char_count();
+            let mut end = buf.end_iter();
+            buf.insert(&mut end, sanitized.as_ref());
+
+            if !run.style.is_plain() {
+                let tag_name = style_to_name
+                    .entry(run.style)
+                    .or_insert_with(|| {
+                        let name = format!("cp_rt_{}", name_to_style.len());
+                        let tag = gtk4::TextTag::builder().name(&name).build();
+                        if run.style.bold {
+                            tag.set_weight(700);
+                        }
+                        if run.style.italic {
+                            tag.set_style(pango::Style::Italic);
+                        }
+                        if run.style.underline {
+                            tag.set_underline(pango::Underline::Single);
+                        }
+                        if run.style.strikethrough {
+                            tag.set_strikethrough(true);
+                        }
+                        if let Some(fg) = run.style.foreground_argb {
+                            tag.set_foreground_rgba(Some(&argb_to_gdk_rgba(fg)));
+                        }
+                        if let Some(bg) = run.style.background_argb {
+                            tag.set_background_rgba(Some(&argb_to_gdk_rgba(bg)));
+                        }
+                        tag_table.add(&tag);
+                        name_to_style.insert(name.clone(), run.style);
+                        name
+                    })
+                    .clone();
+                let start_iter = buf.iter_at_offset(start_offset);
+                let end_iter = buf.end_iter();
+                buf.apply_tag_by_name(&tag_name, &start_iter, &end_iter);
+            }
+        }
+    }
+
+    name_to_style
+}
+
+/// Extracts a normalized [`RichTextDocument`] from a `gtk4::TextBuffer`, preserving every
+/// registered [`RichTextStyle`] tag across text edits.
+fn extract_rich_text_buffer(
+    buf: &gtk4::TextBuffer,
+    tag_styles: &HashMap<String, RichTextStyle>,
+) -> RichTextDocument {
+    let mut cur = buf.start_iter();
+    let end = buf.end_iter();
+    let mut segments: Vec<(String, RichTextStyle)> = Vec::new();
+
+    while cur < end {
+        let active_styles: Vec<RichTextStyle> = cur
+            .tags()
+            .into_iter()
+            .filter_map(|tag| {
+                tag.name()
+                    .and_then(|name| tag_styles.get(name.as_str()).copied())
+            })
+            .collect();
+        let style = merge_rich_text_styles(&active_styles);
+
+        let mut next = cur;
+        if !next.forward_to_tag_toggle(None::<&gtk4::TextTag>) {
+            next = end;
+        }
+        if next <= cur {
+            break;
+        }
+        let text = buf.text(&cur, &next, false).to_string();
+        if !text.is_empty() {
+            segments.push((text, style));
+        }
+        cur = next;
+    }
+
+    rich_text_from_styled_segments(segments.iter().map(|(t, s)| (t.as_str(), *s)))
+}
+
+fn active_monitor_geometry(display_server: DisplayServer) -> MonitorGeometry {
     let pointer = if display_server == DisplayServer::X11 {
         x11_window::query_x11_pointer_position()
     } else {
         None
     };
 
+    let mut monitors_list = Vec::new();
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
-        let mut fallback: Option<(i32, i32, i32, i32)> = None;
         for idx in 0..monitors.n_items() {
             if let Some(mon) = monitors
                 .item(idx)
@@ -2215,26 +2424,18 @@ fn active_monitor_geometry(display_server: DisplayServer) -> (i32, i32, i32, i32
                 if g.width() <= 0 || g.height() <= 0 {
                     continue;
                 }
-                let rect = (g.x(), g.y(), g.width(), g.height());
-                if fallback.is_none() {
-                    fallback = Some(rect);
-                }
-                if let Some((px, py)) = pointer
-                    && px >= g.x()
-                    && px < g.x() + g.width()
-                    && py >= g.y()
-                    && py < g.y() + g.height()
-                {
-                    return rect;
-                }
+                monitors_list.push(MonitorGeometry {
+                    x: g.x(),
+                    y: g.y(),
+                    width: g.width(),
+                    height: g.height(),
+                    scale_factor: mon.scale_factor().max(1),
+                });
             }
-        }
-        if let Some(rect) = fallback {
-            return rect;
         }
     }
 
-    (0, 0, 1280, 1080)
+    select_active_monitor(&monitors_list, pointer)
 }
 
 fn gdk_key_to_digit_1_9(key: gdk::Key) -> Option<u8> {

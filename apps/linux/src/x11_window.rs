@@ -22,7 +22,8 @@ pub fn query_x11_pointer_position() -> Option<(i32, i32)> {
     Some((i32::from(reply.root_x), i32::from(reply.root_y)))
 }
 
-/// Moves and resizes the X11 window matching `title` and `pid` to `bounds`.
+/// Moves and resizes the X11 window matching `title` and `pid` to `bounds` (in X11 device/physical
+/// pixels).
 ///
 /// Sends both `ConfigureWindow` and an EWMH `_NET_MOVERESIZE_WINDOW` client message so
 /// reparenting window managers (such as Openbox, KWin X11, and Xfwm4) honor exact bottom-edge

@@ -5,9 +5,11 @@
 //! - [`TitleEditDecision`] (`TitleEditCommitter.kt`)
 //! - [`TagDragReorderState`] (`SearchTagsView.kt` center-crossed-center swap)
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use crosspaste_ui_core::{RichTextDocument, RichTextParagraph, RichTextRun, RichTextStyle};
+use encoding_rs::Encoding;
 
 /// How an image should be scaled and aligned inside a card content box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,12 +381,57 @@ impl TagDragReorderState {
     }
 }
 
+/// Merges a priority-ordered slice of [`RichTextStyle`] overlays (lowest priority first, highest
+/// priority last — matching `gtk4::TextIter::tags()` order) into a single [`RichTextStyle`].
+pub fn merge_rich_text_styles(styles: &[RichTextStyle]) -> RichTextStyle {
+    let mut out = RichTextStyle::default();
+    for s in styles {
+        if s.bold {
+            out.bold = true;
+        }
+        if s.italic {
+            out.italic = true;
+        }
+        if s.underline {
+            out.underline = true;
+        }
+        if s.strikethrough {
+            out.strikethrough = true;
+        }
+        if let Some(fg) = s.foreground_argb {
+            out.foreground_argb = Some(fg);
+        }
+        if let Some(bg) = s.background_argb {
+            out.background_argb = Some(bg);
+        }
+    }
+    out
+}
+
+/// Reconstructs a normalized [`RichTextDocument`] from contiguous `(text, style)` segments
+/// (e.g. walked across tag toggles in a `gtk4::TextBuffer`).
+pub fn rich_text_from_styled_segments<'a, I>(segments: I) -> RichTextDocument
+where
+    I: IntoIterator<Item = (&'a str, RichTextStyle)>,
+{
+    let runs = segments
+        .into_iter()
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, style)| RichTextRun::new(text, style))
+        .collect();
+    RichTextDocument {
+        paragraphs: vec![RichTextParagraph::new(runs)],
+    }
+    .normalized()
+}
+
 /// Lightweight WebKit-free RTF -> [`RichTextDocument`] parser for RTF Paste Card previews.
 ///
 /// Supports group-scoped formatting (`\b`, `\i`, `\ul`, `\strike`, `\plain`), `\colortbl`
 /// foreground/background colors (`\cfN`, `\highlightN`, `\cbN`), paragraphs (`\par`, `\line`,
-/// `\tab`), Unicode escapes (`\uN`), and skips non-text destinations (`fonttbl`, `colortbl`,
-/// `stylesheet`, `info`, `pict`, `\*`).
+/// `\tab`), Unicode escapes (`\uN` including UTF-16 surrogate pairs), explicit code pages
+/// (`\ansicpgN`, `\mac`, `\fonttbl` `\fcharsetM`/`\cpgM` + `\fN`) decoded via `encoding_rs`,
+/// and skips non-text destinations (`fonttbl`, `colortbl`, `stylesheet`, `info`, `pict`, `\*`).
 pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
     let bytes = rtf.as_bytes();
     if bytes.is_empty() || !rtf.trim_start().starts_with('{') {
@@ -392,12 +439,14 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
     }
 
     let color_table = parse_rtf_color_table(rtf);
+    let font_encodings = parse_rtf_font_encodings(rtf);
 
     #[derive(Clone, Copy)]
     struct RtfState {
         style: RichTextStyle,
         uc_skip: usize,
         skip_group: bool,
+        font_encoding: Option<&'static Encoding>,
     }
 
     let mut stack: Vec<RtfState> = Vec::new();
@@ -405,6 +454,7 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
         style: RichTextStyle::default(),
         uc_skip: 1,
         skip_group: false,
+        font_encoding: None,
     };
 
     let mut paragraphs: Vec<RichTextParagraph> = Vec::new();
@@ -412,7 +462,10 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
     let mut i = 0usize;
     let mut skip_chars_after_unicode = 0usize;
     let mut pending_high_surrogate: Option<u16> = None;
-    let mut non_latin1_codepage = false;
+    let mut doc_encoding: Option<&'static Encoding> = Some(encoding_rs::WINDOWS_1252);
+    let mut pending_hex_bytes: Vec<u8> = Vec::new();
+    let mut pending_hex_style = RichTextStyle::default();
+    let mut pending_hex_enc: Option<&'static Encoding> = Some(encoding_rs::WINDOWS_1252);
 
     let push_str = |runs: &mut Vec<RichTextRun>, text: &str, style: RichTextStyle| {
         if text.is_empty() {
@@ -427,14 +480,54 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
         }
     };
 
+    let flush_hex = |hex_bytes: &mut Vec<u8>,
+                     hex_style: RichTextStyle,
+                     hex_enc: Option<&'static Encoding>,
+                     runs: &mut Vec<RichTextRun>|
+     -> bool {
+        if hex_bytes.is_empty() {
+            return true;
+        }
+        let Some(enc) = hex_enc else {
+            // Unsupported code page with non-ASCII hex bytes: bail out cleanly to fallback.
+            if hex_bytes.iter().any(|&b| b >= 0x80) {
+                return false;
+            }
+            let ascii: String = hex_bytes.iter().map(|&b| char::from(b)).collect();
+            push_str(runs, &ascii, hex_style);
+            hex_bytes.clear();
+            return true;
+        };
+        let (decoded, _) = enc.decode_without_bom_handling(hex_bytes);
+        push_str(runs, &decoded, hex_style);
+        hex_bytes.clear();
+        true
+    };
+
     while i < bytes.len() {
         let b = bytes[i];
         match b {
             b'{' => {
+                if !flush_hex(
+                    &mut pending_hex_bytes,
+                    pending_hex_style,
+                    pending_hex_enc,
+                    &mut current_runs,
+                ) {
+                    return None;
+                }
                 stack.push(state);
                 i += 1;
             }
             b'}' => {
+                if !flush_hex(
+                    &mut pending_hex_bytes,
+                    pending_hex_style,
+                    pending_hex_enc,
+                    &mut current_runs,
+                ) {
+                    return None;
+                }
                 if let Some(prev) = stack.pop() {
                     state = prev;
                 }
@@ -451,6 +544,14 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                 let next = bytes[i];
                 match next {
                     b'\\' | b'{' | b'}' => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         if !state.skip_group {
                             if skip_chars_after_unicode > 0 {
                                 skip_chars_after_unicode -= 1;
@@ -463,10 +564,26 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         i += 1;
                     }
                     b'*' => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         state.skip_group = true;
                         i += 1;
                     }
                     b'~' => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         if !state.skip_group {
                             pending_high_surrogate = None;
                             push_str(&mut current_runs, "\u{00A0}", state.style);
@@ -474,6 +591,14 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         i += 1;
                     }
                     b'_' => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         if !state.skip_group {
                             pending_high_surrogate = None;
                             push_str(&mut current_runs, "-", state.style);
@@ -481,7 +606,8 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         i += 1;
                     }
                     b'\'' => {
-                        // \'hh hex escape
+                        // \'hh hex escape — buffer consecutive bytes so multi-byte code pages
+                        // (e.g. GBK / Big5 / Shift_JIS / EUC-KR / UTF-8) decode intact.
                         if i + 2 < bytes.len() {
                             if !state.skip_group {
                                 if skip_chars_after_unicode > 0 {
@@ -490,15 +616,25 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                                     std::str::from_utf8(&bytes[i + 1..i + 3])
                                     && let Ok(val) = u8::from_str_radix(hex_str, 16)
                                 {
-                                    // Non-ASCII \'hh under a non-Latin1 codepage (or Windows-1252
-                                    // 0x80..=0x9F control range) cannot be decoded losslessly here;
-                                    // fall back to crosspaste-core's full RTF text preview.
-                                    if val >= 0x80 && (non_latin1_codepage || val <= 0x9F) {
+                                    pending_high_surrogate = None;
+                                    let active_enc = state.font_encoding.or(doc_encoding);
+                                    if !pending_hex_bytes.is_empty()
+                                        && (pending_hex_style != state.style
+                                            || pending_hex_enc != active_enc)
+                                        && !flush_hex(
+                                            &mut pending_hex_bytes,
+                                            pending_hex_style,
+                                            pending_hex_enc,
+                                            &mut current_runs,
+                                        )
+                                    {
                                         return None;
                                     }
-                                    pending_high_surrogate = None;
-                                    let ch = char::from(val);
-                                    push_str(&mut current_runs, &ch.to_string(), state.style);
+                                    if pending_hex_bytes.is_empty() {
+                                        pending_hex_style = state.style;
+                                        pending_hex_enc = active_enc;
+                                    }
+                                    pending_hex_bytes.push(val);
                                 }
                             }
                             i += 3;
@@ -507,6 +643,14 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         }
                     }
                     b if b.is_ascii_alphabetic() => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         let word_start = i;
                         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                             i += 1;
@@ -535,20 +679,6 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                             i += 1;
                         }
 
-                        if word == "ansicpg"
-                            && let Some(cp) = param
-                            && cp != 1252
-                            && cp != 28591
-                        {
-                            non_latin1_codepage = true;
-                        }
-                        if word == "fcharset"
-                            && let Some(cs) = param
-                            && cs != 0
-                        {
-                            non_latin1_codepage = true;
-                        }
-
                         if matches!(
                             word,
                             "fonttbl"
@@ -570,6 +700,25 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         }
 
                         match word {
+                            "ansicpg" => {
+                                if let Some(cp) = param {
+                                    doc_encoding = rtf_codepage_to_encoding(cp);
+                                }
+                            }
+                            "mac" => doc_encoding = Some(encoding_rs::MACINTOSH),
+                            "ansi" => doc_encoding = Some(encoding_rs::WINDOWS_1252),
+                            "deff" => {
+                                if let Some(font_id) = param
+                                    && state.font_encoding.is_none()
+                                {
+                                    state.font_encoding = font_encodings.get(&font_id).copied();
+                                }
+                            }
+                            "f" => {
+                                if let Some(font_id) = param {
+                                    state.font_encoding = font_encodings.get(&font_id).copied();
+                                }
+                            }
                             "b" => state.style.bold = param != Some(0),
                             "i" => state.style.italic = param != Some(0),
                             "ul" => state.style.underline = param != Some(0),
@@ -642,11 +791,27 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
                         }
                     }
                     _ => {
+                        if !flush_hex(
+                            &mut pending_hex_bytes,
+                            pending_hex_style,
+                            pending_hex_enc,
+                            &mut current_runs,
+                        ) {
+                            return None;
+                        }
                         i += 1;
                     }
                 }
             }
             _ => {
+                if !flush_hex(
+                    &mut pending_hex_bytes,
+                    pending_hex_style,
+                    pending_hex_enc,
+                    &mut current_runs,
+                ) {
+                    return None;
+                }
                 // Decode UTF-8 scalar or Latin-1 byte.
                 let ch = if let Ok(s) = std::str::from_utf8(&bytes[i..])
                     && let Some(c) = s.chars().next()
@@ -669,6 +834,15 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
         }
     }
 
+    if !flush_hex(
+        &mut pending_hex_bytes,
+        pending_hex_style,
+        pending_hex_enc,
+        &mut current_runs,
+    ) {
+        return None;
+    }
+
     if !current_runs.is_empty() || paragraphs.is_empty() {
         paragraphs.push(RichTextParagraph::new(current_runs));
     }
@@ -679,6 +853,140 @@ pub fn parse_rtf_to_rich_text(rtf: &str) -> Option<RichTextDocument> {
     } else {
         Some(doc)
     }
+}
+
+fn rtf_codepage_to_encoding(codepage: i32) -> Option<&'static Encoding> {
+    Some(match codepage {
+        874 => encoding_rs::WINDOWS_874,
+        932 => encoding_rs::SHIFT_JIS,
+        936 => encoding_rs::GBK,
+        949 => encoding_rs::EUC_KR,
+        950 => encoding_rs::BIG5,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1252 | 28591 => encoding_rs::WINDOWS_1252,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        10000 => encoding_rs::MACINTOSH,
+        54936 => encoding_rs::GB18030,
+        65001 => encoding_rs::UTF_8,
+        _ => return None,
+    })
+}
+
+fn rtf_fcharset_to_encoding(fcharset: i32) -> Option<&'static Encoding> {
+    Some(match fcharset {
+        0 => encoding_rs::WINDOWS_1252,
+        128 => encoding_rs::SHIFT_JIS,
+        129 => encoding_rs::EUC_KR,
+        134 => encoding_rs::GBK,
+        136 => encoding_rs::BIG5,
+        161 => encoding_rs::WINDOWS_1253,
+        162 => encoding_rs::WINDOWS_1254,
+        163 => encoding_rs::WINDOWS_1258,
+        177 => encoding_rs::WINDOWS_1255,
+        178 => encoding_rs::WINDOWS_1256,
+        186 => encoding_rs::WINDOWS_1257,
+        204 => encoding_rs::WINDOWS_1251,
+        222 => encoding_rs::WINDOWS_874,
+        238 => encoding_rs::WINDOWS_1250,
+        _ => return None,
+    })
+}
+
+fn parse_rtf_font_encodings(rtf: &str) -> HashMap<i32, &'static Encoding> {
+    let mut map = HashMap::new();
+    let Some(start) = rtf.find("{\\fonttbl") else {
+        return map;
+    };
+    let bytes = &rtf.as_bytes()[start + "{\\fonttbl".len()..];
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    let mut current_font: Option<i32> = None;
+    let mut current_enc: Option<&'static Encoding> = None;
+
+    while i < bytes.len() && depth > 0 {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if let (Some(fid), Some(enc)) = (current_font, current_enc) {
+                    map.insert(fid, enc);
+                }
+                if depth > 1 {
+                    current_font = None;
+                    current_enc = None;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b';' => {
+                if let (Some(fid), Some(enc)) = (current_font, current_enc) {
+                    map.insert(fid, enc);
+                }
+                current_font = None;
+                current_enc = None;
+                i += 1;
+            }
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes[i].is_ascii_alphabetic() {
+                    let word_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    let word = std::str::from_utf8(&bytes[word_start..i]).unwrap_or("");
+                    let mut neg = false;
+                    if i < bytes.len() && bytes[i] == b'-' {
+                        neg = true;
+                        i += 1;
+                    }
+                    let num_start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let param = if i > num_start {
+                        std::str::from_utf8(&bytes[num_start..i])
+                            .ok()
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .map(|v| if neg { -v } else { v })
+                    } else {
+                        None
+                    };
+                    if i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    match (word, param) {
+                        ("f", Some(fid)) => current_font = Some(fid),
+                        ("fcharset", Some(cs)) => {
+                            if let Some(enc) = rtf_fcharset_to_encoding(cs) {
+                                current_enc = Some(enc);
+                            }
+                        }
+                        ("cpg", Some(cp)) => {
+                            if let Some(enc) = rtf_codepage_to_encoding(cp) {
+                                current_enc = Some(enc);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    map
 }
 
 fn parse_rtf_color_table(rtf: &str) -> Vec<Option<i32>> {
@@ -814,14 +1122,66 @@ mod tests {
     }
 
     #[test]
-    fn parses_rtf_utf16_surrogate_pairs_and_falls_back_on_non_latin1_hex() {
+    fn parses_rtf_utf16_surrogate_pairs_and_explicit_codepages() {
         // U+1F600 (😀) = 0xD83D (-10179) + 0xDE00 (-8704)
         let emoji_rtf = r#"{\rtf1\ansi\uc1 Hi \u-10179?\u-8704?!}"#;
         let doc = parse_rtf_to_rich_text(emoji_rtf).expect("emoji RTF should decode");
         assert_eq!(doc.plain_text(), "Hi 😀!");
 
-        // GBK Chinese hex escape under \ansicpg936 must fall back cleanly instead of mojibake.
+        // Explicit \ansicpg936 (GBK) hex escape sequence must decode cleanly to "你好".
         let gbk_rtf = r#"{\rtf1\ansi\ansicpg936 \'c4\'e3\'ba\'c3}"#;
-        assert!(parse_rtf_to_rich_text(gbk_rtf).is_none());
+        let gbk_doc = parse_rtf_to_rich_text(gbk_rtf).expect("GBK ansicpg936 RTF should decode");
+        assert_eq!(gbk_doc.plain_text(), "你好");
+
+        // Font-table \fcharset134 (GBK) + \f0 must also decode cleanly to "你好".
+        let fcharset_rtf =
+            r#"{\rtf1\ansi{\fonttbl{\f0\fcharset134 SimSun;}}\f0{\b \'c4\'e3\'ba\'c3}}"#;
+        let fcharset_doc =
+            parse_rtf_to_rich_text(fcharset_rtf).expect("fcharset134 RTF should decode");
+        assert_eq!(fcharset_doc.plain_text(), "你好");
+        assert!(fcharset_doc.paragraphs[0].runs[0].style.bold);
+
+        // Windows-1252 0x80..=0x9F bytes (Euro + curly quotes).
+        let cp1252_rtf = r#"{\rtf1\ansi\ansicpg1252 \'80 \'93Hi\'94}"#;
+        let cp1252_doc =
+            parse_rtf_to_rich_text(cp1252_rtf).expect("Windows-1252 RTF should decode");
+        assert_eq!(cp1252_doc.plain_text(), "€ \u{201C}Hi\u{201D}");
+
+        // Unknown explicit code page with non-ASCII hex bytes falls back cleanly.
+        let unknown_cp_rtf = r#"{\rtf1\ansi\ansicpg99999 \'c4\'e3}"#;
+        assert!(parse_rtf_to_rich_text(unknown_cp_rtf).is_none());
+    }
+
+    #[test]
+    fn rich_text_from_styled_segments_preserves_formatting_and_blank_paragraphs() {
+        let bold = RichTextStyle {
+            bold: true,
+            ..Default::default()
+        };
+        let red_italic = RichTextStyle {
+            italic: true,
+            foreground_argb: Some(0xFFFF_0000u32 as i32),
+            ..Default::default()
+        };
+        let merged = merge_rich_text_styles(&[bold, red_italic]);
+        assert!(merged.bold && merged.italic);
+        assert_eq!(merged.foreground_argb, Some(0xFFFF_0000u32 as i32));
+
+        let doc = rich_text_from_styled_segments([
+            ("before ", RichTextStyle::default()),
+            ("bold words", bold),
+            (" after\n\n", RichTextStyle::default()),
+            ("red", red_italic),
+        ]);
+        assert_eq!(doc.paragraphs.len(), 3);
+        assert_eq!(doc.paragraphs[0].runs.len(), 3);
+        assert_eq!(doc.paragraphs[0].runs[1].text, "bold words");
+        assert!(doc.paragraphs[0].runs[1].style.bold);
+        assert!(doc.paragraphs[1].is_empty());
+        assert_eq!(doc.paragraphs[2].runs[0].text, "red");
+        assert_eq!(
+            doc.paragraphs[2].runs[0].style.foreground_argb,
+            Some(0xFFFF_0000u32 as i32)
+        );
     }
 }
