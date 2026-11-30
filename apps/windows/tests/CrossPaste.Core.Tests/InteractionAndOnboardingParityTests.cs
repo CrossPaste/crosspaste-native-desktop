@@ -1,0 +1,696 @@
+using System.Collections.Concurrent;
+using CrossPaste.FFI;
+using Xunit;
+
+namespace CrossPaste.Core.Tests;
+
+/// <summary>
+/// Unit tests covering PR 2 Windows interaction and onboarding 1:1 parity with Kotlin Desktop &amp; macOS:
+/// 1. Card Drag &amp; Drop payload construction across all 7 types
+/// 2. Shift+click ordered multi-selection &amp; sequential multi-paste with cancellation/serialization
+/// 3. Tag bar press-and-hold center-crossed-center drag reorder
+/// 4. First-launch Main Window presentation, TutorialButton visibility, and localized CrossPaste URLs
+/// 5. Color card hex parsing/editing &amp; RTF external app open + deactivation guards
+/// </summary>
+public sealed class InteractionAndOnboardingParityTests
+{
+    private static PasteCardViewModel MakeCard(long id, PasteKind kind = PasteKind.Text, string preview = "item") => new(
+        Id: id,
+        CreatedAtMs: 1_700_000_000_000 + id * 1000,
+        Kind: kind,
+        Preview: preview,
+        Title: null,
+        SourceApp: null,
+        SourceIconPath: null,
+        ThumbnailPath: null,
+        ColorArgb: null,
+        FileCount: null,
+        CharCount: (uint)preview.Length,
+        UrlTitle: null,
+        UrlRaw: null,
+        PrimaryFileName: null,
+        PrimaryFilePath: null,
+        ExternalFolderName: null,
+        IsRefFiles: false,
+        ImageWidth: null,
+        ImageHeight: null,
+        RichBackgroundArgb: null,
+        RichPreviewHtml: null,
+        RichPreviewRtf: null,
+        SizeBytes: preview.Length,
+        Favorite: false,
+        IsRemote: false,
+        IsLoading: false);
+
+    private static PasteDetailViewModel MakeDetail(
+        long id,
+        PasteKind kind = PasteKind.Text,
+        string? fullText = null,
+        string? html = null,
+        string? rtf = null,
+        string? url = null,
+        int? colorArgb = null,
+        string[]? filePaths = null) => new(
+        Id: id,
+        CreatedAtMs: 1_700_000_000_000,
+        Kind: kind,
+        Title: null,
+        SourceApp: null,
+        SourceIconPath: null,
+        FullText: fullText,
+        Html: html,
+        Rtf: rtf,
+        Url: url,
+        UrlTitle: null,
+        ColorArgb: colorArgb,
+        ImagePath: null,
+        ImageWidth: null,
+        ImageHeight: null,
+        FilePaths: filePaths ?? Array.Empty<string>(),
+        SizeBytes: 0,
+        Favorite: false,
+        IsRemote: false,
+        TagIds: Array.Empty<long>());
+
+    private sealed class RecordingKeystrokeDispatcher : IPasteKeystrokeDispatcher
+    {
+        public int SendCount;
+        public bool ShouldSucceed { get; set; } = true;
+        public Action? OnSend { get; set; }
+
+        public bool SendCtrlV()
+        {
+            Interlocked.Increment(ref SendCount);
+            OnSend?.Invoke();
+            return ShouldSucceed;
+        }
+
+        public bool SendPasteShortcut(WindowsPasteKeySpec spec) => SendCtrlV();
+    }
+
+    // =========================================================================
+    // 1. Card Drag & Drop Payload
+    // =========================================================================
+
+    [Fact]
+    public void CardDragPayload_LoadingCardReturnsEmptyAndSkipsDetailFetch()
+    {
+        var loading = MakeCard(1, PasteKind.Image, "photo.png") with { IsLoading = true };
+        Assert.False(CardDragPayloadBuilder.RequiresDetailFetch(loading));
+        var payload = CardDragPayloadBuilder.Build(loading, detail: null);
+        Assert.False(payload.HasPayload);
+    }
+
+    [Fact]
+    public void CardDragPayload_ColorCardBuildsHexWithoutDetailFetch()
+    {
+        var opaqueColor = MakeCard(2, PasteKind.Color, "#336699") with { ColorArgb = unchecked((int)0xFF336699) };
+        Assert.False(CardDragPayloadBuilder.RequiresDetailFetch(opaqueColor));
+        var opaquePayload = CardDragPayloadBuilder.Build(opaqueColor, detail: null);
+        Assert.True(opaquePayload.HasPayload);
+        Assert.Equal("#336699", opaquePayload.Text);
+
+        var translucent = MakeCard(3, PasteKind.Color, "#80336699") with { ColorArgb = unchecked((int)0x80336699) };
+        var translucentPayload = CardDragPayloadBuilder.Build(translucent, detail: null);
+        Assert.Equal("#80336699", translucentPayload.Text);
+    }
+
+    [Fact]
+    public void CardDragPayload_TextHtmlRtfRequireFullDetailAndNeverFallbackToTruncatedPreview()
+    {
+        var textCard = MakeCard(10, PasteKind.Text, "truncated preview...");
+        Assert.True(CardDragPayloadBuilder.RequiresDetailFetch(textCard));
+        Assert.False(CardDragPayloadBuilder.Build(textCard, detail: null).HasPayload);
+
+        var textPayload = CardDragPayloadBuilder.Build(textCard, MakeDetail(10, PasteKind.Text, fullText: "Full untrimmed body"));
+        Assert.Equal("Full untrimmed body", textPayload.Text);
+
+        var htmlCard = MakeCard(11, PasteKind.Html, "hello");
+        var htmlPayload = CardDragPayloadBuilder.Build(
+            htmlCard,
+            MakeDetail(11, PasteKind.Html, fullText: "hello", html: "<p><b>hello</b></p>"));
+        Assert.Equal("<p><b>hello</b></p>", htmlPayload.Html);
+        Assert.Equal("hello", htmlPayload.Text);
+
+        var rtfCard = MakeCard(12, PasteKind.Rtf, "hello");
+        var rtfPayload = CardDragPayloadBuilder.Build(
+            rtfCard,
+            MakeDetail(12, PasteKind.Rtf, fullText: "hello", rtf: @"{\rtf1\ansi hello}"));
+        Assert.Equal(@"{\rtf1\ansi hello}", rtfPayload.Rtf);
+        Assert.Equal("hello", rtfPayload.Text);
+    }
+
+    [Fact]
+    public void CardDragPayload_UrlPopulatesWebUriForHttpHttpsAndTextForAllSchemes()
+    {
+        var httpsCard = MakeCard(20, PasteKind.Url, "https://crosspaste.com") with { UrlRaw = "https://crosspaste.com" };
+        var httpsPayload = CardDragPayloadBuilder.Build(httpsCard, MakeDetail(20, PasteKind.Url, url: "https://crosspaste.com/docs"));
+        Assert.Equal("https://crosspaste.com/docs", httpsPayload.Text);
+        Assert.Equal(new Uri("https://crosspaste.com/docs"), httpsPayload.WebUri);
+
+        var mailtoCard = MakeCard(21, PasteKind.Url, "mailto:support@crosspaste.com") with { UrlRaw = "mailto:support@crosspaste.com" };
+        var mailtoPayload = CardDragPayloadBuilder.Build(mailtoCard, MakeDetail(21, PasteKind.Url, url: "mailto:support@crosspaste.com"));
+        Assert.Equal("mailto:support@crosspaste.com", mailtoPayload.Text);
+        Assert.Null(mailtoPayload.WebUri);
+    }
+
+    [Fact]
+    public void CardDragPayload_ImageAndFileHandleSingleMultiDirectoriesAndMissingPaths()
+    {
+        var existingFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            @"C:\Data\img1.png",
+            @"C:\Data\img2.png",
+            @"C:\Data\doc.pdf",
+        };
+        var existingDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            @"C:\Data\FolderA",
+        };
+
+        var singleImage = MakeCard(30, PasteKind.Image) with { PrimaryFilePath = @"C:\Data\img1.png" };
+        var singlePayload = CardDragPayloadBuilder.Build(
+            singleImage,
+            MakeDetail(30, PasteKind.Image, filePaths: [@"C:\Data\img1.png"]),
+            fileExists: existingFiles.Contains,
+            directoryExists: existingDirs.Contains);
+        Assert.Equal(@"C:\Data\img1.png", singlePayload.BitmapFilePath);
+        Assert.Single(singlePayload.StorageEntries);
+        Assert.False(singlePayload.StorageEntries[0].IsDirectory);
+
+        var multiImage = MakeCard(31, PasteKind.Image) with { PrimaryFilePath = @"C:\Data\img1.png", FileCount = 2 };
+        var multiPayload = CardDragPayloadBuilder.Build(
+            multiImage,
+            MakeDetail(31, PasteKind.Image, filePaths: [@"C:\Data\img1.png", @"C:\Data\img2.png", @"C:\Data\missing.png"]),
+            fileExists: existingFiles.Contains,
+            directoryExists: existingDirs.Contains);
+        Assert.Null(multiPayload.BitmapFilePath);
+        Assert.Equal(2, multiPayload.StorageEntries.Count);
+
+        var mixedFiles = MakeCard(32, PasteKind.File) with { PrimaryFilePath = @"C:\Data\doc.pdf", FileCount = 2 };
+        var filePayload = CardDragPayloadBuilder.Build(
+            mixedFiles,
+            MakeDetail(32, PasteKind.File, filePaths: [@"C:\Data\doc.pdf", @"C:\Data\FolderA", @"C:\Data\doc.pdf"]),
+            fileExists: existingFiles.Contains,
+            directoryExists: existingDirs.Contains);
+        Assert.Null(filePayload.BitmapFilePath);
+        Assert.Equal(2, filePayload.StorageEntries.Count);
+        Assert.False(filePayload.StorageEntries[0].IsDirectory);
+        Assert.True(filePayload.StorageEntries[1].IsDirectory);
+    }
+
+    // =========================================================================
+    // 2. Shift + Click Multi-Selection & Sequential Multi-Paste
+    // =========================================================================
+
+    [Fact]
+    public void HistoryStore_ShiftClickMaintainsOrderedMultiSelectionAndKeepsAtLeastOne()
+    {
+        var host = new FakeHost();
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+
+        var cards = new[] { MakeCard(10), MakeCard(20), MakeCard(30), MakeCard(40) };
+        host.LastListener!.OnSnapshot(new HistorySnapshot(1, store.CurrentGeneration, cards, null, false));
+
+        // Initial selection defaults to first item (10)
+        Assert.Equal([10L], store.SelectedPasteIds);
+        Assert.True(store.IsCardSelected(10));
+        Assert.False(store.IsCardSelected(30));
+
+        // Shift+click 30, then 20 -> preserves click order [10, 30, 20]
+        store.ClickCard(30, isShiftPressed: true);
+        store.ClickCard(20, isShiftPressed: true);
+        Assert.Equal([10L, 30L, 20L], store.SelectedPasteIds);
+        Assert.Equal(20L, store.PrimaryScrollTargetPasteId);
+        Assert.Equal(SearchFocusZone.PasteList, store.FocusedZone);
+
+        // Shift+click 10 -> deselects 10, leaving [30, 20]
+        store.ClickCard(10, isShiftPressed: true);
+        Assert.Equal([30L, 20L], store.SelectedPasteIds);
+
+        // Shift+click 30 -> deselects 30, leaving [20]
+        store.ClickCard(30, isShiftPressed: true);
+        Assert.Equal([20L], store.SelectedPasteIds);
+
+        // Shift+click last remaining item (20) -> MUST keep [20] selected
+        store.ClickCard(20, isShiftPressed: true);
+        Assert.Equal([20L], store.SelectedPasteIds);
+
+        // Arrow navigation collapses multi-selection using min/max index (Kotlin PasteSelectionViewModel)
+        store.ClickCard(40, isShiftPressed: true); // [20, 40] (indexes 1 and 3)
+        store.MoveSelection(-1); // min(1,3) - 1 = index 0 -> card 10
+        Assert.Equal([10L], store.SelectedPasteIds);
+
+        store.ClickCard(30, isShiftPressed: true); // [10, 30] (indexes 0 and 2)
+        store.MoveSelection(+1); // max(0,2) + 1 = index 3 -> card 40
+        Assert.Equal([40L], store.SelectedPasteIds);
+
+        // Plain click collapses multi-selection to single item
+        store.ClickCard(10, isShiftPressed: true);
+        Assert.Equal([40L, 10L], store.SelectedPasteIds);
+        store.ClickCard(20, isShiftPressed: false);
+        Assert.Equal([20L], store.SelectedPasteIds);
+
+        // Live snapshot refresh preserves surviving selected IDs in click order and drops deleted ones
+        store.ClickCard(40, isShiftPressed: true);
+        store.ClickCard(10, isShiftPressed: true); // [20, 40, 10]
+        host.LastListener!.OnSnapshot(new HistorySnapshot(2, store.CurrentGeneration, [MakeCard(10), MakeCard(20)], null, false));
+        Assert.Equal([20L, 10L], store.SelectedPasteIds);
+    }
+
+    [Fact]
+    public async Task PasteActionController_SequentialPasteWritesInOrderAndHidesOnce()
+    {
+        var writtenIds = new ConcurrentQueue<long>();
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writtenIds.Enqueue(id);
+                return new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true);
+            }
+        };
+        var keystrokes = new RecordingKeystrokeDispatcher();
+        var controller = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes,
+            focusRestoreDelay: TimeSpan.Zero,
+            focusPollInterval: TimeSpan.FromMilliseconds(1),
+            focusRestoreTimeout: TimeSpan.FromMilliseconds(50),
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(15),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var hideCount = 0;
+        var completion = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var started = controller.PerformSequentialPaste(
+            [30L, 10L, 20L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => Interlocked.Increment(ref hideCount),
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => completion.TrySetResult(r));
+
+        Assert.True(started);
+        // Second overlapping paste is rejected cleanly while sequence is in flight
+        Assert.False(controller.PerformSequentialPaste(
+            [99L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: _ => { }));
+
+        var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var pasted = Assert.IsType<PasteDispatchResult.PastedAutomatically>(result);
+        Assert.Equal(20L, pasted.PasteId);
+        Assert.Equal([30L, 10L, 20L], writtenIds.ToArray());
+        Assert.Equal(1, hideCount);
+        Assert.Equal(3, Volatile.Read(ref keystrokes.SendCount));
+        Assert.False(controller.IsPasteInFlight);
+    }
+
+    [Fact]
+    public async Task PasteActionController_CancelPendingSequenceStopsRemainingItemsImmediately()
+    {
+        var writtenIds = new ConcurrentQueue<long>();
+        var firstKeystrokeSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writtenIds.Enqueue(id);
+                return new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true);
+            }
+        };
+        var keystrokes = new RecordingKeystrokeDispatcher
+        {
+            OnSend = () => firstKeystrokeSent.TrySetResult()
+        };
+        var controller = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromSeconds(5),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var completedCount = 0;
+        Assert.True(controller.PerformSequentialPaste(
+            [1L, 2L, 3L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: _ => Interlocked.Increment(ref completedCount)));
+
+        await firstKeystrokeSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        controller.CancelPendingSequence();
+        Assert.False(controller.IsPasteInFlight);
+
+        await Task.Delay(50);
+        Assert.Equal([1L], writtenIds.ToArray());
+        Assert.Equal(1, Volatile.Read(ref keystrokes.SendCount));
+        Assert.Equal(0, Volatile.Read(ref completedCount));
+    }
+
+    [Fact]
+    public async Task PasteActionController_StopsSequenceWhenTargetLosesFocusMidBatch()
+    {
+        var writtenIds = new ConcurrentQueue<long>();
+        var isForeground = 1;
+        var host = new FakeHost
+        {
+            OnPasteSelected = (id, _) =>
+            {
+                writtenIds.Enqueue(id);
+                return new PasteWriteOutcome(id, WrittenToClipboard: true, ReadyToPaste: true);
+            }
+        };
+        var keystrokes = new RecordingKeystrokeDispatcher
+        {
+            OnSend = () => Interlocked.Exchange(ref isForeground, 0)
+        };
+        var controller = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(10),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var completion = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.PerformSequentialPaste(
+            [11L, 22L, 33L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => Volatile.Read(ref isForeground) != 0,
+            onComplete: r => completion.TrySetResult(r));
+
+        var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var pasted = Assert.IsType<PasteDispatchResult.PastedAutomatically>(result);
+        Assert.Equal(11L, pasted.PasteId);
+        Assert.Equal([11L], writtenIds.ToArray());
+        Assert.Equal(1, Volatile.Read(ref keystrokes.SendCount));
+    }
+
+    [Fact]
+    public async Task SerialClipboardWriteQueue_SerializesOverlappingWritesStrictly()
+    {
+        var queue = new SerialClipboardWriteQueue();
+        var events = new ConcurrentQueue<string>();
+        var firstEntered = new ManualResetEventSlim(false);
+        var allowFirstFinish = new ManualResetEventSlim(false);
+
+        var t1 = queue.RunAsync(() =>
+        {
+            events.Enqueue("start-1");
+            firstEntered.Set();
+            allowFirstFinish.Wait(TimeSpan.FromSeconds(5));
+            events.Enqueue("end-1");
+            return 1;
+        });
+
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var t2 = queue.RunAsync(() =>
+        {
+            events.Enqueue("start-2");
+            events.Enqueue("end-2");
+            return 2;
+        });
+
+        await Task.Delay(25);
+        allowFirstFinish.Set();
+
+        Assert.Equal(1, await t1);
+        Assert.Equal(2, await t2);
+        Assert.Equal(["start-1", "end-1", "start-2", "end-2"], events.ToArray());
+    }
+
+    // =========================================================================
+    // 3. Tag Bar Drag Reorder
+    // =========================================================================
+
+    [Fact]
+    public void TagDragReorderState_SwapsOnCenterCrossWithUnequalWidthCompensation()
+    {
+        var tagA = new PasteTagViewModel(1, "A", unchecked((long)0xFF4285F4), 1);
+        var tagB = new PasteTagViewModel(2, "LongTagName", unchecked((long)0xFF34A853), 2);
+        var tagC = new PasteTagViewModel(3, "C", unchecked((long)0xFFEA4335), 3);
+        var persisted = new List<PasteTagViewModel> { tagA, tagB, tagC };
+
+        var state = new TagDragReorderState(persisted);
+        state.StartDrag(tagId: 1, initialDriftX: 0);
+        Assert.True(state.IsDragging(1));
+
+        // Layout frames: A=[0..40] (mid 20), B=[48..148] (mid 98), C=[156..196] (mid 176)
+        var frames = new Dictionary<long, TagChipFrame>
+        {
+            [1] = new TagChipFrame(0, 40),
+            [2] = new TagChipFrame(48, 100),
+            [3] = new TagChipFrame(156, 40),
+        };
+
+        // Moving 70px puts A center at 90 <= B center 98 -> no swap yet (hysteresis)
+        Assert.False(state.HandleDragMove(70, frames, out _, out _));
+        Assert.Equal([1L, 2L, 3L], state.DisplayList.Select(t => t.Id).ToArray());
+
+        // Moving +10px puts A center at 100 > B center 98 -> swap A(0) with B(1)!
+        Assert.True(state.HandleDragMove(10, frames, out var fromIdx, out var toIdx));
+        Assert.Equal(0, fromIdx);
+        Assert.Equal(1, toIdx);
+        Assert.Equal([2L, 1L, 3L], state.DisplayList.Select(t => t.Id).ToArray());
+
+        // Unequal-width compensation: A lands at B.MaxX - A.Width = 148 - 40 = 108, so DragOffsetX = 80 + (0 - 108) = -28
+        Assert.Equal(-28.0, state.DragOffsetX, precision: 6);
+
+        // SyncFromSource must NOT clobber active drag order
+        state.SyncFromSource(persisted);
+        Assert.Equal([2L, 1L, 3L], state.DisplayList.Select(t => t.Id).ToArray());
+
+        // Finalize returns changed order
+        var finalOrder = state.FinalizeDrag(persisted);
+        Assert.NotNull(finalOrder);
+        Assert.Equal([2L, 1L, 3L], finalOrder);
+        Assert.Null(state.DraggingTagId);
+        Assert.Equal(0.0, state.DragOffsetX);
+    }
+
+    [Fact]
+    public void TagDragReorderState_UnchangedOrderReturnsNullAndCancelReverts()
+    {
+        var tags = new List<PasteTagViewModel>
+        {
+            new(1, "Work", 1, 1),
+            new(2, "Home", 2, 2),
+        };
+        var state = new TagDragReorderState(tags);
+
+        state.StartDrag(1, 0);
+        Assert.Null(state.FinalizeDrag(tags));
+
+        state.StartDrag(1, 0);
+        var frames = new Dictionary<long, TagChipFrame>
+        {
+            [1] = new TagChipFrame(0, 50),
+            [2] = new TagChipFrame(58, 50),
+        };
+        Assert.True(state.HandleDragMove(70, frames, out _, out _));
+        Assert.Equal([2L, 1L], state.DisplayList.Select(t => t.Id).ToArray());
+
+        state.CancelDrag(tags);
+        Assert.Null(state.DraggingTagId);
+        Assert.Equal([1L, 2L], state.DisplayList.Select(t => t.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task HistoryStore_ReorderTagsAsyncAppliesOptimisticOrderImmediately()
+    {
+        var host = new FakeHost();
+        host.StoredTags.Add(new PasteTagViewModel(1, "Alpha", 1, 1));
+        host.StoredTags.Add(new PasteTagViewModel(2, "Beta", 2, 2));
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+        await store.RefreshTagsAsync();
+        Assert.Equal([1L, 2L], store.Tags.Select(t => t.Id).ToArray());
+
+        await store.ReorderTagsAsync([2L, 1L]);
+        Assert.Equal([2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+        Assert.Equal([2L, 1L], host.StoredTags.Select(t => t.Id).ToArray());
+    }
+
+    // =========================================================================
+    // 4. First-Launch & TutorialButton + Localized CrossPaste URLs
+    // =========================================================================
+
+    [Fact]
+    public void FirstLaunchHandler_ShowsMainWindowOnceAndControlsTutorialVisibility()
+    {
+        var showCount = 0;
+        var markCount = 0;
+
+        // Non-first launch: does nothing
+        FirstLaunchHandler.HandleFirstLaunch(
+            firstLaunch: false,
+            firstLaunchCompleted: false,
+            showMainWindow: () => showCount++,
+            markFirstLaunchCompleted: () => markCount++);
+        Assert.Equal(0, showCount);
+        Assert.Equal(0, markCount);
+
+        // Fresh first launch: shows main window and marks completed
+        FirstLaunchHandler.HandleFirstLaunch(
+            firstLaunch: true,
+            firstLaunchCompleted: false,
+            showMainWindow: () => showCount++,
+            markFirstLaunchCompleted: () => markCount++);
+        Assert.Equal(1, showCount);
+        Assert.Equal(1, markCount);
+
+        // Already completed: never shows again
+        FirstLaunchHandler.HandleFirstLaunch(
+            firstLaunch: true,
+            firstLaunchCompleted: true,
+            showMainWindow: () => showCount++,
+            markFirstLaunchCompleted: () => markCount++);
+        Assert.Equal(1, showCount);
+        Assert.Equal(1, markCount);
+
+        Assert.False(FirstLaunchHandler.ShouldShowTutorialButton(firstLaunchCompleted: false, showTutorialConfig: true));
+        Assert.False(FirstLaunchHandler.ShouldShowTutorialButton(firstLaunchCompleted: true, showTutorialConfig: false));
+        Assert.True(FirstLaunchHandler.ShouldShowTutorialButton(firstLaunchCompleted: true, showTutorialConfig: true));
+    }
+
+    [Fact]
+    public void CrossPasteWebUrlBuilder_RoutesLocalizedPathsMatchingKotlinAndMacOS()
+    {
+        Assert.Equal("https://crosspaste.com/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("zh"));
+        Assert.Equal("https://crosspaste.com/ja/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("ja"));
+        Assert.Equal("https://crosspaste.com/es/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("es"));
+        Assert.Equal("https://crosspaste.com/en/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("en"));
+        Assert.Equal("https://crosspaste.com/en/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl("fa"));
+        Assert.Equal("https://crosspaste.com/en/tutorial/pasteboard", CrossPasteWebUrlBuilder.TutorialUrl(null));
+
+        Assert.Equal("https://crosspaste.com/FAQ", CrossPasteWebUrlBuilder.FaqUrl("zh"));
+        Assert.Equal("https://crosspaste.com/ja/FAQ", CrossPasteWebUrlBuilder.FaqUrl("JA"));
+        Assert.Equal("https://crosspaste.com/es/download", CrossPasteWebUrlBuilder.DownloadUrl("es"));
+        Assert.Equal("https://crosspaste.com/en/download", CrossPasteWebUrlBuilder.DownloadUrl("de"));
+    }
+
+    // =========================================================================
+    // 5. Color Picker Edit & RTF External App Open + Deactivation Guards
+    // =========================================================================
+
+    [Fact]
+    public void ColorFormatting_ParsesAndFormatsRgbaHexColors()
+    {
+        Assert.True(ColorFormatting.TryParseHexColor("#336699", out var opaque));
+        Assert.Equal(unchecked((int)0xFF336699), opaque);
+        Assert.Equal("#336699", ColorFormatting.ToRgbaHexString(opaque));
+        Assert.Equal("#336699FF", ColorFormatting.ToKotlinRgbaHexString(opaque));
+
+        // Alpha last (#RRGGBBAA), matching Kotlin PasteContentEditor.parseColorHex
+        Assert.True(ColorFormatting.TryParseHexColor("11223380", out var translucent));
+        Assert.Equal(unchecked((int)0x80112233), translucent);
+        Assert.Equal("#11223380", ColorFormatting.ToRgbaHexString(translucent));
+        Assert.Equal(ColorFormatting.PackArgb(0x80, 0x11, 0x22, 0x33), translucent);
+
+        Assert.False(ColorFormatting.TryParseHexColor("", out _));
+        Assert.False(ColorFormatting.TryParseHexColor("#1234", out _));
+        Assert.False(ColorFormatting.TryParseHexColor("#ZZZZZZ", out _));
+    }
+
+    [Fact]
+    public void OpenTargetResolver_HandlesColorRtfMultiImageAndMissingFiles()
+    {
+        var colorCard = MakeCard(1, PasteKind.Color, "#112233FF") with { ColorArgb = unchecked((int)0xFF112233) };
+        Assert.Equal(OpenTargetKind.OpenColorPicker, OpenTargetResolver.Resolve(colorCard).Kind);
+
+        var rtfCard = MakeCard(2, PasteKind.Rtf, "Rich text");
+        Assert.Equal(OpenTargetKind.OpenRtfExternal, OpenTargetResolver.Resolve(rtfCard).Kind);
+
+        var singleImage = MakeCard(3, PasteKind.Image) with { PrimaryFilePath = @"C:\Img\a.png", FileCount = 1 };
+        Assert.Equal(
+            OpenTargetKind.OpenFileDirect,
+            OpenTargetResolver.Resolve(singleImage, fileExists: _ => true, directoryExists: _ => false).Kind);
+
+        var multiImage = MakeCard(4, PasteKind.Image) with { PrimaryFilePath = @"C:\Img\a.png", FileCount = 3 };
+        Assert.Equal(
+            OpenTargetKind.RevealFileInExplorer,
+            OpenTargetResolver.Resolve(multiImage, fileExists: _ => true, directoryExists: _ => false).Kind);
+
+        var missingFile = MakeCard(5, PasteKind.File) with { PrimaryFilePath = @"C:\Missing\a.pdf" };
+        Assert.Equal(
+            OpenTargetKind.FileNotFound,
+            OpenTargetResolver.Resolve(missingFile, fileExists: _ => false, directoryExists: _ => false).Kind);
+    }
+
+    [Fact]
+    public async Task HistoryStore_UpdatePasteColorAndPrepareRtfTempFileRoundTripThroughHost()
+    {
+        var host = new FakeHost();
+        (long id, int next, int orig)? capturedColor = null;
+        host.OnUpdatePasteColor = (id, next, orig) =>
+        {
+            capturedColor = (id, next, orig);
+            return new PasteEditOutcome.Updated();
+        };
+        host.OnPrepareRtfTempFile = id => $@"C:\Users\Test\.crosspaste\temp\{id}.rtf";
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+
+        var outcome = await store.UpdatePasteColorAsync(42, unchecked((int)0xFF00AAFF), unchecked((int)0xFFFF0000));
+        Assert.IsType<PasteEditOutcome.Updated>(outcome);
+        Assert.Equal((42L, unchecked((int)0xFF00AAFF), unchecked((int)0xFFFF0000)), capturedColor);
+
+        var rtfPath = await store.PrepareRtfTempFileAsync(42);
+        Assert.Equal(@"C:\Users\Test\.crosspaste\temp\42.rtf", rtfPath);
+    }
+
+    [Fact]
+    public void SearchWindowMetrics_DoesNotDismissWhileColorPickerOrCardDragIsActive()
+    {
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true,
+            isQuitting: false,
+            isBubbleVisible: false,
+            isDetailDialogOpen: false,
+            searchHwnd: 100,
+            managementHwnd: 200,
+            effectiveTargetHwnd: 999,
+            isTargetOwnedByCurrentProcess: false,
+            isColorPickerOpen: true,
+            isCardDragActive: false));
+
+        Assert.False(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true,
+            isQuitting: false,
+            isBubbleVisible: false,
+            isDetailDialogOpen: false,
+            searchHwnd: 100,
+            managementHwnd: 200,
+            effectiveTargetHwnd: 999,
+            isTargetOwnedByCurrentProcess: false,
+            isColorPickerOpen: false,
+            isCardDragActive: true));
+
+        Assert.True(SearchWindowMetrics.ShouldDismissSearchWindowOnDeactivate(
+            isPanelVisible: true,
+            isQuitting: false,
+            isBubbleVisible: false,
+            isDetailDialogOpen: false,
+            searchHwnd: 100,
+            managementHwnd: 200,
+            effectiveTargetHwnd: 999,
+            isTargetOwnedByCurrentProcess: false,
+            isColorPickerOpen: false,
+            isCardDragActive: false));
+    }
+}

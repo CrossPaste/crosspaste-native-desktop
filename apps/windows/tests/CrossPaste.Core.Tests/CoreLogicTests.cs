@@ -134,6 +134,8 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<long, PasteEditSession>? OnLoadPasteForEdit { get; set; }
     public Func<long, string, string, PasteEditOutcome>? OnUpdatePasteTextContent { get; set; }
     public Func<long, RichTextDocument, string, PasteEditOutcome>? OnUpdatePasteRichTextContent { get; set; }
+    public Func<long, int, int, PasteEditOutcome>? OnUpdatePasteColor { get; set; }
+    public Func<long, string>? OnPrepareRtfTempFile { get; set; }
 
     public string AppInstanceId() => InstanceId;
     public string AppVersion() => Version;
@@ -226,6 +228,24 @@ internal sealed class FakeHost : ICrossPasteHost
             return OnUpdatePasteRichTextContent(pasteId, document, originalContentHash);
         }
         return new PasteEditOutcome.Updated();
+    }
+
+    public PasteEditOutcome UpdatePasteColor(long pasteId, int newColorArgb, int originalColorArgb)
+    {
+        if (OnUpdatePasteColor is not null)
+        {
+            return OnUpdatePasteColor(pasteId, newColorArgb, originalColorArgb);
+        }
+        return new PasteEditOutcome.Updated();
+    }
+
+    public string PrepareRtfTempFile(long pasteId)
+    {
+        if (OnPrepareRtfTempFile is not null)
+        {
+            return OnPrepareRtfTempFile(pasteId);
+        }
+        return $@"C:\Temp\{pasteId}.rtf";
     }
 
     public void UpdatePasteTitle(long pasteId, string title) => UpdatedPasteTitles.Add((pasteId, title));

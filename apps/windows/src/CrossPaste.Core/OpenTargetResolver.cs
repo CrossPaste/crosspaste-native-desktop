@@ -8,16 +8,22 @@ public enum OpenTargetKind
     OpenUrl,
     OpenFileDirect,
     RevealFileInExplorer,
+    OpenColorPicker,
+    OpenRtfExternal,
+    FileNotFound,
 }
 
 public readonly record struct ResolvedOpenTarget(OpenTargetKind Kind, string Target);
 
 /// <summary>
-/// Resolves how the "Open" action behaves for URL, file, and image cards, matching Kotlin
+/// Resolves how the "Open" / "Edit" action behaves across clipboard card types, matching Kotlin
 /// <c>DesktopUISupport.openPasteData</c>:
-/// - URLs only open for <c>http</c> / <c>https</c> schemes.
-/// - Previewable image and video files open directly.
-/// - All other files (including executables and scripts) are revealed in Explorer instead of executed.
+/// - URLs only open for <c>http</c> / <c>https</c> / <c>mailto</c> / <c>ftp</c> schemes.
+/// - Color cards open the native color picker editor.
+/// - RTF cards export to a managed temporary <c>.rtf</c> file and open in the default external app.
+/// - Single image opens directly; multi-image reveals the primary image in Explorer.
+/// - Previewable image and video files open directly; all other files (including executables and scripts)
+///   and folders are revealed in Explorer instead of executed.
 /// </summary>
 public static class OpenTargetResolver
 {
@@ -31,7 +37,7 @@ public static class OpenTargetResolver
 
     private static readonly HashSet<string> PreviewableImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif",
+        ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".heic", ".heif", ".avif", ".svg",
     };
 
     public static bool IsPreviewableMediaExtension(string path)
@@ -46,6 +52,18 @@ public static class OpenTargetResolver
         Func<string, bool>? fileExists = null,
         Func<string, bool>? directoryExists = null)
     {
+        if (card.Kind == PasteKind.Color)
+        {
+            return card.ColorArgb.HasValue
+                ? new ResolvedOpenTarget(OpenTargetKind.OpenColorPicker, ColorFormatting.ToKotlinRgbaHexString(card.ColorArgb.Value))
+                : new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
+        }
+
+        if (card.Kind == PasteKind.Rtf)
+        {
+            return new ResolvedOpenTarget(OpenTargetKind.OpenRtfExternal, string.Empty);
+        }
+
         if (card.Kind == PasteKind.Url)
         {
             var raw = (card.UrlRaw ?? card.Preview ?? string.Empty).Trim();
@@ -57,12 +75,12 @@ public static class OpenTargetResolver
             return new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
         }
 
-        if (card.Kind is PasteKind.File or PasteKind.Image)
+        if (card.Kind == PasteKind.Image)
         {
-            var path = (card.PrimaryFilePath ?? string.Empty).Trim();
+            var path = (card.PrimaryFilePath ?? card.ThumbnailPath ?? string.Empty).Trim();
             if (string.IsNullOrEmpty(path))
             {
-                return new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
+                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, string.Empty);
             }
 
             var checkFile = fileExists ?? File.Exists;
@@ -75,7 +93,36 @@ public static class OpenTargetResolver
 
             if (!checkFile(path))
             {
-                return new ResolvedOpenTarget(OpenTargetKind.None, string.Empty);
+                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, path);
+            }
+
+            if ((card.FileCount ?? 1) > 1)
+            {
+                return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
+            }
+
+            return new ResolvedOpenTarget(OpenTargetKind.OpenFileDirect, path);
+        }
+
+        if (card.Kind == PasteKind.File)
+        {
+            var path = (card.PrimaryFilePath ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(path))
+            {
+                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, string.Empty);
+            }
+
+            var checkFile = fileExists ?? File.Exists;
+            var checkDir = directoryExists ?? Directory.Exists;
+
+            if (checkDir(path))
+            {
+                return new ResolvedOpenTarget(OpenTargetKind.RevealFileInExplorer, path);
+            }
+
+            if (!checkFile(path))
+            {
+                return new ResolvedOpenTarget(OpenTargetKind.FileNotFound, path);
             }
 
             if (IsPreviewableMediaExtension(path))

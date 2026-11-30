@@ -1280,31 +1280,36 @@ internal static unsafe partial class Win32Interop
         return null;
     }
 
-    public static void OpenShellTarget(string target)
+    public static void OpenShellTarget(string target) => _ = TryOpenShellTarget(target);
+
+    public static bool TryOpenShellTarget(string target)
     {
         if (string.IsNullOrWhiteSpace(target))
         {
-            return;
+            return false;
         }
 
         try
         {
             Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            return true;
         }
         catch
         {
-            // Ignore shell launch errors for invalid/missing targets.
+            return false;
         }
     }
 
     /// <summary>
     /// Opens Windows Explorer with <paramref name="fullPath"/> selected without executing it.
     /// </summary>
-    public static void RevealFileInExplorer(string fullPath)
+    public static void RevealFileInExplorer(string fullPath) => _ = TryRevealFileInExplorer(fullPath);
+
+    public static bool TryRevealFileInExplorer(string fullPath)
     {
         if (string.IsNullOrWhiteSpace(fullPath))
         {
-            return;
+            return false;
         }
 
         nint pidl = 0;
@@ -1313,12 +1318,13 @@ internal static unsafe partial class Win32Interop
             var normalized = Path.GetFullPath(fullPath);
             if (SHParseDisplayName(normalized, 0, out pidl, 0, out _) == 0 && pidl != 0)
             {
-                _ = SHOpenFolderAndSelectItems(pidl, 0, 0, 0);
+                return SHOpenFolderAndSelectItems(pidl, 0, 0, 0) == 0;
             }
+            return false;
         }
         catch
         {
-            // Ignore invalid or inaccessible paths.
+            return false;
         }
         finally
         {

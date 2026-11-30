@@ -155,6 +155,7 @@ public sealed class HistoryStore : IDisposable
 
     private readonly IUiDispatcher _dispatcher;
     private readonly uint _pageLimit;
+    private readonly SerialClipboardWriteQueue _clipboardWriteQueue;
 
     private ICrossPasteHost? _host;
     private ISubscriptionHandle? _subscription;
@@ -185,7 +186,8 @@ public sealed class HistoryStore : IDisposable
     private HistoryCursor? _nextCursor;
     private bool _hasMore;
     private bool _isLoadingMore;
-    private long? _selectedPasteId;
+    private List<long> _selectedPasteIds = new();
+    private long? _lastInteractedPasteId;
     private long? _pendingCutPasteId;
     private string? _lastError;
 
@@ -203,10 +205,14 @@ public sealed class HistoryStore : IDisposable
     private long? _editingTagId;
     private DraftNewTag? _draftNewTag;
 
-    public HistoryStore(IUiDispatcher dispatcher, uint pageLimit = DefaultPageLimit)
+    public HistoryStore(
+        IUiDispatcher dispatcher,
+        uint pageLimit = DefaultPageLimit,
+        SerialClipboardWriteQueue? clipboardWriteQueue = null)
     {
         _dispatcher = dispatcher;
         _pageLimit = pageLimit == 0 ? DefaultPageLimit : pageLimit;
+        _clipboardWriteQueue = clipboardWriteQueue ?? SerialClipboardWriteQueue.Shared;
     }
 
     public event Action? StateChanged;
@@ -233,7 +239,95 @@ public sealed class HistoryStore : IDisposable
     public HistoryCursor? NextCursor => _nextCursor;
     public bool HasMore => HasCurrentGenerationResults && _hasMore;
     public bool IsLoadingMore => _isLoadingMore;
-    public long? SelectedPasteId => HasCurrentGenerationResults ? _selectedPasteId : null;
+
+    /// <summary>
+    /// Ordered IDs of currently selected cards (matching Kotlin <c>PasteSelectionViewModel</c>
+    /// and macOS <c>HistoryStore.selectedPasteIds</c>). Falls back to the first item when non-empty.
+    /// </summary>
+    public IReadOnlyList<long> SelectedPasteIds
+    {
+        get
+        {
+            if (!HasCurrentGenerationResults || _items.Count == 0)
+            {
+                return Array.Empty<long>();
+            }
+            if (_selectedPasteIds.Count > 0)
+            {
+                return _selectedPasteIds;
+            }
+            return [_items[0].Id];
+        }
+    }
+
+    public long? SelectedPasteId
+    {
+        get
+        {
+            var ids = SelectedPasteIds;
+            return ids.Count > 0 ? ids[0] : null;
+        }
+    }
+
+    /// <summary>
+    /// Most recently interacted card ID, used by the horizontal card strip to scroll the newly
+    /// Shift-clicked or arrow-navigated card into view.
+    /// </summary>
+    public long? PrimaryScrollTargetPasteId
+    {
+        get
+        {
+            if (!HasCurrentGenerationResults || _items.Count == 0)
+            {
+                return null;
+            }
+            if (_lastInteractedPasteId is long last && _items.Any(item => item.Id == last))
+            {
+                return last;
+            }
+            return SelectedPasteId;
+        }
+    }
+
+    public bool IsCardSelected(long pasteId)
+    {
+        var ids = SelectedPasteIds;
+        for (var i = 0; i < ids.Count; i++)
+        {
+            if (ids[i] == pasteId)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public IReadOnlyList<PasteCardViewModel> SelectedItems
+    {
+        get
+        {
+            var ids = SelectedPasteIds;
+            if (ids.Count == 0)
+            {
+                return Array.Empty<PasteCardViewModel>();
+            }
+            var byId = new Dictionary<long, PasteCardViewModel>(_items.Count);
+            foreach (var item in _items)
+            {
+                byId[item.Id] = item;
+            }
+            var result = new List<PasteCardViewModel>(ids.Count);
+            foreach (var id in ids)
+            {
+                if (byId.TryGetValue(id, out var card))
+                {
+                    result.Add(card);
+                }
+            }
+            return result;
+        }
+    }
+
     public long? PendingCutPasteId => _pendingCutPasteId;
     public string? LastError => _lastError;
     public bool IsAttached => _subscription is not null;
@@ -594,7 +688,13 @@ public sealed class HistoryStore : IDisposable
 
         if (_items.Count > 0)
         {
-            _selectedPasteId = _items[0].Id;
+            _selectedPasteIds = [_items[0].Id];
+            _lastInteractedPasteId = _items[0].Id;
+        }
+        else
+        {
+            _selectedPasteIds.Clear();
+            _lastInteractedPasteId = null;
         }
 
         if (queryChanged)
@@ -659,11 +759,77 @@ public sealed class HistoryStore : IDisposable
 
     public void SelectById(long? pasteId)
     {
-        if (_selectedPasteId == pasteId)
+        if (pasteId is long id)
+        {
+            if (_selectedPasteIds.Count == 1 && _selectedPasteIds[0] == id && _lastInteractedPasteId == id)
+            {
+                return;
+            }
+            _selectedPasteIds = [id];
+            _lastInteractedPasteId = id;
+        }
+        else
+        {
+            if (_selectedPasteIds.Count == 0 && _lastInteractedPasteId is null)
+            {
+                return;
+            }
+            _selectedPasteIds.Clear();
+            _lastInteractedPasteId = null;
+        }
+        NotifyChanged();
+    }
+
+    /// <summary>
+    /// Handles a card click with optional <c>Shift</c> modifier, matching Kotlin
+    /// <c>PasteSelectionViewModel.clickSelectedIndex</c> and macOS <c>HistoryStore.clickCard</c>:
+    /// - Without <c>Shift</c>: collapses selection to <paramref name="pasteId"/>.
+    /// - With <c>Shift</c>: toggles <paramref name="pasteId"/> in ordered multi-selection while
+    ///   always keeping at least one card selected.
+    /// </summary>
+    public void ClickCard(long pasteId, bool isShiftPressed)
+    {
+        if (!_items.Any(item => item.Id == pasteId))
         {
             return;
         }
-        _selectedPasteId = pasteId;
+
+        if (isShiftPressed)
+        {
+            var effective = ResolveEffectiveSelectedIds();
+            var existingIdx = effective.IndexOf(pasteId);
+            if (existingIdx >= 0)
+            {
+                if (effective.Count > 1)
+                {
+                    effective.RemoveAt(existingIdx);
+                }
+            }
+            else
+            {
+                effective.Add(pasteId);
+            }
+            _selectedPasteIds = effective;
+        }
+        else
+        {
+            _selectedPasteIds = [pasteId];
+        }
+
+        _lastInteractedPasteId = pasteId;
+        _focusedZone = SearchFocusZone.PasteList;
+        NotifyChanged();
+    }
+
+    /// <summary>
+    /// Resets multi-selection back to the first item after pasting (matching Kotlin
+    /// <c>PasteSelectionViewModel.toPaste()</c> clearing <c>_selectedIds</c>).
+    /// </summary>
+    public void ResetSelectionToFirst()
+    {
+        var nextId = _items.Count > 0 ? _items[0].Id : (long?)null;
+        _selectedPasteIds = nextId is long id ? [id] : new List<long>();
+        _lastInteractedPasteId = nextId;
         NotifyChanged();
     }
 
@@ -671,27 +837,66 @@ public sealed class HistoryStore : IDisposable
     {
         if (_items.Count == 0)
         {
-            _selectedPasteId = null;
+            _selectedPasteIds.Clear();
+            _lastInteractedPasteId = null;
             NotifyChanged();
             return;
         }
 
-        var currentIndex = _selectedPasteId is long id
-            ? _items.FindIndex(item => item.Id == id)
-            : -1;
+        var effective = ResolveEffectiveSelectedIds();
+        var minIndex = int.MaxValue;
+        var maxIndex = -1;
+        foreach (var id in effective)
+        {
+            var idx = _items.FindIndex(item => item.Id == id);
+            if (idx >= 0)
+            {
+                if (idx < minIndex) minIndex = idx;
+                if (idx > maxIndex) maxIndex = idx;
+            }
+        }
 
         int nextIndex;
-        if (currentIndex < 0)
+        if (maxIndex < 0)
         {
             nextIndex = delta >= 0 ? 0 : _items.Count - 1;
         }
+        else if (delta < 0)
+        {
+            nextIndex = Math.Clamp(minIndex + delta, 0, _items.Count - 1);
+        }
         else
         {
-            nextIndex = Math.Clamp(currentIndex + delta, 0, _items.Count - 1);
+            nextIndex = Math.Clamp(maxIndex + delta, 0, _items.Count - 1);
         }
 
-        _selectedPasteId = _items[nextIndex].Id;
+        var targetId = _items[nextIndex].Id;
+        _selectedPasteIds = [targetId];
+        _lastInteractedPasteId = targetId;
         NotifyChanged();
+    }
+
+    private List<long> ResolveEffectiveSelectedIds()
+    {
+        if (_items.Count == 0)
+        {
+            return new List<long>();
+        }
+        var validIds = new HashSet<long>(_items.Select(i => i.Id));
+        var resolved = new List<long>(_selectedPasteIds.Count);
+        var seen = new HashSet<long>();
+        foreach (var id in _selectedPasteIds)
+        {
+            if (validIds.Contains(id) && seen.Add(id))
+            {
+                resolved.Add(id);
+            }
+        }
+        if (resolved.Count == 0)
+        {
+            resolved.Add(_items[0].Id);
+        }
+        return resolved;
     }
 
     public PasteCardViewModel? GetTop9Item(int oneBasedIndex)
@@ -913,6 +1118,27 @@ public sealed class HistoryStore : IDisposable
             return;
         }
 
+        // Optimistically apply the new order immediately so the tag bar never snaps back
+        // while the background database write completes (matching macOS HistoryStore.reorderTags).
+        var byId = new Dictionary<long, PasteTagViewModel>(_tags.Count);
+        foreach (var tag in _tags)
+        {
+            byId[tag.Id] = tag;
+        }
+        var optimistic = new List<PasteTagViewModel>(orderedIds.Length);
+        foreach (var id in orderedIds)
+        {
+            if (byId.TryGetValue(id, out var tag))
+            {
+                optimistic.Add(tag);
+            }
+        }
+        if (optimistic.Count == _tags.Count)
+        {
+            _tags = optimistic;
+            NotifyChanged();
+        }
+
         try
         {
             await Task.Run(() => host.ReorderTags(orderedIds));
@@ -922,6 +1148,7 @@ public sealed class HistoryStore : IDisposable
         {
             _lastError = FfiErrorFormatter.Describe(error);
             NotifyChanged();
+            await RefreshTagsAsync();
         }
     }
 
@@ -1080,7 +1307,7 @@ public sealed class HistoryStore : IDisposable
 
         try
         {
-            await Task.Run(() => host.CopyPaste(pasteId, mode, updateCreateTime: false));
+            await _clipboardWriteQueue.RunAsync(() => host.CopyPaste(pasteId, mode, updateCreateTime: false));
             return null;
         }
         catch (CrossPasteException error)
@@ -1099,13 +1326,56 @@ public sealed class HistoryStore : IDisposable
 
         try
         {
-            await Task.Run(() => host.CutPaste(pasteId, CutUndoDelayMs));
+            await _clipboardWriteQueue.RunAsync(() => host.CutPaste(pasteId, CutUndoDelayMs));
             SetPendingCut(pasteId);
             return null;
         }
         catch (CrossPasteException error)
         {
             return FfiErrorFormatter.Describe(error);
+        }
+    }
+
+    public async Task<PasteEditOutcome> UpdatePasteColorAsync(
+        long pasteId,
+        int newColorArgb,
+        int originalColorArgb)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return new PasteEditOutcome.Conflict();
+        }
+
+        try
+        {
+            return await Task.Run(() => host.UpdatePasteColor(pasteId, newColorArgb, originalColorArgb));
+        }
+        catch (CrossPasteException error)
+        {
+            _lastError = FfiErrorFormatter.Describe(error);
+            NotifyChanged();
+            return new PasteEditOutcome.Conflict();
+        }
+    }
+
+    public async Task<string?> PrepareRtfTempFileAsync(long pasteId)
+    {
+        var host = _host;
+        if (host is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return await Task.Run(() => host.PrepareRtfTempFile(pasteId));
+        }
+        catch (CrossPasteException error)
+        {
+            _lastError = FfiErrorFormatter.Describe(error);
+            NotifyChanged();
+            return null;
         }
     }
 
@@ -1387,16 +1657,32 @@ public sealed class HistoryStore : IDisposable
     {
         if (_items.Count == 0)
         {
-            _selectedPasteId = null;
+            _selectedPasteIds.Clear();
+            _lastInteractedPasteId = null;
             return;
         }
 
-        if (_selectedPasteId is long id && _items.Any(item => item.Id == id))
+        var validIds = new HashSet<long>(_items.Select(item => item.Id));
+        var preserved = new List<long>(_selectedPasteIds.Count);
+        var seen = new HashSet<long>();
+        foreach (var id in _selectedPasteIds)
         {
-            return;
+            if (validIds.Contains(id) && seen.Add(id))
+            {
+                preserved.Add(id);
+            }
         }
 
-        _selectedPasteId = _items[0].Id;
+        if (preserved.Count == 0)
+        {
+            preserved.Add(_items[0].Id);
+        }
+
+        _selectedPasteIds = preserved;
+        if (_lastInteractedPasteId is not long last || !seen.Contains(last))
+        {
+            _lastInteractedPasteId = preserved[0];
+        }
     }
 
     private void CancelLoadMore()

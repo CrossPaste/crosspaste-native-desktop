@@ -68,6 +68,10 @@ public sealed partial class MainWindow : Window
     private bool _isPanelVisible;
     private bool _isShowingHeightPreview;
     private bool _isDetailDialogOpen;
+    private bool _isColorPickerOpen;
+    private bool _isCardDragActive;
+    private bool _firstLaunchCompleted;
+    private TutorialButtonControl? _tutorialButton;
     private double? _previewWindowHeight;
     private long _lastTaskbarDeactivateHideTickMs;
     private bool _trayDownDismissedPanel;
@@ -88,6 +92,19 @@ public sealed partial class MainWindow : Window
     private bool _isSearchBoxFocused;
     private string? _lastTagBarSignature;
     private Action? _commitActiveInlineTagEdit;
+
+    // Tag bar 200 ms press-and-hold drag reorder state (1:1 with Kotlin SearchTagsView.kt)
+    private readonly TagDragReorderState _tagDragState = new();
+    private readonly Dictionary<long, Border> _tagChipWrappersById = new();
+    private readonly Dictionary<long, Border> _tagChipInnersById = new();
+    private long? _tagPressCandidateId;
+    private uint _tagPressPointerId;
+    private Pointer? _tagPressPointer;
+    private double _tagPressStartX;
+    private double _tagLastPointerX;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _tagLongPressTimer;
+    private bool _suppressNextTagTap;
+    private Brush? _tagDragSavedChipBackground;
 
     private sealed record TypeFilterRowVisual(
         Border HighlightRing,
@@ -122,20 +139,21 @@ public sealed partial class MainWindow : Window
         _updateStore.OnUserCheckError = OnUserCheckError;
 
         _cardCallbacks = new PasteCardCallbacks(
-            OnSelect: pasteId => _historyStore.SelectById(pasteId),
-            OnDoubleTap: pasteId =>
+            OnSelect: (pasteId, isShiftPressed) => _historyStore.ClickCard(pasteId, isShiftPressed),
+            OnDoubleTap: (pasteId, isShiftPressed) =>
             {
-                if (!_historyStore.HasCurrentGenerationResults)
+                if (isShiftPressed || !_historyStore.HasCurrentGenerationResults)
                 {
                     return;
                 }
                 _historyStore.SelectById(pasteId);
                 TriggerPaste(pasteId, PasteWriteMode.Default);
             },
+            OnDragStateChanged: isDragging => _isCardDragActive = isDragging,
             OnCopy: pasteId => _ = HandleCopyPasteAsync(pasteId),
             OnCut: pasteId => _ = HandleCutPasteAsync(pasteId),
             OnEdit: HandleEditPaste,
-            OnOpen: HandleOpenPaste,
+            OnOpen: pasteId => _ = HandleOpenPasteAsync(pasteId),
             OnOpenDetail: pasteId => _ = HandleOpenDetailAsync(pasteId),
             OnDelete: pasteId => _ = _historyStore.DeletePasteAsync(pasteId),
             OnEditingTitleChanged: pasteId => _historyStore.EditingCardTitlePasteId = pasteId,
@@ -147,6 +165,14 @@ public sealed partial class MainWindow : Window
             OnLoadPasteDetailAsync: pasteId => _historyStore.GetPasteDetailAsync(pasteId));
 
         _palette = ResolveCurrentPalette();
+        _tutorialButton = new TutorialButtonControl(
+            text: _localeStore.T("getting_started"),
+            palette: _palette,
+            onClick: OpenTutorialAndDismiss,
+            fontFamilyUri: _settingsStore.Snapshot.Font);
+        _tutorialButton.SetShown(false);
+        TutorialButtonHost.Content = _tutorialButton;
+
         _searchToastOverlay = new NotificationToastOverlay(_notificationStore, _palette, topPadding: 12.0);
         SearchNotificationOverlayHost.Children.Add(_searchToastOverlay);
 
@@ -234,6 +260,10 @@ public sealed partial class MainWindow : Window
 
     public void ShowPanel()
     {
+        _pasteController.CancelPendingSequence();
+        CancelActiveTagDrag();
+        _isCardDragActive = false;
+
         Interlocked.Increment(ref _panelSessionId);
         _isShowingHeightPreview = false;
         _previewWindowHeight = null;
@@ -285,6 +315,7 @@ public sealed partial class MainWindow : Window
         _lastScrolledSelectedPasteId = null;
         _lastScrolledGeneration = 0;
         UpdateTargetAppBanner();
+        UpdateTutorialButtonVisibility();
         CardStripScrollViewer.ChangeView(0, null, null, disableAnimation: true);
         CardStripScrollbar.ResetVisibility();
 
@@ -325,6 +356,8 @@ public sealed partial class MainWindow : Window
         }
 
         FlushPendingInlineEdits();
+        CancelActiveTagDrag();
+        _isCardDragActive = false;
         _bubbleWindow?.HideBubble(restoreSearchFocus: false);
         CloseTypeFilterPopup(updateStore: false);
         _isPanelVisible = false;
@@ -575,6 +608,8 @@ public sealed partial class MainWindow : Window
         SearchBox.PlaceholderText = _localeStore.T("search_clipboard");
         QuickPasteDoubleClickButton.Content = _localeStore.T("double_click");
         CancelCutLabel.Text = _localeStore.T("cancel_cut");
+        _tutorialButton?.UpdateVisuals(_localeStore.T("getting_started"), _palette, fontUri);
+        UpdateTutorialButtonVisibility();
         UpdateTargetAppBanner();
         UpdateSearchBoxIndicator();
         UpdateFocusRingVisuals();
@@ -755,7 +790,9 @@ public sealed partial class MainWindow : Window
             searchHwnd: _hwnd,
             managementHwnd: managementHwnd,
             effectiveTargetHwnd: effectiveTarget,
-            isTargetOwnedByCurrentProcess: Win32Interop.IsWindowOwnedByCurrentProcess(effectiveTarget));
+            isTargetOwnedByCurrentProcess: Win32Interop.IsWindowOwnedByCurrentProcess(effectiveTarget),
+            isColorPickerOpen: _isColorPickerOpen,
+            isCardDragActive: _isCardDragActive);
 
         if (!shouldDismiss)
         {
@@ -859,7 +896,7 @@ public sealed partial class MainWindow : Window
                     userInitiated: true);
                 break;
             case MenuCmdFaq:
-                Win32Interop.OpenShellTarget("https://crosspaste.com/docs/faq");
+                Win32Interop.OpenShellTarget(CrossPasteWebUrlBuilder.FaqUrl(_localeStore.Snapshot.Locale));
                 break;
             case MenuCmdQuit:
                 QuitApplication();
@@ -879,6 +916,21 @@ public sealed partial class MainWindow : Window
                 AttachStoresToActiveHost(running.SyncStatus);
                 InstallPlatformHooks();
                 ApplyThemeAndLocaleVisuals();
+                var isFirstLaunch = _lifecycle.ActiveHost?.IsFirstLaunch() ?? false;
+                if (!_launchOptions.StartMinimized)
+                {
+                    FirstLaunchHandler.HandleFirstLaunch(
+                        firstLaunch: isFirstLaunch,
+                        firstLaunchCompleted: _firstLaunchCompleted,
+                        showMainWindow: () => OpenManagementWindow(
+                            route: MainWindowRoute.Devices,
+                            trigger: MainWindowTrigger.System),
+                        markFirstLaunchCompleted: MarkFirstLaunchCompleted);
+                    if (!isFirstLaunch)
+                    {
+                        ShowPanel();
+                    }
+                }
                 break;
 
             case HostLifecycleState.AlreadyRunning already:
@@ -969,6 +1021,8 @@ public sealed partial class MainWindow : Window
         }
         _isQuitting = true;
 
+        _pasteController.CancelPendingSequence();
+        CancelActiveTagDrag();
         CleanupPlatformHooks();
         ShutdownHostSynchronously();
         _ = Win32Interop.RelaunchCurrentProcess();
@@ -1088,7 +1142,7 @@ public sealed partial class MainWindow : Window
     {
         var metrics = new SearchWindowMetrics(EffectiveSearchWindowHeight);
         var items = _historyStore.Items;
-        var selectedId = _historyStore.SelectedPasteId;
+        var scrollTargetId = _historyStore.PrimaryScrollTargetPasteId;
         var showTop9 = _historyStore.ShowTop9Badges;
 
         var sameOrder = !forceRebind
@@ -1121,7 +1175,7 @@ public sealed partial class MainWindow : Window
                         _localeStore,
                         _historyStore.Tags,
                         _historyStore.ConnectedDevices,
-                        isSelected: selectedId == item.Id,
+                        isSelected: _historyStore.IsCardSelected(item.Id),
                         showTop9: showTop9,
                         relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
                         syncProgress: _historyStore.GetSyncProgress(item.Id),
@@ -1164,7 +1218,7 @@ public sealed partial class MainWindow : Window
                     _localeStore,
                     _historyStore.Tags,
                     _historyStore.ConnectedDevices,
-                    isSelected: selectedId == item.Id,
+                    isSelected: _historyStore.IsCardSelected(item.Id),
                     showTop9: showTop9,
                     relativeTime: _historyStore.GetRelativeTimeLabel(item.Id),
                     syncProgress: _historyStore.GetSyncProgress(item.Id),
@@ -1204,9 +1258,9 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        if (selectedId != _lastScrolledSelectedPasteId || _historyStore.DisplayedGeneration != _lastScrolledGeneration)
+        if (scrollTargetId != _lastScrolledSelectedPasteId || _historyStore.DisplayedGeneration != _lastScrolledGeneration)
         {
-            _lastScrolledSelectedPasteId = selectedId;
+            _lastScrolledSelectedPasteId = scrollTargetId;
             _lastScrolledGeneration = _historyStore.DisplayedGeneration;
             EnsureSelectedCardVisible(metrics);
         }
@@ -1221,7 +1275,7 @@ public sealed partial class MainWindow : Window
 
     private void EnsureSelectedCardVisible(SearchWindowMetrics metrics)
     {
-        if (_historyStore.SelectedPasteId is not long selectedId)
+        if (_historyStore.PrimaryScrollTargetPasteId is not long selectedId)
         {
             return;
         }
@@ -1254,7 +1308,14 @@ public sealed partial class MainWindow : Window
 
     private void RebuildTagBar(bool forceRebuild = false)
     {
+        // Never tear down the tag bar while an active press-and-hold drag is holding pointer capture.
+        if (_tagDragState.DraggingTagId is not null)
+        {
+            return;
+        }
+
         var tags = _historyStore.Tags;
+        _tagDragState.SyncFromSource(tags);
         var isTagBarFocused = _historyStore.FocusedZone == SearchFocusZone.TagBar;
         var localeSnap = _localeStore.Snapshot;
 
@@ -1280,6 +1341,8 @@ public sealed partial class MainWindow : Window
         _lastTagBarSignature = nextSig;
 
         _commitActiveInlineTagEdit = null;
+        _tagChipWrappersById.Clear();
+        _tagChipInnersById.Clear();
         TagBarPanel.Children.Clear();
 
         for (var i = 0; i < tags.Count; i++)
@@ -1378,17 +1441,24 @@ public sealed partial class MainWindow : Window
         chip.Tapped += (_, e) =>
         {
             e.Handled = true;
+            if (_suppressNextTagTap)
+            {
+                _suppressNextTagTap = false;
+                return;
+            }
             _historyStore.ToggleTagFilter(capturedId);
         };
         chip.DoubleTapped += (_, e) =>
         {
             e.Handled = true;
+            CancelActiveTagDrag();
             _historyStore.EditingTagId = capturedId;
         };
 
         chip.ContextFlyout = BuildTagContextFlyout(tag);
 
-        return new Border
+        var transform = new CompositeTransform();
+        var wrapper = new Border
         {
             CornerRadius = new CornerRadius(18),
             BorderThickness = new Thickness(1.5),
@@ -1396,8 +1466,279 @@ public sealed partial class MainWindow : Window
                 ? ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary)
                 : new SolidColorBrush(Colors.Transparent),
             Padding = new Thickness(1),
+            RenderTransformOrigin = new global::Windows.Foundation.Point(0.5, 0.5),
+            RenderTransform = transform,
             Child = chip,
         };
+
+        wrapper.PointerPressed += (sender, e) => OnTagChipPointerPressed(capturedId, wrapper, e);
+        wrapper.PointerMoved += (sender, e) => OnTagChipPointerMoved(capturedId, wrapper, e);
+        wrapper.PointerReleased += (sender, e) => OnTagChipPointerReleased(capturedId, wrapper, e);
+        wrapper.PointerCanceled += (sender, e) => OnTagChipPointerCanceled(capturedId, wrapper);
+        wrapper.PointerCaptureLost += (sender, e) => OnTagChipPointerCanceled(capturedId, wrapper);
+
+        _tagChipWrappersById[capturedId] = wrapper;
+        _tagChipInnersById[capturedId] = chip;
+        return wrapper;
+    }
+
+    private void OnTagChipPointerPressed(long tagId, Border wrapper, PointerRoutedEventArgs e)
+    {
+        if (_historyStore.IsEditingTag)
+        {
+            return;
+        }
+
+        var point = e.GetCurrentPoint(TagBarPanel);
+        if (!point.Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+
+        CancelTagLongPressTimer();
+        _suppressNextTagTap = false;
+        _tagPressCandidateId = tagId;
+        _tagPressPointerId = e.Pointer.PointerId;
+        _tagPressPointer = e.Pointer;
+        _tagPressStartX = point.Position.X;
+        _tagLastPointerX = point.Position.X;
+
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(TagDragReorderState.LongPressTimeoutMs);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            CancelTagLongPressTimer();
+            BeginTagDragIfStillPressed(tagId, wrapper);
+        };
+        _tagLongPressTimer = timer;
+        timer.Start();
+    }
+
+    private void BeginTagDragIfStillPressed(long tagId, Border wrapper)
+    {
+        if (_tagPressCandidateId != tagId || _tagPressPointer is null || _historyStore.IsEditingTag)
+        {
+            return;
+        }
+
+        if (!Win32Interop.IsPrimaryMouseButtonDown())
+        {
+            ClearTagPressCandidate();
+            return;
+        }
+
+        if (!_tagChipWrappersById.TryGetValue(tagId, out var currentWrapper) || !ReferenceEquals(currentWrapper, wrapper))
+        {
+            return;
+        }
+
+        _tagDragState.SyncFromSource(_historyStore.Tags);
+        var initialDriftX = _tagLastPointerX - _tagPressStartX;
+        _tagDragState.StartDrag(tagId, initialDriftX);
+        _suppressNextTagTap = true;
+        wrapper.CapturePointer(_tagPressPointer);
+
+        // Apply 1:1 Kotlin tagDragVisuals: elevated Z-index, 1.05x lift scale, solid occluding background.
+        Canvas.SetZIndex(wrapper, 10);
+        if (wrapper.RenderTransform is CompositeTransform ct)
+        {
+            ct.TranslateX = _tagDragState.DragOffsetX;
+            ct.ScaleX = TagDragReorderState.DragLiftScale;
+            ct.ScaleY = TagDragReorderState.DragLiftScale;
+        }
+        if (_tagChipInnersById.TryGetValue(tagId, out var innerChip))
+        {
+            _tagDragSavedChipBackground = innerChip.Background;
+            innerChip.Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.SurfaceContainerHighest);
+        }
+    }
+
+    private void OnTagChipPointerMoved(long tagId, Border wrapper, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerId != _tagPressPointerId)
+        {
+            return;
+        }
+
+        var point = e.GetCurrentPoint(TagBarPanel);
+        var currentX = point.Position.X;
+
+        if (!_tagDragState.IsDragging(tagId))
+        {
+            if (_tagPressCandidateId == tagId)
+            {
+                // Motion during the 200 ms long-press wait does NOT cancel the gesture (matches Kotlin).
+                _tagLastPointerX = currentX;
+            }
+            return;
+        }
+
+        e.Handled = true;
+        var deltaX = currentX - _tagLastPointerX;
+        _tagLastPointerX = currentX;
+
+        var framesById = CaptureTagChipFrames(draggingId: tagId);
+        if (_tagDragState.HandleDragMove(deltaX, framesById, out var fromIndex, out var toIndex))
+        {
+            if (fromIndex >= 0
+                && toIndex >= 0
+                && fromIndex < TagBarPanel.Children.Count
+                && toIndex < TagBarPanel.Children.Count)
+            {
+                TagBarPanel.Children.Move((uint)fromIndex, (uint)toIndex);
+                TagBarPanel.UpdateLayout();
+            }
+        }
+
+        if (wrapper.RenderTransform is CompositeTransform ct)
+        {
+            ct.TranslateX = _tagDragState.DragOffsetX;
+        }
+
+        // Gentle horizontal edge auto-scroll when dragging inside an overflowing tag strip.
+        var viewportPoint = e.GetCurrentPoint(TagBarScrollViewer).Position;
+        var viewportWidth = TagBarScrollViewer.ViewportWidth;
+        if (viewportWidth > 0 && TagBarScrollViewer.ScrollableWidth > 0)
+        {
+            const double edgeZone = 28.0;
+            const double scrollStep = 14.0;
+            if (viewportPoint.X < edgeZone && TagBarScrollViewer.HorizontalOffset > 0)
+            {
+                TagBarScrollViewer.ChangeView(Math.Max(0, TagBarScrollViewer.HorizontalOffset - scrollStep), null, null, disableAnimation: true);
+            }
+            else if (viewportPoint.X > viewportWidth - edgeZone && TagBarScrollViewer.HorizontalOffset < TagBarScrollViewer.ScrollableWidth)
+            {
+                TagBarScrollViewer.ChangeView(Math.Min(TagBarScrollViewer.ScrollableWidth, TagBarScrollViewer.HorizontalOffset + scrollStep), null, null, disableAnimation: true);
+            }
+        }
+    }
+
+    private void OnTagChipPointerReleased(long tagId, Border wrapper, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerId != _tagPressPointerId)
+        {
+            return;
+        }
+
+        CancelTagLongPressTimer();
+        var wasDragging = _tagDragState.IsDragging(tagId);
+        ClearTagPressCandidate();
+
+        if (!wasDragging)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        ResetDraggedChipVisuals(tagId, wrapper);
+        // Finalize BEFORE ReleasePointerCapture: WinUI 3 raises PointerCaptureLost synchronously
+        // inside ReleasePointerCapture, which would otherwise trigger CancelActiveTagDrag and
+        // revert the completed reorder.
+        var reorderedIds = _tagDragState.FinalizeDrag(_historyStore.Tags);
+        wrapper.ReleasePointerCapture(e.Pointer);
+
+        if (reorderedIds is not null)
+        {
+            _ = _historyStore.ReorderTagsAsync(reorderedIds);
+        }
+        else
+        {
+            RebuildTagBar(forceRebuild: true);
+        }
+    }
+
+    private void OnTagChipPointerCanceled(long tagId, Border wrapper)
+    {
+        if (_tagPressCandidateId == tagId || _tagDragState.IsDragging(tagId))
+        {
+            CancelActiveTagDrag();
+        }
+    }
+
+    private Dictionary<long, TagChipFrame> CaptureTagChipFrames(long draggingId)
+    {
+        var frames = new Dictionary<long, TagChipFrame>(_tagChipWrappersById.Count);
+        foreach (var (id, chipWrapper) in _tagChipWrappersById)
+        {
+            try
+            {
+                var origin = chipWrapper.TransformToVisual(TagBarPanel).TransformPoint(new global::Windows.Foundation.Point(0, 0));
+                var minX = origin.X;
+                if (id == draggingId && chipWrapper.RenderTransform is CompositeTransform ct)
+                {
+                    // Remove the active visual translation so frames match the un-translated layout slot.
+                    minX -= ct.TranslateX;
+                }
+                frames[id] = new TagChipFrame(minX, chipWrapper.ActualWidth);
+            }
+            catch
+            {
+                // Ignore if element is temporarily detached.
+            }
+        }
+        return frames;
+    }
+
+    private void ResetDraggedChipVisuals(long tagId, Border wrapper)
+    {
+        Canvas.SetZIndex(wrapper, 0);
+        if (wrapper.RenderTransform is CompositeTransform ct)
+        {
+            ct.TranslateX = 0;
+            ct.ScaleX = 1.0;
+            ct.ScaleY = 1.0;
+        }
+        if (_tagChipInnersById.TryGetValue(tagId, out var innerChip) && _tagDragSavedChipBackground is not null)
+        {
+            innerChip.Background = _tagDragSavedChipBackground;
+        }
+        _tagDragSavedChipBackground = null;
+    }
+
+    private void CancelActiveTagDrag()
+    {
+        CancelTagLongPressTimer();
+        var draggingId = _tagDragState.DraggingTagId;
+        var pointer = _tagPressPointer;
+        ClearTagPressCandidate();
+
+        if (draggingId is long id)
+        {
+            if (_tagChipWrappersById.TryGetValue(id, out var wrapper))
+            {
+                ResetDraggedChipVisuals(id, wrapper);
+                if (pointer is not null)
+                {
+                    try
+                    {
+                        wrapper.ReleasePointerCapture(pointer);
+                    }
+                    catch
+                    {
+                        // Ignore capture release errors during teardown.
+                    }
+                }
+            }
+            _tagDragState.CancelDrag(_historyStore.Tags);
+            RebuildTagBar(forceRebuild: true);
+        }
+    }
+
+    private void CancelTagLongPressTimer()
+    {
+        if (_tagLongPressTimer is not null)
+        {
+            _tagLongPressTimer.Stop();
+            _tagLongPressTimer = null;
+        }
+    }
+
+    private void ClearTagPressCandidate()
+    {
+        _tagPressCandidateId = null;
+        _tagPressPointerId = 0;
+        _tagPressPointer = null;
     }
 
     /// <summary>
@@ -2060,6 +2401,18 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_isColorPickerOpen || _isDetailDialogOpen)
+        {
+            return;
+        }
+
+        if (_tagDragState.DraggingTagId is not null && e.Key == VirtualKey.Escape)
+        {
+            CancelActiveTagDrag();
+            e.Handled = true;
+            return;
+        }
+
         if (_historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
         {
             return;
@@ -2168,7 +2521,11 @@ public sealed partial class MainWindow : Window
 
     private void RootGrid_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Handled || _historyStore.IsEditingTag || _historyStore.EditingCardTitlePasteId.HasValue)
+        if (e.Handled
+            || _isColorPickerOpen
+            || _isDetailDialogOpen
+            || _historyStore.IsEditingTag
+            || _historyStore.EditingCardTitlePasteId.HasValue)
         {
             return;
         }
@@ -2208,9 +2565,13 @@ public sealed partial class MainWindow : Window
         switch (action)
         {
             case SearchWindowKeyAction.Paste:
-                if (_historyStore.HasCurrentGenerationResults && _historyStore.SelectedPasteId is long pasteId)
+                if (_historyStore.HasCurrentGenerationResults)
                 {
-                    TriggerPaste(pasteId, PasteWriteMode.Default);
+                    var selectedIds = _historyStore.SelectedPasteIds;
+                    if (selectedIds.Count > 0)
+                    {
+                        TriggerSequentialPaste(selectedIds.ToArray(), PasteWriteMode.Default);
+                    }
                 }
                 break;
 
@@ -2372,6 +2733,16 @@ public sealed partial class MainWindow : Window
 
     private void TriggerPaste(long pasteId, PasteWriteMode mode)
     {
+        TriggerSequentialPaste([pasteId], mode);
+    }
+
+    private void TriggerSequentialPaste(IReadOnlyList<long> pasteIds, PasteWriteMode mode)
+    {
+        if (pasteIds.Count == 0)
+        {
+            return;
+        }
+
         var host = _lifecycle.ActiveHost;
         if (host is null)
         {
@@ -2383,8 +2754,8 @@ public sealed partial class MainWindow : Window
         var sessionId = Volatile.Read(ref _panelSessionId);
         var preparedHideForSession = false;
 
-        _pasteController.PerformPaste(
-            pasteId,
+        var started = _pasteController.PerformSequentialPaste(
+            pasteIds,
             mode,
             host,
             onBeforeFocusRestore: () =>
@@ -2419,6 +2790,17 @@ public sealed partial class MainWindow : Window
             onComplete: OnPasteCompleted,
             pasteSpec: _shortcutsStore.PasteKeySpec,
             onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily());
+
+        if (!started)
+        {
+            ShowNotice("Paste already in progress…", InfoBarSeverity.Informational);
+            return;
+        }
+
+        if (pasteIds.Count > 1)
+        {
+            _historyStore.ResetSelectionToFirst();
+        }
     }
 
     private void OnPasteCompleted(PasteDispatchResult result)
@@ -2804,7 +3186,7 @@ public sealed partial class MainWindow : Window
             messageType: saved ? NotificationMessageType.Success : NotificationMessageType.Error);
     }
 
-    private void HandleOpenPaste(long pasteId)
+    private async Task HandleOpenPasteAsync(long pasteId)
     {
         var card = _historyStore.Items.FirstOrDefault(i => i.Id == pasteId);
         if (card is null)
@@ -2815,14 +3197,135 @@ public sealed partial class MainWindow : Window
         var resolved = OpenTargetResolver.Resolve(card);
         switch (resolved.Kind)
         {
+            case OpenTargetKind.OpenColorPicker:
+                if (card.ColorArgb is int initialArgb)
+                {
+                    await HandleOpenColorPickerAsync(pasteId, initialArgb);
+                }
+                break;
+
+            case OpenTargetKind.OpenRtfExternal:
+                await HandleOpenRtfExternalAsync(pasteId);
+                break;
+
             case OpenTargetKind.OpenUrl:
+                if (Win32Interop.TryOpenShellTarget(resolved.Target))
+                {
+                    if (_isPanelVisible)
+                    {
+                        HidePanel(restorePreviousFocus: false);
+                    }
+                }
+                else
+                {
+                    _notificationStore.PushLocal(
+                        title: _localeStore.T("failed_to_open_link"),
+                        message: resolved.Target,
+                        messageType: NotificationMessageType.Error);
+                }
+                break;
+
             case OpenTargetKind.OpenFileDirect:
-                Win32Interop.OpenShellTarget(resolved.Target);
+                if (Win32Interop.TryOpenShellTarget(resolved.Target))
+                {
+                    if (_isPanelVisible)
+                    {
+                        HidePanel(restorePreviousFocus: false);
+                    }
+                }
+                else
+                {
+                    _notificationStore.PushLocal(
+                        title: _localeStore.T("failed_to_open_file"),
+                        messageType: NotificationMessageType.Error);
+                }
                 break;
 
             case OpenTargetKind.RevealFileInExplorer:
-                Win32Interop.RevealFileInExplorer(resolved.Target);
+                if (Win32Interop.TryRevealFileInExplorer(resolved.Target))
+                {
+                    if (_isPanelVisible)
+                    {
+                        HidePanel(restorePreviousFocus: false);
+                    }
+                }
+                else
+                {
+                    _notificationStore.PushLocal(
+                        title: _localeStore.T("failed_to_browse_file_pasteboard"),
+                        messageType: NotificationMessageType.Error);
+                }
                 break;
+
+            case OpenTargetKind.FileNotFound:
+                _notificationStore.PushLocal(
+                    title: _localeStore.T("file_not_found"),
+                    messageType: NotificationMessageType.Error);
+                break;
+        }
+    }
+
+    private async Task HandleOpenColorPickerAsync(long pasteId, int originalArgb)
+    {
+        if (!_isPanelVisible || _isQuitting || _isColorPickerOpen || _isDetailDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        var sessionId = Volatile.Read(ref _panelSessionId);
+        _isColorPickerOpen = true;
+        int? pickedArgb;
+        try
+        {
+            pickedArgb = await ColorPickerDialog.ShowAsync(
+                RootGrid.XamlRoot,
+                originalArgb,
+                _palette,
+                _localeStore,
+                requestedTheme: _palette.IsDark ? ElementTheme.Dark : ElementTheme.Light);
+        }
+        finally
+        {
+            _isColorPickerOpen = false;
+        }
+
+        if (pickedArgb is not int nextArgb || _isQuitting || Volatile.Read(ref _panelSessionId) != sessionId)
+        {
+            return;
+        }
+
+        var outcome = await _historyStore.UpdatePasteColorAsync(pasteId, nextArgb, originalArgb);
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        var saved = outcome is PasteEditOutcome.Updated;
+        _notificationStore.PushLocal(
+            title: _localeStore.T(saved ? "save_successful" : "save_failed"),
+            messageType: saved ? NotificationMessageType.Success : NotificationMessageType.Error);
+    }
+
+    private async Task HandleOpenRtfExternalAsync(long pasteId)
+    {
+        var path = await _historyStore.PrepareRtfTempFileAsync(pasteId);
+        if (_isQuitting)
+        {
+            return;
+        }
+
+        if (!string.IsNullOrEmpty(path) && Win32Interop.TryOpenShellTarget(path))
+        {
+            if (_isPanelVisible)
+            {
+                HidePanel(restorePreviousFocus: false);
+            }
+        }
+        else
+        {
+            _notificationStore.PushLocal(
+                title: _localeStore.T("failed_to_open_rtf_pasteboard"),
+                messageType: NotificationMessageType.Error);
         }
     }
 
@@ -2888,9 +3391,13 @@ public sealed partial class MainWindow : Window
 
     private void QuickPasteKeycap_Click(object sender, RoutedEventArgs e)
     {
-        if (_historyStore.HasCurrentGenerationResults && _historyStore.SelectedPasteId is long pasteId)
+        if (_historyStore.HasCurrentGenerationResults)
         {
-            TriggerPaste(pasteId, PasteWriteMode.Default);
+            var selectedIds = _historyStore.SelectedPasteIds;
+            if (selectedIds.Count > 0)
+            {
+                TriggerSequentialPaste(selectedIds.ToArray(), PasteWriteMode.Default);
+            }
         }
     }
 
@@ -2985,6 +3492,27 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void MarkFirstLaunchCompleted()
+    {
+        _firstLaunchCompleted = true;
+        _managementWindow?.SetFirstLaunchCompleted(true);
+        UpdateTutorialButtonVisibility();
+    }
+
+    private void UpdateTutorialButtonVisibility()
+    {
+        var shouldShow = FirstLaunchHandler.ShouldShowTutorialButton(
+            _firstLaunchCompleted,
+            _settingsStore.Snapshot.ShowTutorial);
+        _tutorialButton?.SetShown(shouldShow);
+    }
+
+    private void OpenTutorialAndDismiss()
+    {
+        Win32Interop.OpenShellTarget(CrossPasteWebUrlBuilder.TutorialUrl(_localeStore.Snapshot.Locale));
+        _settingsStore.Update(new SettingsPatch(ShowTutorial: false));
+    }
+
     public void OpenManagementWindow(
         MainWindowRoute? route = MainWindowRoute.Devices,
         MainWindowTrigger trigger = MainWindowTrigger.User)
@@ -3001,6 +3529,8 @@ public sealed partial class MainWindow : Window
             onPreviewSearchWindowHeight: PreviewSearchWindowHeight,
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
             onQuitApplication: QuitApplication,
+            onOpenTutorial: OpenTutorialAndDismiss,
+            firstLaunchCompleted: _firstLaunchCompleted,
             initialRoute: route ?? MainWindowRoute.Devices);
 
         _managementWindow.ShowRoute(route, trigger: trigger);
@@ -3064,6 +3594,8 @@ public sealed partial class MainWindow : Window
         }
         _isQuitting = true;
 
+        _pasteController.CancelPendingSequence();
+        CancelActiveTagDrag();
         CleanupPlatformHooks();
         ShutdownHostSynchronously();
         Close();

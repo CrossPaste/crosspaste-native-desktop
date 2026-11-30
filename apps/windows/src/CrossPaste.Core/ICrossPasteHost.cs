@@ -23,6 +23,8 @@ public interface ICrossPasteHost : IDisposable
     PasteEditSession LoadPasteForEdit(long pasteId);
     PasteEditOutcome UpdatePasteTextContent(long pasteId, string text, string originalContentHash);
     PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash);
+    PasteEditOutcome UpdatePasteColor(long pasteId, int newColorArgb, int originalColorArgb);
+    string PrepareRtfTempFile(long pasteId);
     void UpdatePasteTitle(long pasteId, string title);
     void DeletePaste(long pasteId);
 
@@ -157,6 +159,10 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.UpdatePasteTextContent(pasteId, text, originalContentHash);
     public PasteEditOutcome UpdatePasteRichTextContent(long pasteId, RichTextDocument document, string originalContentHash)
         => _inner.UpdatePasteRichTextContent(pasteId, document, originalContentHash);
+    public PasteEditOutcome UpdatePasteColor(long pasteId, int newColorArgb, int originalColorArgb)
+        => _inner.UpdatePasteColor(pasteId, newColorArgb, originalColorArgb);
+    public string PrepareRtfTempFile(long pasteId)
+        => _inner.PrepareRtfTempFile(pasteId);
     public void UpdatePasteTitle(long pasteId, string title) => _inner.UpdatePasteTitle(pasteId, title);
     public void DeletePaste(long pasteId) => _inner.DeletePaste(pasteId);
 

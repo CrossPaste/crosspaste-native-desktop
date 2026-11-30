@@ -1576,7 +1576,7 @@ internal static class SettingsPagesBuilder
                 subtitle: ctx.LocaleStore.T("getting_started_desc"),
                 icon: CrossPasteIcon.School,
                 iconColor: ctx.Palette.IconColors.Green,
-                onClick: () => Win32Interop.OpenShellTarget("https://crosspaste.com/tutorial/pasteboard")),
+                onClick: () => Win32Interop.OpenShellTarget(CrossPasteWebUrlBuilder.TutorialUrl(ctx.LocaleStore.Snapshot.Locale))),
             CreateRowDivider(ctx),
             CreateNavRow(
                 ctx,

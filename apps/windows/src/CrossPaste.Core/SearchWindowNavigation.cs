@@ -1,3 +1,5 @@
+using CrossPaste.FFI;
+
 namespace CrossPaste.Core;
 
 public enum SearchFocusZone
@@ -284,5 +286,157 @@ public sealed class TitleEditCommitter
         {
             onFailure();
         }
+    }
+}
+
+public readonly record struct TagChipFrame(double MinX, double Width)
+{
+    public double MidX => MinX + Width / 2.0;
+    public double MaxX => MinX + Width;
+}
+
+/// <summary>
+/// Pure horizontal center-crossed-center drag reorder state for tag chips, matching Kotlin
+/// <c>SearchTagsView.kt</c> (<c>TagDragState</c>) and macOS <c>TagDragReorderState</c>.
+/// </summary>
+public sealed class TagDragReorderState
+{
+    public const int LongPressTimeoutMs = 200;
+    public const double DragLiftScale = 1.05;
+
+    private List<PasteTagViewModel> _displayList;
+
+    public TagDragReorderState(IEnumerable<PasteTagViewModel>? initial = null)
+    {
+        _displayList = initial is null ? new List<PasteTagViewModel>() : new List<PasteTagViewModel>(initial);
+    }
+
+    public IReadOnlyList<PasteTagViewModel> DisplayList => _displayList;
+    public long? DraggingTagId { get; private set; }
+    public double DragOffsetX { get; private set; }
+
+    public bool IsDragging(long tagId) => DraggingTagId == tagId;
+
+    public void SyncFromSource(IReadOnlyList<PasteTagViewModel> source)
+    {
+        if (DraggingTagId is null)
+        {
+            _displayList = new List<PasteTagViewModel>(source);
+        }
+    }
+
+    public void StartDrag(long tagId, double initialDriftX = 0.0)
+    {
+        DraggingTagId = tagId;
+        DragOffsetX = initialDriftX;
+    }
+
+    /// <summary>
+    /// Updates horizontal drag offset and swaps once the dragged chip's center crosses a
+    /// neighbor's center. Returns <c>true</c> if a swap occurred (along with <paramref name="fromIndex"/>
+    /// and <paramref name="toIndex"/> so the UI can move the chip in-place without breaking pointer capture).
+    /// </summary>
+    public bool HandleDragMove(
+        double deltaX,
+        IReadOnlyDictionary<long, TagChipFrame> framesById,
+        out int fromIndex,
+        out int toIndex)
+    {
+        fromIndex = -1;
+        toIndex = -1;
+        DragOffsetX += deltaX;
+
+        if (DraggingTagId is not long draggingId
+            || !framesById.TryGetValue(draggingId, out var draggedFrame))
+        {
+            return false;
+        }
+
+        var draggedCenter = draggedFrame.MidX + DragOffsetX;
+
+        long? targetId = null;
+        TagChipFrame targetFrame = default;
+        foreach (var (otherId, otherFrame) in framesById)
+        {
+            if (otherId == draggingId)
+            {
+                continue;
+            }
+            var otherCenter = otherFrame.MidX;
+            var crossed = otherFrame.MinX > draggedFrame.MinX
+                ? draggedCenter > otherCenter
+                : otherFrame.MinX < draggedFrame.MinX && draggedCenter < otherCenter;
+            if (crossed)
+            {
+                targetId = otherId;
+                targetFrame = otherFrame;
+                break;
+            }
+        }
+
+        if (targetId is not long swapTargetId)
+        {
+            return false;
+        }
+
+        var from = _displayList.FindIndex(t => t.Id == draggingId);
+        var to = _displayList.FindIndex(t => t.Id == swapTargetId);
+        if (from < 0 || to < 0 || from == to)
+        {
+            return false;
+        }
+
+        // Compensate using the dragged chip's post-swap layout origin (accounting for unequal widths):
+        // - Moving right: dragged chip lands at `target.MaxX - draggedFrame.Width`.
+        // - Moving left: dragged chip lands at `target.MinX`.
+        var newDraggedMinX = targetFrame.MinX > draggedFrame.MinX
+            ? targetFrame.MaxX - draggedFrame.Width
+            : targetFrame.MinX;
+        DragOffsetX += draggedFrame.MinX - newDraggedMinX;
+
+        var moved = _displayList[from];
+        _displayList.RemoveAt(from);
+        _displayList.Insert(to, moved);
+
+        fromIndex = from;
+        toIndex = to;
+        return true;
+    }
+
+    /// <summary>
+    /// Clears drag state and returns the new ordered IDs if changed relative to <paramref name="persisted"/>,
+    /// else <c>null</c>.
+    /// </summary>
+    public long[]? FinalizeDrag(IReadOnlyList<PasteTagViewModel> persisted)
+    {
+        var finalIds = _displayList.Select(t => t.Id).ToArray();
+        DraggingTagId = null;
+        DragOffsetX = 0.0;
+
+        if (finalIds.Length == persisted.Count)
+        {
+            var same = true;
+            for (var i = 0; i < finalIds.Length; i++)
+            {
+                if (finalIds[i] != persisted[i].Id)
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if (same)
+            {
+                return null;
+            }
+        }
+
+        return finalIds;
+    }
+
+    public void CancelDrag(IReadOnlyList<PasteTagViewModel> persisted)
+    {
+        _displayList = new List<PasteTagViewModel>(persisted);
+        DraggingTagId = null;
+        DragOffsetX = 0.0;
     }
 }
