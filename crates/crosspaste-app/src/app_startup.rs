@@ -1,9 +1,10 @@
 //! Launch-at-login service, ported from Kotlin `DesktopAppStartUpService` / `MacAppStartUpService` /
-//! `WindowsAppStartUpService`.
+//! `WindowsAppStartUpService` / `LinuxAppStartUpService`.
 //!
 //! Only interactive GUI sessions invoke this service (Kotlin guards `followConfig()` behind
 //! `!headless`), and non-production (`debug_assertions`) builds are a no-op so development
-//! never modifies the user's real `~/Library/LaunchAgents` or Windows `HKCU\...\Run` entry.
+//! never modifies the user's real `~/Library/LaunchAgents`, Windows `HKCU\...\Run`, or Linux
+//! `~/.config/autostart` entry.
 
 use std::fs;
 use std::io;
@@ -472,14 +473,201 @@ mod win_reg {
     }
 }
 
+/// Linux XDG autostart desktop entry filename used by Kotlin (`LinuxAppStartUpService`).
+pub const LINUX_AUTOSTART_FILE: &str = "crosspaste.desktop";
+const LINUX_AUTOSTART_REL_DIR: &str = ".config/autostart";
+
+/// Linux XDG autostart manager (`$XDG_CONFIG_HOME/autostart/crosspaste.desktop`, defaulting to
+/// `~/.config/autostart/crosspaste.desktop`), ported from Kotlin `LinuxAppStartUpService`.
+pub struct LinuxAppStartUpService {
+    desktop_file_path: PathBuf,
+    executable_path: PathBuf,
+}
+
+impl LinuxAppStartUpService {
+    pub fn new(home_dir: &Path, executable_path: impl Into<PathBuf>) -> Self {
+        let desktop_file_path = home_dir
+            .join(LINUX_AUTOSTART_REL_DIR)
+            .join(LINUX_AUTOSTART_FILE);
+        Self {
+            desktop_file_path,
+            executable_path: executable_path.into(),
+        }
+    }
+
+    pub fn with_config_dir(config_dir: &Path, executable_path: impl Into<PathBuf>) -> Self {
+        let desktop_file_path = config_dir.join("autostart").join(LINUX_AUTOSTART_FILE);
+        Self {
+            desktop_file_path,
+            executable_path: executable_path.into(),
+        }
+    }
+
+    pub fn for_current_app() -> io::Result<Self> {
+        let executable_path = std::env::current_exe()?;
+        if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            return Ok(Self::with_config_dir(&xdg_config, executable_path));
+        }
+        let home_dir = paths::home_dir()?;
+        Ok(Self::new(&home_dir, executable_path))
+    }
+
+    pub fn desktop_file_path(&self) -> &Path {
+        &self.desktop_file_path
+    }
+
+    pub fn follow_config(&self, enable_auto_start_up: bool) {
+        if enable_auto_start_up {
+            self.make_auto_start_up();
+        } else {
+            self.remove_auto_start_up();
+        }
+    }
+
+    pub fn is_auto_start_up(&self) -> bool {
+        self.desktop_file_path.exists()
+    }
+
+    pub fn make_auto_start_up(&self) {
+        if self.is_auto_start_up() {
+            return;
+        }
+        tracing::info!(
+            path = %self.desktop_file_path.display(),
+            "Make Linux auto startup"
+        );
+        let content = render_linux_autostart_desktop(&self.executable_path);
+        if let Err(error) =
+            OneFilePersist::new(self.desktop_file_path.clone()).save_bytes(content.as_bytes())
+        {
+            tracing::error!(
+                path = %self.desktop_file_path.display(),
+                %error,
+                "Failed to make Linux auto startup"
+            );
+        }
+    }
+
+    pub fn remove_auto_start_up(&self) {
+        if !self.is_auto_start_up() {
+            return;
+        }
+        tracing::info!(
+            path = %self.desktop_file_path.display(),
+            "Remove Linux auto startup"
+        );
+        match fs::remove_file(&self.desktop_file_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::error!(
+                    path = %self.desktop_file_path.display(),
+                    %error,
+                    "Failed to remove Linux auto startup"
+                );
+            }
+        }
+    }
+}
+
+fn render_linux_autostart_desktop(executable_path: &Path) -> String {
+    let exec_cmd = format!(
+        "{} {MINIMIZE_ARG}",
+        format_desktop_exec_arg(&executable_path.to_string_lossy())
+    );
+    let exec_value = escape_desktop_entry_string(&exec_cmd);
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={APP_NAME}\n\
+         Exec={exec_value}\n\
+         Categories=Utility\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n\
+         X-GNOME-Autostart-Delay=10\n\
+         X-MATE-Autostart-Delay=10\n\
+         X-KDE-autostart-after=panel"
+    )
+}
+
+/// Formats an executable path for the `Exec` command-line layer of the freedesktop Desktop Entry
+/// specification (before Desktop Entry `string` value escaping).
+///
+/// Leaves clean paths untouched (matching Kotlin's `Exec=/path/to/crosspaste --minimize`) and
+/// quotes/escapes paths containing whitespace or freedesktop reserved characters, plus escaping
+/// literal `%` as `%%` so it is not interpreted as a desktop field code.
+fn format_desktop_exec_arg(raw: &str) -> String {
+    let needs_quoting = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                )
+        });
+    if !needs_quoting {
+        return raw.replace('%', "%%");
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Escapes a value according to the freedesktop Desktop Entry `string` type rules (`\\`, `\n`,
+/// `\r`, `\t`, and leading space `\s`), so parsers like GLib `GKeyFile` decode the exact `Exec`
+/// command string without rejecting command-layer escapes such as `\$` or `\"`.
+fn escape_desktop_entry_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 => out.push_str("\\s"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Cross-platform wrapper matching Kotlin `DesktopAppStartUpService`.
 ///
 /// Operations are gated by `is_production` (`!cfg!(debug_assertions)`) so debug builds never
-/// touch OS login items. Linux backend comes with its platform layer.
+/// touch OS login items.
 pub struct DesktopAppStartUpService {
     is_production: bool,
     macos: Option<MacAppStartUpService>,
     windows: Option<WindowsAppStartUpService>,
+    linux: Option<LinuxAppStartUpService>,
 }
 
 impl DesktopAppStartUpService {
@@ -489,6 +677,7 @@ impl DesktopAppStartUpService {
                 is_production: false,
                 macos: None,
                 windows: None,
+                linux: None,
             });
         }
         let macos = if cfg!(target_os = "macos") {
@@ -501,10 +690,16 @@ impl DesktopAppStartUpService {
         } else {
             None
         };
+        let linux = if cfg!(target_os = "linux") {
+            Some(LinuxAppStartUpService::for_current_app()?)
+        } else {
+            None
+        };
         Ok(Self {
             is_production: true,
             macos,
             windows,
+            linux,
         })
     }
 
@@ -514,6 +709,7 @@ impl DesktopAppStartUpService {
             is_production,
             macos: Some(macos),
             windows: None,
+            linux: None,
         }
     }
 
@@ -523,6 +719,17 @@ impl DesktopAppStartUpService {
             is_production,
             macos: None,
             windows: Some(windows),
+            linux: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_linux(is_production: bool, linux: LinuxAppStartUpService) -> Self {
+        Self {
+            is_production,
+            macos: None,
+            windows: None,
+            linux: Some(linux),
         }
     }
 
@@ -535,6 +742,9 @@ impl DesktopAppStartUpService {
         }
         if let Some(windows) = &self.windows {
             windows.follow_config(enable_auto_start_up);
+        }
+        if let Some(linux) = &self.linux {
+            linux.follow_config(enable_auto_start_up);
         }
     }
 
@@ -549,6 +759,10 @@ impl DesktopAppStartUpService {
                 .windows
                 .as_ref()
                 .is_some_and(WindowsAppStartUpService::is_auto_start_up)
+            || self
+                .linux
+                .as_ref()
+                .is_some_and(LinuxAppStartUpService::is_auto_start_up)
     }
 
     pub fn make_auto_start_up(&self) {
@@ -561,6 +775,9 @@ impl DesktopAppStartUpService {
         if let Some(windows) = &self.windows {
             windows.make_auto_start_up();
         }
+        if let Some(linux) = &self.linux {
+            linux.make_auto_start_up();
+        }
     }
 
     pub fn remove_auto_start_up(&self) {
@@ -572,6 +789,9 @@ impl DesktopAppStartUpService {
         }
         if let Some(windows) = &self.windows {
             windows.remove_auto_start_up();
+        }
+        if let Some(linux) = &self.linux {
+            linux.remove_auto_start_up();
         }
     }
 }
@@ -924,5 +1144,206 @@ mod tests {
         assert!(prod.is_auto_start_up());
         prod.follow_config(false);
         assert!(!prod.is_auto_start_up());
+    }
+
+    /// Matches Kotlin `LinuxAppStartUpService.makeAutoStartUp` (`DesktopAppStartUpService.kt:309-334`).
+    #[test]
+    fn linux_autostart_desktop_matches_kotlin_format() {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new("/opt/crosspaste/bin/crosspaste-linux");
+        let service = LinuxAppStartUpService::new(home.path(), exe);
+
+        assert!(!service.is_auto_start_up());
+        service.make_auto_start_up();
+        assert!(service.is_auto_start_up());
+
+        let expected = "\
+[Desktop Entry]
+Type=Application
+Name=CrossPaste
+Exec=/opt/crosspaste/bin/crosspaste-linux --minimize
+Categories=Utility
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=10
+X-MATE-Autostart-Delay=10
+X-KDE-autostart-after=panel";
+        assert_eq!(
+            service.desktop_file_path(),
+            home.path().join(".config/autostart/crosspaste.desktop")
+        );
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            expected
+        );
+
+        // Does not overwrite existing desktop entry.
+        fs::write(service.desktop_file_path(), "custom").unwrap();
+        service.make_auto_start_up();
+        assert_eq!(
+            fs::read_to_string(service.desktop_file_path()).unwrap(),
+            "custom"
+        );
+
+        service.follow_config(false);
+        assert!(!service.is_auto_start_up());
+        service.remove_auto_start_up();
+        assert!(!service.is_auto_start_up());
+    }
+
+    /// Strict freedesktop Desktop Entry `string` value unescaper (matching GLib `GKeyFile`):
+    /// only `\s`, `\n`, `\t`, `\r`, and `\\` are valid escape sequences.
+    fn unescape_desktop_entry_string(raw: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                other => return Err(format!("invalid Desktop Entry escape: \\{other:?}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parses a decoded freedesktop `Exec` command string into argv tokens (with `%%` → `%`).
+    fn parse_desktop_exec_args(exec_value: &str) -> Result<Vec<String>, String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_token = false;
+        let mut in_quotes = false;
+        let mut chars = exec_value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                match ch {
+                    '"' => in_quotes = false,
+                    '\\' => match chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => current.push(esc),
+                        other => return Err(format!("invalid Exec quote escape: \\{other:?}")),
+                    },
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        current.push('%');
+                    }
+                    _ => current.push(ch),
+                }
+            } else {
+                match ch {
+                    '"' => {
+                        in_quotes = true;
+                        in_token = true;
+                    }
+                    c if c.is_ascii_whitespace() => {
+                        if in_token {
+                            args.push(std::mem::take(&mut current));
+                            in_token = false;
+                        }
+                    }
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        in_token = true;
+                        current.push('%');
+                    }
+                    _ => {
+                        in_token = true;
+                        current.push(ch);
+                    }
+                }
+            }
+        }
+        if in_quotes {
+            return Err("unterminated quote in Exec".into());
+        }
+        if in_token {
+            args.push(current);
+        }
+        Ok(args)
+    }
+
+    #[test]
+    fn linux_autostart_quotes_spaces_and_escapes_special_exec_chars() {
+        let cases = [
+            "/opt/crosspaste/bin/crosspaste-linux",
+            "/home/user/My Apps/100%$CrossPaste/crosspaste-linux",
+            r#"/home/user/a\b"c`d'e/crosspaste-linux"#,
+            "/home/user/tab\there/100%/crosspaste-linux",
+        ];
+
+        for raw_exe in cases {
+            let config_dir = tempfile::tempdir().unwrap();
+            let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), raw_exe);
+            service.make_auto_start_up();
+            let content = fs::read_to_string(service.desktop_file_path()).unwrap();
+            let raw_exec = content
+                .lines()
+                .find_map(|line| line.strip_prefix("Exec="))
+                .expect("Exec= line missing");
+
+            // Layer 2 (GKeyFile string unescape) -> Layer 1 (Exec argument unquote)
+            let decoded_string = unescape_desktop_entry_string(raw_exec)
+                .unwrap_or_else(|e| panic!("GKeyFile rejected {raw_exec:?}: {e}"));
+            let argv = parse_desktop_exec_args(&decoded_string)
+                .unwrap_or_else(|e| panic!("Exec parser rejected {decoded_string:?}: {e}"));
+            assert_eq!(argv, vec![raw_exe.to_owned(), "--minimize".to_owned()]);
+        }
+
+        // Verify the exact serialized form for `$` + `%` + spaces includes double-backslash `\\$`.
+        let config_dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("/home/user/My Apps/100%$CrossPaste/crosspaste-linux");
+        let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), exe);
+        service.make_auto_start_up();
+        let content = fs::read_to_string(service.desktop_file_path()).unwrap();
+        assert!(content.contains(
+            "Exec=\"/home/user/My Apps/100%%\\\\$CrossPaste/crosspaste-linux\" --minimize"
+        ));
+    }
+
+    #[test]
+    fn linux_autostart_production_gating_delegates_and_dev_is_noop() {
+        let home = tempfile::tempdir().unwrap();
+        let dev = DesktopAppStartUpService::with_linux(
+            false,
+            LinuxAppStartUpService::new(home.path(), "/usr/bin/crosspaste-linux"),
+        );
+        dev.follow_config(true);
+        assert!(!dev.is_auto_start_up());
+        assert!(
+            !home
+                .path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
+
+        let prod = DesktopAppStartUpService::with_linux(
+            true,
+            LinuxAppStartUpService::new(home.path(), "/usr/bin/crosspaste-linux"),
+        );
+        prod.follow_config(true);
+        assert!(prod.is_auto_start_up());
+        assert!(
+            home.path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
+
+        prod.follow_config(false);
+        assert!(!prod.is_auto_start_up());
+        assert!(
+            !home
+                .path()
+                .join(".config/autostart/crosspaste.desktop")
+                .exists()
+        );
     }
 }

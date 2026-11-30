@@ -401,6 +401,7 @@ impl ShellController {
         banner_label.set_wrap(true);
         banner_label.set_xalign(0.0);
         banner_label.add_css_class("cp-banner-warn");
+        banner_label.set_visible(!capabilities.background_capture.is_available());
         root.append(&banner_label);
 
         // History list inside ScrolledWindow.
@@ -955,6 +956,7 @@ impl ShellController {
         self.banner_label.remove_css_class("cp-banner-error");
         self.banner_label.add_css_class(css_class);
         self.banner_label.set_text(text);
+        self.banner_label.set_visible(!text.is_empty());
     }
 
     fn sync_load_more_button(&self) {
