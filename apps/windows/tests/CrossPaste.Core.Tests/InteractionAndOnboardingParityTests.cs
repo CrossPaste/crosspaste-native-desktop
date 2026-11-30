@@ -867,4 +867,105 @@ public sealed class InteractionAndOnboardingParityTests
         Assert.Equal([2L, 1L, 3L], commits[0]);
         Assert.Equal([3L, 2L, 1L], commits[1]);
     }
+
+    [Fact]
+    public async Task HistoryStore_DelayedStaleTagRefreshNeverRevertsOrderAfterReorderCompletes()
+    {
+        var reorderEntered = new ManualResetEventSlim(false);
+        var allowReorderFinish = new ManualResetEventSlim(false);
+        var staleRefreshEntered = new ManualResetEventSlim(false);
+        var allowStaleRefreshFinish = new ManualResetEventSlim(false);
+        var listCallCount = 0;
+
+        var host = new FakeHost();
+        host.StoredTags.Add(new PasteTagViewModel(1, "One", 1, 1));
+        host.StoredTags.Add(new PasteTagViewModel(2, "Two", 2, 2));
+        host.StoredTags.Add(new PasteTagViewModel(3, "Three", 3, 3));
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+        await store.RefreshTagsAsync();
+        Assert.Equal([1L, 2L, 3L], store.Tags.Select(t => t.Id).ToArray());
+
+        // 1. Start a stale refresh BEFORE reorder, read [1, 2, 3], then hold it until AFTER reorder finishes
+        host.OnListTags = () =>
+        {
+            var call = Interlocked.Increment(ref listCallCount);
+            if (call == 1)
+            {
+                var stale = host.StoredTags.ToArray();
+                staleRefreshEntered.Set();
+                allowStaleRefreshFinish.Wait(TimeSpan.FromSeconds(5));
+                return stale;
+            }
+            return host.StoredTags.ToArray();
+        };
+        host.OnReorderTags = _ =>
+        {
+            reorderEntered.Set();
+            allowReorderFinish.Wait(TimeSpan.FromSeconds(5));
+        };
+
+        var preReorderRefresh = store.RefreshTagsAsync();
+        Assert.True(staleRefreshEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // 2. Start reorder [3, 2, 1] and also invoke RefreshTagsAsync while reorder is in flight
+        var reorderTask = store.ReorderTagsAsync([3L, 2L, 1L]);
+        Assert.True(reorderEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        // Refresh initiated while reorder is in flight is skipped immediately (does not even call ListTags)
+        var duringReorderRefresh = store.RefreshTagsAsync();
+        Assert.True(duringReorderRefresh.IsCompletedSuccessfully);
+        Assert.Equal(1, Volatile.Read(ref listCallCount));
+
+        // 3. Complete reorder and its final post-reorder refresh -> both DB and UI are [3, 2, 1]
+        allowReorderFinish.Set();
+        await reorderTask;
+        Assert.Equal([3L, 2L, 1L], host.StoredTags.Select(t => t.Id).ToArray());
+        Assert.Equal([3L, 2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+
+        // 4. Release the delayed pre-reorder stale snapshot [1, 2, 3] -> MUST be dropped
+        allowStaleRefreshFinish.Set();
+        await preReorderRefresh;
+        Assert.Equal([3L, 2L, 1L], host.StoredTags.Select(t => t.Id).ToArray());
+        Assert.Equal([3L, 2L, 1L], store.Tags.Select(t => t.Id).ToArray());
+    }
+
+    [Fact]
+    public async Task HistoryStore_OutOfOrderTagRefreshesNeverOverwriteNewerSnapshot()
+    {
+        var firstEntered = new ManualResetEventSlim(false);
+        var allowFirstFinish = new ManualResetEventSlim(false);
+        var callCount = 0;
+
+        var host = new FakeHost();
+        host.StoredTags.Add(new PasteTagViewModel(1, "Initial", 1, 1));
+
+        using var store = new HistoryStore(ImmediateUiDispatcher.Instance, clipboardWriteQueue: new SerialClipboardWriteQueue());
+        store.Attach(host);
+        await store.RefreshTagsAsync();
+
+        host.OnListTags = () =>
+        {
+            var call = Interlocked.Increment(ref callCount);
+            if (call == 1)
+            {
+                firstEntered.Set();
+                allowFirstFinish.Wait(TimeSpan.FromSeconds(5));
+                return [new PasteTagViewModel(1, "Stale", 1, 1)];
+            }
+            return [new PasteTagViewModel(1, "Fresh", 1, 1), new PasteTagViewModel(2, "New", 2, 2)];
+        };
+
+        var olderRefresh = store.RefreshTagsAsync();
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds(5)));
+
+        var newerRefresh = store.RefreshTagsAsync();
+        await newerRefresh;
+        Assert.Equal(["Fresh", "New"], store.Tags.Select(t => t.Name).ToArray());
+
+        allowFirstFinish.Set();
+        await olderRefresh;
+        Assert.Equal(["Fresh", "New"], store.Tags.Select(t => t.Name).ToArray());
+    }
 }

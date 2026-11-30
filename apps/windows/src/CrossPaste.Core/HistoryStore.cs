@@ -159,6 +159,7 @@ public sealed class HistoryStore : IDisposable
     private readonly SemaphoreSlim _tagReorderGate = new(1, 1);
     private long _tagReorderVersion;
     private long _inFlightTagReorders;
+    private long _tagRefreshSequence;
 
     private ICrossPasteHost? _host;
     private ISubscriptionHandle? _subscription;
@@ -960,13 +961,14 @@ public sealed class HistoryStore : IDisposable
     public Task RefreshTagsAsync()
     {
         var host = _host;
-        if (host is null)
+        if (host is null || Volatile.Read(ref _inFlightTagReorders) > 0)
         {
             return Task.CompletedTask;
         }
 
         var epoch = _subscriptionEpoch;
         var startReorderVersion = Volatile.Read(ref _tagReorderVersion);
+        var refreshSeq = Interlocked.Increment(ref _tagRefreshSequence);
         return Task.Run(() =>
         {
             try
@@ -976,7 +978,8 @@ public sealed class HistoryStore : IDisposable
                 {
                     if (epoch != _subscriptionEpoch
                         || Volatile.Read(ref _tagReorderVersion) != startReorderVersion
-                        || Volatile.Read(ref _inFlightTagReorders) > 0)
+                        || Volatile.Read(ref _inFlightTagReorders) > 0
+                        || Volatile.Read(ref _tagRefreshSequence) != refreshSeq)
                     {
                         return;
                     }
@@ -1127,6 +1130,7 @@ public sealed class HistoryStore : IDisposable
         var epoch = _subscriptionEpoch;
         var orderCopy = orderedIds.ToArray();
         var mutationVersion = Interlocked.Increment(ref _tagReorderVersion);
+        Interlocked.Increment(ref _tagRefreshSequence);
         Interlocked.Increment(ref _inFlightTagReorders);
 
         // Optimistically apply the new order immediately so the tag bar never snaps back

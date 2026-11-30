@@ -136,6 +136,7 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<long, RichTextDocument, string, PasteEditOutcome>? OnUpdatePasteRichTextContent { get; set; }
     public Func<long, int, int, PasteEditOutcome>? OnUpdatePasteColor { get; set; }
     public Func<long, string>? OnPrepareRtfTempFile { get; set; }
+    public Func<PasteTagViewModel[]>? OnListTags { get; set; }
     public Action<long[]>? OnReorderTags { get; set; }
 
     public string AppInstanceId() => InstanceId;
@@ -269,7 +270,7 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public void CancelCut(long pasteId) => CancelledCutIds.Add(pasteId);
 
-    public PasteTagViewModel[] ListTags() => StoredTags.ToArray();
+    public PasteTagViewModel[] ListTags() => OnListTags is not null ? OnListTags() : StoredTags.ToArray();
 
     public PasteTagViewModel CreateTag(string name, long color)
     {
