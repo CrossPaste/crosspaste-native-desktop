@@ -574,12 +574,16 @@ impl LinuxAppStartUpService {
 }
 
 fn render_linux_autostart_desktop(executable_path: &Path) -> String {
-    let exe = format_desktop_exec_arg(&executable_path.to_string_lossy());
+    let exec_cmd = format!(
+        "{} {MINIMIZE_ARG}",
+        format_desktop_exec_arg(&executable_path.to_string_lossy())
+    );
+    let exec_value = escape_desktop_entry_string(&exec_cmd);
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Name={APP_NAME}\n\
-         Exec={exe} {MINIMIZE_ARG}\n\
+         Exec={exec_value}\n\
          Categories=Utility\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n\
@@ -589,7 +593,8 @@ fn render_linux_autostart_desktop(executable_path: &Path) -> String {
     )
 }
 
-/// Formats an executable path for a freedesktop `Exec=` line.
+/// Formats an executable path for the `Exec` command-line layer of the freedesktop Desktop Entry
+/// specification (before Desktop Entry `string` value escaping).
 ///
 /// Leaves clean paths untouched (matching Kotlin's `Exec=/path/to/crosspaste --minimize`) and
 /// quotes/escapes paths containing whitespace or freedesktop reserved characters, plus escaping
@@ -633,6 +638,24 @@ fn format_desktop_exec_arg(raw: &str) -> String {
         }
     }
     out.push('"');
+    out
+}
+
+/// Escapes a value according to the freedesktop Desktop Entry `string` type rules (`\\`, `\n`,
+/// `\r`, `\t`, and leading space `\s`), so parsers like GLib `GKeyFile` decode the exact `Exec`
+/// command string without rejecting command-layer escapes such as `\$` or `\"`.
+fn escape_desktop_entry_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' ' if idx == 0 => out.push_str("\\s"),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 
@@ -1168,16 +1191,121 @@ X-KDE-autostart-after=panel";
         assert!(!service.is_auto_start_up());
     }
 
+    /// Strict freedesktop Desktop Entry `string` value unescaper (matching GLib `GKeyFile`):
+    /// only `\s`, `\n`, `\t`, `\r`, and `\\` are valid escape sequences.
+    fn unescape_desktop_entry_string(raw: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '\\' {
+                out.push(ch);
+                continue;
+            }
+            match chars.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                other => return Err(format!("invalid Desktop Entry escape: \\{other:?}")),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parses a decoded freedesktop `Exec` command string into argv tokens (with `%%` → `%`).
+    fn parse_desktop_exec_args(exec_value: &str) -> Result<Vec<String>, String> {
+        let mut args = Vec::new();
+        let mut current = String::new();
+        let mut in_token = false;
+        let mut in_quotes = false;
+        let mut chars = exec_value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                match ch {
+                    '"' => in_quotes = false,
+                    '\\' => match chars.next() {
+                        Some(esc @ ('"' | '`' | '$' | '\\')) => current.push(esc),
+                        other => return Err(format!("invalid Exec quote escape: \\{other:?}")),
+                    },
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        current.push('%');
+                    }
+                    _ => current.push(ch),
+                }
+            } else {
+                match ch {
+                    '"' => {
+                        in_quotes = true;
+                        in_token = true;
+                    }
+                    c if c.is_ascii_whitespace() => {
+                        if in_token {
+                            args.push(std::mem::take(&mut current));
+                            in_token = false;
+                        }
+                    }
+                    '%' => {
+                        if chars.next() != Some('%') {
+                            return Err("unescaped % field code in Exec".into());
+                        }
+                        in_token = true;
+                        current.push('%');
+                    }
+                    _ => {
+                        in_token = true;
+                        current.push(ch);
+                    }
+                }
+            }
+        }
+        if in_quotes {
+            return Err("unterminated quote in Exec".into());
+        }
+        if in_token {
+            args.push(current);
+        }
+        Ok(args)
+    }
+
     #[test]
     fn linux_autostart_quotes_spaces_and_escapes_special_exec_chars() {
+        let cases = [
+            "/opt/crosspaste/bin/crosspaste-linux",
+            "/home/user/My Apps/100%$CrossPaste/crosspaste-linux",
+            r#"/home/user/a\b"c`d'e/crosspaste-linux"#,
+            "/home/user/tab\there/100%/crosspaste-linux",
+        ];
+
+        for raw_exe in cases {
+            let config_dir = tempfile::tempdir().unwrap();
+            let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), raw_exe);
+            service.make_auto_start_up();
+            let content = fs::read_to_string(service.desktop_file_path()).unwrap();
+            let raw_exec = content
+                .lines()
+                .find_map(|line| line.strip_prefix("Exec="))
+                .expect("Exec= line missing");
+
+            // Layer 2 (GKeyFile string unescape) -> Layer 1 (Exec argument unquote)
+            let decoded_string = unescape_desktop_entry_string(raw_exec)
+                .unwrap_or_else(|e| panic!("GKeyFile rejected {raw_exec:?}: {e}"));
+            let argv = parse_desktop_exec_args(&decoded_string)
+                .unwrap_or_else(|e| panic!("Exec parser rejected {decoded_string:?}: {e}"));
+            assert_eq!(argv, vec![raw_exe.to_owned(), "--minimize".to_owned()]);
+        }
+
+        // Verify the exact serialized form for `$` + `%` + spaces includes double-backslash `\\$`.
         let config_dir = tempfile::tempdir().unwrap();
         let exe = Path::new("/home/user/My Apps/100%$CrossPaste/crosspaste-linux");
         let service = LinuxAppStartUpService::with_config_dir(config_dir.path(), exe);
-
         service.make_auto_start_up();
         let content = fs::read_to_string(service.desktop_file_path()).unwrap();
         assert!(content.contains(
-            "Exec=\"/home/user/My Apps/100%%\\$CrossPaste/crosspaste-linux\" --minimize"
+            "Exec=\"/home/user/My Apps/100%%\\\\$CrossPaste/crosspaste-linux\" --minimize"
         ));
     }
 

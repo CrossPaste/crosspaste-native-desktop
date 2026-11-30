@@ -36,8 +36,8 @@ use super::mime::{
 use super::wayland::{create_nonblocking_pipe, drain_pipe, wake_pipe};
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(2);
-const TARGETS_PROBE_TIMEOUT_CHANGE: Duration = Duration::from_millis(300);
-const TARGETS_PROBE_TIMEOUT_READ: Duration = Duration::from_millis(2000);
+/// Readiness timeout for X11/XWayland `TARGETS` probing, matching Kotlin `CLIPBOARD_READY_TIMEOUT_MS`.
+const TARGETS_PROBE_TIMEOUT: Duration = Duration::from_millis(2000);
 const PROBE_NOTIFY_TIMEOUT: Duration = Duration::from_millis(200);
 const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const SELECTION_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -46,12 +46,26 @@ const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 /// Fallback chunk size for outgoing `INCR` transfers (256 KiB).
 const OUTGOING_INCR_CHUNK_BYTES: usize = 256 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetsProbeResult {
+    /// Owner answered `TARGETS` with this exact list of advertised target names.
+    Ready(Vec<String>),
+    /// `CLIPBOARD` currently has no selection owner (`owner == 0`).
+    NoOwner,
+    /// `CLIPBOARD` had an owner (or display query failed), but `TARGETS` could not be read before
+    /// the deadline.
+    Unavailable,
+}
+
 #[derive(Debug, Clone, Default)]
 struct X11SnapshotMeta {
     change_count: i64,
     own_written: bool,
     own_local_only: bool,
     active_app: Option<LinuxActiveApp>,
+    /// Cached `TARGETS` snapshot probed for `change_count`, so `change()` and `read()` evaluate
+    /// privacy/origin markers and select formats from the exact same `TARGETS` answer.
+    probed_targets: Option<Vec<String>>,
 }
 
 type SubscriberEntry = (u64, Arc<dyn Fn() + Send + Sync>);
@@ -230,6 +244,7 @@ impl X11Backend {
             own_written: false,
             own_local_only: false,
             active_app: None,
+            probed_targets: None,
         }));
         let subscribers = Arc::new(SubscriberRegistry::default());
         let alive = Arc::new(AtomicBool::new(true));
@@ -278,9 +293,14 @@ impl X11Backend {
     }
 
     pub(crate) fn change(&self, known: i64) -> PasteboardChange {
-        let (change_count, own_written, own_local_only) = {
+        let (change_count, own_written, own_local_only, cached_targets) = {
             let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            (guard.change_count, guard.own_written, guard.own_local_only)
+            (
+                guard.change_count,
+                guard.own_written,
+                guard.own_local_only,
+                guard.probed_targets.clone(),
+            )
         };
         if change_count == known {
             return PasteboardChange {
@@ -299,12 +319,57 @@ impl X11Backend {
             };
         }
 
-        let targets = probe_clipboard_targets(TARGETS_PROBE_TIMEOUT_CHANGE).unwrap_or_default();
-        PasteboardChange {
-            change_count,
-            remote: RemoteSource::Local,
-            from_crosspaste: is_from_crosspaste(&targets),
-            concealed: is_concealed(&targets),
+        if let Some(targets) = cached_targets {
+            return PasteboardChange {
+                change_count,
+                remote: RemoteSource::Local,
+                from_crosspaste: is_from_crosspaste(&targets),
+                concealed: is_concealed(&targets),
+            };
+        }
+
+        match probe_clipboard_targets(TARGETS_PROBE_TIMEOUT) {
+            TargetsProbeResult::Ready(targets) => {
+                let from_crosspaste = is_from_crosspaste(&targets);
+                let concealed = is_concealed(&targets);
+                let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.change_count == change_count && !guard.own_written {
+                    guard.probed_targets = Some(targets);
+                }
+                PasteboardChange {
+                    change_count,
+                    remote: RemoteSource::Local,
+                    from_crosspaste,
+                    concealed,
+                }
+            }
+            TargetsProbeResult::NoOwner => {
+                let mut guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.change_count == change_count && !guard.own_written {
+                    guard.probed_targets = Some(Vec::new());
+                }
+                PasteboardChange {
+                    change_count,
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: false,
+                }
+            }
+            TargetsProbeResult::Unavailable => {
+                // Fail safe: if `TARGETS` could not be inspected within the readiness window,
+                // never allow uninspected content (which may carry `x-kde-passwordManagerHint`)
+                // through to capture.
+                warn!(
+                    "X11 CLIPBOARD TARGETS probe timed out at change_count={change_count}; \
+                     skipping capture to avoid bypassing privacy hints"
+                );
+                PasteboardChange {
+                    change_count,
+                    remote: RemoteSource::Local,
+                    from_crosspaste: false,
+                    concealed: true,
+                }
+            }
         }
     }
 
@@ -332,7 +397,16 @@ impl X11Backend {
             return build_contents_from_reader(&mimes, |mime| map.get(mime).map(|b| b.to_vec()));
         }
 
-        read_external_clipboard()
+        let (expected_change_count, cached_targets) = {
+            let guard = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.change_count, guard.probed_targets.clone())
+        };
+
+        let contents = read_external_clipboard(cached_targets)?;
+        if self.change_count() != expected_change_count {
+            return None;
+        }
+        Some(contents)
     }
 
     pub(crate) fn write(&self, contents: &PasteboardContents, local_only: bool) -> Option<i64> {
@@ -586,6 +660,7 @@ fn handle_write_selection(
     guard.own_written = true;
     guard.own_local_only = local_only;
     guard.active_app = None;
+    guard.probed_targets = None;
     Some(guard.change_count)
 }
 
@@ -621,16 +696,19 @@ fn handle_x11_event(
                 guard.own_written = false;
                 guard.own_local_only = false;
                 guard.active_app = active_app;
+                guard.probed_targets = None;
             }
             subscribers.notify_all();
         }
         Event::SelectionClear(ev) if ev.selection == atoms.clipboard => {
             owned_by_atom.clear();
             owned_order.clear();
-            outgoing_incrs.clear();
+            // Per ICCCM, keep already-initiated `outgoing_incrs` alive so in-flight incremental
+            // transfers finish via `PropertyNotify(DELETE)` (or expire on their 30 s timeout).
             let mut guard = meta.lock().unwrap_or_else(|e| e.into_inner());
             guard.own_written = false;
             guard.own_local_only = false;
+            guard.probed_targets = None;
         }
         Event::SelectionRequest(req) => {
             serve_selection_request(
@@ -886,20 +964,42 @@ fn advance_outgoing_incr(
 
 // ---- External X11 Clipboard Reader (Short-Lived Connection) ----
 
-fn probe_clipboard_targets(timeout: Duration) -> Option<Vec<String>> {
-    let (conn, screen_num) = RustConnection::connect(None).ok()?;
-    let root = conn.setup().roots.get(screen_num)?.root;
-    let clipboard = intern_atom(&conn, "CLIPBOARD")?;
-    let targets = intern_atom(&conn, "TARGETS")?;
-    let prop = intern_atom(&conn, "CROSSPASTE_TARGETS_PROBE")?;
-    let window = create_reader_window(&conn, root)?;
+/// Returns whether an external X11 selection with `targets` is allowed to be read.
+///
+/// Always rejects concealed (password-manager) and CrossPaste-originated selections even if
+/// `read()` is invoked directly without a prior `change()` filter.
+fn external_targets_allowed(targets: &[String]) -> bool {
+    !targets.is_empty() && !is_concealed(targets) && !is_from_crosspaste(targets)
+}
+
+fn probe_clipboard_targets(timeout: Duration) -> TargetsProbeResult {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return TargetsProbeResult::Unavailable;
+    };
+    let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+        return TargetsProbeResult::Unavailable;
+    };
+    let (Some(clipboard), Some(targets), Some(prop), Some(window)) = (
+        intern_atom(&conn, "CLIPBOARD"),
+        intern_atom(&conn, "TARGETS"),
+        intern_atom(&conn, "CROSSPASTE_TARGETS_PROBE"),
+        create_reader_window(&conn, root),
+    ) else {
+        return TargetsProbeResult::Unavailable;
+    };
     let result = await_targets_on_conn(&conn, window, clipboard, targets, prop, timeout);
     let _ = conn.destroy_window(window);
     let _ = conn.flush();
     result
 }
 
-fn read_external_clipboard() -> Option<PasteboardContents> {
+fn read_external_clipboard(cached_targets: Option<Vec<String>>) -> Option<PasteboardContents> {
+    if let Some(ref targets) = cached_targets
+        && !external_targets_allowed(targets)
+    {
+        return None;
+    }
+
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots.get(screen_num)?.root;
     let clipboard = intern_atom(&conn, "CLIPBOARD")?;
@@ -909,20 +1009,28 @@ fn read_external_clipboard() -> Option<PasteboardContents> {
     let data_prop = intern_atom(&conn, "CROSSPASTE_CLIPBOARD")?;
     let window = create_reader_window(&conn, root)?;
 
-    let targets = await_targets_on_conn(
-        &conn,
-        window,
-        clipboard,
-        targets_atom,
-        probe_prop,
-        TARGETS_PROBE_TIMEOUT_READ,
-    );
+    let target_names = match cached_targets {
+        Some(targets) => Some(targets),
+        None => match await_targets_on_conn(
+            &conn,
+            window,
+            clipboard,
+            targets_atom,
+            probe_prop,
+            TARGETS_PROBE_TIMEOUT,
+        ) {
+            TargetsProbeResult::Ready(targets) => Some(targets),
+            TargetsProbeResult::NoOwner | TargetsProbeResult::Unavailable => None,
+        },
+    };
 
-    let contents = targets.and_then(|target_names| {
-        build_contents_from_reader(&target_names, |target_name| {
-            convert_and_read_target(&conn, window, clipboard, target_name, data_prop, incr_atom)
-        })
-    });
+    let contents = target_names
+        .filter(|targets| external_targets_allowed(targets))
+        .and_then(|targets| {
+            build_contents_from_reader(&targets, |target_name| {
+                convert_and_read_target(&conn, window, clipboard, target_name, data_prop, incr_atom)
+            })
+        });
 
     let _ = conn.destroy_window(window);
     let _ = conn.flush();
@@ -955,41 +1063,51 @@ fn await_targets_on_conn(
     targets_atom: Atom,
     property: Atom,
     timeout: Duration,
-) -> Option<Vec<String>> {
+) -> TargetsProbeResult {
     let deadline = Instant::now() + timeout;
     loop {
-        let owner = conn
+        let Some(owner) = conn
             .get_selection_owner(clipboard)
-            .ok()?
-            .reply()
-            .ok()?
-            .owner;
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.owner)
+        else {
+            return TargetsProbeResult::Unavailable;
+        };
         if owner == 0 {
-            return None;
+            return TargetsProbeResult::NoOwner;
         }
 
         let _ = conn.delete_property(window, property);
-        conn.convert_selection(
-            window,
-            clipboard,
-            targets_atom,
-            property,
-            x11rb::CURRENT_TIME,
-        )
-        .ok()?;
-        conn.flush().ok()?;
+        if conn
+            .convert_selection(
+                window,
+                clipboard,
+                targets_atom,
+                property,
+                x11rb::CURRENT_TIME,
+            )
+            .is_err()
+            || conn.flush().is_err()
+        {
+            return TargetsProbeResult::Unavailable;
+        }
 
-        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return TargetsProbeResult::Unavailable;
+        };
         let wait_time = PROBE_NOTIFY_TIMEOUT.min(remaining);
         if let Some(ev) = wait_for_selection_notify(conn, window, wait_time)
             && ev.property != x11rb::NONE
         {
-            return Some(read_atom_names(conn, window, ev.property));
+            return TargetsProbeResult::Ready(read_atom_names(conn, window, ev.property));
         }
 
-        let left = deadline.checked_duration_since(Instant::now())?;
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return TargetsProbeResult::Unavailable;
+        };
         if left <= PROBE_RETRY_INTERVAL {
-            return None;
+            return TargetsProbeResult::Unavailable;
         }
         thread::sleep(PROBE_RETRY_INTERVAL);
     }
@@ -1230,4 +1348,27 @@ fn intern_atom(conn: &RustConnection, name: &str) -> Option<Atom> {
             .ok()?
             .atom,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::linux::mime::{CROSSPASTE_ORIGIN_MIME, LINUX_PASSWORD_MANAGER_HINT};
+
+    #[test]
+    fn external_targets_allowed_blocks_empty_concealed_and_origin_marked() {
+        assert!(!external_targets_allowed(&[]));
+        assert!(!external_targets_allowed(&[
+            "UTF8_STRING".into(),
+            LINUX_PASSWORD_MANAGER_HINT.into(),
+        ]));
+        assert!(!external_targets_allowed(&[
+            "UTF8_STRING".into(),
+            CROSSPASTE_ORIGIN_MIME.into(),
+        ]));
+        assert!(external_targets_allowed(&[
+            "UTF8_STRING".into(),
+            "text/plain;charset=utf-8".into(),
+        ]));
+    }
 }

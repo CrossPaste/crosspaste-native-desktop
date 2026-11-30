@@ -37,6 +37,7 @@ use super::mime::{
 };
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(10);
 const CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_READ_BYTES: usize = 64 * 1024 * 1024;
 
@@ -561,8 +562,9 @@ impl WaylandState {
         let _ = thread::Builder::new()
             .name("crosspaste-wl-send".into())
             .spawn(move || {
-                let mut file = std::fs::File::from(fd);
-                let _ = file.write_all(&data);
+                if !write_fd_with_timeout(fd, &data, SEND_STALL_TIMEOUT) {
+                    debug!("Wayland selection send did not complete (peer closed or stalled)");
+                }
             });
     }
 
@@ -1082,5 +1084,88 @@ fn read_fd_with_timeout(fd: OwnedFd, timeout: Duration, max_bytes: usize) -> Opt
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
+    }
+}
+
+/// Writes `data` completely to `fd`, supporting both blocking and `O_NONBLOCK` pipes by polling
+/// for `POLLOUT` whenever the kernel pipe buffer fills (`WouldBlock`).
+fn write_fd_with_timeout(fd: OwnedFd, data: &[u8], stall_timeout: Duration) -> bool {
+    let raw_fd = fd.as_raw_fd();
+    let mut file = std::fs::File::from(fd);
+    let mut written = 0usize;
+    let mut deadline = Instant::now() + stall_timeout;
+
+    while written < data.len() {
+        match file.write(&data[written..]) {
+            Ok(0) => return false,
+            Ok(n) => {
+                written += n;
+                deadline = Instant::now() + stall_timeout;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                let timeout_ms =
+                    i32::try_from(remaining.as_millis().min(i32::MAX as u128)).unwrap_or(1000);
+                let mut pfd = libc::pollfd {
+                    fd: raw_fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` references `raw_fd` owned by `file` in this scope.
+                let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return false;
+                }
+                if rc == 0 {
+                    return false;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_fd_with_timeout_transfers_large_payload_over_nonblocking_pipe() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let writer = thread::spawn(move || {
+            write_fd_with_timeout(write_fd, &payload, Duration::from_secs(5))
+        });
+
+        let received = read_fd_with_timeout(read_fd, Duration::from_secs(5), 4 * 1024 * 1024)
+            .expect("reader should receive complete payload");
+        assert!(writer.join().unwrap());
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn write_fd_with_timeout_stops_promptly_when_reader_closes() {
+        let (read_fd, write_fd) = create_nonblocking_pipe().unwrap();
+        drop(read_fd);
+
+        let payload = vec![0x42u8; 512 * 1024];
+        assert!(!write_fd_with_timeout(
+            write_fd,
+            &payload,
+            Duration::from_secs(2)
+        ));
     }
 }
