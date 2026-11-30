@@ -71,6 +71,8 @@ public sealed partial class CrossPasteMainWindow : Window
     private bool _inProgrammaticShowRoute;
     private bool _allowClose;
     private bool _isBackHeaderHovered;
+    private bool _firstLaunchCompleted;
+    private readonly Action _onOpenTutorial;
 
     internal CrossPasteMainWindow(
         LocaleStore localeStore,
@@ -84,6 +86,8 @@ public sealed partial class CrossPasteMainWindow : Window
         Action<double> onPreviewSearchWindowHeight,
         Action onEndSearchWindowHeightPreview,
         Action onQuitApplication,
+        Action onOpenTutorial,
+        bool firstLaunchCompleted = false,
         MainWindowRoute initialRoute = MainWindowRoute.Devices)
     {
         _localeStore = localeStore;
@@ -98,6 +102,8 @@ public sealed partial class CrossPasteMainWindow : Window
         _onPreviewSearchWindowHeight = onPreviewSearchWindowHeight;
         _onEndSearchWindowHeightPreview = onEndSearchWindowHeightPreview;
         _onQuitApplication = onQuitApplication;
+        _onOpenTutorial = onOpenTutorial;
+        _firstLaunchCompleted = firstLaunchCompleted;
 
         InitializeComponent();
 
@@ -163,6 +169,16 @@ public sealed partial class CrossPasteMainWindow : Window
 
     public nint Hwnd => _hwnd;
     public bool IsWindowVisible => _isVisible;
+
+    public void SetFirstLaunchCompleted(bool completed)
+    {
+        if (_firstLaunchCompleted == completed)
+        {
+            return;
+        }
+        _firstLaunchCompleted = completed;
+        RebuildSidebar();
+    }
     public bool HasActiveModal =>
         _devicesModalOverlay.IsModalOpen
         || _shortcutsModalOverlay.IsModalOpen
@@ -612,6 +628,7 @@ public sealed partial class CrossPasteMainWindow : Window
             && previous.ShowPastePanelButton == next.ShowPastePanelButton
             && previous.PastePanelButtonSize == next.PastePanelButtonSize
             && previous.SearchWindowCoverTaskbar == next.SearchWindowCoverTaskbar
+            && previous.ShowTutorial == next.ShowTutorial
             && previous.SearchWindowHeight != next.SearchWindowHeight)
         {
             return;
@@ -749,13 +766,30 @@ public sealed partial class CrossPasteMainWindow : Window
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Settings, CrossPasteIcon.Settings, compact: false));
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Extension, CrossPasteIcon.Extension, compact: false));
 
-        // Bottom secondary group (divider + height 34, icon 16, font 13)
+        // Bottom secondary group (divider + optional TutorialButton + height 34, icon 16, font 13)
         SecondaryNavStack.Children.Add(new Border
         {
             Height = 1,
             Margin = new Thickness(4, 0, 4, 4),
             Background = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OutlineVariant),
         });
+
+        if (FirstLaunchHandler.ShouldShowTutorialButton(_firstLaunchCompleted, _settingsStore.Snapshot.ShowTutorial))
+        {
+            var tutorialRow = new Grid
+            {
+                Padding = new Thickness(4, 2, 4, 4),
+            };
+            tutorialRow.Children.Add(new TutorialButtonControl(
+                text: _localeStore.T("getting_started"),
+                palette: _palette,
+                onClick: _onOpenTutorial,
+                fontFamilyUri: _settingsStore.Snapshot.Font)
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+            });
+            SecondaryNavStack.Children.Add(tutorialRow);
+        }
 
         SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.ImportData, CrossPasteIcon.Download, compact: true));
         SecondaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.ExportData, CrossPasteIcon.Upload, compact: true));

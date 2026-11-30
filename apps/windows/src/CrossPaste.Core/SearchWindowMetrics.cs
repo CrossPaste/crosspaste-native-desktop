@@ -148,9 +148,11 @@ public readonly record struct SearchWindowMetrics
         nint searchHwnd,
         nint managementHwnd,
         nint effectiveTargetHwnd,
-        bool isTargetOwnedByCurrentProcess)
+        bool isTargetOwnedByCurrentProcess,
+        bool isColorPickerOpen = false,
+        bool isCardDragActive = false)
     {
-        if (isQuitting || !isPanelVisible || isBubbleVisible || isDetailDialogOpen)
+        if (isQuitting || !isPanelVisible || isBubbleVisible || isDetailDialogOpen || isColorPickerOpen || isCardDragActive)
         {
             return false;
         }

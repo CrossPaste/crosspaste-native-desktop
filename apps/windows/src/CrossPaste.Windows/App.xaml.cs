@@ -21,11 +21,6 @@ public partial class App : Application
 
         _mainWindow = new MainWindow(_launchOptions);
         _mainWindow.InitializeHost();
-
-        if (!_launchOptions.StartMinimized)
-        {
-            _mainWindow.ShowPanel();
-        }
     }
 
     private void OnProcessExit(object? sender, EventArgs e)

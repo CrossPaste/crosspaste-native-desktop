@@ -26,50 +26,64 @@
                 <ColumnDefinition x:Name="RightBarColumn" Width="*" />
             </Grid.ColumnDefinitions>
 
-            <!-- Left Flexible Region: Paste to <App> + QuickPasteView keycaps -->
-            <StackPanel
-                x:Name="LeftTargetPanel"
-                Grid.Column="0"
-                Orientation="Horizontal"
-                VerticalAlignment="Center"
-                Spacing="8"
-                Padding="32,0,16,0"
-                Visibility="Collapsed">
-                <TextBlock
-                    x:Name="PasteToLabel"
+            <!-- Left Flexible Region: Paste to <App> + QuickPasteView keycaps + right-aligned TutorialButton -->
+            <Grid Grid.Column="0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel
+                    x:Name="LeftTargetPanel"
+                    Grid.Column="0"
+                    Orientation="Horizontal"
                     VerticalAlignment="Center"
-                    FontSize="12"
-                    TextTrimming="CharacterEllipsis"
-                    MaxLines="1" />
+                    Spacing="8"
+                    Padding="32,0,16,0"
+                    Visibility="Collapsed">
+                    <TextBlock
+                        x:Name="PasteToLabel"
+                        VerticalAlignment="Center"
+                        FontSize="12"
+                        TextTrimming="CharacterEllipsis"
+                        MaxLines="1" />
 
-                <Button
-                    x:Name="QuickPasteEnterButton"
-                    Padding="6,2"
-                    MinWidth="0"
-                    MinHeight="22"
-                    CornerRadius="4"
-                    FontSize="11"
-                    Content="Enter"
-                    IsTabStop="False"
-                    Click="QuickPasteKeycap_Click" />
+                    <Button
+                        x:Name="QuickPasteEnterButton"
+                        Padding="6,2"
+                        MinWidth="0"
+                        MinHeight="22"
+                        CornerRadius="4"
+                        FontSize="11"
+                        Content="Enter"
+                        IsTabStop="False"
+                        Click="QuickPasteKeycap_Click" />
 
-                <TextBlock
-                    Text="/"
+                    <TextBlock
+                        Text="/"
+                        VerticalAlignment="Center"
+                        FontSize="11"
+                        Opacity="0.6" />
+
+                    <Button
+                        x:Name="QuickPasteDoubleClickButton"
+                        Padding="6,2"
+                        MinWidth="0"
+                        MinHeight="22"
+                        CornerRadius="4"
+                        FontSize="11"
+                        Content="Double Click"
+                        IsTabStop="False"
+                        Click="QuickPasteKeycap_Click" />
+                </StackPanel>
+
+                <ContentPresenter
+                    x:Name="TutorialButtonHost"
+                    Grid.Column="1"
                     VerticalAlignment="Center"
-                    FontSize="11"
-                    Opacity="0.6" />
-
-                <Button
-                    x:Name="QuickPasteDoubleClickButton"
-                    Padding="6,2"
-                    MinWidth="0"
-                    MinHeight="22"
-                    CornerRadius="4"
-                    FontSize="11"
-                    Content="Double Click"
-                    IsTabStop="False"
-                    Click="QuickPasteKeycap_Click" />
-            </StackPanel>
+                    HorizontalAlignment="Right"
+                    Margin="0,0,18,0" />
+            </Grid>
 
             <!-- Center Search Field (600..800 epx, vertical padding 12, radius 8) -->
             <Border

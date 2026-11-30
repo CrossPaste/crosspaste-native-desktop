@@ -2,20 +2,26 @@ using CrossPaste.Core;
 using CrossPaste.FFI;
 using CrossPaste.Windows.Icons;
 using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
+using Windows.Storage;
+using Windows.Storage.Streams;
 using Windows.System;
+using Windows.UI.Core;
 
 namespace CrossPaste.Windows;
 
 internal sealed record PasteCardCallbacks(
-    Action<long> OnSelect,
-    Action<long> OnDoubleTap,
+    Action<long, bool> OnSelect,
+    Action<long, bool> OnDoubleTap,
+    Action<bool> OnDragStateChanged,
     Action<long> OnCopy,
     Action<long> OnCut,
     Action<long> OnEdit,
@@ -67,6 +73,8 @@ internal sealed partial class PasteCardControl : UserControl
     private bool _isEditingTitle;
     private bool _showTop9;
     private bool _isPanelVisible = true;
+    private bool _lastPressWasShift;
+    private bool _isDragActive;
 
     private PasteSyncProgressItem? _syncProgress;
     private PreSidePreviewView? _loadingView;
@@ -273,6 +281,8 @@ internal sealed partial class PasteCardControl : UserControl
         _rootGrid.Children.Add(_cardContainer);
         _rootGrid.Children.Add(_selectionOverlay);
         _rootGrid.Children.Add(_top9Badge);
+        _rootGrid.DragStarting += Card_DragStarting;
+        _rootGrid.DropCompleted += Card_DropCompleted;
 
         Content = _rootGrid;
 
@@ -326,6 +336,7 @@ internal sealed partial class PasteCardControl : UserControl
         _showTop9 = showTop9;
         _syncProgress = syncProgress;
         _isPanelVisible = isPanelVisible;
+        UpdateCanDrag();
 
         if (forceRebind || Math.Abs(_appliedCardSize - metrics.CardSize) > 0.01)
         {
@@ -488,6 +499,7 @@ internal sealed partial class PasteCardControl : UserControl
         _bodyLoadGeneration++;
         StopAndClearAnimatedMedia();
         _loadingView?.SetPanelVisibility(false);
+        EndDragState();
     }
 
     private void Card_Loaded(object sender, RoutedEventArgs e)
@@ -498,6 +510,7 @@ internal sealed partial class PasteCardControl : UserControl
     private void Card_Unloaded(object sender, RoutedEventArgs e)
     {
         ApplyAnimationPlaybackState(isPlaying: false);
+        EndDragState();
     }
 
     private void ApplyAnimationPlaybackState(bool isPlaying)
@@ -624,27 +637,189 @@ internal sealed partial class PasteCardControl : UserControl
         }
     }
 
+    private void UpdateCanDrag()
+    {
+        _rootGrid.CanDrag = !_card.IsLoading && !_isEditingTitle;
+    }
+
+    private static bool IsShiftCurrentlyDown()
+    {
+        var state = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift);
+        return (state & CoreVirtualKeyStates.Down) == CoreVirtualKeyStates.Down;
+    }
+
     private void Card_PointerPressed(object sender, PointerRoutedEventArgs e)
     {
         var props = e.GetCurrentPoint(_rootGrid).Properties;
-        if (props.IsLeftButtonPressed || props.IsRightButtonPressed)
+        var isShiftPressed = (e.KeyModifiers & VirtualKeyModifiers.Shift) != 0;
+        _lastPressWasShift = isShiftPressed;
+        if (props.IsLeftButtonPressed)
         {
-            _callbacks.OnSelect(_card.Id);
+            _callbacks.OnSelect(_card.Id, isShiftPressed);
+        }
+        else if (props.IsRightButtonPressed && !_isSelected)
+        {
+            _callbacks.OnSelect(_card.Id, false);
         }
     }
 
     private void Card_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (_isEditingTitle)
+        if (_isEditingTitle || _lastPressWasShift || IsShiftCurrentlyDown())
         {
             return;
         }
         e.Handled = true;
-        _callbacks.OnDoubleTap(_card.Id);
+        _callbacks.OnDoubleTap(_card.Id, false);
+    }
+
+    private async void Card_DragStarting(UIElement sender, DragStartingEventArgs args)
+    {
+        if (_card.IsLoading || _isEditingTitle)
+        {
+            args.Cancel = true;
+            return;
+        }
+
+        var snapshotCard = _card;
+        _isDragActive = true;
+        _callbacks.OnDragStateChanged(true);
+        args.AllowedOperations = DataPackageOperation.Copy;
+        args.Data.RequestedOperation = DataPackageOperation.Copy;
+
+        var deferral = args.GetDeferral();
+        try
+        {
+            PasteDetailViewModel? detail = null;
+            if (CardDragPayloadBuilder.RequiresDetailFetch(snapshotCard))
+            {
+                try
+                {
+                    detail = await _callbacks
+                        .OnLoadPasteDetailAsync(snapshotCard.Id)
+                        .WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                catch
+                {
+                    detail = null;
+                }
+            }
+
+            var payload = CardDragPayloadBuilder.Build(snapshotCard, detail);
+            if (!payload.HasPayload)
+            {
+                args.Cancel = true;
+                EndDragState();
+                return;
+            }
+
+            var populatedAny = false;
+
+            if (!string.IsNullOrEmpty(payload.Html))
+            {
+                args.Data.SetHtmlFormat(HtmlFormatHelper.CreateHtmlFormat(payload.Html));
+                populatedAny = true;
+            }
+
+            if (!string.IsNullOrEmpty(payload.Rtf))
+            {
+                args.Data.SetRtf(payload.Rtf);
+                populatedAny = true;
+            }
+
+            if (payload.WebUri is not null)
+            {
+                args.Data.SetWebLink(payload.WebUri);
+                populatedAny = true;
+            }
+
+            if (!string.IsNullOrEmpty(payload.Text))
+            {
+                args.Data.SetText(payload.Text);
+                populatedAny = true;
+            }
+
+            if (payload.StorageEntries.Count > 0)
+            {
+                var storageItems = new List<IStorageItem>(payload.StorageEntries.Count);
+                StorageFile? bitmapFile = null;
+                foreach (var entry in payload.StorageEntries)
+                {
+                    try
+                    {
+                        if (entry.IsDirectory)
+                        {
+                            var folder = await StorageFolder.GetFolderFromPathAsync(entry.Path);
+                            storageItems.Add(folder);
+                        }
+                        else
+                        {
+                            var file = await StorageFile.GetFileFromPathAsync(entry.Path);
+                            storageItems.Add(file);
+                            if (bitmapFile is null
+                                && payload.BitmapFilePath is not null
+                                && string.Equals(entry.Path, payload.BitmapFilePath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                bitmapFile = file;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // Skip inaccessible or concurrently deleted file entries.
+                    }
+                }
+
+                if (storageItems.Count > 0)
+                {
+                    args.Data.SetStorageItems(storageItems, readOnly: true);
+                    populatedAny = true;
+                }
+
+                if (bitmapFile is not null)
+                {
+                    args.Data.SetBitmap(RandomAccessStreamReference.CreateFromFile(bitmapFile));
+                    populatedAny = true;
+                }
+            }
+
+            if (!populatedAny)
+            {
+                args.Cancel = true;
+                EndDragState();
+            }
+        }
+        catch
+        {
+            args.Cancel = true;
+            EndDragState();
+        }
+        finally
+        {
+            deferral.Complete();
+        }
+    }
+
+    private void Card_DropCompleted(UIElement sender, DropCompletedEventArgs args)
+    {
+        EndDragState();
+    }
+
+    private void EndDragState()
+    {
+        if (_isDragActive)
+        {
+            _isDragActive = false;
+            _callbacks.OnDragStateChanged(false);
+        }
     }
 
     private void TitleText_Tapped(object sender, TappedRoutedEventArgs e)
     {
+        if (_lastPressWasShift || IsShiftCurrentlyDown())
+        {
+            return;
+        }
         e.Handled = true;
         BeginInlineTitleEdit();
     }
@@ -657,6 +832,7 @@ internal sealed partial class PasteCardControl : UserControl
         }
 
         _isEditingTitle = true;
+        UpdateCanDrag();
         _callbacks.OnEditingTitleChanged(_card.Id);
         _titleCommitter.Reset();
         _titleEditBox.Text = GetDisplayTitle();
@@ -719,6 +895,7 @@ internal sealed partial class PasteCardControl : UserControl
     private void EndInlineTitleEdit()
     {
         _isEditingTitle = false;
+        UpdateCanDrag();
         _callbacks.OnEditingTitleChanged(null);
         _titleEditBox.Visibility = Visibility.Collapsed;
         _titleText.Visibility = Visibility.Visible;
@@ -731,7 +908,10 @@ internal sealed partial class PasteCardControl : UserControl
             return;
         }
 
-        _callbacks.OnSelect(_card.Id);
+        if (!_isSelected)
+        {
+            _callbacks.OnSelect(_card.Id, false);
+        }
         var tagsTask = _callbacks.OnLoadPasteTagsAsync(_card.Id);
         var devicesTask = _callbacks.OnLoadConnectedDevicesAsync();
         await Task.WhenAll(tagsTask, devicesTask);
@@ -751,19 +931,26 @@ internal sealed partial class PasteCardControl : UserControl
 
         if (!_card.IsLoading)
         {
-            if (_card.Kind is PasteKind.Text or PasteKind.Html)
-            {
-                AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnEdit(_card.Id));
-            }
-
             if (_card.Kind is PasteKind.Image or PasteKind.File && !_card.IsRefFiles)
             {
                 AddMenuItem(flyout, _localeStore.T("cut"), () => _callbacks.OnCut(_card.Id));
             }
 
-            if (_card.Kind is PasteKind.Url or PasteKind.File)
+            switch (_card.Kind)
             {
-                AddMenuItem(flyout, _localeStore.T("open"), () => _callbacks.OnOpen(_card.Id));
+                case PasteKind.Text:
+                case PasteKind.Html:
+                    AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnEdit(_card.Id));
+                    break;
+                case PasteKind.Image:
+                    AddMenuItem(flyout, _localeStore.T("edit"), () => _callbacks.OnOpen(_card.Id));
+                    break;
+                case PasteKind.Color:
+                case PasteKind.Url:
+                case PasteKind.Rtf:
+                case PasteKind.File:
+                    AddMenuItem(flyout, _localeStore.T("open"), () => _callbacks.OnOpen(_card.Id));
+                    break;
             }
 
             AddMenuItem(flyout, _localeStore.T("quick_preview"), () => _callbacks.OnOpenDetail(_card.Id));

@@ -2,6 +2,33 @@ using CrossPaste.FFI;
 
 namespace CrossPaste.Core;
 
+/// <summary>
+/// Shared serial queue for UI-initiated clipboard writes (<c>PasteSelected</c>, <c>CopyPaste</c>,
+/// <c>CutPaste</c>, and global shortcut paste) so a newly triggered copy/cut/paste always executes
+/// strictly after any already-running FFI write from a cancelled sequential paste batch.
+/// Mirrors macOS <c>ClipboardWriteQueue</c>.
+/// </summary>
+public sealed class SerialClipboardWriteQueue
+{
+    public static SerialClipboardWriteQueue Shared { get; } = new();
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public async Task<T> RunAsync<T>(Func<T> work, CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return await Task.Run(work, CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+}
+
 public interface IPasteKeystrokeDispatcher
 {
     /// <summary>
@@ -32,36 +59,88 @@ public abstract record ShortcutPasteDispatchResult
 }
 
 /// <summary>
-/// Coordinates writing a selected paste via <see cref="ICrossPasteHost.PasteSelected"/>, hiding
-/// the floating panel, restoring focus to the previously foreground window, verifying that the
-/// target window is active before posting <c>Ctrl+V</c>, and degrading cleanly when automatic
-/// paste or clipboard writeback is unavailable.
+/// Coordinates writing one or more selected pastes via <see cref="ICrossPasteHost.PasteSelected"/>,
+/// hiding the floating panel, restoring focus to the previously foreground window, verifying that
+/// the target window is active before posting the paste shortcut, pasting remaining multi-selected
+/// items sequentially at <c>1000 ms</c> intervals (matching Kotlin <c>hideSearchWindowAndPaste</c>
+/// and macOS <c>PasteActionController</c>), and degrading cleanly when automatic paste or clipboard
+/// writeback is unavailable.
 /// </summary>
 public sealed class PasteActionController
 {
     private readonly IUiDispatcher _dispatcher;
     private readonly IPasteKeystrokeDispatcher _keystrokeDispatcher;
+    private readonly SerialClipboardWriteQueue _writeQueue;
     private readonly TimeSpan _focusRestoreDelay;
     private readonly TimeSpan _focusPollInterval;
     private readonly TimeSpan _focusRestoreTimeout;
+    private readonly TimeSpan _sequentialPasteInterval;
 
-    private int _inFlight;
+    private readonly object _stateGate = new();
+    private long _activeToken;
+    private bool _isInFlight;
+    private CancellationTokenSource? _activeCts;
 
     public PasteActionController(
         IUiDispatcher dispatcher,
         IPasteKeystrokeDispatcher keystrokeDispatcher,
         TimeSpan? focusRestoreDelay = null,
         TimeSpan? focusPollInterval = null,
-        TimeSpan? focusRestoreTimeout = null)
+        TimeSpan? focusRestoreTimeout = null,
+        TimeSpan? sequentialPasteInterval = null,
+        SerialClipboardWriteQueue? writeQueue = null)
     {
         _dispatcher = dispatcher;
         _keystrokeDispatcher = keystrokeDispatcher;
+        _writeQueue = writeQueue ?? SerialClipboardWriteQueue.Shared;
         _focusRestoreDelay = focusRestoreDelay ?? TimeSpan.FromMilliseconds(40);
         _focusPollInterval = focusPollInterval ?? TimeSpan.FromMilliseconds(15);
         _focusRestoreTimeout = focusRestoreTimeout ?? TimeSpan.FromMilliseconds(250);
+        _sequentialPasteInterval = sequentialPasteInterval ?? TimeSpan.FromMilliseconds(1000);
     }
 
-    public bool IsPasteInFlight => Volatile.Read(ref _inFlight) != 0;
+    public bool IsPasteInFlight
+    {
+        get
+        {
+            lock (_stateGate)
+            {
+                return _isInFlight;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Cancels any in-flight sequential paste batch (for example when the user reopens the Search
+    /// Window to start a new selection/paste) so remaining queued items stop immediately.
+    /// </summary>
+    public void CancelPendingSequence()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_stateGate)
+        {
+            _activeToken++;
+            _isInFlight = false;
+            toCancel = _activeCts;
+            _activeCts = null;
+        }
+
+        if (toCancel is not null)
+        {
+            try
+            {
+                toCancel.Cancel();
+            }
+            catch
+            {
+                // Ignore cancellation exceptions.
+            }
+            finally
+            {
+                toCancel.Dispose();
+            }
+        }
+    }
 
     public bool PerformPaste(
         long pasteId,
@@ -74,27 +153,84 @@ public sealed class PasteActionController
         WindowsPasteKeySpec? pasteSpec = null,
         Action? onBeforeSendKeystroke = null)
     {
-        if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
+        return PerformSequentialPaste(
+            [pasteId],
+            mode,
+            host,
+            onBeforeFocusRestore,
+            restoreFocus,
+            isTargetForeground,
+            onComplete,
+            pasteSpec,
+            onBeforeSendKeystroke);
+    }
+
+    /// <summary>
+    /// Pastes one or more selected items in order into the previously active application:
+    /// writes item 0, hides the search window and activates the previous app, pastes item 0,
+    /// and then pastes each remaining item after <c>sequentialPasteInterval</c> (1000 ms).
+    /// </summary>
+    public bool PerformSequentialPaste(
+        IReadOnlyList<long> pasteIds,
+        PasteWriteMode mode,
+        ICrossPasteHost host,
+        Action onBeforeFocusRestore,
+        Func<bool> restoreFocus,
+        Func<bool> isTargetForeground,
+        Action<PasteDispatchResult> onComplete,
+        WindowsPasteKeySpec? pasteSpec = null,
+        Action? onBeforeSendKeystroke = null)
+    {
+        if (pasteIds is null || pasteIds.Count == 0)
         {
             return false;
         }
 
+        long token;
+        CancellationTokenSource cts;
+        lock (_stateGate)
+        {
+            if (_isInFlight)
+            {
+                return false;
+            }
+            _isInFlight = true;
+            token = ++_activeToken;
+            cts = new CancellationTokenSource();
+            _activeCts = cts;
+        }
+
+        var orderedIds = pasteIds.ToArray();
+        var firstId = orderedIds[0];
         var effectiveSpec = pasteSpec ?? WindowsPasteKeySpec.DefaultCtrlV;
+        var ct = cts.Token;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var outcome = host.PasteSelected(pasteId, mode);
-                if (!outcome.WrittenToClipboard)
+                var firstOutcome = await _writeQueue
+                    .RunAsync(() => host.PasteSelected(firstId, mode), ct)
+                    .ConfigureAwait(false);
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
                 {
-                    Complete(onComplete, new PasteDispatchResult.Failed("Failed to write item to clipboard."));
+                    return;
+                }
+
+                if (!firstOutcome.WrittenToClipboard)
+                {
+                    Complete(token, cts, onComplete, new PasteDispatchResult.Failed("Failed to write item to clipboard."));
                     return;
                 }
 
                 var restoreTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 if (!_dispatcher.TryEnqueue(() =>
                 {
+                    if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                    {
+                        restoreTcs.TrySetResult(false);
+                        return;
+                    }
                     try
                     {
                         onBeforeFocusRestore();
@@ -107,51 +243,124 @@ public sealed class PasteActionController
                     }
                 }))
                 {
-                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
+                    Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
                     return;
                 }
 
                 var activationRequested = await restoreTcs.Task.ConfigureAwait(false);
-                if (!outcome.ReadyToPaste || !activationRequested)
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
                 {
-                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
                     return;
                 }
 
-                var focused = await WaitForTargetFocusAsync(isTargetForeground).ConfigureAwait(false);
+                if (!firstOutcome.ReadyToPaste || !activationRequested)
+                {
+                    Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
+                    return;
+                }
+
+                var focused = await WaitForTargetFocusAsync(isTargetForeground, ct).ConfigureAwait(false);
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                {
+                    return;
+                }
                 if (!focused)
                 {
-                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
+                    Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
                     return;
                 }
 
                 if (_focusRestoreDelay > TimeSpan.Zero)
                 {
-                    await Task.Delay(_focusRestoreDelay).ConfigureAwait(false);
+                    await Task.Delay(_focusRestoreDelay, ct).ConfigureAwait(false);
+                }
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                {
+                    return;
                 }
 
                 if (!isTargetForeground())
                 {
-                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
+                    Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
                     return;
                 }
 
                 onBeforeSendKeystroke?.Invoke();
                 if (!_keystrokeDispatcher.SendPasteShortcut(effectiveSpec))
                 {
-                    Complete(onComplete, new PasteDispatchResult.CopiedManualPasteRequired(pasteId));
+                    Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
                     return;
                 }
 
-                Complete(onComplete, new PasteDispatchResult.PastedAutomatically(pasteId));
+                var lastPastedId = firstId;
+
+                for (var i = 1; i < orderedIds.Length; i++)
+                {
+                    var nextId = orderedIds[i];
+                    if (_sequentialPasteInterval > TimeSpan.Zero)
+                    {
+                        await Task.Delay(_sequentialPasteInterval, ct).ConfigureAwait(false);
+                    }
+                    if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (!isTargetForeground())
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.PastedAutomatically(lastPastedId));
+                        return;
+                    }
+
+                    var nextOutcome = await _writeQueue
+                        .RunAsync(() => host.PasteSelected(nextId, mode), ct)
+                        .ConfigureAwait(false);
+                    if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    if (!nextOutcome.WrittenToClipboard)
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.Failed("Failed to write item to clipboard."));
+                        return;
+                    }
+
+                    if (!nextOutcome.ReadyToPaste)
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(nextId));
+                        return;
+                    }
+
+                    if (!isTargetForeground())
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(nextId));
+                        return;
+                    }
+
+                    onBeforeSendKeystroke?.Invoke();
+                    if (!_keystrokeDispatcher.SendPasteShortcut(effectiveSpec))
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(nextId));
+                        return;
+                    }
+
+                    lastPastedId = nextId;
+                }
+
+                Complete(token, cts, onComplete, new PasteDispatchResult.PastedAutomatically(lastPastedId));
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled explicitly (e.g., panel reopened); do not emit a stale completion.
             }
             catch (CrossPasteException error)
             {
-                Complete(onComplete, new PasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
+                Complete(token, cts, onComplete, new PasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
             }
             catch (Exception ex)
             {
-                Complete(onComplete, new PasteDispatchResult.Failed(ex.Message));
+                Complete(token, cts, onComplete, new PasteDispatchResult.Failed(ex.Message));
             }
         });
 
@@ -179,35 +388,52 @@ public sealed class PasteActionController
         TimeSpan? modifierPollInterval = null,
         TimeSpan? releaseSettleDelay = null)
     {
-        if (Interlocked.CompareExchange(ref _inFlight, 1, 0) != 0)
+        long token;
+        CancellationTokenSource cts;
+        lock (_stateGate)
         {
-            return false;
+            if (_isInFlight)
+            {
+                return false;
+            }
+            _isInFlight = true;
+            token = ++_activeToken;
+            cts = new CancellationTokenSource();
+            _activeCts = cts;
         }
 
         var timeout = modifierReleaseTimeout ?? TimeSpan.FromMilliseconds(800);
         var poll = modifierPollInterval ?? TimeSpan.FromMilliseconds(15);
         var settle = releaseSettleDelay ?? TimeSpan.FromMilliseconds(40);
+        var ct = cts.Token;
 
         _ = Task.Run(async () =>
         {
             try
             {
-                var outcome = host.PrepareShortcutPaste(kind);
+                var outcome = await _writeQueue
+                    .RunAsync(() => host.PrepareShortcutPaste(kind), ct)
+                    .ConfigureAwait(false);
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                {
+                    return;
+                }
+
                 if (outcome is null)
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.NoItemAvailable());
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.NoItemAvailable());
                     return;
                 }
 
                 if (!outcome.WrittenToClipboard)
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed("Failed to write item to clipboard."));
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.Failed("Failed to write item to clipboard."));
                     return;
                 }
 
                 if (!outcome.ReadyToPaste)
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
                     return;
                 }
 
@@ -215,53 +441,71 @@ public sealed class PasteActionController
                     areShortcutModifiersDown,
                     timeout,
                     poll,
-                    settle).ConfigureAwait(false);
+                    settle,
+                    ct).ConfigureAwait(false);
+                if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                {
+                    return;
+                }
                 if (!modifiersReleased)
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
                     return;
                 }
 
                 if (isTargetForeground is not null && !isTargetForeground())
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
                     return;
                 }
 
                 onBeforeSendKeystroke?.Invoke();
                 if (!_keystrokeDispatcher.SendPasteShortcut(pasteSpec))
                 {
-                    CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
+                    CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.CopiedManualPasteRequired());
                     return;
                 }
 
-                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.PastedAutomatically());
+                CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.PastedAutomatically());
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled explicitly.
             }
             catch (CrossPasteException error)
             {
-                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
+                CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.Failed(FfiErrorFormatter.Describe(error)));
             }
             catch (Exception ex)
             {
-                CompleteShortcut(onComplete, new ShortcutPasteDispatchResult.Failed(ex.Message));
+                CompleteShortcut(token, cts, onComplete, new ShortcutPasteDispatchResult.Failed(ex.Message));
             }
         });
 
         return true;
     }
 
+    private bool IsCurrentToken(long token)
+    {
+        lock (_stateGate)
+        {
+            return _activeToken == token;
+        }
+    }
+
     private static async Task<bool> WaitUntilModifiersReleasedAsync(
         Func<bool> areShortcutModifiersDown,
         TimeSpan timeout,
         TimeSpan pollInterval,
-        TimeSpan releaseSettleDelay)
+        TimeSpan releaseSettleDelay,
+        CancellationToken ct)
     {
         if (areShortcutModifiersDown())
         {
             var deadline = DateTime.UtcNow + timeout;
             while (DateTime.UtcNow < deadline && areShortcutModifiersDown())
             {
-                await Task.Delay(pollInterval).ConfigureAwait(false);
+                await Task.Delay(pollInterval, ct).ConfigureAwait(false);
             }
 
             if (areShortcutModifiersDown())
@@ -272,21 +516,13 @@ public sealed class PasteActionController
 
         if (releaseSettleDelay > TimeSpan.Zero)
         {
-            await Task.Delay(releaseSettleDelay).ConfigureAwait(false);
+            await Task.Delay(releaseSettleDelay, ct).ConfigureAwait(false);
         }
 
         return !areShortcutModifiersDown();
     }
 
-    private void CompleteShortcut(
-        Action<ShortcutPasteDispatchResult> onComplete,
-        ShortcutPasteDispatchResult result)
-    {
-        Interlocked.Exchange(ref _inFlight, 0);
-        _dispatcher.TryEnqueue(() => onComplete(result));
-    }
-
-    private async Task<bool> WaitForTargetFocusAsync(Func<bool> isTargetForeground)
+    private async Task<bool> WaitForTargetFocusAsync(Func<bool> isTargetForeground, CancellationToken ct)
     {
         if (isTargetForeground())
         {
@@ -296,7 +532,7 @@ public sealed class PasteActionController
         var deadline = DateTime.UtcNow + _focusRestoreTimeout;
         while (DateTime.UtcNow < deadline)
         {
-            await Task.Delay(_focusPollInterval).ConfigureAwait(false);
+            await Task.Delay(_focusPollInterval, ct).ConfigureAwait(false);
             if (isTargetForeground())
             {
                 return true;
@@ -306,9 +542,57 @@ public sealed class PasteActionController
         return isTargetForeground();
     }
 
-    private void Complete(Action<PasteDispatchResult> onComplete, PasteDispatchResult result)
+    private void Complete(
+        long token,
+        CancellationTokenSource cts,
+        Action<PasteDispatchResult> onComplete,
+        PasteDispatchResult result)
     {
-        Interlocked.Exchange(ref _inFlight, 0);
-        _dispatcher.TryEnqueue(() => onComplete(result));
+        bool shouldEmit;
+        lock (_stateGate)
+        {
+            shouldEmit = _activeToken == token;
+            if (shouldEmit)
+            {
+                _isInFlight = false;
+                if (ReferenceEquals(_activeCts, cts))
+                {
+                    _activeCts = null;
+                }
+            }
+        }
+
+        if (shouldEmit)
+        {
+            cts.Dispose();
+            _dispatcher.TryEnqueue(() => onComplete(result));
+        }
+    }
+
+    private void CompleteShortcut(
+        long token,
+        CancellationTokenSource cts,
+        Action<ShortcutPasteDispatchResult> onComplete,
+        ShortcutPasteDispatchResult result)
+    {
+        bool shouldEmit;
+        lock (_stateGate)
+        {
+            shouldEmit = _activeToken == token;
+            if (shouldEmit)
+            {
+                _isInFlight = false;
+                if (ReferenceEquals(_activeCts, cts))
+                {
+                    _activeCts = null;
+                }
+            }
+        }
+
+        if (shouldEmit)
+        {
+            cts.Dispose();
+            _dispatcher.TryEnqueue(() => onComplete(result));
+        }
     }
 }

@@ -134,6 +134,10 @@ internal sealed class FakeHost : ICrossPasteHost
     public Func<long, PasteEditSession>? OnLoadPasteForEdit { get; set; }
     public Func<long, string, string, PasteEditOutcome>? OnUpdatePasteTextContent { get; set; }
     public Func<long, RichTextDocument, string, PasteEditOutcome>? OnUpdatePasteRichTextContent { get; set; }
+    public Func<long, int, int, PasteEditOutcome>? OnUpdatePasteColor { get; set; }
+    public Func<long, string>? OnPrepareRtfTempFile { get; set; }
+    public Func<PasteTagViewModel[]>? OnListTags { get; set; }
+    public Action<long[]>? OnReorderTags { get; set; }
 
     public string AppInstanceId() => InstanceId;
     public string AppVersion() => Version;
@@ -228,6 +232,24 @@ internal sealed class FakeHost : ICrossPasteHost
         return new PasteEditOutcome.Updated();
     }
 
+    public PasteEditOutcome UpdatePasteColor(long pasteId, int newColorArgb, int originalColorArgb)
+    {
+        if (OnUpdatePasteColor is not null)
+        {
+            return OnUpdatePasteColor(pasteId, newColorArgb, originalColorArgb);
+        }
+        return new PasteEditOutcome.Updated();
+    }
+
+    public string PrepareRtfTempFile(long pasteId)
+    {
+        if (OnPrepareRtfTempFile is not null)
+        {
+            return OnPrepareRtfTempFile(pasteId);
+        }
+        return $@"C:\Temp\{pasteId}.rtf";
+    }
+
     public void UpdatePasteTitle(long pasteId, string title) => UpdatedPasteTitles.Add((pasteId, title));
     public void DeletePaste(long pasteId) => DeletedPasteIds.Add(pasteId);
 
@@ -248,7 +270,7 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public void CancelCut(long pasteId) => CancelledCutIds.Add(pasteId);
 
-    public PasteTagViewModel[] ListTags() => StoredTags.ToArray();
+    public PasteTagViewModel[] ListTags() => OnListTags is not null ? OnListTags() : StoredTags.ToArray();
 
     public PasteTagViewModel CreateTag(string name, long color)
     {
@@ -281,6 +303,7 @@ internal sealed class FakeHost : ICrossPasteHost
 
     public void ReorderTags(long[] orderedIds)
     {
+        OnReorderTags?.Invoke(orderedIds);
         var byId = StoredTags.ToDictionary(t => t.Id);
         StoredTags.Clear();
         for (var i = 0; i < orderedIds.Length; i++)

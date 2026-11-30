@@ -21,7 +21,6 @@ internal static class DevicesPagesBuilder
     private const double CardCornerRadius = 16.0;
     private const double LargeCardCornerRadius = 24.0;
     private const string ReleasesUrl = "https://github.com/CrossPaste/crosspaste-desktop/releases";
-    private const string DownloadUrl = "https://crosspaste.com/download";
 
     private sealed record SyncStateTagStyle(
         string LabelKey,
@@ -1127,7 +1126,7 @@ internal static class DevicesPagesBuilder
         };
         downloadBtn.Resources["ButtonBackgroundPointerOver"] = downloadHoverBg;
         downloadBtn.Resources["ButtonBackgroundPressed"] = downloadHoverBg;
-        downloadBtn.Click += (_, _) => Win32Interop.OpenShellTarget(DownloadUrl);
+        downloadBtn.Click += (_, _) => Win32Interop.OpenShellTarget(CrossPasteWebUrlBuilder.DownloadUrl(ctx.LocaleStore.Snapshot.Locale));
         stack.Children.Add(downloadBtn);
 
         return new Border
