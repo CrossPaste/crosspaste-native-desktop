@@ -63,6 +63,11 @@ pub struct BubbleEditorAnchor {
     pub usable_top: Option<i32>,
 }
 
+struct EditorHandles {
+    save: Rc<dyn Fn()>,
+    cleanup: Box<dyn FnOnce()>,
+}
+
 /// Live handle to an open Bubble Editor window.
 pub struct BubbleEditorWindow {
     pub dialog_id: u64,
@@ -77,6 +82,7 @@ pub struct BubbleEditorWindow {
     flash_source: RefCell<Option<glib::SourceId>>,
     debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
     scroll_hide_source: RefCell<Option<glib::SourceId>>,
+    editor_cleanup: RefCell<Option<Box<dyn FnOnce()>>>,
     closed: Rc<Cell<bool>>,
 }
 
@@ -162,7 +168,10 @@ impl BubbleEditorWindow {
         };
 
         let paste_id = session.paste_id;
-        let save_trigger: Rc<dyn Fn()> = match session.kind {
+        let EditorHandles {
+            save: save_trigger,
+            cleanup: editor_cleanup,
+        } = match session.kind {
             PasteKind::Html => build_html_editor_content(
                 &content_host,
                 dialog_id,
@@ -222,6 +231,7 @@ impl BubbleEditorWindow {
             flash_source: RefCell::new(None),
             debounce_source,
             scroll_hide_source: RefCell::new(None),
+            editor_cleanup: RefCell::new(Some(editor_cleanup)),
             closed: closed.clone(),
         });
 
@@ -372,6 +382,9 @@ impl BubbleEditorWindow {
         if let Some(src) = self.scroll_hide_source.borrow_mut().take() {
             src.remove();
         }
+        if let Some(cleanup) = self.editor_cleanup.borrow_mut().take() {
+            cleanup();
+        }
     }
 
     fn apply_x11_bounds(&self, logical_bounds: WindowBounds) {
@@ -486,7 +499,7 @@ fn build_text_editor_content(
     on_save: Rc<dyn Fn(u64, i64, String, String)>,
     on_close: Rc<dyn Fn()>,
     translate: Rc<dyn Fn(&str) -> String>,
-) -> Rc<dyn Fn()> {
+) -> EditorHandles {
     let original_text = sanitize_for_gtk_label(session.text.as_deref().unwrap_or("")).into_owned();
     let history = Rc::new(RefCell::new(EditHistory::new(original_text.clone())));
     let suppress_change = Rc::new(Cell::new(false));
@@ -515,6 +528,7 @@ fn build_text_editor_content(
     text_view.set_right_margin(12);
 
     let buf = text_view.buffer();
+    buf.set_enable_undo(false);
     buf.begin_irreversible_action();
     buf.set_text(&original_text);
     buf.end_irreversible_action();
@@ -556,33 +570,38 @@ fn build_text_editor_content(
     overlay.add_overlay(&toolbar_row);
     container.append(&overlay);
 
+    // Keep only weak GObject references inside signal closures so closing the editor drops the
+    // `TextBuffer` and its bounded undo/redo history immediately without reference cycles.
     let refresh_controls = {
         let history = history.clone();
-        let buf = buf.clone();
         let orig = original_text.clone();
-        let undo_btn = undo_btn.clone();
-        let redo_btn = redo_btn.clone();
-        let save_fab = save_fab.clone();
-        Rc::new(move || {
-            let cur = buf
-                .text(&buf.start_iter(), &buf.end_iter(), false)
-                .to_string();
+        let undo_weak = undo_btn.downgrade();
+        let redo_weak = redo_btn.downgrade();
+        let save_weak = save_fab.downgrade();
+        Rc::new(move |b: &gtk4::TextBuffer| {
+            let cur = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
             let h = history.borrow();
-            undo_btn.set_sensitive(h.can_undo());
-            redo_btn.set_sensitive(h.can_redo());
+            if let Some(btn) = undo_weak.upgrade() {
+                btn.set_sensitive(h.can_undo());
+            }
+            if let Some(btn) = redo_weak.upgrade() {
+                btn.set_sensitive(h.can_redo());
+            }
             let has_changes = text_edit_has_changes(&orig, &cur);
-            save_fab.set_sensitive(has_changes);
-            if has_changes {
-                save_fab.add_css_class("active");
-            } else {
-                save_fab.remove_css_class("active");
+            if let Some(fab) = save_weak.upgrade() {
+                fab.set_sensitive(has_changes);
+                if has_changes {
+                    fab.add_css_class("active");
+                } else {
+                    fab.remove_css_class("active");
+                }
             }
         })
     };
-    refresh_controls();
+    refresh_controls(&buf);
 
     // Observe buffer changes with bounded 50-entry history.
-    {
+    let changed_handler_id = {
         let history = history.clone();
         let suppress = suppress_change.clone();
         let debounce = debounce_source.clone();
@@ -591,7 +610,7 @@ fn build_text_editor_content(
             if suppress.get() {
                 return;
             }
-            refresh();
+            refresh(b);
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
             }
@@ -608,56 +627,62 @@ fn build_text_editor_content(
                             .text(&buf_now.start_iter(), &buf_now.end_iter(), false)
                             .to_string();
                         h_ref.borrow_mut().push(txt);
-                        refresh_ref();
+                        refresh_ref(&buf_now);
                     }
                 },
             );
             *debounce.borrow_mut() = Some(src);
-        });
-    }
+        })
+    };
 
     // Undo / Redo actions
     let do_undo = {
         let history = history.clone();
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let suppress = suppress_change.clone();
         let debounce = debounce_source.clone();
         let refresh = refresh_controls.clone();
         Rc::new(move || {
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
-                let txt = buf
-                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                let txt = buf_now
+                    .text(&buf_now.start_iter(), &buf_now.end_iter(), false)
                     .to_string();
                 history.borrow_mut().push(txt);
             }
             let restored = history.borrow_mut().undo().cloned();
             if let Some(txt) = restored {
                 suppress.set(true);
-                buf.set_text(&txt);
+                buf_now.set_text(&txt);
                 suppress.set(false);
             }
-            refresh();
+            refresh(&buf_now);
         })
     };
 
     let do_redo = {
         let history = history.clone();
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let suppress = suppress_change.clone();
         let debounce = debounce_source.clone();
         let refresh = refresh_controls.clone();
         Rc::new(move || {
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
             }
             let restored = history.borrow_mut().redo().cloned();
             if let Some(txt) = restored {
                 suppress.set(true);
-                buf.set_text(&txt);
+                buf_now.set_text(&txt);
                 suppress.set(false);
             }
-            refresh();
+            refresh(&buf_now);
         })
     };
 
@@ -705,11 +730,14 @@ fn build_text_editor_content(
     let paste_id = session.paste_id;
     let orig_hash = session.original_content_hash;
     let do_save: Rc<dyn Fn()> = {
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let orig = original_text;
         Rc::new(move || {
-            let current = buf
-                .text(&buf.start_iter(), &buf.end_iter(), false)
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
+            let current = buf_now
+                .text(&buf_now.start_iter(), &buf_now.end_iter(), false)
                 .to_string();
             if !text_edit_has_changes(&orig, &current) {
                 return;
@@ -722,8 +750,25 @@ fn build_text_editor_content(
         save_fab.connect_clicked(move |_| s());
     }
 
+    let cleanup: Box<dyn FnOnce()> = {
+        let buf_weak = buf.downgrade();
+        let history = history.clone();
+        Box::new(move || {
+            history.borrow_mut().reset(String::new());
+            if let Some(b) = buf_weak.upgrade() {
+                b.disconnect(changed_handler_id);
+                if b.has_selection() {
+                    b.place_cursor(&b.start_iter());
+                }
+            }
+        })
+    };
+
     text_view.grab_focus();
-    do_save
+    EditorHandles {
+        save: do_save,
+        cleanup,
+    }
 }
 
 // ============================================================================
@@ -740,7 +785,7 @@ fn build_html_editor_content(
     on_save: Rc<dyn Fn(u64, i64, RichTextDocument, String)>,
     on_close: Rc<dyn Fn()>,
     translate: Rc<dyn Fn(&str) -> String>,
-) -> Rc<dyn Fn()> {
+) -> EditorHandles {
     let initial_doc = session
         .rich_document
         .as_ref()
@@ -798,6 +843,7 @@ fn build_html_editor_content(
     text_view.set_right_margin(12);
 
     let buf = text_view.buffer();
+    buf.set_enable_undo(false);
     ensure_base_rich_tags(&buf);
     populate_rich_buffer(&buf, &initial_doc, &mut color_tags.borrow_mut());
     // Place cursor at start matching Kotlin `richTextState.selection = TextRange.Zero`.
@@ -855,50 +901,64 @@ fn build_html_editor_content(
     overlay.add_overlay(&toolbar_row);
     container.append(&overlay);
 
+    // Keep only weak GObject references inside signal closures so closing the editor drops the
+    // `TextBuffer` and its bounded undo/redo history immediately without reference cycles.
     let update_format_buttons = {
-        let buf = buf.clone();
         let active_style = active_typing_style.clone();
-        let bold_btn = bold_btn.clone();
-        let italic_btn = italic_btn.clone();
-        let underline_btn = underline_btn.clone();
-        let strike_btn = strike_btn.clone();
-        Rc::new(move || {
-            let st = active_style_at_selection(&buf, active_style.get());
-            set_active_class(&bold_btn, st.bold);
-            set_active_class(&italic_btn, st.italic);
-            set_active_class(&underline_btn, st.underline);
-            set_active_class(&strike_btn, st.strikethrough);
+        let bold_weak = bold_btn.downgrade();
+        let italic_weak = italic_btn.downgrade();
+        let underline_weak = underline_btn.downgrade();
+        let strike_weak = strike_btn.downgrade();
+        Rc::new(move |b: &gtk4::TextBuffer| {
+            let st = active_style_at_selection(b, active_style.get());
+            if let Some(btn) = bold_weak.upgrade() {
+                set_active_class(&btn, st.bold);
+            }
+            if let Some(btn) = italic_weak.upgrade() {
+                set_active_class(&btn, st.italic);
+            }
+            if let Some(btn) = underline_weak.upgrade() {
+                set_active_class(&btn, st.underline);
+            }
+            if let Some(btn) = strike_weak.upgrade() {
+                set_active_class(&btn, st.strikethrough);
+            }
         })
     };
 
     let refresh_controls = {
         let history = history.clone();
-        let buf = buf.clone();
         let color_tags = color_tags.clone();
         let orig = initial_doc.clone();
-        let undo_btn = undo_btn.clone();
-        let redo_btn = redo_btn.clone();
-        let save_fab = save_fab.clone();
+        let undo_weak = undo_btn.downgrade();
+        let redo_weak = redo_btn.downgrade();
+        let save_weak = save_fab.downgrade();
         let update_fmt = update_format_buttons.clone();
-        Rc::new(move || {
-            let current_doc = extract_rich_buffer(&buf, &color_tags.borrow());
+        Rc::new(move |b: &gtk4::TextBuffer| {
+            let current_doc = extract_rich_buffer(b, &color_tags.borrow());
             let has_changes = current_doc != orig;
             let h = history.borrow();
-            undo_btn.set_sensitive(h.can_undo());
-            redo_btn.set_sensitive(h.can_redo());
-            save_fab.set_sensitive(has_changes);
-            if has_changes {
-                save_fab.add_css_class("active");
-            } else {
-                save_fab.remove_css_class("active");
+            if let Some(btn) = undo_weak.upgrade() {
+                btn.set_sensitive(h.can_undo());
             }
-            update_fmt();
+            if let Some(btn) = redo_weak.upgrade() {
+                btn.set_sensitive(h.can_redo());
+            }
+            if let Some(fab) = save_weak.upgrade() {
+                fab.set_sensitive(has_changes);
+                if has_changes {
+                    fab.add_css_class("active");
+                } else {
+                    fab.remove_css_class("active");
+                }
+            }
+            update_fmt(b);
         })
     };
-    refresh_controls();
+    refresh_controls(&buf);
 
     // Sync pending typing style when user moves the cursor.
-    {
+    let mark_set_handler_id = {
         let active_style = active_typing_style.clone();
         let update_fmt = update_format_buttons.clone();
         let suppress = suppress_change.clone();
@@ -908,15 +968,15 @@ fn build_html_editor_content(
             }
             if mark.name().as_deref() == Some("insert") {
                 active_style.set(style_at_iter(b, iter));
-                update_fmt();
+                update_fmt(b);
             }
-        });
-    }
+        })
+    };
 
     // Record inserted char range before GTK mutates the buffer, then apply `active_typing_style`
     // in `connect_changed` once the text is committed (avoids mutating inside `insert-text`).
     let pending_insert_range: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
-    {
+    let insert_text_handler_id = {
         let pending_range = pending_insert_range.clone();
         let suppress = suppress_change.clone();
         buf.connect_insert_text(move |_, iter, text| {
@@ -927,11 +987,11 @@ fn build_html_editor_content(
             if char_len > 0 {
                 pending_range.set(Some((iter.offset(), char_len)));
             }
-        });
-    }
+        })
+    };
 
     // Debounced 300ms snapshot recording for undo/redo + apply pending typing style.
-    {
+    let changed_handler_id = {
         let history = history.clone();
         let color_tags = color_tags.clone();
         let suppress = suppress_change.clone();
@@ -955,7 +1015,7 @@ fn build_html_editor_content(
                 apply_or_remove_flag(b, TAG_STRIKE, desired.strikethrough, &start_iter, &end_iter);
                 suppress.set(false);
             }
-            refresh();
+            refresh(b);
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
             }
@@ -971,34 +1031,41 @@ fn build_html_editor_content(
                     if let Some(buf_now) = b_weak.upgrade() {
                         let doc = extract_rich_buffer(&buf_now, &tags_ref.borrow());
                         h_ref.borrow_mut().push(doc);
-                        refresh_ref();
+                        refresh_ref(&buf_now);
                     }
                 },
             );
             *debounce.borrow_mut() = Some(src);
-        });
-    }
+        })
+    };
 
     let toggle_format = {
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let history = history.clone();
         let color_tags = color_tags.clone();
         let active_style = active_typing_style.clone();
         let debounce = debounce_source.clone();
         let refresh = refresh_controls.clone();
         Rc::new(move |toggle: RichTextFormatToggle| {
-            if let Some((start, end)) = buf.selection_bounds() {
-                let tag_name = format_tag_name(toggle);
-                let already_all = range_has_tag(&buf, tag_name, &start, &end);
-                if already_all {
-                    buf.remove_tag_by_name(tag_name, &start, &end);
-                } else {
-                    buf.apply_tag_by_name(tag_name, &start, &end);
-                }
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
+            if let Some((start, end)) = buf_now.selection_bounds() {
+                // Flush any pending debounced typing snapshot BEFORE mutating formatting tags
+                // so a single Undo reverts only the format toggle and preserves newly typed text.
                 if let Some(prev) = debounce.borrow_mut().take() {
                     prev.remove();
+                    let pre_format_doc = extract_rich_buffer(&buf_now, &color_tags.borrow());
+                    history.borrow_mut().push(pre_format_doc);
                 }
-                let doc = extract_rich_buffer(&buf, &color_tags.borrow());
+                let tag_name = format_tag_name(toggle);
+                let already_all = range_has_tag(&buf_now, tag_name, &start, &end);
+                if already_all {
+                    buf_now.remove_tag_by_name(tag_name, &start, &end);
+                } else {
+                    buf_now.apply_tag_by_name(tag_name, &start, &end);
+                }
+                let doc = extract_rich_buffer(&buf_now, &color_tags.borrow());
                 history.borrow_mut().push(doc);
             } else {
                 let mut st = active_style.get();
@@ -1010,7 +1077,7 @@ fn build_html_editor_content(
                 }
                 active_style.set(st);
             }
-            refresh();
+            refresh(&buf_now);
         })
     };
 
@@ -1026,45 +1093,51 @@ fn build_html_editor_content(
 
     let do_undo = {
         let history = history.clone();
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let color_tags = color_tags.clone();
         let suppress = suppress_change.clone();
         let debounce = debounce_source.clone();
         let refresh = refresh_controls.clone();
         Rc::new(move || {
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
-                let doc = extract_rich_buffer(&buf, &color_tags.borrow());
+                let doc = extract_rich_buffer(&buf_now, &color_tags.borrow());
                 history.borrow_mut().push(doc);
             }
             let restored = history.borrow_mut().undo().cloned();
             if let Some(doc) = restored {
                 suppress.set(true);
-                populate_rich_buffer(&buf, &doc, &mut color_tags.borrow_mut());
+                populate_rich_buffer(&buf_now, &doc, &mut color_tags.borrow_mut());
                 suppress.set(false);
             }
-            refresh();
+            refresh(&buf_now);
         })
     };
 
     let do_redo = {
         let history = history.clone();
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let color_tags = color_tags.clone();
         let suppress = suppress_change.clone();
         let debounce = debounce_source.clone();
         let refresh = refresh_controls.clone();
         Rc::new(move || {
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
             if let Some(prev) = debounce.borrow_mut().take() {
                 prev.remove();
             }
             let restored = history.borrow_mut().redo().cloned();
             if let Some(doc) = restored {
                 suppress.set(true);
-                populate_rich_buffer(&buf, &doc, &mut color_tags.borrow_mut());
+                populate_rich_buffer(&buf_now, &doc, &mut color_tags.borrow_mut());
                 suppress.set(false);
             }
-            refresh();
+            refresh(&buf_now);
         })
     };
 
@@ -1125,11 +1198,14 @@ fn build_html_editor_content(
     let paste_id = session.paste_id;
     let orig_hash = session.original_content_hash;
     let do_save: Rc<dyn Fn()> = {
-        let buf = buf.clone();
+        let buf_weak = buf.downgrade();
         let color_tags = color_tags.clone();
         let orig = initial_doc;
         Rc::new(move || {
-            let doc = extract_rich_buffer(&buf, &color_tags.borrow());
+            let Some(buf_now) = buf_weak.upgrade() else {
+                return;
+            };
+            let doc = extract_rich_buffer(&buf_now, &color_tags.borrow());
             if doc == orig {
                 return;
             }
@@ -1141,8 +1217,29 @@ fn build_html_editor_content(
         save_fab.connect_clicked(move |_| s());
     }
 
+    let cleanup: Box<dyn FnOnce()> = {
+        let buf_weak = buf.downgrade();
+        let history = history.clone();
+        let color_tags = color_tags.clone();
+        Box::new(move || {
+            history.borrow_mut().reset(RichTextDocument::default());
+            color_tags.borrow_mut().clear();
+            if let Some(b) = buf_weak.upgrade() {
+                b.disconnect(mark_set_handler_id);
+                b.disconnect(insert_text_handler_id);
+                b.disconnect(changed_handler_id);
+                if b.has_selection() {
+                    b.place_cursor(&b.start_iter());
+                }
+            }
+        })
+    };
+
     text_view.grab_focus();
-    do_save
+    EditorHandles {
+        save: do_save,
+        cleanup,
+    }
 }
 
 // ============================================================================

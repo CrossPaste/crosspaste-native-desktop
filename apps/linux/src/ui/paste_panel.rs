@@ -17,9 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::{
-    AppHost, HistoryListener, HistoryQuery, HistorySnapshot, NotificationMessageType,
-    PasteCardViewModel, PasteKind, PastePanelButtonSize, PasteWriteMode, SubscriptionHandle,
-    ThemePalette, UiError,
+    AppHost, NotificationMessageType, PasteCardViewModel, PasteKind, PastePanelButtonSize,
+    PasteWriteMode, ThemePalette, UiError,
 };
 use gtk4::cairo;
 use gtk4::gdk;
@@ -28,9 +27,11 @@ use gtk4::pango;
 use gtk4::prelude::*;
 
 use crate::color::ArgbColor;
+use crate::history_store::{
+    HistoryStore, LoadMoreAction, TailFetchRequest, TailFetchResult, execute_tail_fetch,
+};
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, WindowBounds};
-use crate::mailbox::LatestValueMailbox;
 use crate::main_window_model::MainWindowRoute;
 use crate::paste_action::{PasteActionController, PasteDispatchResult};
 use crate::paste_panel_model::{
@@ -49,10 +50,10 @@ use crate::ui::top_bar::apply_inline_css;
 use crate::x11_window;
 
 enum PanelAsyncEvent {
-    SnapshotReady,
-    TailLoaded {
+    TailFetched {
         request_id: u64,
-        result: Result<HistorySnapshot, UiError>,
+        generation: u64,
+        result: Result<TailFetchResult, UiError>,
     },
     PasteFinished(PasteDispatchResult),
 }
@@ -84,20 +85,6 @@ impl PanelEventQueue {
     }
 }
 
-struct PanelHistoryListener {
-    mailbox: Arc<LatestValueMailbox<HistorySnapshot>>,
-    queue: Arc<PanelEventQueue>,
-    notify: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl HistoryListener for PanelHistoryListener {
-    fn on_snapshot(&self, snapshot: HistorySnapshot) {
-        self.mailbox.push(snapshot);
-        self.queue.push(PanelAsyncEvent::SnapshotReady);
-        (self.notify)();
-    }
-}
-
 pub type TranslateWithArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
 
 /// Callbacks connecting the Floating Paste Panel subsystem back to [`ShellController`].
@@ -119,6 +106,14 @@ fn drain_paste_panel_events_on_main_thread() {
     ACTIVE_PASTE_PANEL.with(|slot| {
         if let Some(ctrl) = slot.borrow().as_ref().cloned() {
             ctrl.drain_async_events();
+        }
+    });
+}
+
+fn drain_paste_panel_history_on_main_thread() {
+    ACTIVE_PASTE_PANEL.with(|slot| {
+        if let Some(ctrl) = slot.borrow().as_ref().cloned() {
+            ctrl.drain_history_mailbox();
         }
     });
 }
@@ -155,15 +150,9 @@ pub struct PastePanelController {
 
     menu_window: RefCell<Option<gtk4::Window>>,
 
-    // Live history & pagination state for the Quick Paste Panel
-    history_sub: RefCell<Option<SubscriptionHandle>>,
-    mailbox: Arc<LatestValueMailbox<HistorySnapshot>>,
+    // Live history & pagination state backed by the shared `HistoryStore`
+    store: RefCell<HistoryStore>,
     queue: Arc<PanelEventQueue>,
-    items: RefCell<Vec<PasteCardViewModel>>,
-    next_cursor: RefCell<Option<crosspaste_ui_core::HistoryCursor>>,
-    has_more: Cell<bool>,
-    loading_more: Cell<bool>,
-    next_tail_request_id: Cell<u64>,
     highlighted_id: Cell<Option<i64>>,
     repeat_guard: RefCell<RepeatPressGuard>,
     source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
@@ -204,19 +193,25 @@ impl PastePanelController {
             panel_toast_stack: RefCell::new(None),
             scrollbar_linger_source: RefCell::new(None),
             menu_window: RefCell::new(None),
-            history_sub: RefCell::new(None),
-            mailbox: LatestValueMailbox::new(),
+            store: RefCell::new(HistoryStore::new(PASTE_PANEL_PAGE_SIZE)),
             queue: PanelEventQueue::new(),
-            items: RefCell::new(Vec::new()),
-            next_cursor: RefCell::new(None),
-            has_more: Cell::new(false),
-            loading_more: Cell::new(false),
-            next_tail_request_id: Cell::new(1),
             highlighted_id: Cell::new(None),
             repeat_guard: RefCell::new(RepeatPressGuard::new()),
             source_icon_cache: RefCell::new(HashMap::new()),
             fullscreen_poll_source: RefCell::new(None),
         });
+
+        // Watch monitor topology changes so unplugging an external display resets off-screen
+        // floating button coordinates back onto an active monitor.
+        if let Some(display) = gdk::Display::default() {
+            let monitors = display.monitors();
+            let weak = Rc::downgrade(&ctrl);
+            monitors.connect_items_changed(move |_, _, _, _| {
+                if let Some(c) = weak.upgrade() {
+                    c.handle_monitors_changed();
+                }
+            });
+        }
 
         ACTIVE_PASTE_PANEL.with(|slot| {
             *slot.borrow_mut() = Some(ctrl.clone());
@@ -308,6 +303,8 @@ impl PastePanelController {
 
     /// Cancels timers, detaches subscriptions, and destroys all floating windows on shutdown.
     pub fn shutdown(&self) {
+        self.button_enabled.set(false);
+        self.panel_open.set(false);
         self.stop_fullscreen_polling();
         if let Some(src) = self.hover_reset_source.borrow_mut().take() {
             src.remove();
@@ -315,14 +312,17 @@ impl PastePanelController {
         if let Some(src) = self.scrollbar_linger_source.borrow_mut().take() {
             src.remove();
         }
-        self.mailbox.close();
         self.detach_history();
         self.hide_menu();
-        if let Some(panel) = self.panel_window.borrow_mut().take() {
-            panel.close();
+        // Release `RefMut` guards BEFORE calling `Window::close()`, because GTK synchronously
+        // dispatches `close-request` handlers that may borrow these slots.
+        let panel = self.panel_window.borrow_mut().take();
+        if let Some(w) = panel {
+            w.close();
         }
-        if let Some(btn) = self.button_window.borrow_mut().take() {
-            btn.close();
+        let btn = self.button_window.borrow_mut().take();
+        if let Some(w) = btn {
+            w.close();
         }
         ACTIVE_PASTE_PANEL.with(|slot| {
             slot.borrow_mut().take();
@@ -344,6 +344,8 @@ impl PastePanelController {
             .application(&self.app)
             .decorated(false)
             .resizable(false)
+            .focusable(false)
+            .can_focus(false)
             .title(BUTTON_WINDOW_TITLE)
             .default_width(size)
             .default_height(size)
@@ -353,8 +355,8 @@ impl PastePanelController {
         win.set_tooltip_text(Some(&(self.callbacks.translate)("paste_panel")));
         win.set_opacity(BUTTON_IDLE_ALPHA);
 
+        // Do not fix a minimum size on `Overlay` so runtime Normal -> Small resizing shrinks cleanly.
         let overlay = gtk4::Overlay::new();
-        overlay.set_size_request(size, size);
 
         // Circular brand gradient background (`CrossPasteBrand.gradient`).
         let canvas = gtk4::DrawingArea::new();
@@ -542,6 +544,7 @@ impl PastePanelController {
         if let Some(win) = self.button_window.borrow().as_ref() {
             win.set_default_size(px, px);
             win.set_size_request(px, px);
+            win.queue_resize();
         }
         if let Some(canvas) = self.button_canvas.borrow().as_ref() {
             canvas.set_content_width(px);
@@ -597,18 +600,33 @@ impl PastePanelController {
 
     fn sync_button_visibility(&self) {
         let should_show = self.button_enabled.get() && !self.fullscreen_suppressed.get();
-        if let Some(win) = self.button_window.borrow().as_ref() {
+        let win = self.button_window.borrow().clone();
+        if let Some(win) = win {
             if should_show {
                 if !win.is_visible() {
-                    win.set_visible(true);
-                    win.present();
                     let b = self.resolve_button_bounds(button_size_px(self.button_size.get()));
-                    self.apply_button_x11_bounds(b);
+                    self.show_non_activating_window(&win, BUTTON_WINDOW_TITLE, b);
                 }
             } else {
                 win.set_visible(false);
             }
         }
+    }
+
+    /// Realizes a floating window, applies ICCCM No-Input / utility / above hints BEFORE X11 maps
+    /// it, and maps it via `set_visible(true)` (never `present()`) so the currently active target
+    /// application keeps keyboard focus.
+    fn show_non_activating_window(&self, win: &gtk4::Window, title: &str, logical: WindowBounds) {
+        if self.display_server == DisplayServer::X11 {
+            gtk4::prelude::WidgetExt::realize(win);
+            if let Some(display) = gdk::Display::default() {
+                display.sync();
+            }
+            let pid = std::process::id();
+            let phys = logical.scaled(self.scale_factor_for_bounds(logical));
+            x11_window::prepare_x11_non_activating_window(title, pid, phys);
+        }
+        win.set_visible(true);
     }
 
     fn apply_button_x11_bounds(&self, logical: WindowBounds) {
@@ -681,8 +699,9 @@ impl PastePanelController {
     }
 
     fn hide_menu(&self) {
-        if let Some(win) = self.menu_window.borrow_mut().take() {
-            win.close();
+        let win = self.menu_window.borrow_mut().take();
+        if let Some(w) = win {
+            w.close();
         }
     }
 
@@ -843,6 +862,8 @@ impl PastePanelController {
             .application(&self.app)
             .decorated(false)
             .resizable(false)
+            .focusable(false)
+            .can_focus(false)
             .title(PANEL_WINDOW_TITLE)
             .default_width(PANEL_WIDTH)
             .default_height(PANEL_HEIGHT)
@@ -863,6 +884,7 @@ impl PastePanelController {
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
             .overlay_scrolling(true)
+            .focusable(false)
             .hexpand(true)
             .vexpand(true)
             .child(&list_box)
@@ -954,9 +976,14 @@ impl PastePanelController {
         self.update_button_opacity();
         self.attach_history();
 
-        if let Some(win) = self.panel_window.borrow().as_ref() {
-            win.set_visible(true);
-            win.present();
+        let size = button_size_px(self.button_size.get());
+        let btn_bounds = self.resolve_button_bounds(size);
+        let usable = self.usable_screen_for_bounds(btn_bounds);
+        let panel_bounds = panel_bounds_beside(btn_bounds, usable);
+
+        let win = self.panel_window.borrow().clone();
+        if let Some(win) = win {
+            self.show_non_activating_window(&win, PANEL_WINDOW_TITLE, panel_bounds);
         }
         self.reposition_panel();
     }
@@ -1018,57 +1045,58 @@ impl PastePanelController {
         let Some(host) = (self.callbacks.active_host)() else {
             return;
         };
-        let query = HistoryQuery {
-            generation: 1,
-            limit: PASTE_PANEL_PAGE_SIZE,
-            ..Default::default()
-        };
-        let listener = Arc::new(PanelHistoryListener {
-            mailbox: self.mailbox.clone(),
-            queue: self.queue.clone(),
-            notify: Arc::new(|| {
-                glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);
-            }),
+        self.store.borrow_mut().reset_for_window_open();
+        let _ = self.store.borrow_mut().attach(host.as_ref(), || {
+            glib::MainContext::default().invoke(drain_paste_panel_history_on_main_thread);
         });
-        if let Ok(handle) = host.subscribe_history(query, listener) {
-            *self.history_sub.borrow_mut() = Some(handle);
-        }
     }
 
     fn detach_history(&self) {
-        if let Some(sub) = self.history_sub.borrow_mut().take() {
-            sub.cancel();
+        self.store.borrow_mut().detach();
+    }
+
+    fn drain_history_mailbox(self: &Rc<Self>) {
+        let (changed, tail_fetch) = {
+            let mut store = self.store.borrow_mut();
+            let changed = store.drain_mailbox();
+            let tail_fetch = store.take_tail_fetch_request();
+            (changed, tail_fetch)
+        };
+        if let Some(req) = tail_fetch
+            && let Some(host) = (self.callbacks.active_host)()
+        {
+            self.spawn_tail_fetch(host, req);
         }
-        let _ = self.mailbox.take_latest();
-        self.loading_more.set(false);
+        if changed && self.panel_open.get() {
+            self.render_panel_rows();
+        }
     }
 
     fn maybe_load_more(&self) {
-        if !self.has_more.get() || self.loading_more.get() {
-            return;
-        }
-        let Some(cursor) = *self.next_cursor.borrow() else {
-            return;
-        };
         let Some(host) = (self.callbacks.active_host)() else {
             return;
         };
-        self.loading_more.set(true);
-        let request_id = self.next_tail_request_id.get().wrapping_add(1).max(1);
-        self.next_tail_request_id.set(request_id);
-        let queue = self.queue.clone();
+        match self.store.borrow_mut().request_load_more() {
+            LoadMoreAction::None
+            | LoadMoreAction::SubscriptionExpanded
+            | LoadMoreAction::QueuedForNextTailFetch => {}
+            LoadMoreAction::FetchTail(req) => {
+                self.spawn_tail_fetch(host, req);
+            }
+        }
+    }
 
+    fn spawn_tail_fetch(&self, host: Arc<AppHost>, req: TailFetchRequest) {
+        let queue = self.queue.clone();
         std::thread::Builder::new()
             .name("crosspaste-panel-tail".into())
             .spawn(move || {
-                let query = HistoryQuery {
-                    generation: 1,
-                    limit: PASTE_PANEL_PAGE_SIZE,
-                    after: Some(cursor),
-                    ..Default::default()
-                };
-                let result = host.query_history_page(query);
-                queue.push(PanelAsyncEvent::TailLoaded { request_id, result });
+                let result = execute_tail_fetch(host.as_ref(), &req);
+                queue.push(PanelAsyncEvent::TailFetched {
+                    request_id: req.request_id,
+                    generation: req.generation,
+                    result,
+                });
                 glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);
             })
             .ok();
@@ -1077,37 +1105,24 @@ impl PastePanelController {
     fn drain_async_events(self: &Rc<Self>) {
         for event in self.queue.drain() {
             match event {
-                PanelAsyncEvent::SnapshotReady => {
-                    if let Some(snapshot) = self.mailbox.take_latest() {
-                        *self.items.borrow_mut() = snapshot.items;
-                        *self.next_cursor.borrow_mut() = snapshot.next_cursor;
-                        self.has_more.set(snapshot.has_more);
-                        self.loading_more.set(false);
-                        if self.panel_open.get() {
-                            self.render_panel_rows();
-                        }
+                PanelAsyncEvent::TailFetched {
+                    request_id,
+                    generation,
+                    result,
+                } => {
+                    let (changed, follow_up) = {
+                        let mut store = self.store.borrow_mut();
+                        let changed = store.apply_tail_fetch(request_id, result, generation);
+                        let follow_up = store.take_tail_fetch_request();
+                        (changed, follow_up)
+                    };
+                    if let Some(req) = follow_up
+                        && let Some(host) = (self.callbacks.active_host)()
+                    {
+                        self.spawn_tail_fetch(host, req);
                     }
-                }
-                PanelAsyncEvent::TailLoaded { request_id, result } => {
-                    if request_id != self.next_tail_request_id.get() {
-                        continue;
-                    }
-                    self.loading_more.set(false);
-                    if let Ok(page) = result {
-                        let mut list = self.items.borrow_mut();
-                        let existing_ids: std::collections::HashSet<i64> =
-                            list.iter().map(|c| c.id).collect();
-                        for item in page.items {
-                            if !existing_ids.contains(&item.id) {
-                                list.push(item);
-                            }
-                        }
-                        *self.next_cursor.borrow_mut() = page.next_cursor;
-                        self.has_more.set(page.has_more);
-                        drop(list);
-                        if self.panel_open.get() {
-                            self.render_panel_rows();
-                        }
+                    if changed && self.panel_open.get() {
+                        self.render_panel_rows();
                     }
                 }
                 PanelAsyncEvent::PasteFinished(result) => match result {
@@ -1141,7 +1156,7 @@ impl PastePanelController {
             list_box.remove(&child);
         }
 
-        let items = self.items.borrow().clone();
+        let items = self.store.borrow().items().to_vec();
         if let Some(empty_lbl) = self.panel_empty_label.borrow().as_ref() {
             empty_lbl.set_visible(items.is_empty());
         }
@@ -1340,7 +1355,23 @@ impl PastePanelController {
         out
     }
 
-    fn ensure_button_bounds_on_display(&self) {
+    fn handle_monitors_changed(&self) {
+        if self.ensure_button_bounds_on_display() {
+            self.hide_menu();
+            if self.button_enabled.get() && !self.fullscreen_suppressed.get() {
+                let size = button_size_px(self.button_size.get());
+                let bounds = self.resolve_button_bounds(size);
+                self.apply_button_x11_bounds(bounds);
+            }
+            if self.panel_open.get() {
+                self.reposition_panel();
+            }
+        }
+    }
+
+    /// Validates that cached button bounds still fall on an active display; resets to the primary
+    /// monitor's default right-edge position if not. Returns `true` when the bounds changed.
+    fn ensure_button_bounds_on_display(&self) -> bool {
         let monitors = self.list_monitors();
         let displays: Vec<WindowBounds> = monitors
             .iter()
@@ -1355,14 +1386,15 @@ impl PastePanelController {
         if let Some(cur) = self.button_bounds.get()
             && is_bounds_on_any_display(cur, &displays)
         {
-            return;
+            return false;
         }
         let usable = displays[0];
-        self.button_bounds
-            .set(Some(default_button_bounds(usable, size)));
+        let next = default_button_bounds(usable, size);
+        self.button_bounds.replace(Some(next)) != Some(next)
     }
 
     fn resolve_button_bounds(&self, size: i32) -> WindowBounds {
+        self.ensure_button_bounds_on_display();
         if let Some(cur) = self.button_bounds.get() {
             return WindowBounds {
                 x: cur.x,
@@ -1371,18 +1403,15 @@ impl PastePanelController {
                 height: size,
             };
         }
-        self.ensure_button_bounds_on_display();
-        self.button_bounds.get().unwrap_or_else(|| {
-            default_button_bounds(
-                WindowBounds {
-                    x: 0,
-                    y: 0,
-                    width: 1440,
-                    height: 900,
-                },
-                size,
-            )
-        })
+        default_button_bounds(
+            WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+            },
+            size,
+        )
     }
 
     fn usable_screen_for_bounds(&self, bounds: WindowBounds) -> WindowBounds {

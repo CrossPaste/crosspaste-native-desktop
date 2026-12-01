@@ -63,6 +63,9 @@ impl ArgbColor {
     pub fn parse_hex(input: &str) -> Option<Self> {
         let trimmed = input.trim();
         let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -690,6 +693,12 @@ mod tests {
         assert_eq!(ArgbColor::parse_hex(""), None);
         assert_eq!(ArgbColor::parse_hex("#12345"), None);
         assert_eq!(ArgbColor::parse_hex("#GGGGGG"), None);
+        // Non-ASCII multi-byte inputs whose UTF-8 byte lengths are 3, 4, 6, or 8 must never panic.
+        assert_eq!(ArgbColor::parse_hex("中"), None);
+        assert_eq!(ArgbColor::parse_hex("#中"), None);
+        assert_eq!(ArgbColor::parse_hex("😀"), None);
+        assert_eq!(ArgbColor::parse_hex("中文"), None);
+        assert_eq!(ArgbColor::parse_hex("😀😀"), None);
     }
 
     #[test]

@@ -188,9 +188,86 @@ pub fn query_x11_window_bounds(title: &str, pid: u32) -> Option<WindowBounds> {
     query_window_root_bounds(&conn, root, win)
 }
 
+/// Applies ICCCM "No Input" hints (`WM_HINTS.input = 0`, removing `WM_TAKE_FOCUS` from
+/// `WM_PROTOCOLS`), `_NET_WM_WINDOW_TYPE_UTILITY`, and initial `_NET_WM_STATE` properties on an
+/// unmapped (realized) X11 window BEFORE it is mapped so window managers like Openbox and KWin
+/// never transfer keyboard focus away from the target application.
+pub fn prepare_x11_non_activating_window(title: &str, pid: u32, bounds: WindowBounds) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let root = screen.root;
+
+    let net_wm_pid = intern_atom(&conn, b"_NET_WM_PID");
+    let net_wm_name = intern_atom(&conn, b"_NET_WM_NAME");
+    let utf8_string = intern_atom(&conn, b"UTF8_STRING");
+    let Some(win) = find_window_by_pid_and_title(
+        &conn,
+        root,
+        pid,
+        title,
+        net_wm_pid,
+        net_wm_name,
+        utf8_string,
+    ) else {
+        return false;
+    };
+
+    apply_non_activating_hints(&conn, win);
+
+    if let Some(win_type_atom) = intern_atom(&conn, b"_NET_WM_WINDOW_TYPE")
+        && let Some(utility) = intern_atom(&conn, b"_NET_WM_WINDOW_TYPE_UTILITY")
+    {
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            win_type_atom,
+            AtomEnum::ATOM,
+            &[utility],
+        );
+    }
+
+    if let Some(net_wm_state) = intern_atom(&conn, b"_NET_WM_STATE") {
+        let mut states = Vec::with_capacity(3);
+        if let Some(a) = intern_atom(&conn, b"_NET_WM_STATE_ABOVE") {
+            states.push(a);
+        }
+        if let Some(a) = intern_atom(&conn, b"_NET_WM_STATE_SKIP_TASKBAR") {
+            states.push(a);
+        }
+        if let Some(a) = intern_atom(&conn, b"_NET_WM_STATE_SKIP_PAGER") {
+            states.push(a);
+        }
+        if !states.is_empty() {
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                net_wm_state,
+                AtomEnum::ATOM,
+                &states,
+            );
+        }
+    }
+
+    let width = u32::try_from(bounds.width.max(1)).unwrap_or(1);
+    let height = u32::try_from(bounds.height.max(1)).unwrap_or(1);
+    let aux = ConfigureWindowAux::new()
+        .x(bounds.x)
+        .y(bounds.y)
+        .width(width)
+        .height(height);
+    let _ = conn.configure_window(win, &aux);
+    let _ = conn.flush();
+    true
+}
+
 /// Positions a floating utility window on X11, sets `_NET_WM_STATE_ABOVE` / `SKIP_TASKBAR` /
-/// `SKIP_PAGER`, and when `non_activating` is `true`, clears the ICCCM `WM_HINTS` `InputHint`
-/// so clicking the button or Quick Paste Panel never steals focus from the target app.
+/// `SKIP_PAGER`, and when `non_activating` is `true`, enforces the ICCCM No-Input model
+/// (`WM_HINTS.input = 0` and no `WM_TAKE_FOCUS`) so clicking the button or Quick Paste Panel
+/// never steals focus from the target app.
 pub fn configure_x11_floating_window(
     title: &str,
     pid: u32,
@@ -221,27 +298,7 @@ pub fn configure_x11_floating_window(
     };
 
     if non_activating {
-        // Set ICCCM WM_HINTS with InputHint flag (bit 0) = 1 and input = 0 (never accept focus).
-        let mut hints = [0u32; 9];
-        if let Some(existing) = conn
-            .get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|it| it.collect::<Vec<u32>>()))
-        {
-            for (dst, src) in hints.iter_mut().zip(existing.iter()) {
-                *dst = *src;
-            }
-        }
-        hints[0] |= 1; // InputHint flag
-        hints[1] = 0; // input = False
-        let _ = conn.change_property32(
-            PropMode::REPLACE,
-            win,
-            AtomEnum::WM_HINTS,
-            AtomEnum::WM_HINTS,
-            &hints,
-        );
+        apply_non_activating_hints(&conn, win);
     }
 
     if let Some(net_wm_state) = intern_atom(&conn, b"_NET_WM_STATE") {
@@ -424,6 +481,52 @@ pub fn is_x11_fullscreen_over(target_bounds: WindowBounds, own_pid: u32) -> bool
     }
 
     is_fullscreen_on_top(&windows)
+}
+
+fn apply_non_activating_hints(conn: &RustConnection, win: Window) {
+    // 1. ICCCM WM_HINTS: InputHint flag (bit 0) = 1, input = False (0).
+    let mut hints = [0u32; 9];
+    if let Some(existing) = conn
+        .get_property(false, win, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect::<Vec<u32>>()))
+    {
+        for (dst, src) in hints.iter_mut().zip(existing.iter()) {
+            *dst = *src;
+        }
+    }
+    hints[0] |= 1; // InputHint flag
+    hints[1] = 0; // input = False
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_HINTS,
+        AtomEnum::WM_HINTS,
+        &hints,
+    );
+
+    // 2. Remove WM_TAKE_FOCUS from WM_PROTOCOLS so the window uses ICCCM "No Input" mode
+    //    instead of "Globally Active" (which still lets WMs focus-switch on MapWindow).
+    if let (Some(wm_protocols), Some(wm_take_focus)) = (
+        intern_atom(conn, b"WM_PROTOCOLS"),
+        intern_atom(conn, b"WM_TAKE_FOCUS"),
+    ) {
+        let protocols = read_u32_list(conn, win, wm_protocols, AtomEnum::ATOM);
+        if protocols.contains(&wm_take_focus) {
+            let filtered: Vec<u32> = protocols
+                .into_iter()
+                .filter(|&a| a != wm_take_focus)
+                .collect();
+            let _ = conn.change_property32(
+                PropMode::REPLACE,
+                win,
+                wm_protocols,
+                AtomEnum::ATOM,
+                &filtered,
+            );
+        }
+    }
 }
 
 fn query_window_root_bounds(
