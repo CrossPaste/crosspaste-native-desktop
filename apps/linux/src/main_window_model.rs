@@ -884,12 +884,11 @@ pub fn resolve_font_family_name(raw: &str) -> Option<String> {
         return None;
     }
 
-    let candidate = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("system:") {
-        let encoded = &trimmed[7..];
-        let decoded = percent_decode_utf8(encoded);
-        decoded.trim().to_owned()
-    } else if trimmed.contains(':') {
-        return None;
+    let candidate = if let Some((scheme, encoded)) = trimmed.split_once(':') {
+        if !scheme.eq_ignore_ascii_case("system") {
+            return None;
+        }
+        percent_decode_utf8(encoded).trim().to_owned()
     } else {
         trimmed.to_owned()
     };
@@ -1235,6 +1234,23 @@ mod tests {
         assert_eq!(
             format_css_font_family("Noto Sans CJK SC"),
             Some("\"Noto Sans CJK SC\", sans-serif".into())
+        );
+        // Multi-byte UTF-8 font family names where byte offset 7 falls mid-character must not panic.
+        assert_eq!(
+            resolve_font_family_name("思源黑体"),
+            Some("思源黑体".into())
+        );
+        assert_eq!(
+            format_css_font_family("思源黑体"),
+            Some("\"思源黑体\", sans-serif".into())
+        );
+        assert_eq!(
+            resolve_font_family_name("system:%E6%80%9D%E6%BA%90%E9%BB%91%E4%BD%93"),
+            Some("思源黑体".into())
+        );
+        assert_eq!(
+            resolve_font_family_name("system:思源黑体"),
+            Some("思源黑体".into())
         );
         assert_eq!(
             format_css_font_family(r#"My "Quoted" Font"#),
