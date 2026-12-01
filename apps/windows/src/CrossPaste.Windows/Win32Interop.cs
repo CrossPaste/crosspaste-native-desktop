@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using CrossPaste.Core;
+using CrossPaste.FFI;
 
 namespace CrossPaste.Windows;
 
@@ -51,6 +52,7 @@ internal static unsafe partial class Win32Interop
     public const uint WmSysKeyDown = 0x0104;
     public const uint WmSysKeyUp = 0x0105;
     public const uint WmHotkey = 0x0312;
+    public const uint WmPowerBroadcast = 0x0218;
     public const uint WmUser = 0x0400;
     public const uint WmTrayIcon = WmUser + 0x101;
     public const uint WmLButtonUp = 0x0202;
@@ -419,6 +421,9 @@ internal static unsafe partial class Win32Interop
 
     [LibraryImport("user32.dll")]
     private static partial nint SetClipboardData(uint uFormat, nint hMem);
+
+    [LibraryImport("user32.dll", EntryPoint = "RegisterClipboardFormatW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint RegisterClipboardFormat(string lpszFormat);
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -1163,7 +1168,7 @@ internal static unsafe partial class Win32Interop
         }
     }
 
-    public static bool CopyPlainTextToClipboard(nint ownerHwnd, string text)
+    public static bool CopyPlainTextToClipboard(nint ownerHwnd, string text, bool localOnly = false)
     {
         if (text is null)
         {
@@ -1211,6 +1216,35 @@ internal static unsafe partial class Win32Interop
                 return false;
             }
 
+            if (localOnly)
+            {
+                // Attach the registered "CrossPaste" clipboard format so Rust's WindowsPasteboard
+                // recognizes this self-write (`from_crosspaste = true`) and ignores it instead of
+                // re-capturing or syncing share text.
+                var markerFormat = RegisterClipboardFormat("CrossPaste");
+                if (markerFormat != 0)
+                {
+                    var markerMem = GlobalAlloc(GmemMoveable, 1);
+                    if (markerMem != 0)
+                    {
+                        var markerPtr = GlobalLock(markerMem);
+                        if (markerPtr != 0)
+                        {
+                            *(byte*)markerPtr = 1;
+                            _ = GlobalUnlock(markerMem);
+                            if (SetClipboardData(markerFormat, markerMem) == 0)
+                            {
+                                _ = GlobalFree(markerMem);
+                            }
+                        }
+                        else
+                        {
+                            _ = GlobalFree(markerMem);
+                        }
+                    }
+                }
+            }
+
             return true;
         }
         finally
@@ -1224,6 +1258,34 @@ internal static unsafe partial class Win32Interop
         try
         {
             var alias = enabled ? "SystemAsterisk" : "SystemDefault";
+            _ = PlaySound(alias, 0, SndAlias | SndAsync | SndNoDefault);
+        }
+        catch
+        {
+            // Ignore sound playback errors on headless/muted systems.
+        }
+    }
+
+    /// <summary>
+    /// Plays native Windows system notification sounds matching Kotlin <c>DesktopSoundService.kt</c>
+    /// and macOS <c>CrossPasteSoundPlayer</c>: error sound on <see cref="NotificationMessageType.Error"/>,
+    /// success sound on <see cref="NotificationMessageType.Success"/>, silent on info/warning.
+    /// </summary>
+    public static void PlayNotificationSound(NotificationMessageType messageType)
+    {
+        var alias = messageType switch
+        {
+            NotificationMessageType.Error => "SystemHand",
+            NotificationMessageType.Success => "SystemAsterisk",
+            _ => null,
+        };
+        if (alias is null)
+        {
+            return;
+        }
+
+        try
+        {
             _ = PlaySound(alias, 0, SndAlias | SndAsync | SndNoDefault);
         }
         catch

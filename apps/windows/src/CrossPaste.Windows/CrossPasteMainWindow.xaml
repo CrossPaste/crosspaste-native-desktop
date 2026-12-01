@@ -9,7 +9,9 @@
     <Grid
         x:Name="RootGrid"
         AllowDrop="True"
+        DragEnter="RootGrid_DragEnter"
         DragOver="RootGrid_DragOver"
+        DragLeave="RootGrid_DragLeave"
         Drop="RootGrid_Drop"
         PreviewKeyDown="RootGrid_PreviewKeyDown">
         <!-- Base Two-Column Layout: 160 Sidebar + 1 Divider + 439 Content -->
@@ -249,6 +251,12 @@
                     VerticalContentAlignment="Stretch" />
             </Grid>
         </Grid>
+
+        <!-- Full-Window Drag-and-Drop Overlay (`DragTargetContentView.kt` 1:1, click/hit-test transparent) -->
+        <Grid
+            x:Name="DragTargetOverlayHost"
+            Visibility="Collapsed"
+            IsHitTestVisible="False" />
 
         <!-- Devices & Pairing Modal Dialogs Overlay (scrim + centered 380 epx modal card) -->
         <Grid x:Name="DevicesModalOverlayHost" />
