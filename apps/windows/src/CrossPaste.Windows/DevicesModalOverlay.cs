@@ -74,9 +74,23 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         Children.Add(_scrim);
         Children.Add(_cardHost);
+        SizeChanged += OnOverlaySizeChanged;
 
         ApplyScrimBrush();
         Refresh();
+    }
+
+    private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateCardHostMaxHeight();
+    }
+
+    private void UpdateCardHostMaxHeight()
+    {
+        if (ActualHeight > 0)
+        {
+            _cardHost.MaxHeight = Math.Max(200.0, ActualHeight - 32.0);
+        }
     }
 
     public bool IsModalOpen => _isModalOpen;
@@ -232,6 +246,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _cardHost.Children.Add(BuildDialogCard(dialog));
+        UpdateCardHostMaxHeight();
         SetModalOpen(true);
     }
 
@@ -243,6 +258,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         }
 
         _detached = true;
+        SizeChanged -= OnOverlaySizeChanged;
         _cardHost.PreviewKeyDown -= OnCardHostPreviewKeyDown;
         TeardownPairingController(cancelActiveSession: true);
         _renderedActiveDialog = null;
@@ -665,9 +681,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         fields.Children.Add(ipHandle.Container);
         fields.Children.Add(portHandle.Container);
 
-        var stack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 20 };
-        stack.Children.Add(header);
-        stack.Children.Add(new TextBlock
+        var bodyStack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 16 };
+        bodyStack.Children.Add(new TextBlock
         {
             Text = _localeStore.T("add_device_manually_desc"),
             FontFamily = fontFamily,
@@ -675,11 +690,31 @@ internal sealed partial class DevicesModalOverlay : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
         });
-        stack.Children.Add(blockedNotice);
-        stack.Children.Add(fields);
-        stack.Children.Add(actions);
+        bodyStack.Children.Add(blockedNotice);
+        bodyStack.Children.Add(fields);
 
-        var card = DialogComponents.CreateModalCard(_palette, stack);
+        var bodyScroll = new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = bodyStack,
+        };
+
+        var layout = new Grid { RowSpacing = 16 };
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        Grid.SetRow(header, 0);
+        Grid.SetRow(bodyScroll, 1);
+        Grid.SetRow(actions, 2);
+        layout.Children.Add(header);
+        layout.Children.Add(bodyScroll);
+        layout.Children.Add(actions);
+
+        var card = DialogComponents.CreateModalCard(_palette, layout);
         card.Loaded += (_, _) => _ = ipHandle.Input.Focus(FocusState.Programmatic);
         return card;
     }

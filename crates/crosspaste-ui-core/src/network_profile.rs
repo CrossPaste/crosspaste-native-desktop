@@ -416,10 +416,7 @@ impl NetworkProfileService {
         }
         if !guard.is_warning_dialog_visible {
             guard.is_warning_dialog_visible = true;
-            guard.revision = guard.revision.wrapping_add(1);
-            let snapshot = guard.snapshot();
-            drop(guard);
-            let _ = self.snapshot_tx.send_replace(snapshot);
+            self.commit_snapshot(&mut guard);
         }
     }
 
@@ -457,10 +454,7 @@ impl NetworkProfileService {
         }
 
         if changed {
-            guard.revision = guard.revision.wrapping_add(1);
-            let snapshot = guard.snapshot();
-            drop(guard);
-            let _ = self.snapshot_tx.send_replace(snapshot);
+            self.commit_snapshot(&mut guard);
         }
     }
 
@@ -507,10 +501,7 @@ impl NetworkProfileService {
         guard.is_warning_dismissed = false;
         guard.is_warning_dialog_visible = false;
         if changed {
-            guard.revision = guard.revision.wrapping_add(1);
-            let snapshot = guard.snapshot();
-            drop(guard);
-            let _ = self.snapshot_tx.send_replace(snapshot);
+            self.commit_snapshot(&mut guard);
         }
     }
 
@@ -533,10 +524,7 @@ impl NetworkProfileService {
         guard.is_warning_dismissed = dismissed;
         guard.is_warning_dialog_visible = false;
         if changed {
-            guard.revision = guard.revision.wrapping_add(1);
-            let snapshot = guard.snapshot();
-            drop(guard);
-            let _ = self.snapshot_tx.send_replace(snapshot);
+            self.commit_snapshot(&mut guard);
         }
     }
 
@@ -600,11 +588,16 @@ impl NetworkProfileService {
             || previous_visible != next_visible
             || previous_dismissed != next_dismissed
         {
-            guard.revision = guard.revision.wrapping_add(1);
-            let snapshot = guard.snapshot();
-            drop(guard);
-            let _ = self.snapshot_tx.send_replace(snapshot);
+            self.commit_snapshot(&mut guard);
         }
+    }
+
+    /// Increments the revision and publishes the resulting snapshot into `snapshot_tx` while still
+    /// holding the state mutex, guaranteeing that revision order and `watch` channel publication
+    /// order can never invert across concurrent poll/dismiss callers.
+    fn commit_snapshot(&self, guard: &mut InnerState) {
+        guard.revision = guard.revision.wrapping_add(1);
+        let _ = self.snapshot_tx.send_replace(guard.snapshot());
     }
 }
 
@@ -1100,6 +1093,32 @@ mod tests {
         service.notify_network_environment_changed();
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        service.shutdown();
+    }
+
+    #[test]
+    fn concurrent_detection_and_dismiss_never_publish_stale_revision() {
+        let (_dir, rt, cfg, notif, i18n) = new_test_env("");
+        let service = new_service(cfg, notif, i18n, rt.handle().clone(), || {
+            Ok(PUBLIC_BLOCKING)
+        });
+
+        for _ in 0..50 {
+            service.publish_detected(PRIVATE_ALLOWED);
+            let s1 = service.clone();
+            let s2 = service.clone();
+            let t1 = std::thread::spawn(move || s1.publish_detected(PUBLIC_BLOCKING));
+            let t2 = std::thread::spawn(move || s2.dismiss_warning());
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            // Final `current_snapshot()` must always match the mutex-protected inner state.
+            let snap = service.current_snapshot();
+            let inner = service.state.lock().unwrap();
+            assert_eq!(snap, inner.snapshot());
+            assert_eq!(snap.revision, inner.revision);
+        }
 
         service.shutdown();
     }

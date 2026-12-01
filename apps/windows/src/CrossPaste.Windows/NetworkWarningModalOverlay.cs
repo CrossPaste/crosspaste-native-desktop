@@ -19,27 +19,45 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
 {
     private readonly LocaleStore _localeStore;
     private readonly NetworkProfileStore _networkProfileStore;
+    private readonly Func<bool> _isTopmostModal;
+    private readonly Action _onObscuredFocusRequested;
+    private readonly Grid _cardHost;
 
     private ThemePalette _palette;
     private string? _fontUri;
     private bool _wasOpen;
     private bool _detached;
+    private Border? _activeCard;
     private Control? _primaryFocusTarget;
 
     public NetworkWarningModalOverlay(
         LocaleStore localeStore,
         NetworkProfileStore networkProfileStore,
         ThemePalette palette,
-        string? fontUri)
+        string? fontUri,
+        Func<bool>? isTopmostModal = null,
+        Action? onObscuredFocusRequested = null)
     {
         _localeStore = localeStore;
         _networkProfileStore = networkProfileStore;
         _palette = palette;
         _fontUri = fontUri;
+        _isTopmostModal = isTopmostModal ?? (() => true);
+        _onObscuredFocusRequested = onObscuredFocusRequested ?? (() => { });
+
+        _cardHost = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            TabFocusNavigation = KeyboardNavigationMode.Cycle,
+            XYFocusKeyboardNavigation = XYFocusKeyboardNavigationMode.Enabled,
+        };
+        _cardHost.GettingFocus += OnCardHostGettingFocus;
 
         Visibility = Visibility.Collapsed;
         IsHitTestVisible = false;
         PreviewKeyDown += OnOverlayPreviewKeyDown;
+        SizeChanged += OnOverlaySizeChanged;
 
         Refresh();
     }
@@ -65,7 +83,7 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
 
     public void FocusActiveModal()
     {
-        if (_detached || !IsModalOpen)
+        if (_detached || !IsModalOpen || !_isTopmostModal())
         {
             return;
         }
@@ -84,6 +102,8 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
         }
 
         Children.Clear();
+        _cardHost.Children.Clear();
+        _activeCard = null;
         _primaryFocusTarget = null;
 
         var isOpen = IsModalOpen;
@@ -101,7 +121,11 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
             };
             scrim.Tapped += (_, _) => _networkProfileStore.DismissWarning();
             Children.Add(scrim);
-            Children.Add(BuildWarningCard());
+
+            _activeCard = BuildWarningCard();
+            UpdateModalCardMaxHeight();
+            _cardHost.Children.Add(_activeCard);
+            Children.Add(_cardHost);
         }
 
         if (isOpen != _wasOpen)
@@ -110,7 +134,7 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
             ModalOpenChanged?.Invoke(isOpen);
         }
 
-        if (isOpen)
+        if (isOpen && _isTopmostModal())
         {
             DispatcherQueue?.TryEnqueue(FocusActiveModal);
         }
@@ -125,7 +149,11 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
 
         _detached = true;
         PreviewKeyDown -= OnOverlayPreviewKeyDown;
+        SizeChanged -= OnOverlaySizeChanged;
+        _cardHost.GettingFocus -= OnCardHostGettingFocus;
+        _cardHost.Children.Clear();
         Children.Clear();
+        _activeCard = null;
         _primaryFocusTarget = null;
         Visibility = Visibility.Collapsed;
         IsHitTestVisible = false;
@@ -136,9 +164,31 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
         }
     }
 
+    private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateModalCardMaxHeight();
+    }
+
+    private void UpdateModalCardMaxHeight()
+    {
+        if (_activeCard is not null && ActualHeight > 0)
+        {
+            _activeCard.MaxHeight = Math.Max(200.0, ActualHeight - 32.0);
+        }
+    }
+
+    private void OnCardHostGettingFocus(UIElement sender, GettingFocusEventArgs args)
+    {
+        if (!_detached && IsModalOpen && !_isTopmostModal())
+        {
+            args.TryCancel();
+            _onObscuredFocusRequested();
+        }
+    }
+
     private void OnOverlayPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Escape && IsModalOpen)
+        if (e.Key == VirtualKey.Escape && IsModalOpen && _isTopmostModal())
         {
             e.Handled = true;
             _networkProfileStore.DismissWarning();
@@ -187,6 +237,15 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
             Margin = new Thickness(0, 4, 0, 4),
         };
 
+        var bodyScroll = new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = body,
+        };
+
         var dismissButton = CreateWarningTextButton(
             _localeStore.T("network_warning_dismiss"),
             fontFamily,
@@ -211,18 +270,21 @@ internal sealed partial class NetworkWarningModalOverlay : Grid
         actions.Children.Add(dismissButton);
         actions.Children.Add(openSettingsButton);
 
-        var stack = new StackPanel
-        {
-            Orientation = Orientation.Vertical,
-            Spacing = 16,
-        };
-        stack.Children.Add(header);
-        stack.Children.Add(body);
-        stack.Children.Add(actions);
+        var layout = new Grid { RowSpacing = 16 };
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        Grid.SetRow(header, 0);
+        Grid.SetRow(bodyScroll, 1);
+        Grid.SetRow(actions, 2);
+        layout.Children.Add(header);
+        layout.Children.Add(bodyScroll);
+        layout.Children.Add(actions);
 
         return DialogComponents.CreateModalCard(
             _palette,
-            stack,
+            layout,
             width: DialogComponents.StandardDialogWidth,
             backgroundArgb: warning.Surface);
     }

@@ -158,7 +158,11 @@ public sealed partial class CrossPasteMainWindow : Window
             _localeStore,
             _networkProfileStore,
             _palette,
-            initialFontUri);
+            initialFontUri,
+            isTopmostModal: () =>
+                _pluginsModalOverlay?.IsModalOpen != true
+                && _updateAndNotificationModalOverlay?.IsModalOpen != true,
+            onObscuredFocusRequested: () => TryFocusTopmostActiveModal());
         _networkWarningModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         NetworkWarningModalOverlayHost.Children.Add(_networkWarningModalOverlay);
 
@@ -577,39 +581,59 @@ public sealed partial class CrossPasteMainWindow : Window
     private void OnAnyModalOpenChanged(bool _)
     {
         SplitGrid.IsHitTestVisible = !HasActiveModal;
+        if (HasActiveModal)
+        {
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (!_allowClose && HasActiveModal)
+                {
+                    _ = TryFocusTopmostActiveModal();
+                }
+            });
+        }
+    }
+
+    private bool TryFocusTopmostActiveModal()
+    {
+        if (_pluginsModalOverlay.IsModalOpen)
+        {
+            _pluginsModalOverlay.FocusActiveModal();
+            return true;
+        }
+        if (_updateAndNotificationModalOverlay.IsModalOpen)
+        {
+            _updateAndNotificationModalOverlay.FocusActiveModal();
+            return true;
+        }
+        if (_networkWarningModalOverlay.IsModalOpen)
+        {
+            _networkWarningModalOverlay.FocusActiveModal();
+            return true;
+        }
+        if (_storageModalOverlay.IsModalOpen)
+        {
+            _storageModalOverlay.FocusActiveModal();
+            return true;
+        }
+        if (_shortcutsModalOverlay.IsModalOpen)
+        {
+            _shortcutsModalOverlay.FocusActiveModal();
+            return true;
+        }
+        if (_devicesModalOverlay.IsModalOpen)
+        {
+            _devicesModalOverlay.FocusActiveModal();
+            return true;
+        }
+
+        return false;
     }
 
     private void OnSplitGridGettingFocus(UIElement sender, GettingFocusEventArgs args)
     {
-        if (_pluginsModalOverlay.IsModalOpen)
+        if (TryFocusTopmostActiveModal())
         {
             args.TryCancel();
-            _pluginsModalOverlay.FocusActiveModal();
-        }
-        else if (_updateAndNotificationModalOverlay.IsModalOpen)
-        {
-            args.TryCancel();
-            _updateAndNotificationModalOverlay.FocusActiveModal();
-        }
-        else if (_networkWarningModalOverlay.IsModalOpen)
-        {
-            args.TryCancel();
-            _networkWarningModalOverlay.FocusActiveModal();
-        }
-        else if (_storageModalOverlay.IsModalOpen)
-        {
-            args.TryCancel();
-            _storageModalOverlay.FocusActiveModal();
-        }
-        else if (_shortcutsModalOverlay.IsModalOpen)
-        {
-            args.TryCancel();
-            _shortcutsModalOverlay.FocusActiveModal();
-        }
-        else if (_devicesModalOverlay.IsModalOpen)
-        {
-            args.TryCancel();
-            _devicesModalOverlay.FocusActiveModal();
         }
     }
 
