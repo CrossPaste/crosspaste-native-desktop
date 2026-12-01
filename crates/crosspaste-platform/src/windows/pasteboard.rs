@@ -67,6 +67,7 @@ struct FormatIds {
     url_w: u32,
     url_a: u32,
     crosspaste: u32,
+    rustdesk_owner: u32,
     exclude_from_monitor: u32,
     clipboard_viewer_ignore: u32,
     can_include_in_history: u32,
@@ -85,6 +86,7 @@ impl FormatIds {
                     url_w: RegisterClipboardFormatW(w!("UniformResourceLocatorW")),
                     url_a: RegisterClipboardFormatW(w!("UniformResourceLocator")),
                     crosspaste: RegisterClipboardFormatW(w!("CrossPaste")),
+                    rustdesk_owner: RegisterClipboardFormatW(w!("dyn.com.rustdesk.owner")),
                     exclude_from_monitor: RegisterClipboardFormatW(w!(
                         "ExcludeClipboardContentFromMonitorProcessing"
                     )),
@@ -135,15 +137,54 @@ impl Pasteboard for WindowsPasteboard {
             remote: RemoteSource::Local,
             from_crosspaste: false,
             concealed: false,
+            types: Vec::new(),
         };
         if change_count == known {
             return change;
         }
 
+        // All checks here are lock-free `IsClipboardFormatAvailable` probes (never opening the
+        // clipboard). `CanIncludeInClipboardHistory` is advertised in `types` so
+        // `ClipboardCapturePolicy` can defer the `OpenClipboard` DWORD read until after
+        // source-exclusion checks pass (matching Kotlin `Win32ClipboardFormatProbe`).
         let formats = FormatIds::get();
-        change.from_crosspaste = is_format_available(formats.crosspaste);
-        change.concealed = is_concealed(formats);
+        if is_format_available(formats.crosspaste) {
+            change.from_crosspaste = true;
+            change.types.push("CrossPaste".to_owned());
+        }
+        if is_format_available(formats.rustdesk_owner) {
+            change.types.push("dyn.com.rustdesk.owner".to_owned());
+        }
+        if is_format_available(formats.exclude_from_monitor) {
+            change.concealed = true;
+            change
+                .types
+                .push("ExcludeClipboardContentFromMonitorProcessing".to_owned());
+        }
+        if is_format_available(formats.clipboard_viewer_ignore) {
+            change.concealed = true;
+            change.types.push("Clipboard Viewer Ignore".to_owned());
+        }
+        if is_format_available(formats.can_include_in_history) {
+            change.types.push("CanIncludeInClipboardHistory".to_owned());
+        }
         change
+    }
+
+    fn read_clipboard_dword(&self, format_name: &str) -> Option<u32> {
+        let formats = FormatIds::get();
+        let id = match format_name {
+            "CanIncludeInClipboardHistory" => formats.can_include_in_history,
+            other => {
+                let wide: Vec<u16> = other.encode_utf16().chain(std::iter::once(0)).collect();
+                // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+                unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+            }
+        };
+        if id == 0 {
+            return None;
+        }
+        read_clipboard_dword_standalone(id)
     }
 
     fn read(&self) -> Option<PasteboardContents> {
@@ -430,24 +471,6 @@ struct RawClipboardRead {
 
 fn is_format_available(format: u32) -> bool {
     format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
-}
-
-/// Checks Windows password-manager concealment markers (Kotlin
-/// `PasswordManagerHints.isConcealedOnWindows`).
-fn is_concealed(formats: &FormatIds) -> bool {
-    if is_format_available(formats.exclude_from_monitor)
-        || is_format_available(formats.clipboard_viewer_ignore)
-    {
-        return true;
-    }
-    if is_format_available(formats.can_include_in_history) {
-        // Fail safe: if the clipboard cannot be opened right now, assume concealed (0) so a
-        // secret is never recorded by accident.
-        if read_clipboard_dword_standalone(formats.can_include_in_history).unwrap_or(0) == 0 {
-            return true;
-        }
-    }
-    false
 }
 
 fn read_clipboard_dword_standalone(format: u32) -> Option<u32> {

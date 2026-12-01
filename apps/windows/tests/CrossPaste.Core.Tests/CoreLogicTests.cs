@@ -289,8 +289,20 @@ internal sealed class FakeHost : ICrossPasteHost
     public void UpdatePasteTitle(long pasteId, string title) => UpdatedPasteTitles.Add((pasteId, title));
     public void DeletePaste(long pasteId) => DeletedPasteIds.Add(pasteId);
 
-    public PasteWriteOutcome CopyPaste(long pasteId, PasteWriteMode mode, bool updateCreateTime) =>
-        new(pasteId, WrittenToClipboard: true, ReadyToPaste: false);
+    public List<(long PasteId, PasteWriteMode Mode, bool UpdateCreateTime)> CopyPasteCalls { get; } = [];
+
+    public PasteWriteOutcome CopyPaste(long pasteId, PasteWriteMode mode, bool updateCreateTime)
+    {
+        lock (CopyPasteCalls)
+        {
+            CopyPasteCalls.Add((pasteId, mode, updateCreateTime));
+        }
+        if (updateCreateTime)
+        {
+            return PasteSelected(pasteId, mode);
+        }
+        return new(pasteId, WrittenToClipboard: true, ReadyToPaste: false);
+    }
 
     public PasteWriteOutcome PasteSelected(long pasteId, PasteWriteMode mode)
     {

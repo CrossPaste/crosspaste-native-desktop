@@ -8,13 +8,15 @@
 //! HTML, RTF, and URL of the first item that has one, the file of every item with a file URL,
 //! and the PNG (else TIFF) image of the first item with one that decodes.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSPasteboard, NSPasteboardItem, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSData, NSString, NSURL};
-use std::path::PathBuf;
+use objc2_foundation::{NSArray, NSBundle, NSData, NSDictionary, NSString, NSURL};
 
 use crate::image::ImageWriter;
 use crate::macos::image::MacosImageWriter;
@@ -37,6 +39,8 @@ const REMOTE_CLIPBOARD: &str = "com.apple.is-remote-clipboard";
 const DEVICE_SYNC: &str = "com.apple.coredevice.dtpasteboardd.sync";
 /// Content CrossPaste wrote itself.
 const CROSSPASTE: &str = "com.crosspaste";
+/// Explicit source bundle identifier declared by the writing application (nspasteboard.org).
+const PASTEBOARD_SOURCE: &str = "org.nspasteboard.source";
 /// Types password managers and private sources put on secret or ephemeral content
 /// (nspasteboard.org, 1Password).
 const CONCEALED: [&str; 4] = [
@@ -171,6 +175,61 @@ fn item_image(item: &NSPasteboardItem, types: &[String]) -> Option<Vec<u8>> {
         .find(|data| super::image::decode(data).is_some())
 }
 
+fn dict_string(dict: &NSDictionary<NSString, AnyObject>, key: &str) -> Option<String> {
+    let value = dict.objectForKey(&NSString::from_str(key))?;
+    let s = value.downcast::<NSString>().ok()?;
+    let text = s.to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Resolves an application bundle's display name matching Kotlin `MacosApi.swift`
+/// `bundleDisplayName(bundle:url:)`:
+/// `CFBundleDisplayName` (localized → info) → `CFBundleName` (localized → info) → filename stem.
+fn bundle_display_name(bundle: &NSBundle, url: &NSURL) -> Option<String> {
+    if let Some(localized) = bundle.localizedInfoDictionary()
+        && let Some(name) = dict_string(&localized, "CFBundleDisplayName")
+    {
+        return Some(name);
+    }
+    if let Some(info) = bundle.infoDictionary()
+        && let Some(name) = dict_string(&info, "CFBundleDisplayName")
+    {
+        return Some(name);
+    }
+    if let Some(localized) = bundle.localizedInfoDictionary()
+        && let Some(name) = dict_string(&localized, "CFBundleName")
+    {
+        return Some(name);
+    }
+    if let Some(info) = bundle.infoDictionary()
+        && let Some(name) = dict_string(&info, "CFBundleName")
+    {
+        return Some(name);
+    }
+    url.URLByDeletingPathExtension()
+        .and_then(|u| u.lastPathComponent())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves a macOS bundle identifier to its localized application name matching Kotlin
+/// `MacosApi.swift` `resolveAppName(forBundleIdentifier:)`.
+fn resolve_app_name_for_bundle_id(bundle_id: &str) -> Option<String> {
+    let bundle_ns = NSString::from_str(bundle_id);
+    if let Some(running) =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_ns).firstObject()
+        && let Some(name) = running.localizedName()
+    {
+        let text = name.to_string();
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    let url = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&bundle_ns)?;
+    let bundle = NSBundle::bundleWithURL(&url)?;
+    bundle_display_name(&bundle, &url)
+}
+
 impl Pasteboard for MacosPasteboard {
     fn change_count(&self) -> i64 {
         autoreleasepool(|_| self.pasteboard().changeCount() as i64)
@@ -184,10 +243,12 @@ impl Pasteboard for MacosPasteboard {
                 remote: RemoteSource::Local,
                 from_crosspaste: false,
                 concealed: false,
+                types: Vec::new(),
             };
             if change.change_count == known {
                 return change;
             }
+            let mut seen = HashSet::new();
             for item in pasteboard
                 .pasteboardItems()
                 .into_iter()
@@ -202,6 +263,9 @@ impl Pasteboard for MacosPasteboard {
                         CROSSPASTE => change.from_crosspaste = true,
                         t if CONCEALED.contains(&t) => change.concealed = true,
                         _ => {}
+                    }
+                    if seen.insert(data_type.clone()) {
+                        change.types.push(data_type);
                     }
                 }
             }
@@ -277,13 +341,46 @@ impl Pasteboard for MacosPasteboard {
         })
     }
 
+    fn explicit_source(&self, expected_change_count: i64) -> Option<ActiveApp> {
+        autoreleasepool(|_| {
+            let pasteboard = self.pasteboard();
+            if pasteboard.changeCount() as i64 != expected_change_count {
+                return None;
+            }
+            let items = pasteboard.pasteboardItems()?;
+            let source_type = NSString::from_str(PASTEBOARD_SOURCE);
+            for item in items.iter() {
+                let Some(raw) = item.stringForType(&source_type) else {
+                    continue;
+                };
+                let bundle_id = raw.to_string();
+                let bundle_id = bundle_id.trim();
+                if bundle_id.is_empty() {
+                    continue;
+                }
+                if let Some(name) = resolve_app_name_for_bundle_id(bundle_id) {
+                    return Some(ActiveApp {
+                        bundle_id: bundle_id.to_owned(),
+                        name,
+                    });
+                }
+            }
+            None
+        })
+    }
+
     fn app_icon_png(&self, bundle_id: &str) -> Option<Vec<u8>> {
         autoreleasepool(|_| {
-            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-                &NSString::from_str(bundle_id),
-            );
-            let app = apps.firstObject()?;
-            let icon = app.icon()?;
+            let bundle_ns = NSString::from_str(bundle_id);
+            let icon = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_ns)
+                .firstObject()
+                .and_then(|app| app.icon())
+                .or_else(|| {
+                    let workspace = NSWorkspace::sharedWorkspace();
+                    let url = workspace.URLForApplicationWithBundleIdentifier(&bundle_ns)?;
+                    let path = url.path()?;
+                    Some(workspace.iconForFile(&path))
+                })?;
             let tiff = icon.TIFFRepresentation()?;
             // SAFETY: `tiff` is an immutable `NSData` kept alive for the entire `encode_png` call.
             let bytes = unsafe { tiff.as_bytes_unchecked() };
@@ -518,9 +615,52 @@ mod tests {
             assert!(change.concealed);
             assert_eq!(change.remote, RemoteSource::UniversalClipboard);
             assert!(!change.from_crosspaste);
+            assert!(change.types.iter().any(|t| t == UTF8_TEXT));
+            assert!(
+                change
+                    .types
+                    .iter()
+                    .any(|t| t == "org.nspasteboard.ConcealedType")
+            );
+            assert!(change.types.iter().any(|t| t == REMOTE_CLIPBOARD));
             let unchanged = pasteboard.change(count);
             assert!(!unchanged.concealed);
             assert_eq!(unchanged.remote, RemoteSource::Local);
+            assert!(unchanged.types.is_empty());
+        });
+    }
+
+    #[test]
+    fn explicit_source_resolves_bundle_id_and_guards_change_count() {
+        with_pasteboard(|pasteboard| {
+            let count = pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, b"hello"),
+                    entry(PASTEBOARD_SOURCE, b"  com.apple.finder \n"),
+                ]])
+                .unwrap();
+
+            let change = pasteboard.change(count - 1);
+            assert!(change.types.iter().any(|t| t == PASTEBOARD_SOURCE));
+
+            // Stale change count returns None to avoid attributing the wrong write.
+            assert_eq!(pasteboard.explicit_source(count - 1), None);
+
+            // Matching change count resolves the bundle identifier to Finder.
+            let resolved = pasteboard
+                .explicit_source(count)
+                .expect("Finder bundle should resolve");
+            assert_eq!(resolved.bundle_id, "com.apple.finder");
+            assert!(!resolved.name.is_empty());
+
+            // Unknown or empty bundle identifiers return None so callers fall back cleanly.
+            let unknown_count = pasteboard
+                .set_items(&[vec![
+                    entry(UTF8_TEXT, b"hello"),
+                    entry(PASTEBOARD_SOURCE, b"com.crosspaste.nonexistent.bundle.id"),
+                ]])
+                .unwrap();
+            assert_eq!(pasteboard.explicit_source(unknown_count), None);
         });
     }
 

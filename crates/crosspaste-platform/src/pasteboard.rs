@@ -24,17 +24,25 @@ impl RemoteSource {
     }
 }
 
-/// One look at the clipboard's change counter, with the markers of the content it counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One look at the clipboard's change counter, with the markers and raw format/type identifiers
+/// of the content it counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasteboardChange {
     pub change_count: i64,
     /// The markers below are scanned only when the count moved; otherwise they are unset.
     pub remote: RemoteSource,
-    /// CrossPaste wrote this content itself (`com.crosspaste`).
+    /// CrossPaste wrote this content itself (`com.crosspaste` / `CrossPaste` /
+    /// `application/x-crosspaste-origin`).
     pub from_crosspaste: bool,
-    /// A password manager or private source marked the content as secret or transient
-    /// (nspasteboard.org types, 1Password); it is never recorded.
+    /// Lock-free concealment hint (macOS concealed UTI types, Linux `x-kde-passwordManagerHint`,
+    /// or Windows lock-free `ExcludeClipboardContentFromMonitorProcessing` /
+    /// `Clipboard Viewer Ignore`). Windows `CanIncludeInClipboardHistory` is evaluated lazily
+    /// via [`Pasteboard::read_clipboard_dword`] after source-exclusion checks pass.
     pub concealed: bool,
+    /// Platform format/type identifiers present on the clipboard when the count moved:
+    /// macOS UTI types, Linux Wayland MIME types / X11 `TARGETS`, or Windows lock-free
+    /// registered marker format names.
+    pub types: Vec<String>,
 }
 
 /// One representation of the clipboard content: text decoded, files as paths, an image as the
@@ -97,6 +105,20 @@ pub trait Pasteboard: Send + Sync {
 
     /// The application in front, the source of a capture.
     fn active_app(&self) -> Option<ActiveApp>;
+
+    /// Resolves an explicit source declared on the clipboard itself (for example, macOS
+    /// `org.nspasteboard.source`), guarded against races by `expected_change_count`.
+    /// Returns `None` when absent, stale, or the bundle cannot be resolved.
+    fn explicit_source(&self, _expected_change_count: i64) -> Option<ActiveApp> {
+        None
+    }
+
+    /// Reads a DWORD-valued platform clipboard format (used on Windows for
+    /// `CanIncludeInClipboardHistory` after source-exclusion checks pass).
+    /// Returns `None` when absent, unsupported, or unreadable.
+    fn read_clipboard_dword(&self, _format_name: &str) -> Option<u32> {
+        None
+    }
 
     /// Renders a running application's icon as PNG bytes (Kotlin `MacosApi.saveAppIcon`).
     fn app_icon_png(&self, _bundle_id: &str) -> Option<Vec<u8>> {

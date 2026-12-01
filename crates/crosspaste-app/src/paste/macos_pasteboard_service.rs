@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use crosspaste_core::app_info::APP_NAME;
 use crosspaste_core::paste::{PasteData, PasteItem};
-use crosspaste_platform::pasteboard::{ActiveApp, Pasteboard, PasteboardContents, RemoteSource};
+use crosspaste_platform::pasteboard::{
+    ActiveApp, Pasteboard, PasteboardChange, PasteboardContents,
+};
 use crosspaste_storage::paste::SourceIcon;
 use crosspaste_storage::path::UserDataPathProvider;
 use tokio::sync::Notify;
@@ -28,7 +30,10 @@ use tracing::{debug, error, info, warn};
 
 use crate::sync::sync_manager::SyncManager;
 
-use super::PasteSourceContext;
+use super::capture_policy::{
+    APPLE_UNIVERSAL_CLIPBOARD_ID, ClipboardCaptureDecision, ClipboardCapturePolicy,
+    ClipboardMetadata, MACOS_PASTEBOARD_SOURCE_TYPE,
+};
 use super::plugin::type_plugin::PasteWriteScope;
 use super::source_exclusion::DesktopSourceExclusionService;
 use super::transferable_consumer::TransferableConsumer;
@@ -68,6 +73,7 @@ pub struct MacosPasteboardService {
     consumer: Arc<TransferableConsumer>,
     producer: Arc<TransferableProducer>,
     source_exclusion: DesktopSourceExclusionService,
+    capture_policy: ClipboardCapturePolicy,
     config: PasteboardConfig,
     change_count: AtomicI64,
     was_listening: std::sync::atomic::AtomicBool,
@@ -175,6 +181,7 @@ impl MacosPasteboardService {
             consumer,
             producer,
             source_exclusion,
+            capture_policy: ClipboardCapturePolicy::new(),
             change_count: AtomicI64::new(config.last_pasteboard_change_count),
             was_listening: std::sync::atomic::AtomicBool::new(config.enable_pasteboard_listening),
             config,
@@ -557,43 +564,74 @@ impl MacosPasteboardService {
             (change, first_change, is_own_write)
         };
 
-        if change.remote == RemoteSource::UniversalClipboard {
-            debug!("Universal Clipboard content");
-            self.universal_clipboard_tx.send_modify(|count| {
-                *count = count.saturating_add(1);
-            });
-        }
         // Always ignore clipboard content present before launch or copied while listening was
         // paused: the first observed change only syncs `change_count` so excluded sources can
-        // never leak through a stale clipboard read.
+        // never leak through a stale clipboard read (and Universal Clipboard notifications are
+        // never emitted for skipped pre-launch/pre-resume content).
         if first_change || resumed_from_pause {
             debug!("Ignoring pre-launch or pre-resume pasteboard content");
             None
-        } else if is_own_write || change.from_crosspaste {
-            debug!("Ignoring crosspaste change");
-            None
-        } else if change.concealed {
-            debug!("Ignoring concealed pasteboard content");
+        } else if is_own_write {
+            debug!("Ignoring crosspaste own write");
             None
         } else {
-            self.consume_change(change.change_count, false, change.remote.is_remote())
-                .await
+            self.consume_change(change, false).await
         }
     }
 
     async fn consume_change(
         &self,
-        expected_change_count: i64,
+        change: PasteboardChange,
         first_change: bool,
-        remote: bool,
     ) -> Option<JoinHandle<()>> {
-        let active = self.resolve_source(first_change).await;
-        let source = active.as_ref().map(|app| app.name.clone());
-        if self.is_source_excluded(source.as_deref()) {
-            debug!("Ignoring excluded source: {source:?}");
-            return None;
-        }
-        if let Some(app) = active {
+        let expected_change_count = change.change_count;
+        let metadata = ClipboardMetadata::from_change(&change);
+        let decision = self
+            .capture_policy
+            .evaluate(
+                &metadata,
+                |source| self.is_source_excluded(source),
+                || async {
+                    if metadata.has_format(MACOS_PASTEBOARD_SOURCE_TYPE) {
+                        blocking(&self.pasteboard, move |p| {
+                            p.explicit_source(expected_change_count)
+                        })
+                        .await
+                    } else {
+                        None
+                    }
+                },
+                || self.resolve_source(first_change),
+                |format_name| {
+                    blocking(&self.pasteboard, move |p| {
+                        p.read_clipboard_dword(format_name)
+                    })
+                },
+                || self.non_apple_sync_targets(),
+                |rule_id| {
+                    if rule_id == APPLE_UNIVERSAL_CLIPBOARD_ID {
+                        debug!("Universal Clipboard content");
+                        self.universal_clipboard_tx.send_modify(|count| {
+                            *count = count.saturating_add(1);
+                        });
+                    }
+                },
+            )
+            .await;
+
+        let (context, active_app) = match decision {
+            ClipboardCaptureDecision::Ignore { reason } => {
+                debug!("Ignoring pasteboard change: {reason}");
+                return None;
+            }
+            ClipboardCaptureDecision::Capture {
+                source_context,
+                active_app,
+                ..
+            } => (source_context, active_app),
+        };
+
+        if let Some(app) = active_app {
             self.schedule_save_app_icon(app.bundle_id, app.name);
         }
 
@@ -606,18 +644,9 @@ impl MacosPasteboardService {
         )
         .await?;
 
-        // Content that arrived via Universal Clipboard (or Xcode device sync) is already on
-        // every Apple device; only push it to non-Apple peers (Kotlin `nonAppleSyncTargets`).
-        let target_app_instance_ids = remote.then(|| self.non_apple_sync_targets());
         let consumer = self.consumer.clone();
         let pasteboard = self.pasteboard.clone();
         let current_paste = self.current_paste.clone();
-        let context = PasteSourceContext {
-            source,
-            remote: false,
-            target_app_instance_ids,
-            drag_and_drop: false,
-        };
         Some(tokio::task::spawn_blocking(move || {
             match consumer.consume(&contents, context) {
                 Ok(Some(released_id)) => {
@@ -768,7 +797,7 @@ pub(crate) fn recording_pasteboard_service(
     storage: Arc<crosspaste_storage::path::UserDataPathProvider>,
 ) -> (Arc<MacosPasteboardService>, RecordedWrites) {
     use crosspaste_core::app_info::AppInfo;
-    use crosspaste_platform::pasteboard::PasteboardChange;
+    use crosspaste_platform::pasteboard::{PasteboardChange, RemoteSource};
     use crosspaste_storage::Database;
     use crosspaste_storage::paste::SqlPasteDao;
 
@@ -792,6 +821,7 @@ pub(crate) fn recording_pasteboard_service(
                 remote: RemoteSource::Local,
                 from_crosspaste: false,
                 concealed: false,
+                types: Vec::new(),
             }
         }
 
@@ -863,16 +893,21 @@ pub(crate) fn recording_pasteboard_service(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
 
     use crosspaste_core::app_info::AppInfo;
     use crosspaste_core::paste::PasteItem;
-    use crosspaste_platform::pasteboard::{PasteboardChange, Representation};
+    use crosspaste_platform::pasteboard::{PasteboardChange, RemoteSource, Representation};
     use crosspaste_storage::Database;
     use crosspaste_storage::paste::SqlPasteDao;
     use crosspaste_storage::path::UserDataPathProvider;
 
     use super::*;
+    use crate::paste::capture_policy::{
+        APPLE_UNIVERSAL_CLIPBOARD_TYPE, MACOS_PASTEBOARD_SOURCE_TYPE, RUSTDESK_OWNER_FORMAT,
+        RUSTDESK_SOURCE, WINDOWS_CAN_INCLUDE_IN_HISTORY,
+    };
     use crate::paste::paste_release_service::PasteReleaseService;
     use crate::paste::plugin::process_plugin::process_plugins;
     use crate::paste::plugin::type_plugin::{FilePluginDependencies, type_plugins};
@@ -888,9 +923,14 @@ mod tests {
         remote: Option<RemoteSource>,
         concealed: bool,
         from_crosspaste: bool,
+        types: Vec<String>,
         contents: Option<PasteboardContents>,
         app: Option<String>,
         app_bundle_id: Option<String>,
+        explicit_source: Option<ActiveApp>,
+        active_app_calls: usize,
+        dwords: HashMap<String, Option<u32>>,
+        dword_reads: usize,
         icon_png: Option<Vec<u8>>,
         icon_requested_bundle_ids: Vec<String>,
         /// Writes that land while the content is read.
@@ -932,6 +972,11 @@ mod tests {
                 },
                 from_crosspaste: moved && state.from_crosspaste,
                 concealed: moved && state.concealed,
+                types: if moved {
+                    state.types.clone()
+                } else {
+                    Vec::new()
+                },
             }
         }
 
@@ -942,13 +987,28 @@ mod tests {
         }
 
         fn active_app(&self) -> Option<ActiveApp> {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.active_app_calls += 1;
             let name = state.app.clone()?;
             let bundle_id = state
                 .app_bundle_id
                 .clone()
                 .unwrap_or_else(|| format!("com.example.{}", name.to_lowercase()));
             Some(ActiveApp { bundle_id, name })
+        }
+
+        fn explicit_source(&self, expected_change_count: i64) -> Option<ActiveApp> {
+            let state = self.state.lock().unwrap();
+            if state.change_count != expected_change_count {
+                return None;
+            }
+            state.explicit_source.clone()
+        }
+
+        fn read_clipboard_dword(&self, format_name: &str) -> Option<u32> {
+            let mut state = self.state.lock().unwrap();
+            state.dword_reads += 1;
+            state.dwords.get(format_name).copied().flatten()
         }
 
         fn app_icon_png(&self, bundle_id: &str) -> Option<Vec<u8>> {
@@ -1960,5 +2020,187 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "watcher guard must be dropped synchronously on stop()"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_source_overrides_frontmost_app_and_honors_exclusions() {
+        let f = fixture(
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+            r#"["Bitwarden"]"#,
+        );
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Ghostty".into());
+            state.types = vec![
+                "public.utf8-plain-text".into(),
+                MACOS_PASTEBOARD_SOURCE_TYPE.into(),
+            ];
+            state.explicit_source = Some(ActiveApp {
+                bundle_id: "com.apple.calculator".into(),
+                name: "Calculator".into(),
+            });
+        }
+        f.pasteboard.copy("42");
+
+        let handle = f.service.poll_pasteboard(false).await.unwrap();
+        handle.await.unwrap();
+
+        let stored = f.dao.get_latest_loaded_paste_data().unwrap().unwrap();
+        assert_eq!(stored.source.as_deref(), Some("Calculator"));
+        assert!(!stored.remote);
+        assert_eq!(f.pasteboard.state.lock().unwrap().active_app_calls, 0);
+
+        // Background password manager declaring explicit source must be excluded even when a
+        // non-excluded app is frontmost.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.explicit_source = Some(ActiveApp {
+                bundle_id: "com.bitwarden.desktop".into(),
+                name: "Bitwarden".into(),
+            });
+        }
+        f.pasteboard.copy("top-secret");
+        assert!(f.service.poll_pasteboard(false).await.is_none());
+        assert_eq!(
+            f.dao.get_latest_loaded_paste_data().unwrap().unwrap().id,
+            stored.id
+        );
+    }
+
+    #[tokio::test]
+    async fn rustdesk_conflict_rule_attributes_local_only_and_skips_frontmost_app() {
+        let f = fixture(
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+            r#"["Bitwarden"]"#,
+        );
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Bitwarden".into());
+            state.types = vec![
+                "public.utf8-plain-text".into(),
+                RUSTDESK_OWNER_FORMAT.into(),
+            ];
+        }
+        f.pasteboard.copy("from-remote-desktop");
+
+        let handle = f.service.poll_pasteboard(false).await.unwrap();
+        handle.await.unwrap();
+
+        let stored = f.dao.get_latest_loaded_paste_data().unwrap().unwrap();
+        assert_eq!(stored.source.as_deref(), Some(RUSTDESK_SOURCE));
+        assert!(
+            stored.remote,
+            "RustDesk LocalOnly capture must set remote=true"
+        );
+        assert_eq!(f.pasteboard.state.lock().unwrap().active_app_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn universal_clipboard_counter_waits_for_pre_launch_exclusion_and_concealed_checks() {
+        let f = fixture(
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+            r#"["Notes"]"#,
+        );
+        let uc_rx = f.service.subscribe_universal_clipboard();
+
+        // 1. Pre-launch Universal Clipboard content is skipped without notifying.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Safari".into());
+            state.types = vec![APPLE_UNIVERSAL_CLIPBOARD_TYPE.into()];
+        }
+        f.pasteboard.copy("pre-launch");
+        assert!(f.service.poll_pasteboard(true).await.is_none());
+        assert_eq!(*uc_rx.borrow(), 0);
+
+        // 2. Excluded source does not notify.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Notes".into());
+            state.types = vec![APPLE_UNIVERSAL_CLIPBOARD_TYPE.into()];
+        }
+        f.pasteboard.copy("excluded");
+        assert!(f.service.poll_pasteboard(false).await.is_none());
+        assert_eq!(*uc_rx.borrow(), 0);
+
+        // 3. Concealed Universal Clipboard content does not notify.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Safari".into());
+            state.types = vec![
+                APPLE_UNIVERSAL_CLIPBOARD_TYPE.into(),
+                "org.nspasteboard.ConcealedType".into(),
+            ];
+        }
+        f.pasteboard.copy("secret");
+        assert!(f.service.poll_pasteboard(false).await.is_none());
+        assert_eq!(*uc_rx.borrow(), 0);
+
+        // 4. Allowed Universal Clipboard content notifies and captures.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Safari".into());
+            state.types = vec![APPLE_UNIVERSAL_CLIPBOARD_TYPE.into()];
+        }
+        f.pasteboard.copy("allowed");
+        let handle = f.service.poll_pasteboard(false).await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(*uc_rx.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn windows_can_include_in_history_skips_dword_read_for_excluded_source() {
+        let f = fixture(
+            PasteboardConfig {
+                enable_pasteboard_listening: true,
+                last_pasteboard_change_count: 0,
+                paste_write_scope: PasteWriteScope::PrimaryCategory,
+            },
+            r#"["Bitwarden"]"#,
+        );
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Bitwarden".into());
+            state.types = vec![WINDOWS_CAN_INCLUDE_IN_HISTORY.into()];
+            state
+                .dwords
+                .insert(WINDOWS_CAN_INCLUDE_IN_HISTORY.into(), Some(0));
+        }
+        f.pasteboard.copy("excluded-secret");
+        assert!(f.service.poll_pasteboard(false).await.is_none());
+        assert_eq!(f.pasteboard.state.lock().unwrap().dword_reads, 0);
+
+        // Non-excluded source with DWORD=0 is concealed.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state.app = Some("Notepad".into());
+        }
+        f.pasteboard.copy("concealed-secret");
+        assert!(f.service.poll_pasteboard(false).await.is_none());
+        assert_eq!(f.pasteboard.state.lock().unwrap().dword_reads, 1);
+
+        // Non-excluded source with DWORD=1 is captured.
+        {
+            let mut state = f.pasteboard.state.lock().unwrap();
+            state
+                .dwords
+                .insert(WINDOWS_CAN_INCLUDE_IN_HISTORY.into(), Some(1));
+        }
+        f.pasteboard.copy("allowed-text");
+        let handle = f.service.poll_pasteboard(false).await.unwrap();
+        handle.await.unwrap();
+        assert!(f.dao.get_latest_loaded_paste_data().unwrap().is_some());
     }
 }
