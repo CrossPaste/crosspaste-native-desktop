@@ -22,6 +22,7 @@ public final class UpdateCheckStore: ObservableObject {
     public var onUserCheckUpToDate: ((String) -> Void)?
 
     private let sparkleController: (any SparkleUpdaterControlling)?
+    private var lastAppliedUseManualProxy: Bool = false
     private var dismissedVersion: String?
     private var periodicCheckTask: Task<Void, Never>?
 
@@ -40,8 +41,18 @@ public final class UpdateCheckStore: ObservableObject {
         sparkleController?.isActive ?? false
     }
 
+    /// Sparkle 2's built-in downloader uses the system `URLSessionConfiguration` and does not
+    /// honor CrossPaste's manual HTTP/SOCKS proxy settings. Bypass Sparkle while manual proxy
+    /// is enabled so update checks continue using CrossPaste's proxy-aware session.
+    public func shouldDelegateToSparkle(for settings: SettingsSnapshot) -> Bool {
+        usesSparkleUpdater && !settings.useManualProxy
+    }
+
     public func applySettings(_ settings: SettingsSnapshot) {
-        sparkleController?.setAutomaticallyDownloadsUpdates(settings.autoDownloadUpdate)
+        lastAppliedUseManualProxy = settings.useManualProxy
+        let sparkleCanRun = shouldDelegateToSparkle(for: settings)
+        sparkleController?.setAutomaticallyChecksForUpdates(sparkleCanRun)
+        sparkleController?.setAutomaticallyDownloadsUpdates(sparkleCanRun && settings.autoDownloadUpdate)
     }
 
     public func startPeriodicChecks(
@@ -52,19 +63,22 @@ public final class UpdateCheckStore: ObservableObject {
     ) {
         stopPeriodicChecks()
 
-        // When Sparkle 2 is active, its built-in scheduler owns the 2-hour background timer.
-        guard !usesSparkleUpdater else { return }
-
         let safeInterval = max(60, intervalSeconds)
         periodicCheckTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                self.checkForUpdates(
-                    settings: settingsProvider(),
-                    localeStore: localeStore,
-                    notificationStore: notificationStore,
-                    userInitiated: false
-                )
+                let snapshot = settingsProvider()
+                self.applySettings(snapshot)
+                // When Sparkle 2 is actively handling updates (manual proxy off), Sparkle's own
+                // 2-hour scheduler owns periodic checks; otherwise run our proxy-aware check.
+                if !self.shouldDelegateToSparkle(for: snapshot) {
+                    self.checkForUpdates(
+                        settings: snapshot,
+                        localeStore: localeStore,
+                        notificationStore: notificationStore,
+                        userInitiated: false
+                    )
+                }
                 try? await Task.sleep(nanoseconds: UInt64(safeInterval * 1_000_000_000))
             }
         }
@@ -91,9 +105,10 @@ public final class UpdateCheckStore: ObservableObject {
     }
 
     /// Triggers the primary update action from the ChangeLog banner or update modal.
-    /// Delegates to Sparkle's native download/install UI when active, or opens the release page.
+    /// Delegates to Sparkle's native download/install UI when active and manual proxy is off,
+    /// or opens the release page.
     public func triggerUpdateAction() {
-        if usesSparkleUpdater {
+        if usesSparkleUpdater && !lastAppliedUseManualProxy {
             showUpdateDialog = false
             sparkleController?.checkForUpdates()
             return
@@ -101,9 +116,9 @@ public final class UpdateCheckStore: ObservableObject {
         openReleasePage()
     }
 
-    /// Triggers an update check. When Sparkle 2 is active, delegates interactive checks to
-    /// Sparkle's native updater UI (or background checks quietly). When inactive (e.g. unbundled
-    /// dev runs), falls back to querying `metadata.properties` -> `desktop.json`.
+    /// Triggers an update check. When Sparkle 2 is active and manual proxy is disabled, delegates
+    /// interactive checks to Sparkle's native updater UI (or background checks quietly). When
+    /// Sparkle is inactive or manual proxy is enabled, runs the proxy-aware metadata check.
     public func checkForUpdates(
         settings: SettingsSnapshot,
         localeStore: LocaleStore,
@@ -112,11 +127,22 @@ public final class UpdateCheckStore: ObservableObject {
     ) {
         applySettings(settings)
 
-        if usesSparkleUpdater {
+        if shouldDelegateToSparkle(for: settings) {
             if userInitiated {
                 sparkleController?.checkForUpdates()
             } else {
                 sparkleController?.checkForUpdatesInBackground()
+            }
+            return
+        }
+
+        if settings.useManualProxy && !Self.hasValidManualProxy(settings) {
+            if userInitiated {
+                notificationStore.pushLocal(
+                    title: localeStore.t("add_device_check_address"),
+                    messageType: .error,
+                    durationMs: 4_000
+                )
             }
             return
         }
@@ -168,6 +194,17 @@ public final class UpdateCheckStore: ObservableObject {
                 }
             }
         }
+    }
+
+    public nonisolated static func hasValidManualProxy(_ settings: SettingsSnapshot) -> Bool {
+        let host = settings.proxyHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty,
+              let port = Int(settings.proxyPort.trimmingCharacters(in: .whitespacesAndNewlines)),
+              port > 0, port <= 65535
+        else {
+            return false
+        }
+        return true
     }
 
     /// Builds an ephemeral `URLSession` honoring manual HTTP/SOCKS proxy settings.

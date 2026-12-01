@@ -166,6 +166,7 @@ final class NotificationChangelogExtensionTests: XCTestCase {
             var canCheckForUpdates: Bool = true
             var interactiveCheckCount = 0
             var backgroundCheckCount = 0
+            var autoCheckValues: [Bool] = []
             var autoDownloadValues: [Bool] = []
             var onUpdateAvailabilityChanged: ((UpdateCheckEvaluation?) -> Void)?
 
@@ -175,6 +176,10 @@ final class NotificationChangelogExtensionTests: XCTestCase {
 
             func checkForUpdatesInBackground() {
                 backgroundCheckCount += 1
+            }
+
+            func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+                autoCheckValues.append(enabled)
             }
 
             func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
@@ -190,6 +195,7 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         settings.autoDownloadUpdate = false
 
         XCTAssertTrue(store.usesSparkleUpdater)
+        XCTAssertTrue(store.shouldDelegateToSparkle(for: settings))
         store.checkForUpdates(
             settings: settings,
             localeStore: localeStore,
@@ -198,6 +204,7 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         )
         XCTAssertEqual(fake.interactiveCheckCount, 1)
         XCTAssertEqual(fake.backgroundCheckCount, 0)
+        XCTAssertEqual(fake.autoCheckValues.last, true)
         XCTAssertEqual(fake.autoDownloadValues.last, false)
 
         settings.autoDownloadUpdate = true
@@ -208,6 +215,29 @@ final class NotificationChangelogExtensionTests: XCTestCase {
             userInitiated: false
         )
         XCTAssertEqual(fake.backgroundCheckCount, 1)
+        XCTAssertEqual(fake.autoCheckValues.last, true)
+        XCTAssertEqual(fake.autoDownloadValues.last, true)
+
+        // When manual proxy is enabled, Sparkle must be paused and bypassed so the manual
+        // proxy configuration is never silently ignored.
+        settings.useManualProxy = true
+        settings.proxyHost = ""
+        settings.proxyPort = ""
+        XCTAssertFalse(store.shouldDelegateToSparkle(for: settings))
+        store.checkForUpdates(
+            settings: settings,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            userInitiated: true
+        )
+        XCTAssertEqual(fake.interactiveCheckCount, 1)
+        XCTAssertEqual(fake.autoCheckValues.last, false)
+        XCTAssertEqual(fake.autoDownloadValues.last, false)
+
+        // Turning manual proxy back off restores Sparkle delegation.
+        settings.useManualProxy = false
+        store.applySettings(settings)
+        XCTAssertEqual(fake.autoCheckValues.last, true)
         XCTAssertEqual(fake.autoDownloadValues.last, true)
 
         let discovered = UpdateCheckEvaluation(

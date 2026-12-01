@@ -168,6 +168,7 @@ public sealed partial class MainWindow : Window
         _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
         _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
         _updateStore.OnUserCheckError = OnUserCheckError;
+        _updateStore.CanExitApplicationForUpdate = () => !_isQuitting && !_storageStore.IsMigrating;
         _updateStore.OnRequestExitApplicationForUpdate = RequestExitForUpdateAsync;
 
         _cardCallbacks = new PasteCardCallbacks(
@@ -291,10 +292,6 @@ public sealed partial class MainWindow : Window
     public void InitializeHost()
     {
         _lifecycle.Start(OnLifecycleStateChanged);
-        _updateStore.StartPeriodicChecks(
-            settingsProvider: () => _settingsStore.Snapshot,
-            localeStore: _localeStore,
-            notificationStore: _notificationStore);
     }
 
     public void ShowPanel()
@@ -1042,6 +1039,11 @@ public sealed partial class MainWindow : Window
                     }
                 });
             SyncPastePanelSettings();
+            _updateStore.StartPeriodicChecks(
+                settingsProvider: () => _settingsStore.Snapshot,
+                localeStore: _localeStore,
+                notificationStore: _notificationStore,
+                isReadyProvider: () => _settingsStore.IsAttached);
             if (_isPanelVisible)
             {
                 _historyStore.Attach(host);

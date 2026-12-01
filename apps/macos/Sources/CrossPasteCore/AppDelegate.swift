@@ -307,14 +307,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         setupMainMenu()
         setupStatusBarItem()
         setupHotKey()
-        updateStore.applySettings(settingsStore.snapshot)
-        updateStore.startPeriodicChecks(
-            settingsProvider: { [weak self] in
-                self?.settingsStore.snapshot ?? SettingsStore.defaultSnapshot()
-            },
-            localeStore: localeStore,
-            notificationStore: notificationStore
-        )
 
         lifecycle.start { [weak self] state in
             self?.handleStartupState(state)
@@ -422,6 +414,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             buttonSize: currentSettings.pastePanelButtonSize,
             themeMode: currentSettings.themeMode,
             fontURI: currentSettings.font
+        )
+        updateStore.applySettings(currentSettings)
+        updateStore.startPeriodicChecks(
+            settingsProvider: { [weak self] in
+                self?.settingsStore.snapshot ?? SettingsStore.defaultSnapshot()
+            },
+            localeStore: localeStore,
+            notificationStore: notificationStore
         )
         refreshLocalizedMenuTitles()
     }

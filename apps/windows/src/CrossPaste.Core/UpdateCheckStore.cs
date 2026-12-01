@@ -100,6 +100,13 @@ public sealed class UpdateCheckStore : IDisposable
     public Action<string>? OnUserCheckError { get; set; }
 
     /// <summary>
+    /// Called before launching the downloaded installer to verify the application is allowed
+    /// to quit (e.g. not currently performing a storage migration). Returning <c>false</c>
+    /// cancels the install before spawning the installer and restores the ready state.
+    /// </summary>
+    public Func<bool>? CanExitApplicationForUpdate { get; set; }
+
+    /// <summary>
     /// Called by NetSparkleUpdater right before running the downloaded installer so the WinUI shell
     /// can cleanly dispose platform hooks, shut down Rust services, and exit the process.
     /// </summary>
@@ -125,7 +132,8 @@ public sealed class UpdateCheckStore : IDisposable
         Func<SettingsSnapshot> settingsProvider,
         LocaleStore localeStore,
         NotificationStore notificationStore,
-        TimeSpan? interval = null)
+        TimeSpan? interval = null,
+        Func<bool>? isReadyProvider = null)
     {
         StopPeriodicChecks();
         if (_disposed)
@@ -139,26 +147,38 @@ public sealed class UpdateCheckStore : IDisposable
         var cts = new CancellationTokenSource();
         _periodicCts = cts;
 
+        void EnqueuePeriodicCheck(CancellationToken token)
+        {
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (token.IsCancellationRequested || _disposed)
+                {
+                    return;
+                }
+                if (isReadyProvider is not null && !isReadyProvider())
+                {
+                    return;
+                }
+
+                _ = CheckForUpdatesAsync(
+                    settingsProvider(),
+                    localeStore,
+                    notificationStore,
+                    userInitiated: false,
+                    cancellationToken: token);
+            });
+        }
+
         _ = Task.Run(async () =>
         {
             using var timer = new PeriodicTimer(period);
             try
             {
-                await CheckForUpdatesAsync(
-                    settingsProvider(),
-                    localeStore,
-                    notificationStore,
-                    userInitiated: false,
-                    cancellationToken: cts.Token).ConfigureAwait(false);
+                EnqueuePeriodicCheck(cts.Token);
 
                 while (await timer.WaitForNextTickAsync(cts.Token).ConfigureAwait(false))
                 {
-                    await CheckForUpdatesAsync(
-                        settingsProvider(),
-                        localeStore,
-                        notificationStore,
-                        userInitiated: false,
-                        cancellationToken: cts.Token).ConfigureAwait(false);
+                    EnqueuePeriodicCheck(cts.Token);
                 }
             }
             catch (OperationCanceledException)
@@ -653,6 +673,11 @@ public sealed class UpdateCheckStore : IDisposable
 
         var candidate = _activeCandidate;
         var path = _downloadedFilePath;
+        var canExitCheck = CanExitApplicationForUpdate;
+        if (canExitCheck is not null && !canExitCheck())
+        {
+            return Task.CompletedTask;
+        }
 
         _dispatcher.TryEnqueue(() =>
         {
@@ -663,9 +688,10 @@ public sealed class UpdateCheckStore : IDisposable
 
         return Task.Run(async () =>
         {
-            var launched = await _sparkleDriver.InstallUpdateAsync(
+            var result = await _sparkleDriver.InstallUpdateAsync(
                 candidate,
                 path,
+                canExitApplication: () => CanExitApplicationForUpdate?.Invoke() ?? true,
                 closeApplicationAsync: async () =>
                 {
                     var exitCallback = OnRequestExitApplicationForUpdate;
@@ -676,7 +702,16 @@ public sealed class UpdateCheckStore : IDisposable
                 },
                 cancellationToken: cancellationToken).ConfigureAwait(false);
 
-            if (!launched)
+            if (result == SparkleInstallResult.DeferredByApp)
+            {
+                _dispatcher.TryEnqueue(() =>
+                {
+                    _installPhase = UpdateInstallPhase.ReadyToInstall;
+                    _failureReasonKey = null;
+                    StateChanged?.Invoke();
+                });
+            }
+            else if (result == SparkleInstallResult.Failed)
             {
                 _dispatcher.TryEnqueue(() =>
                 {

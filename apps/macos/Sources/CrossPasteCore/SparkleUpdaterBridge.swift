@@ -16,6 +16,8 @@ public protocol SparkleUpdaterControlling: AnyObject {
     func checkForUpdates()
     /// Triggers a quiet background update check via Sparkle.
     func checkForUpdatesInBackground()
+    /// Controls whether Sparkle's built-in 2-hour scheduler runs (paused while manual proxy is enabled).
+    func setAutomaticallyChecksForUpdates(_ enabled: Bool)
     /// Syncs CrossPaste's `autoDownloadUpdate` setting into Sparkle.
     func setAutomaticallyDownloadsUpdates(_ enabled: Bool)
     /// Callback invoked whenever Sparkle discovers or clears an available update so
@@ -132,7 +134,9 @@ public final class SparkleUpdaterBridge: NSObject, SparkleUpdaterControlling {
             updaterDelegate: self,
             userDriverDelegate: self
         )
-        controller.updater.automaticallyChecksForUpdates = true
+        // Defer automatic background checks until persisted settings load so a saved manual
+        // proxy configuration is never bypassed on startup.
+        controller.updater.automaticallyChecksForUpdates = false
         controller.updater.updateCheckInterval = SparkleLaunchConfiguration.defaultCheckIntervalSeconds
         controller.startUpdater()
         self.controller = controller
@@ -158,6 +162,11 @@ public final class SparkleUpdaterBridge: NSObject, SparkleUpdaterControlling {
     public func checkForUpdatesInBackground() {
         guard isActive, let updater = controller?.updater else { return }
         updater.checkForUpdatesInBackground()
+    }
+
+    public func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        guard isActive, let updater = controller?.updater else { return }
+        updater.automaticallyChecksForUpdates = enabled
     }
 
     public func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {

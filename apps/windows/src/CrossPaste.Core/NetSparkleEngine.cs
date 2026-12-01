@@ -1,8 +1,12 @@
 using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using CrossPaste.FFI;
 using NetSparkleUpdater;
 using NetSparkleUpdater.AppCastHandlers;
@@ -39,6 +43,16 @@ public enum UpdateInstallPhase
     Verifying,
     ReadyToInstall,
     Installing,
+    Failed,
+}
+
+/// <summary>
+/// Result of attempting to launch a verified downloaded Windows installer.
+/// </summary>
+public enum SparkleInstallResult
+{
+    Launched,
+    DeferredByApp,
     Failed,
 }
 
@@ -86,9 +100,10 @@ public interface INetSparkleUpdateDriver : IDisposable
         Action<int>? onProgressPercent,
         CancellationToken cancellationToken);
 
-    Task<bool> InstallUpdateAsync(
+    Task<SparkleInstallResult> InstallUpdateAsync(
         SparkleUpdateCandidate candidate,
         string downloadedFilePath,
+        Func<bool> canExitApplication,
         Func<Task> closeApplicationAsync,
         CancellationToken cancellationToken);
 
@@ -235,9 +250,163 @@ public sealed class StrictEd25519SoftwareDownloadVerifier : ISignatureVerifier
 }
 
 /// <summary>
+/// Helpers that strictly allowlist Windows installer extensions (<c>.exe</c>, <c>.msi</c>),
+/// generate app-controlled local filenames free of untrusted appcast characters, and build
+/// structured process start parameters without shell string interpolation.
+/// </summary>
+public static class WindowsInstallerLaunchSafety
+{
+    private static readonly Regex SafeInstallerFileNameRegex = new(
+        @"^[A-Za-z0-9._-]+\.(exe|msi)$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    // 100% static script with zero dynamic string interpolation. Every input is read from
+    // ProcessStartInfo.Environment and passed via structured Start-Process parameters.
+    public const string StaticInstallerLauncherScript =
+        "$p = 0; " +
+        "if ([int]::TryParse($env:CROSSPASTE_UPDATE_PARENT_PID, [ref]$p) -and $p -gt 0) { " +
+        "  try { Wait-Process -Id $p -Timeout 90 -ErrorAction SilentlyContinue } catch {} " +
+        "}; " +
+        "$path = $env:CROSSPASTE_UPDATE_INSTALLER_PATH; " +
+        "if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { exit 1 }; " +
+        "if ($env:CROSSPASTE_UPDATE_INSTALLER_KIND -eq 'msi') { " +
+        "  Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $path) " +
+        "} else { " +
+        "  Start-Process -FilePath $path " +
+        "}";
+
+    /// <summary>
+    /// Validates an HTTP(S) download URL and returns <c>".exe"</c> or <c>".msi"</c>, or <c>null</c>
+    /// for unsupported extensions, directory/trailing-slash endpoints, or invalid URLs.
+    /// </summary>
+    public static string? TryResolveSupportedInstallerExtension(string? downloadUrl)
+    {
+        if (string.IsNullOrWhiteSpace(downloadUrl)
+            || !Uri.TryCreate(downloadUrl.Trim(), UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttps && uri.Scheme != Uri.UriSchemeHttp))
+        {
+            return null;
+        }
+
+        var localPath = uri.LocalPath;
+        if (string.IsNullOrWhiteSpace(localPath)
+            || localPath.EndsWith('/')
+            || localPath.EndsWith('\\'))
+        {
+            return null;
+        }
+
+        var fileName = Path.GetFileName(localPath);
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        var ext = Path.GetExtension(fileName);
+        if (string.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".exe";
+        }
+        if (string.Equals(ext, ".msi", StringComparison.OrdinalIgnoreCase))
+        {
+            return ".msi";
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Generates a deterministic, app-controlled alphanumeric filename for saving and verifying
+    /// the downloaded installer so untrusted appcast filename characters never reach disk or OS launchers.
+    /// </summary>
+    public static string? BuildSafeInstallerFileName(string? version, string? downloadUrl, string? signature)
+    {
+        var ext = TryResolveSupportedInstallerExtension(downloadUrl);
+        if (ext is null)
+        {
+            return null;
+        }
+
+        var fingerprintInput = $"{version ?? string.Empty}|{downloadUrl ?? string.Empty}|{signature ?? string.Empty}";
+        var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintInput));
+        var shortHash = Convert.ToHexString(hashBytes.AsSpan(0, 8)).ToLowerInvariant();
+        return $"CrossPaste-update-{shortHash}{ext}";
+    }
+
+    /// <summary>
+    /// Validates that <paramref name="downloadFilePath"/> resides inside <paramref name="allowedDownloadDirectory"/>
+    /// with a strict safe filename and supported extension, then builds a structured <see cref="ProcessStartInfo"/>
+    /// that launches the installer after parent PID exit without interpolating any path into a command string.
+    /// </summary>
+    public static ProcessStartInfo? BuildInstallerLaunchStartInfo(
+        string? downloadFilePath,
+        string? allowedDownloadDirectory,
+        int parentProcessId)
+    {
+        if (string.IsNullOrWhiteSpace(downloadFilePath)
+            || string.IsNullOrWhiteSpace(allowedDownloadDirectory))
+        {
+            return null;
+        }
+
+        string fullPath;
+        string fullDir;
+        try
+        {
+            fullPath = Path.GetFullPath(downloadFilePath);
+            fullDir = Path.GetFullPath(allowedDownloadDirectory)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                + Path.DirectorySeparatorChar;
+        }
+        catch
+        {
+            return null;
+        }
+
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        if (!fullPath.StartsWith(fullDir, comparison))
+        {
+            return null;
+        }
+
+        // Reject subdirectories inside allowedDownloadDirectory as well as unsafe characters.
+        var relative = fullPath[fullDir.Length..];
+        if (relative.IndexOfAny([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar]) >= 0
+            || !SafeInstallerFileNameRegex.IsMatch(relative))
+        {
+            return null;
+        }
+
+        var ext = Path.GetExtension(relative);
+        var kind = string.Equals(ext, ".msi", StringComparison.OrdinalIgnoreCase) ? "msi" : "exe";
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+        };
+        psi.ArgumentList.Add("-NoProfile");
+        psi.ArgumentList.Add("-NonInteractive");
+        psi.ArgumentList.Add("-WindowStyle");
+        psi.ArgumentList.Add("Hidden");
+        psi.ArgumentList.Add("-Command");
+        psi.ArgumentList.Add(StaticInstallerLauncherScript);
+        psi.Environment["CROSSPASTE_UPDATE_PARENT_PID"] = parentProcessId.ToString(CultureInfo.InvariantCulture);
+        psi.Environment["CROSSPASTE_UPDATE_INSTALLER_PATH"] = fullPath;
+        psi.Environment["CROSSPASTE_UPDATE_INSTALLER_KIND"] = kind;
+        return psi;
+    }
+}
+
+/// <summary>
 /// Filters Sparkle appcast items for Windows, matching CPU architecture (x64 vs ARM64),
-/// enforcing strict SemVer comparison against the running CrossPaste version, and rejecting
-/// unsigned items when signature verification is required.
+/// allowlisting <c>.exe</c>/<c>.msi</c> installer URLs, enforcing strict SemVer comparison
+/// against the running CrossPaste version, and rejecting unsigned items when signature
+/// verification is required.
 /// </summary>
 public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
 {
@@ -267,9 +436,7 @@ public sealed class CrossPasteWindowsAppCastFilter : IAppCastFilter
                 continue;
             }
 
-            if (string.IsNullOrWhiteSpace(item.DownloadLink)
-                || !Uri.TryCreate(item.DownloadLink, UriKind.Absolute, out var downloadUri)
-                || (downloadUri.Scheme != Uri.UriSchemeHttps && downloadUri.Scheme != Uri.UriSchemeHttp))
+            if (WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension(item.DownloadLink) is null)
             {
                 continue;
             }
@@ -385,6 +552,61 @@ internal sealed class InMemorySparkleConfiguration : Configuration
     public override void TouchProfileTime()
     {
         LastConfigUpdate = DateTime.UtcNow;
+    }
+}
+
+/// <summary>
+/// Custom <see cref="SparkleUpdater"/> subclass that replaces NetSparkle's default <c>.cmd</c>
+/// batch file generator with a strictly validated, non-interpolated structured process launch.
+/// </summary>
+internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
+{
+    private readonly string _allowedDownloadDirectory;
+
+    public CrossPasteSparkleUpdater(
+        string appcastUrl,
+        ISignatureVerifier signatureVerifier,
+        string allowedDownloadDirectory)
+        : base(appcastUrl, signatureVerifier, referenceAssembly: null, factory: null)
+    {
+        _allowedDownloadDirectory = allowedDownloadDirectory;
+    }
+
+    public bool InstallerLaunchSucceeded { get; private set; }
+
+    protected override async Task RunDownloadedInstaller(string downloadFilePath)
+    {
+        InstallerLaunchSucceeded = false;
+
+        if (!File.Exists(downloadFilePath))
+        {
+            return;
+        }
+
+        var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            downloadFilePath,
+            _allowedDownloadDirectory,
+            Environment.ProcessId);
+        if (psi is null)
+        {
+            return;
+        }
+
+        try
+        {
+            using var proc = Process.Start(psi);
+            if (proc is null)
+            {
+                return;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        InstallerLaunchSucceeded = true;
+        await QuitApplication().ConfigureAwait(false);
     }
 }
 
@@ -645,24 +867,11 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
 
     public Task<string?> RetrieveDestinationFileNameAsync(AppCastItem item)
     {
-        if (string.IsNullOrWhiteSpace(item.DownloadLink)
-            || !Uri.TryCreate(item.DownloadLink, UriKind.Absolute, out var uri))
-        {
-            return Task.FromResult<string?>(null);
-        }
-
-        var rawName = Path.GetFileName(uri.LocalPath);
-        if (string.IsNullOrWhiteSpace(rawName))
-        {
-            return Task.FromResult<string?>(null);
-        }
-
-        foreach (var invalid in Path.GetInvalidFileNameChars())
-        {
-            rawName = rawName.Replace(invalid, '_');
-        }
-
-        return Task.FromResult<string?>(rawName);
+        var version = string.IsNullOrWhiteSpace(item.ShortVersion) ? item.Version : item.ShortVersion;
+        return Task.FromResult(WindowsInstallerLaunchSafety.BuildSafeInstallerFileName(
+            version,
+            item.DownloadLink,
+            item.DownloadSignature));
     }
 
     public void Dispose()
@@ -758,7 +967,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             settings,
             effectiveUrl,
             cancellationToken,
-            out _);
+            out var fileDownloader);
 
         try
         {
@@ -799,6 +1008,10 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         {
             return new SparkleCheckOutcome(Succeeded: false, HasUpdate: false, Candidate: null);
         }
+        finally
+        {
+            fileDownloader.Dispose();
+        }
     }
 
     public async Task<SparkleDownloadOutcome> DownloadUpdateAsync(
@@ -810,6 +1023,15 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         if (!IsSparkleActive)
         {
             return new SparkleDownloadOutcome(false, false, false, null, "Sparkle updater is not active.");
+        }
+
+        var safeFileName = WindowsInstallerLaunchSafety.BuildSafeInstallerFileName(
+            candidate.Version,
+            candidate.DownloadUrl,
+            candidate.Signature);
+        if (safeFileName is null)
+        {
+            return new SparkleDownloadOutcome(false, false, false, null, "Unsupported Windows installer URL or file type.");
         }
 
         var item = candidate.RawItem ?? new AppCastItem
@@ -833,6 +1055,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             out var fileDownloader);
 
         sparkle.TmpDownloadFilePath = _downloadDirectory;
+        sparkle.TmpDownloadFileNameWithExtension = safeFileName;
         sparkle.UserInteractionMode = UserInteractionMode.DownloadNoInstall;
 
         lock (_downloadGate)
@@ -851,6 +1074,13 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
             {
                 // Ignore cancel races.
             }
+
+            tcs.TrySetResult(new SparkleDownloadOutcome(
+                Succeeded: false,
+                Canceled: true,
+                SignatureInvalid: false,
+                DownloadedFilePath: null,
+                ErrorMessage: null));
         });
 
         sparkle.DownloadMadeProgress += (_, _, args) =>
@@ -907,6 +1137,16 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         try
         {
             await sparkle.InitAndBeginDownload(item).ConfigureAwait(false);
+            // Guard against NetSparkle returning early without starting a download or firing events.
+            if (!tcs.Task.IsCompleted && !fileDownloader.IsDownloading)
+            {
+                tcs.TrySetResult(new SparkleDownloadOutcome(
+                    Succeeded: false,
+                    Canceled: linkedCts.IsCancellationRequested,
+                    SignatureInvalid: false,
+                    DownloadedFilePath: null,
+                    ErrorMessage: "Download could not be started."));
+            }
             return await tcs.Task.ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -934,15 +1174,22 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         }
     }
 
-    public async Task<bool> InstallUpdateAsync(
+    public async Task<SparkleInstallResult> InstallUpdateAsync(
         SparkleUpdateCandidate candidate,
         string downloadedFilePath,
+        Func<bool> canExitApplication,
         Func<Task> closeApplicationAsync,
         CancellationToken cancellationToken)
     {
-        if (!IsSparkleActive || string.IsNullOrWhiteSpace(downloadedFilePath) || !File.Exists(downloadedFilePath))
+        if (!IsSparkleActive
+            || string.IsNullOrWhiteSpace(downloadedFilePath)
+            || !File.Exists(downloadedFilePath)
+            || WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+                downloadedFilePath,
+                _downloadDirectory,
+                Environment.ProcessId) is null)
         {
-            return false;
+            return SparkleInstallResult.Failed;
         }
 
         var item = candidate.RawItem ?? new AppCastItem
@@ -955,6 +1202,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         };
 
         var failed = false;
+        var deferredByApp = false;
         using var sparkle = CreateSparkleUpdater(
             SettingsStore.DefaultSnapshot(),
             _appcastUrlOverride ?? candidate.DownloadUrl,
@@ -963,21 +1211,36 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 
         try
         {
-            sparkle.RelaunchAfterUpdate = true;
-            sparkle.ShouldKillParentProcessWhenStartingInstaller = true;
             sparkle.InstallUpdateFailed += (_, _) => failed = true;
             sparkle.DownloadedFileThrewWhileCheckingSignature += (_, _) => failed = true;
+            sparkle.PreparingToExitAsync += (_, args) =>
+            {
+                if (!canExitApplication())
+                {
+                    args.Cancel = true;
+                    deferredByApp = true;
+                }
+                return Task.CompletedTask;
+            };
             sparkle.CloseApplicationAsync += async () =>
             {
                 await closeApplicationAsync().ConfigureAwait(false);
             };
 
             await sparkle.InstallUpdate(item, downloadedFilePath).ConfigureAwait(false);
-            return !failed;
+
+            if (deferredByApp)
+            {
+                return SparkleInstallResult.DeferredByApp;
+            }
+
+            return !failed && sparkle.InstallerLaunchSucceeded
+                ? SparkleInstallResult.Launched
+                : SparkleInstallResult.Failed;
         }
         catch
         {
-            return false;
+            return SparkleInstallResult.Failed;
         }
         finally
         {
@@ -1014,7 +1277,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         CancelDownload();
     }
 
-    private SparkleUpdater CreateSparkleUpdater(
+    private CrossPasteSparkleUpdater CreateSparkleUpdater(
         SettingsSnapshot settings,
         string appcastUrl,
         CancellationToken cancellationToken,
@@ -1024,7 +1287,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         var dataDownloader = new CrossPasteAppCastDataDownloader(settings, _checkTimeout, cancellationToken);
         fileDownloader = new CrossPasteUpdateFileDownloader(settings);
 
-        var sparkle = new SparkleUpdater(appcastUrl, verifier, referenceAssembly: null, factory: null)
+        var sparkle = new CrossPasteSparkleUpdater(appcastUrl, verifier, _downloadDirectory)
         {
             UIFactory = null,
             Configuration = new InMemorySparkleConfiguration(settings.AppVersion),

@@ -33,7 +33,7 @@ public sealed class NetSparkleUpdateTests
             new(Succeeded: true, HasUpdate: false, Candidate: null);
 
         public Func<SparkleUpdateCandidate, Action<int>?, SparkleDownloadOutcome>? OnDownload { get; set; }
-        public Func<SparkleUpdateCandidate, string, Func<Task>, Task<bool>>? OnInstall { get; set; }
+        public Func<SparkleUpdateCandidate, string, Func<bool>, Func<Task>, Task<SparkleInstallResult>>? OnInstall { get; set; }
 
         public int CheckCalls { get; private set; }
         public int DownloadCalls { get; private set; }
@@ -72,20 +72,26 @@ public sealed class NetSparkleUpdateTests
                 ErrorMessage: null));
         }
 
-        public async Task<bool> InstallUpdateAsync(
+        public async Task<SparkleInstallResult> InstallUpdateAsync(
             SparkleUpdateCandidate candidate,
             string downloadedFilePath,
+            Func<bool> canExitApplication,
             Func<Task> closeApplicationAsync,
             CancellationToken cancellationToken)
         {
             InstallCalls++;
             if (OnInstall is not null)
             {
-                return await OnInstall(candidate, downloadedFilePath, closeApplicationAsync).ConfigureAwait(false);
+                return await OnInstall(candidate, downloadedFilePath, canExitApplication, closeApplicationAsync).ConfigureAwait(false);
+            }
+
+            if (!canExitApplication())
+            {
+                return SparkleInstallResult.DeferredByApp;
             }
 
             await closeApplicationAsync().ConfigureAwait(false);
-            return true;
+            return SparkleInstallResult.Launched;
         }
 
         public void CancelDownload() => CancelCalls++;
@@ -515,5 +521,231 @@ public sealed class NetSparkleUpdateTests
         Assert.Equal(UpdateInstallPhase.Failed, store.InstallPhase);
         Assert.Equal("update_checksum_mismatch", store.FailureReasonKey);
         Assert.True(store.ShowUpdateDialog);
+    }
+
+    [Fact]
+    public void WindowsInstallerLaunchSafety_AllowlistsExtensionsGeneratesSafeFilenameAndAvoidsInterpolation()
+    {
+        Assert.Equal(".exe", WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/CrossPaste-3.5.0-x64.exe"));
+        Assert.Equal(".msi", WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/CrossPaste-3.5.0-x64.MSI"));
+
+        // Reject trailing-slash URLs and non-installer / script extensions.
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/download/"));
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/update.cmd"));
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/update.bat"));
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/update.ps1"));
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("https://oss.crosspaste.com/site/update.zip"));
+        Assert.Null(WindowsInstallerLaunchSafety.TryResolveSupportedInstallerExtension("file:///C:/temp/setup.exe"));
+
+        // Untrusted metacharacters in the URL filename never leak into the local file name.
+        var maliciousUrl = "https://oss.crosspaste.com/site/CrossPaste%26calc%7Cevil.exe";
+        var safeName = WindowsInstallerLaunchSafety.BuildSafeInstallerFileName("3.5.0&calc", maliciousUrl, "sig123");
+        Assert.NotNull(safeName);
+        Assert.Matches(@"^CrossPaste-update-[A-Za-z0-9._-]+\.exe$", safeName!);
+        Assert.DoesNotContain("&", safeName);
+        Assert.DoesNotContain("|", safeName);
+        Assert.DoesNotContain("calc", safeName);
+
+        var allowedDir = Path.Combine(Path.GetTempPath(), "CrossPasteSafetyTest");
+        var validPath = Path.Combine(allowedDir, safeName);
+        var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(validPath, allowedDir, parentProcessId: 4242);
+        Assert.NotNull(psi);
+        Assert.False(psi!.UseShellExecute);
+        Assert.Equal("powershell.exe", psi.FileName);
+        Assert.Equal("4242", psi.Environment["CROSSPASTE_UPDATE_PARENT_PID"]);
+        Assert.Equal(Path.GetFullPath(validPath), psi.Environment["CROSSPASTE_UPDATE_INSTALLER_PATH"]);
+        Assert.Equal("exe", psi.Environment["CROSSPASTE_UPDATE_INSTALLER_KIND"]);
+        // Command argument must be the static script constant, never containing the file path.
+        Assert.Contains(WindowsInstallerLaunchSafety.StaticInstallerLauncherScript, psi.ArgumentList);
+        Assert.DoesNotContain(psi.ArgumentList, arg => arg.Contains(safeName, StringComparison.Ordinal));
+
+        // Reject traversal, unsafe filenames, and paths outside allowedDir.
+        Assert.Null(WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            Path.Combine(allowedDir, "..", "other.exe"), allowedDir, 4242));
+        Assert.Null(WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            Path.Combine(allowedDir, "sub", safeName), allowedDir, 4242));
+        Assert.Null(WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            Path.Combine(allowedDir, "bad&name.exe"), allowedDir, 4242));
+    }
+
+    [Fact]
+    public async Task NetSparkleUpdateDriver_RejectsUnsupportedUrlWithoutHanging()
+    {
+        var (publicKey, _) = GenerateEd25519KeyPair();
+        using var driver = new NetSparkleUpdateDriver(
+            isPackagedStoreAppOverride: false,
+            publicEd25519KeyOverride: publicKey,
+            targetArchitecture: Architecture.X64);
+
+        var trailingSlashCandidate = new SparkleUpdateCandidate(
+            Version: "3.9.0",
+            Tag: "3.9.0.1",
+            DownloadUrl: "https://example.test/download/",
+            ReleaseUrl: "https://example.test/releases",
+            Signature: "sig");
+
+        var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
+        var outcome = await driver.DownloadUpdateAsync(
+            settings,
+            trailingSlashCandidate,
+            null,
+            CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3));
+
+        Assert.False(outcome.Succeeded);
+        Assert.False(outcome.Canceled);
+    }
+
+    [Fact]
+    public async Task UpdateCheckStore_PeriodicCheckDispatchesOnUiThreadAndRespectsReadyGate()
+    {
+        var dispatcher = new ManualUiDispatcher();
+        var fakeDriver = new FakeSparkleDriver
+        {
+            Channel = WindowsUpdateChannel.Sparkle,
+            NextCheckOutcome = new SparkleCheckOutcome(true, false, null),
+        };
+
+        using var store = new UpdateCheckStore(
+            dispatcher,
+            _ => { },
+            getEndpoints: () => TestEndpoints(),
+            sparkleDriver: fakeDriver);
+
+        var stateChangedDuringBackground = false;
+        var draining = false;
+        store.StateChanged += () =>
+        {
+            if (!draining)
+            {
+                stateChangedDuringBackground = true;
+            }
+        };
+
+        using var localeStore = new LocaleStore(dispatcher);
+        using var notificationStore = new NotificationStore(dispatcher);
+        var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0");
+
+        var ready = false;
+        store.StartPeriodicChecks(
+            settingsProvider: () => settings,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            interval: TimeSpan.FromSeconds(30),
+            isReadyProvider: () => ready);
+
+        // Wait for the background timer to enqueue its initial tick onto ManualUiDispatcher.
+        var deadline = DateTime.UtcNow.AddSeconds(3);
+        while (dispatcher.PendingCount == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.True(dispatcher.PendingCount > 0);
+        Assert.False(stateChangedDuringBackground);
+        Assert.Equal(0, fakeDriver.CheckCalls);
+
+        // Drain while not ready -> check must be skipped.
+        draining = true;
+        dispatcher.DrainAll();
+        draining = false;
+        Assert.Equal(0, fakeDriver.CheckCalls);
+
+        // Now mark ready and restart periodic checks -> tick executes on UI dispatcher.
+        ready = true;
+        store.StartPeriodicChecks(
+            settingsProvider: () => settings,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            interval: TimeSpan.FromSeconds(30),
+            isReadyProvider: () => ready);
+
+        deadline = DateTime.UtcNow.AddSeconds(3);
+        while (dispatcher.PendingCount == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+
+        Assert.False(stateChangedDuringBackground);
+        draining = true;
+        dispatcher.DrainAll();
+        draining = false;
+
+        deadline = DateTime.UtcNow.AddSeconds(3);
+        while (fakeDriver.CheckCalls == 0 && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(20);
+        }
+        Assert.Equal(1, fakeDriver.CheckCalls);
+        store.StopPeriodicChecks();
+    }
+
+    [Fact]
+    public async Task UpdateCheckStore_InstallDefersWhenAppCannotExitAndRestoresReadyState()
+    {
+        var dispatcher = new ImmediateDispatcher();
+        var downloadedPath = Path.GetTempFileName();
+        var exitCalled = false;
+
+        try
+        {
+            var candidate = new SparkleUpdateCandidate(
+                Version: "3.6.0",
+                Tag: "3.6.0.1",
+                DownloadUrl: "https://oss.crosspaste.com/site/CrossPaste-3.6.0-x64.exe",
+                ReleaseUrl: "https://example.test/releases/tag/3.6.0.1",
+                Signature: "valid-sig");
+
+            var fakeDriver = new FakeSparkleDriver
+            {
+                Channel = WindowsUpdateChannel.Sparkle,
+                NextCheckOutcome = new SparkleCheckOutcome(true, true, candidate),
+                OnDownload = (_, _) => new SparkleDownloadOutcome(true, false, false, downloadedPath, null),
+            };
+
+            using var store = new UpdateCheckStore(
+                dispatcher,
+                _ => { },
+                getEndpoints: () => TestEndpoints(),
+                sparkleDriver: fakeDriver);
+
+            var allowExit = false;
+            store.CanExitApplicationForUpdate = () => allowExit;
+            store.OnRequestExitApplicationForUpdate = () =>
+            {
+                exitCalled = true;
+                return Task.CompletedTask;
+            };
+
+            using var localeStore = new LocaleStore(dispatcher);
+            using var notificationStore = new NotificationStore(dispatcher);
+            var settings = SettingsStore.DefaultSnapshot(appVersion: "3.0.0") with
+            {
+                AutoDownloadUpdate = true,
+            };
+
+            await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
+            Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
+
+            // Upfront gate blocks install during storage migration and keeps ReadyToInstall.
+            await store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
+            Assert.Equal(0, fakeDriver.InstallCalls);
+            Assert.False(exitCalled);
+            Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
+
+            // Simulate driver-level PreparingToExitAsync deferral (DeferredByApp) -> restores ReadyToInstall.
+            allowExit = true;
+            fakeDriver.OnInstall = (_, _, _, _) => Task.FromResult(SparkleInstallResult.DeferredByApp);
+            await store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
+            Assert.Equal(1, fakeDriver.InstallCalls);
+            Assert.False(exitCalled);
+            Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
+        }
+        finally
+        {
+            if (File.Exists(downloadedPath))
+            {
+                File.Delete(downloadedPath);
+            }
+        }
     }
 }

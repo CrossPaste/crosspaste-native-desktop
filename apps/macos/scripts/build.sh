@@ -10,6 +10,11 @@ if [[ "${PROFILE}" != "debug" && "${PROFILE}" != "release" ]]; then
     exit 1
 fi
 
+if [[ -n "${CROSSPASTE_SPARKLE_PUBLIC_ED_KEY:-}" && -z "${CROSSPASTE_BUNDLE_VERSION:-}" ]]; then
+    echo "error: CROSSPASTE_BUNDLE_VERSION must be set to a monotonically increasing build version when CROSSPASTE_SPARKLE_PUBLIC_ED_KEY is configured (Sparkle compares CFBundleVersion)" >&2
+    exit 1
+fi
+
 "${SCRIPT_DIR}/gen-bindings.sh" "${PROFILE}"
 
 REPO_ROOT="$(cd "${MACOS_DIR}/../.." && pwd)"
@@ -43,6 +48,17 @@ if [[ -n "${CROSSPASTE_SPARKLE_FEED_URL:-}" ]]; then
 fi
 if [[ -n "${CROSSPASTE_SPARKLE_PUBLIC_ED_KEY:-}" ]]; then
     /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey ${CROSSPASTE_SPARKLE_PUBLIC_ED_KEY}" "${APP_BUNDLE}/Contents/Info.plist"
+fi
+if [[ -n "${CROSSPASTE_APP_VERSION:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CROSSPASTE_APP_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
+else
+    WORKSPACE_VERSION="$(awk -F'"' '/^version = / { print $2; exit }' "${REPO_ROOT}/Cargo.toml" || true)"
+    if [[ -n "${WORKSPACE_VERSION}" ]]; then
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${WORKSPACE_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
+    fi
+fi
+if [[ -n "${CROSSPASTE_BUNDLE_VERSION:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CROSSPASTE_BUNDLE_VERSION}" "${APP_BUNDLE}/Contents/Info.plist"
 fi
 
 SPARKLE_FRAMEWORK=""
