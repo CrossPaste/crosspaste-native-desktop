@@ -52,7 +52,7 @@ cargo run -p crosspaste-linux -- --minimize
 CrossPaste registers a Freedesktop StatusNotifierItem (SNI) tray icon with `MENU_ON_ACTIVATE = false`:
 
 - **Left-click (`Activate`)**: toggles the search window (supported directly on KDE Plasma and SNI hosts that dispatch single-click `Activate`).
-- **Right-click**: opens the tray context menu (`Open Search Window`, sync status, `Quit CrossPaste`).
+- **Right-click**: opens the full localized tray context menu (`Open Search Window`, `Devices`, `Settings`, `Extension`, `Shortcuts`, `About`, `Check for Updates`, `FAQ`, `Quit`).
 - **GNOME AppIndicator note**: GNOME Shell's Ubuntu AppIndicator extension maps single left-click to opening the menu by design; on that host, double-click the tray icon (or select `Open Search Window` from the menu) to open the search window.
 
 For sessions without a built-in system tray or global shortcut portal (such as GNOME on Wayland without extensions), install both the desktop entry and the application icon after placing `crosspaste-linux` on your `PATH`:
