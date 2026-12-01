@@ -3,6 +3,7 @@
 //! Only depends on `crosspaste-ui-core` among CrossPaste workspace crates, enforcing the same
 //! query/command/subscription boundary as the macOS and Windows shells.
 
+pub mod bubble_editor_model;
 pub mod card_helpers;
 pub mod color;
 pub mod history_store;
@@ -13,6 +14,7 @@ pub mod lifecycle;
 pub mod mailbox;
 pub mod main_window_model;
 pub mod paste_action;
+pub mod paste_panel_model;
 pub mod search_keys;
 pub mod session;
 pub mod ui;
