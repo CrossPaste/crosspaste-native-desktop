@@ -39,12 +39,17 @@ public static class SyncSettingsSpec
     public const long MaxSyncFileSizeMib = int.MaxValue;
 
     /// <summary>
-    /// Clamps a persisted <c>maxSyncFileSize</c> (MiB) into the non-negative <see cref="int"/>
-    /// range expected by <see cref="StorageStore.SyncDefaultExportLimitIfUnset"/> without
-    /// wrapping overflowed values to negative/zero.
+    /// Maximum file-size filter limit (MB) supported by the Export page counter.
+    /// </summary>
+    public const int ExportMaxFileSizeLimitMib = 100_000;
+
+    /// <summary>
+    /// Clamps a persisted <c>maxSyncFileSize</c> (MiB) into the valid Export counter range
+    /// (<c>[0, ExportMaxFileSizeLimitMib]</c>) so inherited defaults never overflow 32-bit
+    /// step arithmetic or wrap to negative/zero.
     /// </summary>
     public static int ClampExportLimitMib(long maxSyncFileSizeMib) =>
-        (int)Math.Clamp(maxSyncFileSizeMib, 0L, int.MaxValue);
+        (int)Math.Clamp(maxSyncFileSizeMib, 0L, ExportMaxFileSizeLimitMib);
 
     /// <summary>
     /// Exact order and localization keys from Kotlin <c>NetworkSettingsContentView.kt</c>.

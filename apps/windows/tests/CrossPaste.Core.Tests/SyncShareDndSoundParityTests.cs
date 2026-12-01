@@ -103,8 +103,9 @@ public sealed class SyncShareDndSoundParityTests
         Assert.False(SyncSettingsSpec.TryParseCounterValue("42MB", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
         Assert.False(SyncSettingsSpec.TryParseCounterValue("99999999999999999999999", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
 
-        Assert.Equal(int.MaxValue, SyncSettingsSpec.ClampExportLimitMib(2_147_483_648L));
-        Assert.Equal(int.MaxValue, SyncSettingsSpec.ClampExportLimitMib(long.MaxValue));
+        Assert.Equal(SyncSettingsSpec.ExportMaxFileSizeLimitMib, SyncSettingsSpec.ClampExportLimitMib(2_147_483_648L));
+        Assert.Equal(SyncSettingsSpec.ExportMaxFileSizeLimitMib, SyncSettingsSpec.ClampExportLimitMib(long.MaxValue));
+        Assert.Equal(SyncSettingsSpec.ExportMaxFileSizeLimitMib, SyncSettingsSpec.ClampExportLimitMib(150_000L));
         Assert.Equal(0, SyncSettingsSpec.ClampExportLimitMib(-10L));
         Assert.Equal(512, SyncSettingsSpec.ClampExportLimitMib(512L));
 
@@ -278,9 +279,12 @@ public sealed class SyncShareDndSoundParityTests
         Assert.Equal("hello%20world%26a%3Db%2Bc%3Fd%23e-._~", ShareService.EncodeQueryValue("hello world&a=b+c?d#e-._~"));
         Assert.Equal("%E4%B8%AD%E6%96%87%F0%9F%9A%80", ShareService.EncodeQueryValue("中文🚀"));
 
+        // Simplified Chinese (`zh`) maps to root `/` per Kotlin `CrossPasteWebService.resolveLocalePath`.
         var payload = ShareService.BuildPayload("zh", "Try CrossPaste", "Fast & private");
-        Assert.Equal("https://crosspaste.com/zh/download", payload.ShareUrl);
-        Assert.Equal("Fast & private\nhttps://crosspaste.com/zh/download", payload.ShareText);
+        Assert.Equal("https://crosspaste.com/download", payload.ShareUrl);
+        Assert.Equal("Fast & private\nhttps://crosspaste.com/download", payload.ShareText);
+        Assert.Equal("https://crosspaste.com/ja/download", ShareService.BuildPayload("ja", "T", "C").ShareUrl);
+        Assert.Equal("https://crosspaste.com/en/download", ShareService.BuildPayload("en", "T", "C").ShareUrl);
 
         var xUrl = ShareService.BuildShareUrl(SharePlatform.X, payload);
         Assert.Equal(
