@@ -258,10 +258,39 @@ pub fn build_portal_shortcut_specs(snapshot: &ShortcutsSnapshot) -> Vec<PortalSh
 pub struct WaylandShortcutsSnapshot {
     /// True once a `GlobalShortcuts` portal session is active and streaming `Activated` signals.
     pub portal_active: bool,
-    /// True when the portal advertises `version >= 2` (`ConfigureShortcuts` support).
+    /// True when the portal advertises `version >= 2` (`ConfigureShortcuts` support) and the backend
+    /// has not rejected it as unimplemented.
     pub supports_configure: bool,
+    /// Last transient error or timeout when opening the compositor's shortcut settings dialog.
+    pub configure_error: Option<String>,
     /// Compositor-reported `trigger_description` for each action (empty string = unassigned).
     pub bindings: HashMap<ShortcutAction, String>,
+}
+
+/// Classification of a `GlobalShortcuts.ConfigureShortcuts` D-Bus failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigureShortcutsErrorKind {
+    /// Backend does not implement `ConfigureShortcuts` (e.g. `xdg-desktop-portal` 1.21 frontend
+    /// advertising v2 over a backend like `xdg-desktop-portal-hyprland` v1.4.0).
+    Unsupported,
+    /// Transient failure or timeout; user should be notified while keeping the session alive.
+    Transient,
+}
+
+/// Classifies a D-Bus error string returned by `GlobalShortcuts.ConfigureShortcuts`.
+pub fn classify_configure_shortcuts_error(err: &str) -> ConfigureShortcutsErrorKind {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("unknownmethod")
+        || lower.contains("notimplemented")
+        || lower.contains("notsupported")
+        || lower.contains("not supported")
+        || lower.contains("not implemented")
+        || lower.contains("no such method")
+    {
+        ConfigureShortcutsErrorKind::Unsupported
+    } else {
+        ConfigureShortcutsErrorKind::Transient
+    }
 }
 
 /// Extracts `(action -> trigger_description)` from a portal `a(sa{sv})` shortcuts list.
@@ -435,7 +464,7 @@ async fn run_global_shortcuts_loop<F, S>(
         return;
     };
 
-    let supports_configure = query_global_shortcuts_version(&conn).await >= 2;
+    let mut supports_configure = query_global_shortcuts_version(&conn).await >= 2;
     supports_configure_flag.store(supports_configure, Ordering::Release);
 
     let counter = AtomicU32::new(0);
@@ -643,11 +672,13 @@ async fn run_global_shortcuts_loop<F, S>(
         return;
     };
 
+    let mut configure_error: Option<String> = None;
     active_flag.store(true, Ordering::Release);
     on_state_changed(WaylandShortcutsSnapshot {
         portal_active: true,
         supports_configure,
-        bindings: compositor_bindings,
+        configure_error: None,
+        bindings: compositor_bindings.clone(),
     });
     tracing::info!(
         session = %session_path,
@@ -677,8 +708,54 @@ async fn run_global_shortcuts_loop<F, S>(
                         ),
                     )
                     .await;
-                    if let Ok(Err(err)) = res {
-                        tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {err}");
+                    match res {
+                        Ok(Ok(_)) => {
+                            if configure_error.take().is_some() {
+                                on_state_changed(WaylandShortcutsSnapshot {
+                                    portal_active: true,
+                                    supports_configure,
+                                    configure_error: None,
+                                    bindings: compositor_bindings.clone(),
+                                });
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let err_text = err.to_string();
+                            tracing::warn!("GlobalShortcuts.ConfigureShortcuts failed: {err_text}");
+                            match classify_configure_shortcuts_error(&err_text) {
+                                ConfigureShortcutsErrorKind::Unsupported => {
+                                    supports_configure = false;
+                                    supports_configure_flag.store(false, Ordering::Release);
+                                    configure_error = None;
+                                }
+                                ConfigureShortcutsErrorKind::Transient => {
+                                    configure_error = Some(
+                                        "Could not open the desktop shortcut dialog; configure CrossPaste shortcuts in your desktop system settings.".to_owned(),
+                                    );
+                                }
+                            }
+                            on_state_changed(WaylandShortcutsSnapshot {
+                                portal_active: true,
+                                supports_configure,
+                                configure_error: configure_error.clone(),
+                                bindings: compositor_bindings.clone(),
+                            });
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                "GlobalShortcuts.ConfigureShortcuts timed out after {:?}",
+                                SHORT_CALL_TIMEOUT
+                            );
+                            configure_error = Some(
+                                "Timed out opening the desktop shortcut dialog; configure CrossPaste shortcuts in your desktop system settings.".to_owned(),
+                            );
+                            on_state_changed(WaylandShortcutsSnapshot {
+                                portal_active: true,
+                                supports_configure,
+                                configure_error: configure_error.clone(),
+                                bindings: compositor_bindings.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -724,10 +801,13 @@ async fn run_global_shortcuts_loop<F, S>(
                             continue;
                         }
                         let (_, bindings) = parse_portal_shortcuts_entries(&entries);
+                        compositor_bindings = bindings;
+                        configure_error = None;
                         on_state_changed(WaylandShortcutsSnapshot {
                             portal_active: true,
                             supports_configure,
-                            bindings,
+                            configure_error: None,
+                            bindings: compositor_bindings.clone(),
                         });
                     }
                     _ => {}
@@ -895,6 +975,30 @@ mod tests {
         assert_eq!(
             extract_activation_token(&opts).as_deref(),
             Some("kwin-token-123")
+        );
+    }
+
+    #[test]
+    fn classifies_configure_shortcuts_unsupported_vs_transient_errors() {
+        assert_eq!(
+            classify_configure_shortcuts_error(
+                "org.freedesktop.DBus.Error.UnknownMethod: No such method 'ConfigureShortcuts'"
+            ),
+            ConfigureShortcutsErrorKind::Unsupported
+        );
+        assert_eq!(
+            classify_configure_shortcuts_error(
+                "org.freedesktop.portal.Error.NotImplemented: backend does not support ConfigureShortcuts"
+            ),
+            ConfigureShortcutsErrorKind::Unsupported
+        );
+        assert_eq!(
+            classify_configure_shortcuts_error("org.freedesktop.DBus.Error.NotSupported"),
+            ConfigureShortcutsErrorKind::Unsupported
+        );
+        assert_eq!(
+            classify_configure_shortcuts_error("org.freedesktop.DBus.Error.NoReply: timed out"),
+            ConfigureShortcutsErrorKind::Transient
         );
     }
 }

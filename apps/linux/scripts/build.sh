@@ -129,6 +129,77 @@ if [[ "${BUILD_TARBALL}" -eq 1 ]]; then
     install -m 644 "${REPO_ROOT}/assets/icons/material/LICENSE" \
         "${STAGE}/LICENSE-material-symbols.txt"
 
+    cat > "${STAGE}/install-user.sh" <<'EOF'
+#!/bin/sh
+# Installs the portable CrossPaste desktop entry, icons, and user-level bin symlinks into XDG
+# directories so Wayland xdg-desktop-portal (>= 1.21 Registry / GlobalShortcuts) and desktop
+# launchers can resolve `com.crosspaste.desktop`.
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+BIN_HOME="${HOME}/.local/bin"
+GUI_BIN="${SCRIPT_DIR}/bin/crosspaste-linux"
+CLI_BIN="${SCRIPT_DIR}/bin/crosspaste"
+
+mkdir -p \
+    "${DATA_HOME}/applications" \
+    "${DATA_HOME}/icons/hicolor/512x512/apps" \
+    "${DATA_HOME}/icons/hicolor/scalable/actions" \
+    "${BIN_HOME}"
+
+install -m 644 \
+    "${SCRIPT_DIR}/share/icons/hicolor/512x512/apps/com.crosspaste.desktop.png" \
+    "${DATA_HOME}/icons/hicolor/512x512/apps/com.crosspaste.desktop.png"
+cp "${SCRIPT_DIR}/share/icons/hicolor/scalable/actions/"*.svg \
+    "${DATA_HOME}/icons/hicolor/scalable/actions/"
+
+# Escape GUI_BIN per Desktop Entry Exec quoting rules when rewriting Exec=.
+escape_desktop_exec() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\\$/g' -e 's/`/\\`/g' -e 's/%/%%/g'
+}
+EXEC_ESCAPED="$(escape_desktop_exec "${GUI_BIN}")"
+DESKTOP_DEST="${DATA_HOME}/applications/com.crosspaste.desktop.desktop"
+DESKTOP_TMP="${DESKTOP_DEST}.tmp.$$"
+trap 'rm -f "${DESKTOP_TMP}"' EXIT
+while IFS= read -r line || [ -n "${line}" ]; do
+    case "${line}" in
+        Exec=*)
+            printf 'Exec="%s"\n' "${EXEC_ESCAPED}"
+            ;;
+        *)
+            printf '%s\n' "${line}"
+            ;;
+    esac
+done < "${SCRIPT_DIR}/share/applications/com.crosspaste.desktop.desktop" > "${DESKTOP_TMP}"
+chmod 644 "${DESKTOP_TMP}"
+mv "${DESKTOP_TMP}" "${DESKTOP_DEST}"
+
+link_user_bin() {
+    src="$1"
+    dst="$2"
+    if [ -e "${dst}" ] && [ ! -L "${dst}" ]; then
+        printf 'Skipping %s (existing non-symlink file preserved)\n' "${dst}" >&2
+        return 0
+    fi
+    ln -sfn "${src}" "${dst}"
+}
+link_user_bin "${GUI_BIN}" "${BIN_HOME}/crosspaste-linux"
+link_user_bin "${CLI_BIN}" "${BIN_HOME}/crosspaste"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q "${DATA_HOME}/applications" || true
+fi
+if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    gtk4-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" || true
+elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f "${DATA_HOME}/icons/hicolor" || true
+fi
+
+printf 'Installed CrossPaste desktop entry to %s\n' "${DESKTOP_DEST}"
+EOF
+    chmod 755 "${STAGE}/install-user.sh"
+
     TARBALL_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
     tar -C "${WORK_DIR}" -czf "${TARBALL_PATH}" "${BUNDLE_NAME}"
     echo "==> Built portable tarball: ${TARBALL_PATH}"

@@ -70,6 +70,13 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
             });
             info_box.append(&cfg_btn);
         }
+        if let Some(ref err_msg) = wayland_state.configure_error {
+            let err_lbl = gtk4::Label::new(Some(err_msg));
+            err_lbl.add_css_class("cp-error-text");
+            err_lbl.set_wrap(true);
+            err_lbl.set_xalign(0.0);
+            info_box.append(&err_lbl);
+        }
         root.append(&info_box);
     } else if !conflicts.is_empty() {
         let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);

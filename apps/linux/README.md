@@ -63,7 +63,10 @@ CrossPaste registers a Freedesktop StatusNotifierItem (SNI) tray icon with `MENU
 - **Right-click**: opens the full localized tray context menu (`Open Search Window`, `Devices`, `Settings`, `Extension`, `Shortcuts`, `About`, `Check for Updates`, `FAQ`, `Quit`).
 - **GNOME AppIndicator note**: GNOME Shell's Ubuntu AppIndicator extension maps single left-click to opening the menu by design; on that host, double-click the tray icon (or select `Open Search Window` from the menu) to open the search window.
 
-For sessions without a built-in system tray or global shortcut portal (such as GNOME on Wayland without extensions), install both the desktop entry and the application icon after placing `crosspaste-linux` on your `PATH`:
+For portable `.tar.gz` bundles, source builds, or sessions without a built-in system tray, installing `com.crosspaste.desktop.desktop` into `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` is also required on Wayland (`xdg-desktop-portal` >= 1.21) so `org.freedesktop.host.portal.Registry` can resolve `com.crosspaste.desktop` for `GlobalShortcuts` (the `.deb` package installs this file into `/usr/share/applications/` automatically).
+
+- **From a portable `.tar.gz` bundle**: run `./install-user.sh` inside the extracted folder to install the desktop entry (pointing `Exec=` at the extracted binary), icons, and `~/.local/bin/{crosspaste-linux,crosspaste}` symlinks.
+- **From a source build**: place `crosspaste-linux` on your `PATH` (or update `Exec=` to its absolute path) and install both the desktop entry and application icon:
 
 ```bash
 install -Dm644 apps/linux/data/com.crosspaste.desktop.desktop \
