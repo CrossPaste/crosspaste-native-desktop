@@ -321,6 +321,7 @@ impl X11Backend {
                 remote: RemoteSource::Local,
                 from_crosspaste: false,
                 concealed: false,
+                types: Vec::new(),
             };
         }
         if own_written {
@@ -329,21 +330,28 @@ impl X11Backend {
                 remote: RemoteSource::Local,
                 from_crosspaste: own_local_only,
                 concealed: false,
+                types: Vec::new(),
             };
         }
 
         match probe_clipboard_targets(TARGETS_PROBE_TIMEOUT) {
-            TargetsProbeResult::Ready { targets, .. } => PasteboardChange {
-                change_count,
-                remote: RemoteSource::Local,
-                from_crosspaste: is_from_crosspaste(&targets),
-                concealed: is_concealed(&targets),
-            },
+            TargetsProbeResult::Ready { targets, .. } => {
+                let from_crosspaste = is_from_crosspaste(&targets);
+                let concealed = is_concealed(&targets);
+                PasteboardChange {
+                    change_count,
+                    remote: RemoteSource::Local,
+                    from_crosspaste,
+                    concealed,
+                    types: targets,
+                }
+            }
             TargetsProbeResult::NoOwner => PasteboardChange {
                 change_count,
                 remote: RemoteSource::Local,
                 from_crosspaste: false,
                 concealed: false,
+                types: Vec::new(),
             },
             TargetsProbeResult::Unavailable => {
                 // Fail safe: if `TARGETS` could not be inspected within the readiness window,
@@ -358,6 +366,7 @@ impl X11Backend {
                     remote: RemoteSource::Local,
                     from_crosspaste: false,
                     concealed: true,
+                    types: Vec::new(),
                 }
             }
         }

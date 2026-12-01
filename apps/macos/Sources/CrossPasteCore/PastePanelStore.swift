@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CrossPasteFFI
 import Foundation
 
@@ -27,13 +28,18 @@ public final class PastePanelStore: ObservableObject {
     @Published public private(set) var uiFontFamily: String?
 
     public let localeStore: LocaleStore
+    /// Resolves the configured system paste keystroke + display label from `ShortcutsStore`.
+    public var pasteShortcutProvider: (() -> (keyCode: CGKeyCode, flags: CGEventFlags, display: String))?
+    /// Invoked right before dispatching a synthetic paste keystroke so global hotkeys are
+    /// temporarily suppressed.
+    public var onBeforeSendPasteKeystroke: (() -> Void)?
     private let notificationStore: NotificationStore?
     private let permissionChecker: AccessibilityPermissionChecking
     private let keystrokeDispatcher: PasteKeystrokeDispatching
     private let pageSize: UInt32
     private let repeatPressGuardNanoseconds: UInt64
 
-    private let workQueue = DispatchQueue(label: "com.crosspaste.macos.paste-panel", qos: .userInitiated)
+    private let workQueue: DispatchQueue
     private let paginationQueue = DispatchQueue(
         label: "com.crosspaste.macos.paste-panel.pagination",
         qos: .userInitiated,
@@ -61,7 +67,8 @@ public final class PastePanelStore: ObservableObject {
         permissionChecker: AccessibilityPermissionChecking = SystemAccessibilityChecker(),
         keystrokeDispatcher: PasteKeystrokeDispatching = SystemPasteKeystrokeDispatcher(),
         pageSize: UInt32 = PastePanelMetrics.pageSize,
-        repeatPressGuardNanoseconds: UInt64 = PastePanelMetrics.repeatPressGuardNanoseconds
+        repeatPressGuardNanoseconds: UInt64 = PastePanelMetrics.repeatPressGuardNanoseconds,
+        workQueue: DispatchQueue = ClipboardWriteQueue.shared
     ) {
         self.localeStore = localeStore
         self.notificationStore = notificationStore
@@ -69,6 +76,7 @@ public final class PastePanelStore: ObservableObject {
         self.keystrokeDispatcher = keystrokeDispatcher
         self.pageSize = max(1, pageSize)
         self.repeatPressGuardNanoseconds = repeatPressGuardNanoseconds
+        self.workQueue = workQueue
     }
 
     public var highlightedIndex: Int {
@@ -233,6 +241,8 @@ public final class PastePanelStore: ObservableObject {
         let guardNs = repeatPressGuardNanoseconds
         let checker = permissionChecker
         let dispatcher = keystrokeDispatcher
+        let shortcut = pasteShortcutProvider?()
+            ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, display: "⌘V")
 
         workQueue.async { [weak self] in
             do {
@@ -251,10 +261,14 @@ public final class PastePanelStore: ObservableObject {
 
                     let result: PastePanelPasteOutcome
                     if canAutoPaste {
-                        dispatcher.sendCommandV()
+                        self.onBeforeSendPasteKeystroke?()
+                        dispatcher.sendPasteKeystroke(
+                            keyCode: shortcut.keyCode,
+                            flags: shortcut.flags
+                        )
                         result = .pastedAutomatically(pasteId: pasteId)
                     } else {
-                        self.notifyManualPasteRequired()
+                        self.notifyManualPasteRequired(shortcut: shortcut.display)
                         result = .copiedManualPasteRequired(pasteId: pasteId)
                     }
 
@@ -487,11 +501,11 @@ public final class PastePanelStore: ObservableObject {
         items = merged
     }
 
-    private func notifyManualPasteRequired() {
+    private func notifyManualPasteRequired(shortcut: String) {
         guard let notificationStore else { return }
         notificationStore.pushLocal(
             title: localeStore.t("copy_successful"),
-            message: localeStore.t("paste_manually_required", ["shortcut": "⌘V"]),
+            message: localeStore.t("paste_manually_required", ["shortcut": shortcut]),
             messageType: .info,
             durationMs: 3_000
         )

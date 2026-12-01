@@ -53,6 +53,7 @@ impl Pasteboard for MockPasteboard {
             remote: RemoteSource::Local,
             from_crosspaste: true,
             concealed: false,
+            types: Vec::new(),
         }
     }
 

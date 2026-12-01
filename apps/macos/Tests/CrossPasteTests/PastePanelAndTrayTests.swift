@@ -315,6 +315,38 @@ final class PastePanelAndTrayTests: XCTestCase {
     }
 
     @MainActor
+    func testPastePanelStoreUsesCustomPasteShortcutAndSuppressionWhilePreservingOrder() async {
+        let localeStore = LocaleStore(initialLocale: "en")
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let host = PastePanelProbeHost()
+        var suppressCalls = 0
+        let store = PastePanelStore(
+            localeStore: localeStore,
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            repeatPressGuardNanoseconds: 0
+        )
+        store.pasteShortcutProvider = { (keyCode: 9, flags: [.maskCommand, .maskShift], display: "⇧⌘V") }
+        store.onBeforeSendPasteKeystroke = { suppressCalls += 1 }
+        store.attachHostForTesting(host)
+
+        let item = makeCard(id: 55, kind: .text, preview: "Panel Item")
+        let done = expectation(description: "panel custom paste completed")
+        store.paste(item: item) { outcome in
+            XCTAssertEqual(outcome, .pastedAutomatically(pasteId: 55))
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 2.0)
+
+        // Paste Panel calls pasteSelected (updateCreateTime = false) and dispatches configured paste spec.
+        XCTAssertEqual(host.pastedIds, [55])
+        XCTAssertEqual(suppressCalls, 1)
+        XCTAssertEqual(dispatcher.specs.count, 1)
+        XCTAssertEqual(dispatcher.specs[0].0, 9)
+        XCTAssertEqual(dispatcher.specs[0].1, [.maskCommand, .maskShift])
+    }
+
+    @MainActor
     func testPastePanelStorePaginationAppendsAndDeduplicates() async {
         let localeStore = LocaleStore(initialLocale: "en")
         let item1 = makeCard(id: 1, kind: .text, preview: "One")
@@ -788,6 +820,7 @@ private struct StaticAccessibilityChecker: AccessibilityPermissionChecking {
 private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching, @unchecked Sendable {
     private let lock = NSLock()
     private var _count = 0
+    private var _specs: [(CGKeyCode, CGEventFlags)] = []
 
     var commandVCount: Int {
         lock.lock()
@@ -795,10 +828,23 @@ private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching
         return _count
     }
 
+    var specs: [(CGKeyCode, CGEventFlags)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _specs
+    }
+
     func sendCommandV() {
         lock.lock()
         _count += 1
         lock.unlock()
+    }
+
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
+        lock.lock()
+        _specs.append((keyCode, flags))
+        lock.unlock()
+        sendCommandV()
     }
 }
 

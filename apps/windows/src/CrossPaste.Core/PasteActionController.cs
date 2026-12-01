@@ -151,7 +151,12 @@ public sealed class PasteActionController
         Func<bool> isTargetForeground,
         Action<PasteDispatchResult> onComplete,
         WindowsPasteKeySpec? pasteSpec = null,
-        Action? onBeforeSendKeystroke = null)
+        Action? onBeforeSendKeystroke = null,
+        bool updateCreateTime = true,
+        Func<bool>? areShortcutModifiersDown = null,
+        TimeSpan? modifierReleaseTimeout = null,
+        TimeSpan? modifierPollInterval = null,
+        TimeSpan? releaseSettleDelay = null)
     {
         return PerformSequentialPaste(
             [pasteId],
@@ -162,12 +167,19 @@ public sealed class PasteActionController
             isTargetForeground,
             onComplete,
             pasteSpec,
-            onBeforeSendKeystroke);
+            onBeforeSendKeystroke,
+            updateCreateTime,
+            areShortcutModifiersDown,
+            modifierReleaseTimeout,
+            modifierPollInterval,
+            releaseSettleDelay);
     }
 
     /// <summary>
     /// Pastes one or more selected items in order into the previously active application:
-    /// writes item 0, hides the search window and activates the previous app, pastes item 0,
+    /// writes item 0 (with <c>updateCreateTime = true</c> by default for Search Window parity),
+    /// hides the search window and activates the previous app, waits for any held shortcut
+    /// modifiers (such as <c>Ctrl</c> during <c>Ctrl+1..9</c>) to release, pastes item 0,
     /// and then pastes each remaining item after <c>sequentialPasteInterval</c> (1000 ms).
     /// </summary>
     public bool PerformSequentialPaste(
@@ -179,7 +191,12 @@ public sealed class PasteActionController
         Func<bool> isTargetForeground,
         Action<PasteDispatchResult> onComplete,
         WindowsPasteKeySpec? pasteSpec = null,
-        Action? onBeforeSendKeystroke = null)
+        Action? onBeforeSendKeystroke = null,
+        bool updateCreateTime = true,
+        Func<bool>? areShortcutModifiersDown = null,
+        TimeSpan? modifierReleaseTimeout = null,
+        TimeSpan? modifierPollInterval = null,
+        TimeSpan? releaseSettleDelay = null)
     {
         if (pasteIds is null || pasteIds.Count == 0)
         {
@@ -203,6 +220,9 @@ public sealed class PasteActionController
         var orderedIds = pasteIds.ToArray();
         var firstId = orderedIds[0];
         var effectiveSpec = pasteSpec ?? WindowsPasteKeySpec.DefaultCtrlV;
+        var modTimeout = modifierReleaseTimeout ?? TimeSpan.FromMilliseconds(500);
+        var modPoll = modifierPollInterval ?? TimeSpan.FromMilliseconds(15);
+        var modSettle = releaseSettleDelay ?? TimeSpan.FromMilliseconds(40);
         var ct = cts.Token;
 
         _ = Task.Run(async () =>
@@ -210,7 +230,7 @@ public sealed class PasteActionController
             try
             {
                 var firstOutcome = await _writeQueue
-                    .RunAsync(() => host.PasteSelected(firstId, mode), ct)
+                    .RunAsync(() => host.CopyPaste(firstId, mode, updateCreateTime), ct)
                     .ConfigureAwait(false);
                 if (!IsCurrentToken(token) || ct.IsCancellationRequested)
                 {
@@ -279,6 +299,25 @@ public sealed class PasteActionController
                     return;
                 }
 
+                if (areShortcutModifiersDown is not null && areShortcutModifiersDown())
+                {
+                    var released = await WaitUntilModifiersReleasedAsync(
+                        areShortcutModifiersDown,
+                        modTimeout,
+                        modPoll,
+                        modSettle,
+                        ct).ConfigureAwait(false);
+                    if (!IsCurrentToken(token) || ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    if (!released)
+                    {
+                        Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
+                        return;
+                    }
+                }
+
                 if (!isTargetForeground())
                 {
                     Complete(token, cts, onComplete, new PasteDispatchResult.CopiedManualPasteRequired(firstId));
@@ -313,7 +352,7 @@ public sealed class PasteActionController
                     }
 
                     var nextOutcome = await _writeQueue
-                        .RunAsync(() => host.PasteSelected(nextId, mode), ct)
+                        .RunAsync(() => host.CopyPaste(nextId, mode, updateCreateTime), ct)
                         .ConfigureAwait(false);
                     if (!IsCurrentToken(token) || ct.IsCancellationRequested)
                     {

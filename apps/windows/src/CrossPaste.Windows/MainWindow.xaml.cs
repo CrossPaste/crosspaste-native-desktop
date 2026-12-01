@@ -2855,7 +2855,9 @@ public sealed partial class MainWindow : Window
                 && Win32Interop.IsTargetWindowForeground(targetHwnd),
             onComplete: OnPasteCompleted,
             pasteSpec: _shortcutsStore.PasteKeySpec,
-            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily());
+            onBeforeSendKeystroke: () => _hotKeyManager.SuppressTemporarily(),
+            updateCreateTime: true,
+            areShortcutModifiersDown: Win32Interop.AreAnyShortcutModifiersDown);
 
         if (!started)
         {

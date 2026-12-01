@@ -2044,6 +2044,7 @@ mod tests {
                 remote: RemoteSource::Local,
                 from_crosspaste: count != known,
                 concealed: false,
+                types: Vec::new(),
             }
         }
 
@@ -3163,6 +3164,7 @@ mod tests {
                     remote,
                     from_crosspaste: false,
                     concealed: false,
+                    types: Vec::new(),
                 }
             }
 
