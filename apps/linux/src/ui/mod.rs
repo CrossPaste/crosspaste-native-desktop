@@ -76,11 +76,36 @@ use crate::ui::paste_card::{
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
+use crate::wayland_portal::{RemoteDesktopPortalKeyboard, RestoreTokenStore};
+use crate::wayland_shortcuts::{WaylandGlobalShortcutsListener, WaylandShortcutsSnapshot};
 use crate::x11_hotkeys::{
-    GlobalHotkeyTrigger, X11_KEYCODE_CTRL_L, X11HotkeyService, ctrl_release_keycodes,
-    extract_paste_shortcut,
+    GlobalHotkeyTrigger, HotkeySuppression, X11_KEYCODE_CTRL_L, X11HotkeyService,
+    ctrl_release_keycodes, extract_paste_shortcut,
 };
 use crate::x11_window::{self, X11AppWindow};
+
+struct LifecycleRestoreTokenStore(Arc<AppLifecycleController<AppHost>>);
+
+impl RestoreTokenStore for LifecycleRestoreTokenStore {
+    fn load(&self) -> String {
+        self.0
+            .active_host()
+            .and_then(|host| host.current_settings().ok())
+            .map(|s| s.linux_remote_desktop_restore_token)
+            .unwrap_or_default()
+    }
+
+    fn save(&self, token: String) {
+        if let Some(host) = self.0.active_host()
+            && let Err(err) = host.update_settings(SettingsPatch {
+                linux_remote_desktop_restore_token: Some(token),
+                ..Default::default()
+            })
+        {
+            warn!("Failed to persist linuxRemoteDesktopRestoreToken: {err}");
+        }
+    }
+}
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
@@ -122,6 +147,7 @@ enum UiEvent {
     Plugins(PluginListSnapshot),
     GlobalHotkey(GlobalHotkeyTrigger),
     HotkeyConflicts(HashSet<ShortcutAction>),
+    WaylandShortcutsState(WaylandShortcutsSnapshot),
     HideSearchForAutoPaste,
     OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
     PluginFinished(Result<PluginRunResult, UiError>),
@@ -317,6 +343,9 @@ struct ShellController {
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     tray_handle: RefCell<Option<tray::TrayHandle>>,
     hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,
+    wayland_shortcuts: RefCell<Option<WaylandGlobalShortcutsListener>>,
+    wayland_shortcuts_state: RefCell<WaylandShortcutsSnapshot>,
+    wayland_suppression: Option<Arc<HotkeySuppression>>,
     network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
     paste_controller: Arc<PasteActionController>,
@@ -647,8 +676,21 @@ impl ShellController {
         } else {
             None
         };
+        let wayland_suppression = if capabilities.display_server == DisplayServer::Wayland {
+            Some(Arc::new(HotkeySuppression::new()))
+        } else {
+            None
+        };
         let paste_controller = match hotkey_service.as_ref() {
             Some(svc) => Arc::new(PasteActionController::with_suppression(svc.suppression())),
+            None if capabilities.display_server == DisplayServer::Wayland => {
+                let token_store = Arc::new(LifecycleRestoreTokenStore(lifecycle.clone()));
+                let portal = RemoteDesktopPortalKeyboard::new(token_store).map(Arc::new);
+                Arc::new(PasteActionController::with_portal_and_suppression(
+                    portal,
+                    wayland_suppression.clone(),
+                ))
+            }
             None => Arc::new(PasteActionController::new()),
         };
 
@@ -668,6 +710,9 @@ impl ShellController {
             hold_guard,
             tray_handle: RefCell::new(tray_handle),
             hotkey_service: RefCell::new(hotkey_service),
+            wayland_shortcuts: RefCell::new(None),
+            wayland_shortcuts_state: RefCell::new(WaylandShortcutsSnapshot::default()),
+            wayland_suppression,
             network_monitor: RefCell::new(None),
             paste_panel: RefCell::new(None),
             paste_controller,
@@ -798,6 +843,7 @@ impl ShellController {
         let shell_end = Rc::downgrade(self);
         let shell_upd = Rc::downgrade(self);
         let shell_pause = Rc::downgrade(self);
+        let shell_cfg_ws = Rc::downgrade(self);
 
         let callbacks = MainWindowCallbacks {
             on_quit: Rc::new(move || {
@@ -845,6 +891,18 @@ impl ShellController {
                     svc.set_paused(paused);
                 }
             }),
+            on_configure_wayland_shortcuts: Rc::new(move || {
+                shell_cfg_ws
+                    .upgrade()
+                    .and_then(|shell| {
+                        shell
+                            .wayland_shortcuts
+                            .borrow()
+                            .as_ref()
+                            .map(WaylandGlobalShortcutsListener::configure_shortcuts)
+                    })
+                    .unwrap_or(false)
+            }),
         };
 
         let mw = MainWindowController::new(
@@ -855,6 +913,7 @@ impl ShellController {
             self.locale_code.borrow().clone(),
             callbacks,
         );
+        mw.on_wayland_shortcuts_updated(self.wayland_shortcuts_state.borrow().clone());
         *self.main_window.borrow_mut() = Some(mw);
     }
 
@@ -1115,6 +1174,10 @@ impl ShellController {
         if let Some(svc) = self.hotkey_service.borrow_mut().take() {
             svc.shutdown();
         }
+        if let Some(mut ws) = self.wayland_shortcuts.borrow_mut().take() {
+            ws.stop();
+        }
+        self.paste_controller.close_portal();
         if let Some(mon) = self.network_monitor.borrow_mut().take() {
             mon.stop();
         }
@@ -1423,6 +1486,27 @@ impl ShellController {
         {
             *self.plugins_sub.borrow_mut() = Some(sub);
         }
+        if self.capabilities.display_server == DisplayServer::Wayland
+            && self.wayland_shortcuts.borrow().is_none()
+            && let Some(sup) = self.wayland_suppression.clone()
+        {
+            let snapshot = host
+                .current_shortcuts()
+                .unwrap_or_else(|_| self.shortcuts_snapshot.borrow().clone());
+            let events_for_wayland = self.events.clone();
+            let events_for_state = self.events.clone();
+            let listener = WaylandGlobalShortcutsListener::start(
+                snapshot,
+                sup,
+                move |trigger| {
+                    events_for_wayland.post(UiEvent::GlobalHotkey(trigger));
+                },
+                move |state| {
+                    events_for_state.post(UiEvent::WaylandShortcutsState(state));
+                },
+            );
+            *self.wayland_shortcuts.borrow_mut() = Some(listener);
+        }
         if self.network_monitor.borrow().is_none() {
             let host_net = host.clone();
             let host_wake = host.clone();
@@ -1684,6 +1768,12 @@ impl ShellController {
                     }
                     if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
                         mw.on_hotkey_conflicts_updated(conflicts);
+                    }
+                }
+                UiEvent::WaylandShortcutsState(state) => {
+                    *self.wayland_shortcuts_state.borrow_mut() = state.clone();
+                    if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                        mw.on_wayland_shortcuts_updated(state);
                     }
                 }
                 UiEvent::HideSearchForAutoPaste => {
@@ -2608,10 +2698,14 @@ impl ShellController {
         match trigger.action {
             ShortcutAction::Paste => {}
             ShortcutAction::ShowSearch => {
-                self.toggle_window(None);
+                self.toggle_window(trigger.activation_token);
             }
             ShortcutAction::ShowMain => {
-                self.open_main_window(MainWindowRoute::Devices, MainWindowTrigger::User, None);
+                self.open_main_window(
+                    MainWindowRoute::Devices,
+                    MainWindowTrigger::User,
+                    trigger.activation_token,
+                );
                 if self.capabilities.display_server == DisplayServer::X11 {
                     let pid = std::process::id();
                     glib::idle_add_local_once(move || {

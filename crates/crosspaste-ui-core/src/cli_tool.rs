@@ -18,6 +18,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_MACOS_LINK_PATH: &str = "/usr/local/bin/crosspaste";
+pub const DEFAULT_LINUX_SYSTEM_PATHS: &[&str] =
+    &["/usr/bin/crosspaste", "/usr/local/bin/crosspaste"];
 pub const UNIX_COMMAND_NAME: &str = "crosspaste";
 pub const WINDOWS_COMMAND_NAME: &str = "crosspaste-cli";
 /// `cmd.exe` reads at most 8191 characters of an environment variable; refuse to grow the
@@ -434,12 +436,10 @@ pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
 
     #[cfg(not(any(target_os = "macos", windows)))]
     let (state, link_path) = {
-        let st = if binary.as_deref().is_some_and(Path::is_file) {
-            CliSymlinkState::ExternallyManaged
-        } else {
-            CliSymlinkState::BinaryMissing
-        };
-        (st, DEFAULT_MACOS_LINK_PATH.to_owned())
+        let user_link = default_linux_user_link_path();
+        let (st, lp) =
+            compute_linux_cli_state(binary.as_deref(), &user_link, DEFAULT_LINUX_SYSTEM_PATHS);
+        (st, lp.to_string_lossy().into_owned())
     };
 
     let shells = if probe_shells {
@@ -460,6 +460,7 @@ pub fn inspect_cli_tool(probe_shells: bool) -> CliToolStatus {
 /// Installs or repairs the CLI terminal command:
 /// - macOS: creates or repairs `/usr/local/bin/crosspaste` symlink
 /// - Windows (non-MSIX): adds/promotes the CLI folder in `HKCU\Environment\Path`
+/// - Linux (non-system-package): creates or repairs `$HOME/.local/bin/crosspaste` symlink
 pub fn install_cli_tool() -> CliInstallResult {
     let binary = resolve_default_cli_binary();
     #[cfg(target_os = "macos")]
@@ -473,8 +474,76 @@ pub fn install_cli_tool() -> CliInstallResult {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = binary;
-        CliInstallResult::Failure
+        let user_link = default_linux_user_link_path();
+        install_linux_user_symlink(binary.as_deref(), &user_link, DEFAULT_LINUX_SYSTEM_PATHS)
+    }
+}
+
+/// Default per-user CLI symlink path on Linux (`$HOME/.local/bin/crosspaste`).
+pub fn default_linux_user_link_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local/bin")
+            .join(UNIX_COMMAND_NAME);
+    }
+    PathBuf::from(DEFAULT_MACOS_LINK_PATH)
+}
+
+/// Computes the CLI installation state and effective link path on Linux.
+///
+/// - If the resolved CLI binary is already provided by a system package path (e.g., `/usr/bin/crosspaste`
+///   from a `.deb`/`.rpm` install, or a system symlink already pointing to `binary`), returns
+///   `ExternallyManaged` so the UI never asks to shadow it.
+/// - Otherwise evaluates the per-user symlink at `user_link_path` (typically `~/.local/bin/crosspaste`)
+///   using the same symlink state machine as macOS (`Installed`, `NotInstalled`, `NeedsRepair`,
+///   `Conflict`).
+pub fn compute_linux_cli_state(
+    binary: Option<&Path>,
+    user_link_path: &Path,
+    system_paths: &[&str],
+) -> (CliSymlinkState, PathBuf) {
+    let Some(binary) = binary.filter(|p| p.is_file()) else {
+        return (CliSymlinkState::BinaryMissing, user_link_path.to_path_buf());
+    };
+    for sys in system_paths {
+        let sys_path = Path::new(sys);
+        if sys_path.exists() && is_same_file(sys_path, binary) {
+            return (CliSymlinkState::ExternallyManaged, sys_path.to_path_buf());
+        }
+    }
+    let state = compute_macos_symlink_state(Some(binary), user_link_path);
+    (state, user_link_path.to_path_buf())
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn install_linux_user_symlink(
+    binary: Option<&Path>,
+    user_link_path: &Path,
+    system_paths: &[&str],
+) -> CliInstallResult {
+    let (current, _) = compute_linux_cli_state(binary, user_link_path, system_paths);
+    if !matches!(
+        current,
+        CliSymlinkState::NotInstalled | CliSymlinkState::NeedsRepair
+    ) {
+        return CliInstallResult::Failure;
+    }
+    let Some(binary) = binary else {
+        return CliInstallResult::Failure;
+    };
+    match attempt_direct_symlink_install(binary, user_link_path) {
+        Some(CliInstallResult::Success) => {
+            if compute_macos_symlink_state(Some(binary), user_link_path)
+                == CliSymlinkState::Installed
+            {
+                CliInstallResult::Success
+            } else {
+                CliInstallResult::Failure
+            }
+        }
+        _ => CliInstallResult::Failure,
     }
 }
 
@@ -516,7 +585,7 @@ where
 /// Attempts direct symlink creation without privilege escalation.
 /// Returns `Some(Failure)` on foreign-file conflict (must never escalate to delete it),
 /// `Some(Success)` when created directly, or `None` when escalation should be attempted.
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
 fn attempt_direct_symlink_install(binary: &Path, link_path: &Path) -> Option<CliInstallResult> {
     if let Ok(meta) = fs::symlink_metadata(link_path) {
         if !meta.file_type().is_symlink() {
@@ -1326,5 +1395,49 @@ mod tests {
         let res_shadowed =
             install_windows_path(Some(&binary), |_| true, |_| true, |_| true, |_| false);
         assert_eq!(res_shadowed, CliInstallResult::Failure);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_cli_state_and_user_symlink_install_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let binary = bin_dir.join("crosspaste");
+        fs::write(&binary, b"fake-cli").unwrap();
+
+        let user_link = dir.path().join("home/.local/bin/crosspaste");
+
+        // Missing binary -> BinaryMissing
+        let (st, lp) = compute_linux_cli_state(None, &user_link, &[]);
+        assert_eq!(st, CliSymlinkState::BinaryMissing);
+        assert_eq!(lp, user_link);
+
+        // System-managed path matches binary -> ExternallyManaged
+        let bin_str = binary.to_string_lossy().into_owned();
+        let (st, lp) = compute_linux_cli_state(Some(&binary), &user_link, &[bin_str.as_str()]);
+        assert_eq!(st, CliSymlinkState::ExternallyManaged);
+        assert_eq!(lp, binary);
+
+        // Not installed -> installs into ~/.local/bin/crosspaste
+        let (st, _) = compute_linux_cli_state(Some(&binary), &user_link, &[]);
+        assert_eq!(st, CliSymlinkState::NotInstalled);
+        assert_eq!(
+            install_linux_user_symlink(Some(&binary), &user_link, &[]),
+            CliInstallResult::Success
+        );
+        let (st, _) = compute_linux_cli_state(Some(&binary), &user_link, &[]);
+        assert_eq!(st, CliSymlinkState::Installed);
+
+        // Foreign regular file -> Conflict and refuses to overwrite
+        fs::remove_file(&user_link).unwrap();
+        fs::write(&user_link, b"foreign-script").unwrap();
+        let (st, _) = compute_linux_cli_state(Some(&binary), &user_link, &[]);
+        assert_eq!(st, CliSymlinkState::Conflict);
+        assert_eq!(
+            install_linux_user_symlink(Some(&binary), &user_link, &[]),
+            CliInstallResult::Failure
+        );
+        assert_eq!(fs::read(&user_link).unwrap(), b"foreign-script");
     }
 }

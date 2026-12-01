@@ -175,6 +175,11 @@ pub struct AppConfig {
     /// Configured MCP server port (Kotlin `DesktopAppConfig.mcpServerPort`, `0` = default `13130`).
     #[serde(default)]
     pub mcp_server_port: i32,
+    /// Linux/Wayland: single-use token handed back by `org.freedesktop.portal.RemoteDesktop`
+    /// so subsequent keyboard paste-injection sessions restore without prompting again
+    /// (Kotlin `DesktopAppConfig.linuxRemoteDesktopRestoreToken`).
+    #[serde(default)]
+    pub linux_remote_desktop_restore_token: String,
     #[serde(flatten)]
     pub paste_sync: PasteSyncConfig,
 }
@@ -292,6 +297,7 @@ impl Default for AppConfig {
             show_install_cli_prompt: true,
             enable_mcp_server: false,
             mcp_server_port: 0,
+            linux_remote_desktop_restore_token: String::new(),
             paste_sync: PasteSyncConfig::default(),
         }
     }
@@ -830,5 +836,26 @@ mod tests {
 
         let raw = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
         assert!(raw.contains("\"networkBlockingDismissedFingerprint\""));
+    }
+
+    #[test]
+    fn json_config_store_round_trips_linux_remote_desktop_restore_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        assert_eq!(store.load().unwrap().linux_remote_desktop_restore_token, "");
+
+        store
+            .update_fields(&[(
+                "linuxRemoteDesktopRestoreToken",
+                ConfigValue::String("token_123".into()),
+            )])
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().linux_remote_desktop_restore_token,
+            "token_123"
+        );
+
+        let raw = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(raw.contains("\"linuxRemoteDesktopRestoreToken\""));
     }
 }
