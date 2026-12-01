@@ -13,7 +13,8 @@ encoding_rs = "0.8"
 gtk4 = { version = "0.9", features = ["v4_6"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
 qrcodegen = "1.8"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, features = ["xkb", "xtest"] }

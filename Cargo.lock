@@ -836,6 +836,7 @@ dependencies = [
  "gtk4",
  "image",
  "ksni",
+ "libc",
  "qrcodegen",
  "tracing",
  "tracing-subscriber",

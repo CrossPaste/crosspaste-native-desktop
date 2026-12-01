@@ -70,8 +70,9 @@ impl WindowPlacementMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutSupport {
-    /// X11 session can support global key grabs in a later milestone; launcher/WM shortcut now.
-    X11GrabCandidate,
+    /// Active X11 global key grabs via `x11rb` `GrabKey` (supports live updates and lock-mask
+    /// normalization).
+    X11GlobalGrab,
     /// Wayland session can integrate with xdg-desktop-portal GlobalShortcuts when available.
     PortalGlobalShortcutsCandidate,
     /// Unknown session; rely on desktop-environment custom shortcut or app launcher entry.
@@ -81,11 +82,9 @@ pub enum ShortcutSupport {
 impl ShortcutSupport {
     pub fn description(self) -> &'static str {
         match self {
-            Self::X11GrabCandidate => {
-                "Manual / WM shortcut in prototype (X11 global grab candidate)"
-            }
+            Self::X11GlobalGrab => "X11 global key grabs (active for all configured shortcuts)",
             Self::PortalGlobalShortcutsCandidate => {
-                "Manual / WM shortcut in prototype (xdg-desktop-portal GlobalShortcuts candidate)"
+                "Manual / WM shortcut on Wayland (xdg-desktop-portal GlobalShortcuts pending)"
             }
             Self::LauncherOrManualOnly => "App launcher or desktop-environment shortcut required",
         }
@@ -142,13 +141,18 @@ impl BackgroundCaptureSupport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteBackSupport {
-    /// Copy to clipboard (when available) and let the user press Ctrl+V manually.
+    /// Restore focus via EWMH `_NET_ACTIVE_WINDOW` and synthesize the configured paste chord via XTEST.
+    X11FocusRestoreAndXTest,
+    /// Copy to clipboard (when available) and let the user press their paste shortcut manually.
     CopyAndManualPaste { reason: &'static str },
 }
 
 impl PasteBackSupport {
     pub fn reason(self) -> &'static str {
         match self {
+            Self::X11FocusRestoreAndXTest => {
+                "Automatic focus restore (_NET_ACTIVE_WINDOW) + XTEST synthetic paste (manual fallback when no target window)"
+            }
             Self::CopyAndManualPaste { reason } => reason,
         }
     }
@@ -201,7 +205,7 @@ impl SessionCapabilities {
         };
 
         let shortcuts = match display_server {
-            DisplayServer::X11 => ShortcutSupport::X11GrabCandidate,
+            DisplayServer::X11 => ShortcutSupport::X11GlobalGrab,
             DisplayServer::Wayland => ShortcutSupport::PortalGlobalShortcutsCandidate,
             DisplayServer::Unknown => ShortcutSupport::LauncherOrManualOnly,
         };
@@ -248,11 +252,9 @@ impl SessionCapabilities {
 
         let paste_back = match display_server {
             DisplayServer::Wayland => PasteBackSupport::CopyAndManualPaste {
-                reason: "Manual Ctrl+V paste required on Wayland (synthetic input to other apps is restricted)",
+                reason: "XWayland auto-paste when an X11 window holds focus; manual Ctrl+V required for native Wayland apps",
             },
-            DisplayServer::X11 => PasteBackSupport::CopyAndManualPaste {
-                reason: "Manual Ctrl+V paste in prototype (X11 focus-restore + synthetic paste pending)",
-            },
+            DisplayServer::X11 => PasteBackSupport::X11FocusRestoreAndXTest,
             DisplayServer::Unknown => PasteBackSupport::CopyAndManualPaste {
                 reason: "Manual Ctrl+V paste required (display server unknown)",
             },
@@ -418,8 +420,9 @@ mod tests {
             DesktopEnvironment::Other("XFCE".into())
         );
         assert_eq!(caps.window_placement, WindowPlacementMode::NormalWindow);
-        assert_eq!(caps.shortcuts, ShortcutSupport::X11GrabCandidate);
+        assert_eq!(caps.shortcuts, ShortcutSupport::X11GlobalGrab);
         assert_eq!(caps.tray, TraySupport::StatusNotifierCandidate);
+        assert_eq!(caps.paste_back, PasteBackSupport::X11FocusRestoreAndXTest);
         assert!(caps.background_capture.is_available());
     }
 

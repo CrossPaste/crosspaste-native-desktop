@@ -323,6 +323,15 @@ pub fn show_confirm_dialog(
     dialog.present();
 }
 
+thread_local! {
+    static ACTIVE_NATIVE_FILE_CHOOSERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` while any native folder/file chooser opened from the Main Window is active.
+pub fn has_active_native_file_chooser() -> bool {
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.get() > 0)
+}
+
 /// Opens a GTK 4.8-compatible native folder chooser dialog.
 #[allow(deprecated)]
 pub fn open_folder_chooser(
@@ -339,9 +348,14 @@ pub fn open_folder_chooser(
         Some(confirm_label),
         Some(cancel_label),
     );
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_add(1)));
+    let released = std::cell::Cell::new(false);
     let cb_cell = std::cell::RefCell::new(Some(on_selected));
     let keep_alive = std::cell::RefCell::new(Some(chooser.clone()));
     chooser.connect_response(move |dlg, resp| {
+        if !released.replace(true) {
+            ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
         if resp == gtk4::ResponseType::Accept
             && let Some(file) = dlg.file()
             && let Some(path) = file.path()
@@ -378,9 +392,14 @@ pub fn open_file_chooser(
         filter.add_pattern(glob);
         chooser.add_filter(&filter);
     }
+    ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_add(1)));
+    let released = std::cell::Cell::new(false);
     let cb_cell = std::cell::RefCell::new(Some(on_selected));
     let keep_alive = std::cell::RefCell::new(Some(chooser.clone()));
     chooser.connect_response(move |dlg, resp| {
+        if !released.replace(true) {
+            ACTIVE_NATIVE_FILE_CHOOSERS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
         if resp == gtk4::ResponseType::Accept
             && let Some(file) = dlg.file()
             && let Some(path) = file.path()

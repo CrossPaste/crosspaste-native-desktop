@@ -357,6 +357,19 @@ pub fn build_pasteboard_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             settings.enable_pasteboard_listening,
             true,
             Box::new(move |v| {
+                let sound_enabled = c1
+                    .settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.enable_sound_effect);
+                crate::sound::play_sound_if_enabled(
+                    sound_enabled,
+                    if v {
+                        crate::sound::SoundEffect::EnablePasteboardListening
+                    } else {
+                        crate::sound::SoundEffect::DisablePasteboardListening
+                    },
+                );
                 c1.update_settings_patch(SettingsPatch {
                     enable_pasteboard_listening: Some(v),
                     ..Default::default()

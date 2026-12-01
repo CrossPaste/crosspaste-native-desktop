@@ -33,7 +33,7 @@ use crate::history_store::{
 use crate::icons::CrossPasteIcon;
 use crate::layout_metrics::{MonitorGeometry, WindowBounds};
 use crate::main_window_model::MainWindowRoute;
-use crate::paste_action::{PasteActionController, PasteDispatchResult};
+use crate::paste_action::{PasteActionController, PasteDispatchResult, PasteExecutionPlan};
 use crate::paste_panel_model::{
     BRAND_GRADIENT_BOTTOM_RGB, BRAND_GRADIENT_MID_RGB, BRAND_GRADIENT_TOP_RGB, BUTTON_DRAG_SLOP_PX,
     BUTTON_GLYPH_FRACTION, BUTTON_IDLE_ALPHA, BUTTON_WINDOW_TITLE, FULLSCREEN_POLL_INTERVAL_MS,
@@ -44,6 +44,7 @@ use crate::paste_panel_model::{
     menu_position_beside, panel_bounds_beside, resized_button_bounds,
 };
 use crate::session::DisplayServer;
+use crate::sound::SoundEffect;
 use crate::ui::icons::icon_image;
 use crate::ui::paste_card::sanitize_for_gtk_label;
 use crate::ui::top_bar::apply_inline_css;
@@ -86,6 +87,7 @@ impl PanelEventQueue {
 }
 
 pub type TranslateWithArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
+pub type PasteShortcutProviderFn = Rc<dyn Fn() -> (Vec<u8>, String)>;
 
 /// Callbacks connecting the Floating Paste Panel subsystem back to [`ShellController`].
 #[derive(Clone)]
@@ -94,6 +96,8 @@ pub struct PastePanelCallbacks {
     pub on_open_main_route: Rc<dyn Fn(MainWindowRoute)>,
     pub on_hide_button_setting: Rc<dyn Fn()>,
     pub on_quit: Rc<dyn Fn()>,
+    pub get_paste_shortcut: PasteShortcutProviderFn,
+    pub on_play_sound: Rc<dyn Fn(SoundEffect)>,
     pub translate: Rc<dyn Fn(&str) -> String>,
     pub translate_with_arg: TranslateWithArgFn,
 }
@@ -129,6 +133,7 @@ pub struct PastePanelController {
     button_enabled: Cell<bool>,
     button_size: Cell<PastePanelButtonSize>,
     fullscreen_suppressed: Cell<bool>,
+    fullscreen_override_revealed: Cell<bool>,
     panel_open: Cell<bool>,
     palette: Cell<ThemePalette>,
     rtl: Cell<bool>,
@@ -177,6 +182,7 @@ impl PastePanelController {
             button_enabled: Cell::new(false),
             button_size: Cell::new(PastePanelButtonSize::Normal),
             fullscreen_suppressed: Cell::new(false),
+            fullscreen_override_revealed: Cell::new(false),
             panel_open: Cell::new(false),
             palette: Cell::new(palette),
             rtl: Cell::new(false),
@@ -228,6 +234,7 @@ impl PastePanelController {
         if !show_button {
             self.stop_fullscreen_polling();
             self.fullscreen_suppressed.set(false);
+            self.fullscreen_override_revealed.set(false);
             self.hide_menu();
             self.hide_panel();
             if let Some(btn) = self.button_window.borrow().as_ref() {
@@ -247,7 +254,22 @@ impl PastePanelController {
         self.sync_button_visibility();
     }
 
-    /// Toggles the Quick Paste Panel open/closed (used by button click or future global hotkey).
+    /// If the floating button is enabled but currently hidden because a fullscreen app covers its
+    /// display, temporarily reveals it above the fullscreen app and returns `true` (matches Kotlin
+    /// `DesktopShortKeysAction.switchPastePanelButton` → `revealPastePanelButton()`).
+    pub fn reveal_if_fullscreen_suppressed(&self) -> bool {
+        if self.button_enabled.get()
+            && self.fullscreen_suppressed.get()
+            && !self.fullscreen_override_revealed.get()
+        {
+            self.fullscreen_override_revealed.set(true);
+            self.sync_button_visibility();
+            return true;
+        }
+        false
+    }
+
+    /// Toggles the Quick Paste Panel open/closed (used by button click).
     pub fn toggle_panel(self: &Rc<Self>) {
         if self.panel_open.get() {
             self.hide_panel();
@@ -599,7 +621,8 @@ impl PastePanelController {
     }
 
     fn sync_button_visibility(&self) {
-        let should_show = self.button_enabled.get() && !self.fullscreen_suppressed.get();
+        let should_show = self.button_enabled.get()
+            && (!self.fullscreen_suppressed.get() || self.fullscreen_override_revealed.get());
         let win = self.button_window.borrow().clone();
         if let Some(win) = win {
             if should_show {
@@ -667,8 +690,11 @@ impl PastePanelController {
                 let logical = ctrl.resolve_button_bounds(size);
                 let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
                 let suppressed = x11_window::is_x11_fullscreen_over(phys, std::process::id());
+                if !suppressed {
+                    ctrl.fullscreen_override_revealed.set(false);
+                }
                 if ctrl.fullscreen_suppressed.replace(suppressed) != suppressed {
-                    if suppressed {
+                    if suppressed && !ctrl.fullscreen_override_revealed.get() {
                         ctrl.hide_menu();
                         ctrl.hide_panel();
                     }
@@ -988,6 +1014,15 @@ impl PastePanelController {
         self.reposition_panel();
     }
 
+    /// Hides the Quick Paste Panel (and button context menu) if open; returns `true` if anything
+    /// was closed. Used by the global `HideWindow` shortcut.
+    pub fn hide_panel_if_open(&self) -> bool {
+        let was_open = self.panel_open.get();
+        self.hide_menu();
+        self.hide_panel();
+        was_open
+    }
+
     fn hide_panel(&self) {
         if !self.panel_open.replace(false) {
             return;
@@ -1126,16 +1161,25 @@ impl PastePanelController {
                     }
                 }
                 PanelAsyncEvent::PasteFinished(result) => match result {
-                    PasteDispatchResult::CopiedManualPasteRequired { .. } => {
+                    PasteDispatchResult::AutoPasted { .. }
+                    | PasteDispatchResult::PartialAutoPastedFocusChanged { .. }
+                    | PasteDispatchResult::NoTargetPaste => {}
+                    PasteDispatchResult::CopiedManualPasteRequired { shortcut_label, .. } => {
+                        let hint = (self.callbacks.translate_with_arg)(
+                            "paste_manually_required",
+                            "shortcut",
+                            &shortcut_label,
+                        );
                         self.show_panel_toast(
-                            &(self.callbacks.translate)("copied"),
-                            Some("Press Ctrl+V to paste"),
+                            &(self.callbacks.translate)("copy_successful"),
+                            Some(&hint),
                             NotificationMessageType::Info,
                             2_200,
                         );
                     }
                     PasteDispatchResult::PasteboardUnavailable { message }
                     | PasteDispatchResult::Failed { message } => {
+                        (self.callbacks.on_play_sound)(SoundEffect::Error);
                         self.show_panel_toast(
                             &message,
                             None,
@@ -1257,11 +1301,22 @@ impl PastePanelController {
         let Some(host) = (self.callbacks.active_host)() else {
             return;
         };
+        let (paste_keycodes, paste_shortcut_label) = (self.callbacks.get_paste_shortcut)();
+        let plan = PasteExecutionPlan {
+            is_search_window: false,
+            target_window: None,
+            is_wayland_session: self.display_server == DisplayServer::Wayland,
+            paste_keycodes,
+            paste_shortcut_label,
+            wait_release_keycodes: Vec::new(),
+        };
         let queue = self.queue.clone();
-        let started = self.paste_controller.perform_paste(
+        let started = self.paste_controller.perform_paste_with_plan(
             host,
-            paste_id,
+            vec![paste_id],
             PasteWriteMode::Default,
+            plan,
+            || {},
             move |res| {
                 queue.push(PanelAsyncEvent::PasteFinished(res));
                 glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);

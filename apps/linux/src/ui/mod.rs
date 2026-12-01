@@ -29,12 +29,15 @@ use crosspaste_ui_core::{
     LayoutDirection, LocaleListener, LocaleSnapshot, LocaleSubscriptionHandle,
     NotificationListener, NotificationMessageType, NotificationSubscriptionHandle,
     PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
-    SettingsListener, SettingsPatch, SettingsSnapshot, SettingsSubscriptionHandle,
-    SyncProgressListener, SyncProgressSnapshot, SyncProgressSubscriptionHandle, TextArg, ThemeMode,
-    ThemePalette, UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL, UiError, UiNotification,
-    UpdateCheckEvaluation, evaluate_release_metadata, normalize_proxy_type,
-    parse_desktop_version_json, parse_metadata_properties, resolve_theme_palette,
-    translate_for_locale,
+    PluginItemViewModel, PluginListSnapshot, PluginRunResult, PluginsListener,
+    PluginsSubscriptionHandle, SettingsListener, SettingsPatch, SettingsSnapshot,
+    SettingsSubscriptionHandle, ShortcutAction, ShortcutPasteKind, ShortcutsListener,
+    ShortcutsSnapshot, ShortcutsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
+    SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette,
+    UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL, UiError, UiNotification,
+    UpdateCheckEvaluation, default_shortcuts_snapshot, evaluate_release_metadata,
+    normalize_proxy_type, parse_desktop_version_json, parse_metadata_properties,
+    resolve_theme_palette, translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -51,12 +54,17 @@ use crate::layout_metrics::{
 };
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
 use crate::main_window_model::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
-use crate::paste_action::{PasteActionController, PasteDispatchResult};
+use crate::network_monitor::LinuxNetworkWakeMonitor;
+use crate::ocr::{OcrFailure, extract_text_from_images};
+use crate::paste_action::{
+    PasteActionController, PasteDispatchResult, PasteExecutionPlan, ShortcutPastePlan,
+};
 use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
     resolve_search_window_key,
 };
 use crate::session::{DisplayServer, SessionCapabilities};
+use crate::sound::{SoundEffect, play_sound_if_enabled};
 use crate::ui::bubble_editor::{BubbleEditorAnchor, BubbleEditorCallbacks, BubbleEditorWindow};
 use crate::ui::card_strip::{CardStripCallbacks, HorizontalCardStrip};
 use crate::ui::color_picker::open_color_picker_dialog;
@@ -68,10 +76,18 @@ use crate::ui::paste_card::{
 use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
-use crate::x11_window;
+use crate::x11_hotkeys::{
+    GlobalHotkeyTrigger, X11_KEYCODE_CTRL_L, X11HotkeyService, ctrl_release_keycodes,
+    extract_paste_shortcut,
+};
+use crate::x11_window::{self, X11AppWindow};
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
+
+struct OcrOutcome {
+    written_to_clipboard: bool,
+}
 
 enum UiEvent {
     Lifecycle(HostLifecycleState),
@@ -102,6 +118,13 @@ enum UiEvent {
     OpenExternal(String),
     Tray(tray::TrayAction),
     UpdateCheckFinished(Result<Option<UpdateCheckEvaluation>, String>),
+    Shortcuts(ShortcutsSnapshot),
+    Plugins(PluginListSnapshot),
+    GlobalHotkey(GlobalHotkeyTrigger),
+    HotkeyConflicts(HashSet<ShortcutAction>),
+    HideSearchForAutoPaste,
+    OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
+    PluginFinished(Result<PluginRunResult, UiError>),
 }
 
 struct EventBridge {
@@ -157,6 +180,20 @@ struct BridgeNotificationListener(Arc<EventBridge>);
 impl NotificationListener for BridgeNotificationListener {
     fn on_notification(&self, notification: UiNotification) {
         self.0.post(UiEvent::Notification(notification));
+    }
+}
+
+struct BridgeShortcutsListener(Arc<EventBridge>);
+impl ShortcutsListener for BridgeShortcutsListener {
+    fn on_snapshot(&self, snapshot: ShortcutsSnapshot) {
+        self.0.post(UiEvent::Shortcuts(snapshot));
+    }
+}
+
+struct BridgePluginsListener(Arc<EventBridge>);
+impl PluginsListener for BridgePluginsListener {
+    fn on_plugins_changed(&self, snapshot: PluginListSnapshot) {
+        self.0.post(UiEvent::Plugins(snapshot));
     }
 }
 
@@ -251,6 +288,7 @@ pub fn run(raw_args: &[String], capabilities: SessionCapabilities) -> glib::Exit
     app.connect_shutdown(move |_| {
         ACTIVE_SHELL.with(|slot| {
             if let Some(shell) = slot.borrow_mut().take() {
+                shell.shutdown_system_services();
                 shell.shutdown_floating_windows();
                 shell.shutdown_tray();
                 shell.detach_all_subscriptions();
@@ -278,6 +316,8 @@ struct ShellController {
     lifecycle: Arc<AppLifecycleController<AppHost>>,
     hold_guard: Rc<RefCell<Option<gio::ApplicationHoldGuard>>>,
     tray_handle: RefCell<Option<tray::TrayHandle>>,
+    hotkey_service: RefCell<Option<Arc<X11HotkeyService>>>,
+    network_monitor: RefCell<Option<LinuxNetworkWakeMonitor>>,
     paste_panel: RefCell<Option<Rc<PastePanelController>>>,
     paste_controller: Arc<PasteActionController>,
     events: Arc<EventBridge>,
@@ -290,10 +330,15 @@ struct ShellController {
     locale_sub: RefCell<Option<LocaleSubscriptionHandle>>,
     sync_progress_sub: RefCell<Option<SyncProgressSubscriptionHandle>>,
     notification_sub: RefCell<Option<NotificationSubscriptionHandle>>,
+    shortcuts_sub: RefCell<Option<ShortcutsSubscriptionHandle>>,
+    plugins_sub: RefCell<Option<PluginsSubscriptionHandle>>,
 
     // Reactive UI state
     store: RefCell<HistoryStore>,
     tags: RefCell<Vec<PasteTagViewModel>>,
+    shortcuts_snapshot: RefCell<ShortcutsSnapshot>,
+    plugins_snapshot: RefCell<Option<PluginListSnapshot>>,
+    prev_target_window: RefCell<Option<X11AppWindow>>,
     sync_progress: RefCell<HashMap<i64, f32>>,
     locale_code: RefCell<String>,
     font_family: RefCell<String>,
@@ -586,6 +631,27 @@ impl ShellController {
         window_overlay.add_overlay(&toast_stack);
         window.set_child(Some(&window_overlay));
 
+        let initial_shortcuts = default_shortcuts_snapshot();
+        let events_for_hotkeys = events.clone();
+        let events_for_conflicts = events.clone();
+        let hotkey_service = if capabilities.display_server == DisplayServer::X11 {
+            Some(X11HotkeyService::start(
+                &initial_shortcuts,
+                move |trigger| {
+                    events_for_hotkeys.post(UiEvent::GlobalHotkey(trigger));
+                },
+                move |conflicts| {
+                    events_for_conflicts.post(UiEvent::HotkeyConflicts(conflicts));
+                },
+            ))
+        } else {
+            None
+        };
+        let paste_controller = match hotkey_service.as_ref() {
+            Some(svc) => Arc::new(PasteActionController::with_suppression(svc.suppression())),
+            None => Arc::new(PasteActionController::new()),
+        };
+
         let controller = Rc::new(Self {
             app: app.clone(),
             window: window.clone(),
@@ -601,8 +667,10 @@ impl ShellController {
             lifecycle,
             hold_guard,
             tray_handle: RefCell::new(tray_handle),
+            hotkey_service: RefCell::new(hotkey_service),
+            network_monitor: RefCell::new(None),
             paste_panel: RefCell::new(None),
-            paste_controller: Arc::new(PasteActionController::new()),
+            paste_controller,
             events,
             media_worker,
             media_cache: RefCell::new(MediaCache::default()),
@@ -611,8 +679,13 @@ impl ShellController {
             locale_sub: RefCell::new(None),
             sync_progress_sub: RefCell::new(None),
             notification_sub: RefCell::new(None),
+            shortcuts_sub: RefCell::new(None),
+            plugins_sub: RefCell::new(None),
             store: RefCell::new(HistoryStore::new(DEFAULT_HISTORY_LIMIT)),
             tags: RefCell::new(Vec::new()),
+            shortcuts_snapshot: RefCell::new(initial_shortcuts),
+            plugins_snapshot: RefCell::new(None),
+            prev_target_window: RefCell::new(None),
             sync_progress: RefCell::new(HashMap::new()),
             locale_code: RefCell::new("en".into()),
             font_family: RefCell::new(String::new()),
@@ -645,6 +718,8 @@ impl ShellController {
         let shell_route = Rc::downgrade(self);
         let shell_hide = Rc::downgrade(self);
         let shell_quit = Rc::downgrade(self);
+        let shell_sc = Rc::downgrade(self);
+        let shell_snd = Rc::downgrade(self);
         let shell_tr = Rc::downgrade(self);
         let shell_tr_arg = Rc::downgrade(self);
 
@@ -680,6 +755,17 @@ impl ShellController {
                     shell.quit_application();
                 }
             }),
+            get_paste_shortcut: Rc::new(move || {
+                shell_sc
+                    .upgrade()
+                    .map(|s| extract_paste_shortcut(&s.shortcuts_snapshot.borrow()))
+                    .unwrap_or_else(|| (vec![X11_KEYCODE_CTRL_L, 55], "Ctrl+V".to_owned()))
+            }),
+            on_play_sound: Rc::new(move |effect| {
+                if let Some(shell) = shell_snd.upgrade() {
+                    shell.play_sound(effect);
+                }
+            }),
             translate: Rc::new(move |key| {
                 shell_tr
                     .upgrade()
@@ -711,6 +797,7 @@ impl ShellController {
         let shell_prev = Rc::downgrade(self);
         let shell_end = Rc::downgrade(self);
         let shell_upd = Rc::downgrade(self);
+        let shell_pause = Rc::downgrade(self);
 
         let callbacks = MainWindowCallbacks {
             on_quit: Rc::new(move || {
@@ -751,6 +838,13 @@ impl ShellController {
                     shell.trigger_check_for_updates();
                 }
             }),
+            on_set_hotkeys_paused: Rc::new(move |paused| {
+                if let Some(shell) = shell_pause.upgrade()
+                    && let Some(svc) = shell.hotkey_service.borrow().as_ref()
+                {
+                    svc.set_paused(paused);
+                }
+            }),
         };
 
         let mw = MainWindowController::new(
@@ -770,8 +864,8 @@ impl ShellController {
             let shell = self.clone();
             let capture_key = gtk4::EventControllerKey::new();
             capture_key.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            capture_key.connect_key_pressed(move |_, key, _, modifiers| {
-                shell.handle_key_event(KeyPhase::Preview, key, modifiers)
+            capture_key.connect_key_pressed(move |_, key, keycode, modifiers| {
+                shell.handle_key_event(KeyPhase::Preview, key, keycode, modifiers)
             });
             let shell_rel = self.clone();
             capture_key.connect_key_released(move |_, key, _, _| {
@@ -787,8 +881,8 @@ impl ShellController {
             let shell = self.clone();
             let bubble_key = gtk4::EventControllerKey::new();
             bubble_key.set_propagation_phase(gtk4::PropagationPhase::Bubble);
-            bubble_key.connect_key_pressed(move |_, key, _, modifiers| {
-                shell.handle_key_event(KeyPhase::Bubble, key, modifiers)
+            bubble_key.connect_key_pressed(move |_, key, keycode, modifiers| {
+                shell.handle_key_event(KeyPhase::Bubble, key, keycode, modifiers)
             });
             self.window.add_controller(bubble_key);
         }
@@ -832,6 +926,7 @@ impl ShellController {
     }
 
     fn present(self: &Rc<Self>) {
+        self.capture_prev_target_window();
         self.apply_window_size();
         self.window_visible.set(true);
         self.set_ctrl_held(false);
@@ -1016,6 +1111,35 @@ impl ShellController {
                 .is_some_and(|pp| pp.is_any_window_visible())
     }
 
+    fn shutdown_system_services(&self) {
+        if let Some(svc) = self.hotkey_service.borrow_mut().take() {
+            svc.shutdown();
+        }
+        if let Some(mon) = self.network_monitor.borrow_mut().take() {
+            mon.stop();
+        }
+    }
+
+    fn capture_prev_target_window(&self) {
+        if self.window.is_visible() {
+            return;
+        }
+        let require_x_focus = self.capabilities.display_server == DisplayServer::Wayland;
+        let active = x11_window::query_active_x11_window(require_x_focus, std::process::id());
+        let app_name = active.as_ref().map(|w| w.class_name.clone());
+        *self.prev_target_window.borrow_mut() = active;
+        self.top_bar.set_prev_app_name(app_name.as_deref());
+    }
+
+    fn play_sound(&self, effect: SoundEffect) {
+        let enabled = self
+            .last_settings
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.enable_sound_effect);
+        play_sound_if_enabled(enabled, effect);
+    }
+
     fn shutdown_floating_windows(&self) {
         self.close_detail_dialog();
         if let Some(panel) = self.paste_panel.borrow_mut().take() {
@@ -1035,12 +1159,18 @@ impl ShellController {
 
     fn toggle_window(self: &Rc<Self>, activation_token: Option<String>) {
         if self.window.is_visible() {
-            self.close_or_hide_window();
+            self.close_or_hide_window_returning_focus(true);
         } else {
             if let Some(token) = activation_token {
                 self.window.set_startup_id(&token);
             }
             self.reopen_window();
+            if self.capabilities.display_server == DisplayServer::X11 {
+                let pid = std::process::id();
+                glib::idle_add_local_once(move || {
+                    x11_window::raise_x11_window("CrossPaste Search", pid, true);
+                });
+            }
         }
     }
 
@@ -1051,6 +1181,11 @@ impl ShellController {
     }
 
     fn close_or_hide_window(&self) {
+        self.close_or_hide_window_returning_focus(false);
+    }
+
+    fn close_or_hide_window_returning_focus(&self, return_focus: bool) {
+        let prev = self.prev_target_window.borrow().clone();
         self.window_visible.set(false);
         self.set_ctrl_held(false);
         self.top_bar.close_type_menu();
@@ -1061,6 +1196,12 @@ impl ShellController {
             self.window.set_visible(false);
         } else {
             self.window.close();
+        }
+        if return_focus
+            && let Some(target) = prev
+            && self.capabilities.display_server == DisplayServer::X11
+        {
+            x11_window::return_focus_to_x11_window(target.window);
         }
     }
 
@@ -1205,6 +1346,7 @@ impl ShellController {
 
     fn quit_application(&self) {
         self.window_visible.set(false);
+        self.shutdown_system_services();
         self.shutdown_floating_windows();
         self.detach_all_subscriptions();
         self.hold_guard.borrow_mut().take();
@@ -1239,6 +1381,12 @@ impl ShellController {
         if let Some(s) = self.notification_sub.borrow_mut().take() {
             s.cancel();
         }
+        if let Some(s) = self.shortcuts_sub.borrow_mut().take() {
+            s.cancel();
+        }
+        if let Some(s) = self.plugins_sub.borrow_mut().take() {
+            s.cancel();
+        }
     }
 
     fn attach_host_subscriptions(&self) {
@@ -1264,6 +1412,33 @@ impl ShellController {
             host.subscribe_notifications(Arc::new(BridgeNotificationListener(self.events.clone())))
         {
             *self.notification_sub.borrow_mut() = Some(sub);
+        }
+        if let Ok(sub) =
+            host.subscribe_shortcuts(Arc::new(BridgeShortcutsListener(self.events.clone())))
+        {
+            *self.shortcuts_sub.borrow_mut() = Some(sub);
+        }
+        if let Ok(sub) =
+            host.subscribe_plugins(Arc::new(BridgePluginsListener(self.events.clone())))
+        {
+            *self.plugins_sub.borrow_mut() = Some(sub);
+        }
+        if self.network_monitor.borrow().is_none() {
+            let host_net = host.clone();
+            let host_wake = host.clone();
+            let mon = LinuxNetworkWakeMonitor::start(
+                move || {
+                    if let Err(err) = host_net.notify_network_changed() {
+                        warn!("notify_network_changed failed: {err}");
+                    }
+                },
+                move || {
+                    if let Err(err) = host_wake.notify_system_wake() {
+                        warn!("notify_system_wake failed: {err}");
+                    }
+                },
+            );
+            *self.network_monitor.borrow_mut() = Some(mon);
         }
         self.spawn_refresh_tags();
     }
@@ -1320,6 +1495,9 @@ impl ShellController {
                 UiEvent::Locale(snapshot) => self.handle_locale_snapshot(snapshot),
                 UiEvent::SyncProgress(snapshot) => self.handle_sync_progress(snapshot),
                 UiEvent::Notification(notif) => {
+                    if let Some(effect) = SoundEffect::from_notification(notif.message_type) {
+                        self.play_sound(effect);
+                    }
                     let dur = notif
                         .duration_ms
                         .unwrap_or(DEFAULT_NOTIFICATION_DURATION_MS);
@@ -1468,6 +1646,128 @@ impl ShellController {
                             "update-check",
                             &title,
                             Some(&err),
+                            NotificationMessageType::Error,
+                            4_000,
+                        );
+                    }
+                },
+                UiEvent::Shortcuts(snapshot) => {
+                    if let Some(svc) = self.hotkey_service.borrow().as_ref() {
+                        svc.update_shortcuts(&snapshot);
+                    }
+                    *self.shortcuts_snapshot.borrow_mut() = snapshot;
+                }
+                UiEvent::Plugins(snapshot) => {
+                    *self.plugins_snapshot.borrow_mut() = Some(snapshot);
+                }
+                UiEvent::GlobalHotkey(trigger) => {
+                    self.handle_global_hotkey(trigger);
+                }
+                UiEvent::HotkeyConflicts(conflicts) => {
+                    if !conflicts.is_empty() {
+                        let names: Vec<String> = conflicts
+                            .iter()
+                            .map(|a| self.translate(a.as_key()))
+                            .collect();
+                        let title = self.translate("shortcut_keys");
+                        let detail = format!(
+                            "Could not register X11 global shortcut(s) (already in use): {}",
+                            names.join(", ")
+                        );
+                        self.notify_visible_or_desktop(
+                            "hotkey-conflict",
+                            &title,
+                            Some(&detail),
+                            NotificationMessageType::Warning,
+                            4_500,
+                        );
+                    }
+                    if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                        mw.on_hotkey_conflicts_updated(conflicts);
+                    }
+                }
+                UiEvent::HideSearchForAutoPaste => {
+                    self.close_or_hide_window_returning_focus(false);
+                }
+                UiEvent::OcrFinished(result) => match result {
+                    Ok(Some(outcome)) if outcome.written_to_clipboard => {
+                        self.play_sound(SoundEffect::Success);
+                        let title = self.translate("copy_successful");
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &title,
+                            None,
+                            NotificationMessageType::Success,
+                            2_500,
+                        );
+                    }
+                    Ok(Some(_)) => {
+                        let title = self.translate("save_successful");
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &title,
+                            Some("Extracted text was saved to history, but could not be written to the system clipboard."),
+                            NotificationMessageType::Warning,
+                            4_000,
+                        );
+                    }
+                    Ok(None) => {
+                        let title = self.translate("extract_text");
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &title,
+                            Some("No text recognized in the image."),
+                            NotificationMessageType::Info,
+                            3_000,
+                        );
+                    }
+                    Err(OcrFailure::TesseractMissing) => {
+                        self.play_sound(SoundEffect::Error);
+                        self.open_main_window_from_search(MainWindowRoute::OcrSettings);
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            "Tesseract OCR is not installed",
+                            Some("Install `tesseract-ocr` and language packs, then refresh OCR settings."),
+                            NotificationMessageType::Warning,
+                            5_000,
+                        );
+                    }
+                    Err(OcrFailure::LanguagesNotReady) => {
+                        self.play_sound(SoundEffect::Error);
+                        let msg = self.translate("ocr_no_language_loaded");
+                        self.open_main_window_from_search(MainWindowRoute::OcrSettings);
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &msg,
+                            None,
+                            NotificationMessageType::Warning,
+                            4_000,
+                        );
+                    }
+                    Err(OcrFailure::ExecutionFailed(err)) => {
+                        self.play_sound(SoundEffect::Error);
+                        let title = self.translate("extract_text");
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &title,
+                            Some(&err),
+                            NotificationMessageType::Error,
+                            4_000,
+                        );
+                    }
+                },
+                UiEvent::PluginFinished(result) => match result {
+                    Ok(run_res) => {
+                        if let Some(url) = run_res.opened_url {
+                            self.open_external_target(&url);
+                        }
+                    }
+                    Err(err) => {
+                        self.play_sound(SoundEffect::Error);
+                        self.notify_visible_or_desktop(
+                            "plugin-run",
+                            &self.translate("plugins"),
+                            Some(&err.to_string()),
                             NotificationMessageType::Error,
                             4_000,
                         );
@@ -1823,6 +2123,9 @@ impl ShellController {
         let shell_ren = self.clone();
         let shell_ptag = self.clone();
         let shell_sync = self.clone();
+        let shell_ocr = self.clone();
+        let shell_run_plugin = self.clone();
+        let shell_gplugins = self.clone();
         let shell_gdetail = self.clone();
         let shell_gptags = self.clone();
         let shell_atags = self.clone();
@@ -1855,7 +2158,7 @@ impl ShellController {
             }),
             on_copy: Rc::new(move |paste_id| {
                 if let Some(valid_id) = shell_copy.store.borrow().paste_id_for_action(paste_id) {
-                    shell_copy.trigger_paste_ids(vec![valid_id], PasteWriteMode::Default);
+                    shell_copy.spawn_copy_only(valid_id);
                 }
             }),
             on_cut: Rc::new(move |paste_id| {
@@ -1866,6 +2169,12 @@ impl ShellController {
             }),
             on_open: Rc::new(move |paste_id| {
                 shell_open.handle_edit_or_open(paste_id, false);
+            }),
+            on_extract_text: Rc::new(move |paste_id| {
+                shell_ocr.spawn_extract_text(paste_id);
+            }),
+            on_run_plugin: Rc::new(move |directory_path, paste_id, action_id| {
+                shell_run_plugin.spawn_run_plugin(directory_path, paste_id, action_id);
             }),
             on_delete: Rc::new(move |paste_id| {
                 shell_del.spawn_delete_paste(paste_id);
@@ -1900,6 +2209,9 @@ impl ShellController {
                     .and_then(|h| h.list_connected_devices().ok())
                     .unwrap_or_default()
             }),
+            get_runnable_plugins: Rc::new(move |kind| {
+                shell_gplugins.runnable_plugins_for_kind(kind)
+            }),
             translate: Rc::new(move |key| shell_tr.translate(key)),
             translate_arg: Rc::new(move |key, arg_name, arg_val| {
                 shell_tra.translate_with_arg(key, arg_name, arg_val)
@@ -1928,10 +2240,34 @@ impl ShellController {
     // Keyboard Navigation (SearchWindowKeys.kt + Ctrl+1..9 + Ctrl+Y + Esc)
     // ========================================================================
 
+    fn dismiss_search_window_overlay_only(&self) -> bool {
+        if self.top_bar.is_type_menu_open() {
+            self.top_bar.close_type_menu();
+            return true;
+        }
+        if self.top_bar.is_tag_inline_editing() {
+            self.top_bar.cancel_tag_editing();
+            return true;
+        }
+        self.close_detail_dialog()
+    }
+
+    fn dismiss_search_window_one_layer(&self) -> bool {
+        if self.dismiss_search_window_overlay_only() {
+            return true;
+        }
+        if self.window.is_visible() {
+            self.close_or_hide_window_returning_focus(true);
+            return true;
+        }
+        false
+    }
+
     fn handle_key_event(
         self: &Rc<Self>,
         phase: KeyPhase,
         key: gdk::Key,
+        keycode: u32,
         modifiers: gdk::ModifierType,
     ) -> glib::Propagation {
         let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
@@ -1960,24 +2296,24 @@ impl ShellController {
                 let idx = (digit - 1) as usize;
                 let target_id = self.store.borrow().paste_id_at_index_for_action(idx);
                 if let Some(id) = target_id {
-                    self.trigger_paste_ids(vec![id], PasteWriteMode::Default);
+                    let mut wait_keys = ctrl_release_keycodes();
+                    if let Ok(kc) = u8::try_from(keycode)
+                        && kc != 0
+                        && !wait_keys.contains(&kc)
+                    {
+                        wait_keys.push(kc);
+                    }
+                    self.trigger_paste_ids_with_modifiers(
+                        vec![id],
+                        PasteWriteMode::Default,
+                        wait_keys,
+                    );
                 }
                 return glib::Propagation::Stop;
             }
             // Esc layered dismiss
             if key == gdk::Key::Escape {
-                if self.top_bar.is_type_menu_open() {
-                    self.top_bar.close_type_menu();
-                    return glib::Propagation::Stop;
-                }
-                if self.top_bar.is_tag_inline_editing() {
-                    self.top_bar.cancel_tag_editing();
-                    return glib::Propagation::Stop;
-                }
-                if self.close_detail_dialog() {
-                    return glib::Propagation::Stop;
-                }
-                self.close_or_hide_window();
+                let _ = self.dismiss_search_window_one_layer();
                 return glib::Propagation::Stop;
             }
         }
@@ -2127,50 +2463,396 @@ impl ShellController {
     }
 
     fn trigger_paste_ids(&self, paste_ids: Vec<i64>, mode: PasteWriteMode) {
+        self.trigger_paste_ids_with_modifiers(paste_ids, mode, Vec::new());
+    }
+
+    fn trigger_paste_ids_with_modifiers(
+        &self,
+        paste_ids: Vec<i64>,
+        mode: PasteWriteMode,
+        wait_release_keycodes: Vec<u8>,
+    ) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let (paste_keycodes, paste_shortcut_label) =
+            extract_paste_shortcut(&self.shortcuts_snapshot.borrow());
+        let plan = PasteExecutionPlan {
+            is_search_window: true,
+            target_window: self.prev_target_window.borrow().clone(),
+            is_wayland_session: self.capabilities.display_server == DisplayServer::Wayland,
+            paste_keycodes,
+            paste_shortcut_label,
+            wait_release_keycodes,
+        };
+        let events_hide = self.events.clone();
+        let events_done = self.events.clone();
+        self.paste_controller.perform_paste_with_plan(
+            host,
+            paste_ids,
+            mode,
+            plan,
+            move || {
+                events_hide.post(UiEvent::HideSearchForAutoPaste);
+            },
+            move |result| {
+                events_done.post(UiEvent::PasteFinished(result));
+            },
+        );
+    }
+
+    /// Context-menu `Copy`: copies to clipboard without synthesizing paste or dismissing focus.
+    fn spawn_copy_only(&self, paste_id: i64) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
         let events = self.events.clone();
-        self.paste_controller
-            .perform_manual_paste(host, paste_ids, mode, move |result| {
-                events.post(UiEvent::PasteFinished(result));
-            });
+        let title_ok = self.translate("copy_successful");
+        let title_fail = self.translate("copy_failed");
+        std::thread::spawn(move || {
+            match host.copy_paste(paste_id, PasteWriteMode::Default, true) {
+                Ok(_) => {
+                    events.post(UiEvent::Notification(UiNotification {
+                        id: 0,
+                        title: title_ok,
+                        message: None,
+                        message_type: NotificationMessageType::Success,
+                        duration_ms: Some(2_000),
+                    }));
+                }
+                Err(err) => {
+                    events.post(UiEvent::Notification(UiNotification {
+                        id: 0,
+                        title: title_fail,
+                        message: Some(err.to_string()),
+                        message_type: NotificationMessageType::Error,
+                        duration_ms: Some(3_500),
+                    }));
+                }
+            }
+        });
     }
 
     fn handle_paste_result(&self, result: PasteDispatchResult) {
         match result {
+            PasteDispatchResult::AutoPasted { .. } => {
+                self.close_or_hide_window_returning_focus(false);
+            }
+            PasteDispatchResult::PartialAutoPastedFocusChanged {
+                pasted_count,
+                remaining_count,
+            } => {
+                if self.window.is_visible() {
+                    self.close_or_hide_window_returning_focus(false);
+                }
+                let msg = format!(
+                    "Window focus changed after pasting {pasted_count} item(s); skipped {remaining_count} remaining item(s)."
+                );
+                self.notify_visible_or_desktop(
+                    "multi-paste-focus-changed",
+                    &self.translate("paste"),
+                    Some(&msg),
+                    NotificationMessageType::Warning,
+                    4_000,
+                );
+            }
+            PasteDispatchResult::NoTargetPaste => {}
             PasteDispatchResult::CopiedManualPasteRequired {
                 skipped_multi_count,
+                shortcut_label,
                 ..
             } => {
+                if self.window.is_visible() {
+                    self.close_or_hide_window_returning_focus(true);
+                }
                 let title = self.translate("copy_successful");
+                let hint =
+                    self.translate_with_arg("paste_manually_required", "shortcut", &shortcut_label);
                 let (msg, kind) = if skipped_multi_count > 0 {
                     (
                         format!(
-                            "Copied first selected item — manual Ctrl+V sessions cannot auto-paste {skipped_multi_count} additional item(s)."
+                            "{hint} (copied first item; manual paste sessions cannot auto-paste {skipped_multi_count} additional item(s))"
                         ),
                         NotificationMessageType::Warning,
                     )
                 } else {
-                    (
-                        "Press Ctrl+V in your target application.".into(),
-                        NotificationMessageType::Success,
-                    )
+                    (hint, NotificationMessageType::Info)
                 };
-                self.show_toast(&title, Some(&msg), kind, 3_000);
+                self.notify_visible_or_desktop("manual-paste", &title, Some(&msg), kind, 3_000);
             }
             PasteDispatchResult::PasteboardUnavailable { message } => {
-                self.show_toast(&message, None, NotificationMessageType::Warning, 4_000);
+                self.play_sound(SoundEffect::Error);
+                self.notify_visible_or_desktop(
+                    "paste-error",
+                    &message,
+                    None,
+                    NotificationMessageType::Warning,
+                    4_000,
+                );
             }
             PasteDispatchResult::Failed { message } => {
-                self.show_toast(
-                    &self.translate("copy_failed"),
+                self.play_sound(SoundEffect::Error);
+                let title = self.translate("copy_failed");
+                self.notify_visible_or_desktop(
+                    "paste-error",
+                    &title,
                     Some(&message),
                     NotificationMessageType::Error,
                     4_000,
                 );
             }
         }
+    }
+
+    fn handle_global_hotkey(self: &Rc<Self>, trigger: GlobalHotkeyTrigger) {
+        match trigger.action {
+            ShortcutAction::Paste => {}
+            ShortcutAction::ShowSearch => {
+                self.toggle_window(None);
+            }
+            ShortcutAction::ShowMain => {
+                self.open_main_window(MainWindowRoute::Devices, MainWindowTrigger::User, None);
+                if self.capabilities.display_server == DisplayServer::X11 {
+                    let pid = std::process::id();
+                    glib::idle_add_local_once(move || {
+                        x11_window::raise_x11_window("CrossPaste", pid, true);
+                    });
+                }
+            }
+            ShortcutAction::ShowPastePanel => {
+                // Match Kotlin `DesktopShortKeysAction.switchPastePanelButton`: if the floating
+                // button is currently hidden due to a fullscreen app, reveal it first rather than
+                // toggling the setting off unseen; otherwise toggle `show_paste_panel_button`.
+                if self
+                    .paste_panel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|pp| pp.reveal_if_fullscreen_suppressed())
+                {
+                    return;
+                }
+                let Some(host) = self.lifecycle.active_host() else {
+                    return;
+                };
+                let next_visible = !self
+                    .last_settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.show_paste_panel_button);
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let patch = SettingsPatch {
+                        show_paste_panel_button: Some(next_visible),
+                        ..Default::default()
+                    };
+                    if let Err(err) = host.update_settings(patch) {
+                        events.post(UiEvent::SimpleError(format!(
+                            "Failed to toggle floating paste panel button: {err}"
+                        )));
+                    }
+                });
+            }
+            ShortcutAction::HideWindow => {
+                // Match Kotlin `DesktopShortKeysAction.hideWindow`: one trigger closes one layer
+                // when Search Window has an open popup/inline editor/dialog; otherwise hide open
+                // CrossPaste windows (Search Window, Main Window when no modal is active, Paste Panel).
+                if self.window.is_visible() && self.dismiss_search_window_overlay_only() {
+                    return;
+                }
+                if self.window.is_visible() {
+                    self.close_or_hide_window_returning_focus(true);
+                }
+                if let Some(mw) = self.main_window.borrow().as_ref() {
+                    let _ = mw.hide_if_visible_without_modal();
+                }
+                if let Some(pp) = self.paste_panel.borrow().as_ref() {
+                    let _ = pp.hide_panel_if_open();
+                }
+            }
+            ShortcutAction::PastePlainText
+            | ShortcutAction::PastePrimaryType
+            | ShortcutAction::PasteLocalLast
+            | ShortcutAction::PasteRemoteLast => {
+                let kind = match trigger.action {
+                    ShortcutAction::PastePlainText => ShortcutPasteKind::PlainText,
+                    ShortcutAction::PastePrimaryType => ShortcutPasteKind::PrimaryType,
+                    ShortcutAction::PasteLocalLast => ShortcutPasteKind::LocalLast,
+                    ShortcutAction::PasteRemoteLast => ShortcutPasteKind::RemoteLast,
+                    _ => return,
+                };
+                let Some(host) = self.lifecycle.active_host() else {
+                    return;
+                };
+                let (paste_keycodes, paste_shortcut_label) =
+                    extract_paste_shortcut(&self.shortcuts_snapshot.borrow());
+                let events = self.events.clone();
+                self.paste_controller.perform_shortcut_paste(
+                    host,
+                    ShortcutPastePlan {
+                        kind,
+                        is_wayland_session: self.capabilities.display_server
+                            == DisplayServer::Wayland,
+                        paste_keycodes,
+                        paste_shortcut_label,
+                        wait_release_keycodes: trigger.watched_release_keycodes,
+                    },
+                    move |result| {
+                        events.post(UiEvent::PasteFinished(result));
+                    },
+                );
+            }
+            ShortcutAction::TogglePasteboardMonitoring => {
+                let Some(host) = self.lifecycle.active_host() else {
+                    return;
+                };
+                let next_enabled = !self
+                    .last_settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.enable_pasteboard_listening);
+                self.play_sound(if next_enabled {
+                    SoundEffect::EnablePasteboardListening
+                } else {
+                    SoundEffect::DisablePasteboardListening
+                });
+                let title = self.translate("clipboard_monitoring");
+                let status_label = if next_enabled {
+                    self.translate("available")
+                } else {
+                    self.translate("unavailable")
+                };
+                self.notify_visible_or_desktop(
+                    "toggle-monitoring",
+                    &title,
+                    Some(&status_label),
+                    NotificationMessageType::Info,
+                    2_500,
+                );
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let patch = SettingsPatch {
+                        enable_pasteboard_listening: Some(next_enabled),
+                        ..Default::default()
+                    };
+                    if let Err(err) = host.update_settings(patch) {
+                        events.post(UiEvent::SimpleError(format!(
+                            "Failed to toggle clipboard monitoring: {err}"
+                        )));
+                    }
+                });
+            }
+            ShortcutAction::ToggleEncrypt => {
+                let Some(host) = self.lifecycle.active_host() else {
+                    return;
+                };
+                let next_enabled = !self
+                    .last_settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.enable_encrypt_sync);
+                let title = self.translate("encrypted_sync");
+                let status_label = if next_enabled {
+                    self.translate("available")
+                } else {
+                    self.translate("unavailable")
+                };
+                self.notify_visible_or_desktop(
+                    "toggle-encrypt",
+                    &title,
+                    Some(&status_label),
+                    NotificationMessageType::Info,
+                    2_500,
+                );
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let patch = SettingsPatch {
+                        enable_encrypt_sync: Some(next_enabled),
+                        ..Default::default()
+                    };
+                    if let Err(err) = host.update_settings(patch) {
+                        events.post(UiEvent::SimpleError(format!(
+                            "Failed to toggle encryption: {err}"
+                        )));
+                    }
+                });
+            }
+        }
+    }
+
+    fn runnable_plugins_for_kind(&self, kind: PasteKind) -> Vec<PluginItemViewModel> {
+        self.plugins_snapshot
+            .borrow()
+            .as_ref()
+            .map(|snap| {
+                snap.plugins
+                    .iter()
+                    .filter(|p| p.runnable && p.supported_kinds.contains(&kind))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn spawn_extract_text(&self, paste_id: i64) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let configured_langs = self
+            .last_settings
+            .borrow()
+            .as_ref()
+            .map(|s| s.ocr_language.clone())
+            .unwrap_or_default();
+        let events = self.events.clone();
+        std::thread::Builder::new()
+            .name("crosspaste-linux-ocr".into())
+            .spawn(move || {
+                let detail = match host.get_paste_detail(paste_id) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        events.post(UiEvent::OcrFinished(Err(OcrFailure::ExecutionFailed(
+                            err.to_string(),
+                        ))));
+                        return;
+                    }
+                };
+                let extracted =
+                    match extract_text_from_images(&detail.file_paths, &configured_langs) {
+                        Ok(text) => text,
+                        Err(failure) => {
+                            events.post(UiEvent::OcrFinished(Err(failure)));
+                            return;
+                        }
+                    };
+                if extracted.trim().is_empty() {
+                    events.post(UiEvent::OcrFinished(Ok(None)));
+                    return;
+                }
+                match host.record_extracted_text(extracted) {
+                    Ok(Some(outcome)) => events.post(UiEvent::OcrFinished(Ok(Some(OcrOutcome {
+                        written_to_clipboard: outcome.written_to_clipboard,
+                    })))),
+                    Ok(None) => events.post(UiEvent::OcrFinished(Ok(None))),
+                    Err(err) => events.post(UiEvent::OcrFinished(Err(
+                        OcrFailure::ExecutionFailed(err.to_string()),
+                    ))),
+                }
+            })
+            .ok();
+    }
+
+    fn spawn_run_plugin(&self, directory_path: String, paste_id: i64, action_id: Option<String>) {
+        let Some(host) = self.lifecycle.active_host() else {
+            return;
+        };
+        let events = self.events.clone();
+        std::thread::Builder::new()
+            .name("crosspaste-plugin-run".into())
+            .spawn(move || {
+                let res = host.run_plugin_on_paste(directory_path, paste_id, action_id);
+                events.post(UiEvent::PluginFinished(res));
+            })
+            .ok();
     }
 
     fn spawn_cut_paste(&self, paste_id: i64) {
