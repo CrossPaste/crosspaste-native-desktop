@@ -832,10 +832,13 @@ name = "crosspaste-linux"
 version = "3.0.0"
 dependencies = [
  "crosspaste-ui-core",
+ "encoding_rs",
  "gtk4",
+ "image",
  "ksni",
  "tracing",
  "tracing-subscriber",
+ "x11rb",
 ]
 
 [[package]]

@@ -1,0 +1,340 @@
+//! Search window geometry, dynamic card metrics, and tag palette matching Kotlin `DesktopAppSize.kt`.
+
+use crosspaste_ui_core::{
+    DEFAULT_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT, MIN_SEARCH_WINDOW_HEIGHT, PasteKind,
+};
+
+/// Top bar height (`AppUISize.enormous` = 64 dp).
+pub const TOP_BAR_HEIGHT: i32 = 64;
+/// Standard outer/inter-card spacing (`AppUISize.medium` = 16 dp).
+pub const SEARCH_WINDOW_PADDING: i32 = 16;
+/// Kotlin `DesktopAppSize.SIDE_TITLE_HEIGHT_RATIO` (60 / 252).
+const SIDE_TITLE_HEIGHT_RATIO: f32 = 60.0 / 252.0;
+
+/// Default pastel/accent tag colors matching macOS/Windows/Kotlin tag chips.
+pub const DEFAULT_TAG_COLORS: [i64; 8] = [
+    0xFFFF_3B30,
+    0xFFFF_9500,
+    0xFFFF_CC00,
+    0xFF4C_D964,
+    0xFF00_7AFF,
+    0xFFAF_52DE,
+    0xFFFF_2D55,
+    0xFF8E_8E93,
+];
+
+/// Derived square card and search window dimensions in logical pixels (1 dp == 1 GTK logical px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchWindowMetrics {
+    pub window_height: i32,
+    pub top_bar_height: i32,
+    pub padding: i32,
+    pub card_size: i32,
+    pub card_title_height: i32,
+    pub card_content_height: i32,
+}
+
+impl Default for SearchWindowMetrics {
+    fn default() -> Self {
+        Self::from_height(DEFAULT_SEARCH_WINDOW_HEIGHT)
+    }
+}
+
+impl SearchWindowMetrics {
+    /// Computes all derived card sizes from `search_window_height` clamped to `250..=420`.
+    pub fn from_height(height: u32) -> Self {
+        let clamped = height.clamp(MIN_SEARCH_WINDOW_HEIGHT, MAX_SEARCH_WINDOW_HEIGHT) as i32;
+        let card_size = clamped - TOP_BAR_HEIGHT - SEARCH_WINDOW_PADDING;
+        let card_title_height = ((card_size as f32) * SIDE_TITLE_HEIGHT_RATIO).round() as i32;
+        let card_content_height = card_size - card_title_height;
+        Self {
+            window_height: clamped,
+            top_bar_height: TOP_BAR_HEIGHT,
+            padding: SEARCH_WINDOW_PADDING,
+            card_size,
+            card_title_height,
+            card_content_height,
+        }
+    }
+
+    /// Horizontal stride between consecutive cards (`card_size + padding`).
+    pub fn card_stride(&self) -> i32 {
+        self.card_size + self.padding
+    }
+
+    /// Number of cards visible in a viewport of `viewport_width` logical pixels.
+    pub fn visible_card_count(&self, viewport_width: i32) -> usize {
+        if viewport_width <= 0 || self.card_stride() <= 0 {
+            return 1;
+        }
+        ((viewport_width + self.padding) / self.card_stride()).max(1) as usize
+    }
+
+    /// Computes bottom-docked full-width bounds for a display rectangle `(x, y, width, height)`.
+    pub fn bottom_docked_bounds(
+        &self,
+        display_x: i32,
+        display_y: i32,
+        display_w: i32,
+        display_h: i32,
+    ) -> WindowBounds {
+        let width = display_w.max(640);
+        let height = self.window_height.min(display_h.max(self.window_height));
+        let y = display_y + display_h - height;
+        WindowBounds {
+            x: display_x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Logical window frame `(x, y, width, height)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl WindowBounds {
+    /// Converts logical pixel bounds to X11 device (physical) pixels using `scale_factor`.
+    pub fn scaled(self, scale_factor: i32) -> Self {
+        let s = scale_factor.max(1);
+        Self {
+            x: self.x.saturating_mul(s),
+            y: self.y.saturating_mul(s),
+            width: self.width.saturating_mul(s),
+            height: self.height.saturating_mul(s),
+        }
+    }
+}
+
+/// Logical monitor geometry reported by GDK (`gdk::Monitor::geometry()`) paired with its
+/// integer scale factor (`gdk::Monitor::scale_factor()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub scale_factor: i32,
+}
+
+impl MonitorGeometry {
+    /// Default fallback geometry when GDK reports no monitors.
+    pub const FALLBACK: Self = Self {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 1080,
+        scale_factor: 1,
+    };
+
+    /// Returns this monitor's rectangle `(x, y, width, height)` in device (physical) pixels.
+    pub fn device_rect(self) -> (i32, i32, i32, i32) {
+        let s = self.scale_factor.max(1);
+        (
+            self.x.saturating_mul(s),
+            self.y.saturating_mul(s),
+            self.width.saturating_mul(s),
+            self.height.saturating_mul(s),
+        )
+    }
+
+    /// Returns whether an X11 pointer `(px, py)` in device pixels lies inside this monitor.
+    pub fn contains_device_point(self, px: i32, py: i32) -> bool {
+        let (dx, dy, dw, dh) = self.device_rect();
+        px >= dx && px < dx.saturating_add(dw) && py >= dy && py < dy.saturating_add(dh)
+    }
+
+    /// Computes bottom-docked X11 window bounds in device (physical) pixels, honoring a
+    /// realized/minimum logical height `min_logical_height` so GTK minimum size constraints
+    /// never push the window past the monitor's bottom edge.
+    pub fn bottom_docked_x11_bounds(
+        self,
+        metrics: SearchWindowMetrics,
+        min_logical_height: i32,
+    ) -> WindowBounds {
+        let logical = metrics.bottom_docked_bounds(self.x, self.y, self.width, self.height);
+        let effective_h = logical
+            .height
+            .max(min_logical_height)
+            .min(self.height.max(logical.height));
+        let adjusted = WindowBounds {
+            x: logical.x,
+            y: self.y + self.height - effective_h,
+            width: logical.width,
+            height: effective_h,
+        };
+        adjusted.scaled(self.scale_factor)
+    }
+}
+
+/// Selects the active monitor containing `pointer_device_px` (in X11 device pixels), falling back
+/// to the first valid monitor or [`MonitorGeometry::FALLBACK`].
+pub fn select_active_monitor(
+    monitors: &[MonitorGeometry],
+    pointer_device_px: Option<(i32, i32)>,
+) -> MonitorGeometry {
+    let mut fallback: Option<MonitorGeometry> = None;
+    for &mon in monitors {
+        if mon.width <= 0 || mon.height <= 0 {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(mon);
+        }
+        if let Some((px, py)) = pointer_device_px
+            && mon.contains_device_point(px, py)
+        {
+            return mon;
+        }
+    }
+    fallback.unwrap_or(MonitorGeometry::FALLBACK)
+}
+
+/// Picks the next default tag color given the existing tag count/order.
+pub fn next_default_tag_color(existing_count: usize) -> i64 {
+    DEFAULT_TAG_COLORS[existing_count % DEFAULT_TAG_COLORS.len()]
+}
+
+/// Returns the Fluent i18n key for a [`PasteKind`] (used in type filter menu and card default title).
+pub fn paste_kind_i18n_key(kind: Option<PasteKind>) -> &'static str {
+    match kind {
+        None => "all_types",
+        Some(PasteKind::Text) => "text",
+        Some(PasteKind::Html) => "html",
+        Some(PasteKind::Rtf) => "rtf",
+        Some(PasteKind::Url) => "link",
+        Some(PasteKind::Image) => "image",
+        Some(PasteKind::File) => "file",
+        Some(PasteKind::Color) => "color",
+        Some(PasteKind::Unknown) => "text",
+    }
+}
+
+/// Canonical order of type filter choices matching Kotlin `PasteSelectionViewModel.pasteTypeChoices`.
+pub const TYPE_FILTER_CHOICES: [Option<PasteKind>; 8] = [
+    None,
+    Some(PasteKind::Text),
+    Some(PasteKind::Html),
+    Some(PasteKind::Rtf),
+    Some(PasteKind::Url),
+    Some(PasteKind::Image),
+    Some(PasteKind::File),
+    Some(PasteKind::Color),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_metrics_match_kotlin_252_square_card() {
+        let m = SearchWindowMetrics::default();
+        assert_eq!(m.window_height, 332);
+        assert_eq!(m.top_bar_height, 64);
+        assert_eq!(m.padding, 16);
+        assert_eq!(m.card_size, 252);
+        assert_eq!(m.card_title_height, 60);
+        assert_eq!(m.card_content_height, 192);
+    }
+
+    #[test]
+    fn clamps_height_to_250_420_range() {
+        let min_m = SearchWindowMetrics::from_height(100);
+        assert_eq!(min_m.window_height, 250);
+        assert_eq!(min_m.card_size, 170);
+        assert_eq!(min_m.card_title_height + min_m.card_content_height, 170);
+
+        let max_m = SearchWindowMetrics::from_height(999);
+        assert_eq!(max_m.window_height, 420);
+        assert_eq!(max_m.card_size, 340);
+        assert_eq!(max_m.card_title_height + max_m.card_content_height, 340);
+    }
+
+    #[test]
+    fn computes_bottom_docked_full_width_bounds() {
+        let m = SearchWindowMetrics::default();
+        let bounds = m.bottom_docked_bounds(1920, 0, 2560, 1440);
+        assert_eq!(
+            bounds,
+            WindowBounds {
+                x: 1920,
+                y: 1108,
+                width: 2560,
+                height: 332,
+            }
+        );
+    }
+
+    #[test]
+    fn type_filter_order_matches_kotlin_spec() {
+        assert_eq!(TYPE_FILTER_CHOICES.len(), 8);
+        assert_eq!(TYPE_FILTER_CHOICES[0], None);
+        assert_eq!(TYPE_FILTER_CHOICES[1], Some(PasteKind::Text));
+        assert_eq!(TYPE_FILTER_CHOICES[2], Some(PasteKind::Html));
+        assert_eq!(TYPE_FILTER_CHOICES[3], Some(PasteKind::Rtf));
+        assert_eq!(TYPE_FILTER_CHOICES[4], Some(PasteKind::Url));
+        assert_eq!(TYPE_FILTER_CHOICES[5], Some(PasteKind::Image));
+        assert_eq!(TYPE_FILTER_CHOICES[6], Some(PasteKind::File));
+        assert_eq!(TYPE_FILTER_CHOICES[7], Some(PasteKind::Color));
+    }
+
+    #[test]
+    fn x11_hidpi_monitor_selection_and_bottom_dock_use_device_pixels() {
+        let left = MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 2,
+        };
+        let right = MonitorGeometry {
+            x: 1280,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 2,
+        };
+
+        // Pointer at X11 device pixel (2000, 1200) is inside the 2560x1600 left monitor,
+        // NOT the right monitor (which starts at logical 1280 == device 2560).
+        let picked_left = select_active_monitor(&[left, right], Some((2000, 1200)));
+        assert_eq!(picked_left, left);
+
+        // Pointer at X11 device pixel (3000, 500) selects the right monitor.
+        let picked_right = select_active_monitor(&[left, right], Some((3000, 500)));
+        assert_eq!(picked_right, right);
+
+        // Default 332 logical height on 2560x1600 @ 2x docks flush to device y=1600.
+        let m = SearchWindowMetrics::default();
+        let exact = left.bottom_docked_x11_bounds(m, 0);
+        assert_eq!(
+            exact,
+            WindowBounds {
+                x: 0,
+                y: 936,
+                width: 2560,
+                height: 664,
+            }
+        );
+        assert_eq!(exact.y + exact.height, 1600);
+
+        // When GTK minimum logical height is 340 (680 device px), bottom still stays flush at 1600.
+        let min_clamped = left.bottom_docked_x11_bounds(m, 340);
+        assert_eq!(
+            min_clamped,
+            WindowBounds {
+                x: 0,
+                y: 920,
+                width: 2560,
+                height: 680,
+            }
+        );
+        assert_eq!(min_clamped.y + min_clamped.height, 1600);
+    }
+}

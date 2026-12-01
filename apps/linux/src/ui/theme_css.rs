@@ -1,0 +1,641 @@
+//! Dynamic GTK4 CSS generation from `crosspaste_ui_core::ThemePalette` and `SearchWindowMetrics`.
+//!
+//! Keeps all surfaces, borders, selection rings, focus highlights, card chrome, badges,
+//! progress bars, and toast overlays 1:1 aligned with Kotlin `AppUIColors.kt` & `AppUISize.kt`.
+
+use crosspaste_ui_core::{ThemePalette, with_alpha};
+
+use crate::color::{ArgbColor, format_css_u32};
+use crate::layout_metrics::SearchWindowMetrics;
+
+/// Progress bar fill color matching Kotlin `PasteProgressbar.kt` (`Color(0xFFC3FF93)`).
+pub const SYNC_PROGRESS_FILL_ARGB: u32 = 0xFFC3_FF93;
+
+/// Generates the complete application CSS for the active [`ThemePalette`] and [`SearchWindowMetrics`].
+pub fn build_search_window_css(palette: &ThemePalette, metrics: SearchWindowMetrics) -> String {
+    let general_bg = format_css_u32(palette.ui.general_background);
+    let general_fg = ArgbColor::from_u32(palette.ui.general_background)
+        .best_text_color()
+        .to_css_rgba();
+    let surface_bright = format_css_u32(palette.scheme.surface_bright);
+    let surface_highest = format_css_u32(palette.scheme.surface_container_highest);
+    let search_field_bg = if palette.is_dark {
+        format_css_u32(palette.scheme.surface_container_high)
+    } else {
+        format_css_u32(palette.scheme.surface_container_lowest)
+    };
+    let on_surface = format_css_u32(palette.scheme.on_surface);
+    let on_surface_muted = format_css_u32(with_alpha(palette.scheme.on_surface, 0.55));
+    let on_surface_subtle = format_css_u32(with_alpha(palette.scheme.on_surface, 0.65));
+    let primary = format_css_u32(palette.scheme.primary);
+    let on_primary = format_css_u32(palette.scheme.on_primary);
+    let secondary_container = format_css_u32(palette.scheme.secondary_container);
+    let on_secondary_container = format_css_u32(palette.scheme.on_secondary_container);
+    let primary_container = format_css_u32(palette.scheme.primary_container);
+    let on_primary_container = format_css_u32(palette.scheme.on_primary_container);
+    let outline_variant = format_css_u32(palette.scheme.outline_variant);
+    let error = format_css_u32(palette.scheme.error);
+    let on_error = format_css_u32(palette.scheme.on_error);
+    let paste_bg = format_css_u32(palette.ui.paste_background);
+    let top_bg = format_css_u32(palette.ui.top_background);
+    let top_fg = ArgbColor::from_u32(palette.ui.top_background)
+        .best_text_color()
+        .to_css_rgba();
+    let top_fg_sub = ArgbColor::from_u32(palette.ui.top_background)
+        .best_text_color()
+        .with_alpha(0.65)
+        .to_css_rgba();
+    let light_border = format_css_u32(palette.ui.light_border_color);
+    let important = format_css_u32(palette.ui.important_color);
+    let on_important = ArgbColor::from_u32(palette.ui.important_color)
+        .best_text_color()
+        .to_css_rgba();
+    let app_bg = format_css_u32(palette.ui.app_background);
+    let app_bg_half = format_css_u32(with_alpha(palette.ui.app_background, 0.5));
+    let shimmer_lo = format_css_u32(with_alpha(palette.ui.paste_shimmer_color, 0.35));
+    let shimmer_hi = format_css_u32(with_alpha(palette.ui.paste_shimmer_color, 0.90));
+    let progress_fill = format_css_u32(SYNC_PROGRESS_FILL_ARGB);
+    let progress_track = format_css_u32(palette.scheme.background);
+    let keycap_bg = if palette.is_dark {
+        format_css_u32(palette.scheme.surface_container_high)
+    } else {
+        format_css_u32(palette.scheme.surface_container_lowest)
+    };
+    let warning_bg = format_css_u32(palette.warning.container);
+    let warning_fg = format_css_u32(palette.warning.on_container);
+    let error_bg = format_css_u32(palette.scheme.error_container);
+    let error_fg = format_css_u32(palette.scheme.on_error_container);
+    let success_bg = format_css_u32(palette.success.container);
+    let success_fg = format_css_u32(palette.success.on_container);
+    let info_bg = format_css_u32(palette.info.container);
+    let info_fg = format_css_u32(palette.info.on_container);
+    let scrollbar_unhover = format_css_u32(with_alpha(palette.scheme.on_surface, 0.48));
+    let scrollbar_hover = format_css_u32(palette.scheme.on_surface);
+    let card_shadow = if palette.is_dark {
+        "rgba(0, 0, 0, 0.45)"
+    } else {
+        "rgba(0, 0, 0, 0.10)"
+    };
+    let card_shadow_hover = if palette.is_dark {
+        "rgba(0, 0, 0, 0.65)"
+    } else {
+        "rgba(0, 0, 0, 0.20)"
+    };
+    let card_size = metrics.card_size;
+    let card_title_h = metrics.card_title_height;
+
+    format!(
+        r#"
+window.cp-search-window {{
+    background-color: {general_bg};
+    color: {on_surface};
+}}
+
+.cp-search-root {{
+    background-color: {general_bg};
+    color: {on_surface};
+}}
+
+/* Top Bar (64px) */
+.cp-top-bar {{
+    min-height: 64px;
+    background-color: transparent;
+}}
+
+.cp-tips-label {{
+    color: {general_fg};
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+.cp-quick-keycap {{
+    min-height: 22px;
+    min-width: 24px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-color: {keycap_bg};
+    color: {on_surface};
+    border: 1px solid {outline_variant};
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: 0 1px 1px rgba(0, 0, 0, 0.08);
+}}
+
+.cp-quick-keycap:hover {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+    border-color: {primary};
+}}
+
+.cp-quick-slash {{
+    color: {on_surface_subtle};
+    font-size: 12px;
+}}
+
+.cp-tutorial-btn {{
+    min-height: 28px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    background-color: {primary_container};
+    color: {on_primary_container};
+    font-size: 12px;
+    font-weight: 600;
+    border: none;
+}}
+
+.cp-tutorial-btn:hover {{
+    background-color: {primary};
+    color: {on_primary};
+}}
+
+/* Center Search Field (600..800px, radius 8px) */
+.cp-search-box {{
+    min-height: 40px;
+    border-radius: 8px;
+    background-color: {search_field_bg};
+    border: 1px solid {outline_variant};
+    padding: 0 4px 0 12px;
+}}
+
+.cp-search-box.cp-focused {{
+    border-color: {primary};
+}}
+
+.cp-search-icon {{
+    color: {primary};
+}}
+
+entry.cp-search-entry {{
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: {on_surface};
+    font-size: 14px;
+    min-height: 36px;
+    padding: 0 6px;
+}}
+
+entry.cp-search-entry > placeholder {{
+    color: {on_surface_muted};
+}}
+
+/* Type filter icon trigger & popup */
+.cp-icon-trigger {{
+    min-width: 30px;
+    min-height: 30px;
+    padding: 4px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: {primary};
+    box-shadow: none;
+}}
+
+.cp-icon-trigger:hover {{
+    background-color: alpha({primary}, 0.12);
+}}
+
+.cp-kb-ring {{
+    outline: 2px solid {primary};
+    outline-offset: 0px;
+    border-radius: 6px;
+}}
+
+.cp-type-popover > contents {{
+    background-color: {surface_bright};
+    border-radius: 6px;
+    padding: 4px;
+    border: 1px solid {outline_variant};
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+}}
+
+.cp-type-menu-row {{
+    min-height: 32px;
+    padding: 0 10px;
+    border-radius: 6px;
+    background-color: transparent;
+    color: {on_surface};
+    border: none;
+    box-shadow: none;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+.cp-type-menu-row:hover {{
+    background-color: alpha({on_surface}, 0.08);
+}}
+
+.cp-type-menu-row.cp-active {{
+    background-color: {secondary_container};
+    color: {on_secondary_container};
+}}
+
+/* Tag bar */
+.cp-tag-chip {{
+    min-height: 30px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background-color: {surface_bright};
+    color: {on_surface};
+    border: 1px solid {outline_variant};
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-tag-chip:hover {{
+    background-color: alpha({primary}, 0.12);
+}}
+
+.cp-tag-chip.cp-active {{
+    background-color: {primary_container};
+    color: {on_primary_container};
+    border-color: {primary};
+}}
+
+.cp-tag-chip.cp-dragging {{
+    background-color: {surface_highest};
+    box-shadow: 0 4px 10px rgba(0, 0, 0, 0.25);
+}}
+
+.cp-tag-add-btn {{
+    min-width: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: {surface_bright};
+    color: {primary};
+    border: 1px solid {outline_variant};
+}}
+
+.cp-tag-add-btn:hover {{
+    background-color: {primary_container};
+}}
+
+entry.cp-tag-inline-entry {{
+    min-height: 28px;
+    min-width: 80px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background-color: {surface_bright};
+    color: {on_surface};
+    border: 1.5px solid {primary};
+    font-size: 12px;
+}}
+
+/* Cancel Cut pill (20px height, 4px radius) */
+.cp-cancel-cut-pill {{
+    min-height: 20px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background-color: {primary};
+    color: #FFFFFF;
+    border: none;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.cp-cancel-cut-pill:hover {{
+    background-color: alpha({primary}, 0.85);
+}}
+
+/* Horizontal card strip scrollbar (6px thick, radius 4px) */
+scrolledwindow.cp-card-strip scrollbar.horizontal slider {{
+    min-height: 6px;
+    min-width: 24px;
+    border-radius: 4px;
+    background-color: {scrollbar_unhover};
+}}
+
+scrolledwindow.cp-card-strip scrollbar.horizontal:hover slider {{
+    background-color: {scrollbar_hover};
+}}
+
+scrolledwindow.cp-card-strip scrollbar.horizontal trough {{
+    background-color: transparent;
+}}
+
+/* Square Paste Card Shell (card_size x card_size, radius 10px) */
+.cp-paste-card-outer {{
+    min-width: {card_size}px;
+    min-height: {card_size}px;
+    border-radius: 10px;
+    border: 3px solid transparent;
+    padding: 0;
+    background-color: transparent;
+}}
+
+.cp-paste-card-outer.cp-selected {{
+    border: 3px solid {important};
+}}
+
+.cp-paste-card {{
+    border-radius: 8px;
+    background-color: {paste_bg};
+    border: 1px solid {light_border};
+    box-shadow: 0 1px 3px {card_shadow};
+}}
+
+.cp-paste-card:hover {{
+    box-shadow: 0 3px 9px {card_shadow_hover};
+}}
+
+/* Card Header */
+.cp-card-header {{
+    min-height: {card_title_h}px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}}
+
+.cp-card-header-title {{
+    font-size: 15px;
+    font-weight: 600;
+}}
+
+.cp-card-header-time {{
+    font-size: 12px;
+    font-weight: 300;
+    opacity: 0.9;
+}}
+
+entry.cp-card-title-entry {{
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.4);
+    border-radius: 4px;
+    padding: 0 4px;
+    min-height: 24px;
+    font-size: 15px;
+    font-weight: 600;
+}}
+
+.cp-card-type-icon-box {{
+    border-top-left-radius: 6px;
+    border-bottom-left-radius: 6px;
+    padding: 0 8px;
+}}
+
+/* Card Content Bodies */
+.cp-text-preview {{
+    font-size: 16px;
+    color: {on_surface};
+}}
+
+.cp-text-preview-compact {{
+    font-size: 15px;
+    color: {on_surface};
+}}
+
+.cp-rich-preview {{
+    font-size: 14px;
+}}
+
+.cp-bottom-gradient-label {{
+    color: rgba(138, 138, 138, 0.85);
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-color-hex-label {{
+    font-size: 24px;
+    font-weight: 600;
+}}
+
+.cp-bottom-solid {{
+    min-height: 60px;
+    background-color: {top_bg};
+    padding: 0 8px;
+    border-bottom-left-radius: 8px;
+    border-bottom-right-radius: 8px;
+}}
+
+.cp-bottom-solid-title {{
+    color: {top_fg};
+    font-size: 13px;
+    font-weight: 600;
+}}
+
+.cp-bottom-solid-sub {{
+    color: {top_fg_sub};
+    font-size: 12px;
+    font-weight: 400;
+}}
+
+/* Image info pills & count badge */
+.cp-image-info-pill {{
+    padding: 2px 6px;
+    border-radius: 4px;
+    background-color: rgba(0, 0, 0, 0.62);
+    color: #FFFFFF;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+.cp-count-badge {{
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0 6px;
+    border-radius: 999px;
+    background-color: {error};
+    color: {on_error};
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+.cp-video-play-circle {{
+    min-width: 60px;
+    min-height: 60px;
+    border-radius: 999px;
+    background-color: rgba(0, 0, 0, 0.50);
+    color: #FFFFFF;
+}}
+
+/* Top-9 quick paste badge (#1..#9) */
+.cp-top9-badge {{
+    min-width: 20px;
+    min-height: 16px;
+    padding: 0 4px;
+    border-radius: 2px;
+    background-color: {important};
+    color: {on_important};
+    font-size: 11px;
+    font-weight: 700;
+}}
+
+/* LOADING shimmer skeleton + #C3FF93 progress bar */
+@keyframes cp-shimmer {{
+    0%   {{ background-color: {shimmer_lo}; }}
+    50%  {{ background-color: {shimmer_hi}; }}
+    100% {{ background-color: {shimmer_lo}; }}
+}}
+
+.cp-shimmer-bar {{
+    min-height: {card_title_h}px;
+    background-color: {shimmer_hi};
+    animation: cp-shimmer 1.4s ease-in-out infinite;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}}
+
+.cp-shimmer-body {{
+    border-radius: 16px;
+    background-color: {shimmer_hi};
+    animation: cp-shimmer 1.4s ease-in-out infinite;
+}}
+
+.cp-sync-progress-track {{
+    background-color: {progress_track};
+    min-height: {card_title_h}px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+}}
+
+.cp-sync-progress-fill {{
+    background-color: {progress_fill};
+    border-top-left-radius: 8px;
+}}
+
+/* ToStart floating button (36x36 circular, alpha 0.5 -> 1.0 hover) */
+.cp-to-start-btn {{
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-radius: 999px;
+    background-color: {app_bg_half};
+    color: {important};
+    border: 1px solid {light_border};
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+}}
+
+.cp-to-start-btn:hover {{
+    background-color: {app_bg};
+}}
+
+/* Empty state */
+.cp-empty-tips {{
+    color: {general_fg};
+    font-size: 16px;
+    font-weight: 500;
+    opacity: 0.72;
+}}
+
+/* Notification toast & status banners */
+.cp-toast-info {{
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: {info_bg};
+    color: {info_fg};
+    border: 1px solid {outline_variant};
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-toast-success {{
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: {success_bg};
+    color: {success_fg};
+    border: 1px solid {outline_variant};
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-toast-warn {{
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: {warning_bg};
+    color: {warning_fg};
+    border: 1px solid {outline_variant};
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-toast-error {{
+    padding: 8px 14px;
+    border-radius: 8px;
+    background-color: {error_bg};
+    color: {error_fg};
+    border: 1px solid {outline_variant};
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18);
+    font-size: 12px;
+    font-weight: 500;
+}}
+
+.cp-context-popover > contents {{
+    background-color: {surface_bright};
+    border-radius: 8px;
+    padding: 4px;
+    border: 1px solid {outline_variant};
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+}}
+
+.cp-context-item {{
+    min-height: 28px;
+    padding: 2px 10px;
+    border-radius: 6px;
+    background: transparent;
+    border: none;
+    color: {on_surface};
+    font-size: 13px;
+}}
+
+.cp-context-item:hover {{
+    background-color: alpha({on_surface}, 0.08);
+}}
+
+.cp-context-item.cp-destructive {{
+    color: {error};
+}}
+
+.cp-context-item.cp-destructive:hover {{
+    background-color: alpha({error}, 0.12);
+}}
+"#
+    )
+}
+
+/// Builds a 6-stop vertical gradient CSS matching Kotlin `BottomGradient.kt` for `background`.
+pub fn bottom_gradient_css(background: ArgbColor) -> String {
+    let c20 = background.with_alpha(0.2).to_css_rgba();
+    let c80 = background.with_alpha(0.8).to_css_rgba();
+    let c90 = background.with_alpha(0.9).to_css_rgba();
+    let c100 = background.with_alpha(1.0).to_css_rgba();
+    format!(
+        "box {{ min-height: 36px; padding: 0 16px; background-image: linear-gradient(to bottom, \
+         {c20} 0%, {c80} 20%, {c90} 40%, {c100} 60%, {c100} 80%, {c100} 100%); \
+         border-bottom-left-radius: 8px; border-bottom-right-radius: 8px; }}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_ui_core::theme_palette;
+
+    use super::*;
+
+    #[test]
+    fn generates_valid_light_and_dark_css_with_card_metrics() {
+        let light_css =
+            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default());
+        assert!(light_css.contains("min-width: 252px;"));
+        assert!(light_css.contains("min-height: 60px;"));
+        assert!(light_css.contains("rgba(195, 255, 147, 1.000)"));
+
+        let dark_css =
+            build_search_window_css(&theme_palette(true), SearchWindowMetrics::from_height(400));
+        assert!(dark_css.contains("min-width: 320px;"));
+    }
+
+    #[test]
+    fn bottom_gradient_css_contains_six_stops() {
+        let css = bottom_gradient_css(ArgbColor::WHITE);
+        assert!(css.contains("0%"));
+        assert!(css.contains("20%"));
+        assert!(css.contains("40%"));
+        assert!(css.contains("60%"));
+        assert!(css.contains("80%"));
+        assert!(css.contains("100%"));
+    }
+}
