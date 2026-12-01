@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crosspaste_ui_core::{ShortcutAction, ShortcutKeyViewModel, ShortcutsSnapshot};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
+use x11rb::protocol::xkb::{self, ConnectionExt as XkbConnectionExt};
 use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
 use x11rb::rust_connection::RustConnection;
 
@@ -180,27 +181,227 @@ const RELEVANT_MOD_MASK: u16 = MOD_SHIFT | MOD_CONTROL | MOD_ALT | MOD_SUPER;
 /// Lock-key permutations grabbed for every shortcut so CapsLock/NumLock never break hotkeys.
 const IGNORED_LOCK_PERMUTATIONS: [u16; 4] = [0, MOD_LOCK, MOD_NUMLOCK, MOD_LOCK | MOD_NUMLOCK];
 
-/// Snapshot of an X server's keyboard mapping (`GetKeyboardMapping`) for resolving logical `VC_*`
-/// shortcut keys to the live server's physical keycodes.
+/// Minimal XKB key type entry describing how modifier bits select a shift level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XkbKeyTypeEntry {
+    pub active: bool,
+    pub mods_mask: u8,
+    pub level: u8,
+}
+
+/// Minimal XKB key type describing the modifier mask and level mapping for a key group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XkbKeyType {
+    pub mods_mask: u8,
+    pub entries: Vec<XkbKeyTypeEntry>,
+}
+
+impl XkbKeyType {
+    /// Computes the 0-based shift level for `mods` per XKB specification.
+    fn level_for_mods(&self, mods: u8) -> usize {
+        let masked = mods & self.mods_mask;
+        for entry in &self.entries {
+            if entry.active && entry.mods_mask == masked {
+                return usize::from(entry.level);
+            }
+        }
+        0
+    }
+}
+
+/// Minimal XKB per-keycode symbol map across groups and levels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XkbKeySymEntry {
+    pub kt_index: [u8; 4],
+    pub group_info: u8,
+    pub width: u8,
+    pub syms: Vec<u32>,
+}
+
+impl XkbKeySymEntry {
+    /// Resolves `active_group` into this key's effective group index per XKB out-of-range rules
+    /// (`Wrap = 0`, `Clamp = 1`, `Redirect = 2`).
+    fn effective_group(&self, active_group: u8) -> Option<usize> {
+        let num_groups = self.group_info & 0x0F;
+        if num_groups == 0 || self.width == 0 {
+            return None;
+        }
+        let eff = if active_group < num_groups {
+            active_group
+        } else {
+            match (self.group_info >> 6) & 0x03 {
+                1 => num_groups - 1, // ClampIntoRange
+                2 => {
+                    // RedirectIntoRange (per XKB spec, out-of-range redirect falls back to 0)
+                    let redirect = (self.group_info >> 4) & 0x03;
+                    if redirect < num_groups { redirect } else { 0 }
+                }
+                _ => active_group % num_groups, // WrapIntoRange (default)
+            }
+        };
+        Some(usize::from(eff))
+    }
+
+    fn keysym_at(&self, types: &[XkbKeyType], active_group: u8, mods: u8) -> Option<u32> {
+        let eff_group = self.effective_group(active_group)?;
+        let kt_idx = usize::from(*self.kt_index.get(eff_group)?);
+        let level = types
+            .get(kt_idx)
+            .map(|kt| kt.level_for_mods(mods))
+            .unwrap_or(0);
+        let idx = eff_group * usize::from(self.width) + level;
+        self.syms.get(idx).copied().filter(|&ks| ks != 0)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct XkbKeymapData {
+    first_key_sym: u8,
+    types: Vec<XkbKeyType>,
+    syms: Vec<XkbKeySymEntry>,
+}
+
+/// Snapshot of an X server's keyboard mapping (preferring full XKB active-group/key-type lookup,
+/// falling back to core `GetKeyboardMapping`) for resolving logical `VC_*` shortcut keys to live
+/// physical keycodes.
 #[derive(Debug, Clone, Default)]
 pub struct X11KeymapResolver {
+    active_group: u8,
+    xkb: Option<XkbKeymapData>,
     min_keycode: u8,
     keysyms_per_keycode: usize,
     keysyms: Vec<u32>,
 }
 
 impl X11KeymapResolver {
-    /// Builds a resolver from raw X11 `GetKeyboardMapping` data (also used by unit tests).
+    /// Builds a core-keymap resolver from raw X11 `GetKeyboardMapping` data (used by unit tests
+    /// and servers without XKB).
     pub fn from_raw(min_keycode: u8, keysyms_per_keycode: usize, keysyms: Vec<u32>) -> Self {
         Self {
+            active_group: 0,
+            xkb: None,
             min_keycode,
             keysyms_per_keycode,
             keysyms,
         }
     }
 
-    /// Queries the live keyboard mapping from an existing X11 connection.
+    /// Builds an XKB resolver from explicit key types, per-keycode sym maps, and active layout
+    /// group (used by unit tests and `from_connection`).
+    pub fn from_xkb(
+        active_group: u8,
+        first_key_sym: u8,
+        types: Vec<XkbKeyType>,
+        syms: Vec<XkbKeySymEntry>,
+    ) -> Self {
+        Self {
+            active_group: active_group & 0x03,
+            xkb: Some(XkbKeymapData {
+                first_key_sym,
+                types,
+                syms,
+            }),
+            min_keycode: 0,
+            keysyms_per_keycode: 0,
+            keysyms: Vec::new(),
+        }
+    }
+
+    pub fn active_group(&self) -> u8 {
+        self.active_group
+    }
+
+    /// Updates the active XKB layout group (0..=3) in place; returns `true` if it changed.
+    pub fn set_active_group(&mut self, group: u8) -> bool {
+        let clamped = group & 0x03;
+        if self.active_group == clamped {
+            false
+        } else {
+            self.active_group = clamped;
+            true
+        }
+    }
+
+    /// Queries the live keyboard mapping and active XKB group from an existing X11 connection.
     pub fn from_connection(conn: &RustConnection) -> Option<Self> {
+        if let Some(xkb_resolver) = Self::from_xkb_connection(conn) {
+            return Some(xkb_resolver);
+        }
+        Self::from_core_connection(conn)
+    }
+
+    fn from_xkb_connection(conn: &RustConnection) -> Option<Self> {
+        let ext = conn.xkb_use_extension(1, 0).ok()?.reply().ok()?;
+        if !ext.supported {
+            return None;
+        }
+        let core_kbd: xkb::DeviceSpec = u16::from(xkb::ID::USE_CORE_KBD);
+        let state = conn.xkb_get_state(core_kbd).ok()?.reply().ok()?;
+        let active_group = u8::from(state.group) & 0x03;
+
+        let map_reply = conn
+            .xkb_get_map(
+                core_kbd,
+                xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+
+        let raw_types = map_reply.map.types_rtrn?;
+        let raw_syms = map_reply.map.syms_rtrn?;
+
+        let types: Vec<XkbKeyType> = raw_types
+            .into_iter()
+            .map(|t| XkbKeyType {
+                mods_mask: u16::from(t.mods_mask) as u8,
+                entries: t
+                    .map
+                    .into_iter()
+                    .map(|e| XkbKeyTypeEntry {
+                        active: e.active,
+                        mods_mask: u16::from(e.mods_mask) as u8,
+                        level: e.level,
+                    })
+                    .collect(),
+            })
+            .collect();
+
+        let syms: Vec<XkbKeySymEntry> = raw_syms
+            .into_iter()
+            .map(|s| XkbKeySymEntry {
+                kt_index: s.kt_index,
+                group_info: s.group_info,
+                width: s.width,
+                syms: s.syms,
+            })
+            .collect();
+
+        Some(Self::from_xkb(
+            active_group,
+            map_reply.first_key_sym,
+            types,
+            syms,
+        ))
+    }
+
+    fn from_core_connection(conn: &RustConnection) -> Option<Self> {
         let min_kc = conn.setup().min_keycode;
         let max_kc = conn.setup().max_keycode;
         if max_kc < min_kc {
@@ -216,23 +417,16 @@ impl X11KeymapResolver {
         if per_kc == 0 {
             return None;
         }
-        Some(Self {
-            min_keycode: min_kc,
-            keysyms_per_keycode: per_kc,
-            keysyms: reply.keysyms,
-        })
+        Some(Self::from_raw(min_kc, per_kc, reply.keysyms))
     }
 
-    /// Connects briefly to the current X11 server to snapshot its keyboard mapping.
+    /// Connects briefly to the current X11 server to snapshot its live XKB/core keyboard mapping.
     pub fn connect_current() -> Option<Self> {
         let (conn, _) = RustConnection::connect(None).ok()?;
         Self::from_connection(&conn)
     }
 
-    /// Resolves an X11 keycode for `keysym` matching only the specified X11 keymap column(s).
-    ///
-    /// Restricting columns prevents a shifted/AltGr symbol (e.g. `4` on French AZERTY keycode 13
-    /// column 1, where column 0 is `'`) from being silently collapsed into an unshifted grab.
+    /// Resolves an X11 keycode for `keysym` matching only the specified core keymap column(s).
     pub fn keycode_for_keysym_in_columns(&self, keysym: u32, columns: &[usize]) -> Option<u8> {
         if self.keysyms_per_keycode == 0 || keysym == 0 {
             return None;
@@ -251,9 +445,35 @@ impl X11KeymapResolver {
         None
     }
 
+    fn xkb_keycode_for_keysym(&self, keysym: u32, mods: u8) -> Option<u8> {
+        let xkb = self.xkb.as_ref()?;
+        if keysym == 0 {
+            return None;
+        }
+        for (idx, entry) in xkb.syms.iter().enumerate() {
+            if entry.keysym_at(&xkb.types, self.active_group, mods) == Some(keysym) {
+                return u8::try_from(usize::from(xkb.first_key_sym) + idx).ok();
+            }
+        }
+        None
+    }
+
     /// Collects all X11 keycodes bound to any keysym in `targets` (used for left+right modifier pairs).
     pub fn keycodes_for_keysyms(&self, targets: &[u32]) -> Vec<u8> {
         let mut out = Vec::new();
+        if let Some(xkb) = self.xkb.as_ref() {
+            for (idx, entry) in xkb.syms.iter().enumerate() {
+                if targets
+                    .iter()
+                    .any(|&ks| ks != 0 && entry.syms.contains(&ks))
+                    && let Ok(kc) = u8::try_from(usize::from(xkb.first_key_sym) + idx)
+                    && !out.contains(&kc)
+                {
+                    out.push(kc);
+                }
+            }
+            return out;
+        }
         if self.keysyms_per_keycode == 0 {
             return out;
         }
@@ -271,36 +491,70 @@ impl X11KeymapResolver {
         out
     }
 
-    /// Resolves a CrossPaste logical `VC_*` code to a live X11 keycode respecting whether the
-    /// shortcut combination includes `Shift` (`has_shift`):
-    /// - ASCII letters (`a`–`z`) always resolve on the base column (`col 0`, matching lowercase or
-    ///   uppercase keysym) regardless of `has_shift`, because `Ctrl+V` and `Ctrl+Shift+V` target
-    ///   the same physical key.
-    /// - Non-letter symbols (digits, punctuation) require `col 0` when `has_shift` is `false` so
-    ///   symbols that need Shift or AltGr on layouts such as French AZERTY are never collapsed
-    ///   onto an unshifted keycode. When `has_shift` is `true`, prefers `col 1` (shifted level)
-    ///   and falls back to `col 0` (e.g. `Ctrl+Shift+4` on US QWERTY), never matching AltGr
-    ///   levels (`col >= 2`).
-    /// - Special/control/function/modifier keys resolve on `col 0`.
-    /// - Falls back to standard Linux evdev keycodes only when no live X11 keymap was loaded.
+    /// Resolves a CrossPaste logical `VC_*` code to a live X11 keycode using the active XKB
+    /// layout group and respecting whether the shortcut combination includes `Shift` (`has_shift`):
+    /// - ASCII letters (`a`–`z`) resolve on the active layout group's base level (and shifted
+    ///   level when `has_shift` is `true`, matching lowercase or uppercase keysym).
+    /// - Non-letter symbols (digits, punctuation) require the unshifted level when `has_shift` is
+    ///   `false` so symbols that need Shift or AltGr (such as `4` on French AZERTY) are never
+    ///   collapsed onto an unshifted keycode. When `has_shift` is `true`, prefers the shifted
+    ///   level and falls back to the unshifted level on the active group (e.g. `Ctrl+Shift+4` on
+    ///   US QWERTY), never matching AltGr levels.
+    /// - Special/control/function/modifier keys resolve on the active group's unshifted level.
+    /// - Falls back to standard Linux evdev keycodes only when neither XKB nor core keymap data
+    ///   was loaded.
     pub fn resolve_vc_keycode(&self, vc_code: i32, has_shift: bool) -> Option<u8> {
         let ks = vc_to_x11_keysym(vc_code)?;
+        let shift_mod = MOD_SHIFT as u8;
+
+        if self.xkb.is_some() {
+            if (b'a' as u32..=b'z' as u32).contains(&ks) {
+                let upper = ks - 32;
+                return if has_shift {
+                    self.xkb_keycode_for_keysym(upper, shift_mod)
+                        .or_else(|| self.xkb_keycode_for_keysym(ks, shift_mod))
+                        .or_else(|| self.xkb_keycode_for_keysym(ks, 0))
+                        .or_else(|| self.xkb_keycode_for_keysym(upper, 0))
+                } else {
+                    self.xkb_keycode_for_keysym(ks, 0)
+                        .or_else(|| self.xkb_keycode_for_keysym(upper, 0))
+                };
+            }
+            if is_layout_shiftable_symbol_keysym(ks) {
+                return if has_shift {
+                    self.xkb_keycode_for_keysym(ks, shift_mod)
+                        .or_else(|| self.xkb_keycode_for_keysym(ks, 0))
+                } else {
+                    self.xkb_keycode_for_keysym(ks, 0)
+                };
+            }
+            return self.xkb_keycode_for_keysym(ks, 0);
+        }
+
         if self.keysyms_per_keycode == 0 {
             return evdev_fallback_keycode(vc_code);
         }
+
+        let base_col = usize::from(self.active_group) * 2;
+        let shift_col = base_col + 1;
         if (b'a' as u32..=b'z' as u32).contains(&ks) {
-            return self
-                .keycode_for_keysym_in_columns(ks, &[0])
-                .or_else(|| self.keycode_for_keysym_in_columns(ks - 32, &[0]));
+            let upper = ks - 32;
+            return if has_shift {
+                self.keycode_for_keysym_in_columns(upper, &[shift_col, base_col])
+                    .or_else(|| self.keycode_for_keysym_in_columns(ks, &[base_col, shift_col]))
+            } else {
+                self.keycode_for_keysym_in_columns(ks, &[base_col])
+                    .or_else(|| self.keycode_for_keysym_in_columns(upper, &[base_col]))
+            };
         }
         if is_layout_shiftable_symbol_keysym(ks) {
             return if has_shift {
-                self.keycode_for_keysym_in_columns(ks, &[1, 0])
+                self.keycode_for_keysym_in_columns(ks, &[shift_col, base_col])
             } else {
-                self.keycode_for_keysym_in_columns(ks, &[0])
+                self.keycode_for_keysym_in_columns(ks, &[base_col])
             };
         }
-        self.keycode_for_keysym_in_columns(ks, &[0])
+        self.keycode_for_keysym_in_columns(ks, &[base_col])
     }
 
     /// Resolves all physical keycodes (left + right) for a modifier `VC_*` code.
@@ -312,7 +566,7 @@ impl X11KeymapResolver {
             VC_META => &[XK_SUPER_L, XK_SUPER_R],
             _ => return Vec::new(),
         };
-        if self.keysyms_per_keycode > 0 {
+        if self.xkb.is_some() || self.keysyms_per_keycode > 0 {
             let resolved = self.keycodes_for_keysyms(pair);
             if !resolved.is_empty() {
                 return resolved;
@@ -594,7 +848,12 @@ pub struct CompiledX11Hotkeys {
 }
 
 /// Extracts the configured system `paste` shortcut's X11 XTEST keycodes and display label using
-/// `resolver` (defaults to `Ctrl+V` when missing or empty).
+/// `resolver`.
+///
+/// - If the user has an explicit `paste` binding whose keys cannot all be resolved under the
+///   active keyboard layout, preserves the configured display label and returns empty keycodes so
+///   the caller falls back cleanly to manual paste instead of silently injecting `Ctrl+V`.
+/// - Defaults to `Ctrl+V` only when no `paste` binding is present in `snapshot`.
 pub fn extract_paste_shortcut_with_resolver(
     snapshot: &ShortcutsSnapshot,
     resolver: &X11KeymapResolver,
@@ -605,6 +864,12 @@ pub fn extract_paste_shortcut_with_resolver(
         .find(|b| b.action == ShortcutAction::Paste)
         && !binding.keys.is_empty()
     {
+        let label = binding
+            .keys
+            .iter()
+            .map(|k| k.label.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
         let has_shift = binding
             .keys
             .iter()
@@ -614,23 +879,27 @@ pub fn extract_paste_shortcut_with_resolver(
             .iter()
             .filter_map(|k| resolver.resolve_vc_keycode(k.code, has_shift))
             .collect();
-        let label = binding
-            .keys
-            .iter()
-            .map(|k| k.label.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
         if keycodes.len() == binding.keys.len() && !label.is_empty() {
             return (keycodes, label);
         }
+        // Configured paste chord is unmappable on the active layout: keep its label and return
+        // empty keycodes so PasteActionController degrades to manual paste without sending Ctrl+V.
+        let preserved = if label.is_empty() {
+            "Ctrl+V".to_owned()
+        } else {
+            label
+        };
+        return (Vec::new(), preserved);
     }
-    let ctrl = resolver
-        .resolve_vc_keycode(VC_CONTROL, false)
-        .unwrap_or(X11_KEYCODE_CTRL_L);
-    let v = resolver
-        .resolve_vc_keycode(VC_V, false)
-        .unwrap_or(X11_KEYCODE_V);
-    (vec![ctrl, v], "Ctrl+V".to_owned())
+
+    let keycodes = match (
+        resolver.resolve_vc_keycode(VC_CONTROL, false),
+        resolver.resolve_vc_keycode(VC_V, false),
+    ) {
+        (Some(ctrl), Some(v)) => vec![ctrl, v],
+        _ => Vec::new(),
+    };
+    (keycodes, "Ctrl+V".to_owned())
 }
 
 /// Extracts the configured system `paste` shortcut resolved against the live X11 keyboard mapping
@@ -960,6 +1229,7 @@ fn run_x11_hotkey_loop(
     let fd = conn.stream().as_raw_fd();
 
     let mut resolver = X11KeymapResolver::from_connection(&conn).unwrap_or_default();
+    enable_xkb_layout_notifications(&conn);
     let mut applied_version: u64 = 0;
     let mut applied_specs: Vec<X11HotkeySpec> = Vec::new();
     let mut last_failed: HashSet<ShortcutAction> = HashSet::new();
@@ -1006,7 +1276,14 @@ fn run_x11_hotkey_loop(
 
         while let Some(ev) = pending_events.pop_front() {
             match ev {
-                Event::MappingNotify(_) => {
+                Event::XkbStateNotify(st) => {
+                    if resolver.set_active_group(u8::from(st.group)) {
+                        applied_version = 0;
+                    }
+                }
+                Event::XkbNewKeyboardNotify(_)
+                | Event::XkbMapNotify(_)
+                | Event::MappingNotify(_) => {
                     if let Some(updated) = X11KeymapResolver::from_connection(&conn) {
                         resolver = updated;
                         // Force re-compile & re-grab on next iteration.
@@ -1064,6 +1341,32 @@ fn run_x11_hotkey_loop(
     }
 
     ungrab_specs(&conn, root, &applied_specs);
+    let _ = conn.flush();
+}
+
+fn enable_xkb_layout_notifications(conn: &RustConnection) {
+    let Ok(cookie) = conn.xkb_use_extension(1, 0) else {
+        return;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return;
+    };
+    if !reply.supported {
+        return;
+    }
+    let core_kbd: xkb::DeviceSpec = u16::from(xkb::ID::USE_CORE_KBD);
+    let details = xkb::SelectEventsAux::new().state_notify(xkb::SelectEventsAuxStateNotify {
+        affect_state: xkb::StatePart::GROUP_STATE,
+        state_details: xkb::StatePart::GROUP_STATE,
+    });
+    let _ = conn.xkb_select_events(
+        core_kbd,
+        xkb::EventType::default(),
+        xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+        xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+        xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS,
+        &details,
+    );
     let _ = conn.flush();
 }
 
@@ -1333,6 +1636,127 @@ mod tests {
     }
 
     #[test]
+    fn dual_layout_ru_us_resolves_active_xkb_group_and_preserves_unmappable_paste_label() {
+        // Two-level XKB key type: unshifted -> level 0, Shift -> level 1.
+        let two_level = XkbKeyType {
+            mods_mask: MOD_SHIFT as u8,
+            entries: vec![XkbKeyTypeEntry {
+                active: true,
+                mods_mask: MOD_SHIFT as u8,
+                level: 1,
+            }],
+        };
+        let one_level = XkbKeyType {
+            mods_mask: 0,
+            entries: vec![],
+        };
+        let types = vec![one_level, two_level];
+
+        // Build XKB syms starting at keycode 37 up to 55:
+        // - 37: Control_L (1 group)
+        // - 45: Group 0 = Cyrillic_el (0x06cc / 0x06ec), Group 1 = k / K (ru,us layout)
+        // - 50: Shift_L (1 group)
+        // - 55: Group 0 = Cyrillic_em (0x06cd / 0x06ed), Group 1 = v / V
+        let first_kc: u8 = 37;
+        let last_kc: u8 = 55;
+        let mut syms: Vec<XkbKeySymEntry> = (first_kc..=last_kc)
+            .map(|_| XkbKeySymEntry {
+                kt_index: [0; 4],
+                group_info: 0,
+                width: 0,
+                syms: vec![],
+            })
+            .collect();
+        let mut set_entry = |kc: u8, entry: XkbKeySymEntry| {
+            syms[usize::from(kc - first_kc)] = entry;
+        };
+        set_entry(
+            37,
+            XkbKeySymEntry {
+                kt_index: [0, 0, 0, 0],
+                group_info: 1,
+                width: 1,
+                syms: vec![XK_CONTROL_L],
+            },
+        );
+        set_entry(
+            45,
+            XkbKeySymEntry {
+                kt_index: [1, 1, 0, 0],
+                group_info: 2,
+                width: 2,
+                syms: vec![0x06CC, 0x06EC, b'k' as u32, b'K' as u32],
+            },
+        );
+        set_entry(
+            50,
+            XkbKeySymEntry {
+                kt_index: [0, 0, 0, 0],
+                group_info: 1,
+                width: 1,
+                syms: vec![XK_SHIFT_L],
+            },
+        );
+        set_entry(
+            55,
+            XkbKeySymEntry {
+                kt_index: [1, 1, 0, 0],
+                group_info: 2,
+                width: 2,
+                syms: vec![0x06CD, 0x06ED, b'v' as u32, b'V' as u32],
+            },
+        );
+
+        let mut resolver = X11KeymapResolver::from_xkb(1, first_kc, types, syms);
+
+        let snapshot = ShortcutsSnapshot {
+            revision: 5,
+            bindings: vec![
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowMain,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_K, 45, "K", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::Paste,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_SHIFT, 50, "Shift", true),
+                        mk_key(VC_V, 55, "V", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+            ],
+        };
+
+        // Active group 1 (English): Ctrl+K and Ctrl+Shift+V both resolve cleanly.
+        let compiled_en = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
+        assert!(compiled_en.failed.is_empty());
+        assert_eq!(compiled_en.specs.len(), 1);
+        assert_eq!(compiled_en.specs[0].action, ShortcutAction::ShowMain);
+        assert_eq!(compiled_en.specs[0].keycode, 45);
+        assert_eq!(
+            extract_paste_shortcut_with_resolver(&snapshot, &resolver),
+            (vec![37, 50, 55], "Ctrl+Shift+V".to_owned())
+        );
+
+        // Switch active group to 0 (Russian): Ctrl+K is unmappable on Cyrillic group and
+        // Ctrl+Shift+V must NOT silently degrade to sending Ctrl+V; it preserves the label with
+        // empty keycodes so PasteActionController falls back cleanly to manual paste.
+        assert!(resolver.set_active_group(0));
+        let compiled_ru = compile_x11_hotkeys_with_resolver(&snapshot, &resolver);
+        assert!(compiled_ru.specs.is_empty());
+        assert!(compiled_ru.failed.contains(&ShortcutAction::ShowMain));
+        assert_eq!(
+            extract_paste_shortcut_with_resolver(&snapshot, &resolver),
+            (Vec::new(), "Ctrl+Shift+V".to_owned())
+        );
+    }
+
+    #[test]
     fn allows_standalone_function_keys_while_skipping_bare_escape_and_conflicts() {
         let resolver = fake_evdev_resolver();
         let snapshot = ShortcutsSnapshot {
@@ -1400,5 +1824,210 @@ mod tests {
         sup.suppress_for(Duration::from_millis(200));
         assert!(sup.is_suppressed());
         assert!(!sup.is_suppressed_at(Instant::now() + Duration::from_millis(500)));
+    }
+
+    #[test]
+    #[ignore = "requires live X11 display with XKB/XTEST (run under Xvfb -noreset)"]
+    fn xvfb_live_xkb_dual_layout_and_azerty() {
+        use std::process::Command;
+        use std::sync::mpsc;
+        use x11rb::protocol::xproto;
+        use x11rb::protocol::xtest::ConnectionExt as XTestExt;
+
+        let set_layout = |layout: &str| {
+            let status = Command::new("setxkbmap")
+                .args(["-layout", layout])
+                .status()
+                .expect("run setxkbmap");
+            assert!(status.success(), "setxkbmap -layout {layout} failed");
+        };
+
+        let snapshot = ShortcutsSnapshot {
+            revision: 1,
+            bindings: vec![
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowMain,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_K, 45, "K", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::Paste,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_SHIFT, 50, "Shift", true),
+                        mk_key(VC_V, 55, "V", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+            ],
+        };
+
+        // 1) Dual layout ru,us
+        set_layout("ru,us");
+        let (conn, _) = RustConnection::connect(None).expect("connect X11");
+        let _ = conn.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let core_kbd: xkb::DeviceSpec = u16::from(xkb::ID::USE_CORE_KBD);
+
+        // Lock group 0 (Russian)
+        conn.xkb_latch_lock_state(
+            core_kbd,
+            xproto::ModMask::default(),
+            xproto::ModMask::default(),
+            true,
+            xkb::Group::M1,
+            xproto::ModMask::default(),
+            false,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let (tx_trig, rx_trig) = mpsc::channel();
+        let (tx_conf, rx_conf) = mpsc::channel();
+        let svc = X11HotkeyService::start(
+            &snapshot,
+            move |t| {
+                let _ = tx_trig.send(t);
+            },
+            move |c| {
+                let _ = tx_conf.send(c);
+            },
+        );
+
+        // On Russian (group 0), ShowMain should fail to map and Paste should preserve label with empty keycodes
+        let conf_ru = rx_conf
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected conflict report on Russian group 0");
+        assert!(
+            conf_ru.contains(&ShortcutAction::ShowMain),
+            "expected ShowMain failed on ru group 0, got {conf_ru:?}"
+        );
+        let paste_ru = extract_paste_shortcut(&snapshot);
+        assert_eq!(paste_ru, (Vec::new(), "Ctrl+Shift+V".to_owned()));
+
+        // Switch active group to 1 (US English)
+        conn.xkb_latch_lock_state(
+            core_kbd,
+            xproto::ModMask::default(),
+            xproto::ModMask::default(),
+            true,
+            xkb::Group::M2,
+            xproto::ModMask::default(),
+            false,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+        // Service should receive XkbStateNotify, re-grab Ctrl+K, and clear conflicts
+        let conf_en = rx_conf
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected conflict clear after switching to US group 1");
+        assert!(
+            conf_en.is_empty(),
+            "expected empty conflicts on US group 1, got {conf_en:?}"
+        );
+
+        let paste_en = extract_paste_shortcut(&snapshot);
+        assert_eq!(paste_en.1, "Ctrl+Shift+V");
+        assert_eq!(
+            paste_en.0.len(),
+            3,
+            "expected 3 keycodes for Ctrl+Shift+V on US group 1, got {:?}",
+            paste_en.0
+        );
+
+        // Synthesize Ctrl+K via XTEST and confirm ShowMain fires!
+        let resolver_en = X11KeymapResolver::from_connection(&conn).unwrap();
+        assert_eq!(resolver_en.active_group(), 1);
+        let ctrl_kc = resolver_en.resolve_vc_keycode(VC_CONTROL, false).unwrap();
+        let k_kc = resolver_en.resolve_vc_keycode(VC_K, false).unwrap();
+        conn.xtest_fake_input(xproto::KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_PRESS_EVENT, k_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_RELEASE_EVENT, k_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.flush().unwrap();
+
+        let trig = rx_trig
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected ShowMain hotkey trigger on US group 1");
+        assert_eq!(trig.action, ShortcutAction::ShowMain);
+
+        // 2) French AZERTY: Ctrl+4 unmappable, Ctrl+' triggers ShowSearch
+        set_layout("fr");
+        conn.xkb_latch_lock_state(
+            core_kbd,
+            xproto::ModMask::default(),
+            xproto::ModMask::default(),
+            true,
+            xkb::Group::M1,
+            xproto::ModMask::default(),
+            false,
+            0,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+
+        let fr_snapshot = ShortcutsSnapshot {
+            revision: 2,
+            bindings: vec![
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowMain,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_4, 13, "4", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+                ShortcutBindingViewModel {
+                    action: ShortcutAction::ShowSearch,
+                    keys: vec![
+                        mk_key(VC_CONTROL, 37, "Ctrl", true),
+                        mk_key(VC_QUOTE, 48, "'", false),
+                    ],
+                    has_reserved_paste_conflict: false,
+                },
+            ],
+        };
+        svc.update_shortcuts(&fr_snapshot);
+        std::thread::sleep(Duration::from_millis(250));
+        let mut latest_conf = HashSet::new();
+        while let Ok(c) = rx_conf.try_recv() {
+            latest_conf = c;
+        }
+        assert!(
+            latest_conf.contains(&ShortcutAction::ShowMain)
+                && !latest_conf.contains(&ShortcutAction::ShowSearch),
+            "expected AZERTY Ctrl+4 failed and Ctrl+' active, got {latest_conf:?}"
+        );
+
+        let resolver_fr = X11KeymapResolver::from_connection(&conn).unwrap();
+        let quote_kc = resolver_fr.resolve_vc_keycode(VC_QUOTE, false).unwrap();
+        conn.xtest_fake_input(xproto::KEY_PRESS_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_PRESS_EVENT, quote_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_RELEASE_EVENT, quote_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.xtest_fake_input(xproto::KEY_RELEASE_EVENT, ctrl_kc, 0, x11rb::NONE, 0, 0, 0)
+            .unwrap();
+        conn.flush().unwrap();
+
+        let trig_fr = rx_trig
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected ShowSearch on AZERTY Ctrl+'");
+        assert_eq!(trig_fr.action, ShortcutAction::ShowSearch);
+
+        svc.shutdown();
     }
 }
