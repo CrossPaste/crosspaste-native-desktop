@@ -17,6 +17,7 @@ using Windows.System;
 namespace CrossPaste.Windows;
 
 internal sealed record SettingsPageContext(
+    IUiDispatcher UiDispatcher,
     LocaleStore LocaleStore,
     SettingsStore SettingsStore,
     DevicesStore DevicesStore,
@@ -1268,100 +1269,216 @@ internal static class SettingsPagesBuilder
         var s = ctx.SettingsStore.Snapshot;
         var root = CreatePageStack();
         var fontFamily = ResolveFont(ctx);
+        var portText = SyncSettingsSpec.FormatPort(s.Port, ctx.LocaleStore.T("unknown"));
+
+        // Section 1: Local devices (`NetworkSettingsContentView.kt`)
+        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("local_devices"), topPadding: 0));
+
+        var localDeviceRows = new List<UIElement>
+        {
+            CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("allow_discovery_by_new_devices"),
+                subtitle: null,
+                icon: CrossPasteIcon.Visibility,
+                iconColor: ctx.Palette.IconColors.Blue,
+                isSmall: true,
+                isOn: s.EnableDiscovery,
+                onChange: enabled => ctx.SettingsStore.SetDiscoveryEnabled(enabled)),
+            CreateRowDivider(ctx, leadingInset: 48),
+        };
+
+        if (ctx.SettingsStore.IsLoadingNetworkInterfaces)
+        {
+            var loadingRow = new Grid
+            {
+                MinHeight = SmallSettingRowMinHeight,
+                Padding = new Thickness(16, 8, 16, 8),
+            };
+            loadingRow.Children.Add(new ProgressRing
+            {
+                IsActive = true,
+                Width = 16,
+                Height = 16,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
+            });
+            localDeviceRows.Add(loadingRow);
+        }
+        else if (ctx.SettingsStore.NetworkInterfaces.Count == 0)
+        {
+            var emptyInterfacesRow = new Grid
+            {
+                MinHeight = SmallSettingRowMinHeight,
+                Padding = new Thickness(16, 8, 16, 8),
+            };
+            emptyInterfacesRow.Children.Add(new TextBlock
+            {
+                Text = ctx.LocaleStore.T("no_network_interface_available"),
+                FontFamily = fontFamily,
+                FontSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            localDeviceRows.Add(emptyInterfacesRow);
+        }
+        else
+        {
+            var virtualLabel = ctx.LocaleStore.T("virtual");
+            foreach (var info in ctx.SettingsStore.NetworkInterfaces)
+            {
+                var isChecked = s.UseNetworkInterfaces.Contains(info.Name, StringComparer.Ordinal);
+                localDeviceRows.Add(BuildNetworkInterfaceCheckboxRow(ctx, info, virtualLabel, isChecked));
+            }
+        }
+
+        localDeviceRows.Add(CreateRowDivider(ctx, leadingInset: 48));
 
         var portValue = new TextBlock
         {
-            Text = s.Port.ToString(),
+            Text = portText,
             FontFamily = fontFamily,
-            FontSize = 13,
-            FontWeight = FontWeights.Medium,
+            FontSize = 14,
             Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
             VerticalAlignment = VerticalAlignment.Center,
         };
+        localDeviceRows.Add(CreateCustomRow(
+            ctx,
+            title: ctx.LocaleStore.T("port"),
+            subtitle: null,
+            icon: CrossPasteIcon.Power,
+            iconColor: ctx.Palette.IconColors.Purple,
+            isSmall: true,
+            trailing: portValue));
 
-        root.Children.Add(CreateSectionCard(ctx,
-        [
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("allow_discovery_by_new_devices"), null, null, null, isSmall: true, s.EnableDiscovery,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableDiscovery: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("encrypted_sync"), null, null, null, isSmall: true, s.EnableEncryptSync,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableEncryptSync: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("enable_clipboard_relay"), null, null, null, isSmall: true, s.EnableClipboardRelay,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableClipboardRelay: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("auto_pull_missed_pastes"), null, null, null, isSmall: true, s.EnableAutoPastePull,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPastePull: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("auto_pull_write_clipboard"), null, null, null, isSmall: true, s.EnableAutoPullWriteClipboard,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPullWriteClipboard: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("allow_remote_show_pairing_code"), null, null, null, isSmall: true, s.EnableRemoteShowPairingCode,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableRemoteShowPairingCode: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateCustomRow(ctx, ctx.LocaleStore.T("port"), null, null, null, isSmall: true, portValue),
-        ]));
+        root.Children.Add(CreateSectionCard(ctx, localDeviceRows));
 
-        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("sync_content_types"), topPadding: 16));
+        // Section 2: Sync options (`NetworkSettingsContentView.kt` + `DesktopNetworkSettingsContentView.kt`)
+        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("sync_settings"), topPadding: 16));
 
-        var syncTypeRows = new List<UIElement>
+        var syncOptionRows = new List<UIElement>
         {
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("text"), null, null, null, isSmall: true, s.EnableSyncText,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncText: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("link"), null, null, null, isSmall: true, s.EnableSyncUrl,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncUrl: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("html"), null, null, null, isSmall: true, s.EnableSyncHtml,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncHtml: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("rtf"), null, null, null, isSmall: true, s.EnableSyncRtf,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncRtf: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("image"), null, null, null, isSmall: true, s.EnableSyncImage,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncImage: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("file"), null, null, null, isSmall: true, s.EnableSyncFile,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncFile: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("color"), null, null, null, isSmall: true, s.EnableSyncColor,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnableSyncColor: v))),
-            CreateRowDivider(ctx, leadingInset: 16),
-            CreateSwitchRow(ctx, ctx.LocaleStore.T("sync_file_size_limit"), null, null, null, isSmall: true, s.EnabledSyncFileSizeLimit,
-                v => ctx.SettingsStore.Update(new SettingsPatch(EnabledSyncFileSizeLimit: v))),
+            CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("encrypted_sync"),
+                subtitle: null,
+                icon: CrossPasteIcon.Shield,
+                iconColor: ctx.Palette.IconColors.Green,
+                isSmall: true,
+                isOn: s.EnableEncryptSync,
+                onChange: v => ctx.SettingsStore.Update(new SettingsPatch(EnableEncryptSync: v))),
+            CreateRowDivider(ctx, leadingInset: 48),
+            CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("sync_file_size_limit"),
+                subtitle: null,
+                icon: CrossPasteIcon.SyncAlt,
+                iconColor: ctx.Palette.IconColors.Indigo,
+                isSmall: true,
+                isOn: s.EnabledSyncFileSizeLimit,
+                onChange: v => ctx.SettingsStore.Update(new SettingsPatch(EnabledSyncFileSizeLimit: v))),
         };
 
         if (s.EnabledSyncFileSizeLimit)
         {
-            syncTypeRows.Add(CreateRowDivider(ctx, leadingInset: 16));
-            syncTypeRows.Add(CreateNumberStepperRow(
+            syncOptionRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+            syncOptionRows.Add(CreateCounterRow(
                 ctx,
                 title: ctx.LocaleStore.T("max_sync_file_size"),
-                value: (int)Math.Clamp(s.MaxSyncFileSizeMib, 1, 4096),
-                min: 1,
-                max: 4096,
-                step: 16,
-                unitSuffix: " MB",
+                icon: CrossPasteIcon.Docs,
+                iconColor: ctx.Palette.IconColors.Red,
+                value: s.MaxSyncFileSizeMib,
+                min: SyncSettingsSpec.MinSyncFileSizeMib,
+                max: null,
+                step: 1,
+                unit: "MB",
                 onChange: next => ctx.SettingsStore.Update(new SettingsPatch(MaxSyncFileSizeMib: next))));
+        }
+
+        syncOptionRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+        syncOptionRows.Add(CreateSwitchRow(
+            ctx,
+            title: ctx.LocaleStore.T("auto_pull_missed_pastes"),
+            subtitle: null,
+            icon: CrossPasteIcon.Sync,
+            iconColor: ctx.Palette.IconColors.Blue,
+            isSmall: true,
+            isOn: s.EnableAutoPastePull,
+            onChange: v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPastePull: v))));
+
+        if (s.EnableAutoPastePull)
+        {
+            syncOptionRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+            syncOptionRows.Add(CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T("auto_pull_write_clipboard"),
+                subtitle: null,
+                icon: CrossPasteIcon.ContentPaste,
+                iconColor: ctx.Palette.IconColors.Purple,
+                isSmall: true,
+                isOn: s.EnableAutoPullWriteClipboard,
+                onChange: v => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoPullWriteClipboard: v))));
+        }
+
+        syncOptionRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+        syncOptionRows.Add(CreateSwitchRow(
+            ctx,
+            title: ctx.LocaleStore.T("enable_clipboard_relay"),
+            subtitle: null,
+            icon: CrossPasteIcon.Share,
+            iconColor: ctx.Palette.IconColors.Yellow,
+            isSmall: true,
+            isOn: s.EnableClipboardRelay,
+            onChange: v => ctx.SettingsStore.Update(new SettingsPatch(EnableClipboardRelay: v))));
+
+        root.Children.Add(CreateSectionCard(ctx, syncOptionRows));
+
+        // Section 3: Sync content types (`NetworkSettingsContentView.kt` + `PasteTypeExt.kt`)
+        root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("sync_content_types"), topPadding: 16));
+
+        var syncTypeRows = new List<UIElement>();
+        for (var i = 0; i < SyncSettingsSpec.ContentTypeItems.Count; i++)
+        {
+            if (i > 0)
+            {
+                syncTypeRows.Add(CreateRowDivider(ctx, leadingInset: 48));
+            }
+
+            var item = SyncSettingsSpec.ContentTypeItems[i];
+            syncTypeRows.Add(CreateSwitchRow(
+                ctx,
+                title: ctx.LocaleStore.T(item.LocalizationKey),
+                subtitle: null,
+                icon: SyncContentTypeIcon(item.Kind),
+                iconColor: SyncContentTypeIconColor(item.Kind, ctx.Palette.PasteTypeIcons),
+                isSmall: true,
+                isOn: SyncSettingsSpec.IsEnabled(item.Kind, s),
+                onChange: enabled => ctx.SettingsStore.Update(SyncSettingsSpec.CreatePatch(item.Kind, enabled))));
         }
 
         root.Children.Add(CreateSectionCard(ctx, syncTypeRows));
 
-        // Blocked devices section
+        // Section 4: Blocked devices (`blacklist`)
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("blacklist"), topPadding: 16));
         var blocked = ctx.DevicesStore.IsAttached
             ? ctx.DevicesStore.Snapshot.BlockedDevices
             : ctx.SettingsStore.LoadBlockedDevices();
         if (blocked.Length == 0)
         {
-            var emptyRow = new TextBlock
+            var emptyRow = new Grid
+            {
+                MinHeight = SmallSettingRowMinHeight,
+                Padding = new Thickness(16, 8, 16, 8),
+            };
+            emptyRow.Children.Add(new TextBlock
             {
                 Text = ctx.LocaleStore.T("no_blocked_devices"),
                 FontFamily = fontFamily,
-                FontSize = 13,
-                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-                Margin = new Thickness(16, 12, 16, 12),
-            };
+                FontSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
+                VerticalAlignment = VerticalAlignment.Center,
+            });
             root.Children.Add(CreateSectionCard(ctx, [emptyRow]));
         }
         else
@@ -1371,7 +1488,7 @@ internal static class SettingsPagesBuilder
             {
                 if (i > 0)
                 {
-                    rows.Add(CreateRowDivider(ctx, leadingInset: 16));
+                    rows.Add(CreateRowDivider(ctx, leadingInset: 48));
                 }
 
                 var device = blocked[i];
@@ -1403,6 +1520,324 @@ internal static class SettingsPagesBuilder
         }
 
         return WrapInScrollViewer(root);
+    }
+
+    private static CrossPasteIcon SyncContentTypeIcon(SyncContentTypeKind kind) => kind switch
+    {
+        SyncContentTypeKind.Text => CrossPasteIcon.Title,
+        SyncContentTypeKind.Url => CrossPasteIcon.Link,
+        SyncContentTypeKind.Html => CrossPasteIcon.Code,
+        SyncContentTypeKind.Rtf => CrossPasteIcon.Article,
+        SyncContentTypeKind.Image => CrossPasteIcon.Image,
+        SyncContentTypeKind.File => CrossPasteIcon.Docs,
+        SyncContentTypeKind.Color => CrossPasteIcon.Palette,
+        _ => CrossPasteIcon.Title,
+    };
+
+    private static IconColorPair SyncContentTypeIconColor(
+        SyncContentTypeKind kind,
+        PasteTypeIconColorSet icons) => kind switch
+    {
+        SyncContentTypeKind.Text => icons.Text,
+        SyncContentTypeKind.Url => icons.Url,
+        SyncContentTypeKind.Html => icons.Html,
+        SyncContentTypeKind.Rtf => icons.Rtf,
+        SyncContentTypeKind.Image => icons.Image,
+        SyncContentTypeKind.File => icons.File,
+        SyncContentTypeKind.Color => icons.Color,
+        _ => icons.Text,
+    };
+
+    /// <summary>
+    /// 1:1 compact checkbox row matching Kotlin <c>SettingCheckboxView.kt</c> (<c>16×16</c> rounded
+    /// checkbox, interface name + optional <c>VirtualBadge</c>, trailing CIDR, no per-item divider).
+    /// </summary>
+    private static UIElement BuildNetworkInterfaceCheckboxRow(
+        SettingsPageContext ctx,
+        NetworkInterfaceViewModel info,
+        string virtualLabel,
+        bool isChecked)
+    {
+        var fontFamily = ResolveFont(ctx);
+        var cidr = SyncSettingsSpec.FormatCidr(info);
+
+        var checkbox = new Border
+        {
+            Width = 16,
+            Height = 16,
+            CornerRadius = new CornerRadius(4),
+            Background = isChecked
+                ? ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary)
+                : new SolidColorBrush(Colors.Transparent),
+            BorderBrush = isChecked
+                ? ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary)
+                : ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Outline),
+            BorderThickness = new Thickness(isChecked ? 0 : 1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = isChecked
+                ? new CrossPasteIconView
+                {
+                    Icon = CrossPasteIcon.Check,
+                    IconSize = 12,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnPrimary),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                }
+                : null,
+        };
+
+        var leftCluster = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        leftCluster.Children.Add(checkbox);
+        leftCluster.Children.Add(new TextBlock
+        {
+            Text = info.Name,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+        });
+
+        if (info.IsLikelyVirtual)
+        {
+            leftCluster.Children.Add(new Border
+            {
+                Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.SecondaryContainer),
+                BorderBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OutlineVariant),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(8, 2, 8, 2),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = virtualLabel,
+                    FontFamily = fontFamily,
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSecondaryContainer),
+                },
+            });
+        }
+
+        var cidrText = new TextBlock
+        {
+            Text = cidr,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+
+        var rowGrid = new Grid
+        {
+            MinHeight = SmallSettingRowMinHeight,
+            Padding = new Thickness(16, 8, 16, 8),
+            ColumnSpacing = 12,
+        };
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(leftCluster, 0);
+        Grid.SetColumn(cidrText, 1);
+        rowGrid.Children.Add(leftCluster);
+        rowGrid.Children.Add(cidrText);
+
+        var rowButton = CreateInteractiveRowButton(ctx, isSmall: true, rowGrid);
+        rowButton.Tag = $"iface:{info.Name}";
+        AutomationProperties.SetName(rowButton, info.IsLikelyVirtual ? $"{info.Name} ({virtualLabel}) {cidr}" : $"{info.Name} {cidr}");
+        rowButton.Click += (_, _) => ctx.SettingsStore.ToggleNetworkInterface(info.Name, !isChecked);
+        return rowButton;
+    }
+
+    /// <summary>
+    /// Unified bordered <c>[- | value unit | +]</c> editable counter row matching Kotlin <c>Counter.kt</c>
+    /// and macOS <c>CrossPasteCounterControl</c>, supporting <see cref="long"/> values, whole-string
+    /// validation, and overflow-safe ±step changes.
+    /// </summary>
+    private static UIElement CreateCounterRow(
+        SettingsPageContext ctx,
+        string title,
+        CrossPasteIcon icon,
+        IconColorPair iconColor,
+        long value,
+        long min,
+        long? max,
+        long step,
+        string unit,
+        Action<long> onChange)
+    {
+        var fontFamily = ResolveFont(ctx);
+        var formattedValue = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        var inputBox = new TextBox
+        {
+            Tag = $"counter-input:{title}",
+            Text = formattedValue,
+            FontFamily = fontFamily,
+            FontSize = 13,
+            MinWidth = 44,
+            MaxWidth = 84,
+            Height = 28,
+            MinHeight = 28,
+            Padding = new Thickness(6, 3, 2, 3),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+        };
+        inputBox.Resources["TextControlBackgroundPointerOver"] = new SolidColorBrush(Colors.Transparent);
+        inputBox.Resources["TextControlBackgroundFocused"] = new SolidColorBrush(Colors.Transparent);
+        inputBox.Resources["TextControlBorderBrush"] = new SolidColorBrush(Colors.Transparent);
+        inputBox.Resources["TextControlBorderBrushPointerOver"] = new SolidColorBrush(Colors.Transparent);
+        inputBox.Resources["TextControlBorderBrushFocused"] = new SolidColorBrush(Colors.Transparent);
+
+        void CommitDraft()
+        {
+            if (SyncSettingsSpec.TryParseCounterValue(inputBox.Text, min, max, out var parsed))
+            {
+                if (parsed != value)
+                {
+                    onChange(parsed);
+                }
+                else
+                {
+                    inputBox.Text = formattedValue;
+                }
+            }
+            else
+            {
+                inputBox.Text = formattedValue;
+            }
+        }
+
+        inputBox.LostFocus += (_, _) => CommitDraft();
+        inputBox.KeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Enter)
+            {
+                e.Handled = true;
+                CommitDraft();
+            }
+            else if (e.Key == VirtualKey.Escape)
+            {
+                e.Handled = true;
+                inputBox.Text = formattedValue;
+            }
+        };
+
+        var minusBtn = new Button
+        {
+            Tag = $"counter-minus:{title}",
+            Width = 28,
+            Height = 28,
+            MinWidth = 28,
+            MinHeight = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(6, 0, 0, 6),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            IsEnabled = SyncSettingsSpec.CanDecrement(value, min),
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Remove,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(
+                    ctx.Palette.Scheme.OnSurface,
+                    SyncSettingsSpec.CanDecrement(value, min) ? 1.0 : 0.38),
+            },
+        };
+        minusBtn.Click += (_, _) =>
+        {
+            var next = SyncSettingsSpec.StepCounterValue(value, -step, min, max);
+            if (next != value)
+            {
+                onChange(next);
+            }
+        };
+
+        var plusBtn = new Button
+        {
+            Tag = $"counter-plus:{title}",
+            Width = 28,
+            Height = 28,
+            MinWidth = 28,
+            MinHeight = 28,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(0, 6, 6, 0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            IsEnabled = SyncSettingsSpec.CanIncrement(value, max),
+            Content = new CrossPasteIconView
+            {
+                Icon = CrossPasteIcon.Add,
+                IconSize = 14,
+                Foreground = ThemeBrushHelper.BrushFromArgb(
+                    ctx.Palette.Scheme.OnSurface,
+                    SyncSettingsSpec.CanIncrement(value, max) ? 1.0 : 0.38),
+            },
+        };
+        plusBtn.Click += (_, _) =>
+        {
+            var next = SyncSettingsSpec.StepCounterValue(value, step, min, max);
+            if (next != value)
+            {
+                onChange(next);
+            }
+        };
+
+        var unitText = new TextBlock
+        {
+            Text = unit,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 6, 0),
+        };
+
+        var inner = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        inner.Children.Add(minusBtn);
+        inner.Children.Add(new Border
+        {
+            Width = 1,
+            Height = 20,
+            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OutlineVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        inner.Children.Add(inputBox);
+        inner.Children.Add(unitText);
+        inner.Children.Add(new Border
+        {
+            Width = 1,
+            Height = 20,
+            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OutlineVariant),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        inner.Children.Add(plusBtn);
+
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OutlineVariant),
+            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Surface),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = inner,
+        };
+
+        return CreateRowBody(ctx, title, null, icon, iconColor, isSmall: true, pill);
     }
 
     // =========================================================================
@@ -1701,81 +2136,181 @@ internal static class SettingsPagesBuilder
     }
 
     // =========================================================================
-    // Share & Placeholder Views
+    // Share Route (`ShareContentView.kt` & `DesktopAppShareService.kt` 1:1)
     // =========================================================================
 
     private static UIElement BuildShareView(SettingsPageContext ctx)
     {
         var fontFamily = ResolveFont(ctx);
+        var payload = ShareService.BuildPayload(ctx.LocaleStore);
+        var rows = ShareService.PlatformRows();
+        var coordinator = new ShareActionCoordinator(ctx.UiDispatcher);
+        ctx.RegisterCleanup(coordinator.CancelPending);
+
+        var root = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 32,
+            Padding = new Thickness(32, 32, 32, 32),
+        };
+
+        // Card 1: Share text preview (`SettingSectionCard` + `Box(padding = 16)`)
+        var previewGrid = new Grid
+        {
+            Padding = new Thickness(16),
+        };
+        previewGrid.Children.Add(new TextBlock
+        {
+            Text = payload.ShareText,
+            FontFamily = fontFamily,
+            FontSize = 14,
+            LineHeight = 20,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+            Margin = new Thickness(0, 0, 32, 0),
+        });
+        previewGrid.Children.Add(new CrossPasteIconView
+        {
+            Icon = CrossPasteIcon.Share,
+            IconSize = 24,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+        });
+        root.Children.Add(CreateSectionCard(ctx, [previewGrid]));
+
+        // Card 2: 4-column × 2-row share platform grid (`SettingSectionCard`)
+        var gridRowsStack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 24,
+            Padding = new Thickness(16),
+        };
+
+        foreach (var rowPlatforms in rows)
+        {
+            var rowGrid = new Grid
+            {
+                ColumnSpacing = 16,
+            };
+            for (var col = 0; col < ShareService.PlatformColumns; col++)
+            {
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
+
+            for (var col = 0; col < rowPlatforms.Count; col++)
+            {
+                var spec = rowPlatforms[col];
+                var tile = BuildSharePlatformButton(ctx, spec, fontFamily, () =>
+                {
+                    _ = coordinator.StartAsync(
+                        platform: spec.Platform,
+                        payload: payload,
+                        copySuccessfulTitle: ctx.LocaleStore.T("copy_successful"),
+                        failedToOpenLinkTitle: ctx.LocaleStore.T("failed_to_open_link"),
+                        failedToOpenEmailTitle: ctx.LocaleStore.T("failed_to_open_email_client"),
+                        copyLocalOnlyText: text => Win32Interop.CopyPlainTextToClipboard(ctx.OwnerHwnd, text, localOnly: true),
+                        notify: (title, message, type) => ctx.NotificationStore.PushLocal(
+                            title: title,
+                            message: message,
+                            messageType: type),
+                        openUrl: Win32Interop.TryOpenShellTarget);
+                });
+                Grid.SetColumn(tile, col);
+                rowGrid.Children.Add(tile);
+            }
+
+            gridRowsStack.Children.Add(rowGrid);
+        }
+
+        root.Children.Add(CreateSectionCard(ctx, [gridRowsStack]));
+        return WrapInScrollViewer(root);
+    }
+
+    private static Button BuildSharePlatformButton(
+        SettingsPageContext ctx,
+        SharePlatformSpec spec,
+        FontFamily fontFamily,
+        Action onClick)
+    {
+        var iconView = new CrossPasteIconView
+        {
+            Icon = SharePlatformIcon(spec.Platform),
+            IconSize = 32,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (spec.IconTintArgb is uint tintArgb)
+        {
+            iconView.Foreground = ThemeBrushHelper.BrushFromArgb(tintArgb);
+        }
+
+        var badge = new Border
+        {
+            Width = 60,
+            Height = 60,
+            CornerRadius = new CornerRadius(16),
+            Background = ThemeBrushHelper.BrushFromArgb(spec.BadgeBackgroundArgb),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Child = iconView,
+        };
+
+        var label = new TextBlock
+        {
+            Text = spec.PlatformName,
+            FontFamily = fontFamily,
+            FontSize = 12,
+            FontWeight = FontWeights.Medium,
+            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Ui.SectionTitleColor),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxLines = 1,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+
         var stack = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Spacing = 16,
+            Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Padding = new Thickness(24),
+            Padding = new Thickness(0, 8, 0, 8),
         };
+        stack.Children.Add(badge);
+        stack.Children.Add(label);
 
-        stack.Children.Add(new CrossPasteIconView
+        var button = new Button
         {
-            Icon = CrossPasteIcon.Share,
-            IconSize = 36,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
-            HorizontalAlignment = HorizontalAlignment.Center,
-        });
-
-        stack.Children.Add(new TextBlock
-        {
-            Text = ctx.LocaleStore.T("share_title"),
-            FontFamily = fontFamily,
-            FontSize = 15,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 340,
-        });
-
-        stack.Children.Add(new TextBlock
-        {
-            Text = ctx.LocaleStore.T("share_content"),
-            FontFamily = fontFamily,
-            FontSize = 13,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            TextAlignment = TextAlignment.Center,
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 340,
-        });
-
-        var copyLabel = new TextBlock
-        {
-            Text = ctx.LocaleStore.T("copy"),
-            FontFamily = fontFamily,
-            FontSize = 13,
-            FontWeight = FontWeights.Medium,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnPrimary),
-        };
-        var copyBtn = new Button
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Padding = new Thickness(20, 8, 20, 8),
-            CornerRadius = new CornerRadius(18),
+            Tag = $"share-platform:{spec.Platform}",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(12),
             BorderThickness = new Thickness(0),
-            Background = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.Primary),
-            Content = copyLabel,
+            Background = new SolidColorBrush(Colors.Transparent),
+            Content = stack,
         };
-        copyBtn.Click += (_, _) =>
-        {
-            var text = $"{ctx.LocaleStore.T("share_title")}\n{ctx.LocaleStore.T("share_content")} https://crosspaste.com";
-            if (Win32Interop.CopyPlainTextToClipboard(ctx.OwnerHwnd, text))
-            {
-                copyLabel.Text = ctx.LocaleStore.T("copy_successful");
-            }
-        };
-        stack.Children.Add(copyBtn);
-
-        return new Grid { Children = { stack } };
+        AutomationProperties.SetName(button, spec.PlatformName);
+        var hoverBrush = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.06);
+        button.Resources["ButtonBackgroundPointerOver"] = hoverBrush;
+        button.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface, 0.10);
+        button.PointerEntered += (_, _) => button.Background = hoverBrush;
+        button.PointerExited += (_, _) => button.Background = new SolidColorBrush(Colors.Transparent);
+        button.Click += (_, _) => onClick();
+        return button;
     }
+
+    private static CrossPasteIcon SharePlatformIcon(SharePlatform platform) => platform switch
+    {
+        SharePlatform.X => CrossPasteIcon.BrandX,
+        SharePlatform.Weibo => CrossPasteIcon.BrandWeibo,
+        SharePlatform.Facebook => CrossPasteIcon.BrandFacebook,
+        SharePlatform.Reddit => CrossPasteIcon.BrandReddit,
+        SharePlatform.LinkedIn => CrossPasteIcon.BrandLinkedin,
+        SharePlatform.Telegram => CrossPasteIcon.BrandTelegram,
+        SharePlatform.Mail => CrossPasteIcon.CustomMail,
+        SharePlatform.Clipboard => CrossPasteIcon.ContentPaste,
+        _ => CrossPasteIcon.Share,
+    };
 
     // =========================================================================
     // Shared Setting Building Blocks
@@ -2056,93 +2591,6 @@ internal static class SettingsPagesBuilder
             current = VisualTreeHelper.GetParent(current);
         }
         return false;
-    }
-
-    private static UIElement CreateNumberStepperRow(
-        SettingsPageContext ctx,
-        string title,
-        int value,
-        int min,
-        int max,
-        int step,
-        string unitSuffix,
-        Action<int> onChange)
-    {
-        var fontFamily = ResolveFont(ctx);
-        var valueText = new TextBlock
-        {
-            Text = $"{value}{unitSuffix}",
-            FontFamily = fontFamily,
-            FontSize = 13,
-            FontWeight = FontWeights.Medium,
-            Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurfaceVariant),
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 6, 0),
-        };
-
-        var minusBtn = new Button
-        {
-            Tag = $"stepper-minus:{title}",
-            Width = 28,
-            Height = 28,
-            MinWidth = 28,
-            MinHeight = 28,
-            Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            IsEnabled = value > min,
-            Content = new CrossPasteIconView
-            {
-                Icon = CrossPasteIcon.Remove,
-                IconSize = 14,
-                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-            },
-        };
-        minusBtn.Click += (_, _) =>
-        {
-            var next = Math.Max(min, value - step);
-            if (next != value)
-            {
-                onChange(next);
-            }
-        };
-
-        var plusBtn = new Button
-        {
-            Tag = $"stepper-plus:{title}",
-            Width = 28,
-            Height = 28,
-            MinWidth = 28,
-            MinHeight = 28,
-            Padding = new Thickness(0),
-            CornerRadius = new CornerRadius(6),
-            IsEnabled = value < max,
-            Content = new CrossPasteIconView
-            {
-                Icon = CrossPasteIcon.Add,
-                IconSize = 14,
-                Foreground = ThemeBrushHelper.BrushFromArgb(ctx.Palette.Scheme.OnSurface),
-            },
-        };
-        plusBtn.Click += (_, _) =>
-        {
-            var next = Math.Min(max, value + step);
-            if (next != value)
-            {
-                onChange(next);
-            }
-        };
-
-        var trailing = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 4,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        trailing.Children.Add(valueText);
-        trailing.Children.Add(minusBtn);
-        trailing.Children.Add(plusBtn);
-
-        return CreateRowBody(ctx, title, null, null, null, isSmall: true, trailing);
     }
 
     private static Button CreateTonalPillButton(

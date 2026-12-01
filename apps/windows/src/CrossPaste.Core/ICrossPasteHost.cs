@@ -55,6 +55,10 @@ public interface ICrossPasteHost : IDisposable
     SettingsSnapshot CurrentSettings();
     SettingsSnapshot UpdateSettings(SettingsPatch patch);
     ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener);
+    NetworkInterfacesSnapshot CurrentNetworkInterfaces();
+    INetworkInterfacesSubscriptionHandle SubscribeNetworkInterfaces(NetworkInterfacesListener listener);
+    void NotifyNetworkChanged();
+    void NotifySystemWake();
     string[] DistinctPasteSources();
     string? ResolveSourceIconPath(string source);
 
@@ -123,6 +127,7 @@ public interface ICrossPasteHost : IDisposable
     PluginListSnapshot SetPluginEnabled(string directoryPath, bool enabled, PluginEnableApproval? approval);
     IPluginsSubscriptionHandle SubscribePlugins(PluginsListener listener);
     PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId);
+    long? ConsumeDroppedContent(DroppedPastePayload payload);
 
     void Shutdown();
 }
@@ -212,6 +217,15 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
 
     public ISettingsSubscriptionHandle SubscribeSettings(SettingsListener listener)
         => _inner.SubscribeSettings(listener);
+
+    public NetworkInterfacesSnapshot CurrentNetworkInterfaces() => _inner.CurrentNetworkInterfaces();
+
+    public INetworkInterfacesSubscriptionHandle SubscribeNetworkInterfaces(NetworkInterfacesListener listener)
+        => _inner.SubscribeNetworkInterfaces(listener);
+
+    public void NotifyNetworkChanged() => _inner.NotifyNetworkChanged();
+
+    public void NotifySystemWake() => _inner.NotifySystemWake();
 
     public string[] DistinctPasteSources() => _inner.DistinctPasteSources();
 
@@ -313,6 +327,9 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
         => _inner.SubscribePlugins(listener);
     public PluginRunResult RunPluginOnPaste(string directoryPath, long pasteId, string? actionId)
         => _inner.RunPluginOnPaste(directoryPath, pasteId, actionId);
+
+    public long? ConsumeDroppedContent(DroppedPastePayload payload)
+        => _inner.ConsumeDroppedContent(payload);
 
     public void Shutdown() => _inner.Shutdown();
     public void Dispose() => _inner.Dispose();

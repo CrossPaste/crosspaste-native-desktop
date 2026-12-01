@@ -37,6 +37,7 @@ public sealed partial class MainWindow : Window
     private readonly LaunchOptions _launchOptions;
     private readonly IUiDispatcher _dispatcher;
     private readonly WindowsSystemThemeMonitor _systemThemeMonitor;
+    private readonly WindowsNetworkStateMonitor _networkMonitor = new();
     private readonly AppLifecycleController _lifecycle;
     private readonly HistoryStore _historyStore;
     private readonly LocaleStore _localeStore;
@@ -127,7 +128,32 @@ public sealed partial class MainWindow : Window
         _devicesStore = new DevicesStore(_dispatcher);
         _shortcutsStore = new ShortcutsStore(_dispatcher);
         _storageStore = new StorageStore(_dispatcher);
-        _notificationStore = new NotificationStore(_dispatcher);
+        _notificationStore = new NotificationStore(_dispatcher)
+        {
+            IsSoundEnabled = () => _settingsStore.Snapshot.EnableSoundEffect,
+            SoundPlayer = Win32Interop.PlayNotificationSound,
+            IsInAppOverlayVisible = () =>
+                _isPanelVisible
+                || _pastePanelController.IsPanelVisible
+                || (_managementWindow is { IsWindowVisible: true, IsMinimized: false }),
+            SystemNotifier = notification =>
+            {
+                if (!_trayIconAdded)
+                {
+                    return false;
+                }
+
+                var body = string.IsNullOrWhiteSpace(notification.Message)
+                    ? notification.Title
+                    : $"{notification.Title}\n{notification.Message}";
+                return Win32Interop.ShowTrayBalloonNotification(
+                    _hwnd,
+                    TrayIconId,
+                    "CrossPaste",
+                    body,
+                    isError: notification.MessageType == NotificationMessageType.Error);
+            },
+        };
         _updateStore = new UpdateCheckStore(_dispatcher, Win32Interop.OpenShellTarget);
         _pluginsStore = new PluginsStore(_dispatcher, url => Win32Interop.OpenShellTarget(url));
         _pasteController = new PasteActionController(_dispatcher, new WindowsPasteKeystrokeDispatcher());
@@ -438,6 +464,7 @@ public sealed partial class MainWindow : Window
         _localeStore.LocaleChanged -= OnLocaleChanged;
         _systemThemeMonitor.SystemThemeChanged -= OnSystemThemeChanged;
         _systemThemeMonitor.Dispose();
+        _networkMonitor.Dispose();
         _devicesStore.RequestShowMainWindow -= OnDevicesRequestShowMainWindow;
         _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
         _shortcutsStore.EditingModeChanged -= OnShortcutEditingModeChanged;
@@ -700,6 +727,12 @@ public sealed partial class MainWindow : Window
             {
                 _dispatcher.TryEnqueue(RestoreTrayIconAfterTaskbarCreated);
             }
+            return false;
+        }
+
+        if (msg == Win32Interop.WmPowerBroadcast)
+        {
+            _networkMonitor.HandlePowerBroadcast(wParam);
             return false;
         }
 
@@ -975,6 +1008,29 @@ public sealed partial class MainWindow : Window
             _notificationStore.Attach(host);
             _storageStore.Attach(host);
             _pluginsStore.Attach(host);
+            _networkMonitor.Start(
+                onNetworkChanged: () =>
+                {
+                    try
+                    {
+                        host.NotifyNetworkChanged();
+                    }
+                    catch
+                    {
+                        // Ignore errors while host is transitioning or shutting down.
+                    }
+                },
+                onSystemWake: () =>
+                {
+                    try
+                    {
+                        host.NotifySystemWake();
+                    }
+                    catch
+                    {
+                        // Ignore errors while host is transitioning or shutting down.
+                    }
+                });
             SyncPastePanelSettings();
             if (_isPanelVisible)
             {
@@ -993,6 +1049,7 @@ public sealed partial class MainWindow : Window
             HidePanel(restorePreviousFocus: false);
         }
 
+        _networkMonitor.Stop();
         _notificationStore.Detach();
         _storageStore.Detach();
         _pluginsStore.Detach();
@@ -3656,10 +3713,32 @@ public sealed partial class MainWindow : Window
             onEndSearchWindowHeightPreview: EndSearchWindowHeightPreview,
             onQuitApplication: QuitApplication,
             onOpenTutorial: OpenTutorialAndDismiss,
+            onDropPastePayload: HandleMainWindowDroppedPayload,
             firstLaunchCompleted: _firstLaunchCompleted,
             initialRoute: route ?? MainWindowRoute.Devices);
 
         _managementWindow.ShowRoute(route, trigger: trigger);
+    }
+
+    private void HandleMainWindowDroppedPayload(DroppedPastePayload payload)
+    {
+        var host = _lifecycle.ActiveHost;
+        if (host is null || !MainWindowDropHelper.HasAnyContent(payload))
+        {
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _ = host.ConsumeDroppedContent(payload);
+            }
+            catch
+            {
+                // Ignore drop ingestion errors while host is transitioning or shutting down.
+            }
+        });
     }
 
     private void PreviewSearchWindowHeight(double height)
