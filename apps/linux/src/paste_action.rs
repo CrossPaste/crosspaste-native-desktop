@@ -1,20 +1,29 @@
 //! Serialized paste/copy command dispatcher for the Linux GTK4 shell.
 //!
-//! Calls `AppHost::paste_selected` off the GTK main thread, prevents overlapping dispatches, and
-//! degrades cleanly to manual Ctrl+V paste (or surfaces `PasteboardUnavailable` when no Wayland
-//! data-control or X11 display is reachable).
+//! Calls `AppHost::paste_selected` off the GTK main thread, prevents overlapping dispatches,
+//! and degrades cleanly to manual Ctrl+V paste (or surfaces `PasteboardUnavailable` when no
+//! Wayland data-control or X11 display is reachable).
+//!
+//! In manual-paste sessions (where CrossPaste cannot synthesize Ctrl+V into the target app
+//! between items), multi-selection requests copy only the first selected item and report the
+//! skipped count so earlier items are never silently overwritten on the system clipboard.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crosspaste_ui_core::{AppHost, PasteWriteMode, PasteWriteOutcome, UiError};
 
-/// Outcome of a paste command initiated from the history list.
+/// Outcome of a paste command initiated from the history strip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteDispatchResult {
     /// Item was written to the system clipboard; user presses Ctrl+V in the target app.
-    CopiedManualPasteRequired { paste_id: i64 },
-    /// Linux clipboard adapter is not yet available in `crosspaste-platform`.
+    /// When `skipped_multi_count > 0`, the user had multiple cards selected in a manual-paste
+    /// session, so only the first item was copied to avoid silently overwriting it.
+    CopiedManualPasteRequired {
+        paste_id: i64,
+        skipped_multi_count: usize,
+    },
+    /// Linux clipboard adapter is unavailable in this session.
     PasteboardUnavailable { message: String },
     /// Another error occurred while writing the selected item.
     Failed { message: String },
@@ -56,8 +65,8 @@ impl PasteActionController {
         self.in_flight.load(Ordering::Acquire)
     }
 
-    /// Dispatches a paste command on a background thread. Returns `false` if another paste is
-    /// already in flight.
+    /// Dispatches a single-item paste command on a background thread.
+    /// Returns `false` if another paste is already in flight.
     pub fn perform_paste<H, C>(
         &self,
         host: Arc<H>,
@@ -69,6 +78,30 @@ impl PasteActionController {
         H: PasteHost,
         C: FnOnce(PasteDispatchResult) + Send + 'static,
     {
+        self.perform_manual_paste(host, vec![paste_id], mode, on_complete)
+    }
+
+    /// Dispatches a manual-paste clipboard copy for one or more selected items.
+    ///
+    /// Because manual-paste Linux sessions cannot inject Ctrl+V between items, copying multiple
+    /// items sequentially would overwrite earlier ones before the user can paste. When multiple
+    /// items are selected, only the first item is copied and `skipped_multi_count` is reported.
+    pub fn perform_manual_paste<H, C>(
+        &self,
+        host: Arc<H>,
+        paste_ids: Vec<i64>,
+        mode: PasteWriteMode,
+        on_complete: C,
+    ) -> bool
+    where
+        H: PasteHost,
+        C: FnOnce(PasteDispatchResult) + Send + 'static,
+    {
+        let Some(&first_id) = paste_ids.first() else {
+            return false;
+        };
+        let skipped_multi_count = paste_ids.len().saturating_sub(1);
+
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -81,10 +114,11 @@ impl PasteActionController {
         std::thread::Builder::new()
             .name("crosspaste-paste-action".into())
             .spawn(move || {
-                let result = match host.paste_selected(paste_id, mode) {
+                let result = match host.paste_selected(first_id, mode) {
                     Ok(outcome) if outcome.written_to_clipboard => {
                         PasteDispatchResult::CopiedManualPasteRequired {
                             paste_id: outcome.paste_id,
+                            skipped_multi_count,
                         }
                     }
                     Ok(_) => PasteDispatchResult::Failed {
@@ -110,35 +144,47 @@ impl PasteActionController {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
+    use std::sync::{Mutex, mpsc};
     use std::time::Duration;
 
     use super::*;
 
     struct FakePasteHost {
         result: Result<PasteWriteOutcome, UiError>,
+        recorded: Mutex<Vec<i64>>,
+    }
+
+    impl FakePasteHost {
+        fn new(result: Result<PasteWriteOutcome, UiError>) -> Self {
+            Self {
+                result,
+                recorded: Mutex::new(Vec::new()),
+            }
+        }
     }
 
     impl PasteHost for FakePasteHost {
         fn paste_selected(
             &self,
-            _paste_id: i64,
+            paste_id: i64,
             _mode: PasteWriteMode,
         ) -> Result<PasteWriteOutcome, UiError> {
-            self.result.clone()
+            self.recorded.lock().unwrap().push(paste_id);
+            self.result.clone().map(|mut out| {
+                out.paste_id = paste_id;
+                out
+            })
         }
     }
 
     #[test]
     fn maps_successful_write_to_manual_paste_fallback() {
         let controller = PasteActionController::new();
-        let host = Arc::new(FakePasteHost {
-            result: Ok(PasteWriteOutcome {
-                paste_id: 7,
-                written_to_clipboard: true,
-                ready_to_paste: true,
-            }),
-        });
+        let host = Arc::new(FakePasteHost::new(Ok(PasteWriteOutcome {
+            paste_id: 7,
+            written_to_clipboard: true,
+            ready_to_paste: true,
+        })));
         let (tx, rx) = mpsc::channel();
         assert!(
             controller.perform_paste(host, 7, PasteWriteMode::Default, move |res| {
@@ -147,17 +193,46 @@ mod tests {
         );
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            PasteDispatchResult::CopiedManualPasteRequired { paste_id: 7 }
+            PasteDispatchResult::CopiedManualPasteRequired {
+                paste_id: 7,
+                skipped_multi_count: 0,
+            }
         );
         assert!(!controller.is_in_flight());
     }
 
     #[test]
+    fn manual_multi_paste_copies_first_without_overwriting_and_reports_skipped() {
+        let controller = PasteActionController::new();
+        let host = Arc::new(FakePasteHost::new(Ok(PasteWriteOutcome {
+            paste_id: 0,
+            written_to_clipboard: true,
+            ready_to_paste: true,
+        })));
+        let (tx, rx) = mpsc::channel();
+        assert!(controller.perform_manual_paste(
+            host.clone(),
+            vec![10, 30, 20],
+            PasteWriteMode::Default,
+            move |res| {
+                let _ = tx.send(res);
+            },
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PasteDispatchResult::CopiedManualPasteRequired {
+                paste_id: 10,
+                skipped_multi_count: 2,
+            }
+        );
+        // Must only write the first item so clipboard is never silently overwritten.
+        assert_eq!(*host.recorded.lock().unwrap(), vec![10]);
+    }
+
+    #[test]
     fn maps_pasteboard_unavailable_cleanly() {
         let controller = PasteActionController::new();
-        let host = Arc::new(FakePasteHost {
-            result: Err(UiError::PasteboardUnavailable),
-        });
+        let host = Arc::new(FakePasteHost::new(Err(UiError::PasteboardUnavailable)));
         let (tx, rx) = mpsc::channel();
         assert!(
             controller.perform_paste(host, 9, PasteWriteMode::PrimaryOnly, move |res| {
