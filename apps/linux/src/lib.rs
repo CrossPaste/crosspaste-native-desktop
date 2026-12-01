@@ -21,5 +21,7 @@ pub mod search_keys;
 pub mod session;
 pub mod sound;
 pub mod ui;
+pub mod wayland_portal;
+pub mod wayland_shortcuts;
 pub mod x11_hotkeys;
 pub mod x11_window;

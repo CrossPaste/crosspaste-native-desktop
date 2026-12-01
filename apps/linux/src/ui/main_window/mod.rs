@@ -1474,6 +1474,11 @@ impl MainWindowController {
                 }
                 MainEvent::MigrateFinished(res) => match res {
                     Ok(()) => {
+                        if let Err(err) = crate::launch::relaunch_current_executable_after_exit() {
+                            tracing::warn!(
+                                "Storage migration succeeded but auto-relaunch failed: {err}"
+                            );
+                        }
                         (self.callbacks.on_quit)();
                     }
                     Err(err) => {

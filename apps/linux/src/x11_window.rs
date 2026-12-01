@@ -91,6 +91,51 @@ pub fn query_active_x11_window(require_x_input_focus: bool, own_pid: u32) -> Opt
     })
 }
 
+/// Lists sorted, deduplicated `WM_CLASS` names of currently running external X11 application
+/// windows via `_NET_CLIENT_LIST`, skipping windows owned by `own_pid` (matches Kotlin
+/// `LinuxAppWindowManager.getRunningAppNames` / `X11Api.getRunningWindows`).
+pub fn list_running_x11_app_names(own_pid: u32) -> Vec<String> {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return Vec::new();
+    };
+    let Some(root) = conn.setup().roots.get(screen_num).map(|s| s.root) else {
+        return Vec::new();
+    };
+    let Some(client_list_atom) = intern_atom(&conn, b"_NET_CLIENT_LIST") else {
+        return Vec::new();
+    };
+    let pid_atom = intern_atom(&conn, b"_NET_WM_PID");
+    let Ok(cookie) = conn.get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 4096)
+    else {
+        return Vec::new();
+    };
+    let Ok(reply) = cookie.reply() else {
+        return Vec::new();
+    };
+    let Some(windows) = reply.value32() else {
+        return Vec::new();
+    };
+
+    let mut names = std::collections::BTreeSet::new();
+    for win in windows {
+        if win == 0 {
+            continue;
+        }
+        if let Some(pid_atom) = pid_atom
+            && let Some(pid) = read_u32_prop(&conn, win, pid_atom, AtomEnum::CARDINAL)
+            && pid == own_pid
+        {
+            continue;
+        }
+        if let Some(class_name) = read_window_class(&conn, win)
+            && !class_name.trim().is_empty()
+        {
+            names.insert(class_name);
+        }
+    }
+    names.into_iter().collect()
+}
+
 /// Requests EWMH activation (`_NET_ACTIVE_WINDOW`, source = 2 / pager) of `target_window` and
 /// polls until the window manager reports it as active (up to `timeout`).
 ///

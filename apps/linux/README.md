@@ -34,6 +34,8 @@ cargo run -p crosspaste-linux
 
 # Launch minimized (starts service host without opening the window)
 cargo run -p crosspaste-linux -- --minimize
+# Build portable .tar.gz and Debian .deb packages (outputs under apps/linux/dist/)
+apps/linux/scripts/build.sh release
 ```
 
 ## Controls
@@ -41,12 +43,12 @@ cargo run -p crosspaste-linux -- --minimize
 - `Tab` / `Shift+Tab`: cycle the 5 Search Window focus zones (`Search Input` → `Type Filter` → `Tag Bar` → `Settings` → `Paste List`)
 - `←` / `→` (or `Ctrl+P` / `Ctrl+N`): move selection across the horizontal card strip
 - `↑` / `↓`: move focus between the search input and card strip (or move type filter highlight when open)
-- `↵` (`Enter`) / double-click / `QuickPasteView` keycaps: paste selected item (`Shift`+click toggles ordered multi-selection; on X11 sessions CrossPaste restores focus to the previous app via `_NET_ACTIVE_WINDOW` and synthesizes the configured `paste` shortcut via `XTEST` with `1000 ms` intervals for multi-paste; on native Wayland windows where synthetic input is unavailable, copying a multi-selection copies the first item and notifies with your configured paste shortcut)
+- `↵` (`Enter`) / double-click / `QuickPasteView` keycaps: paste selected item (`Shift`+click toggles ordered multi-selection; on X11 sessions CrossPaste restores focus to the previous app via `_NET_ACTIVE_WINDOW` and synthesizes the configured `paste` shortcut via `XTEST` with `1000 ms` intervals for multi-paste; on native Wayland windows CrossPaste uses `org.freedesktop.portal.RemoteDesktop` with persisted `linuxRemoteDesktopRestoreToken` after hiding and waiting `150 ms` for compositor focus return, degrading cleanly to copying the first item with a localized manual-paste notification if the portal is unavailable or declined)
 - Hold `Ctrl` / `Ctrl+1..9`: display `#1..#9` badges and quick-paste top-9 cards (waits for held `Ctrl` to release before injecting)
-- Global X11 hotkeys (`Shortcuts` settings): live `GrabKey` registration for all 10 actions (`show_search`, `show_main`, `show_paste_panel`, `hide_window`, `paste_plain_text`, `paste_primary_type`, `paste_local_last`, `paste_remote_last`, `toggle_pasteboard_monitoring`, `toggle_encrypt`)
+- Global hotkeys (`Shortcuts` settings): live X11 `GrabKey` registration on X11 sessions and `org.freedesktop.portal.GlobalShortcuts` (`CreateSession` / `ListShortcuts` / `BindShortcuts` / `Activated`) on supporting Wayland compositors for all 10 actions (`show_search`, `show_main`, `show_paste_panel`, `hide_window`, `paste_plain_text`, `paste_primary_type`, `paste_local_last`, `paste_remote_last`, `toggle_pasteboard_monitoring`, `toggle_encrypt`)
 - `Ctrl+Y`: open the full detail preview dialog for the selected item
 - `Esc`: dismiss open popups/inline editors/detail dialog, or hide the Search Window and return focus to the previous X11 app
-- `Ctrl+Q`: quit CrossPaste cleanly (cancels subscriptions, releases X11 hotkey grabs, stops network/wake monitor, shuts down `AppHost`, releases `app.lock`)
+- `Ctrl+Q`: quit CrossPaste cleanly (cancels subscriptions, releases X11 hotkey grabs, closes Wayland portal sessions, stops network/wake monitor, shuts down `AppHost`, releases `app.lock`)
 
 ## Optional Runtime Dependencies
 

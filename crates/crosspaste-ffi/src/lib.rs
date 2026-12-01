@@ -942,6 +942,7 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             show_install_cli_prompt: p.show_install_cli_prompt,
             enable_mcp_server: p.enable_mcp_server,
             mcp_server_port: p.mcp_server_port,
+            linux_remote_desktop_restore_token: None,
         }
     }
 }

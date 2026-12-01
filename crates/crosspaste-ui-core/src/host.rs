@@ -66,6 +66,32 @@ use crate::sync_progress::{
     SyncProgressListener, SyncProgressService, SyncProgressSnapshot, SyncProgressSubscriptionHandle,
 };
 
+/// Parses a freedesktop `.desktop` file's `[Desktop Entry]` `StartupWMClass` (or strips the
+/// `.desktop` suffix from `file_name` when absent), matching Kotlin `LinuxDesktopEntry.sourceName`.
+pub fn parse_linux_desktop_source_name(content: &str, file_name: &str) -> String {
+    let mut in_desktop_entry = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_desktop_entry
+            && let Some(val) = line.strip_prefix("StartupWMClass=")
+            && !val.trim().is_empty()
+        {
+            return val.trim().to_owned();
+        }
+    }
+    if file_name.len() >= ".desktop".len()
+        && file_name[file_name.len() - ".desktop".len()..].eq_ignore_ascii_case(".desktop")
+    {
+        file_name[..file_name.len() - ".desktop".len()].to_owned()
+    } else {
+        file_name.to_owned()
+    }
+}
+
 /// Long-lived in-process GUI application host.
 ///
 /// Wraps [`ServiceHost`] (which owns the Tokio runtime, SQLite database, single-instance lock,
@@ -824,6 +850,40 @@ impl AppHost {
             source,
         )
         .map(|path| path.to_string_lossy().into_owned()))
+    }
+
+    /// Resolves the clipboard source name from a freedesktop `.desktop` file (matching Kotlin
+    /// `LinuxAppWindowManager.resolveAppSource`): parses `[Desktop Entry]` `StartupWMClass=`
+    /// falling back to the filename without `.desktop`, and best-effort caches the referenced
+    /// application PNG icon under this device's source-icon directory on Linux.
+    pub fn resolve_linux_desktop_source(&self, desktop_path: &std::path::Path) -> Option<String> {
+        let file_name = desktop_path.file_name()?.to_str()?;
+        if !file_name
+            .get(file_name.len().saturating_sub(".desktop".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".desktop"))
+        {
+            return None;
+        }
+        let content = std::fs::read_to_string(desktop_path).ok()?;
+        let app_name = parse_linux_desktop_source_name(&content, file_name);
+        if app_name.trim().is_empty() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok((paste_dao, _)) = self.daos()
+            && let Some(icon) = crosspaste_storage::paste::SourceIcon::new(
+                paste_dao.user_data_path_provider(),
+                &self.app_instance_id,
+                &app_name,
+            )
+            && !icon.is_cached().unwrap_or(false)
+        {
+            let _ = crosspaste_platform::linux::app_icon::save_app_icon_from_desktop_file(
+                desktop_path,
+                icon.path(),
+            );
+        }
+        Some(app_name)
     }
 
     pub fn is_running(&self) -> bool {

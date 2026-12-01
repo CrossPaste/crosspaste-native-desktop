@@ -129,6 +129,7 @@ pub struct SettingsSnapshot {
     pub show_install_cli_prompt: bool,
     pub enable_mcp_server: bool,
     pub mcp_server_port: u16,
+    pub linux_remote_desktop_restore_token: String,
 }
 
 /// Partial settings update applied through [`SettingsService::update`].
@@ -186,6 +187,7 @@ pub struct SettingsPatch {
     pub show_install_cli_prompt: Option<bool>,
     pub enable_mcp_server: Option<bool>,
     pub mcp_server_port: Option<u16>,
+    pub linux_remote_desktop_restore_token: Option<String>,
 }
 
 /// Callback receiving coalesced [`SettingsSnapshot`] updates.
@@ -495,6 +497,9 @@ impl SettingsService {
             }
             updates.push(("mcpServerPort", ConfigValue::Int(i64::from(v))));
         }
+        if let Some(v) = patch.linux_remote_desktop_restore_token {
+            updates.push(("linuxRemoteDesktopRestoreToken", ConfigValue::String(v)));
+        }
 
         if updates.is_empty() {
             return Ok(self.current_snapshot());
@@ -694,6 +699,7 @@ fn snapshot_from_config(
             .ok()
             .filter(|&p| p >= 1024)
             .unwrap_or(crosspaste_app::mcp::DEFAULT_PORT),
+        linux_remote_desktop_restore_token: cfg.linux_remote_desktop_restore_token.clone(),
     }
 }
 

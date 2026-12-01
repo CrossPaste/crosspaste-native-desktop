@@ -1,4 +1,8 @@
-//! Command-line launch flags for the Linux GTK4 shell.
+//! Command-line launch flags and post-exit relaunch helpers for the Linux GTK4 shell.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Parsed CLI options for `crosspaste-linux`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,9 +43,77 @@ impl LaunchOptions {
     }
 }
 
+/// Resolves an optional packaged `start.sh` helper next to `executable` (matching Kotlin's
+/// `/usr/lib/crosspaste/bin/start.sh` layout).
+pub fn find_packaged_start_script(executable: &Path) -> Option<PathBuf> {
+    let exe_dir = executable.parent()?;
+    [
+        exe_dir.join("start.sh"),
+        exe_dir.join("bin").join("start.sh"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// Spawns a detached helper process that waits for `current_pid` to exit (releasing `app.lock`)
+/// and then relaunches `executable` (matching Kotlin `linux_start.sh <pid>`).
+///
+/// Passes `current_pid` and `executable` strictly as positional arguments (`$1` / `$2`) — never
+/// interpolated into a shell command string — and bounds the wait to 15 seconds so a stuck exit
+/// never leaks a perpetual background shell.
+pub fn spawn_relaunch_after_exit(current_pid: u32, executable: &Path) -> io::Result<()> {
+    let mut cmd = if let Some(start_script) = find_packaged_start_script(executable) {
+        let mut c = Command::new("/bin/sh");
+        c.arg(start_script).arg(current_pid.to_string());
+        c
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c")
+            .arg(
+                "pid=\"$1\"; exe=\"$2\"; i=0; \
+                 while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 75 ]; do \
+                   sleep 0.2; i=$((i + 1)); \
+                 done; \
+                 if ! kill -0 \"$pid\" 2>/dev/null; then exec \"$exe\"; fi",
+            )
+            .arg("--")
+            .arg(current_pid.to_string())
+            .arg(executable.as_os_str());
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map(|_| ())
+}
+
+/// Convenience wrapper that schedules a relaunch of `std::env::current_exe()` after this process
+/// exits (used after storage migration completes and shuts down `AppHost`).
+pub fn relaunch_current_executable_after_exit() -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    spawn_relaunch_after_exit(std::process::id(), &exe)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_packaged_start_script_next_to_executable() {
+        let dir =
+            std::env::temp_dir().join(format!("crosspaste-launch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("crosspaste-linux");
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_packaged_start_script(&exe), None);
+
+        let start_sh = bin_dir.join("start.sh");
+        std::fs::write(&start_sh, b"#!/bin/sh\n").unwrap();
+        assert_eq!(find_packaged_start_script(&exe), Some(start_sh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_known_flags_case_insensitively() {
