@@ -4224,14 +4224,22 @@ final class CrossPasteTests: XCTestCase {
         XCTAssertEqual(cache.cachedImage(forPath: url.path, maxPixelSize: 100, transform: .sideCardCrop)?.size, NSSize(width: 76, height: 66))
     }
 
-    func testDefaultTypeIconColorsMatchKotlinPasteTypeExt() {
+    func testDefaultTypeIconColorsMatchUnifiedTonalPalette() {
         let lightText = SearchWindowMetrics.defaultTypeIconColors(for: .text, isDark: false)
-        XCTAssertEqual(UInt32(bitPattern: lightText.foregroundArgb), 0xFF1B_6EF3)
-        XCTAssertEqual(UInt32(bitPattern: lightText.backgroundArgb), 0xFFE8_F0FE)
+        XCTAssertEqual(UInt32(bitPattern: lightText.foregroundArgb), 0xFF1D_4ED8)
+        XCTAssertEqual(UInt32(bitPattern: lightText.backgroundArgb), 0xFFEA_F2FF)
 
         let darkImage = SearchWindowMetrics.defaultTypeIconColors(for: .image, isDark: true)
-        XCTAssertEqual(UInt32(bitPattern: darkImage.foregroundArgb), 0xFFF8_7171)
-        XCTAssertEqual(UInt32(bitPattern: darkImage.backgroundArgb), 0xFF5C_1A1A)
+        XCTAssertEqual(UInt32(bitPattern: darkImage.foregroundArgb), 0xFFFB_7185)
+        XCTAssertEqual(UInt32(bitPattern: darkImage.backgroundArgb), 0xFF5C_1E30)
+
+        let darkColor = SearchWindowMetrics.defaultTypeIconColors(for: .color, isDark: true)
+        XCTAssertEqual(UInt32(bitPattern: darkColor.foregroundArgb), 0xFFF0_ABFC)
+        XCTAssertEqual(UInt32(bitPattern: darkColor.backgroundArgb), 0xFF59_1C64)
+
+        let darkRtf = SearchWindowMetrics.defaultTypeIconColors(for: .rtf, isDark: true)
+        XCTAssertEqual(UInt32(bitPattern: darkRtf.foregroundArgb), 0xFF22_D3EE)
+        XCTAssertEqual(UInt32(bitPattern: darkRtf.backgroundArgb), 0xFF16_4E63)
     }
 
     @MainActor

@@ -397,7 +397,8 @@ impl IconColorSet {
     };
 }
 
-/// Per-`PasteKind` icon badge colors matching Kotlin `PasteTypeExt.kt`.
+/// Per-`PasteKind` icon badge colors using a unified Tailwind × Radix tonal palette
+/// (same hue family as [`PasteTypeColorSet`] with WCAG AA+ foreground contrast).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteTypeIconColorSet {
     pub text: IconColorPair,
@@ -412,32 +413,32 @@ pub struct PasteTypeIconColorSet {
 impl PasteTypeIconColorSet {
     pub const LIGHT: Self = Self {
         text: IconColorPair {
-            bg_color: 0xFFE8_F0FE,
-            color: 0xFF1B_6EF3,
+            bg_color: 0xFFEA_F2FF,
+            color: 0xFF1D_4ED8,
         },
         image: IconColorPair {
-            bg_color: 0xFFFE_E2E2,
-            color: 0xFFEF_4444,
+            bg_color: 0xFFFF_F0F2,
+            color: 0xFFBE_123C,
         },
         file: IconColorPair {
-            bg_color: 0xFFF3_E8FF,
-            color: 0xFF7C_3AED,
+            bg_color: 0xFFEE_F2FF,
+            color: 0xFF43_38CA,
         },
         url: IconColorPair {
-            bg_color: 0xFFE6_F4EA,
-            color: 0xFF1E_A446,
+            bg_color: 0xFFE8_FBF1,
+            color: 0xFF04_7857,
         },
         color: IconColorPair {
-            bg_color: 0xFFFE_F3C7,
-            color: 0xFFD9_7706,
+            bg_color: 0xFFFD_F2FF,
+            color: 0xFFA2_1CAF,
         },
         html: IconColorPair {
-            bg_color: 0xFFFE_F0E1,
-            color: 0xFFE8_710A,
+            bg_color: 0xFFFF_F3E6,
+            color: 0xFFC2_410C,
         },
         rtf: IconColorPair {
-            bg_color: 0xFFE0_F7FA,
-            color: 0xFF08_91B2,
+            bg_color: 0xFFE6_FAFD,
+            color: 0xFF0E_7490,
         },
     };
 
@@ -447,23 +448,23 @@ impl PasteTypeIconColorSet {
             color: 0xFF60_A5FA,
         },
         image: IconColorPair {
-            bg_color: 0xFF5C_1A1A,
-            color: 0xFFF8_7171,
+            bg_color: 0xFF5C_1E30,
+            color: 0xFFFB_7185,
         },
         file: IconColorPair {
-            bg_color: 0xFF3B_1F6E,
-            color: 0xFFA7_8BFA,
+            bg_color: 0xFF2C_306E,
+            color: 0xFFA5_B4FC,
         },
         url: IconColorPair {
-            bg_color: 0xFF14_412A,
-            color: 0xFF4A_DE80,
+            bg_color: 0xFF16_4A35,
+            color: 0xFF34_D399,
         },
         color: IconColorPair {
-            bg_color: 0xFF4A_3310,
-            color: 0xFFFB_BF24,
+            bg_color: 0xFF59_1C64,
+            color: 0xFFF0_ABFC,
         },
         html: IconColorPair {
-            bg_color: 0xFF4A_2A0A,
+            bg_color: 0xFF5F_3114,
             color: 0xFFFB_923C,
         },
         rtf: IconColorPair {
@@ -485,7 +486,8 @@ impl PasteTypeIconColorSet {
     }
 }
 
-/// Per-`PasteKind` single-color palette matching Kotlin `PasteTypeColors.kt`.
+/// Per-`PasteKind` single-color palette for card headers (`LIGHT_SIDE_BAR` / `DARK_SIDE_BAR`)
+/// and accent tint (`SIDE_ICON`), hue-aligned with [`PasteTypeIconColorSet`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasteTypeColorSet {
     pub color: ArgbColor,
@@ -499,33 +501,33 @@ pub struct PasteTypeColorSet {
 
 impl PasteTypeColorSet {
     pub const LIGHT_SIDE_BAR: Self = Self {
-        color: 0xFFFF_E1E3,
-        file: 0xFFFB_EF92,
-        html: 0xFFEF_D6FF,
-        image: 0xFF9F_DB91,
-        rtf: 0xFFFF_D6C9,
-        text: 0xFFB6_DCF4,
-        url: 0xFFB2_DAA8,
+        color: 0xFFF5_D0FE,
+        file: 0xFFC7_D2FE,
+        html: 0xFFFE_D7AA,
+        image: 0xFFFE_CDD3,
+        rtf: 0xFFB4_EEFA,
+        text: 0xFFC7_DFFE,
+        url: 0xFFB6_F0D2,
     };
 
     pub const DARK_SIDE_BAR: Self = Self {
-        color: 0xFFF9_656B,
-        file: 0xFFE3_B220,
-        html: 0xFF71_58C4,
-        image: 0xFF00_5F53,
-        rtf: 0xFFE3_6A6A,
-        text: 0xFF2C_5F9A,
-        url: 0xFF23_6952,
+        color: 0xFF42_144A,
+        file: 0xFF1F_2252,
+        html: 0xFF47_240E,
+        image: 0xFF45_1724,
+        rtf: 0xFF10_3A4A,
+        text: 0xFF17_2B4D,
+        url: 0xFF10_3626,
     };
 
     pub const SIDE_ICON: Self = Self {
-        color: 0xFFFF_ABAE,
-        file: 0xFFFD_DB72,
-        html: 0xFFC6_8EFD,
-        image: 0xFF40_A578,
-        rtf: 0xFFFF_9B9B,
-        text: 0xFF57_8FCA,
-        url: 0xFF67_AE6E,
+        color: 0xFFA2_1CAF,
+        file: 0xFF43_38CA,
+        html: 0xFFC2_410C,
+        image: 0xFFBE_123C,
+        rtf: 0xFF0E_7490,
+        text: 0xFF1D_4ED8,
+        url: 0xFF04_7857,
     };
 
     pub fn for_kind(&self, kind: PasteKind) -> ArgbColor {
@@ -573,6 +575,51 @@ pub struct ThemePalette {
     pub paste_type_side_icon: PasteTypeColorSet,
     pub brand_gradient: BrandGradient,
     pub muted_text: ArgbColor,
+}
+
+impl ThemePalette {
+    pub const LIGHT_UNKNOWN_SIDE_BAR: ArgbColor = 0xFFE2_E8F0;
+    pub const DARK_UNKNOWN_SIDE_BAR: ArgbColor = 0xFF26_2E3B;
+
+    pub const LIGHT_UNKNOWN_ICON: IconColorPair = IconColorPair {
+        bg_color: 0xFFF1_F5F9,
+        color: 0xFF47_5569,
+    };
+
+    pub const DARK_UNKNOWN_ICON: IconColorPair = IconColorPair {
+        bg_color: 0xFF33_3E4F,
+        color: 0xFFCB_D5E1,
+    };
+
+    /// Resolves the fallback card header background ARGB for any [`PasteKind`],
+    /// returning the neutral Slate fallback for [`PasteKind::Unknown`].
+    pub fn header_background_for_kind(&self, kind: PasteKind) -> ArgbColor {
+        match kind {
+            PasteKind::Unknown => {
+                if self.is_dark {
+                    Self::DARK_UNKNOWN_SIDE_BAR
+                } else {
+                    Self::LIGHT_UNKNOWN_SIDE_BAR
+                }
+            }
+            other => self.paste_type_side_bar.for_kind(other),
+        }
+    }
+
+    /// Resolves the default type icon badge color pair for any [`PasteKind`],
+    /// returning the neutral Slate fallback for [`PasteKind::Unknown`].
+    pub fn type_icon_for_kind(&self, kind: PasteKind) -> IconColorPair {
+        match kind {
+            PasteKind::Unknown => {
+                if self.is_dark {
+                    Self::DARK_UNKNOWN_ICON
+                } else {
+                    Self::LIGHT_UNKNOWN_ICON
+                }
+            }
+            other => self.paste_type_icons.for_kind(other),
+        }
+    }
 }
 
 /// Builds the full [`ThemePalette`] for light (`is_dark == false`) or dark (`is_dark == true`).
@@ -703,5 +750,73 @@ mod tests {
         assert!(resolve_theme_palette(ThemeMode::Dark, false).is_dark);
         assert!(!resolve_theme_palette(ThemeMode::System, false).is_dark);
         assert!(resolve_theme_palette(ThemeMode::System, true).is_dark);
+    }
+
+    #[test]
+    fn paste_type_palettes_meet_wcag_aa_contrast_in_light_and_dark() {
+        fn luminance(argb: ArgbColor) -> f64 {
+            let lin = |ch: u32| {
+                let c = (ch as f64) / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin((argb >> 16) & 0xFF)
+                + 0.7152 * lin((argb >> 8) & 0xFF)
+                + 0.0722 * lin(argb & 0xFF)
+        }
+
+        fn contrast(a: ArgbColor, b: ArgbColor) -> f64 {
+            let (l1, l2) = (luminance(a), luminance(b));
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+
+        let kinds = [
+            PasteKind::Text,
+            PasteKind::Image,
+            PasteKind::File,
+            PasteKind::Url,
+            PasteKind::Color,
+            PasteKind::Html,
+            PasteKind::Rtf,
+            PasteKind::Unknown,
+        ];
+
+        for is_dark in [false, true] {
+            let palette = theme_palette(is_dark);
+            let text_fg = if is_dark { 0xFFFF_FFFF } else { 0xFF00_0000 };
+
+            assert_eq!(
+                palette.header_background_for_kind(PasteKind::Unknown),
+                if is_dark {
+                    ThemePalette::DARK_UNKNOWN_SIDE_BAR
+                } else {
+                    ThemePalette::LIGHT_UNKNOWN_SIDE_BAR
+                }
+            );
+            assert_eq!(
+                palette.type_icon_for_kind(PasteKind::Unknown),
+                if is_dark {
+                    ThemePalette::DARK_UNKNOWN_ICON
+                } else {
+                    ThemePalette::LIGHT_UNKNOWN_ICON
+                }
+            );
+
+            for kind in kinds {
+                let bar = palette.header_background_for_kind(kind);
+                let icon = palette.type_icon_for_kind(kind);
+                assert!(
+                    contrast(bar, text_fg) >= 12.0,
+                    "header text contrast too low for {kind:?} (is_dark={is_dark})"
+                );
+                assert!(
+                    contrast(icon.bg_color, icon.color) >= 4.5,
+                    "icon badge contrast too low for {kind:?} (is_dark={is_dark})"
+                );
+            }
+        }
     }
 }

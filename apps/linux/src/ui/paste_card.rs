@@ -713,7 +713,7 @@ fn build_loading_skeleton(
 fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
     let card = ctx.card;
     let palette = ctx.palette;
-    let default_bg = ArgbColor::from_u32(palette.paste_type_side_bar.for_kind(card.kind));
+    let default_bg = ArgbColor::from_u32(palette.header_background_for_kind(card.kind));
     let header_bg = ctx
         .cached_source_icon
         .and_then(|icon| icon.dominant_color)
@@ -885,7 +885,7 @@ fn build_card_header(ctx: &CardRenderContext<'_>) -> gtk4::Box {
         pic.set_margin_end(12);
         header.append(&pic);
     } else {
-        let pair = palette.paste_type_icons.for_kind(card.kind);
+        let pair = palette.type_icon_for_kind(card.kind);
         let icon_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         icon_box.add_css_class("cp-card-type-icon-box");
         icon_box.set_vexpand(true);
