@@ -1,10 +1,13 @@
 //! Pure-Rust Main Window metrics, router, URL builders, changelog parser, share platforms,
 //! shortcut key capture helpers, and QR bitmap rendering matching Kotlin Desktop 1:1.
 
+use std::path::PathBuf;
+
 use crosspaste_ui_core::{ChangelogEntry, ShortcutAction, ShortcutKeyViewModel};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::icons::CrossPasteIcon;
+use crate::layout_metrics::MonitorGeometry;
 
 /// Exact 1:1 Main Window geometry constants matching Kotlin `DesktopAppSize.kt`,
 /// `CrossPasteMainWindowContent.kt`, and `MainWindow.kt`.
@@ -796,6 +799,116 @@ pub fn render_qr_code_rgba(payload: &str, pixel_size: i32, quiet_zone: i32) -> O
     })
 }
 
+/// Decides whether a new `show_pairing_code_seq` should wake up the Main Window.
+///
+/// The initial snapshot (`prev == None`) only records the baseline without spuriously opening the
+/// window; any subsequent increase (including the very first `0 -> 1` remote request) wakes up.
+pub fn should_wake_on_pairing_code_seq(prev: Option<u64>, next: u64) -> bool {
+    prev.is_some_and(|p| next > p)
+}
+
+/// Classified action for files dropped onto the Main Window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MainWindowDropAction {
+    ImportSingle(PathBuf),
+    SyncFiles(Vec<PathBuf>),
+}
+
+/// Classifies dropped file paths: only a single `.data` archive (or a single file dropped directly
+/// onto the Import page) enters the import flow; multi-file drops and normal files sync all paths.
+pub fn classify_dropped_paths(
+    paths: Vec<PathBuf>,
+    on_import_route: bool,
+) -> Option<MainWindowDropAction> {
+    if paths.is_empty() {
+        return None;
+    }
+    if paths.len() == 1 {
+        let is_data_ext = paths[0]
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("data"));
+        if on_import_route || is_data_ext {
+            return Some(MainWindowDropAction::ImportSingle(
+                paths.into_iter().next().unwrap(),
+            ));
+        }
+    }
+    Some(MainWindowDropAction::SyncFiles(paths))
+}
+
+/// Computes the usable logical height of `monitor`, intersecting with the X11 `_NET_WORKAREA`
+/// rectangle (in X11 device pixels) when available so non-resizable windows never exceed the
+/// monitor's workarea behind panels/taskbars.
+pub fn effective_usable_logical_height(
+    monitor: MonitorGeometry,
+    x11_workarea_device: Option<(i32, i32, i32, i32)>,
+) -> i32 {
+    let scale = monitor.scale_factor.max(1);
+    if let Some((wx, wy, ww, wh)) = x11_workarea_device
+        && ww > 0
+        && wh > 0
+    {
+        let (mx, my, mw, mh) = monitor.device_rect();
+        let left = mx.max(wx);
+        let top = my.max(wy);
+        let right = mx.saturating_add(mw).min(wx.saturating_add(ww));
+        let bottom = my.saturating_add(mh).min(wy.saturating_add(wh));
+        if right > left && bottom > top {
+            return (bottom - top) / scale;
+        }
+    }
+    monitor.height
+}
+
+/// Validates and formats a configured UI font family for GTK CSS (`"Font Name", sans-serif`).
+/// Returns `None` for empty/default/system values or strings containing control characters.
+pub fn format_css_font_family(font: &str) -> Option<String> {
+    let trimmed = font.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("system")
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(format!("\"{escaped}\", sans-serif"))
+}
+
+/// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling one
+/// network interface checkbox (1:1 with Kotlin `NetworkSettingsContentView.kt`).
+pub fn compute_network_interface_toggle(
+    current_interfaces: &[String],
+    interface_name: &str,
+    checked: bool,
+) -> (Vec<String>, bool) {
+    let mut next = current_interfaces.to_vec();
+    if checked {
+        if !next.iter().any(|n| n == interface_name) {
+            next.push(interface_name.to_owned());
+        }
+    } else {
+        next.retain(|n| n != interface_name);
+    }
+    let enable_discovery = !next.is_empty();
+    (next, enable_discovery)
+}
+
+/// Computes the updated `(use_network_interfaces, enable_discovery)` pair when toggling the
+/// discovery switch itself (1:1 with Kotlin `NetworkSettingsContentView.kt`).
+pub fn compute_discovery_toggle(
+    available_interfaces: &[String],
+    enabled: bool,
+) -> (Vec<String>, bool) {
+    if enabled {
+        let next = available_interfaces.first().cloned().into_iter().collect();
+        (next, true)
+    } else {
+        (Vec::new(), false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crosspaste_ui_core::current_platform_key_catalog;
@@ -953,5 +1066,103 @@ mod tests {
         assert_eq!(&qr.rgba[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
         // Must contain dark modules.
         assert!(qr.rgba.as_chunks::<4>().0.contains(&[0, 0, 0, 0xFF]));
+    }
+
+    #[test]
+    fn remote_pairing_code_seq_wakes_on_first_zero_to_one_increment() {
+        assert!(!should_wake_on_pairing_code_seq(None, 0));
+        assert!(!should_wake_on_pairing_code_seq(None, 2));
+        assert!(!should_wake_on_pairing_code_seq(Some(0), 0));
+        assert!(should_wake_on_pairing_code_seq(Some(0), 1));
+        assert!(!should_wake_on_pairing_code_seq(Some(1), 1));
+        assert!(should_wake_on_pairing_code_seq(Some(1), 2));
+    }
+
+    #[test]
+    fn classify_dropped_paths_keeps_all_files_for_multifile_drop() {
+        assert_eq!(classify_dropped_paths(vec![], false), None);
+
+        let single_data = vec![PathBuf::from("/tmp/backup.data")];
+        assert_eq!(
+            classify_dropped_paths(single_data.clone(), false),
+            Some(MainWindowDropAction::ImportSingle(PathBuf::from(
+                "/tmp/backup.data"
+            )))
+        );
+
+        let two_files = vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.png")];
+        assert_eq!(
+            classify_dropped_paths(two_files.clone(), false),
+            Some(MainWindowDropAction::SyncFiles(two_files.clone()))
+        );
+        // Even on ImportData page, dropping multiple files syncs all rather than importing one.
+        assert_eq!(
+            classify_dropped_paths(two_files.clone(), true),
+            Some(MainWindowDropAction::SyncFiles(two_files))
+        );
+    }
+
+    #[test]
+    fn effective_usable_logical_height_respects_x11_workarea_and_hidpi() {
+        let mon = MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            scale_factor: 1,
+        };
+        // Openbox 1280x640 workarea leaves 640 usable height -> clamped to 608 (<= 640).
+        let usable = effective_usable_logical_height(mon, Some((0, 0, 1280, 640)));
+        assert_eq!(usable, 640);
+        assert_eq!(MainWindowMetrics::clamped_logical_size(usable), (600, 608));
+
+        // HiDPI 2x monitor (2560x1600 device, 1280x800 logical) with 120px device panel -> 740 logical.
+        let hidpi = MonitorGeometry {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            scale_factor: 2,
+        };
+        assert_eq!(
+            effective_usable_logical_height(hidpi, Some((0, 0, 2560, 1480))),
+            740
+        );
+        assert_eq!(effective_usable_logical_height(mon, None), 720);
+    }
+
+    #[test]
+    fn format_css_font_family_sanitizes_and_skips_system_defaults() {
+        assert_eq!(format_css_font_family(""), None);
+        assert_eq!(format_css_font_family("  System "), None);
+        assert_eq!(format_css_font_family("default"), None);
+        assert_eq!(format_css_font_family("Bad\nFont"), None);
+        assert_eq!(
+            format_css_font_family("Noto Sans CJK SC"),
+            Some("\"Noto Sans CJK SC\", sans-serif".into())
+        );
+        assert_eq!(
+            format_css_font_family(r#"My "Quoted" Font"#),
+            Some(r#""My \"Quoted\" Font", sans-serif"#.into())
+        );
+    }
+
+    #[test]
+    fn network_interface_and_discovery_toggles_stay_in_sync() {
+        let (ifaces, disc) = compute_network_interface_toggle(&["eth0".into()], "eth0", false);
+        assert!(ifaces.is_empty());
+        assert!(!disc);
+
+        let (ifaces2, disc2) = compute_network_interface_toggle(&[], "eth0", true);
+        assert_eq!(ifaces2, vec!["eth0"]);
+        assert!(disc2);
+
+        let (ifaces3, disc3) = compute_discovery_toggle(&["eth0".into(), "wlan0".into()], true);
+        assert_eq!(ifaces3, vec!["eth0"]);
+        assert!(disc3);
+
+        let (ifaces4, disc4) = compute_discovery_toggle(&["eth0".into()], false);
+        assert!(ifaces4.is_empty());
+        assert!(!disc4);
     }
 }

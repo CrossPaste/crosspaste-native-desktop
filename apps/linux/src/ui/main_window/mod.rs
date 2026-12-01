@@ -14,6 +14,7 @@ pub mod widgets;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,9 +38,12 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use crate::icons::CrossPasteIcon;
+use crate::layout_metrics::{MonitorGeometry, select_active_monitor};
 use crate::lifecycle::AppLifecycleController;
 use crate::main_window_model::{
-    CrossPasteWebUrl, MainWindowMetrics, MainWindowRoute, MainWindowRouter, MainWindowTrigger,
+    CrossPasteWebUrl, MainWindowDropAction, MainWindowMetrics, MainWindowRoute, MainWindowRouter,
+    MainWindowTrigger, classify_dropped_paths, effective_usable_logical_height,
+    should_wake_on_pairing_code_seq,
 };
 use crate::session::DisplayServer;
 use crate::ui::icons::icon_image;
@@ -221,6 +225,33 @@ pub struct InitiatorPairingModalState {
     pub recovery: crosspaste_ui_core::PairingV3Recovery,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenOverlayKey {
+    Initiator {
+        session_id: String,
+        peer_name: String,
+        fingerprint: String,
+        submitting: bool,
+        error_message: Option<String>,
+        recovery: crosspaste_ui_core::PairingV3Recovery,
+        locale: String,
+    },
+    Acceptor {
+        session_id: String,
+        peer_display_name: String,
+        pin: Option<String>,
+        state: PairingSessionState,
+        fingerprint: String,
+        locale: String,
+    },
+}
+
+struct ActiveTokenOverlay {
+    key: TokenOverlayKey,
+    countdown_label: gtk4::Label,
+    expires_at_ms: i64,
+}
+
 /// Owns the GTK4 Main Window, its navigation router, reactive subscriptions, and overlays.
 pub struct MainWindowController {
     pub window: gtk4::Window,
@@ -272,11 +303,14 @@ pub struct MainWindowController {
     pub import_progress: Cell<f32>,
     pub last_import_result: RefCell<Option<ImportResult>>,
     pub initiator_modal: RefCell<Option<InitiatorPairingModalState>>,
+    active_token_overlay: RefCell<Option<ActiveTokenOverlay>>,
     pub dismissed_acceptor_session_id: RefCell<Option<String>>,
-    last_show_pairing_code_seq: Cell<u64>,
+    last_show_pairing_code_seq: Cell<Option<u64>>,
     pairing_code_active: Cell<bool>,
     pairing_countdown_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
+    height_commit_debounce: RefCell<Option<glib::SourceId>>,
+    pub height_slider_dragging: Cell<bool>,
     previewing_search_height: Cell<bool>,
 }
 
@@ -289,7 +323,7 @@ impl MainWindowController {
         initial_locale: String,
         callbacks: MainWindowCallbacks,
     ) -> Rc<Self> {
-        let usable_h = active_monitor_usable_height();
+        let usable_h = active_monitor_usable_height(display_server);
         let (win_w, win_h) = MainWindowMetrics::clamped_logical_size(usable_h);
 
         let window = gtk4::Window::builder()
@@ -454,11 +488,14 @@ impl MainWindowController {
             import_progress: Cell::new(0.0),
             last_import_result: RefCell::new(None),
             initiator_modal: RefCell::new(None),
+            active_token_overlay: RefCell::new(None),
             dismissed_acceptor_session_id: RefCell::new(None),
-            last_show_pairing_code_seq: Cell::new(0),
+            last_show_pairing_code_seq: Cell::new(None),
             pairing_code_active: Cell::new(false),
             pairing_countdown_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
+            height_commit_debounce: RefCell::new(None),
+            height_slider_dragging: Cell::new(false),
             previewing_search_height: Cell::new(false),
         });
 
@@ -522,7 +559,10 @@ impl MainWindowController {
     }
 
     fn wire_drop_target(self: &Rc<Self>) {
-        let drop_target = gtk4::DropTarget::new(gio::File::static_type(), gdk::DragAction::COPY);
+        let drop_target = gtk4::DropTarget::builder()
+            .actions(gdk::DragAction::COPY)
+            .build();
+        drop_target.set_types(&[gdk::FileList::static_type(), gio::File::static_type()]);
         {
             let ctrl = self.clone();
             drop_target.connect_enter(move |_, _, _| {
@@ -547,24 +587,25 @@ impl MainWindowController {
             let ctrl = self.clone();
             drop_target.connect_drop(move |_, value, _, _| {
                 ctrl.drop_overlay.set_visible(false);
-                let Ok(file) = value.get::<gio::File>() else {
-                    return false;
-                };
-                let Some(path) = file.path() else {
-                    return false;
-                };
-                let path_str = path.to_string_lossy().into_owned();
-                let is_data_ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("data"));
-                if ctrl.router.borrow().current_route() == MainWindowRoute::ImportData
-                    || is_data_ext
-                {
-                    ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
-                    ctrl.spawn_import_pastes(path_str);
+                let paths: Vec<PathBuf> = if let Ok(list) = value.get::<gdk::FileList>() {
+                    list.files().into_iter().filter_map(|f| f.path()).collect()
+                } else if let Ok(file) = value.get::<gio::File>() {
+                    file.path().into_iter().collect()
                 } else {
-                    ctrl.spawn_consume_dropped_file(path_str);
+                    return false;
+                };
+                let on_import = ctrl.router.borrow().current_route() == MainWindowRoute::ImportData;
+                let Some(action) = classify_dropped_paths(paths, on_import) else {
+                    return false;
+                };
+                match action {
+                    MainWindowDropAction::ImportSingle(path) => {
+                        ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
+                        ctrl.spawn_import_pastes(path.to_string_lossy().into_owned());
+                    }
+                    MainWindowDropAction::SyncFiles(file_paths) => {
+                        ctrl.spawn_consume_dropped_files(file_paths);
+                    }
                 }
                 true
             });
@@ -628,7 +669,7 @@ impl MainWindowController {
         trigger: MainWindowTrigger,
         activation_token: Option<String>,
     ) {
-        let usable_h = active_monitor_usable_height();
+        let usable_h = active_monitor_usable_height(self.display_server);
         let (win_w, win_h) = MainWindowMetrics::clamped_logical_size(usable_h);
         self.window.set_default_size(win_w, win_h);
         self.window.set_size_request(win_w, win_h);
@@ -742,9 +783,23 @@ impl MainWindowController {
     }
 
     pub fn on_settings_updated(self: &Rc<Self>, snapshot: SettingsSnapshot) {
-        *self.settings.borrow_mut() = Some(snapshot);
+        let prev = self.settings.borrow().clone();
+        *self.settings.borrow_mut() = Some(snapshot.clone());
         self.render_sidebar();
         let route = self.router.borrow().current_route();
+        // Do not destroy the active Appearance height slider mid-drag when an echoed height-only
+        // snapshot arrives.
+        if route == MainWindowRoute::AppearanceSettings
+            && (self.height_slider_dragging.get() || self.previewing_search_height.get())
+            && prev.as_ref().is_some_and(|p| {
+                p.theme_mode == snapshot.theme_mode
+                    && p.font == snapshot.font
+                    && p.show_paste_panel_button == snapshot.show_paste_panel_button
+                    && p.paste_panel_button_size == snapshot.paste_panel_button_size
+            })
+        {
+            return;
+        }
         if matches!(
             route,
             MainWindowRoute::Settings
@@ -905,9 +960,44 @@ impl MainWindowController {
             }
         });
         *self.height_preview_hide_source.borrow_mut() = Some(id);
+
+        // Schedule a short debounced persist as a fallback (handles keyboard slider adjustments
+        // and any compositor where pointer release occurs outside the Scale widget).
+        if let Some(src) = self.height_commit_debounce.borrow_mut().take() {
+            src.remove();
+        }
+        let ctrl_save = Rc::downgrade(self);
+        let save_id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+            if let Some(ctrl) = ctrl_save.upgrade() {
+                ctrl.height_commit_debounce.borrow_mut().take();
+                if !ctrl.height_slider_dragging.get() {
+                    ctrl.commit_search_height(height);
+                }
+            }
+        });
+        *self.height_commit_debounce.borrow_mut() = Some(save_id);
+    }
+
+    pub fn commit_search_height(&self, height: u32) {
+        if let Some(src) = self.height_commit_debounce.borrow_mut().take() {
+            src.remove();
+        }
+        if self
+            .settings
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.search_window_height == height)
+        {
+            return;
+        }
+        self.update_settings_patch(SettingsPatch {
+            search_window_height: Some(height),
+            ..Default::default()
+        });
     }
 
     fn end_search_height_preview(&self) {
+        self.height_slider_dragging.set(false);
         if let Some(src) = self.height_preview_hide_source.borrow_mut().take() {
             src.remove();
         }
@@ -965,7 +1055,7 @@ impl MainWindowController {
                 ctrl.render_content();
             }
             if has_modal {
-                ctrl.render_token_overlay();
+                ctrl.refresh_token_overlay_countdown();
             }
             glib::ControlFlow::Continue
         });
@@ -1339,9 +1429,8 @@ impl MainWindowController {
     }
 
     fn handle_devices_snapshot(self: &Rc<Self>, snapshot: DevicesSnapshot) {
-        let prev_seq = self.last_show_pairing_code_seq.get();
         let next_seq = snapshot.show_pairing_code_seq;
-        self.last_show_pairing_code_seq.set(next_seq);
+        let prev_seq = self.last_show_pairing_code_seq.replace(Some(next_seq));
 
         let has_incoming_acceptor = snapshot.pairing_sessions.iter().any(|s| {
             s.role == PairingRole::Acceptor
@@ -1354,7 +1443,7 @@ impl MainWindowController {
 
         // Remote `/sync/showPairingCode` wakeup: open Main Window with `MainWindowTrigger::System`
         // so we do NOT falsely re-arm the local acceptance window.
-        if next_seq > prev_seq && prev_seq > 0 {
+        if should_wake_on_pairing_code_seq(prev_seq, next_seq) {
             self.show_route(
                 MainWindowRoute::PairingCode,
                 MainWindowTrigger::System,
@@ -1735,23 +1824,90 @@ impl MainWindowController {
     }
 
     pub fn render_token_overlay(self: &Rc<Self>) {
-        clear_box(&self.token_overlay_host);
+        let locale = self.locale_code.borrow().clone();
 
         if let Some(modal) = self.initiator_modal.borrow().clone() {
-            let widget = devices_pages::build_initiator_pin_overlay(self, &modal);
+            let key = TokenOverlayKey::Initiator {
+                session_id: modal.session_id.clone(),
+                peer_name: modal.peer_name.clone(),
+                fingerprint: modal.fingerprint.clone(),
+                submitting: modal.submitting,
+                error_message: modal.error_message.clone(),
+                recovery: modal.recovery,
+                locale,
+            };
+            if let Some(active) = self.active_token_overlay.borrow_mut().as_mut()
+                && active.key == key
+            {
+                active.expires_at_ms = modal.pin_expires_at;
+                devices_pages::update_pairing_countdown_label(
+                    self,
+                    &active.countdown_label,
+                    active.expires_at_ms,
+                );
+                self.token_overlay_host.set_visible(true);
+                return;
+            }
+            clear_box(&self.token_overlay_host);
+            let (widget, countdown_label) =
+                devices_pages::build_initiator_pin_overlay(self, &modal);
             self.token_overlay_host.append(&widget);
             self.token_overlay_host.set_visible(true);
+            *self.active_token_overlay.borrow_mut() = Some(ActiveTokenOverlay {
+                key,
+                countdown_label,
+                expires_at_ms: modal.pin_expires_at,
+            });
             return;
         }
 
         if let Some(session) = self.active_acceptor_session() {
-            let widget = devices_pages::build_acceptor_pin_overlay(self, &session);
+            let key = TokenOverlayKey::Acceptor {
+                session_id: session.session_id.clone(),
+                peer_display_name: session.peer_display_name.clone(),
+                pin: session.pin.clone(),
+                state: session.state,
+                fingerprint: session.peer_key_fingerprint_display.clone(),
+                locale,
+            };
+            if let Some(active) = self.active_token_overlay.borrow_mut().as_mut()
+                && active.key == key
+            {
+                active.expires_at_ms = session.pin_expires_at;
+                devices_pages::update_pairing_countdown_label(
+                    self,
+                    &active.countdown_label,
+                    active.expires_at_ms,
+                );
+                self.token_overlay_host.set_visible(true);
+                return;
+            }
+            clear_box(&self.token_overlay_host);
+            let (widget, countdown_label) =
+                devices_pages::build_acceptor_pin_overlay(self, &session);
             self.token_overlay_host.append(&widget);
             self.token_overlay_host.set_visible(true);
+            *self.active_token_overlay.borrow_mut() = Some(ActiveTokenOverlay {
+                key,
+                countdown_label,
+                expires_at_ms: session.pin_expires_at,
+            });
             return;
         }
 
+        clear_box(&self.token_overlay_host);
+        *self.active_token_overlay.borrow_mut() = None;
         self.token_overlay_host.set_visible(false);
+    }
+
+    fn refresh_token_overlay_countdown(&self) {
+        if let Some(active) = self.active_token_overlay.borrow().as_ref() {
+            devices_pages::update_pairing_countdown_label(
+                self,
+                &active.countdown_label,
+                active.expires_at_ms,
+            );
+        }
     }
 
     pub fn close_initiator_modal(self: &Rc<Self>) {
@@ -1933,7 +2089,7 @@ impl MainWindowController {
         });
     }
 
-    fn spawn_consume_dropped_file(&self, path: String) {
+    fn spawn_consume_dropped_files(&self, file_paths: Vec<PathBuf>) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
         };
@@ -1941,7 +2097,7 @@ impl MainWindowController {
         let ok_title = self.translate("copy_successful");
         std::thread::spawn(move || {
             let payload = DroppedPastePayload {
-                file_paths: vec![std::path::PathBuf::from(path)],
+                file_paths,
                 ..Default::default()
             };
             match host.consume_dropped_content(payload) {
@@ -2231,20 +2387,41 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn active_monitor_usable_height() -> i32 {
-    let Some(display) = gdk::Display::default() else {
-        return MainWindowMetrics::DEFAULT_HEIGHT + MainWindowMetrics::CLAMP_MARGIN;
+fn active_monitor_usable_height(display_server: DisplayServer) -> i32 {
+    let pointer = if display_server == DisplayServer::X11 {
+        x11_window::query_x11_pointer_position()
+    } else {
+        None
     };
-    let monitors = display.monitors();
-    for i in 0..monitors.n_items() {
-        if let Some(obj) = monitors.item(i)
-            && let Ok(mon) = obj.downcast::<gdk::Monitor>()
-        {
-            let g = mon.geometry();
-            if g.height() > 0 {
-                return g.height();
+
+    let mut monitors_list = Vec::new();
+    if let Some(display) = gdk::Display::default() {
+        let monitors = display.monitors();
+        for i in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(i)
+                && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+            {
+                let g = mon.geometry();
+                monitors_list.push(MonitorGeometry {
+                    x: g.x(),
+                    y: g.y(),
+                    width: g.width(),
+                    height: g.height(),
+                    scale_factor: mon.scale_factor().max(1),
+                });
             }
         }
     }
-    MainWindowMetrics::DEFAULT_HEIGHT + MainWindowMetrics::CLAMP_MARGIN
+
+    if monitors_list.is_empty() {
+        return MainWindowMetrics::DEFAULT_HEIGHT + MainWindowMetrics::CLAMP_MARGIN;
+    }
+
+    let active_mon = select_active_monitor(&monitors_list, pointer);
+    let x11_workarea = if display_server == DisplayServer::X11 {
+        x11_window::query_x11_workarea()
+    } else {
+        None
+    };
+    effective_usable_logical_height(active_mon, x11_workarea)
 }

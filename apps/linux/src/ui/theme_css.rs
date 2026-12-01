@@ -7,12 +7,18 @@ use crosspaste_ui_core::{ThemePalette, with_alpha};
 
 use crate::color::{ArgbColor, format_css_u32};
 use crate::layout_metrics::SearchWindowMetrics;
+use crate::main_window_model::format_css_font_family;
 
 /// Progress bar fill color matching Kotlin `PasteProgressbar.kt` (`Color(0xFFC3FF93)`).
 pub const SYNC_PROGRESS_FILL_ARGB: u32 = 0xFFC3_FF93;
 
-/// Generates the complete application CSS for the active [`ThemePalette`] and [`SearchWindowMetrics`].
-pub fn build_search_window_css(palette: &ThemePalette, metrics: SearchWindowMetrics) -> String {
+/// Generates the complete application CSS for the active [`ThemePalette`], [`SearchWindowMetrics`],
+/// and optional user-configured font family.
+pub fn build_search_window_css(
+    palette: &ThemePalette,
+    metrics: SearchWindowMetrics,
+    font_family: &str,
+) -> String {
     let general_bg = format_css_u32(palette.ui.general_background);
     let general_fg = ArgbColor::from_u32(palette.ui.general_background)
         .best_text_color()
@@ -92,11 +98,19 @@ pub fn build_search_window_css(palette: &ThemePalette, metrics: SearchWindowMetr
     let success_color = format_css_u32(palette.success.color);
     let warning_color = format_css_u32(palette.warning.color);
     let info_color = format_css_u32(palette.info.color);
+    let font_rule = format_css_font_family(font_family)
+        .map(|fam| {
+            format!(
+                "window.cp-search-window, window.cp-main-window {{\n    font-family: {fam};\n}}\n"
+            )
+        })
+        .unwrap_or_default();
     let card_size = metrics.card_size;
     let card_title_h = metrics.card_title_height;
 
     format!(
         r#"
+{font_rule}
 window.cp-search-window {{
     background-color: {general_bg};
     color: {on_surface};
@@ -1066,14 +1080,19 @@ mod tests {
     #[test]
     fn generates_valid_light_and_dark_css_with_card_metrics() {
         let light_css =
-            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default());
+            build_search_window_css(&theme_palette(false), SearchWindowMetrics::default(), "");
         assert!(light_css.contains("min-width: 252px;"));
         assert!(light_css.contains("min-height: 60px;"));
         assert!(light_css.contains("rgba(195, 255, 147, 1.000)"));
+        assert!(!light_css.contains("font-family: \""));
 
-        let dark_css =
-            build_search_window_css(&theme_palette(true), SearchWindowMetrics::from_height(400));
+        let dark_css = build_search_window_css(
+            &theme_palette(true),
+            SearchWindowMetrics::from_height(400),
+            "Inter",
+        );
         assert!(dark_css.contains("min-width: 320px;"));
+        assert!(dark_css.contains("font-family: \"Inter\", sans-serif;"));
     }
 
     #[test]

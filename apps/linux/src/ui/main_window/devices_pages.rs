@@ -759,11 +759,11 @@ pub fn build_pairing_code_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     root.upcast()
 }
 
-/// Builds the Pairing v3 Initiator PIN input modal overlay.
+/// Builds the Pairing v3 Initiator PIN input modal overlay and returns `(root, countdown_label)`.
 pub fn build_initiator_pin_overlay(
     ctrl: &Rc<MainWindowController>,
     modal: &InitiatorPairingModalState,
-) -> gtk4::Widget {
+) -> (gtk4::Widget, gtk4::Label) {
     let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     center.set_halign(gtk4::Align::Center);
     center.set_valign(gtk4::Align::Center);
@@ -800,18 +800,11 @@ pub fn build_initiator_pin_overlay(
         card.append(&fp);
     }
 
-    let now_ms = now_epoch_ms();
-    if modal.pin_expires_at > now_ms {
-        let secs = ((modal.pin_expires_at - now_ms + 999) / 1000).max(0);
-        let exp = gtk4::Label::new(Some(&ctrl.translate_arg(
-            "pairing_v3_expires_in",
-            "seconds",
-            &secs.to_string(),
-        )));
-        exp.add_css_class("cp-muted");
-        exp.set_xalign(0.0);
-        card.append(&exp);
-    }
+    let countdown_lbl = gtk4::Label::new(None);
+    countdown_lbl.add_css_class("cp-muted");
+    countdown_lbl.set_xalign(0.0);
+    update_pairing_countdown_label(ctrl, &countdown_lbl, modal.pin_expires_at);
+    card.append(&countdown_lbl);
 
     let pin_entry = gtk4::Entry::new();
     pin_entry.set_placeholder_text(Some("000000"));
@@ -828,6 +821,14 @@ pub fn build_initiator_pin_overlay(
         });
     }
     card.append(&pin_entry);
+    if !modal.submitting {
+        let entry_weak = pin_entry.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(entry) = entry_weak.upgrade() {
+                entry.grab_focus();
+            }
+        });
+    }
 
     if let Some(err) = &modal.error_message {
         let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -898,14 +899,14 @@ pub fn build_initiator_pin_overlay(
 
     card.append(&btn_row);
     center.append(&card);
-    center.upcast()
+    (center.upcast(), countdown_lbl)
 }
 
-/// Builds the Pairing v3 Acceptor PIN display overlay when another device requests pairing.
+/// Builds the Pairing v3 Acceptor PIN display overlay and returns `(root, countdown_label)`.
 pub fn build_acceptor_pin_overlay(
     ctrl: &Rc<MainWindowController>,
     session: &PairingSessionViewModel,
-) -> gtk4::Widget {
+) -> (gtk4::Widget, gtk4::Label) {
     let center = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     center.set_halign(gtk4::Align::Center);
     center.set_valign(gtk4::Align::Center);
@@ -947,18 +948,11 @@ pub fn build_acceptor_pin_overlay(
         card.append(&fp);
     }
 
-    let now_ms = now_epoch_ms();
-    if session.pin_expires_at > now_ms {
-        let secs = ((session.pin_expires_at - now_ms + 999) / 1000).max(0);
-        let exp = gtk4::Label::new(Some(&ctrl.translate_arg(
-            "pairing_v3_expires_in",
-            "seconds",
-            &secs.to_string(),
-        )));
-        exp.add_css_class("cp-muted");
-        exp.set_halign(gtk4::Align::Center);
-        card.append(&exp);
-    }
+    let countdown_lbl = gtk4::Label::new(None);
+    countdown_lbl.add_css_class("cp-muted");
+    countdown_lbl.set_halign(gtk4::Align::Center);
+    update_pairing_countdown_label(ctrl, &countdown_lbl, session.pin_expires_at);
+    card.append(&countdown_lbl);
 
     let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     btn_row.set_halign(gtk4::Align::End);
@@ -1003,7 +997,23 @@ pub fn build_acceptor_pin_overlay(
     card.append(&btn_row);
 
     center.append(&card);
-    center.upcast()
+    (center.upcast(), countdown_lbl)
+}
+
+/// Updates a Pairing v3 countdown label in place without rebuilding the surrounding overlay.
+pub fn update_pairing_countdown_label(
+    ctrl: &MainWindowController,
+    label: &gtk4::Label,
+    expires_at_ms: i64,
+) {
+    let now_ms = now_epoch_ms();
+    if expires_at_ms > now_ms {
+        let secs = ((expires_at_ms - now_ms + 999) / 1000).max(0);
+        label.set_text(&ctrl.translate_arg("pairing_v3_expires_in", "seconds", &secs.to_string()));
+        label.set_visible(true);
+    } else {
+        label.set_visible(false);
+    }
 }
 
 fn info_kv_row(label: &str, value: &str) -> gtk4::Widget {

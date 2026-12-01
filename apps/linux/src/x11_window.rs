@@ -22,6 +22,45 @@ pub fn query_x11_pointer_position() -> Option<(i32, i32)> {
     Some((i32::from(reply.root_x), i32::from(reply.root_y)))
 }
 
+/// Returns the active EWMH `_NET_WORKAREA` rectangle `(x, y, width, height)` in X11 device pixels
+/// for the current desktop, if published by the window manager.
+pub fn query_x11_workarea() -> Option<(i32, i32, i32, i32)> {
+    let (conn, screen_num) = RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+
+    let net_workarea = intern_atom(&conn, b"_NET_WORKAREA")?;
+    let current_desktop = intern_atom(&conn, b"_NET_CURRENT_DESKTOP")
+        .and_then(|atom| {
+            conn.get_property(false, root, atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()?
+                .reply()
+                .ok()?
+                .value32()?
+                .next()
+        })
+        .unwrap_or(0) as usize;
+
+    let reply = conn
+        .get_property(false, root, net_workarea, AtomEnum::CARDINAL, 0, 64)
+        .ok()?
+        .reply()
+        .ok()?;
+    let values: Vec<u32> = reply.value32()?.collect();
+    if values.len() < 4 {
+        return None;
+    }
+    let base = if (current_desktop + 1) * 4 <= values.len() {
+        current_desktop * 4
+    } else {
+        0
+    };
+    let x = values[base] as i32;
+    let y = values[base + 1] as i32;
+    let w = values[base + 2] as i32;
+    let h = values[base + 3] as i32;
+    (w > 0 && h > 0).then_some((x, y, w, h))
+}
+
 /// Moves and resizes the X11 window matching `title` and `pid` to `bounds` (in X11 device/physical
 /// pixels).
 ///

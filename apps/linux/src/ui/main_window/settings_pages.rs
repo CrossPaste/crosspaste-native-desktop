@@ -10,7 +10,9 @@ use crosspaste_ui_core::{
 use gtk4::prelude::*;
 
 use crate::icons::CrossPasteIcon;
-use crate::main_window_model::MainWindowRoute;
+use crate::main_window_model::{
+    MainWindowRoute, compute_discovery_toggle, compute_network_interface_toggle,
+};
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
@@ -259,15 +261,18 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
         });
     }
     {
-        let c = ctrl.clone();
+        let c_press = ctrl.clone();
+        let c_rel = ctrl.clone();
         let sc_ref = scale.clone();
         let gesture = gtk4::GestureClick::new();
+        gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        gesture.connect_pressed(move |_, _, _, _| {
+            c_press.height_slider_dragging.set(true);
+        });
         gesture.connect_released(move |_, _, _, _| {
+            c_rel.height_slider_dragging.set(false);
             let h = sc_ref.value().round() as u32;
-            c.update_settings_patch(SettingsPatch {
-                search_window_height: Some(h),
-                ..Default::default()
-            });
+            c_rel.commit_search_height(h);
         });
         scale.add_controller(gesture);
     }
@@ -744,7 +749,16 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
         });
     }
 
+    let ifaces = ctrl
+        .network_interfaces
+        .borrow()
+        .as_ref()
+        .map(|s| s.interfaces.clone())
+        .unwrap_or_default();
+    let available_iface_names: Vec<String> = ifaces.iter().map(|i| i.name.clone()).collect();
+
     let c_disc = ctrl.clone();
+    let avail_for_disc = available_iface_names.clone();
     let c_rem = ctrl.clone();
     let c_enc = ctrl.clone();
     let c_rel = ctrl.clone();
@@ -767,8 +781,10 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
             settings.enable_discovery,
             true,
             Box::new(move |v| {
+                let (next_ifaces, next_disc) = compute_discovery_toggle(&avail_for_disc, v);
                 c_disc.update_settings_patch(SettingsPatch {
-                    enable_discovery: Some(v),
+                    enable_discovery: Some(next_disc),
+                    use_network_interfaces: Some(next_ifaces),
                     ..Default::default()
                 });
             }),
@@ -843,12 +859,6 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
 
     // Network interfaces picker
     root.append(&section_header(&ctrl.translate("local_devices"), 12, None));
-    let ifaces = ctrl
-        .network_interfaces
-        .borrow()
-        .as_ref()
-        .map(|s| s.interfaces.clone())
-        .unwrap_or_default();
     if ifaces.is_empty() {
         let lbl = gtk4::Label::new(Some(&ctrl.translate("no_network_interface_available")));
         lbl.add_css_class("cp-muted");
@@ -858,36 +868,20 @@ pub fn build_network_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Wid
     } else {
         let mut iface_rows = Vec::new();
         for iface in ifaces {
-            let selected = settings.use_network_interfaces.is_empty()
-                || settings.use_network_interfaces.contains(&iface.name);
+            let selected = settings.use_network_interfaces.contains(&iface.name);
             let sub = format!("{}/{}", iface.host_address, iface.network_prefix_length);
             let check = gtk4::CheckButton::new();
             check.set_active(selected);
             {
                 let c = ctrl.clone();
                 let current_sel = settings.use_network_interfaces.clone();
-                let all_names: Vec<String> = ctrl
-                    .network_interfaces
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.interfaces.iter().map(|i| i.name.clone()).collect())
-                    .unwrap_or_default();
                 let name = iface.name.clone();
                 check.connect_toggled(move |cb| {
-                    let mut next = if current_sel.is_empty() {
-                        all_names.clone()
-                    } else {
-                        current_sel.clone()
-                    };
-                    if cb.is_active() {
-                        if !next.contains(&name) {
-                            next.push(name.clone());
-                        }
-                    } else {
-                        next.retain(|x| x != &name);
-                    }
+                    let (next, enable_discovery) =
+                        compute_network_interface_toggle(&current_sel, &name, cb.is_active());
                     c.update_settings_patch(SettingsPatch {
                         use_network_interfaces: Some(next),
+                        enable_discovery: Some(enable_discovery),
                         ..Default::default()
                     });
                 });

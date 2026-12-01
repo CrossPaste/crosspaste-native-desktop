@@ -287,6 +287,7 @@ struct ShellController {
     tags: RefCell<Vec<PasteTagViewModel>>,
     sync_progress: RefCell<HashMap<i64, f32>>,
     locale_code: RefCell<String>,
+    font_family: RefCell<String>,
     theme_mode: Cell<ThemeMode>,
     is_system_dark: Cell<bool>,
     palette: Cell<ThemePalette>,
@@ -318,7 +319,7 @@ impl ShellController {
         let metrics = SearchWindowMetrics::default();
 
         let css_provider = gtk4::CssProvider::new();
-        css_provider.load_from_data(&build_search_window_css(&palette, metrics));
+        css_provider.load_from_data(&build_search_window_css(&palette, metrics, ""));
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
@@ -573,6 +574,7 @@ impl ShellController {
             tags: RefCell::new(Vec::new()),
             sync_progress: RefCell::new(HashMap::new()),
             locale_code: RefCell::new("en".into()),
+            font_family: RefCell::new(String::new()),
             theme_mode: Cell::new(theme_mode),
             is_system_dark: Cell::new(is_system_dark),
             palette: Cell::new(palette),
@@ -917,7 +919,9 @@ impl ShellController {
     fn preview_search_window_height(self: &Rc<Self>, height: u32) {
         self.height_preview_override.set(Some(height));
         self.metrics.set(SearchWindowMetrics::from_height(height));
-        self.reapply_theme_and_metrics();
+        // Only update Search Window sizing/CSS; never notify MainWindowController to re-render
+        // AppearanceSettings while the user is actively dragging the height slider.
+        self.reapply_theme_and_metrics_inner(false);
         if !self.window.is_visible() {
             self.window_visible.set(true);
             if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
@@ -933,9 +937,41 @@ impl ShellController {
             if let Some(s) = self.last_settings.borrow().as_ref() {
                 self.metrics
                     .set(SearchWindowMetrics::from_height(s.search_window_height));
-                self.reapply_theme_and_metrics();
+                self.reapply_theme_and_metrics_inner(false);
             }
             self.close_or_hide_window();
+        }
+    }
+
+    fn notify_visible_or_desktop(
+        &self,
+        desktop_id: &str,
+        title: &str,
+        message: Option<&str>,
+        kind: NotificationMessageType,
+        duration_ms: u64,
+    ) {
+        let search_visible = self.window.is_visible();
+        let main_visible = self
+            .main_window
+            .borrow()
+            .as_ref()
+            .is_some_and(|mw| mw.window.is_visible());
+
+        if search_visible {
+            self.show_toast(title, message, kind, duration_ms);
+        }
+        if main_visible && let Some(mw) = self.main_window.borrow().as_ref() {
+            mw.show_toast(title, message, kind, duration_ms);
+        }
+        if !search_visible && !main_visible {
+            let notif = gio::Notification::new(title);
+            if let Some(body) = message
+                && !body.is_empty()
+            {
+                notif.set_body(Some(body));
+            }
+            self.app.send_notification(Some(desktop_id), &notif);
         }
     }
 
@@ -972,19 +1008,14 @@ impl ShellController {
             }
         });
 
-        self.show_toast(
-            &self.translate("update_checking"),
-            None,
-            NotificationMessageType::Info,
-            2_500,
-        );
-        if let Some(mw) = self.main_window.borrow().as_ref() {
-            mw.show_toast(
-                &self.translate("update_checking"),
-                None,
-                NotificationMessageType::Info,
-                2_500,
-            );
+        let checking = self.translate("update_checking");
+        if self.window.is_visible() {
+            self.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
+        }
+        if let Some(mw) = self.main_window.borrow().as_ref()
+            && mw.window.is_visible()
+        {
+            mw.show_toast(&checking, None, NotificationMessageType::Info, 2_500);
         }
 
         let events = self.events.clone();
@@ -1238,22 +1269,23 @@ impl ShellController {
                     }
                     Ok(None) => {
                         let msg = self.translate("no_new_version_available");
-                        self.show_toast(&msg, None, NotificationMessageType::Info, 3_000);
-                        if let Some(mw) = self.main_window.borrow().as_ref() {
-                            mw.show_toast(&msg, None, NotificationMessageType::Info, 3_000);
-                        }
+                        self.notify_visible_or_desktop(
+                            "update-check",
+                            &msg,
+                            None,
+                            NotificationMessageType::Info,
+                            3_000,
+                        );
                     }
                     Err(err) => {
                         let title = self.translate("update_check_failed");
-                        self.show_toast(&title, Some(&err), NotificationMessageType::Error, 4_000);
-                        if let Some(mw) = self.main_window.borrow().as_ref() {
-                            mw.show_toast(
-                                &title,
-                                Some(&err),
-                                NotificationMessageType::Error,
-                                4_000,
-                            );
-                        }
+                        self.notify_visible_or_desktop(
+                            "update-check",
+                            &title,
+                            Some(&err),
+                            NotificationMessageType::Error,
+                            4_000,
+                        );
                     }
                 },
             }
@@ -1342,8 +1374,10 @@ impl ShellController {
         let height_changed =
             SearchWindowMetrics::from_height(effective_height) != self.metrics.get();
         let theme_changed = snapshot.theme_mode != self.theme_mode.get();
+        let font_changed = *self.font_family.borrow() != snapshot.font;
 
         self.theme_mode.set(snapshot.theme_mode);
+        *self.font_family.borrow_mut() = snapshot.font.clone();
         self.metrics
             .set(SearchWindowMetrics::from_height(effective_height));
 
@@ -1355,20 +1389,25 @@ impl ShellController {
             mw.on_settings_updated(snapshot);
         }
 
-        if height_changed || theme_changed {
-            self.reapply_theme_and_metrics();
+        if height_changed || theme_changed || font_changed {
+            self.reapply_theme_and_metrics_inner(theme_changed);
         }
     }
 
     fn reapply_theme_and_metrics(self: &Rc<Self>) {
+        self.reapply_theme_and_metrics_inner(true);
+    }
+
+    fn reapply_theme_and_metrics_inner(self: &Rc<Self>, notify_main_window: bool) {
         let palette = resolve_theme_palette(self.theme_mode.get(), self.is_system_dark.get());
         let metrics = self.metrics.get();
+        let font = self.font_family.borrow().clone();
         self.palette.set(palette);
         self.css_provider
-            .load_from_data(&build_search_window_css(&palette, metrics));
+            .load_from_data(&build_search_window_css(&palette, metrics, &font));
         self.top_bar.update_palette(palette);
         self.card_strip.update_metrics(metrics);
-        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+        if notify_main_window && let Some(mw) = self.main_window.borrow().as_ref().cloned() {
             mw.on_theme_updated(palette);
         }
         self.apply_window_size();
