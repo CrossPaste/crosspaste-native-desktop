@@ -277,6 +277,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             let hideKeys = self.shortcutsStore.keys(for: .hideWindow)
             return hideKeys.count == 1 && hideKeys[0].code == MacShortcutKeyMapper.vcEscape
         }
+        let pasteShortcutProvider: () -> (keyCode: CGKeyCode, flags: CGEventFlags, display: String) = {
+            [weak self] in
+            guard let self else {
+                return (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, display: "⌘V")
+            }
+            let pasteKeys = self.shortcutsStore.keys(for: .paste)
+            let spec = MacShortcutKeyMapper.cgEventSpec(for: pasteKeys)
+                ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+            return (
+                keyCode: spec.keyCode,
+                flags: spec.flags,
+                display: self.shortcutsStore.pasteShortcutDisplayString
+            )
+        }
+        let suppressPasteHotKeys: () -> Void = { [weak self] in
+            self?.hotKeyManager?.suppressTemporarily(for: 0.25)
+        }
+        self.panelController.pasteShortcutProvider = pasteShortcutProvider
+        self.panelController.onBeforeSendPasteKeystroke = suppressPasteHotKeys
+        self.pastePanelController.store.pasteShortcutProvider = pasteShortcutProvider
+        self.pastePanelController.store.onBeforeSendPasteKeystroke = suppressPasteHotKeys
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {

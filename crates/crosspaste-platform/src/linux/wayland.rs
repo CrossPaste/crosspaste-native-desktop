@@ -221,6 +221,7 @@ impl WaylandBackend {
                 remote: RemoteSource::Local,
                 from_crosspaste: false,
                 concealed: false,
+                types: Vec::new(),
             };
         }
         PasteboardChange {
@@ -228,6 +229,7 @@ impl WaylandBackend {
             remote: RemoteSource::Local,
             from_crosspaste: guard.from_crosspaste,
             concealed: guard.concealed,
+            types: guard.mime_types.clone(),
         }
     }
 

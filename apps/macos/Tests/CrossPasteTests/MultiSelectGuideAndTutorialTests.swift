@@ -580,6 +580,123 @@ final class MultiSelectGuideAndTutorialTests: XCTestCase {
         XCTAssertEqual(dispatcher.commandVCount, 0)
     }
 
+    @MainActor
+    func testSearchWindowPasteUsesUpdateCreateTimeCustomShortcutModifierWaitAndSuppression() async {
+        final class AtomicCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+            var current: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let host = SequentialPasteProbeHost()
+        let dispatcher = RecordingPasteKeystrokeDispatcher()
+        let waitCounter = AtomicCounter()
+        var suppressCalls = 0
+
+        let controller = PasteActionController(
+            permissionChecker: StaticAccessibilityChecker(trusted: true),
+            keystrokeDispatcher: dispatcher,
+            focusRestoreDelay: .zero,
+            focusPollInterval: .milliseconds(5),
+            focusRestoreTimeout: .milliseconds(50),
+            sequentialPasteInterval: .milliseconds(10),
+            waitForModifiersRelease: {
+                _ = waitCounter.increment()
+            }
+        )
+
+        let customSpec: (keyCode: CGKeyCode, flags: CGEventFlags) = (9, [.maskCommand, .maskShift])
+        let done = expectation(description: "custom search paste finished")
+        let started = controller.performSequentialPaste(
+            pasteIds: [11, 22],
+            mode: .default,
+            host: host,
+            onBeforeFocusRestore: {},
+            restoreFocus: { true },
+            isTargetFrontmost: { true },
+            onComplete: { result in
+                XCTAssertEqual(result, .pastedAutomatically(pasteId: 22))
+                done.fulfill()
+            },
+            pasteSpec: customSpec,
+            onBeforeSendKeystroke: {
+                suppressCalls += 1
+            }
+        )
+        XCTAssertTrue(started)
+        await fulfillment(of: [done], timeout: 2.0)
+
+        XCTAssertEqual(host.pastedIds, [11, 22])
+        XCTAssertEqual(host.updateCreateTimeFlags, [true, true])
+        XCTAssertEqual(waitCounter.current, 1)
+        XCTAssertEqual(suppressCalls, 2)
+        XCTAssertEqual(dispatcher.specs.count, 2)
+        XCTAssertEqual(dispatcher.specs[0].0, customSpec.keyCode)
+        XCTAssertEqual(dispatcher.specs[0].1, customSpec.flags)
+    }
+
+    func testSystemPasteKeystrokeDeviceModifierBitsAndConditionalWaiter() async {
+        final class PollCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+            var current: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let cmdShift = SystemPasteKeystrokeDispatcher.withDeviceModifierBits([.maskCommand, .maskShift])
+        XCTAssertTrue(cmdShift.contains(.maskCommand))
+        XCTAssertTrue(cmdShift.contains(CGEventFlags(rawValue: 0x08)))
+        XCTAssertTrue(cmdShift.contains(.maskShift))
+        XCTAssertTrue(cmdShift.contains(CGEventFlags(rawValue: 0x02)))
+        XCTAssertFalse(cmdShift.contains(CGEventFlags(rawValue: 0x20)))
+        XCTAssertFalse(cmdShift.contains(CGEventFlags(rawValue: 0x01)))
+
+        let altCtrl = SystemPasteKeystrokeDispatcher.withDeviceModifierBits([.maskAlternate, .maskControl])
+        XCTAssertTrue(altCtrl.contains(CGEventFlags(rawValue: 0x20)))
+        XCTAssertTrue(altCtrl.contains(CGEventFlags(rawValue: 0x01)))
+
+        // When no modifiers are held, waitIfModifiersHeld skips deliveryDelay entirely.
+        let start = ContinuousClock.now
+        await ShortcutKeyReleaseWaiter.waitIfModifiersHeld(
+            timeout: .milliseconds(200),
+            pollInterval: .milliseconds(10),
+            deliveryDelay: .milliseconds(150),
+            readFlags: { [] }
+        )
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(100))
+
+        // When Ctrl is held and then released, waitIfModifiersHeld polls until cleared.
+        let polls = PollCounter()
+        await ShortcutKeyReleaseWaiter.waitIfModifiersHeld(
+            timeout: .milliseconds(200),
+            pollInterval: .milliseconds(5),
+            deliveryDelay: .zero,
+            readFlags: {
+                polls.next() < 3 ? .maskControl : []
+            }
+        )
+        XCTAssertGreaterThanOrEqual(polls.current, 3)
+    }
+
     // MARK: - First Launch & TutorialButton (Kotlin CrossPasteWindowsTest + TutorialButton parity)
 
     func testFirstLaunchHandlerMatchesKotlinRules() {
@@ -732,12 +849,19 @@ private struct StaticAccessibilityChecker: AccessibilityPermissionChecking {
 private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching, @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
+    private var dispatchedSpecs: [(CGKeyCode, CGEventFlags)] = []
     var onSendCommandV: ((Int) -> Void)?
 
     var commandVCount: Int {
         lock.lock()
         defer { lock.unlock() }
         return count
+    }
+
+    var specs: [(CGKeyCode, CGEventFlags)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return dispatchedSpecs
     }
 
     func sendCommandV() {
@@ -749,12 +873,20 @@ private final class RecordingPasteKeystrokeDispatcher: PasteKeystrokeDispatching
         }()
         onSendCommandV?(next)
     }
+
+    func sendPasteKeystroke(keyCode: CGKeyCode, flags: CGEventFlags) {
+        lock.lock()
+        dispatchedSpecs.append((keyCode, flags))
+        lock.unlock()
+        sendCommandV()
+    }
 }
 
 private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendable {
     private let lock = NSLock()
     private var recordedIds: [Int64] = []
     private var recordedWrites: [Int64] = []
+    private var recordedUpdateCreateTimes: [Bool] = []
     var failingPasteIds: Set<Int64> = []
     var onPasteSelectedStart: ((Int64) -> Void)?
     var onCopyPasteComplete: ((Int64) -> Void)?
@@ -763,6 +895,12 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
         lock.lock()
         defer { lock.unlock() }
         return recordedIds
+    }
+
+    var updateCreateTimeFlags: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedUpdateCreateTimes
     }
 
     var clipboardWriteOrder: [Int64] {
@@ -800,7 +938,14 @@ private final class SequentialPasteProbeHost: AppHostProtocol, @unchecked Sendab
     func clearUntaggedPastes() throws -> UInt64 { 0 }
     func consumeDroppedContent(payload: DroppedPastePayload) throws -> Int64? { nil }
     func copyPaste(pasteId: Int64, mode: PasteWriteMode, updateCreateTime: Bool) throws -> PasteWriteOutcome {
+        if updateCreateTime {
+            lock.lock()
+            recordedUpdateCreateTimes.append(true)
+            lock.unlock()
+            return try pasteSelected(pasteId: pasteId, mode: mode)
+        }
         lock.lock()
+        recordedUpdateCreateTimes.append(false)
         recordedWrites.append(pasteId)
         lock.unlock()
         onCopyPasteComplete?(pasteId)

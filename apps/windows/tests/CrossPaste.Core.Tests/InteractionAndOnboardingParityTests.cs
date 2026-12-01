@@ -764,6 +764,63 @@ public sealed class InteractionAndOnboardingParityTests
     }
 
     [Fact]
+    public async Task PasteActionController_SearchWindowPasteUpdatesCreateTimeAndWaitsForHeldModifiers()
+    {
+        var host = new FakeHost();
+        var keystrokes = new RecordingKeystrokeDispatcher();
+        var controller = new PasteActionController(
+            ImmediateUiDispatcher.Instance,
+            keystrokes,
+            focusRestoreDelay: TimeSpan.Zero,
+            sequentialPasteInterval: TimeSpan.FromMilliseconds(5),
+            writeQueue: new SerialClipboardWriteQueue());
+
+        var modifierPolls = 0;
+        var completion = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformSequentialPaste(
+            [101L, 102L],
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => completion.TrySetResult(r),
+            areShortcutModifiersDown: () => Interlocked.Increment(ref modifierPolls) <= 2,
+            modifierReleaseTimeout: TimeSpan.FromMilliseconds(200),
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.Zero));
+
+        var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var pasted = Assert.IsType<PasteDispatchResult.PastedAutomatically>(result);
+        Assert.Equal(102L, pasted.PasteId);
+        Assert.Equal(
+            [(101L, PasteWriteMode.Default, true), (102L, PasteWriteMode.Default, true)],
+            host.CopyPasteCalls);
+        Assert.True(modifierPolls >= 3, "Expected held shortcut modifiers to be polled until released");
+        Assert.Equal(2, Volatile.Read(ref keystrokes.SendCount));
+
+        // If modifiers stay held past timeout, degrade to manual paste without dispatching keystroke.
+        var timeoutCompletion = new TaskCompletionSource<PasteDispatchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(controller.PerformPaste(
+            201L,
+            PasteWriteMode.Default,
+            host,
+            onBeforeFocusRestore: () => { },
+            restoreFocus: () => true,
+            isTargetForeground: () => true,
+            onComplete: r => timeoutCompletion.TrySetResult(r),
+            areShortcutModifiersDown: () => true,
+            modifierReleaseTimeout: TimeSpan.FromMilliseconds(30),
+            modifierPollInterval: TimeSpan.FromMilliseconds(5),
+            releaseSettleDelay: TimeSpan.Zero));
+
+        var timeoutResult = await timeoutCompletion.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var manual = Assert.IsType<PasteDispatchResult.CopiedManualPasteRequired>(timeoutResult);
+        Assert.Equal(201L, manual.PasteId);
+        Assert.Equal(2, Volatile.Read(ref keystrokes.SendCount));
+    }
+
+    [Fact]
     public async Task PasteActionController_SequentialPasteStopsWhenSubsequentItemNotWrittenOrNotReady()
     {
         var hostNotWritten = new FakeHost

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import CrossPasteFFI
 import SwiftUI
@@ -219,6 +220,13 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     /// Controls whether bare Escape dismisses the search window (default `true`; wired by
     /// `AppDelegate` to reflect whether `hide_window` is bound to `Esc`).
     public var isEscapeHideEnabled: () -> Bool = { true }
+
+    /// Resolves the configured system paste keystroke + display label from `ShortcutsStore`.
+    public var pasteShortcutProvider: (() -> (keyCode: CGKeyCode, flags: CGEventFlags, display: String))?
+
+    /// Invoked right before dispatching a synthetic paste keystroke so global hotkeys are
+    /// temporarily suppressed (matching Kotlin `ShortcutKeysListener.beginPasteSuppression`).
+    public var onBeforeSendPasteKeystroke: (() -> Void)?
 
     public var isVisible: Bool {
         panel.isVisible
@@ -690,6 +698,8 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
     private func handlePasteSelection(pasteIds: [Int64], mode: PasteWriteMode) {
         guard store.isSnapshotCurrent, !pasteIds.isEmpty, let host = lifecycle.activeHost else { return }
         let targetApp = previousApp
+        let shortcut = pasteShortcutProvider?()
+            ?? (keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand, display: "⌘V")
 
         let started = pasteController.performSequentialPaste(
             pasteIds: pasteIds,
@@ -716,12 +726,20 @@ public final class FloatingPanelController: NSObject, NSWindowDelegate {
                 case .pastedAutomatically:
                     break
                 case .copiedManualPasteRequired:
-                    let message = self.store.localeStore.t("paste_manually_required", ["shortcut": "⌘V"])
+                    let message = self.store.localeStore.t(
+                        "paste_manually_required",
+                        ["shortcut": shortcut.display]
+                    )
                     self.fallbackHUD.show(message: message)
                 case let .failed(message):
                     self.store.bannerMessage = message
                     self.fallbackHUD.show(message: message)
                 }
+            },
+            updateCreateTime: true,
+            pasteSpec: (keyCode: shortcut.keyCode, flags: shortcut.flags),
+            onBeforeSendKeystroke: { [weak self] in
+                self?.onBeforeSendPasteKeystroke?()
             }
         )
         if !started {
