@@ -10,6 +10,7 @@ pub mod keychain;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod network_profile;
 pub mod pasteboard;
 #[cfg(windows)]
 pub mod windows;

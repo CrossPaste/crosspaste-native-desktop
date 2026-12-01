@@ -20,6 +20,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 {
     private readonly LocaleStore _localeStore;
     private readonly DevicesStore _devicesStore;
+    private readonly NetworkProfileStore _networkProfileStore;
     private readonly Border _scrim;
     private readonly Grid _cardHost;
 
@@ -30,6 +31,8 @@ internal sealed partial class DevicesModalOverlay : Grid
     private PairingV3DialogController? _activePairingController;
     private DevicesDialog? _renderedActiveDialog;
     private DevicesDialog? _busyAddDeviceDialog;
+    private Border? _addDeviceCard;
+    private Border? _addDeviceBlockedBanner;
     private Control? _previouslyFocusedControl;
     private bool _isModalOpen;
     private bool _detached;
@@ -41,11 +44,13 @@ internal sealed partial class DevicesModalOverlay : Grid
     public DevicesModalOverlay(
         LocaleStore localeStore,
         DevicesStore devicesStore,
+        NetworkProfileStore networkProfileStore,
         ThemePalette palette,
         string? fontUri)
     {
         _localeStore = localeStore;
         _devicesStore = devicesStore;
+        _networkProfileStore = networkProfileStore;
         _palette = palette;
         _fontUri = fontUri;
         _appliedLocaleRevision = localeStore.Snapshot.Revision;
@@ -70,13 +75,43 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         Children.Add(_scrim);
         Children.Add(_cardHost);
+        SizeChanged += OnOverlaySizeChanged;
 
         ApplyScrimBrush();
         Refresh();
     }
 
+    private void OnOverlaySizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateAddDeviceCardMaxHeight();
+    }
+
+    private void UpdateAddDeviceCardMaxHeight()
+    {
+        if (_addDeviceCard is not null && ActualHeight > 0)
+        {
+            _addDeviceCard.MaxHeight = Math.Max(200.0, ActualHeight - 32.0);
+        }
+    }
+
     public bool IsModalOpen => _isModalOpen;
     public event Action<bool>? ModalOpenChanged;
+
+    /// <summary>
+    /// Live-updates the inline <c>NetworkDiscoveryBlockedNotice</c> banner inside an open
+    /// Add Device dialog without resetting typed IP/port inputs.
+    /// </summary>
+    public void RefreshNetworkWarningState()
+    {
+        if (_detached || _addDeviceBlockedBanner is null)
+        {
+            return;
+        }
+
+        _addDeviceBlockedBanner.Visibility = _networkProfileStore.IsLikelyBlocking
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
 
     public void FocusActiveModal()
     {
@@ -159,6 +194,8 @@ internal sealed partial class DevicesModalOverlay : Grid
             // that triggered this unverified device can still clear its own logical dialog on
             // returning `Added`.
             _renderedActiveDialog = null;
+            _addDeviceCard = null;
+            _addDeviceBlockedBanner = null;
 
             if (string.Equals(_activePairingDeviceId, unverified.AppInstanceId, StringComparison.Ordinal)
                 && _activePairingController is not null)
@@ -195,6 +232,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             _renderedActiveDialog = null;
             _busyAddDeviceDialog = null;
+            _addDeviceCard = null;
+            _addDeviceBlockedBanner = null;
             _cardHost.Children.Clear();
             SetModalOpen(false);
             return;
@@ -202,13 +241,18 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         if (ReferenceEquals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
         {
+            RefreshNetworkWarningState();
+            UpdateAddDeviceCardMaxHeight();
             SetModalOpen(true);
             return;
         }
 
         _renderedActiveDialog = dialog;
+        _addDeviceCard = null;
+        _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _cardHost.Children.Add(BuildDialogCard(dialog));
+        UpdateAddDeviceCardMaxHeight();
         SetModalOpen(true);
     }
 
@@ -220,10 +264,13 @@ internal sealed partial class DevicesModalOverlay : Grid
         }
 
         _detached = true;
+        SizeChanged -= OnOverlaySizeChanged;
         _cardHost.PreviewKeyDown -= OnCardHostPreviewKeyDown;
         TeardownPairingController(cancelActiveSession: true);
         _renderedActiveDialog = null;
         _busyAddDeviceDialog = null;
+        _addDeviceCard = null;
+        _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _previouslyFocusedControl = null;
         SetModalOpen(false);
@@ -309,6 +356,8 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             var current = _renderedActiveDialog;
             _renderedActiveDialog = null;
+            _addDeviceCard = null;
+            _addDeviceBlockedBanner = null;
             _cardHost.Children.Clear();
             _cardHost.Children.Add(BuildDialogCard(current));
             _renderedActiveDialog = current;
@@ -634,13 +683,15 @@ internal sealed partial class DevicesModalOverlay : Grid
         actions.Children.Add(cancelHandle.Button);
         actions.Children.Add(confirmHandle.Button);
 
+        var blockedNotice = BuildNetworkDiscoveryBlockedNotice(fontFamily);
+        _addDeviceBlockedBanner = blockedNotice;
+
         var fields = new StackPanel { Orientation = Orientation.Vertical, Spacing = 16 };
         fields.Children.Add(ipHandle.Container);
         fields.Children.Add(portHandle.Container);
 
-        var stack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 20 };
-        stack.Children.Add(header);
-        stack.Children.Add(new TextBlock
+        var bodyStack = new StackPanel { Orientation = Orientation.Vertical, Spacing = 16 };
+        bodyStack.Children.Add(new TextBlock
         {
             Text = _localeStore.T("add_device_manually_desc"),
             FontFamily = fontFamily,
@@ -648,12 +699,89 @@ internal sealed partial class DevicesModalOverlay : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
         });
-        stack.Children.Add(fields);
-        stack.Children.Add(actions);
+        bodyStack.Children.Add(blockedNotice);
+        bodyStack.Children.Add(fields);
 
-        var card = DialogComponents.CreateModalCard(_palette, stack);
+        var bodyScroll = new ScrollViewer
+        {
+            HorizontalScrollMode = ScrollMode.Disabled,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = bodyStack,
+        };
+
+        var layout = new Grid { RowSpacing = 16 };
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        Grid.SetRow(header, 0);
+        Grid.SetRow(bodyScroll, 1);
+        Grid.SetRow(actions, 2);
+        layout.Children.Add(header);
+        layout.Children.Add(bodyScroll);
+        layout.Children.Add(actions);
+
+        var card = DialogComponents.CreateModalCard(_palette, layout);
+        _addDeviceCard = card;
+        UpdateAddDeviceCardMaxHeight();
         card.Loaded += (_, _) => _ = ipHandle.Input.Focus(FocusState.Programmatic);
         return card;
+    }
+
+    /// <summary>
+    /// 1:1 port of Kotlin <c>NetworkDiscoveryBlockedNotice</c> (<c>NetworkDiscoveryAdvisor.desktop.kt</c>).
+    /// </summary>
+    private Border BuildNetworkDiscoveryBlockedNotice(FontFamily fontFamily)
+    {
+        var warning = _palette.Warning;
+        var openSettingsButton = new Button
+        {
+            Padding = new Thickness(4, 4, 4, 4),
+            MinWidth = 0,
+            MinHeight = 28,
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Content = new TextBlock
+            {
+                Text = _localeStore.T("open_network_settings"),
+                FontFamily = fontFamily,
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                Foreground = ThemeBrushHelper.BrushFromArgb(warning.Color),
+            },
+        };
+        openSettingsButton.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(warning.Color, 0.08);
+        openSettingsButton.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(warning.Color, 0.14);
+        openSettingsButton.Click += (_, _) => _networkProfileStore.OpenNetworkSettings();
+
+        var inner = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 4,
+        };
+        inner.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("windows_network_discovery_blocked_warning"),
+            FontFamily = fontFamily,
+            FontSize = 13,
+            LineHeight = 19,
+            Foreground = ThemeBrushHelper.BrushFromArgb(warning.OnContainer),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        inner.Children.Add(openSettingsButton);
+
+        return new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = ThemeBrushHelper.BrushFromArgb(warning.Container),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 8, 12, 8),
+            Visibility = _networkProfileStore.IsLikelyBlocking ? Visibility.Visible : Visibility.Collapsed,
+            Child = inner,
+        };
     }
 
     // =========================================================================

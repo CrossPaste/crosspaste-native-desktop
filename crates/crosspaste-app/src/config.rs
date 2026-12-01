@@ -79,6 +79,10 @@ pub struct AppConfig {
     /// Highest version whose changelog the user has seen.
     #[serde(default)]
     pub last_seen_changelog_version: String,
+    /// Fingerprint of the most recently dismissed Windows network-blocking diagnosis
+    /// (`"profile|mDnsAllowed"`), or empty when not dismissed.
+    #[serde(default)]
+    pub network_blocking_dismissed_fingerprint: String,
     #[serde(default = "default_true")]
     pub use_default_storage_path: bool,
     #[serde(default)]
@@ -253,6 +257,7 @@ impl Default for AppConfig {
             cleanup_percentage: default_cleanup_percentage(),
             show_tutorial: true,
             last_seen_changelog_version: String::new(),
+            network_blocking_dismissed_fingerprint: String::new(),
             use_default_storage_path: true,
             storage_path: String::new(),
             port: DEFAULT_PORT.into(),
@@ -790,5 +795,29 @@ mod tests {
         let err = store.update_fields(&[("port", ConfigValue::String("not-a-number".into()))]);
         assert!(err.is_err());
         assert_eq!(store.load().unwrap().port, 13130);
+    }
+
+    #[test]
+    fn json_config_store_round_trips_network_blocking_dismissed_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonConfigStore::for_user_dir(dir.path());
+        assert_eq!(
+            store.load().unwrap().network_blocking_dismissed_fingerprint,
+            ""
+        );
+
+        store
+            .update_fields(&[(
+                "networkBlockingDismissedFingerprint",
+                ConfigValue::String("PUBLIC|false".into()),
+            )])
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().network_blocking_dismissed_fingerprint,
+            "PUBLIC|false"
+        );
+
+        let raw = std::fs::read_to_string(dir.path().join(CONFIG_FILE_NAME)).unwrap();
+        assert!(raw.contains("\"networkBlockingDismissedFingerprint\""));
     }
 }
