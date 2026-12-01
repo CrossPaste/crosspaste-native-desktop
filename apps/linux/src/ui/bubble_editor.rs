@@ -22,6 +22,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
 
 use crate::bubble_editor_model::{
     ATTENTION_FLASH_MS, BUBBLE_BODY_WIDTH, BUBBLE_CORNER_RADIUS, BUBBLE_TAIL_HEIGHT,
@@ -518,7 +519,7 @@ fn build_text_editor_content(
     editor_box.set_hexpand(true);
     editor_box.set_vexpand(true);
 
-    let text_view = gtk4::TextView::new();
+    let text_view = EditorTextView::new();
     text_view.add_css_class("cp-bubble-text-view");
     text_view.set_editable(true);
     text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -529,6 +530,7 @@ fn build_text_editor_content(
 
     let buf = text_view.buffer();
     buf.set_enable_undo(false);
+    text_view.attach_undo_action_sync(&buf);
     buf.begin_irreversible_action();
     buf.set_text(&original_text);
     buf.end_irreversible_action();
@@ -572,20 +574,28 @@ fn build_text_editor_content(
 
     // Keep only weak GObject references inside signal closures so closing the editor drops the
     // `TextBuffer` and its bounded undo/redo history immediately without reference cycles.
+    // Syncs `GtkTextView`'s built-in `text.undo` / `text.redo` class actions so the context menu,
+    // keyboard shortcuts, and floating toolbar all share one unified `EditHistory`.
     let refresh_controls = {
         let history = history.clone();
         let orig = original_text.clone();
+        let tv_weak = text_view.downgrade();
         let undo_weak = undo_btn.downgrade();
         let redo_weak = redo_btn.downgrade();
         let save_weak = save_fab.downgrade();
         Rc::new(move |b: &gtk4::TextBuffer| {
             let cur = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
             let h = history.borrow();
+            let can_undo = h.can_undo() || cur != *h.current();
+            let can_redo = h.can_redo();
             if let Some(btn) = undo_weak.upgrade() {
-                btn.set_sensitive(h.can_undo());
+                btn.set_sensitive(can_undo);
             }
             if let Some(btn) = redo_weak.upgrade() {
-                btn.set_sensitive(h.can_redo());
+                btn.set_sensitive(can_redo);
+            }
+            if let Some(tv) = tv_weak.upgrade() {
+                tv.set_undo_redo_enabled(can_undo, can_redo);
             }
             let has_changes = text_edit_has_changes(&orig, &cur);
             if let Some(fab) = save_weak.upgrade() {
@@ -690,10 +700,12 @@ fn build_text_editor_content(
         let u = do_undo.clone();
         undo_btn.connect_clicked(move |_| u());
     }
+    text_view.set_on_undo(do_undo.clone());
     {
         let r = do_redo.clone();
         redo_btn.connect_clicked(move |_| r());
     }
+    text_view.set_on_redo(do_redo.clone());
     {
         let c = on_close.clone();
         close_btn.connect_clicked(move |_| c());
@@ -751,10 +763,14 @@ fn build_text_editor_content(
     }
 
     let cleanup: Box<dyn FnOnce()> = {
+        let tv_weak = text_view.downgrade();
         let buf_weak = buf.downgrade();
         let history = history.clone();
         Box::new(move || {
             history.borrow_mut().reset(String::new());
+            if let Some(tv) = tv_weak.upgrade() {
+                tv.clear_undo_callbacks(buf_weak.upgrade().as_ref());
+            }
             if let Some(b) = buf_weak.upgrade() {
                 b.disconnect(changed_handler_id);
                 if b.has_selection() {
@@ -826,7 +842,7 @@ fn build_html_editor_content(
     editor_box.set_hexpand(true);
     editor_box.set_vexpand(true);
 
-    let text_view = gtk4::TextView::new();
+    let text_view = EditorTextView::new();
     text_view.add_css_class("cp-bubble-text-view");
     apply_inline_css(
         &text_view,
@@ -844,6 +860,7 @@ fn build_html_editor_content(
 
     let buf = text_view.buffer();
     buf.set_enable_undo(false);
+    text_view.attach_undo_action_sync(&buf);
     ensure_base_rich_tags(&buf);
     populate_rich_buffer(&buf, &initial_doc, &mut color_tags.borrow_mut());
     // Place cursor at start matching Kotlin `richTextState.selection = TextRange.Zero`.
@@ -930,6 +947,7 @@ fn build_html_editor_content(
         let history = history.clone();
         let color_tags = color_tags.clone();
         let orig = initial_doc.clone();
+        let tv_weak = text_view.downgrade();
         let undo_weak = undo_btn.downgrade();
         let redo_weak = redo_btn.downgrade();
         let save_weak = save_fab.downgrade();
@@ -938,11 +956,16 @@ fn build_html_editor_content(
             let current_doc = extract_rich_buffer(b, &color_tags.borrow());
             let has_changes = current_doc != orig;
             let h = history.borrow();
+            let can_undo = h.can_undo() || current_doc != *h.current();
+            let can_redo = h.can_redo();
             if let Some(btn) = undo_weak.upgrade() {
-                btn.set_sensitive(h.can_undo());
+                btn.set_sensitive(can_undo);
             }
             if let Some(btn) = redo_weak.upgrade() {
-                btn.set_sensitive(h.can_redo());
+                btn.set_sensitive(can_redo);
+            }
+            if let Some(tv) = tv_weak.upgrade() {
+                tv.set_undo_redo_enabled(can_undo, can_redo);
             }
             if let Some(fab) = save_weak.upgrade() {
                 fab.set_sensitive(has_changes);
@@ -1145,10 +1168,12 @@ fn build_html_editor_content(
         let u = do_undo.clone();
         undo_btn.connect_clicked(move |_| u());
     }
+    text_view.set_on_undo(do_undo.clone());
     {
         let r = do_redo.clone();
         redo_btn.connect_clicked(move |_| r());
     }
+    text_view.set_on_redo(do_redo.clone());
     {
         let c = on_close.clone();
         close_btn.connect_clicked(move |_| c());
@@ -1218,12 +1243,16 @@ fn build_html_editor_content(
     }
 
     let cleanup: Box<dyn FnOnce()> = {
+        let tv_weak = text_view.downgrade();
         let buf_weak = buf.downgrade();
         let history = history.clone();
         let color_tags = color_tags.clone();
         Box::new(move || {
             history.borrow_mut().reset(RichTextDocument::default());
             color_tags.borrow_mut().clear();
+            if let Some(tv) = tv_weak.upgrade() {
+                tv.clear_undo_callbacks(buf_weak.upgrade().as_ref());
+            }
             if let Some(b) = buf_weak.upgrade() {
                 b.disconnect(mark_set_handler_id);
                 b.disconnect(insert_text_handler_id);
@@ -1529,4 +1558,129 @@ fn argb_to_gdk_rgba(argb: i32) -> gdk::RGBA {
     let g = ((u >> 8) & 0xFF) as f32 / 255.0;
     let b = (u & 0xFF) as f32 / 255.0;
     gdk::RGBA::new(r, g, b, a)
+}
+
+// ============================================================================
+// Subclassed GtkTextView routing `text.undo` / `text.redo` to EditHistory
+// ============================================================================
+
+mod editor_text_view_imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub(super) struct EditorTextView {
+        pub(super) on_undo: RefCell<Option<Rc<dyn Fn()>>>,
+        pub(super) on_redo: RefCell<Option<Rc<dyn Fn()>>>,
+        pub(super) can_undo: Cell<bool>,
+        pub(super) can_redo: Cell<bool>,
+        pub(super) buffer_sync_ids: RefCell<Vec<glib::SignalHandlerId>>,
+        pub(super) view_sync_ids: RefCell<Vec<glib::SignalHandlerId>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for EditorTextView {
+        const NAME: &'static str = "CrossPasteBubbleTextView";
+        type Type = super::EditorTextView;
+        type ParentType = gtk4::TextView;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.install_action("text.undo", None, |tv, _, _| {
+                let cb = tv.imp().on_undo.borrow().clone();
+                if let Some(f) = cb {
+                    f();
+                }
+            });
+            klass.install_action("text.redo", None, |tv, _, _| {
+                let cb = tv.imp().on_redo.borrow().clone();
+                if let Some(f) = cb {
+                    f();
+                }
+            });
+        }
+    }
+
+    impl ObjectImpl for EditorTextView {}
+    impl WidgetImpl for EditorTextView {}
+    impl TextViewImpl for EditorTextView {}
+}
+
+glib::wrapper! {
+    struct EditorTextView(ObjectSubclass<editor_text_view_imp::EditorTextView>)
+        @extends gtk4::TextView, gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Scrollable;
+}
+
+impl EditorTextView {
+    fn new() -> Self {
+        glib::Object::new()
+    }
+
+    fn set_on_undo(&self, cb: Rc<dyn Fn()>) {
+        *self.imp().on_undo.borrow_mut() = Some(cb);
+    }
+
+    fn set_on_redo(&self, cb: Rc<dyn Fn()>) {
+        *self.imp().on_redo.borrow_mut() = Some(cb);
+    }
+
+    fn set_undo_redo_enabled(&self, can_undo: bool, can_redo: bool) {
+        self.imp().can_undo.set(can_undo);
+        self.imp().can_redo.set(can_redo);
+        self.sync_undo_redo_actions();
+    }
+
+    fn sync_undo_redo_actions(&self) {
+        self.action_set_enabled("text.undo", self.imp().can_undo.get());
+        self.action_set_enabled("text.redo", self.imp().can_redo.get());
+    }
+
+    /// Re-asserts our `EditHistory`-backed `text.undo` / `text.redo` enabled state after
+    /// `GtkTextView`'s built-in handlers run, since GTK disables both actions whenever
+    /// `TextBuffer::enable_undo` is `false`.
+    fn attach_undo_action_sync(&self, buf: &gtk4::TextBuffer) {
+        let mut buf_ids = self.imp().buffer_sync_ids.borrow_mut();
+        for signal in [
+            "insert-text",
+            "delete-range",
+            "changed",
+            "mark-set",
+            "notify::can-undo",
+            "notify::can-redo",
+            "notify::has-selection",
+        ] {
+            let tv_weak = self.downgrade();
+            buf_ids.push(buf.connect_local(signal, true, move |_| {
+                if let Some(tv) = tv_weak.upgrade() {
+                    tv.sync_undo_redo_actions();
+                }
+                None
+            }));
+        }
+
+        let mut view_ids = self.imp().view_sync_ids.borrow_mut();
+        for signal in ["notify::editable", "notify::buffer", "map"] {
+            let tv_weak = self.downgrade();
+            view_ids.push(self.connect_local(signal, true, move |_| {
+                if let Some(tv) = tv_weak.upgrade() {
+                    tv.sync_undo_redo_actions();
+                }
+                None
+            }));
+        }
+    }
+
+    fn clear_undo_callbacks(&self, buf: Option<&gtk4::TextBuffer>) {
+        self.imp().on_undo.borrow_mut().take();
+        self.imp().on_redo.borrow_mut().take();
+        if let Some(b) = buf {
+            for id in self.imp().buffer_sync_ids.borrow_mut().drain(..) {
+                b.disconnect(id);
+            }
+        } else {
+            self.imp().buffer_sync_ids.borrow_mut().clear();
+        }
+        for id in self.imp().view_sync_ids.borrow_mut().drain(..) {
+            self.disconnect(id);
+        }
+    }
 }
