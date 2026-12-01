@@ -133,6 +133,7 @@ pub struct PastePanelController {
     button_enabled: Cell<bool>,
     button_size: Cell<PastePanelButtonSize>,
     fullscreen_suppressed: Cell<bool>,
+    fullscreen_override_revealed: Cell<bool>,
     panel_open: Cell<bool>,
     palette: Cell<ThemePalette>,
     rtl: Cell<bool>,
@@ -181,6 +182,7 @@ impl PastePanelController {
             button_enabled: Cell::new(false),
             button_size: Cell::new(PastePanelButtonSize::Normal),
             fullscreen_suppressed: Cell::new(false),
+            fullscreen_override_revealed: Cell::new(false),
             panel_open: Cell::new(false),
             palette: Cell::new(palette),
             rtl: Cell::new(false),
@@ -232,6 +234,7 @@ impl PastePanelController {
         if !show_button {
             self.stop_fullscreen_polling();
             self.fullscreen_suppressed.set(false);
+            self.fullscreen_override_revealed.set(false);
             self.hide_menu();
             self.hide_panel();
             if let Some(btn) = self.button_window.borrow().as_ref() {
@@ -251,7 +254,22 @@ impl PastePanelController {
         self.sync_button_visibility();
     }
 
-    /// Toggles the Quick Paste Panel open/closed (used by button click or future global hotkey).
+    /// If the floating button is enabled but currently hidden because a fullscreen app covers its
+    /// display, temporarily reveals it above the fullscreen app and returns `true` (matches Kotlin
+    /// `DesktopShortKeysAction.switchPastePanelButton` → `revealPastePanelButton()`).
+    pub fn reveal_if_fullscreen_suppressed(&self) -> bool {
+        if self.button_enabled.get()
+            && self.fullscreen_suppressed.get()
+            && !self.fullscreen_override_revealed.get()
+        {
+            self.fullscreen_override_revealed.set(true);
+            self.sync_button_visibility();
+            return true;
+        }
+        false
+    }
+
+    /// Toggles the Quick Paste Panel open/closed (used by button click).
     pub fn toggle_panel(self: &Rc<Self>) {
         if self.panel_open.get() {
             self.hide_panel();
@@ -603,7 +621,8 @@ impl PastePanelController {
     }
 
     fn sync_button_visibility(&self) {
-        let should_show = self.button_enabled.get() && !self.fullscreen_suppressed.get();
+        let should_show = self.button_enabled.get()
+            && (!self.fullscreen_suppressed.get() || self.fullscreen_override_revealed.get());
         let win = self.button_window.borrow().clone();
         if let Some(win) = win {
             if should_show {
@@ -671,8 +690,11 @@ impl PastePanelController {
                 let logical = ctrl.resolve_button_bounds(size);
                 let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
                 let suppressed = x11_window::is_x11_fullscreen_over(phys, std::process::id());
+                if !suppressed {
+                    ctrl.fullscreen_override_revealed.set(false);
+                }
                 if ctrl.fullscreen_suppressed.replace(suppressed) != suppressed {
-                    if suppressed {
+                    if suppressed && !ctrl.fullscreen_override_revealed.get() {
                         ctrl.hide_menu();
                         ctrl.hide_panel();
                     }
@@ -1139,8 +1161,9 @@ impl PastePanelController {
                     }
                 }
                 PanelAsyncEvent::PasteFinished(result) => match result {
-                    PasteDispatchResult::AutoPasted { .. } | PasteDispatchResult::NoTargetPaste => {
-                    }
+                    PasteDispatchResult::AutoPasted { .. }
+                    | PasteDispatchResult::PartialAutoPastedFocusChanged { .. }
+                    | PasteDispatchResult::NoTargetPaste => {}
                     PasteDispatchResult::CopiedManualPasteRequired { shortcut_label, .. } => {
                         let hint = (self.callbacks.translate_with_arg)(
                             "paste_manually_required",
@@ -1285,7 +1308,7 @@ impl PastePanelController {
             is_wayland_session: self.display_server == DisplayServer::Wayland,
             paste_keycodes,
             paste_shortcut_label,
-            wait_modifier_keycodes: Vec::new(),
+            wait_release_keycodes: Vec::new(),
         };
         let queue = self.queue.clone();
         let started = self.paste_controller.perform_paste_with_plan(

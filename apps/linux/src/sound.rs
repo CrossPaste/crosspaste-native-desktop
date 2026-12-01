@@ -9,9 +9,13 @@
 //!   or `canberra-gtk-play`), degrading silently when running headless or without audio output.
 
 use std::f32::consts::PI;
+use std::ffi::CString;
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crosspaste_ui_core::NotificationMessageType;
@@ -116,28 +120,100 @@ fn run_audio_cli(binary: &str, args: &[String]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn sound_cache_dir() -> PathBuf {
+static PRIVATE_CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid()` is always safe to call on Unix.
+    unsafe { libc::geteuid() }
+}
+
+/// Validates that `dir` exists as a real directory (not a symlink), is owned by `expected_uid`,
+/// and is not writable by group or others (`mode & 0o022 == 0`).
+fn is_trusted_private_dir(dir: &Path, expected_uid: u32) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    meta.file_type().is_dir() && meta.uid() == expected_uid && (meta.mode() & 0o022) == 0
+}
+
+fn ensure_private_subdir(parent: &Path, name: &str, expected_uid: u32) -> Option<PathBuf> {
+    if !is_trusted_private_dir(parent, expected_uid) {
+        return None;
+    }
+    let dir = parent.join(name);
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => Some(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            is_trusted_private_dir(&dir, expected_uid).then_some(dir)
+        }
+        Err(_) => None,
+    }
+}
+
+/// Creates a unique, kernel-enforced `0700` process-private temporary directory via `mkdtemp`,
+/// avoiding any predictable shared `/tmp` path when `XDG_RUNTIME_DIR` is unavailable.
+fn create_private_temp_dir(base_tmp: &Path) -> Option<PathBuf> {
+    let template_path = base_tmp.join("crosspaste-sounds-XXXXXX");
+    let c_template = CString::new(template_path.as_os_str().as_bytes()).ok()?;
+    let mut raw = c_template.into_bytes_with_nul();
+    // SAFETY: `raw` is a mutable NUL-terminated buffer ending in `XXXXXX` as required by `mkdtemp`.
+    let ptr = unsafe { libc::mkdtemp(raw.as_mut_ptr().cast::<libc::c_char>()) };
+    if ptr.is_null() {
+        return None;
+    }
+    raw.pop(); // strip trailing NUL
+    let created = PathBuf::from(std::ffi::OsString::from_vec(raw));
+    is_trusted_private_dir(&created, current_euid()).then_some(created)
+}
+
+fn resolve_private_sound_cache_dir() -> Option<PathBuf> {
+    let uid = current_euid();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
         && !runtime.is_empty()
+        && let Some(dir) = ensure_private_subdir(Path::new(&runtime), "crosspaste-sounds", uid)
     {
-        return PathBuf::from(runtime).join("crosspaste-sounds");
+        return Some(dir);
     }
-    // SAFETY: `geteuid()` is always safe to call on Unix.
-    let uid = unsafe { libc::geteuid() };
-    std::env::temp_dir().join(format!("crosspaste-sounds-{uid}"))
+    create_private_temp_dir(&std::env::temp_dir())
 }
 
 fn ensure_cached_wav(effect: SoundEffect) -> Option<PathBuf> {
-    let dir = sound_cache_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    let dir = PRIVATE_CACHE_DIR
+        .get_or_init(resolve_private_sound_cache_dir)
+        .as_ref()?;
+    let uid = current_euid();
+    if !is_trusted_private_dir(dir, uid) {
         return None;
     }
+
     let path = dir.join(effect.cache_file_name());
-    if !Path::new(&path).is_file() {
-        let wav = synthesize_wav(effect);
-        if std::fs::write(&path, wav).is_err() {
-            return None;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_file() && meta.uid() == uid && (meta.mode() & 0o022) == 0 {
+            return Some(path);
         }
+        // Unexpected file type/ownership inside cache dir: refuse to use or overwrite it.
+        return None;
+    }
+
+    let wav = synthesize_wav(effect);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            return (meta.file_type().is_file() && meta.uid() == uid && (meta.mode() & 0o022) == 0)
+                .then_some(path);
+        }
+        Err(_) => return None,
+    };
+    if file.write_all(&wav).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
     }
     Some(path)
 }
@@ -243,5 +319,24 @@ mod tests {
             SoundEffect::from_notification(NotificationMessageType::Warning),
             None
         );
+    }
+
+    #[test]
+    fn create_private_temp_dir_creates_0700_owned_directory_and_rejects_symlinks() {
+        let base = std::env::temp_dir();
+        let private_dir = create_private_temp_dir(&base).expect("mkdtemp should succeed");
+        let meta = std::fs::symlink_metadata(&private_dir).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.uid(), current_euid());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert!(is_trusted_private_dir(&private_dir, current_euid()));
+
+        // A symlink pointing at the private directory must be rejected as untrusted.
+        let link = private_dir.join("symlink-cache");
+        std::os::unix::fs::symlink(&private_dir, &link).unwrap();
+        assert!(!is_trusted_private_dir(&link, current_euid()));
+
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir(&private_dir);
     }
 }

@@ -37,7 +37,20 @@ use crate::ui::paste_card::sanitize_for_gtk_label;
 pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     let snapshot = ctrl.shortcuts.borrow().clone();
+    let conflicts = ctrl.hotkey_conflicts.borrow().clone();
     let unassigned = ctrl.translate("unassigned");
+
+    if !conflicts.is_empty() {
+        let warn_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        warn_box.add_css_class("cp-alert-card-warn");
+        let warn_lbl = gtk4::Label::new(Some(
+            "One or more X11 global shortcuts could not be registered because another application or window manager already grabbed them.",
+        ));
+        warn_lbl.set_wrap(true);
+        warn_lbl.set_xalign(0.0);
+        warn_box.append(&warn_lbl);
+        root.append(&warn_box);
+    }
 
     let build_group = |actions: &[ShortcutAction]| -> gtk4::Box {
         let mut rows = Vec::with_capacity(actions.len());
@@ -48,13 +61,24 @@ pub fn build_shortcuts_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
                 .find(|b| b.action == action)
                 .map(|b| b.keys.clone())
                 .unwrap_or_default();
-            let trailing = keycap_row(&keys, &unassigned);
+            let has_conflict = conflicts.contains(&action);
+            let trailing_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            trailing_box.set_valign(gtk4::Align::Center);
+            if has_conflict {
+                let badge = status_pill(&ctrl.translate("unavailable"), "cp-status-error");
+                badge.set_tooltip_text(Some(
+                    "Shortcut registration conflict: already grabbed by the window manager or another X11 application.",
+                ));
+                trailing_box.append(&badge);
+            }
+            trailing_box.append(&keycap_row(&keys, &unassigned));
             let c = ctrl.clone();
+            let subtitle = has_conflict.then_some("Conflict with window manager or another app");
             rows.push(setting_list_item(
                 None,
                 &ctrl.translate(action.as_key()),
-                None,
-                Some(trailing.upcast()),
+                subtitle,
+                Some(trailing_box.upcast()),
                 false,
                 Some(Box::new(move || {
                     show_set_shortcut_dialog(&c, action, keys.clone())
@@ -81,6 +105,20 @@ fn show_set_shortcut_dialog(
     action: ShortcutAction,
     initial_keys: Vec<ShortcutKeyViewModel>,
 ) {
+    // Pause X11 global hotkey grabs while the capture modal is open so already-assigned chords
+    // reach GTK and trigger our duplicate-binding check instead of firing their global action.
+    (ctrl.callbacks.on_set_hotkeys_paused)(true);
+    let resumed = Rc::new(std::cell::Cell::new(false));
+    let on_pause = ctrl.callbacks.on_set_hotkeys_paused.clone();
+    let resume_once = {
+        let resumed = resumed.clone();
+        Rc::new(move || {
+            if !resumed.replace(true) {
+                on_pause(false);
+            }
+        })
+    };
+
     let dialog = gtk4::Window::builder()
         .transient_for(&ctrl.window)
         .modal(true)
@@ -89,6 +127,19 @@ fn show_set_shortcut_dialog(
         .resizable(false)
         .build();
     dialog.add_css_class("cp-main-window");
+    {
+        let r = resume_once.clone();
+        dialog.connect_close_request(move |_| {
+            r();
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    {
+        let r = resume_once;
+        dialog.connect_destroy(move |_| {
+            r();
+        });
+    }
 
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     root.set_margin_top(18);

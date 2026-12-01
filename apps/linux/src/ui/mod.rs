@@ -77,13 +77,17 @@ use crate::ui::paste_panel::{PastePanelCallbacks, PastePanelController};
 use crate::ui::theme_css::build_search_window_css;
 use crate::ui::top_bar::{SearchTopBar, TopBarCallbacks};
 use crate::x11_hotkeys::{
-    GlobalHotkeyTrigger, X11_KEYCODE_CTRL_L, X11_KEYCODE_CTRL_R, X11HotkeyService,
+    GlobalHotkeyTrigger, X11_KEYCODE_CTRL_L, X11HotkeyService, ctrl_release_keycodes,
     extract_paste_shortcut,
 };
 use crate::x11_window::{self, X11AppWindow};
 
 const APPLICATION_ID: &str = "com.crosspaste.desktop";
 const CUT_UNDO_DELAY_MS: i64 = 60_000;
+
+struct OcrOutcome {
+    written_to_clipboard: bool,
+}
 
 enum UiEvent {
     Lifecycle(HostLifecycleState),
@@ -117,8 +121,9 @@ enum UiEvent {
     Shortcuts(ShortcutsSnapshot),
     Plugins(PluginListSnapshot),
     GlobalHotkey(GlobalHotkeyTrigger),
+    HotkeyConflicts(HashSet<ShortcutAction>),
     HideSearchForAutoPaste,
-    OcrFinished(Result<Option<String>, OcrFailure>),
+    OcrFinished(Result<Option<OcrOutcome>, OcrFailure>),
     PluginFinished(Result<PluginRunResult, UiError>),
 }
 
@@ -628,11 +633,15 @@ impl ShellController {
 
         let initial_shortcuts = default_shortcuts_snapshot();
         let events_for_hotkeys = events.clone();
+        let events_for_conflicts = events.clone();
         let hotkey_service = if capabilities.display_server == DisplayServer::X11 {
             Some(X11HotkeyService::start(
                 &initial_shortcuts,
                 move |trigger| {
                     events_for_hotkeys.post(UiEvent::GlobalHotkey(trigger));
+                },
+                move |conflicts| {
+                    events_for_conflicts.post(UiEvent::HotkeyConflicts(conflicts));
                 },
             ))
         } else {
@@ -788,6 +797,7 @@ impl ShellController {
         let shell_prev = Rc::downgrade(self);
         let shell_end = Rc::downgrade(self);
         let shell_upd = Rc::downgrade(self);
+        let shell_pause = Rc::downgrade(self);
 
         let callbacks = MainWindowCallbacks {
             on_quit: Rc::new(move || {
@@ -828,6 +838,13 @@ impl ShellController {
                     shell.trigger_check_for_updates();
                 }
             }),
+            on_set_hotkeys_paused: Rc::new(move |paused| {
+                if let Some(shell) = shell_pause.upgrade()
+                    && let Some(svc) = shell.hotkey_service.borrow().as_ref()
+                {
+                    svc.set_paused(paused);
+                }
+            }),
         };
 
         let mw = MainWindowController::new(
@@ -847,8 +864,8 @@ impl ShellController {
             let shell = self.clone();
             let capture_key = gtk4::EventControllerKey::new();
             capture_key.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            capture_key.connect_key_pressed(move |_, key, _, modifiers| {
-                shell.handle_key_event(KeyPhase::Preview, key, modifiers)
+            capture_key.connect_key_pressed(move |_, key, keycode, modifiers| {
+                shell.handle_key_event(KeyPhase::Preview, key, keycode, modifiers)
             });
             let shell_rel = self.clone();
             capture_key.connect_key_released(move |_, key, _, _| {
@@ -864,8 +881,8 @@ impl ShellController {
             let shell = self.clone();
             let bubble_key = gtk4::EventControllerKey::new();
             bubble_key.set_propagation_phase(gtk4::PropagationPhase::Bubble);
-            bubble_key.connect_key_pressed(move |_, key, _, modifiers| {
-                shell.handle_key_event(KeyPhase::Bubble, key, modifiers)
+            bubble_key.connect_key_pressed(move |_, key, keycode, modifiers| {
+                shell.handle_key_event(KeyPhase::Bubble, key, keycode, modifiers)
             });
             self.window.add_controller(bubble_key);
         }
@@ -1646,11 +1663,34 @@ impl ShellController {
                 UiEvent::GlobalHotkey(trigger) => {
                     self.handle_global_hotkey(trigger);
                 }
+                UiEvent::HotkeyConflicts(conflicts) => {
+                    if !conflicts.is_empty() {
+                        let names: Vec<String> = conflicts
+                            .iter()
+                            .map(|a| self.translate(a.as_key()))
+                            .collect();
+                        let title = self.translate("shortcut_keys");
+                        let detail = format!(
+                            "Could not register X11 global shortcut(s) (already in use): {}",
+                            names.join(", ")
+                        );
+                        self.notify_visible_or_desktop(
+                            "hotkey-conflict",
+                            &title,
+                            Some(&detail),
+                            NotificationMessageType::Warning,
+                            4_500,
+                        );
+                    }
+                    if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                        mw.on_hotkey_conflicts_updated(conflicts);
+                    }
+                }
                 UiEvent::HideSearchForAutoPaste => {
                     self.close_or_hide_window_returning_focus(false);
                 }
                 UiEvent::OcrFinished(result) => match result {
-                    Ok(Some(_)) => {
+                    Ok(Some(outcome)) if outcome.written_to_clipboard => {
                         self.play_sound(SoundEffect::Success);
                         let title = self.translate("copy_successful");
                         self.notify_visible_or_desktop(
@@ -1659,6 +1699,16 @@ impl ShellController {
                             None,
                             NotificationMessageType::Success,
                             2_500,
+                        );
+                    }
+                    Ok(Some(_)) => {
+                        let title = self.translate("save_successful");
+                        self.notify_visible_or_desktop(
+                            "ocr-extract",
+                            &title,
+                            Some("Extracted text was saved to history, but could not be written to the system clipboard."),
+                            NotificationMessageType::Warning,
+                            4_000,
                         );
                     }
                     Ok(None) => {
@@ -2190,10 +2240,34 @@ impl ShellController {
     // Keyboard Navigation (SearchWindowKeys.kt + Ctrl+1..9 + Ctrl+Y + Esc)
     // ========================================================================
 
+    fn dismiss_search_window_overlay_only(&self) -> bool {
+        if self.top_bar.is_type_menu_open() {
+            self.top_bar.close_type_menu();
+            return true;
+        }
+        if self.top_bar.is_tag_inline_editing() {
+            self.top_bar.cancel_tag_editing();
+            return true;
+        }
+        self.close_detail_dialog()
+    }
+
+    fn dismiss_search_window_one_layer(&self) -> bool {
+        if self.dismiss_search_window_overlay_only() {
+            return true;
+        }
+        if self.window.is_visible() {
+            self.close_or_hide_window_returning_focus(true);
+            return true;
+        }
+        false
+    }
+
     fn handle_key_event(
         self: &Rc<Self>,
         phase: KeyPhase,
         key: gdk::Key,
+        keycode: u32,
         modifiers: gdk::ModifierType,
     ) -> glib::Propagation {
         let ctrl = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
@@ -2222,28 +2296,24 @@ impl ShellController {
                 let idx = (digit - 1) as usize;
                 let target_id = self.store.borrow().paste_id_at_index_for_action(idx);
                 if let Some(id) = target_id {
+                    let mut wait_keys = ctrl_release_keycodes();
+                    if let Ok(kc) = u8::try_from(keycode)
+                        && kc != 0
+                        && !wait_keys.contains(&kc)
+                    {
+                        wait_keys.push(kc);
+                    }
                     self.trigger_paste_ids_with_modifiers(
                         vec![id],
                         PasteWriteMode::Default,
-                        vec![X11_KEYCODE_CTRL_L, X11_KEYCODE_CTRL_R],
+                        wait_keys,
                     );
                 }
                 return glib::Propagation::Stop;
             }
             // Esc layered dismiss
             if key == gdk::Key::Escape {
-                if self.top_bar.is_type_menu_open() {
-                    self.top_bar.close_type_menu();
-                    return glib::Propagation::Stop;
-                }
-                if self.top_bar.is_tag_inline_editing() {
-                    self.top_bar.cancel_tag_editing();
-                    return glib::Propagation::Stop;
-                }
-                if self.close_detail_dialog() {
-                    return glib::Propagation::Stop;
-                }
-                self.close_or_hide_window_returning_focus(true);
+                let _ = self.dismiss_search_window_one_layer();
                 return glib::Propagation::Stop;
             }
         }
@@ -2400,7 +2470,7 @@ impl ShellController {
         &self,
         paste_ids: Vec<i64>,
         mode: PasteWriteMode,
-        wait_modifier_keycodes: Vec<u8>,
+        wait_release_keycodes: Vec<u8>,
     ) {
         let Some(host) = self.lifecycle.active_host() else {
             return;
@@ -2413,7 +2483,7 @@ impl ShellController {
             is_wayland_session: self.capabilities.display_server == DisplayServer::Wayland,
             paste_keycodes,
             paste_shortcut_label,
-            wait_modifier_keycodes,
+            wait_release_keycodes,
         };
         let events_hide = self.events.clone();
         let events_done = self.events.clone();
@@ -2467,6 +2537,24 @@ impl ShellController {
         match result {
             PasteDispatchResult::AutoPasted { .. } => {
                 self.close_or_hide_window_returning_focus(false);
+            }
+            PasteDispatchResult::PartialAutoPastedFocusChanged {
+                pasted_count,
+                remaining_count,
+            } => {
+                if self.window.is_visible() {
+                    self.close_or_hide_window_returning_focus(false);
+                }
+                let msg = format!(
+                    "Window focus changed after pasting {pasted_count} item(s); skipped {remaining_count} remaining item(s)."
+                );
+                self.notify_visible_or_desktop(
+                    "multi-paste-focus-changed",
+                    &self.translate("paste"),
+                    Some(&msg),
+                    NotificationMessageType::Warning,
+                    4_000,
+                );
             }
             PasteDispatchResult::NoTargetPaste => {}
             PasteDispatchResult::CopiedManualPasteRequired {
@@ -2532,13 +2620,50 @@ impl ShellController {
                 }
             }
             ShortcutAction::ShowPastePanel => {
-                if let Some(pp) = self.paste_panel.borrow().as_ref().cloned() {
-                    pp.toggle_panel();
+                // Match Kotlin `DesktopShortKeysAction.switchPastePanelButton`: if the floating
+                // button is currently hidden due to a fullscreen app, reveal it first rather than
+                // toggling the setting off unseen; otherwise toggle `show_paste_panel_button`.
+                if self
+                    .paste_panel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|pp| pp.reveal_if_fullscreen_suppressed())
+                {
+                    return;
                 }
+                let Some(host) = self.lifecycle.active_host() else {
+                    return;
+                };
+                let next_visible = !self
+                    .last_settings
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|s| s.show_paste_panel_button);
+                let events = self.events.clone();
+                std::thread::spawn(move || {
+                    let patch = SettingsPatch {
+                        show_paste_panel_button: Some(next_visible),
+                        ..Default::default()
+                    };
+                    if let Err(err) = host.update_settings(patch) {
+                        events.post(UiEvent::SimpleError(format!(
+                            "Failed to toggle floating paste panel button: {err}"
+                        )));
+                    }
+                });
             }
             ShortcutAction::HideWindow => {
+                // Match Kotlin `DesktopShortKeysAction.hideWindow`: one trigger closes one layer
+                // when Search Window has an open popup/inline editor/dialog; otherwise hide open
+                // CrossPaste windows (Search Window, Main Window when no modal is active, Paste Panel).
+                if self.window.is_visible() && self.dismiss_search_window_overlay_only() {
+                    return;
+                }
                 if self.window.is_visible() {
                     self.close_or_hide_window_returning_focus(true);
+                }
+                if let Some(mw) = self.main_window.borrow().as_ref() {
+                    let _ = mw.hide_if_visible_without_modal();
                 }
                 if let Some(pp) = self.paste_panel.borrow().as_ref() {
                     let _ = pp.hide_panel_if_open();
@@ -2569,7 +2694,7 @@ impl ShellController {
                             == DisplayServer::Wayland,
                         paste_keycodes,
                         paste_shortcut_label,
-                        wait_modifier_keycodes: trigger.watched_modifier_keycodes,
+                        wait_release_keycodes: trigger.watched_release_keycodes,
                     },
                     move |result| {
                         events.post(UiEvent::PasteFinished(result));
@@ -2703,8 +2828,10 @@ impl ShellController {
                     events.post(UiEvent::OcrFinished(Ok(None)));
                     return;
                 }
-                match host.record_extracted_text(extracted.clone()) {
-                    Ok(Some(_)) => events.post(UiEvent::OcrFinished(Ok(Some(extracted)))),
+                match host.record_extracted_text(extracted) {
+                    Ok(Some(outcome)) => events.post(UiEvent::OcrFinished(Ok(Some(OcrOutcome {
+                        written_to_clipboard: outcome.written_to_clipboard,
+                    })))),
                     Ok(None) => events.post(UiEvent::OcrFinished(Ok(None))),
                     Err(err) => events.post(UiEvent::OcrFinished(Err(
                         OcrFailure::ExecutionFailed(err.to_string()),

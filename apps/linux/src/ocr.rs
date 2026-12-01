@@ -259,6 +259,11 @@ fn find_tesseract_binary() -> Option<PathBuf> {
 }
 
 /// Runs Tesseract OCR sequentially over `image_paths` and returns the cleaned extracted text.
+///
+/// Mirrors Kotlin `ExtractTextMenuContributor` and Windows `WindowsOcrService`: if one image in a
+/// multi-image paste fails (corrupt, unsupported, or timed out), logs the failure and continues so
+/// text extracted from the remaining images is preserved. Returns the first error only when no
+/// image succeeded.
 pub fn extract_text_from_images(
     image_paths: &[String],
     configured_languages: &str,
@@ -271,26 +276,60 @@ pub fn extract_text_from_images(
         resolve_effective_languages(configured_languages, &env.installed_languages)?;
     let lang_arg = effective_langs.join("+");
 
-    let mut sections = Vec::new();
-    for raw_path in image_paths {
-        let path = Path::new(raw_path);
-        if !path.is_file() {
-            continue;
-        }
-        let text = run_tesseract_single_image(
+    let existing: Vec<&Path> = image_paths
+        .iter()
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .collect();
+
+    extract_text_from_paths_with(&existing, |path| {
+        run_tesseract_single_image(
             bin,
             path,
             &lang_arg,
             env.custom_tessdata_dir.as_deref(),
             OCR_IMAGE_TIMEOUT,
-        )?;
-        let cleaned = clean_cjk_spacing(&text);
-        if !cleaned.is_empty() {
-            sections.push(cleaned);
+        )
+    })
+}
+
+fn extract_text_from_paths_with<F>(paths: &[&Path], mut run_single: F) -> Result<String, OcrFailure>
+where
+    F: FnMut(&Path) -> Result<String, OcrFailure>,
+{
+    let mut sections = Vec::new();
+    let mut any_succeeded = false;
+    let mut first_error: Option<OcrFailure> = None;
+
+    for &path in paths {
+        match run_single(path) {
+            Ok(text) => {
+                any_succeeded = true;
+                let cleaned = clean_cjk_spacing(&text);
+                if !cleaned.is_empty() {
+                    sections.push(cleaned);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = ?err,
+                    "OCR failed for one image; continuing with remaining images"
+                );
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
     }
 
-    Ok(sections.join("\n\n"))
+    if any_succeeded {
+        Ok(sections.join("\n\n"))
+    } else if let Some(err) = first_error {
+        Err(err)
+    } else {
+        Ok(String::new())
+    }
 }
 
 fn run_tesseract_single_image(
@@ -505,6 +544,28 @@ osd
         assert_eq!(
             clean_cjk_spacing("第 一 行\r\n\r\nSecond line\n"),
             "第一行\nSecond line"
+        );
+    }
+
+    #[test]
+    fn multi_image_ocr_preserves_other_images_when_one_fails() {
+        let p1 = Path::new("good1.png");
+        let p2 = Path::new("corrupt.png");
+        let p3 = Path::new("good2.png");
+        let result = extract_text_from_paths_with(&[p1, p2, p3], |p| match p.to_str() {
+            Some("good1.png") => Ok("你 好".into()),
+            Some("corrupt.png") => Err(OcrFailure::ExecutionFailed("corrupt image".into())),
+            Some("good2.png") => Ok("World".into()),
+            _ => unreachable!(),
+        });
+        assert_eq!(result, Ok("你好\n\nWorld".to_owned()));
+
+        let all_fail = extract_text_from_paths_with(&[p2], |_| {
+            Err(OcrFailure::ExecutionFailed("corrupt image".into()))
+        });
+        assert_eq!(
+            all_fail,
+            Err(OcrFailure::ExecutionFailed("corrupt image".into()))
         );
     }
 }

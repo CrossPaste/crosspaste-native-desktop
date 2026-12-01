@@ -60,6 +60,7 @@ pub struct MainWindowCallbacks {
     pub on_preview_search_height: Rc<dyn Fn(u32)>,
     pub on_end_preview_search_height: Rc<dyn Fn()>,
     pub on_check_for_updates: Rc<dyn Fn()>,
+    pub on_set_hotkeys_paused: Rc<dyn Fn(bool)>,
 }
 
 pub enum MainEvent {
@@ -284,6 +285,7 @@ pub struct MainWindowController {
     pub devices: RefCell<Option<DevicesSnapshot>>,
     pub network_interfaces: RefCell<Option<NetworkInterfacesSnapshot>>,
     pub shortcuts: RefCell<ShortcutsSnapshot>,
+    pub hotkey_conflicts: RefCell<std::collections::HashSet<ShortcutAction>>,
     pub saved_notifications: RefCell<Option<NotificationCenterSnapshot>>,
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
@@ -472,6 +474,7 @@ impl MainWindowController {
             devices: RefCell::new(None),
             network_interfaces: RefCell::new(None),
             shortcuts: RefCell::new(default_shortcuts_snapshot()),
+            hotkey_conflicts: RefCell::new(std::collections::HashSet::new()),
             saved_notifications: RefCell::new(None),
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
@@ -815,6 +818,53 @@ impl MainWindowController {
     fn on_window_hidden(&self) {
         self.stop_pairing_code_session();
         self.end_search_height_preview();
+    }
+
+    /// Updates the set of global shortcuts that failed X11 `GrabKey` (e.g. `BadAccess` conflict
+    /// with the window manager or another client) and refreshes the Shortcuts page if visible.
+    pub fn on_hotkey_conflicts_updated(
+        self: &Rc<Self>,
+        conflicts: std::collections::HashSet<ShortcutAction>,
+    ) {
+        if *self.hotkey_conflicts.borrow() == conflicts {
+            return;
+        }
+        *self.hotkey_conflicts.borrow_mut() = conflicts;
+        if self.window.is_visible()
+            && self.router.borrow().current_route() == MainWindowRoute::ShortcutKeys
+        {
+            self.render_content();
+        }
+    }
+
+    /// Hides the Main Window when it is visible and has no active modal dialog (such as a file
+    /// chooser, shortcut capture dialog, confirmation dialog, or pairing PIN overlay).
+    /// Matches Kotlin `DesktopShortKeysAction.hideWindow()`.
+    pub fn hide_if_visible_without_modal(&self) -> bool {
+        if !self.window.is_visible() {
+            return false;
+        }
+        if self.token_overlay_host.is_visible() {
+            return false;
+        }
+        let has_transient_modal = self
+            .window
+            .application()
+            .map(|app| {
+                app.windows().into_iter().any(|w| {
+                    w != self.window
+                        && w.is_visible()
+                        && w.transient_for().as_ref() == Some(&self.window)
+                })
+            })
+            .unwrap_or(false);
+        if has_transient_modal {
+            return false;
+        }
+        self.window.set_visible(false);
+        self.on_window_hidden();
+        (self.callbacks.on_hidden)();
+        true
     }
 
     pub fn set_first_launch_completed(self: &Rc<Self>, completed: bool) {

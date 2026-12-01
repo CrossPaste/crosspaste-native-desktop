@@ -9,12 +9,14 @@
 //!     source = 2 / pager, waiting up to 500 ms). If the WM ignores the request while CrossPaste is
 //!     still mapped (KWin X11, issue #5245), hides the Search Window first and waits for focus to
 //!     return before injecting the configured `paste` shortcut via `XTEST`.
-//!   - Multi-selection pastes items sequentially with Kotlin's `1000 ms` interval once target focus
-//!     is confirmed.
-//!   - Quick Paste Panel is non-activating (`WM_HINTS.input = 0`), so it injects directly without
-//!     stealing focus.
-//!   - Waits (zero-overhead when unpressed) for held shortcut modifiers (`Ctrl+1..9` or global
-//!     paste hotkeys) to release before injecting.
+//!   - Waits (zero-overhead when already released) for physically held trigger + modifier keys
+//!     (`Ctrl+1..9` or global paste hotkeys) to release before injecting; if keys remain held past
+//!     timeout, degrades safely to `CopiedManualPasteRequired` instead of letting a passive grab
+//!     swallow the synthetic paste.
+//!   - Re-verifies that the original target window still holds focus right before every injection
+//!     (both after waiting for key release and before every subsequent item in a `1000 ms`
+//!     multi-paste batch), stopping immediately if the user switched windows so clipboard items are
+//!     never pasted into an unrelated application.
 //! - On native Wayland windows or when X11 focus/XTEST is unavailable, safely degrades to copying
 //!   only the first selected item (never silently overwriting earlier items) and reporting
 //!   `CopiedManualPasteRequired` with the user's configured paste shortcut label.
@@ -29,7 +31,7 @@ use crate::x11_hotkeys::{HotkeySuppression, PASTE_INJECTION_SUPPRESS_DURATION};
 use crate::x11_window::{
     X11_ACTIVATION_TIMEOUT, X11_MODIFIER_RELEASE_TIMEOUT, X11AppWindow,
     activate_x11_window_and_await, await_x11_window_active, has_x11_input_focus,
-    inject_x11_paste_keycodes, wait_until_x11_keys_released,
+    inject_x11_paste_keycodes, is_x11_window_active, wait_until_x11_keys_released,
 };
 
 /// Interval between consecutive items in a Search Window multi-paste (matches Kotlin
@@ -47,12 +49,12 @@ pub struct PasteExecutionPlan {
     /// True when the active session is Wayland (requires `has_x11_input_focus()` check for panel
     /// and global-shortcut direct injection).
     pub is_wayland_session: bool,
-    /// Configured `paste` shortcut keycodes (default `Ctrl+V`).
+    /// Configured `paste` shortcut keycodes (resolved against live X11 keyboard mapping).
     pub paste_keycodes: Vec<u8>,
     /// Display label for the configured `paste` shortcut (e.g. `"Ctrl+V"`).
     pub paste_shortcut_label: String,
-    /// Physically held modifier keycodes to wait on before injecting (e.g. `Ctrl` for `Ctrl+1..9`).
-    pub wait_modifier_keycodes: Vec<u8>,
+    /// Physically held trigger + modifier keycodes to wait on before injecting.
+    pub wait_release_keycodes: Vec<u8>,
 }
 
 /// Execution plan for a global shortcut paste (`PastePlainText` / `PastePrimaryType` /
@@ -63,7 +65,8 @@ pub struct ShortcutPastePlan {
     pub is_wayland_session: bool,
     pub paste_keycodes: Vec<u8>,
     pub paste_shortcut_label: String,
-    pub wait_modifier_keycodes: Vec<u8>,
+    /// Trigger primary keycode + left/right modifier keycodes to wait on before injecting.
+    pub wait_release_keycodes: Vec<u8>,
 }
 
 /// Outcome of a paste command initiated from the Search Window, Quick Paste Panel, or global hotkey.
@@ -71,6 +74,12 @@ pub struct ShortcutPastePlan {
 pub enum PasteDispatchResult {
     /// One or more items were written and synthetically pasted into the target application.
     AutoPasted { paste_id: i64, count: usize },
+    /// Multi-selection paste stopped mid-batch because focus moved away from the original target
+    /// window before the remaining items were injected.
+    PartialAutoPastedFocusChanged {
+        pasted_count: usize,
+        remaining_count: usize,
+    },
     /// Item was written to the system clipboard; user presses their paste shortcut manually.
     /// When `skipped_multi_count > 0`, only the first item was copied so earlier items are never
     /// silently overwritten on the system clipboard.
@@ -137,9 +146,10 @@ impl PasteHost for AppHost {
 /// Platform-level focus handoff and synthetic keystroke injector (abstracted for unit testing).
 pub trait PasteInjector: Send + Sync + 'static {
     fn has_x11_input_focus(&self) -> bool;
+    fn is_window_active(&self, window: u32, require_x_input_focus: bool) -> bool;
     fn activate_and_await(&self, window: u32, timeout: Duration) -> bool;
     fn await_active(&self, window: u32, timeout: Duration) -> bool;
-    fn wait_modifiers_released(&self, keycodes: &[u8], timeout: Duration);
+    fn wait_keys_released(&self, keycodes: &[u8], timeout: Duration) -> bool;
     fn inject_keycodes(&self, keycodes: &[u8]) -> Result<(), String>;
     fn sleep_multi_paste(&self, duration: Duration);
 }
@@ -153,6 +163,10 @@ impl PasteInjector for X11PasteInjector {
         has_x11_input_focus()
     }
 
+    fn is_window_active(&self, window: u32, require_x_input_focus: bool) -> bool {
+        is_x11_window_active(window, require_x_input_focus)
+    }
+
     fn activate_and_await(&self, window: u32, timeout: Duration) -> bool {
         activate_x11_window_and_await(window, timeout)
     }
@@ -161,8 +175,8 @@ impl PasteInjector for X11PasteInjector {
         await_x11_window_active(window, timeout)
     }
 
-    fn wait_modifiers_released(&self, keycodes: &[u8], timeout: Duration) {
-        wait_until_x11_keys_released(keycodes, timeout);
+    fn wait_keys_released(&self, keycodes: &[u8], timeout: Duration) -> bool {
+        wait_until_x11_keys_released(keycodes, timeout)
     }
 
     fn inject_keycodes(&self, keycodes: &[u8]) -> Result<(), String> {
@@ -354,7 +368,7 @@ fn execute_paste_plan<H: PasteHost, I: PasteInjector, HIDE: Fn()>(
         };
     }
 
-    if plan.is_search_window {
+    let target_window_id = if plan.is_search_window {
         // Search Window needs an explicit previous X11 target window so we never inject into
         // CrossPaste's own search box (mirrors Kotlin `LinuxAppWindowManager.bringToBack`).
         let Some(target) = plan.target_window.as_ref() else {
@@ -379,9 +393,23 @@ fn execute_paste_plan<H: PasteHost, I: PasteInjector, HIDE: Fn()>(
                 shortcut_label: plan.paste_shortcut_label.clone(),
             };
         }
-    } else if plan.is_wayland_session && !injector.has_x11_input_focus() {
-        // Quick Paste Panel under Wayland with a native Wayland window focused: XTest cannot
-        // reach it, so degrade cleanly to manual paste.
+        Some(target.window)
+    } else {
+        if plan.is_wayland_session && !injector.has_x11_input_focus() {
+            // Quick Paste Panel under Wayland with a native Wayland window focused: XTest cannot
+            // reach it, so degrade cleanly to manual paste.
+            return PasteDispatchResult::CopiedManualPasteRequired {
+                paste_id: first_outcome.paste_id,
+                skipped_multi_count,
+                shortcut_label: plan.paste_shortcut_label.clone(),
+            };
+        }
+        None
+    };
+
+    // Wait for physically held trigger/modifier keys (e.g. `Ctrl+1..9`) to release before
+    // injecting; if they remain held past timeout, degrade to manual paste rather than losing keys.
+    if !injector.wait_keys_released(&plan.wait_release_keycodes, X11_MODIFIER_RELEASE_TIMEOUT) {
         return PasteDispatchResult::CopiedManualPasteRequired {
             paste_id: first_outcome.paste_id,
             skipped_multi_count,
@@ -389,7 +417,18 @@ fn execute_paste_plan<H: PasteHost, I: PasteInjector, HIDE: Fn()>(
         };
     }
 
-    injector.wait_modifiers_released(&plan.wait_modifier_keycodes, X11_MODIFIER_RELEASE_TIMEOUT);
+    // Re-confirm target focus immediately before the first injection (user may have switched
+    // windows while keys were being released).
+    if let Some(target_win) = target_window_id
+        && !injector.is_window_active(target_win, plan.is_wayland_session)
+    {
+        return PasteDispatchResult::CopiedManualPasteRequired {
+            paste_id: first_outcome.paste_id,
+            skipped_multi_count,
+            shortcut_label: plan.paste_shortcut_label.clone(),
+        };
+    }
+
     if let Some(sup) = suppression {
         sup.suppress_for(PASTE_INJECTION_SUPPRESS_DURATION);
     }
@@ -402,11 +441,29 @@ fn execute_paste_plan<H: PasteHost, I: PasteInjector, HIDE: Fn()>(
     }
 
     // Sequential multi-selection paste (1000 ms between items, matching Kotlin).
+    // Re-check target window focus before writing or injecting every subsequent item so switching
+    // windows mid-batch never pastes clipboard data into an unintended app.
     let mut pasted_count = 1usize;
-    for &next_id in &paste_ids[1..] {
+    for (idx, &next_id) in paste_ids[1..].iter().enumerate() {
         injector.sleep_multi_paste(MULTI_PASTE_INTERVAL);
+        if let Some(target_win) = target_window_id
+            && !injector.is_window_active(target_win, plan.is_wayland_session)
+        {
+            return PasteDispatchResult::PartialAutoPastedFocusChanged {
+                pasted_count,
+                remaining_count: paste_ids.len() - 1 - idx,
+            };
+        }
         if write_item(host, next_id, mode, plan.is_search_window).is_err() {
             break;
+        }
+        if let Some(target_win) = target_window_id
+            && !injector.is_window_active(target_win, plan.is_wayland_session)
+        {
+            return PasteDispatchResult::PartialAutoPastedFocusChanged {
+                pasted_count,
+                remaining_count: paste_ids.len() - 1 - idx,
+            };
         }
         if let Some(sup) = suppression {
             sup.suppress_for(PASTE_INJECTION_SUPPRESS_DURATION);
@@ -459,7 +516,16 @@ fn execute_shortcut_paste<H: PasteHost, I: PasteInjector>(
         };
     }
 
-    injector.wait_modifiers_released(&plan.wait_modifier_keycodes, X11_MODIFIER_RELEASE_TIMEOUT);
+    // Wait for both trigger primary key and modifiers to release so the passive X11 GrabKey ends
+    // before XTEST injects the paste chord; on timeout degrade cleanly to manual paste.
+    if !injector.wait_keys_released(&plan.wait_release_keycodes, X11_MODIFIER_RELEASE_TIMEOUT) {
+        return PasteDispatchResult::CopiedManualPasteRequired {
+            paste_id: outcome.paste_id,
+            skipped_multi_count: 0,
+            shortcut_label: plan.paste_shortcut_label.clone(),
+        };
+    }
+
     if let Some(sup) = suppression {
         sup.suppress_for(PASTE_INJECTION_SUPPRESS_DURATION);
     }
@@ -478,6 +544,7 @@ fn execute_shortcut_paste<H: PasteHost, I: PasteInjector>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::{Mutex, mpsc};
 
     use super::*;
@@ -535,24 +602,30 @@ mod tests {
 
     struct FakeInjector {
         x_focus: bool,
+        active_checks: Mutex<VecDeque<bool>>,
+        default_active: bool,
         activate_ok: bool,
         await_ok: bool,
+        release_ok: bool,
         inject_ok: bool,
         injections: Mutex<Vec<Vec<u8>>>,
         sleeps: Mutex<Vec<Duration>>,
-        waited_modifiers: Mutex<Vec<Vec<u8>>>,
+        waited_keys: Mutex<Vec<Vec<u8>>>,
     }
 
     impl FakeInjector {
         fn success() -> Self {
             Self {
                 x_focus: true,
+                active_checks: Mutex::new(VecDeque::new()),
+                default_active: true,
                 activate_ok: true,
                 await_ok: true,
+                release_ok: true,
                 inject_ok: true,
                 injections: Mutex::new(Vec::new()),
                 sleeps: Mutex::new(Vec::new()),
-                waited_modifiers: Mutex::new(Vec::new()),
+                waited_keys: Mutex::new(Vec::new()),
             }
         }
     }
@@ -560,6 +633,14 @@ mod tests {
     impl PasteInjector for FakeInjector {
         fn has_x11_input_focus(&self) -> bool {
             self.x_focus
+        }
+
+        fn is_window_active(&self, _window: u32, _require_x_input_focus: bool) -> bool {
+            self.active_checks
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(self.default_active)
         }
 
         fn activate_and_await(&self, _window: u32, _timeout: Duration) -> bool {
@@ -570,11 +651,9 @@ mod tests {
             self.await_ok
         }
 
-        fn wait_modifiers_released(&self, keycodes: &[u8], _timeout: Duration) {
-            self.waited_modifiers
-                .lock()
-                .unwrap()
-                .push(keycodes.to_vec());
+        fn wait_keys_released(&self, keycodes: &[u8], _timeout: Duration) -> bool {
+            self.waited_keys.lock().unwrap().push(keycodes.to_vec());
+            self.release_ok
         }
 
         fn inject_keycodes(&self, keycodes: &[u8]) -> Result<(), String> {
@@ -615,7 +694,7 @@ mod tests {
             is_wayland_session: false,
             paste_keycodes: vec![37, 55],
             paste_shortcut_label: "Ctrl+V".into(),
-            wait_modifier_keycodes: vec![37, 105],
+            wait_release_keycodes: vec![37, 105],
         };
 
         let (tx, rx) = mpsc::channel();
@@ -636,7 +715,6 @@ mod tests {
                 count: 3,
             }
         );
-        // Search Window must bump create_time for every item.
         assert_eq!(
             *host.recorded.lock().unwrap(),
             vec![(10, true), (30, true), (20, true)]
@@ -646,11 +724,51 @@ mod tests {
             *injector.sleeps.lock().unwrap(),
             vec![MULTI_PASTE_INTERVAL, MULTI_PASTE_INTERVAL]
         );
-        assert_eq!(
-            *injector.waited_modifiers.lock().unwrap(),
-            vec![vec![37, 105]]
-        );
+        assert_eq!(*injector.waited_keys.lock().unwrap(), vec![vec![37, 105]]);
         assert!(sup.is_suppressed());
+    }
+
+    #[test]
+    fn multi_paste_stops_immediately_when_target_window_loses_focus_mid_batch() {
+        let injector = Arc::new(FakeInjector::success());
+        // First item pre-inject check passes (true); before second item focus has switched (false).
+        *injector.active_checks.lock().unwrap() = VecDeque::from(vec![true, false]);
+        let controller = PasteActionController::with_injector(injector.clone(), None);
+        let host = Arc::new(FakePasteHost::new(Ok(ok_outcome())));
+
+        let plan = PasteExecutionPlan {
+            is_search_window: true,
+            target_window: Some(X11AppWindow {
+                window: 0x9999,
+                class_name: "Editor".into(),
+            }),
+            is_wayland_session: false,
+            paste_keycodes: vec![37, 55],
+            paste_shortcut_label: "Ctrl+V".into(),
+            wait_release_keycodes: vec![],
+        };
+
+        let (tx, rx) = mpsc::channel();
+        controller.perform_paste_with_plan(
+            host.clone(),
+            vec![10, 20, 30],
+            PasteWriteMode::Default,
+            plan,
+            || {},
+            move |res| {
+                let _ = tx.send(res);
+            },
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PasteDispatchResult::PartialAutoPastedFocusChanged {
+                pasted_count: 1,
+                remaining_count: 2,
+            }
+        );
+        // Must NOT overwrite clipboard with item 20 or inject into the new window.
+        assert_eq!(*host.recorded.lock().unwrap(), vec![(10, true)]);
+        assert_eq!(injector.injections.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -673,7 +791,7 @@ mod tests {
             is_wayland_session: false,
             paste_keycodes: vec![37, 55],
             paste_shortcut_label: "Ctrl+V".into(),
-            wait_modifier_keycodes: vec![],
+            wait_release_keycodes: vec![],
         };
 
         let (tx, rx) = mpsc::channel();
@@ -710,7 +828,7 @@ mod tests {
             is_wayland_session: true,
             paste_keycodes: vec![37, 55],
             paste_shortcut_label: "Ctrl+Shift+V".into(),
-            wait_modifier_keycodes: vec![],
+            wait_release_keycodes: vec![],
         };
 
         let (tx, rx) = mpsc::channel();
@@ -750,7 +868,7 @@ mod tests {
             is_wayland_session: true,
             paste_keycodes: vec![37, 55],
             paste_shortcut_label: "Ctrl+V".into(),
-            wait_modifier_keycodes: vec![],
+            wait_release_keycodes: vec![],
         };
 
         let (tx, rx) = mpsc::channel();
@@ -777,6 +895,43 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_paste_waits_for_trigger_and_modifiers_and_falls_back_on_timeout() {
+        let mut fake = FakeInjector::success();
+        fake.release_ok = false;
+        let injector = Arc::new(fake);
+        let controller = PasteActionController::with_injector(injector.clone(), None);
+        let host = Arc::new(FakePasteHost::new(Ok(ok_outcome())));
+
+        let (tx, rx) = mpsc::channel();
+        assert!(controller.perform_shortcut_paste(
+            host,
+            ShortcutPastePlan {
+                kind: ShortcutPasteKind::PlainText,
+                is_wayland_session: false,
+                paste_keycodes: vec![37, 55],
+                paste_shortcut_label: "Ctrl+V".into(),
+                wait_release_keycodes: vec![55, 37, 50],
+            },
+            move |res| {
+                let _ = tx.send(res);
+            },
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PasteDispatchResult::CopiedManualPasteRequired {
+                paste_id: 7,
+                skipped_multi_count: 0,
+                shortcut_label: "Ctrl+V".into(),
+            }
+        );
+        assert_eq!(
+            *injector.waited_keys.lock().unwrap(),
+            vec![vec![55, 37, 50]]
+        );
+        assert!(injector.injections.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn shortcut_paste_waits_for_modifiers_suppresses_hotkeys_and_injects() {
         let injector = Arc::new(FakeInjector::success());
         let sup = Arc::new(HotkeySuppression::new());
@@ -791,7 +946,7 @@ mod tests {
                 is_wayland_session: false,
                 paste_keycodes: vec![37, 55],
                 paste_shortcut_label: "Ctrl+V".into(),
-                wait_modifier_keycodes: vec![37, 50],
+                wait_release_keycodes: vec![55, 37, 50],
             },
             move |res| {
                 let _ = tx.send(res);
@@ -805,8 +960,8 @@ mod tests {
             }
         );
         assert_eq!(
-            *injector.waited_modifiers.lock().unwrap(),
-            vec![vec![37, 50]]
+            *injector.waited_keys.lock().unwrap(),
+            vec![vec![55, 37, 50]]
         );
         assert_eq!(*injector.injections.lock().unwrap(), vec![vec![37, 55]]);
         assert!(sup.is_suppressed());

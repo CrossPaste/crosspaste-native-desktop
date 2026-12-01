@@ -131,6 +131,26 @@ pub fn await_x11_window_active(target_window: u32, timeout: Duration) -> bool {
     await_active_window_on(&conn, root, target_window, net_active, timeout)
 }
 
+/// Returns `true` when `target_window` is currently the active X11 window (`_NET_ACTIVE_WINDOW`).
+///
+/// When `require_x_input_focus` is `true` (Wayland session), also verifies that a real X11 window
+/// still holds X input focus (`focus > 1`).
+pub fn is_x11_window_active(target_window: u32, require_x_input_focus: bool) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    if require_x_input_focus && !has_x11_input_focus_on(&conn) {
+        return false;
+    }
+    let Some(net_active) = intern_atom(&conn, b"_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+    read_u32_prop(&conn, screen.root, net_active, AtomEnum::WINDOW) == Some(target_window)
+}
+
 /// Sends a best-effort `_NET_ACTIVE_WINDOW` (source = 2 / pager) request to return focus to
 /// `target_window` when dismissing the Search Window without pasting.
 pub fn return_focus_to_x11_window(target_window: u32) -> bool {
@@ -151,29 +171,29 @@ pub fn return_focus_to_x11_window(target_window: u32) -> bool {
 
 /// Polls X11 `QueryKeymap` until none of `keycodes` are currently pressed, or `timeout` elapses.
 ///
-/// Returns immediately with zero sleep when none of the watched keys are down (matching the
-/// zero-overhead held-modifier release waiter in macOS and Windows).
-pub fn wait_until_x11_keys_released(keycodes: &[u8], timeout: Duration) {
+/// Returns `true` when all watched keys are released (immediately with zero sleep if already up),
+/// or `false` if one or more watched keys remained pressed until `timeout` expired.
+pub fn wait_until_x11_keys_released(keycodes: &[u8], timeout: Duration) -> bool {
     if keycodes.is_empty() {
-        return;
+        return true;
     }
     let Ok((conn, _)) = RustConnection::connect(None) else {
-        return;
+        return false;
     };
     let deadline = Instant::now() + timeout;
     loop {
         let Ok(cookie) = conn.query_keymap() else {
-            return;
+            return false;
         };
         let Ok(reply) = cookie.reply() else {
-            return;
+            return false;
         };
         if !any_keycode_pressed(&reply.keys, keycodes) {
-            return;
+            return true;
         }
         let now = Instant::now();
         if now >= deadline {
-            return;
+            return false;
         }
         let remaining = deadline.saturating_duration_since(now);
         std::thread::sleep(remaining.min(X11_POLL_INTERVAL));
