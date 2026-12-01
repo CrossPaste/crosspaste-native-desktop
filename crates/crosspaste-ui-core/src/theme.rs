@@ -577,6 +577,51 @@ pub struct ThemePalette {
     pub muted_text: ArgbColor,
 }
 
+impl ThemePalette {
+    pub const LIGHT_UNKNOWN_SIDE_BAR: ArgbColor = 0xFFE2_E8F0;
+    pub const DARK_UNKNOWN_SIDE_BAR: ArgbColor = 0xFF26_2E3B;
+
+    pub const LIGHT_UNKNOWN_ICON: IconColorPair = IconColorPair {
+        bg_color: 0xFFF1_F5F9,
+        color: 0xFF47_5569,
+    };
+
+    pub const DARK_UNKNOWN_ICON: IconColorPair = IconColorPair {
+        bg_color: 0xFF33_3E4F,
+        color: 0xFFCB_D5E1,
+    };
+
+    /// Resolves the fallback card header background ARGB for any [`PasteKind`],
+    /// returning the neutral Slate fallback for [`PasteKind::Unknown`].
+    pub fn header_background_for_kind(&self, kind: PasteKind) -> ArgbColor {
+        match kind {
+            PasteKind::Unknown => {
+                if self.is_dark {
+                    Self::DARK_UNKNOWN_SIDE_BAR
+                } else {
+                    Self::LIGHT_UNKNOWN_SIDE_BAR
+                }
+            }
+            other => self.paste_type_side_bar.for_kind(other),
+        }
+    }
+
+    /// Resolves the default type icon badge color pair for any [`PasteKind`],
+    /// returning the neutral Slate fallback for [`PasteKind::Unknown`].
+    pub fn type_icon_for_kind(&self, kind: PasteKind) -> IconColorPair {
+        match kind {
+            PasteKind::Unknown => {
+                if self.is_dark {
+                    Self::DARK_UNKNOWN_ICON
+                } else {
+                    Self::LIGHT_UNKNOWN_ICON
+                }
+            }
+            other => self.paste_type_icons.for_kind(other),
+        }
+    }
+}
+
 /// Builds the full [`ThemePalette`] for light (`is_dark == false`) or dark (`is_dark == true`).
 pub fn theme_palette(is_dark: bool) -> ThemePalette {
     let scheme = if is_dark {
@@ -736,14 +781,33 @@ mod tests {
             PasteKind::Color,
             PasteKind::Html,
             PasteKind::Rtf,
+            PasteKind::Unknown,
         ];
 
         for is_dark in [false, true] {
             let palette = theme_palette(is_dark);
             let text_fg = if is_dark { 0xFFFF_FFFF } else { 0xFF00_0000 };
+
+            assert_eq!(
+                palette.header_background_for_kind(PasteKind::Unknown),
+                if is_dark {
+                    ThemePalette::DARK_UNKNOWN_SIDE_BAR
+                } else {
+                    ThemePalette::LIGHT_UNKNOWN_SIDE_BAR
+                }
+            );
+            assert_eq!(
+                palette.type_icon_for_kind(PasteKind::Unknown),
+                if is_dark {
+                    ThemePalette::DARK_UNKNOWN_ICON
+                } else {
+                    ThemePalette::LIGHT_UNKNOWN_ICON
+                }
+            );
+
             for kind in kinds {
-                let bar = palette.paste_type_side_bar.for_kind(kind);
-                let icon = palette.paste_type_icons.for_kind(kind);
+                let bar = palette.header_background_for_kind(kind);
+                let icon = palette.type_icon_for_kind(kind);
                 assert!(
                     contrast(bar, text_fg) >= 12.0,
                     "header text contrast too low for {kind:?} (is_dark={is_dark})"
