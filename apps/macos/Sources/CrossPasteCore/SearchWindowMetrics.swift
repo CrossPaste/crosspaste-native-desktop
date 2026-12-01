@@ -55,9 +55,8 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         )
     }
 
-    /// Exact Kotlin `lightSideBarColors` / `darkSideBarColors` ARGB values sourced from the
-    /// shared Rust `ThemePalette` (`crosspaste-ui-core::theme`), preserving the neutral fallback
-    /// for `.unknown` cards.
+    /// Fallback card header ARGB values sourced from the shared Rust `ThemePalette`
+    /// (`crosspaste-ui-core::theme`), preserving a neutral Slate fallback for `.unknown` cards.
     public static func headerBackgroundArgb(for kind: PasteKind, isDark: Bool) -> Int32 {
         let sideBar = CrossPasteTheme.resolve(isDark: isDark).palette.pasteTypeSideBar
         let bits: UInt32
@@ -69,7 +68,7 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         case .rtf: bits = sideBar.rtf
         case .text: bits = sideBar.text
         case .url: bits = sideBar.url
-        case .unknown: bits = isDark ? 0xFF4A_5568 : 0xFFE2_E8F0
+        case .unknown: bits = isDark ? 0xFF26_2E3B : 0xFFE2_E8F0
         }
         return Int32(bitPattern: bits)
     }
@@ -78,8 +77,8 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         ColorFormatting.swiftUIColor(fromArgb: headerBackgroundArgb(for: kind, isDark: isDark))
     }
 
-    /// Exact Kotlin `PasteTypeExt` `IconData` foreground/background ARGB colors sourced from the
-    /// shared Rust `ThemePalette` for `SideDefaultPasteTypeIcon.kt`.
+    /// Default paste-type icon foreground/background ARGB colors sourced from the
+    /// shared Rust `ThemePalette`, with a matching Slate fallback for `.unknown` cards.
     public static func defaultTypeIconColors(
         for kind: PasteKind,
         isDark: Bool
@@ -87,13 +86,17 @@ public struct SearchWindowMetrics: Equatable, Sendable {
         let icons = CrossPasteTheme.resolve(isDark: isDark).palette.pasteTypeIcons
         let pair: IconColorPair
         switch kind {
-        case .text, .unknown: pair = icons.text
+        case .text: pair = icons.text
         case .image: pair = icons.image
         case .file: pair = icons.file
         case .url: pair = icons.url
         case .color: pair = icons.color
         case .html: pair = icons.html
         case .rtf: pair = icons.rtf
+        case .unknown:
+            pair = isDark
+                ? IconColorPair(bgColor: 0xFF33_3E4F, color: 0xFFCB_D5E1)
+                : IconColorPair(bgColor: 0xFFF1_F5F9, color: 0xFF47_5569)
         }
         return (Int32(bitPattern: pair.color), Int32(bitPattern: pair.bgColor))
     }
