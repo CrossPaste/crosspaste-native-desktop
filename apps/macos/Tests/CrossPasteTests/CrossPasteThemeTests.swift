@@ -61,7 +61,7 @@ final class CrossPasteThemeTests: XCTestCase {
             )
             XCTAssertEqual(
                 UInt32(bitPattern: SearchWindowMetrics.headerBackgroundArgb(for: .unknown, isDark: isDark)),
-                isDark ? 0xFF4A_5568 : 0xFFE2_E8F0
+                isDark ? 0xFF26_2E3B : 0xFFE2_E8F0
             )
 
             let textIcon = SearchWindowMetrics.defaultTypeIconColors(for: .text, isDark: isDark)
@@ -69,8 +69,8 @@ final class CrossPasteThemeTests: XCTestCase {
             XCTAssertEqual(UInt32(bitPattern: textIcon.backgroundArgb), palette.pasteTypeIcons.text.bgColor)
 
             let unknownIcon = SearchWindowMetrics.defaultTypeIconColors(for: .unknown, isDark: isDark)
-            XCTAssertEqual(UInt32(bitPattern: unknownIcon.foregroundArgb), palette.pasteTypeIcons.text.color)
-            XCTAssertEqual(UInt32(bitPattern: unknownIcon.backgroundArgb), palette.pasteTypeIcons.text.bgColor)
+            XCTAssertEqual(UInt32(bitPattern: unknownIcon.foregroundArgb), isDark ? 0xFFCB_D5E1 : 0xFF47_5569)
+            XCTAssertEqual(UInt32(bitPattern: unknownIcon.backgroundArgb), isDark ? 0xFF33_3E4F : 0xFFF1_F5F9)
         }
     }
 

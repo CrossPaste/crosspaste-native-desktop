@@ -54,18 +54,21 @@ public static class ThemePaletteHelper
         PasteKind.Rtf => palette.PasteTypeSideBar.Rtf,
         PasteKind.Text => palette.PasteTypeSideBar.Text,
         PasteKind.Url => palette.PasteTypeSideBar.Url,
-        _ => palette.IsDark ? 0xFF4A_5568u : 0xFFE2_E8F0u,
+        _ => palette.IsDark ? 0xFF26_2E3Bu : 0xFFE2_E8F0u,
     };
 
     public static IconColorPair DefaultTypeIconColors(ThemePalette palette, PasteKind kind) => kind switch
     {
+        PasteKind.Text => palette.PasteTypeIcons.Text,
         PasteKind.Image => palette.PasteTypeIcons.Image,
         PasteKind.File => palette.PasteTypeIcons.File,
         PasteKind.Url => palette.PasteTypeIcons.Url,
         PasteKind.Color => palette.PasteTypeIcons.Color,
         PasteKind.Html => palette.PasteTypeIcons.Html,
         PasteKind.Rtf => palette.PasteTypeIcons.Rtf,
-        _ => palette.PasteTypeIcons.Text,
+        _ => palette.IsDark
+            ? new IconColorPair(BgColor: 0xFF33_3E4Fu, Color: 0xFFCB_D5E1u)
+            : new IconColorPair(BgColor: 0xFFF1_F5F9u, Color: 0xFF47_5569u),
     };
 
     /// <summary>
@@ -134,15 +137,33 @@ public static class ThemePaletteHelper
 
         var sideBar = isDark
             ? new PasteTypeColorSet(
-                Color: 0xFFF9_656Bu, File: 0xFFE3_B220u, Html: 0xFF71_58C4u,
-                Image: 0xFF00_5F53u, Rtf: 0xFFE3_6A6Au, Text: 0xFF2C_5F9Au, Url: 0xFF23_6952u)
+                Color: 0xFF42_144Au, File: 0xFF1F_2252u, Html: 0xFF47_240Eu,
+                Image: 0xFF45_1724u, Rtf: 0xFF10_3A4Au, Text: 0xFF17_2B4Du, Url: 0xFF10_3626u)
             : new PasteTypeColorSet(
-                Color: 0xFFFF_E1E3u, File: 0xFFFB_EF92u, Html: 0xFFEF_D6FFu,
-                Image: 0xFF9F_DB91u, Rtf: 0xFFFF_D6C9u, Text: 0xFFB6_DCF4u, Url: 0xFFB2_DAA8u);
+                Color: 0xFFF5_D0FEu, File: 0xFFC7_D2FEu, Html: 0xFFFE_D7AAu,
+                Image: 0xFFFE_CDD3u, Rtf: 0xFFB4_EEFAu, Text: 0xFFC7_DFFEu, Url: 0xFFB6_F0D2u);
 
         var sideIcon = new PasteTypeColorSet(
-            Color: 0xFFFF_ABAEu, File: 0xFFFD_DB72u, Html: 0xFFC6_8EFDu,
-            Image: 0xFF40_A578u, Rtf: 0xFFFF_9B9Bu, Text: 0xFF57_8FCAu, Url: 0xFF67_AE6Eu);
+            Color: 0xFFA2_1CAFu, File: 0xFF43_38CAu, Html: 0xFFC2_410Cu,
+            Image: 0xFFBE_123Cu, Rtf: 0xFF0E_7490u, Text: 0xFF1D_4ED8u, Url: 0xFF04_7857u);
+
+        var pasteTypeIcons = isDark
+            ? new PasteTypeIconColorSet(
+                Text: new IconColorPair(BgColor: 0xFF1E_3A5Fu, Color: 0xFF60_A5FAu),
+                Image: new IconColorPair(BgColor: 0xFF5C_1E30u, Color: 0xFFFB_7185u),
+                File: new IconColorPair(BgColor: 0xFF2C_306Eu, Color: 0xFFA5_B4FCu),
+                Url: new IconColorPair(BgColor: 0xFF16_4A35u, Color: 0xFF34_D399u),
+                Color: new IconColorPair(BgColor: 0xFF59_1C64u, Color: 0xFFF0_ABFCu),
+                Html: new IconColorPair(BgColor: 0xFF5F_3114u, Color: 0xFFFB_923Cu),
+                Rtf: new IconColorPair(BgColor: 0xFF16_4E63u, Color: 0xFF22_D3EEu))
+            : new PasteTypeIconColorSet(
+                Text: new IconColorPair(BgColor: 0xFFEA_F2FFu, Color: 0xFF1D_4ED8u),
+                Image: new IconColorPair(BgColor: 0xFFFF_F0F2u, Color: 0xFFBE_123Cu),
+                File: new IconColorPair(BgColor: 0xFFEE_F2FFu, Color: 0xFF43_38CAu),
+                Url: new IconColorPair(BgColor: 0xFFE8_FBF1u, Color: 0xFF04_7857u),
+                Color: new IconColorPair(BgColor: 0xFFFD_F2FFu, Color: 0xFFA2_1CAFu),
+                Html: new IconColorPair(BgColor: 0xFFFF_F3E6u, Color: 0xFFC2_410Cu),
+                Rtf: new IconColorPair(BgColor: 0xFFE6_FAFDu, Color: 0xFF0E_7490u));
 
         var neutralPair = new IconColorPair(BgColor: ui.TopBackground, Color: scheme.Primary);
         var semantic = new SemanticColorGroup(scheme.Primary, scheme.OnPrimary, scheme.PrimaryContainer, scheme.OnPrimaryContainer, scheme.Surface);
@@ -171,14 +192,7 @@ public static class ThemePaletteHelper
             IconColors: new IconColorSet(
                 neutralPair, neutralPair, neutralPair, neutralPair, neutralPair,
                 neutralPair, neutralPair, neutralPair, neutralPair, neutralPair),
-            PasteTypeIcons: new PasteTypeIconColorSet(
-                Text: new IconColorPair(BgColor: sideBar.Text, Color: sideIcon.Text),
-                Image: new IconColorPair(BgColor: sideBar.Image, Color: sideIcon.Image),
-                File: new IconColorPair(BgColor: sideBar.File, Color: sideIcon.File),
-                Url: new IconColorPair(BgColor: sideBar.Url, Color: sideIcon.Url),
-                Color: new IconColorPair(BgColor: sideBar.Color, Color: sideIcon.Color),
-                Html: new IconColorPair(BgColor: sideBar.Html, Color: sideIcon.Html),
-                Rtf: new IconColorPair(BgColor: sideBar.Rtf, Color: sideIcon.Rtf)),
+            PasteTypeIcons: pasteTypeIcons,
             PasteTypeSideBar: sideBar,
             PasteTypeSideIcon: sideIcon,
             BrandGradient: new BrandGradient(0xFF4F_9CF9u, 0xFF3B_82F6u, 0xFF25_63EBu),

@@ -1263,7 +1263,7 @@ impl PastePanelController {
         }
 
         let icon = paste_kind_icon(card.kind);
-        let pair = palette.paste_type_icons.for_kind(card.kind);
+        let pair = palette.type_icon_for_kind(card.kind);
         let img = icon_image(icon, 20);
         img.set_size_request(24, 24);
         apply_inline_css(

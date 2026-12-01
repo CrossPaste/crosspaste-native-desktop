@@ -670,7 +670,7 @@ impl SearchTopBar {
             row.set_halign(gtk4::Align::Start);
             let icon = icon_image(kind_to_icon(choice), 18);
             if let Some(kind) = choice {
-                let tint = palette.paste_type_icons.for_kind(kind).color;
+                let tint = palette.type_icon_for_kind(kind).color;
                 apply_inline_css(
                     &icon,
                     &format!(
