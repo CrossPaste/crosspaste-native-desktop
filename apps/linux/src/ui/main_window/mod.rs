@@ -76,6 +76,7 @@ pub enum MainEvent {
     ImportFinished(Result<ImportResult, UiError>),
     CliStatus(CliToolStatus),
     CliInstallFinished(CliInstallResult),
+    OcrEnv(crate::ocr::LinuxOcrEnvironment),
     AddDeviceFinished {
         ip: String,
         port: u16,
@@ -287,6 +288,7 @@ pub struct MainWindowController {
     pub plugins: RefCell<Option<PluginListSnapshot>>,
     pub storage_stats: RefCell<Option<StorageStatisticsViewModel>>,
     pub cli_status: RefCell<Option<CliToolStatus>>,
+    pub ocr_env: RefCell<Option<crate::ocr::LinuxOcrEnvironment>>,
     pub cli_installing: Cell<bool>,
     pub distinct_sources: RefCell<Vec<String>>,
 
@@ -474,6 +476,7 @@ impl MainWindowController {
             plugins: RefCell::new(None),
             storage_stats: RefCell::new(None),
             cli_status: RefCell::new(None),
+            ocr_env: RefCell::new(None),
             cli_installing: Cell::new(false),
             distinct_sources: RefCell::new(Vec::new()),
             always_on_top: Cell::new(false),
@@ -782,6 +785,16 @@ impl MainWindowController {
         // Entering CliTool probes CLI availability off-thread.
         if next == MainWindowRoute::CliTool {
             self.spawn_inspect_cli_tool();
+        }
+
+        // Entering OcrSettings probes local Tesseract binary & language packs off-thread.
+        if next == MainWindowRoute::OcrSettings {
+            self.spawn_probe_ocr();
+        }
+
+        // Entering Plugins refreshes installed plugins off-thread (matches macOS/Windows parity).
+        if next == MainWindowRoute::Plugins {
+            self.spawn_reload_plugins();
         }
 
         // Entering ChangeLog clears the unread badge by recording current app version.
@@ -1234,6 +1247,12 @@ impl MainWindowController {
                 MainEvent::CliStatus(status) => {
                     *self.cli_status.borrow_mut() = Some(status);
                     if self.router.borrow().current_route() == MainWindowRoute::CliTool {
+                        self.render_content();
+                    }
+                }
+                MainEvent::OcrEnv(env) => {
+                    *self.ocr_env.borrow_mut() = Some(env);
+                    if self.router.borrow().current_route() == MainWindowRoute::OcrSettings {
                         self.render_content();
                     }
                 }
@@ -2160,6 +2179,13 @@ impl MainWindowController {
         let events = self.events.clone();
         std::thread::spawn(move || {
             events.post(MainEvent::CliStatus(inspect_cli_tool(true)));
+        });
+    }
+
+    pub fn spawn_probe_ocr(&self) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            events.post(MainEvent::OcrEnv(crate::ocr::probe_linux_ocr()));
         });
     }
 

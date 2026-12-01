@@ -6,16 +6,304 @@
 //! `_NET_MOVERESIZE_WINDOW`. Wayland sessions without global positioning skip this cleanly and
 //! keep the normal-window fallback.
 
+use std::time::{Duration, Instant};
+
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, PropMode,
-    StackMode, Window,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, EventMask, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, PropMode, StackMode, Window,
 };
+use x11rb::protocol::xtest::ConnectionExt as XTestConnectionExt;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
 use crate::layout_metrics::WindowBounds;
 use crate::paste_panel_model::{StackedWindow, is_fullscreen_on_top};
+
+/// Default timeout when waiting for an X11 window manager to honor `_NET_ACTIVE_WINDOW`
+/// (matches Kotlin `X11Api.ACTIVATION_TIMEOUT`).
+pub const X11_ACTIVATION_TIMEOUT: Duration = Duration::from_millis(500);
+/// Polling interval for `_NET_ACTIVE_WINDOW` and modifier release checks
+/// (matches Kotlin `X11Api.ACTIVATION_POLL_INTERVAL`).
+const X11_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Duration the synthetic paste keys are held before releasing (matches Kotlin `X11Api.KEY_HOLD`).
+const X11_KEY_HOLD: Duration = Duration::from_millis(100);
+/// Default timeout waiting for physically held shortcut modifiers (e.g. `Ctrl+1..9`) to release.
+pub const X11_MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// An external X11 application window captured before CrossPaste takes focus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct X11AppWindow {
+    pub window: u32,
+    pub class_name: String,
+}
+
+/// Returns `true` when a real X11 window currently holds X input focus (`focus > 1`).
+///
+/// Under Wayland, XWayland withdraws X input focus (`None` = 0 or `PointerRoot` = 1) while a
+/// native Wayland surface is focused, leaving `_NET_ACTIVE_WINDOW` pointing at a stale X client.
+/// Matches Kotlin `X11Api.hasXInputFocus`.
+pub fn has_x11_input_focus() -> bool {
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return false;
+    };
+    has_x11_input_focus_on(&conn)
+}
+
+fn has_x11_input_focus_on(conn: &RustConnection) -> bool {
+    conn.get_input_focus()
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .is_some_and(|r| r.focus > 1)
+}
+
+/// Queries the currently active external X11 window (`_NET_ACTIVE_WINDOW` + `WM_CLASS`),
+/// ignoring windows owned by `own_pid`.
+///
+/// When `require_x_input_focus` is `true` (Wayland session), returns `None` whenever X input
+/// focus is withdrawn so CrossPaste never targets a stale XWayland window.
+/// Matches Kotlin `X11Api.getActiveWindow`.
+pub fn query_active_x11_window(require_x_input_focus: bool, own_pid: u32) -> Option<X11AppWindow> {
+    let (conn, screen_num) = RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen_num)?.root;
+
+    if require_x_input_focus && !has_x11_input_focus_on(&conn) {
+        return None;
+    }
+
+    let net_active = intern_atom(&conn, b"_NET_ACTIVE_WINDOW")?;
+    let active_win = read_u32_prop(&conn, root, net_active, AtomEnum::WINDOW)?;
+    if active_win == 0 {
+        return None;
+    }
+
+    if let Some(pid_atom) = intern_atom(&conn, b"_NET_WM_PID")
+        && let Some(pid) = read_u32_prop(&conn, active_win, pid_atom, AtomEnum::CARDINAL)
+        && pid == own_pid
+    {
+        return None;
+    }
+
+    let class_name = read_window_class(&conn, active_win)?;
+    Some(X11AppWindow {
+        window: active_win,
+        class_name,
+    })
+}
+
+/// Requests EWMH activation (`_NET_ACTIVE_WINDOW`, source = 2 / pager) of `target_window` and
+/// polls until the window manager reports it as active (up to `timeout`).
+///
+/// Using source indication `2` avoids focus-stealing prevention on WMs like KWin X11 when
+/// returning focus to the user's app after selecting a paste item (matches Kotlin
+/// `X11Api.activateAndAwait`).
+pub fn activate_x11_window_and_await(target_window: u32, timeout: Duration) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let root = screen.root;
+    let Some(net_active) = intern_atom(&conn, b"_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+
+    send_active_window_request(&conn, root, target_window, net_active, 2);
+    await_active_window_on(&conn, root, target_window, net_active, timeout)
+}
+
+/// Waits for `target_window` to become `_NET_ACTIVE_WINDOW` without sending an activation
+/// request — used after hiding CrossPaste's own window when the WM ignored the initial request
+/// (matches Kotlin `X11Api.awaitActive`, issue #5245).
+pub fn await_x11_window_active(target_window: u32, timeout: Duration) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let root = screen.root;
+    let Some(net_active) = intern_atom(&conn, b"_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+
+    await_active_window_on(&conn, root, target_window, net_active, timeout)
+}
+
+/// Sends a best-effort `_NET_ACTIVE_WINDOW` (source = 2 / pager) request to return focus to
+/// `target_window` when dismissing the Search Window without pasting.
+pub fn return_focus_to_x11_window(target_window: u32) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let root = screen.root;
+    let Some(net_active) = intern_atom(&conn, b"_NET_ACTIVE_WINDOW") else {
+        return false;
+    };
+
+    send_active_window_request(&conn, root, target_window, net_active, 2);
+    true
+}
+
+/// Polls X11 `QueryKeymap` until none of `keycodes` are currently pressed, or `timeout` elapses.
+///
+/// Returns immediately with zero sleep when none of the watched keys are down (matching the
+/// zero-overhead held-modifier release waiter in macOS and Windows).
+pub fn wait_until_x11_keys_released(keycodes: &[u8], timeout: Duration) {
+    if keycodes.is_empty() {
+        return;
+    }
+    let Ok((conn, _)) = RustConnection::connect(None) else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Ok(cookie) = conn.query_keymap() else {
+            return;
+        };
+        let Ok(reply) = cookie.reply() else {
+            return;
+        };
+        if !any_keycode_pressed(&reply.keys, keycodes) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(X11_POLL_INTERVAL));
+    }
+}
+
+/// Injects a synthetic key chord (such as `Ctrl+V`) via the X11 `XTEST` extension.
+///
+/// Presses each keycode in order, flushes, holds for [`X11_KEY_HOLD`] (100 ms), then releases
+/// all pressed keycodes in reverse order even if an intermediate press fails so no modifier stays
+/// stuck on the X server (matches Kotlin `X11Api.toPaste`).
+pub fn inject_x11_paste_keycodes(keycodes: &[u8]) -> Result<(), String> {
+    let valid: Vec<u8> = keycodes.iter().copied().filter(|&kc| kc != 0).collect();
+    if valid.is_empty() {
+        return Err("No valid X11 keycodes configured for paste shortcut.".into());
+    }
+
+    let (conn, screen_num) =
+        RustConnection::connect(None).map_err(|e| format!("X11 display unreachable: {e}"))?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .ok_or_else(|| "X11 default screen missing.".to_owned())?
+        .root;
+
+    conn.xtest_get_version(2, 2)
+        .map_err(|e| format!("XTEST extension unavailable: {e}"))?
+        .reply()
+        .map_err(|e| format!("XTEST extension unavailable: {e}"))?;
+
+    let mut pressed = Vec::with_capacity(valid.len());
+    let mut press_err: Option<String> = None;
+
+    for kc in valid {
+        match conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, root, 0, 0, 0) {
+            Ok(_) => pressed.push(kc),
+            Err(e) => {
+                press_err = Some(format!("XTEST key press failed for keycode {kc}: {e}"));
+                break;
+            }
+        }
+    }
+
+    if press_err.is_none() {
+        if let Err(e) = conn.flush() {
+            press_err = Some(format!("X11 flush failed during paste press: {e}"));
+        } else {
+            std::thread::sleep(X11_KEY_HOLD);
+        }
+    }
+
+    // Always release in reverse order so no modifier can remain latched on the X server.
+    for kc in pressed.into_iter().rev() {
+        let _ = conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, 0, root, 0, 0, 0);
+    }
+    let _ = conn.flush();
+
+    match press_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn send_active_window_request(
+    conn: &RustConnection,
+    root: Window,
+    target_window: Window,
+    net_active: u32,
+    source_indication: u32,
+) {
+    let msg = ClientMessageEvent::new(
+        32,
+        target_window,
+        net_active,
+        [source_indication, 0, 0, 0, 0],
+    );
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    let _ = conn.send_event(false, root, mask, msg);
+    let _ = conn.flush();
+}
+
+fn await_active_window_on(
+    conn: &RustConnection,
+    root: Window,
+    target_window: Window,
+    net_active: u32,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if read_u32_prop(conn, root, net_active, AtomEnum::WINDOW) == Some(target_window) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(X11_POLL_INTERVAL));
+    }
+}
+
+fn read_window_class(conn: &RustConnection, win: Window) -> Option<String> {
+    let reply = conn
+        .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
+        .ok()?
+        .reply()
+        .ok()?;
+    parse_wm_class(&reply.value)
+}
+
+/// Extracts the application class name from an X11 `WM_CLASS` property (`"instance\0Class\0"`),
+/// matching Kotlin `WMCtrl.getWindowClass` (`second`, falling back to `first` if class is empty).
+pub fn parse_wm_class(raw: &[u8]) -> Option<String> {
+    let mut parts = raw.split(|&b| b == 0).filter(|p| !p.is_empty());
+    let first = parts.next()?;
+    let chosen = parts.next().unwrap_or(first);
+    let text = String::from_utf8_lossy(chosen).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Checks whether any keycode in `keycodes` has its bit set in a 32-byte X11 `QueryKeymap` vector.
+pub fn any_keycode_pressed(keymap: &[u8; 32], keycodes: &[u8]) -> bool {
+    keycodes.iter().any(|&kc| {
+        let byte_idx = usize::from(kc / 8);
+        let bit_mask = 1u8 << (kc % 8);
+        (keymap[byte_idx] & bit_mask) != 0
+    })
+}
 
 /// Returns the current global X11 pointer `(root_x, root_y)` if an X11 server is reachable.
 pub fn query_x11_pointer_position() -> Option<(i32, i32)> {
@@ -674,4 +962,35 @@ fn read_window_title(
         return Some(String::from_utf8_lossy(&reply.value).into_owned());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_wm_class_prefers_class_name_and_falls_back_to_instance() {
+        assert_eq!(
+            parse_wm_class(b"navigator\0firefox\0").as_deref(),
+            Some("firefox")
+        );
+        assert_eq!(
+            parse_wm_class(b"gnome-terminal-server\0Gnome-terminal\0").as_deref(),
+            Some("Gnome-terminal")
+        );
+        assert_eq!(parse_wm_class(b"alacritty\0").as_deref(), Some("alacritty"));
+        assert_eq!(parse_wm_class(b"\0\0"), None);
+        assert_eq!(parse_wm_class(b""), None);
+    }
+
+    #[test]
+    fn any_keycode_pressed_reads_x11_keymap_bit_layout() {
+        let mut keymap = [0u8; 32];
+        // Keycode 37 (Control_L): byte 4, bit 5 (37 / 8 = 4, 37 % 8 = 5).
+        keymap[4] = 1 << 5;
+        assert!(any_keycode_pressed(&keymap, &[37]));
+        assert!(any_keycode_pressed(&keymap, &[50, 37]));
+        assert!(!any_keycode_pressed(&keymap, &[50, 64, 105]));
+        assert!(!any_keycode_pressed(&keymap, &[]));
+    }
 }

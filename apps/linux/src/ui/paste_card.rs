@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use crosspaste_ui_core::{
     ConnectedDeviceViewModel, PasteCardViewModel, PasteDetailViewModel, PasteKind,
-    PasteTagViewModel, ThemePalette, parse_html_to_rich_text,
+    PasteTagViewModel, PluginItemViewModel, ThemePalette, parse_html_to_rich_text,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -32,6 +32,8 @@ use crate::ui::top_bar::{apply_inline_css, kind_to_icon};
 
 pub type TranslateArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
 
+pub type RunPluginFn = Rc<dyn Fn(String, i64, Option<String>)>;
+
 /// Callbacks invoked by a paste card widget.
 #[derive(Clone)]
 pub struct CardCallbacks {
@@ -41,6 +43,8 @@ pub struct CardCallbacks {
     pub on_cut: Rc<dyn Fn(i64)>,
     pub on_edit: Rc<dyn Fn(i64)>,
     pub on_open: Rc<dyn Fn(i64)>,
+    pub on_extract_text: Rc<dyn Fn(i64)>,
+    pub on_run_plugin: RunPluginFn,
     pub on_delete: Rc<dyn Fn(i64)>,
     pub on_rename_title: Rc<dyn Fn(i64, String)>,
     pub on_toggle_paste_tag: Rc<dyn Fn(i64, i64)>,
@@ -49,6 +53,7 @@ pub struct CardCallbacks {
     pub get_paste_tags: Rc<dyn Fn(i64) -> Vec<i64>>,
     pub get_all_tags: Rc<dyn Fn() -> Vec<PasteTagViewModel>>,
     pub get_connected_devices: Rc<dyn Fn() -> Vec<ConnectedDeviceViewModel>>,
+    pub get_runnable_plugins: Rc<dyn Fn(PasteKind) -> Vec<PluginItemViewModel>>,
     pub translate: Rc<dyn Fn(&str) -> String>,
     pub translate_arg: TranslateArgFn,
 }
@@ -484,6 +489,53 @@ fn show_paste_context_menu(
                     false,
                     Box::new(move || on_open(paste_id)),
                 );
+            }
+        }
+
+        // 1b. Contributed actions (Kotlin `DesktopPasteComponentModule`: OCR then Plugins)
+        if kind == PasteKind::Image {
+            let on_extract = callbacks.on_extract_text.clone();
+            add_action(
+                &root,
+                CrossPasteIcon::DocumentScanner,
+                (callbacks.translate)("extract_text"),
+                false,
+                Box::new(move || on_extract(paste_id)),
+            );
+        }
+
+        let contributed_plugins = (callbacks.get_runnable_plugins)(kind);
+        for plugin in contributed_plugins {
+            if plugin.actions.is_empty() {
+                let on_run = callbacks.on_run_plugin.clone();
+                let dir_path = plugin.directory_path.clone();
+                add_action(
+                    &root,
+                    CrossPasteIcon::Extension,
+                    plugin.display_name.clone(),
+                    false,
+                    Box::new(move || on_run(dir_path.clone(), paste_id, None)),
+                );
+            } else {
+                let expander = gtk4::Expander::new(Some(&plugin.display_name));
+                let actions_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                actions_box.set_margin_start(10);
+                for action in &plugin.actions {
+                    let on_run = callbacks.on_run_plugin.clone();
+                    let dir_path = plugin.directory_path.clone();
+                    let action_id = action.id.clone();
+                    add_action(
+                        &actions_box,
+                        CrossPasteIcon::Extension,
+                        action.label.clone(),
+                        false,
+                        Box::new(move || {
+                            on_run(dir_path.clone(), paste_id, Some(action_id.clone()))
+                        }),
+                    );
+                }
+                expander.set_child(Some(&actions_box));
+                root.append(&expander);
             }
         }
 

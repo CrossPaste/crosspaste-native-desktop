@@ -526,6 +526,8 @@ pub fn build_mcp_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
 }
 
 pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget {
+    use crate::ocr::{KNOWN_OCR_LANGUAGES, join_ocr_languages, split_ocr_languages};
+
     let root = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     let palette = ctrl.palette.get();
     let current_lang = ctrl
@@ -534,6 +536,48 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
         .as_ref()
         .map(|s| s.ocr_language.clone())
         .unwrap_or_default();
+    let active_langs = split_ocr_languages(&current_lang);
+    let ocr_env = ctrl.ocr_env.borrow().clone();
+
+    // 1. Local Tesseract engine probe card + refresh button
+    let refresh_btn = gtk4::Button::new();
+    refresh_btn.add_css_class("cp-mw-icon-btn");
+    refresh_btn.set_child(Some(&icon_image(CrossPasteIcon::Refresh, 16)));
+    refresh_btn.set_tooltip_text(Some(&ctrl.translate("refresh")));
+    {
+        let c = ctrl.clone();
+        refresh_btn.connect_clicked(move |_| c.spawn_probe_ocr());
+    }
+
+    let (engine_title, engine_sub, status_badge) = match ocr_env.as_ref() {
+        None => (
+            "Tesseract OCR".to_owned(),
+            Some("Checking system installation…".to_owned()),
+            status_pill("...", "cp-status-info"),
+        ),
+        Some(env) if env.is_available() => {
+            let ver = env
+                .version_line
+                .clone()
+                .unwrap_or_else(|| "tesseract".to_owned());
+            let sub = format!("{ver} ({} packs)", env.installed_languages.len());
+            (
+                "Tesseract OCR".to_owned(),
+                Some(sub),
+                status_pill(&ctrl.translate("available"), "cp-status-success"),
+            )
+        }
+        Some(_) => (
+            "Tesseract OCR".to_owned(),
+            Some("Install `tesseract-ocr` and language packs via your package manager".to_owned()),
+            status_pill(&ctrl.translate("unavailable"), "cp-status-error"),
+        ),
+    };
+
+    let trailing_engine = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    trailing_engine.set_valign(gtk4::Align::Center);
+    trailing_engine.append(&status_badge);
+    trailing_engine.append(&refresh_btn);
 
     let lang_entry = gtk4::Entry::new();
     lang_entry.set_width_chars(14);
@@ -542,8 +586,9 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
     {
         let c = ctrl.clone();
         lang_entry.connect_activate(move |e| {
+            let normalized = join_ocr_languages(&split_ocr_languages(&e.text()));
             c.update_settings_patch(SettingsPatch {
-                ocr_language: Some(e.text().trim().to_owned()),
+                ocr_language: Some(normalized),
                 ..Default::default()
             });
             c.show_toast(
@@ -555,15 +600,96 @@ pub fn build_ocr_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::Widget 
         });
     }
 
-    let rows = vec![setting_list_item(
-        Some((CrossPasteIcon::DocumentScanner, palette.icon_colors.violet)),
-        &ctrl.translate("ocr_recognition_language"),
-        Some(&ctrl.translate("language_module_settings")),
-        Some(lang_entry.upcast()),
-        false,
+    let header_rows = vec![
+        setting_list_item(
+            Some((CrossPasteIcon::DocumentScanner, palette.icon_colors.violet)),
+            &engine_title,
+            engine_sub.as_deref(),
+            Some(trailing_engine.upcast()),
+            false,
+            None,
+        ),
+        setting_list_item(
+            Some((CrossPasteIcon::Language, palette.icon_colors.blue)),
+            &ctrl.translate("ocr_recognition_language"),
+            Some(&ctrl.translate("language_module_settings")),
+            Some(lang_entry.upcast()),
+            false,
+            None,
+        ),
+    ];
+    root.append(&setting_section_card(header_rows, 50));
+
+    if active_langs.is_empty() {
+        let warn = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        warn.add_css_class("cp-alert-card-warn");
+        let wlbl = gtk4::Label::new(Some(&ctrl.translate("ocr_no_language_loaded")));
+        wlbl.set_wrap(true);
+        wlbl.set_xalign(0.0);
+        warn.append(&wlbl);
+        root.append(&warn);
+    }
+
+    // 2. Toggleable language list for the 10 Kotlin-supported Tesseract language packs
+    root.append(&section_header(
+        &ctrl.translate("ocr_available_languages"),
+        8,
         None,
-    )];
-    root.append(&setting_section_card(rows, 50));
+    ));
+    let mut lang_rows = Vec::with_capacity(KNOWN_OCR_LANGUAGES.len());
+    for lang in KNOWN_OCR_LANGUAGES {
+        let installed = ocr_env
+            .as_ref()
+            .is_some_and(|env| env.has_language(lang.tess_code));
+        let enabled = active_langs.iter().any(|code| code == lang.tess_code);
+        let subtitle = if installed {
+            format!("{} · {}", lang.tess_code, ctrl.translate("available"))
+        } else {
+            format!("{} · {}", lang.tess_code, ctrl.translate("unavailable"))
+        };
+        if installed || enabled {
+            let c = ctrl.clone();
+            let code = lang.tess_code.to_owned();
+            lang_rows.push(setting_switch_item(
+                None,
+                lang.display_name,
+                Some(&subtitle),
+                enabled,
+                true,
+                Box::new(move |checked| {
+                    let current = c
+                        .settings
+                        .borrow()
+                        .as_ref()
+                        .map(|s| s.ocr_language.clone())
+                        .unwrap_or_default();
+                    let mut list = split_ocr_languages(&current);
+                    if checked {
+                        if !list.iter().any(|x| x == &code) {
+                            list.push(code.clone());
+                        }
+                    } else {
+                        list.retain(|x| x != &code);
+                    }
+                    c.update_settings_patch(SettingsPatch {
+                        ocr_language: Some(join_ocr_languages(&list)),
+                        ..Default::default()
+                    });
+                }),
+            ));
+        } else {
+            let pill = status_pill(lang.tess_code, "cp-status-neutral");
+            lang_rows.push(setting_list_item(
+                None,
+                lang.display_name,
+                Some(&subtitle),
+                Some(pill.upcast()),
+                false,
+                None,
+            ));
+        }
+    }
+    root.append(&setting_section_card(lang_rows, 44));
 
     let notice = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     notice.add_css_class("cp-alert-card-info");
