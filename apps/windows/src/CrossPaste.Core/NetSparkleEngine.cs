@@ -103,7 +103,8 @@ public interface INetSparkleUpdateDriver : IDisposable
     Task<SparkleInstallResult> InstallUpdateAsync(
         SparkleUpdateCandidate candidate,
         string downloadedFilePath,
-        Func<bool> canExitApplication,
+        Func<Task<bool>> tryBeginExitForUpdateAsync,
+        Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
         CancellationToken cancellationToken);
 
@@ -261,18 +262,36 @@ public static class WindowsInstallerLaunchSafety
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     // 100% static script with zero dynamic string interpolation. Every input is read from
-    // ProcessStartInfo.Environment and passed via structured Start-Process parameters.
+    // ProcessStartInfo.Environment:
+    // 1. Polls parent PID until it exits; aborts (exit 1) if still running after timeout.
+    // 2. Launches verified .msi (with explicitly quoted path argument for spaces) or .exe
+    //    and waits for installer exit.
+    // 3. Relaunches CrossPaste from CROSSPASTE_UPDATE_RELAUNCH_PATH on successful exit (0).
     public const string StaticInstallerLauncherScript =
         "$p = 0; " +
+        "$timeoutSec = 90; " +
+        "if ([int]::TryParse($env:CROSSPASTE_UPDATE_WAIT_TIMEOUT_SECONDS, [ref]$timeoutSec) -and $timeoutSec -lt 1) { $timeoutSec = 1 }; " +
         "if ([int]::TryParse($env:CROSSPASTE_UPDATE_PARENT_PID, [ref]$p) -and $p -gt 0) { " +
-        "  try { Wait-Process -Id $p -Timeout 90 -ErrorAction SilentlyContinue } catch {} " +
+        "  $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSec); " +
+        "  while ($true) { " +
+        "    $proc = Get-Process -Id $p -ErrorAction SilentlyContinue; " +
+        "    if ($null -eq $proc) { break }; " +
+        "    if ([DateTime]::UtcNow -ge $deadline) { exit 1 }; " +
+        "    Start-Sleep -Milliseconds 250 " +
+        "  } " +
         "}; " +
         "$path = $env:CROSSPASTE_UPDATE_INSTALLER_PATH; " +
         "if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { exit 1 }; " +
         "if ($env:CROSSPASTE_UPDATE_INSTALLER_KIND -eq 'msi') { " +
-        "  Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $path) " +
+        "  $quotedPath = '\"' + $path.Replace('\"', '\"\"') + '\"'; " +
+        "  $inst = Start-Process -FilePath 'msiexec.exe' -ArgumentList ('/i ' + $quotedPath) -PassThru -Wait " +
         "} else { " +
-        "  Start-Process -FilePath $path " +
+        "  $inst = Start-Process -FilePath $path -PassThru -Wait " +
+        "}; " +
+        "if ($null -eq $inst -or $inst.ExitCode -ne 0) { exit 1 }; " +
+        "$relaunch = $env:CROSSPASTE_UPDATE_RELAUNCH_PATH; " +
+        "if (-not [string]::IsNullOrWhiteSpace($relaunch) -and (Test-Path -LiteralPath $relaunch -PathType Leaf)) { " +
+        "  Start-Process -FilePath $relaunch " +
         "}";
 
     /// <summary>
@@ -341,7 +360,9 @@ public static class WindowsInstallerLaunchSafety
     public static ProcessStartInfo? BuildInstallerLaunchStartInfo(
         string? downloadFilePath,
         string? allowedDownloadDirectory,
-        int parentProcessId)
+        int parentProcessId,
+        string? relaunchExecutablePath = null,
+        int waitTimeoutSeconds = 90)
     {
         if (string.IsNullOrWhiteSpace(downloadFilePath)
             || string.IsNullOrWhiteSpace(allowedDownloadDirectory))
@@ -396,8 +417,16 @@ public static class WindowsInstallerLaunchSafety
         psi.ArgumentList.Add("-Command");
         psi.ArgumentList.Add(StaticInstallerLauncherScript);
         psi.Environment["CROSSPASTE_UPDATE_PARENT_PID"] = parentProcessId.ToString(CultureInfo.InvariantCulture);
+        psi.Environment["CROSSPASTE_UPDATE_WAIT_TIMEOUT_SECONDS"] = Math.Max(1, waitTimeoutSeconds).ToString(CultureInfo.InvariantCulture);
         psi.Environment["CROSSPASTE_UPDATE_INSTALLER_PATH"] = fullPath;
         psi.Environment["CROSSPASTE_UPDATE_INSTALLER_KIND"] = kind;
+        var resolvedRelaunch = string.IsNullOrWhiteSpace(relaunchExecutablePath)
+            ? Environment.ProcessPath
+            : relaunchExecutablePath.Trim();
+        if (!string.IsNullOrWhiteSpace(resolvedRelaunch))
+        {
+            psi.Environment["CROSSPASTE_UPDATE_RELAUNCH_PATH"] = resolvedRelaunch;
+        }
         return psi;
     }
 }
@@ -572,11 +601,15 @@ internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
         _allowedDownloadDirectory = allowedDownloadDirectory;
     }
 
+    public Func<Task<bool>>? TryBeginExitForUpdateAsync { get; set; }
+    public Action? OnAbortExitForUpdate { get; set; }
     public bool InstallerLaunchSucceeded { get; private set; }
+    public bool ExitDeferredByApp { get; private set; }
 
     protected override async Task RunDownloadedInstaller(string downloadFilePath)
     {
         InstallerLaunchSucceeded = false;
+        ExitDeferredByApp = false;
 
         if (!File.Exists(downloadFilePath))
         {
@@ -592,16 +625,30 @@ internal sealed class CrossPasteSparkleUpdater : SparkleUpdater
             return;
         }
 
+        // Atomically reserve application exit on the UI thread AFTER Ed25519 signature
+        // verification succeeds and IMMEDIATELY BEFORE launching the installer process.
+        if (TryBeginExitForUpdateAsync is not null)
+        {
+            var reserved = await TryBeginExitForUpdateAsync().ConfigureAwait(false);
+            if (!reserved)
+            {
+                ExitDeferredByApp = true;
+                return;
+            }
+        }
+
         try
         {
             using var proc = Process.Start(psi);
             if (proc is null)
             {
+                OnAbortExitForUpdate?.Invoke();
                 return;
             }
         }
         catch
         {
+            OnAbortExitForUpdate?.Invoke();
             return;
         }
 
@@ -734,6 +781,7 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
     private readonly TimeSpan _timeout;
     private CancellationTokenSource? _activeCts;
     private volatile bool _isDownloading;
+    private volatile bool _hasStartedDownload;
 
     public CrossPasteUpdateFileDownloader(SettingsSnapshot settings, TimeSpan? timeout = null)
     {
@@ -742,6 +790,7 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
     }
 
     public bool IsDownloading => _isDownloading;
+    public bool HasStartedDownload => _hasStartedDownload;
 
     public event DownloadFromPathToPathEvent? DownloadStarted;
     public event DownloadProgressEvent? DownloadProgressChanged;
@@ -749,6 +798,7 @@ internal sealed class CrossPasteUpdateFileDownloader : IUpdateDownloader, IDispo
 
     public async Task DownloadFile(Uri? uri, string downloadFilePath)
     {
+        _hasStartedDownload = true;
         if (uri is null || string.IsNullOrWhiteSpace(downloadFilePath))
         {
             DownloadFileCompleted?.Invoke(this, new AsyncCompletedEventArgs(
@@ -1083,8 +1133,14 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
                 ErrorMessage: null));
         });
 
+        var downloadStarted = 0;
+        sparkle.DownloadStarted += (_, _) =>
+        {
+            Volatile.Write(ref downloadStarted, 1);
+        };
         sparkle.DownloadMadeProgress += (_, _, args) =>
         {
+            Volatile.Write(ref downloadStarted, 1);
             onProgressPercent?.Invoke(Math.Clamp(args.ProgressPercentage, 0, 100));
         };
         sparkle.DownloadFinished += (_, path) =>
@@ -1137,8 +1193,12 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         try
         {
             await sparkle.InitAndBeginDownload(item).ConfigureAwait(false);
-            // Guard against NetSparkle returning early without starting a download or firing events.
-            if (!tcs.Task.IsCompleted && !fileDownloader.IsDownloading)
+            // Guard against NetSparkle returning early without ever invoking DownloadFile
+            // or emitting a terminal event (for example, when cached-file or URL path setup fails).
+            // Never use IsDownloading here because it clears before synchronous Ed25519 verification.
+            if (!tcs.Task.IsCompleted
+                && !fileDownloader.HasStartedDownload
+                && Volatile.Read(ref downloadStarted) == 0)
             {
                 tcs.TrySetResult(new SparkleDownloadOutcome(
                     Succeeded: false,
@@ -1177,7 +1237,8 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
     public async Task<SparkleInstallResult> InstallUpdateAsync(
         SparkleUpdateCandidate candidate,
         string downloadedFilePath,
-        Func<bool> canExitApplication,
+        Func<Task<bool>> tryBeginExitForUpdateAsync,
+        Action? onAbortExitForUpdate,
         Func<Task> closeApplicationAsync,
         CancellationToken cancellationToken)
     {
@@ -1202,7 +1263,6 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
         };
 
         var failed = false;
-        var deferredByApp = false;
         using var sparkle = CreateSparkleUpdater(
             SettingsStore.DefaultSnapshot(),
             _appcastUrlOverride ?? candidate.DownloadUrl,
@@ -1211,17 +1271,10 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 
         try
         {
+            sparkle.TryBeginExitForUpdateAsync = tryBeginExitForUpdateAsync;
+            sparkle.OnAbortExitForUpdate = onAbortExitForUpdate;
             sparkle.InstallUpdateFailed += (_, _) => failed = true;
             sparkle.DownloadedFileThrewWhileCheckingSignature += (_, _) => failed = true;
-            sparkle.PreparingToExitAsync += (_, args) =>
-            {
-                if (!canExitApplication())
-                {
-                    args.Cancel = true;
-                    deferredByApp = true;
-                }
-                return Task.CompletedTask;
-            };
             sparkle.CloseApplicationAsync += async () =>
             {
                 await closeApplicationAsync().ConfigureAwait(false);
@@ -1229,7 +1282,7 @@ public sealed class NetSparkleUpdateDriver : INetSparkleUpdateDriver
 
             await sparkle.InstallUpdate(item, downloadedFilePath).ConfigureAwait(false);
 
-            if (deferredByApp)
+            if (sparkle.ExitDeferredByApp)
             {
                 return SparkleInstallResult.DeferredByApp;
             }

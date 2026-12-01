@@ -162,6 +162,12 @@ public sealed class StorageStore : IDisposable
     public event Action? DialogStateChanged;
     public event Action? ProgressChanged;
 
+    /// <summary>
+    /// Optional host gate queried on the UI thread before starting storage migration so
+    /// migration cannot start once an update-triggered application exit has been reserved.
+    /// </summary>
+    public Func<bool>? CanStartMigration { get; set; }
+
     public IReadOnlyList<CleanTimeOptionViewModel> CleanTimeOptions { get; }
 
     public StorageStatisticsViewModel? Statistics => _statistics;
@@ -475,7 +481,7 @@ public sealed class StorageStore : IDisposable
     {
         var targetPath = _pendingMigrationPath;
         var host = _host;
-        if (string.IsNullOrEmpty(targetPath) || host is null || _isMigrating)
+        if (string.IsNullOrEmpty(targetPath) || host is null || _isMigrating || CanStartMigration?.Invoke() == false)
         {
             return;
         }

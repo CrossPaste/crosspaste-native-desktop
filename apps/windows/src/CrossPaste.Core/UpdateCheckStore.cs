@@ -100,14 +100,21 @@ public sealed class UpdateCheckStore : IDisposable
     public Action<string>? OnUserCheckError { get; set; }
 
     /// <summary>
-    /// Called before launching the downloaded installer to verify the application is allowed
-    /// to quit (e.g. not currently performing a storage migration). Returning <c>false</c>
-    /// cancels the install before spawning the installer and restores the ready state.
+    /// Called AFTER Ed25519 signature verification succeeds and IMMEDIATELY BEFORE launching
+    /// the downloaded installer. Implementations should atomically check that exit is allowed
+    /// (e.g. not migrating storage) on the UI thread and block new migrations from starting.
+    /// Returning <c>false</c> aborts the launch and restores <see cref="UpdateInstallPhase.ReadyToInstall"/>.
     /// </summary>
-    public Func<bool>? CanExitApplicationForUpdate { get; set; }
+    public Func<Task<bool>>? TryBeginExitForUpdateAsync { get; set; }
 
     /// <summary>
-    /// Called by NetSparkleUpdater right before running the downloaded installer so the WinUI shell
+    /// Called if the installer process failed to spawn after <see cref="TryBeginExitForUpdateAsync"/>
+    /// already reserved exit, allowing the host to lift its exit reservation.
+    /// </summary>
+    public Action? OnAbortExitForUpdate { get; set; }
+
+    /// <summary>
+    /// Called by NetSparkleUpdater right after spawning the verified installer so the WinUI shell
     /// can cleanly dispose platform hooks, shut down Rust services, and exit the process.
     /// </summary>
     public Func<Task>? OnRequestExitApplicationForUpdate { get; set; }
@@ -673,11 +680,6 @@ public sealed class UpdateCheckStore : IDisposable
 
         var candidate = _activeCandidate;
         var path = _downloadedFilePath;
-        var canExitCheck = CanExitApplicationForUpdate;
-        if (canExitCheck is not null && !canExitCheck())
-        {
-            return Task.CompletedTask;
-        }
 
         _dispatcher.TryEnqueue(() =>
         {
@@ -691,7 +693,16 @@ public sealed class UpdateCheckStore : IDisposable
             var result = await _sparkleDriver.InstallUpdateAsync(
                 candidate,
                 path,
-                canExitApplication: () => CanExitApplicationForUpdate?.Invoke() ?? true,
+                tryBeginExitForUpdateAsync: async () =>
+                {
+                    var reserve = TryBeginExitForUpdateAsync;
+                    if (reserve is null)
+                    {
+                        return true;
+                    }
+                    return await reserve().ConfigureAwait(false);
+                },
+                onAbortExitForUpdate: () => OnAbortExitForUpdate?.Invoke(),
                 closeApplicationAsync: async () =>
                 {
                     var exitCallback = OnRequestExitApplicationForUpdate;

@@ -33,7 +33,7 @@ public sealed class NetSparkleUpdateTests
             new(Succeeded: true, HasUpdate: false, Candidate: null);
 
         public Func<SparkleUpdateCandidate, Action<int>?, SparkleDownloadOutcome>? OnDownload { get; set; }
-        public Func<SparkleUpdateCandidate, string, Func<bool>, Func<Task>, Task<SparkleInstallResult>>? OnInstall { get; set; }
+        public Func<SparkleUpdateCandidate, string, Func<Task<bool>>, Action?, Func<Task>, Task<SparkleInstallResult>>? OnInstall { get; set; }
 
         public int CheckCalls { get; private set; }
         public int DownloadCalls { get; private set; }
@@ -75,17 +75,23 @@ public sealed class NetSparkleUpdateTests
         public async Task<SparkleInstallResult> InstallUpdateAsync(
             SparkleUpdateCandidate candidate,
             string downloadedFilePath,
-            Func<bool> canExitApplication,
+            Func<Task<bool>> tryBeginExitForUpdateAsync,
+            Action? onAbortExitForUpdate,
             Func<Task> closeApplicationAsync,
             CancellationToken cancellationToken)
         {
             InstallCalls++;
             if (OnInstall is not null)
             {
-                return await OnInstall(candidate, downloadedFilePath, canExitApplication, closeApplicationAsync).ConfigureAwait(false);
+                return await OnInstall(
+                    candidate,
+                    downloadedFilePath,
+                    tryBeginExitForUpdateAsync,
+                    onAbortExitForUpdate,
+                    closeApplicationAsync).ConfigureAwait(false);
             }
 
-            if (!canExitApplication())
+            if (!await tryBeginExitForUpdateAsync().ConfigureAwait(false))
             {
                 return SparkleInstallResult.DeferredByApp;
             }
@@ -546,18 +552,29 @@ public sealed class NetSparkleUpdateTests
         Assert.DoesNotContain("|", safeName);
         Assert.DoesNotContain("calc", safeName);
 
-        var allowedDir = Path.Combine(Path.GetTempPath(), "CrossPasteSafetyTest");
+        var allowedDir = Path.Combine(Path.GetTempPath(), "CrossPaste Safety Test With Spaces");
         var validPath = Path.Combine(allowedDir, safeName);
-        var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(validPath, allowedDir, parentProcessId: 4242);
+        var fakeRelaunch = Path.Combine(allowedDir, "CrossPaste.Windows.exe");
+        var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+            validPath,
+            allowedDir,
+            parentProcessId: 4242,
+            relaunchExecutablePath: fakeRelaunch,
+            waitTimeoutSeconds: 45);
         Assert.NotNull(psi);
         Assert.False(psi!.UseShellExecute);
         Assert.Equal("powershell.exe", psi.FileName);
         Assert.Equal("4242", psi.Environment["CROSSPASTE_UPDATE_PARENT_PID"]);
+        Assert.Equal("45", psi.Environment["CROSSPASTE_UPDATE_WAIT_TIMEOUT_SECONDS"]);
         Assert.Equal(Path.GetFullPath(validPath), psi.Environment["CROSSPASTE_UPDATE_INSTALLER_PATH"]);
         Assert.Equal("exe", psi.Environment["CROSSPASTE_UPDATE_INSTALLER_KIND"]);
+        Assert.Equal(fakeRelaunch, psi.Environment["CROSSPASTE_UPDATE_RELAUNCH_PATH"]);
         // Command argument must be the static script constant, never containing the file path.
         Assert.Contains(WindowsInstallerLaunchSafety.StaticInstallerLauncherScript, psi.ArgumentList);
         Assert.DoesNotContain(psi.ArgumentList, arg => arg.Contains(safeName, StringComparison.Ordinal));
+        // MSI launch must explicitly quote $path so spaces in %TEMP% do not break msiexec /i.
+        Assert.Contains("$quotedPath", WindowsInstallerLaunchSafety.StaticInstallerLauncherScript, StringComparison.Ordinal);
+        Assert.Contains("CROSSPASTE_UPDATE_RELAUNCH_PATH", WindowsInstallerLaunchSafety.StaticInstallerLauncherScript, StringComparison.Ordinal);
 
         // Reject traversal, unsafe filenames, and paths outside allowedDir.
         Assert.Null(WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
@@ -709,7 +726,7 @@ public sealed class NetSparkleUpdateTests
                 sparkleDriver: fakeDriver);
 
             var allowExit = false;
-            store.CanExitApplicationForUpdate = () => allowExit;
+            store.TryBeginExitForUpdateAsync = () => Task.FromResult(allowExit);
             store.OnRequestExitApplicationForUpdate = () =>
             {
                 exitCalled = true;
@@ -726,25 +743,60 @@ public sealed class NetSparkleUpdateTests
             await store.CheckForUpdatesAsync(settings, localeStore, notificationStore, userInitiated: false);
             Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
 
-            // Upfront gate blocks install during storage migration and keeps ReadyToInstall.
-            await store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
-            Assert.Equal(0, fakeDriver.InstallCalls);
-            Assert.False(exitCalled);
-            Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
-
-            // Simulate driver-level PreparingToExitAsync deferral (DeferredByApp) -> restores ReadyToInstall.
-            allowExit = true;
-            fakeDriver.OnInstall = (_, _, _, _) => Task.FromResult(SparkleInstallResult.DeferredByApp);
+            // Atomic post-verify exit gate blocks install during storage migration and restores ReadyToInstall.
             await store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
             Assert.Equal(1, fakeDriver.InstallCalls);
             Assert.False(exitCalled);
             Assert.Equal(UpdateInstallPhase.ReadyToInstall, store.InstallPhase);
+
+            // Once migration completes, retrying succeeds and exits cleanly.
+            allowExit = true;
+            await store.TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
+            Assert.Equal(2, fakeDriver.InstallCalls);
+            Assert.True(exitCalled);
         }
         finally
         {
             if (File.Exists(downloadedPath))
             {
                 File.Delete(downloadedPath);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task StaticInstallerLauncherScript_AbortsOnParentTimeoutWithoutRunningInstaller()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var dir = Path.Combine(Path.GetTempPath(), "CrossPaste Timeout Test " + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var dummyInstaller = Path.Combine(dir, "CrossPaste-update-0123456789abcdef.exe");
+        File.WriteAllText(dummyInstaller, "not-executed");
+        try
+        {
+            // Wait on our own running process PID with 1s timeout -> must exit with code 1 without launching dummyInstaller.
+            var psi = WindowsInstallerLaunchSafety.BuildInstallerLaunchStartInfo(
+                dummyInstaller,
+                dir,
+                parentProcessId: Environment.ProcessId,
+                relaunchExecutablePath: null,
+                waitTimeoutSeconds: 1);
+            Assert.NotNull(psi);
+
+            using var proc = System.Diagnostics.Process.Start(psi!);
+            Assert.NotNull(proc);
+            await proc!.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(1, proc.ExitCode);
+        }
+        finally
+        {
+            if (Directory.Exists(dir))
+            {
+                Directory.Delete(dir, recursive: true);
             }
         }
     }

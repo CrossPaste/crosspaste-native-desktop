@@ -163,12 +163,14 @@ public sealed partial class MainWindow : Window
         _bubbleStore = new BubbleEditorStore(_dispatcher);
         _bubbleStore.EditOutcomeReported += OnBubbleEditOutcome;
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
+        _storageStore.CanStartMigration = () => !_isQuitting && !_isExitingForUpdate;
         _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
         _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
         _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
         _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
         _updateStore.OnUserCheckError = OnUserCheckError;
-        _updateStore.CanExitApplicationForUpdate = () => !_isQuitting && !_storageStore.IsMigrating;
+        _updateStore.TryBeginExitForUpdateAsync = TryBeginExitForUpdateAsync;
+        _updateStore.OnAbortExitForUpdate = () => _dispatcher.TryEnqueue(() => _isExitingForUpdate = false);
         _updateStore.OnRequestExitApplicationForUpdate = RequestExitForUpdateAsync;
 
         _cardCallbacks = new PasteCardCallbacks(
@@ -3807,6 +3809,28 @@ public sealed partial class MainWindow : Window
         CardStripScrollViewer.ChangeView(0.0, null, null, disableAnimation: false);
     }
 
+    private bool _isExitingForUpdate;
+
+    private Task<bool> TryBeginExitForUpdateAsync()
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            if (_isQuitting || _isExitingForUpdate || _storageStore.IsMigrating)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+
+            _isExitingForUpdate = true;
+            tcs.TrySetResult(true);
+        }))
+        {
+            tcs.TrySetResult(false);
+        }
+        return tcs.Task;
+    }
+
     private Task RequestExitForUpdateAsync()
     {
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3829,7 +3853,7 @@ public sealed partial class MainWindow : Window
 
     private void QuitApplication()
     {
-        if (_isQuitting || _storageStore.IsMigrating)
+        if (_isQuitting || (!_isExitingForUpdate && _storageStore.IsMigrating))
         {
             return;
         }
