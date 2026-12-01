@@ -14,6 +14,9 @@ let package = Package(
         .executable(name: "CrossPaste", targets: ["CrossPasteApp"]),
         .library(name: "CrossPasteCore", targets: ["CrossPasteCore"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
+    ],
     targets: [
         .target(
             name: "CCrossPasteFFI",
@@ -35,7 +38,10 @@ let package = Package(
         ),
         .target(
             name: "CrossPasteCore",
-            dependencies: ["CrossPasteFFI"],
+            dependencies: [
+                "CrossPasteFFI",
+                .product(name: "Sparkle", package: "Sparkle"),
+            ],
             path: "Sources/CrossPasteCore",
             resources: [
                 .copy("Resources/crosspaste_mac.png"),
@@ -56,7 +62,10 @@ let package = Package(
         .executableTarget(
             name: "CrossPasteApp",
             dependencies: ["CrossPasteCore"],
-            path: "Sources/CrossPasteApp"
+            path: "Sources/CrossPasteApp",
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+            ]
         ),
         .testTarget(
             name: "CrossPasteTests",

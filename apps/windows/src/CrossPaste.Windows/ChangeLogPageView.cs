@@ -17,6 +17,7 @@ internal sealed partial class ChangeLogPageView : Grid
 {
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
+    private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
     private readonly ScrollViewer _scrollViewer;
 
@@ -27,11 +28,13 @@ internal sealed partial class ChangeLogPageView : Grid
     public ChangeLogPageView(
         LocaleStore localeStore,
         SettingsStore settingsStore,
+        NotificationStore notificationStore,
         UpdateCheckStore updateStore,
         ThemePalette palette)
     {
         _localeStore = localeStore;
         _settingsStore = settingsStore;
+        _notificationStore = notificationStore;
         _updateStore = updateStore;
         _palette = palette;
 
@@ -191,9 +194,19 @@ internal sealed partial class ChangeLogPageView : Grid
             Spacing = 12,
         };
 
+        var phase = _updateStore.InstallPhase;
+        var headline = phase switch
+        {
+            UpdateInstallPhase.ReadyToInstall => _localeStore.T("update_ready"),
+            UpdateInstallPhase.Downloading => $"{_localeStore.T("update_downloading")} ({_updateStore.DownloadProgressPercent}%)",
+            UpdateInstallPhase.Verifying => _localeStore.T("update_verifying"),
+            UpdateInstallPhase.Installing => _localeStore.T("update_restarting"),
+            _ => $"{_localeStore.T("update_available")} v{eval.LatestVersion}",
+        };
+
         stack.Children.Add(new TextBlock
         {
-            Text = $"{_localeStore.T("update_available")} v{eval.LatestVersion}",
+            Text = headline,
             FontFamily = fontFamily,
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
@@ -201,14 +214,68 @@ internal sealed partial class ChangeLogPageView : Grid
             TextWrapping = TextWrapping.Wrap,
         });
 
-        var downloadBtn = DialogComponents.CreateDialogButton(
-            _palette,
-            _settingsStore.Snapshot.Font,
-            _localeStore.T("update_download"),
-            CrossPasteDialogButtonType.Filled,
-            () => _updateStore.OpenReleasePage());
-        downloadBtn.Button.HorizontalAlignment = HorizontalAlignment.Left;
-        stack.Children.Add(downloadBtn.Button);
+        if (phase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying)
+        {
+            stack.Children.Add(new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = _updateStore.DownloadProgressPercent,
+                IsIndeterminate = phase == UpdateInstallPhase.Verifying || _updateStore.DownloadProgressPercent <= 0,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            });
+
+            var cancelBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _settingsStore.Snapshot.Font,
+                _localeStore.T("cancel"),
+                CrossPasteDialogButtonType.Text,
+                () => _updateStore.CancelActiveDownload());
+            cancelBtn.Button.HorizontalAlignment = HorizontalAlignment.Left;
+            stack.Children.Add(cancelBtn.Button);
+        }
+        else if (phase == UpdateInstallPhase.Installing)
+        {
+            var restartingBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _settingsStore.Snapshot.Font,
+                _localeStore.T("update_restarting"),
+                CrossPasteDialogButtonType.Filled,
+                () => { });
+            restartingBtn.Button.IsEnabled = false;
+            restartingBtn.Button.HorizontalAlignment = HorizontalAlignment.Left;
+            stack.Children.Add(restartingBtn.Button);
+        }
+        else
+        {
+            if (phase == UpdateInstallPhase.Failed && !string.IsNullOrWhiteSpace(_updateStore.FailureReasonKey))
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = _localeStore.T(_updateStore.FailureReasonKey!),
+                    FontFamily = fontFamily,
+                    FontSize = 12,
+                    Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Error),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+
+            var buttonKey = phase == UpdateInstallPhase.ReadyToInstall
+                ? "update_restart_now"
+                : (_updateStore.Channel == WindowsUpdateChannel.Store ? "update_now" : "update_download");
+
+            var actionBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _settingsStore.Snapshot.Font,
+                _localeStore.T(buttonKey),
+                CrossPasteDialogButtonType.Filled,
+                () => _updateStore.TriggerPrimaryUpdateAction(
+                    _settingsStore.Snapshot,
+                    _localeStore,
+                    _notificationStore));
+            actionBtn.Button.HorizontalAlignment = HorizontalAlignment.Left;
+            stack.Children.Add(actionBtn.Button);
+        }
 
         return new Border
         {

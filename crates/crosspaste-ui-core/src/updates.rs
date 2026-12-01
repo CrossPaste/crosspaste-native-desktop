@@ -14,6 +14,9 @@ pub const UPDATE_METADATA_PROPERTIES_URL: &str =
     "https://oss.crosspaste.com/site/metadata.properties";
 pub const UPDATE_VERSION_API_URL: &str = "https://crosspaste.com/api/desktop.json";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/CrossPaste/crosspaste-desktop/releases";
+pub const MACOS_SPARKLE_APPCAST_URL: &str = "https://oss.crosspaste.com/site/appcast-macos.xml";
+pub const WINDOWS_SPARKLE_APPCAST_URL: &str = "https://oss.crosspaste.com/site/appcast-windows.xml";
+pub const MICROSOFT_STORE_URI: &str = "ms-windows-store://pdp?productId=9P6X7D7DMCCR";
 
 /// Latest-release coordinates matching Kotlin `ReleaseMetadata`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +32,9 @@ pub struct UpdateEndpoints {
     pub metadata_properties_url: String,
     pub version_api_url: String,
     pub releases_url: String,
+    pub macos_appcast_url: String,
+    pub windows_appcast_url: String,
+    pub microsoft_store_uri: String,
 }
 
 impl Default for UpdateEndpoints {
@@ -37,6 +43,9 @@ impl Default for UpdateEndpoints {
             metadata_properties_url: UPDATE_METADATA_PROPERTIES_URL.to_owned(),
             version_api_url: UPDATE_VERSION_API_URL.to_owned(),
             releases_url: RELEASES_PAGE_URL.to_owned(),
+            macos_appcast_url: MACOS_SPARKLE_APPCAST_URL.to_owned(),
+            windows_appcast_url: WINDOWS_SPARKLE_APPCAST_URL.to_owned(),
+            microsoft_store_uri: MICROSOFT_STORE_URI.to_owned(),
         }
     }
 }
@@ -202,5 +211,13 @@ app.revision = 42
         assert!(!is_valid_proxy_port("0"));
         assert!(!is_valid_proxy_port("70000"));
         assert!(!is_valid_proxy_port(""));
+    }
+
+    #[test]
+    fn default_endpoints_include_sparkle_appcasts_and_store_uri() {
+        let endpoints = UpdateEndpoints::default();
+        assert_eq!(endpoints.macos_appcast_url, MACOS_SPARKLE_APPCAST_URL);
+        assert_eq!(endpoints.windows_appcast_url, WINDOWS_SPARKLE_APPCAST_URL);
+        assert_eq!(endpoints.microsoft_store_uri, MICROSOFT_STORE_URI);
     }
 }

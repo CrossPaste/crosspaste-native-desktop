@@ -192,6 +192,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 themeMode: next.themeMode,
                 fontURI: next.font
             )
+            self?.updateStore.applySettings(next)
         }
         self.updateStore.onRequestShowMainWindowForUpdate = { [weak self] in
             guard let self else { return }
@@ -313,6 +314,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        updateStore.stopPeriodicChecks()
         networkMonitor.stop()
         removeHideWindowMonitors()
         hotKeyManager?.unregisterAll()
@@ -412,6 +414,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
             buttonSize: currentSettings.pastePanelButtonSize,
             themeMode: currentSettings.themeMode,
             fontURI: currentSettings.font
+        )
+        updateStore.applySettings(currentSettings)
+        updateStore.startPeriodicChecks(
+            settingsProvider: { [weak self] in
+                self?.settingsStore.snapshot ?? SettingsStore.defaultSnapshot()
+            },
+            localeStore: localeStore,
+            notificationStore: notificationStore
         )
         refreshLocalizedMenuTitles()
     }

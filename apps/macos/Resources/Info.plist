@@ -34,5 +34,15 @@
     <array>
         <string>_crosspasteService._tcp</string>
     </array>
+    <key>SUFeedURL</key>
+    <string>https://oss.crosspaste.com/site/appcast-macos.xml</string>
+    <key>SUPublicEDKey</key>
+    <string></string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>7200</integer>
+    <key>SUAutomaticallyUpdate</key>
+    <false/>
 </dict>
 </plist>

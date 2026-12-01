@@ -656,6 +656,7 @@ pub struct SettingsSnapshot {
     pub font: String,
     pub theme_mode: ThemeMode,
     pub enable_auto_start_up: bool,
+    pub auto_download_update: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
     pub search_window_cover_taskbar: bool,
@@ -720,6 +721,7 @@ impl From<ui::SettingsSnapshot> for SettingsSnapshot {
             font: s.font,
             theme_mode: s.theme_mode.into(),
             enable_auto_start_up: s.enable_auto_start_up,
+            auto_download_update: s.auto_download_update,
             enable_debug_mode: s.enable_debug_mode,
             search_window_height: s.search_window_height,
             search_window_cover_taskbar: s.search_window_cover_taskbar,
@@ -785,6 +787,8 @@ pub struct SettingsPatch {
     pub theme_mode: Option<ThemeMode>,
     #[uniffi(default = None)]
     pub enable_auto_start_up: Option<bool>,
+    #[uniffi(default = None)]
+    pub auto_download_update: Option<bool>,
     #[uniffi(default = None)]
     pub enable_debug_mode: Option<bool>,
     #[uniffi(default = None)]
@@ -889,6 +893,7 @@ impl From<SettingsPatch> for ui::SettingsPatch {
             font: p.font,
             theme_mode: p.theme_mode.map(Into::into),
             enable_auto_start_up: p.enable_auto_start_up,
+            auto_download_update: p.auto_download_update,
             enable_debug_mode: p.enable_debug_mode,
             search_window_height: p.search_window_height,
             search_window_cover_taskbar: p.search_window_cover_taskbar,
@@ -2660,6 +2665,9 @@ pub struct UpdateEndpoints {
     pub metadata_properties_url: String,
     pub version_api_url: String,
     pub releases_url: String,
+    pub macos_appcast_url: String,
+    pub windows_appcast_url: String,
+    pub microsoft_store_uri: String,
 }
 
 impl From<ui::UpdateEndpoints> for UpdateEndpoints {
@@ -2668,6 +2676,9 @@ impl From<ui::UpdateEndpoints> for UpdateEndpoints {
             metadata_properties_url: e.metadata_properties_url,
             version_api_url: e.version_api_url,
             releases_url: e.releases_url,
+            macos_appcast_url: e.macos_appcast_url,
+            windows_appcast_url: e.windows_appcast_url,
+            microsoft_store_uri: e.microsoft_store_uri,
         }
     }
 }
