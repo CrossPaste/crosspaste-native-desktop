@@ -1,0 +1,957 @@
+//! Pure-Rust Main Window metrics, router, URL builders, changelog parser, share platforms,
+//! shortcut key capture helpers, and QR bitmap rendering matching Kotlin Desktop 1:1.
+
+use crosspaste_ui_core::{ChangelogEntry, ShortcutAction, ShortcutKeyViewModel};
+use qrcodegen::{QrCode, QrCodeEcc};
+
+use crate::icons::CrossPasteIcon;
+
+/// Exact 1:1 Main Window geometry constants matching Kotlin `DesktopAppSize.kt`,
+/// `CrossPasteMainWindowContent.kt`, and `MainWindow.kt`.
+pub struct MainWindowMetrics;
+
+impl MainWindowMetrics {
+    pub const DEFAULT_WIDTH: i32 = 600;
+    pub const DEFAULT_HEIGHT: i32 = 700;
+    pub const SIDEBAR_WIDTH: i32 = 160;
+    pub const DIVIDER_WIDTH: i32 = 1;
+    pub const CONTENT_WIDTH: i32 = Self::DEFAULT_WIDTH - Self::SIDEBAR_WIDTH - Self::DIVIDER_WIDTH;
+    pub const WINDOW_DECORATION_HEIGHT: i32 = 64;
+    pub const CLAMP_MARGIN: i32 = 32;
+    pub const MIN_USABLE_HEIGHT_FOR_CLAMP: i32 = 200;
+
+    /// Clamps window height to `min(700, usable_height - 32)` when `usable_height >= 200`.
+    /// Width stays fixed at `600` (the two-column layout does not reflow).
+    pub fn clamped_logical_size(usable_height: i32) -> (i32, i32) {
+        let height = if usable_height >= Self::MIN_USABLE_HEIGHT_FOR_CLAMP {
+            (usable_height - Self::CLAMP_MARGIN)
+                .clamp(Self::MIN_USABLE_HEIGHT_FOR_CLAMP, Self::DEFAULT_HEIGHT)
+        } else {
+            Self::DEFAULT_HEIGHT
+        };
+        (Self::DEFAULT_WIDTH, height)
+    }
+}
+
+/// Distinguishes local user opens from remote/system wakeups (such as `/sync/showPairingCode`
+/// or incoming Pairing v3 acceptor sessions) so only local user gestures arm the Pairing v3
+/// acceptance window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainWindowTrigger {
+    User,
+    System,
+}
+
+/// Routes rendered inside the `440 px` Main Window content pane, mirroring Kotlin `DesktopRoute.kt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MainWindowRoute {
+    // Primary sidebar group
+    Devices,
+    PairingCode,
+    Settings,
+    Extension,
+
+    // Secondary sidebar group
+    ImportData,
+    ExportData,
+    ShortcutKeys,
+    Share,
+    About,
+    ChangeLog,
+
+    // Devices sub-pages
+    DeviceDetail,
+    NearbyDeviceDetail,
+
+    // Settings sub-pages
+    AppearanceSettings,
+    PasteboardSettings,
+    SourceControl,
+    NetworkSettings,
+    StorageSettings,
+
+    // Extension sub-pages
+    McpSettings,
+    OcrSettings,
+    CliTool,
+    Plugins,
+
+    // Top bar utility route
+    NotificationCenter,
+}
+
+impl MainWindowRoute {
+    /// Fluent i18n key for the route title shown in `WindowDecoration`.
+    pub const fn title_key(self) -> &'static str {
+        match self {
+            Self::Devices => "devices",
+            Self::PairingCode => "pairing_code",
+            Self::Settings => "settings",
+            Self::Extension => "extension",
+            Self::ImportData => "import",
+            Self::ExportData => "export",
+            Self::ShortcutKeys => "shortcut_keys",
+            Self::Share => "share",
+            Self::About => "about",
+            Self::ChangeLog => "change_log",
+            Self::DeviceDetail => "device_detail",
+            Self::NearbyDeviceDetail => "nearby_device_detail",
+            Self::AppearanceSettings => "appearance_settings",
+            Self::PasteboardSettings => "pasteboard_settings",
+            Self::SourceControl => "source_control_settings",
+            Self::NetworkSettings => "network_settings",
+            Self::StorageSettings => "storage_settings",
+            Self::McpSettings => "mcp_settings",
+            Self::OcrSettings => "ocr_settings",
+            Self::CliTool => "command_line",
+            Self::Plugins => "plugins",
+            Self::NotificationCenter => "notification_center",
+        }
+    }
+
+    /// Root sidebar destination highlighted for this route (mirrors Kotlin `getRootRouteName`).
+    pub const fn sidebar_root(self) -> Self {
+        match self {
+            Self::DeviceDetail | Self::NearbyDeviceDetail => Self::Devices,
+            Self::AppearanceSettings
+            | Self::PasteboardSettings
+            | Self::SourceControl
+            | Self::NetworkSettings
+            | Self::StorageSettings => Self::Settings,
+            Self::McpSettings | Self::OcrSettings | Self::CliTool | Self::Plugins => {
+                Self::Extension
+            }
+            other => other,
+        }
+    }
+}
+
+/// One entry in the Main Window navigation back-stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MainWindowRouteEntry {
+    pub route: MainWindowRoute,
+    pub parameter: Option<String>,
+}
+
+/// Navigation stack state for the Main Window content pane (mirrors Kotlin `NavigationManager`).
+#[derive(Debug, Clone)]
+pub struct MainWindowRouter {
+    stack: Vec<MainWindowRouteEntry>,
+}
+
+impl Default for MainWindowRouter {
+    fn default() -> Self {
+        Self::new(MainWindowRoute::Devices)
+    }
+}
+
+impl MainWindowRouter {
+    pub fn new(initial: MainWindowRoute) -> Self {
+        Self {
+            stack: vec![MainWindowRouteEntry {
+                route: initial,
+                parameter: None,
+            }],
+        }
+    }
+
+    pub fn current(&self) -> &MainWindowRouteEntry {
+        self.stack
+            .last()
+            .expect("MainWindowRouter stack is never empty")
+    }
+
+    pub fn current_route(&self) -> MainWindowRoute {
+        self.current().route
+    }
+
+    pub fn current_parameter(&self) -> Option<&str> {
+        self.current().parameter.as_deref()
+    }
+
+    pub fn can_navigate_back(&self) -> bool {
+        self.stack.len() > 1
+    }
+
+    /// Sidebar destination highlighted for the active stack. Matches Kotlin `MainMenuView.kt`:
+    /// when `NotificationCenter` is on top of the stack, keep highlighting the previous route's
+    /// sidebar root.
+    pub fn highlighted_sidebar_root(&self) -> MainWindowRoute {
+        if self.current_route() == MainWindowRoute::NotificationCenter && self.stack.len() >= 2 {
+            self.stack[self.stack.len() - 2].route.sidebar_root()
+        } else {
+            self.current_route().sidebar_root()
+        }
+    }
+
+    /// Pushes a sub-route onto the back stack if it differs from the current top entry.
+    /// Returns `true` when the active entry changed.
+    pub fn navigate(&mut self, route: MainWindowRoute, parameter: Option<String>) -> bool {
+        let next = MainWindowRouteEntry { route, parameter };
+        if self.current() == &next {
+            return false;
+        }
+        self.stack.push(next);
+        true
+    }
+
+    /// Replaces the entire back stack with a single root entry.
+    /// Returns `true` when the active entry changed.
+    pub fn navigate_and_clear_stack(
+        &mut self,
+        route: MainWindowRoute,
+        parameter: Option<String>,
+    ) -> bool {
+        let next = MainWindowRouteEntry { route, parameter };
+        if self.stack.len() == 1 && self.stack[0] == next {
+            return false;
+        }
+        self.stack.clear();
+        self.stack.push(next);
+        true
+    }
+
+    /// Pops the top route if possible. Returns `true` if navigation moved back.
+    pub fn navigate_back(&mut self) -> bool {
+        if self.stack.len() <= 1 {
+            return false;
+        }
+        self.stack.pop();
+        true
+    }
+}
+
+/// Locale-aware CrossPaste website URL builder matching Kotlin `CrossPasteWebService.kt`.
+pub struct CrossPasteWebUrl;
+
+impl CrossPasteWebUrl {
+    pub const HOME_URL: &'static str = "https://crosspaste.com";
+    pub const GITHUB_URL: &'static str = "https://github.com/CrossPaste";
+    pub const TWITTER_URL: &'static str = "https://x.com/CrossPaste";
+    pub const ISSUE_TRACKER_URL: &'static str =
+        "https://github.com/CrossPaste/crosspaste-desktop/issues";
+    pub const SUPPORT_EMAIL: &'static str = "support@crosspaste.com";
+
+    /// Maps `zh` -> `/`, `ja` -> `/ja/`, `es` -> `/es/`, and all other locales to `/en/`.
+    pub fn web_url(locale_code: &str, path: &str) -> String {
+        let normalized = locale_code.trim().to_ascii_lowercase();
+        let locale_prefix = match normalized.as_str() {
+            "zh" => "/",
+            "ja" => "/ja/",
+            "es" => "/es/",
+            _ => "/en/",
+        };
+        let trimmed = path.trim_start_matches('/');
+        format!("{}{locale_prefix}{trimmed}", Self::HOME_URL)
+    }
+
+    pub fn tutorial_url(locale_code: &str) -> String {
+        Self::web_url(locale_code, "tutorial/pasteboard")
+    }
+
+    pub fn faq_url(locale_code: &str) -> String {
+        Self::web_url(locale_code, "FAQ")
+    }
+
+    pub fn download_url(locale_code: &str) -> String {
+        Self::web_url(locale_code, "download")
+    }
+
+    pub fn support_mailto_url() -> String {
+        format!("mailto:{}", Self::SUPPORT_EMAIL)
+    }
+}
+
+/// Inline markdown segment parsed from a bundled changelog line (matching Kotlin `ChangeLogContentView.kt`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogInlineSegment {
+    Text(String),
+    Bold(String),
+    Link { url: String, display: String },
+}
+
+const TRAILING_URL_PUNCTUATION: &[char] = &['.', ',', ';', ':', ')', ']', '。', '，', '）'];
+
+/// Parses `**bold**` spans and bare `http(s)://...` URLs from a changelog line.
+pub fn parse_changelog_inline(text: &str) -> Vec<ChangelogInlineSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut result = Vec::new();
+    let mut cursor = 0;
+
+    while cursor < text.len() {
+        let Some(rel_start) = text[cursor..].find("**") else {
+            append_linkified(&text[cursor..], &mut result);
+            break;
+        };
+        let start = cursor + rel_start;
+        if start > cursor {
+            append_linkified(&text[cursor..start], &mut result);
+        }
+
+        let after_start = start + 2;
+        let Some(rel_end) = text[after_start..].find("**") else {
+            append_linkified(&text[start..], &mut result);
+            break;
+        };
+        let end = after_start + rel_end;
+        let bold_text = &text[after_start..end];
+        if !bold_text.is_empty() {
+            result.push(ChangelogInlineSegment::Bold(bold_text.to_owned()));
+        }
+        cursor = end + 2;
+    }
+
+    result
+}
+
+fn append_text(value: &str, out: &mut Vec<ChangelogInlineSegment>) {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(ChangelogInlineSegment::Text(prev)) = out.last_mut() {
+        prev.push_str(value);
+    } else {
+        out.push(ChangelogInlineSegment::Text(value.to_owned()));
+    }
+}
+
+fn append_linkified(text: &str, out: &mut Vec<ChangelogInlineSegment>) {
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let rel_idx = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                append_text(rest, out);
+                return;
+            }
+        };
+
+        let start = cursor + rel_idx;
+        if start > cursor {
+            append_text(&text[cursor..start], out);
+        }
+
+        let url_tail = &text[start..];
+        let end_rel = url_tail.find(char::is_whitespace).unwrap_or(url_tail.len());
+        let raw_match = &url_tail[..end_rel];
+        let trimmed = raw_match.trim_end_matches(TRAILING_URL_PUNCTUATION);
+        let suffix = &raw_match[trimmed.len()..];
+
+        if !trimmed.is_empty() {
+            out.push(ChangelogInlineSegment::Link {
+                url: trimmed.to_owned(),
+                display: trimmed.to_owned(),
+            });
+        }
+        if !suffix.is_empty() {
+            append_text(suffix, out);
+        }
+
+        cursor = start + end_rel;
+    }
+}
+
+/// Selects the primary (current-version) changelog entry and remaining historical entries,
+/// matching Kotlin `ChangeLogContentView.kt`.
+pub fn select_changelog_entries(
+    entries: &[ChangelogEntry],
+    current_version: &str,
+) -> (Option<ChangelogEntry>, Vec<ChangelogEntry>) {
+    if entries.is_empty() {
+        return (None, Vec::new());
+    }
+    let primary_idx = entries
+        .iter()
+        .position(|e| e.version == current_version)
+        .unwrap_or(0);
+    let primary = entries[primary_idx].clone();
+    let remaining = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            if i != primary_idx {
+                Some(e.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    (Some(primary), remaining)
+}
+
+/// Built-in MCP Server endpoint & port validation helpers matching Kotlin `McpContentView.kt`.
+pub struct McpExtensionConfig;
+
+impl McpExtensionConfig {
+    pub const DEFAULT_PORT: u16 = 13130;
+    pub const MIN_PORT: u16 = 1024;
+    pub const MAX_PORT: u16 = 65535;
+    pub const HTTP_PATH: &'static str = "/mcp";
+
+    pub fn resolve_port(raw_port: u16) -> u16 {
+        if raw_port >= Self::MIN_PORT {
+            raw_port
+        } else {
+            Self::DEFAULT_PORT
+        }
+    }
+
+    pub fn endpoint_url(port: u16) -> String {
+        format!(
+            "http://127.0.0.1:{}{}",
+            Self::resolve_port(port),
+            Self::HTTP_PATH
+        )
+    }
+
+    pub fn claude_command(port: u16) -> String {
+        format!(
+            "claude mcp add --transport http crosspaste {}",
+            Self::endpoint_url(port)
+        )
+    }
+
+    pub fn parse_valid_port(raw: &str) -> Option<u16> {
+        let parsed: u16 = raw.trim().parse().ok()?;
+        (parsed >= Self::MIN_PORT).then_some(parsed)
+    }
+}
+
+/// Validation helpers for the Extensions Proxy section matching Kotlin `ProxySection.kt`.
+pub struct ProxySettingsHelper;
+
+impl ProxySettingsHelper {
+    pub fn validate_manual_proxy(raw_host: &str, raw_port: &str) -> Option<(String, String)> {
+        let host = raw_host.trim();
+        let port = raw_port.trim();
+        if host.is_empty()
+            || host.contains(char::is_whitespace)
+            || host.contains('/')
+            || host.contains('@')
+            || host.contains(':')
+        {
+            return None;
+        }
+        if !crosspaste_ui_core::is_valid_proxy_port(port) {
+            return None;
+        }
+        Some((host.to_owned(), port.to_owned()))
+    }
+}
+
+/// Share platform definition matching Kotlin `DesktopAppShareService.kt` (exact 8 platforms & colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharePlatform {
+    X,
+    Weibo,
+    Facebook,
+    Reddit,
+    LinkedIn,
+    Telegram,
+    Mail,
+    Clipboard,
+}
+
+impl SharePlatform {
+    pub const ALL: [Self; 8] = [
+        Self::X,
+        Self::Weibo,
+        Self::Facebook,
+        Self::Reddit,
+        Self::LinkedIn,
+        Self::Telegram,
+        Self::Mail,
+        Self::Clipboard,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Weibo => "Weibo",
+            Self::Facebook => "Facebook",
+            Self::Reddit => "Reddit",
+            Self::LinkedIn => "LinkedIn",
+            Self::Telegram => "Telegram",
+            Self::Mail => "Mail",
+            Self::Clipboard => "Clipboard",
+        }
+    }
+
+    pub const fn icon(self) -> CrossPasteIcon {
+        match self {
+            Self::X => CrossPasteIcon::BrandX,
+            Self::Weibo => CrossPasteIcon::BrandWeibo,
+            Self::Facebook => CrossPasteIcon::BrandFacebook,
+            Self::Reddit => CrossPasteIcon::BrandReddit,
+            Self::LinkedIn => CrossPasteIcon::BrandLinkedin,
+            Self::Telegram => CrossPasteIcon::BrandTelegram,
+            Self::Mail => CrossPasteIcon::CustomMail,
+            Self::Clipboard => CrossPasteIcon::ContentPaste,
+        }
+    }
+
+    /// `(background_argb, icon_tint_argb)` matching Kotlin `share/*.kt`.
+    pub const fn colors(self) -> (u32, u32) {
+        match self {
+            Self::X => (0xFFF2_F2F2, 0xFF11_1111),
+            Self::Weibo => (0xFFFD_ECEE, 0xFFE6_162D),
+            Self::Facebook => (0xFFE7_F3FF, 0xFF18_77F2),
+            Self::Reddit => (0xFFFF_E9E0, 0xFFFF_4500),
+            Self::LinkedIn => (0xFFF5_F5F5, 0xFF00_77B5),
+            Self::Telegram => (0xFFE9_F6FB, 0xFF24_A1DE),
+            Self::Mail => (0xFFE8_F0FE, 0xFF42_85F4),
+            Self::Clipboard => (0xFFF1_F3F4, 0xFF5F_6368),
+        }
+    }
+
+    /// Builds the external share URL for browser/email platforms (`None` for Clipboard).
+    pub fn build_url(self, title: &str, share_text: &str, download_url: &str) -> Option<String> {
+        let enc_text = percent_encode_query(share_text);
+        let enc_title = percent_encode_query(title);
+        let enc_url = percent_encode_query(download_url);
+        match self {
+            Self::X => Some(format!("https://x.com/intent/post?text={enc_text}")),
+            Self::Weibo => Some(format!(
+                "https://service.weibo.com/share/share.php?title={enc_text}"
+            )),
+            Self::Facebook => Some(format!(
+                "https://www.facebook.com/sharer/sharer.php?u={enc_url}"
+            )),
+            Self::Reddit => Some(format!(
+                "https://www.reddit.com/submit?title={enc_title}&url={enc_url}"
+            )),
+            Self::LinkedIn => Some(format!(
+                "https://www.linkedin.com/sharing/share-offsite/?mini=true&url={enc_url}"
+            )),
+            Self::Telegram => Some(format!("https://t.me/share/url?text={enc_text}")),
+            Self::Mail => Some(format!("mailto:?subject={enc_title}&body={enc_text}")),
+            Self::Clipboard => None,
+        }
+    }
+}
+
+/// RFC 3986 percent-encoding for URL query values.
+pub fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Validates whether a captured shortcut key list is a legal binding matching Kotlin
+/// `SetShortcutKeysDialog.kt`: either empty (clear), contains at least one modifier + one
+/// non-modifier key, or is a single function key (`F1..F20`).
+pub fn is_valid_shortcut_combination(keys: &[ShortcutKeyViewModel]) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    let modifier_count = keys.iter().filter(|k| k.is_modifier).count();
+    let regular_count = keys.len() - modifier_count;
+    if regular_count == 0 {
+        return false;
+    }
+    if modifier_count > 0 {
+        return true;
+    }
+    regular_count == 1 && is_function_key_label(&keys[0].label)
+}
+
+fn is_function_key_label(label: &str) -> bool {
+    let Some(rest) = label.strip_prefix('F') else {
+        return false;
+    };
+    rest.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
+}
+
+/// Maps a GTK `gdk::Key` name/symbol into its corresponding catalog label in `linux_key_catalog`.
+pub fn gdk_key_to_catalog_label(key: gtk4::gdk::Key) -> Option<&'static str> {
+    use gtk4::gdk::Key;
+    match key {
+        Key::Return | Key::KP_Enter => Some("Enter"),
+        Key::Escape => Some("Esc"),
+        Key::Delete | Key::KP_Delete => Some("Delete"),
+        Key::BackSpace => Some("⌫"),
+        Key::Tab | Key::ISO_Left_Tab => Some("Tab"),
+        Key::space | Key::KP_Space => Some("Space"),
+        Key::grave | Key::asciitilde => Some("`"),
+        Key::Up | Key::KP_Up => Some("↑"),
+        Key::Down | Key::KP_Down => Some("↓"),
+        Key::Left | Key::KP_Left => Some("←"),
+        Key::Right | Key::KP_Right => Some("→"),
+        Key::Control_L | Key::Control_R => Some("Ctrl"),
+        Key::Alt_L | Key::Alt_R => Some("Alt"),
+        Key::Shift_L | Key::Shift_R => Some("Shift"),
+        Key::Super_L | Key::Super_R | Key::Meta_L | Key::Meta_R => Some("Super"),
+        Key::comma | Key::less => Some(","),
+        Key::period | Key::greater => Some("."),
+        Key::slash | Key::question => Some("/"),
+        Key::semicolon | Key::colon => Some(";"),
+        Key::apostrophe | Key::quotedbl => Some("'"),
+        Key::bracketleft | Key::braceleft => Some("["),
+        Key::bracketright | Key::braceright => Some("]"),
+        Key::backslash | Key::bar => Some("\\"),
+        Key::equal | Key::plus => Some("="),
+        Key::minus | Key::underscore => Some("-"),
+        Key::F1 => Some("F1"),
+        Key::F2 => Some("F2"),
+        Key::F3 => Some("F3"),
+        Key::F4 => Some("F4"),
+        Key::F5 => Some("F5"),
+        Key::F6 => Some("F6"),
+        Key::F7 => Some("F7"),
+        Key::F8 => Some("F8"),
+        Key::F9 => Some("F9"),
+        Key::F10 => Some("F10"),
+        Key::F11 => Some("F11"),
+        Key::F12 => Some("F12"),
+        Key::F13 => Some("F13"),
+        Key::F14 => Some("F14"),
+        Key::F15 => Some("F15"),
+        Key::F16 => Some("F16"),
+        Key::F17 => Some("F17"),
+        Key::F18 => Some("F18"),
+        Key::F19 => Some("F19"),
+        Key::F20 => Some("F20"),
+        Key::a | Key::A => Some("A"),
+        Key::b | Key::B => Some("B"),
+        Key::c | Key::C => Some("C"),
+        Key::d | Key::D => Some("D"),
+        Key::e | Key::E => Some("E"),
+        Key::f | Key::F => Some("F"),
+        Key::g | Key::G => Some("G"),
+        Key::h | Key::H => Some("H"),
+        Key::i | Key::I => Some("I"),
+        Key::j | Key::J => Some("J"),
+        Key::k | Key::K => Some("K"),
+        Key::l | Key::L => Some("L"),
+        Key::m | Key::M => Some("M"),
+        Key::n | Key::N => Some("N"),
+        Key::o | Key::O => Some("O"),
+        Key::p | Key::P => Some("P"),
+        Key::q | Key::Q => Some("Q"),
+        Key::r | Key::R => Some("R"),
+        Key::s | Key::S => Some("S"),
+        Key::t | Key::T => Some("T"),
+        Key::u | Key::U => Some("U"),
+        Key::v | Key::V => Some("V"),
+        Key::w | Key::W => Some("W"),
+        Key::x | Key::X => Some("X"),
+        Key::y | Key::Y => Some("Y"),
+        Key::z | Key::Z => Some("Z"),
+        Key::_0 | Key::parenright => Some("0"),
+        Key::_1 | Key::exclam => Some("1"),
+        Key::_2 | Key::at => Some("2"),
+        Key::_3 | Key::numbersign => Some("3"),
+        Key::_4 | Key::dollar => Some("4"),
+        Key::_5 | Key::percent => Some("5"),
+        Key::_6 | Key::asciicircum => Some("6"),
+        Key::_7 | Key::ampersand => Some("7"),
+        Key::_8 | Key::asterisk => Some("8"),
+        Key::_9 | Key::parenleft => Some("9"),
+        _ => None,
+    }
+}
+
+/// Captures a normalized list of `ShortcutKeyViewModel` from a GTK key press + modifier mask.
+pub fn capture_shortcut_keys(
+    key: gtk4::gdk::Key,
+    modifiers: gtk4::gdk::ModifierType,
+    catalog: &[ShortcutKeyViewModel],
+) -> Vec<ShortcutKeyViewModel> {
+    let find_label = |label: &str| catalog.iter().find(|k| k.label == label).cloned();
+    let mut keys = Vec::new();
+    let mut push_unique = |spec: ShortcutKeyViewModel| {
+        if !keys
+            .iter()
+            .any(|k: &ShortcutKeyViewModel| k.code == spec.code)
+        {
+            keys.push(spec);
+        }
+    };
+
+    if modifiers.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+        && let Some(k) = find_label("Ctrl")
+    {
+        push_unique(k);
+    }
+    if modifiers.contains(gtk4::gdk::ModifierType::ALT_MASK)
+        && let Some(k) = find_label("Alt")
+    {
+        push_unique(k);
+    }
+    if modifiers.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+        && let Some(k) = find_label("Shift")
+    {
+        push_unique(k);
+    }
+    if (modifiers.contains(gtk4::gdk::ModifierType::SUPER_MASK)
+        || modifiers.contains(gtk4::gdk::ModifierType::META_MASK))
+        && let Some(k) = find_label("Super")
+    {
+        push_unique(k);
+    }
+
+    if let Some(label) = gdk_key_to_catalog_label(key)
+        && let Some(k) = find_label(label)
+    {
+        push_unique(k);
+    }
+
+    keys
+}
+
+/// Canonical groups for `ShortcutKeysContentView.kt`.
+pub const SHORTCUT_PASTE_ACTIONS: [ShortcutAction; 4] = [
+    ShortcutAction::PastePlainText,
+    ShortcutAction::PastePrimaryType,
+    ShortcutAction::PasteLocalLast,
+    ShortcutAction::PasteRemoteLast,
+];
+
+pub const SHORTCUT_WINDOW_ACTIONS: [ShortcutAction; 4] = [
+    ShortcutAction::ShowMain,
+    ShortcutAction::ShowSearch,
+    ShortcutAction::ShowPastePanel,
+    ShortcutAction::HideWindow,
+];
+
+pub const SHORTCUT_QUICK_ACTIONS: [ShortcutAction; 2] = [
+    ShortcutAction::TogglePasteboardMonitoring,
+    ShortcutAction::ToggleEncrypt,
+];
+
+/// Crisp, integer-scaled RGBA8 QR code bitmap matching Kotlin `DesktopQRCodeImage.kt`
+/// (pure white background, 4-module quiet zone, zero antialiasing).
+#[derive(Debug, Clone)]
+pub struct QrCodeRgba {
+    pub width: i32,
+    pub height: i32,
+    pub module_count: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Encodes `payload` into a pixel-aligned RGBA8 QR bitmap of `pixel_size × pixel_size`.
+pub fn render_qr_code_rgba(payload: &str, pixel_size: i32, quiet_zone: i32) -> Option<QrCodeRgba> {
+    if payload.is_empty() || pixel_size <= 0 || quiet_zone < 0 {
+        return None;
+    }
+    let qr = QrCode::encode_text(payload, QrCodeEcc::Low).ok()?;
+    let modules = qr.size();
+    if modules <= 0 {
+        return None;
+    }
+
+    let total_modules = modules + quiet_zone * 2;
+    let scale = (pixel_size / total_modules).max(1);
+    let draw_size = modules * scale;
+    let pad = (pixel_size - draw_size) / 2;
+
+    let size_usize = usize::try_from(pixel_size).ok()?;
+    let byte_len = size_usize.checked_mul(size_usize)?.checked_mul(4)?;
+    let mut rgba = vec![0xFFu8; byte_len];
+
+    for my in 0..modules {
+        for mx in 0..modules {
+            if !qr.get_module(mx, my) {
+                continue;
+            }
+            let x0 = (pad + mx * scale).max(0);
+            let y0 = (pad + my * scale).max(0);
+            let x1 = (pad + (mx + 1) * scale).min(pixel_size);
+            let y1 = (pad + (my + 1) * scale).min(pixel_size);
+            for py in y0..y1 {
+                let row = (py as usize) * size_usize * 4;
+                for px in x0..x1 {
+                    let off = row + (px as usize) * 4;
+                    rgba[off] = 0x00;
+                    rgba[off + 1] = 0x00;
+                    rgba[off + 2] = 0x00;
+                    rgba[off + 3] = 0xFF;
+                }
+            }
+        }
+    }
+
+    Some(QrCodeRgba {
+        width: pixel_size,
+        height: pixel_size,
+        module_count: modules,
+        rgba,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crosspaste_ui_core::current_platform_key_catalog;
+
+    use super::*;
+
+    #[test]
+    fn main_window_metrics_clamp_height_while_keeping_600_width() {
+        assert_eq!(MainWindowMetrics::clamped_logical_size(1080), (600, 700));
+        assert_eq!(MainWindowMetrics::clamped_logical_size(700), (600, 668));
+        assert_eq!(MainWindowMetrics::clamped_logical_size(500), (600, 468));
+        assert_eq!(MainWindowMetrics::clamped_logical_size(210), (600, 200));
+        assert_eq!(MainWindowMetrics::clamped_logical_size(150), (600, 700));
+        assert_eq!(
+            MainWindowMetrics::SIDEBAR_WIDTH
+                + MainWindowMetrics::DIVIDER_WIDTH
+                + MainWindowMetrics::CONTENT_WIDTH,
+            600
+        );
+    }
+
+    #[test]
+    fn router_preserves_sidebar_root_for_subpages_and_notification_center() {
+        let mut router = MainWindowRouter::new(MainWindowRoute::Devices);
+        assert!(!router.can_navigate_back());
+        assert_eq!(router.highlighted_sidebar_root(), MainWindowRoute::Devices);
+
+        assert!(router.navigate(MainWindowRoute::DeviceDetail, Some("dev-1".into())));
+        assert!(router.can_navigate_back());
+        assert_eq!(router.highlighted_sidebar_root(), MainWindowRoute::Devices);
+
+        assert!(router.navigate(MainWindowRoute::NotificationCenter, None));
+        assert_eq!(router.highlighted_sidebar_root(), MainWindowRoute::Devices);
+
+        assert!(router.navigate_back());
+        assert_eq!(router.current_route(), MainWindowRoute::DeviceDetail);
+
+        assert!(router.navigate_and_clear_stack(MainWindowRoute::Settings, None));
+        assert!(!router.can_navigate_back());
+        assert!(router.navigate(MainWindowRoute::SourceControl, None));
+        assert_eq!(router.highlighted_sidebar_root(), MainWindowRoute::Settings);
+
+        assert!(router.navigate_and_clear_stack(MainWindowRoute::Extension, None));
+        assert!(router.navigate(MainWindowRoute::Plugins, None));
+        assert_eq!(
+            router.highlighted_sidebar_root(),
+            MainWindowRoute::Extension
+        );
+    }
+
+    #[test]
+    fn locale_aware_crosspaste_urls_match_kotlin() {
+        assert_eq!(
+            CrossPasteWebUrl::tutorial_url("zh"),
+            "https://crosspaste.com/tutorial/pasteboard"
+        );
+        assert_eq!(
+            CrossPasteWebUrl::faq_url("ja"),
+            "https://crosspaste.com/ja/FAQ"
+        );
+        assert_eq!(
+            CrossPasteWebUrl::download_url("es"),
+            "https://crosspaste.com/es/download"
+        );
+        assert_eq!(
+            CrossPasteWebUrl::web_url("en", ""),
+            "https://crosspaste.com/en/"
+        );
+        assert_eq!(
+            CrossPasteWebUrl::web_url("fr", "FAQ"),
+            "https://crosspaste.com/en/FAQ"
+        );
+    }
+
+    #[test]
+    fn changelog_inline_parser_handles_bold_and_links() {
+        let segs =
+            parse_changelog_inline("Added **MCP server** (see https://crosspaste.com/en/FAQ).");
+        assert_eq!(
+            segs,
+            vec![
+                ChangelogInlineSegment::Text("Added ".into()),
+                ChangelogInlineSegment::Bold("MCP server".into()),
+                ChangelogInlineSegment::Text(" (see ".into()),
+                ChangelogInlineSegment::Link {
+                    url: "https://crosspaste.com/en/FAQ".into(),
+                    display: "https://crosspaste.com/en/FAQ".into(),
+                },
+                ChangelogInlineSegment::Text(").".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_and_proxy_validators_match_kotlin_bounds() {
+        assert_eq!(McpExtensionConfig::resolve_port(0), 13130);
+        assert_eq!(McpExtensionConfig::resolve_port(14000), 14000);
+        assert_eq!(McpExtensionConfig::parse_valid_port("1023"), None);
+        assert_eq!(McpExtensionConfig::parse_valid_port("13130"), Some(13130));
+        assert_eq!(
+            McpExtensionConfig::claude_command(13130),
+            "claude mcp add --transport http crosspaste http://127.0.0.1:13130/mcp"
+        );
+
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy(" 127.0.0.1 ", " 7890 "),
+            Some(("127.0.0.1".into(), "7890".into()))
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("http://127.0.0.1", "7890"),
+            None
+        );
+        assert_eq!(
+            ProxySettingsHelper::validate_manual_proxy("127.0.0.1", "99999"),
+            None
+        );
+    }
+
+    #[test]
+    fn share_platforms_match_kotlin_eight_entries() {
+        assert_eq!(SharePlatform::ALL.len(), 8);
+        let url = SharePlatform::X
+            .build_url(
+                "Try CrossPaste",
+                "Hello world",
+                "https://crosspaste.com/en/download",
+            )
+            .unwrap();
+        assert!(url.starts_with("https://x.com/intent/post?text=Hello%20world"));
+        assert!(SharePlatform::Clipboard.build_url("t", "x", "u").is_none());
+    }
+
+    #[test]
+    fn shortcut_combination_validation_rules() {
+        let catalog = current_platform_key_catalog();
+        let ctrl = catalog.iter().find(|k| k.label == "Ctrl").cloned().unwrap();
+        let v = catalog.iter().find(|k| k.label == "V").cloned().unwrap();
+        let f5 = catalog.iter().find(|k| k.label == "F5").cloned().unwrap();
+
+        assert!(is_valid_shortcut_combination(&[]));
+        assert!(!is_valid_shortcut_combination(std::slice::from_ref(&ctrl)));
+        assert!(!is_valid_shortcut_combination(std::slice::from_ref(&v)));
+        assert!(is_valid_shortcut_combination(&[ctrl, v]));
+        assert!(is_valid_shortcut_combination(&[f5]));
+    }
+
+    #[test]
+    fn qr_code_renderer_produces_crisp_rgba_buffer() {
+        let qr =
+            render_qr_code_rgba("crosspaste-test-payload-123456", 240, 4).expect("valid QR render");
+        assert_eq!(qr.width, 240);
+        assert_eq!(qr.height, 240);
+        assert_eq!(qr.rgba.len(), 240 * 240 * 4);
+        // Top-left quiet zone pixel is white.
+        assert_eq!(&qr.rgba[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        // Must contain dark modules.
+        assert!(qr.rgba.as_chunks::<4>().0.contains(&[0, 0, 0, 0xFF]));
+    }
+}

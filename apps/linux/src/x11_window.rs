@@ -81,6 +81,50 @@ pub fn dock_x11_window(title: &str, pid: u32, bounds: WindowBounds) -> bool {
     true
 }
 
+/// Toggles EWMH `_NET_WM_STATE_ABOVE` (always-on-top) on the X11 window matching `title` and `pid`.
+///
+/// Returns `true` when the request was sent to the window manager; returns `false` cleanly on
+/// Wayland or when no matching X11 window is mapped yet.
+pub fn set_x11_always_on_top(title: &str, pid: u32, always_on_top: bool) -> bool {
+    let Ok((conn, screen_num)) = RustConnection::connect(None) else {
+        return false;
+    };
+    let Some(screen) = conn.setup().roots.get(screen_num) else {
+        return false;
+    };
+    let root = screen.root;
+
+    let net_wm_pid = intern_atom(&conn, b"_NET_WM_PID");
+    let net_wm_name = intern_atom(&conn, b"_NET_WM_NAME");
+    let utf8_string = intern_atom(&conn, b"UTF8_STRING");
+    let Some(net_wm_state) = intern_atom(&conn, b"_NET_WM_STATE") else {
+        return false;
+    };
+    let Some(net_wm_state_above) = intern_atom(&conn, b"_NET_WM_STATE_ABOVE") else {
+        return false;
+    };
+
+    let Some(win) = find_window_by_pid_and_title(
+        &conn,
+        root,
+        pid,
+        title,
+        net_wm_pid,
+        net_wm_name,
+        utf8_string,
+    ) else {
+        return false;
+    };
+
+    // EWMH _NET_WM_STATE action: 0 = _NET_WM_STATE_REMOVE, 1 = _NET_WM_STATE_ADD
+    let action: u32 = if always_on_top { 1 } else { 0 };
+    let msg = ClientMessageEvent::new(32, win, net_wm_state, [action, net_wm_state_above, 0, 1, 0]);
+    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+    let _ = conn.send_event(false, root, mask, msg);
+    let _ = conn.flush();
+    true
+}
+
 fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<u32> {
     conn.intern_atom(false, name)
         .ok()?

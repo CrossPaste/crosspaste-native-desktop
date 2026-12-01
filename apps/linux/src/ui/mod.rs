@@ -7,6 +7,7 @@
 
 pub mod card_strip;
 pub mod icons;
+pub mod main_window;
 pub mod media_cache;
 pub mod paste_card;
 pub mod theme_css;
@@ -27,8 +28,11 @@ use crosspaste_ui_core::{
     PasteCardViewModel, PasteEditOutcome, PasteKind, PasteTagViewModel, PasteWriteMode,
     RichTextDocument, RichTextStyle, SettingsListener, SettingsSnapshot,
     SettingsSubscriptionHandle, SyncProgressListener, SyncProgressSnapshot,
-    SyncProgressSubscriptionHandle, SyncStatus, TextArg, ThemeMode, ThemePalette, UiError,
-    UiNotification, resolve_theme_palette, translate_for_locale,
+    SyncProgressSubscriptionHandle, TextArg, ThemeMode, ThemePalette,
+    UPDATE_METADATA_PROPERTIES_URL, UPDATE_VERSION_API_URL, UiError, UiNotification,
+    UpdateCheckEvaluation, evaluate_release_metadata, normalize_proxy_type,
+    parse_desktop_version_json, parse_metadata_properties, resolve_theme_palette,
+    translate_for_locale,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -44,6 +48,7 @@ use crate::history_store::{
 use crate::launch::LaunchOptions;
 use crate::layout_metrics::{MonitorGeometry, SearchWindowMetrics, select_active_monitor};
 use crate::lifecycle::{AppLifecycleController, HostLifecycleState};
+use crate::main_window_model::{CrossPasteWebUrl, MainWindowRoute, MainWindowTrigger};
 use crate::paste_action::{PasteActionController, PasteDispatchResult};
 use crate::search_keys::{
     FocusZone, KeyPhase, LogicalKey, SearchKeyState, SearchKeyStroke, SearchWindowKeyAction,
@@ -51,6 +56,7 @@ use crate::search_keys::{
 };
 use crate::session::{DisplayServer, SessionCapabilities};
 use crate::ui::card_strip::{CardStripCallbacks, HorizontalCardStrip};
+use crate::ui::main_window::{MainWindowCallbacks, MainWindowController};
 use crate::ui::media_cache::{MediaCache, MediaRequest, MediaResult, MediaWorker};
 use crate::ui::paste_card::{
     CardCallbacks, CardRenderContext, build_paste_card, sanitize_for_gtk_label,
@@ -90,6 +96,7 @@ enum UiEvent {
     SimpleError(String),
     OpenExternal(String),
     Tray(tray::TrayAction),
+    UpdateCheckFinished(Result<Option<UpdateCheckEvaluation>, String>),
 }
 
 struct EventBridge {
@@ -291,6 +298,10 @@ struct ShellController {
     window_visible: Rc<Cell<bool>>,
     shown_limited_capture_toast: Cell<bool>,
     start_minimized: bool,
+    main_window: RefCell<Option<Rc<MainWindowController>>>,
+    height_preview_override: Cell<Option<u32>>,
+    first_launch_completed: Cell<bool>,
+    last_settings: RefCell<Option<SettingsSnapshot>>,
 }
 
 impl ShellController {
@@ -354,9 +365,12 @@ impl ShellController {
         });
 
         let events_for_tray = events.clone();
-        let tray_handle = tray::spawn_tray(Arc::new(move |action| {
-            events_for_tray.post(UiEvent::Tray(action));
-        }));
+        let tray_handle = tray::spawn_tray(
+            tray::TrayLabels::default(),
+            Arc::new(move |action| {
+                events_for_tray.post(UiEvent::Tray(action));
+            }),
+        );
         if tray_handle.is_some() && hold_guard.borrow().is_none() {
             *hold_guard.borrow_mut() = Some(app.hold());
         }
@@ -496,12 +510,7 @@ impl ShellController {
                 let w = shell_weak.clone();
                 Rc::new(move || {
                     if let Some(shell) = w.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
-                        shell.show_toast(
-                            &shell.translate("settings"),
-                            Some("Settings Main Window arrives in Stage 3."),
-                            NotificationMessageType::Info,
-                            3_000,
-                        );
+                        shell.open_main_window_from_search(MainWindowRoute::Settings);
                     }
                 })
             },
@@ -575,11 +584,71 @@ impl ShellController {
             window_visible: Rc::new(Cell::new(!start_minimized)),
             shown_limited_capture_toast: Cell::new(false),
             start_minimized,
+            main_window: RefCell::new(None),
+            height_preview_override: Cell::new(None),
+            first_launch_completed: Cell::new(false),
+            last_settings: RefCell::new(None),
         });
 
         *shell_weak.borrow_mut() = Some(Rc::downgrade(&controller));
+        controller.init_main_window();
         controller.wire_window_controllers();
         controller
+    }
+
+    fn init_main_window(self: &Rc<Self>) {
+        let shell_quit = Rc::downgrade(self);
+        let shell_hidden = Rc::downgrade(self);
+        let shell_ext = Rc::downgrade(self);
+        let shell_prev = Rc::downgrade(self);
+        let shell_end = Rc::downgrade(self);
+        let shell_upd = Rc::downgrade(self);
+
+        let callbacks = MainWindowCallbacks {
+            on_quit: Rc::new(move || {
+                if let Some(shell) = shell_quit.upgrade() {
+                    shell.quit_application();
+                }
+            }),
+            on_hidden: Rc::new(move || {
+                if let Some(shell) = shell_hidden.upgrade()
+                    && shell.hold_guard.borrow().is_none()
+                    && !shell.window.is_visible()
+                {
+                    shell.quit_application();
+                }
+            }),
+            on_open_external: Rc::new(move |target| {
+                if let Some(shell) = shell_ext.upgrade() {
+                    shell.open_external_target(target);
+                }
+            }),
+            on_preview_search_height: Rc::new(move |height| {
+                if let Some(shell) = shell_prev.upgrade() {
+                    shell.preview_search_window_height(height);
+                }
+            }),
+            on_end_preview_search_height: Rc::new(move || {
+                if let Some(shell) = shell_end.upgrade() {
+                    shell.end_preview_search_window_height();
+                }
+            }),
+            on_check_for_updates: Rc::new(move || {
+                if let Some(shell) = shell_upd.upgrade() {
+                    shell.trigger_check_for_updates();
+                }
+            }),
+        };
+
+        let mw = MainWindowController::new(
+            &self.app,
+            self.capabilities.display_server,
+            self.lifecycle.clone(),
+            self.palette.get(),
+            self.locale_code.borrow().clone(),
+            callbacks,
+        );
+        *self.main_window.borrow_mut() = Some(mw);
     }
 
     fn wire_window_controllers(self: &Rc<Self>) {
@@ -630,14 +699,20 @@ impl ShellController {
             });
         }
 
-        // Window close request: detach live subscriptions, hide if tray/background-held, else quit.
+        // Window close request: detach live subscriptions, hide if tray/background-held or Main Window is open, else quit.
         {
             let shell = self.clone();
             self.window.connect_close_request(move |_| {
                 shell.window_visible.set(false);
                 shell.set_ctrl_held(false);
                 shell.detach_history();
-                if shell.hold_guard.borrow().is_some() {
+                let keep_alive = shell.hold_guard.borrow().is_some()
+                    || shell
+                        .main_window
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|mw| mw.window.is_visible());
+                if keep_alive {
                     shell.window.set_visible(false);
                     glib::Propagation::Stop
                 } else {
@@ -796,11 +871,127 @@ impl ShellController {
         self.top_bar.close_type_menu();
         self.close_detail_dialog();
         self.detach_history();
-        if self.hold_guard.borrow().is_some() {
+        let keep_alive = self.hold_guard.borrow().is_some()
+            || self
+                .main_window
+                .borrow()
+                .as_ref()
+                .is_some_and(|mw| mw.window.is_visible());
+        if keep_alive {
             self.window.set_visible(false);
         } else {
             self.window.close();
         }
+    }
+
+    fn open_main_window_from_search(&self, route: MainWindowRoute) {
+        self.open_main_window(route, MainWindowTrigger::User, None);
+        self.close_or_hide_window();
+    }
+
+    fn open_main_window(
+        &self,
+        route: MainWindowRoute,
+        trigger: MainWindowTrigger,
+        activation_token: Option<String>,
+    ) {
+        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+            mw.show_route(route, trigger, activation_token);
+        }
+    }
+
+    fn build_tray_labels(&self) -> tray::TrayLabels {
+        tray::TrayLabels {
+            open_search_window: self.translate("open_search_window"),
+            devices: self.translate("devices"),
+            settings: self.translate("settings"),
+            extension: self.translate("extension"),
+            shortcut_keys: self.translate("shortcut_keys"),
+            about: self.translate("about"),
+            check_for_updates: self.translate("check_for_updates"),
+            faq: self.translate("faq"),
+            quit: self.translate("quit"),
+        }
+    }
+
+    fn preview_search_window_height(self: &Rc<Self>, height: u32) {
+        self.height_preview_override.set(Some(height));
+        self.metrics.set(SearchWindowMetrics::from_height(height));
+        self.reapply_theme_and_metrics();
+        if !self.window.is_visible() {
+            self.window_visible.set(true);
+            if self.lifecycle.active_host().is_some() && !self.store.borrow().is_attached() {
+                self.attach_history();
+            }
+            self.window.present();
+            self.schedule_x11_bottom_dock();
+        }
+    }
+
+    fn end_preview_search_window_height(self: &Rc<Self>) {
+        if self.height_preview_override.take().is_some() {
+            if let Some(s) = self.last_settings.borrow().as_ref() {
+                self.metrics
+                    .set(SearchWindowMetrics::from_height(s.search_window_height));
+                self.reapply_theme_and_metrics();
+            }
+            self.close_or_hide_window();
+        }
+    }
+
+    fn trigger_check_for_updates(&self) {
+        let current_version = self
+            .last_settings
+            .borrow()
+            .as_ref()
+            .map(|s| s.app_version.clone())
+            .or_else(|| {
+                self.lifecycle
+                    .active_host()
+                    .map(|h| h.app_version().to_owned())
+            })
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
+        let proxy_arg = self.last_settings.borrow().as_ref().and_then(|s| {
+            if s.use_manual_proxy
+                && !s.proxy_host.trim().is_empty()
+                && !s.proxy_port.trim().is_empty()
+            {
+                let scheme = if normalize_proxy_type(&s.proxy_type).eq_ignore_ascii_case("SOCKS") {
+                    "socks5h"
+                } else {
+                    "http"
+                };
+                Some(format!(
+                    "{scheme}://{}:{}",
+                    s.proxy_host.trim(),
+                    s.proxy_port.trim()
+                ))
+            } else {
+                None
+            }
+        });
+
+        self.show_toast(
+            &self.translate("update_checking"),
+            None,
+            NotificationMessageType::Info,
+            2_500,
+        );
+        if let Some(mw) = self.main_window.borrow().as_ref() {
+            mw.show_toast(
+                &self.translate("update_checking"),
+                None,
+                NotificationMessageType::Info,
+                2_500,
+            );
+        }
+
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = check_latest_release(&current_version, proxy_arg.as_deref());
+            events.post(UiEvent::UpdateCheckFinished(result));
+        });
     }
 
     fn quit_application(&self) {
@@ -823,6 +1014,9 @@ impl ShellController {
 
     fn detach_all_subscriptions(&self) {
         self.detach_history();
+        if let Some(mw) = self.main_window.borrow().as_ref() {
+            mw.detach_subscriptions();
+        }
         if let Some(s) = self.settings_sub.borrow_mut().take() {
             s.cancel();
         }
@@ -916,14 +1110,23 @@ impl ShellController {
                 UiEvent::Locale(snapshot) => self.handle_locale_snapshot(snapshot),
                 UiEvent::SyncProgress(snapshot) => self.handle_sync_progress(snapshot),
                 UiEvent::Notification(notif) => {
+                    let dur = notif
+                        .duration_ms
+                        .unwrap_or(DEFAULT_NOTIFICATION_DURATION_MS);
                     self.show_toast(
                         &notif.title,
                         notif.message.as_deref(),
                         notif.message_type,
-                        notif
-                            .duration_ms
-                            .unwrap_or(DEFAULT_NOTIFICATION_DURATION_MS),
+                        dur,
                     );
+                    if let Some(mw) = self.main_window.borrow().as_ref() {
+                        mw.show_toast(
+                            &notif.title,
+                            notif.message.as_deref(),
+                            notif.message_type,
+                            dur,
+                        );
+                    }
                 }
                 UiEvent::TagsLoaded(tags) => {
                     let active = self.store.borrow().tag_filter();
@@ -1003,8 +1206,54 @@ impl ShellController {
                         }
                         self.reopen_window();
                     }
+                    tray::TrayAction::OpenMainRoute {
+                        route,
+                        activation_token,
+                    } => {
+                        self.open_main_window(route, MainWindowTrigger::User, activation_token);
+                    }
+                    tray::TrayAction::CheckForUpdates => {
+                        self.trigger_check_for_updates();
+                    }
+                    tray::TrayAction::OpenFaq => {
+                        let url = CrossPasteWebUrl::faq_url(&self.locale_code.borrow());
+                        self.open_external_target(&url);
+                    }
                     tray::TrayAction::Quit => {
                         self.quit_application();
+                    }
+                },
+                UiEvent::UpdateCheckFinished(result) => match result {
+                    Ok(Some(eval)) => {
+                        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                            if !mw.window.is_visible() {
+                                mw.show_route(
+                                    MainWindowRoute::About,
+                                    MainWindowTrigger::User,
+                                    None,
+                                );
+                            }
+                            mw.show_update_dialog(eval);
+                        }
+                    }
+                    Ok(None) => {
+                        let msg = self.translate("no_new_version_available");
+                        self.show_toast(&msg, None, NotificationMessageType::Info, 3_000);
+                        if let Some(mw) = self.main_window.borrow().as_ref() {
+                            mw.show_toast(&msg, None, NotificationMessageType::Info, 3_000);
+                        }
+                    }
+                    Err(err) => {
+                        let title = self.translate("update_check_failed");
+                        self.show_toast(&title, Some(&err), NotificationMessageType::Error, 4_000);
+                        if let Some(mw) = self.main_window.borrow().as_ref() {
+                            mw.show_toast(
+                                &title,
+                                Some(&err),
+                                NotificationMessageType::Error,
+                                4_000,
+                            );
+                        }
                     }
                 },
             }
@@ -1031,20 +1280,28 @@ impl ShellController {
     fn handle_lifecycle_state(self: &Rc<Self>, state: HostLifecycleState) {
         match state {
             HostLifecycleState::Idle | HostLifecycleState::Starting => {}
-            HostLifecycleState::Running { sync_status, .. } => {
-                match &sync_status {
-                    SyncStatus::Running { port } => {
-                        if let Some(handle) = self.tray_handle.borrow().as_ref() {
-                            handle.update_sync_status(format!("Sync: listening on port {port}"));
-                        }
-                    }
-                    SyncStatus::Unavailable { .. } => {
-                        if let Some(handle) = self.tray_handle.borrow().as_ref() {
-                            handle.update_sync_status("Sync: unavailable".into());
-                        }
+            HostLifecycleState::Running { .. } => {
+                self.attach_host_subscriptions();
+                if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+                    mw.attach_host_subscriptions();
+                }
+                if let Some(handle) = self.tray_handle.borrow().as_ref() {
+                    handle.update_labels(self.build_tray_labels());
+                }
+                // First-launch onboarding: open Main Window once on brand-new installs.
+                let is_first_launch = self
+                    .lifecycle
+                    .active_host()
+                    .is_some_and(|h| h.is_first_launch());
+                if is_first_launch
+                    && !self.first_launch_completed.replace(true)
+                    && let Some(mw) = self.main_window.borrow().as_ref().cloned()
+                {
+                    mw.set_first_launch_completed(true);
+                    if !self.start_minimized {
+                        mw.show_route(MainWindowRoute::Devices, MainWindowTrigger::User, None);
                     }
                 }
-                self.attach_host_subscriptions();
                 if !self.start_minimized || self.window.is_visible() {
                     self.attach_history();
                 }
@@ -1078,21 +1335,25 @@ impl ShellController {
     }
 
     fn handle_settings_snapshot(self: &Rc<Self>, snapshot: SettingsSnapshot) {
+        let effective_height = self
+            .height_preview_override
+            .get()
+            .unwrap_or(snapshot.search_window_height);
         let height_changed =
-            SearchWindowMetrics::from_height(snapshot.search_window_height) != self.metrics.get();
+            SearchWindowMetrics::from_height(effective_height) != self.metrics.get();
         let theme_changed = snapshot.theme_mode != self.theme_mode.get();
 
         self.theme_mode.set(snapshot.theme_mode);
-        self.metrics.set(SearchWindowMetrics::from_height(
-            snapshot.search_window_height,
-        ));
+        self.metrics
+            .set(SearchWindowMetrics::from_height(effective_height));
 
-        let show_tutorial = snapshot.show_tutorial
-            && self
-                .lifecycle
-                .active_host()
-                .is_some_and(|h| h.is_first_launch());
+        let show_tutorial = snapshot.show_tutorial && self.first_launch_completed.get();
         self.top_bar.set_tutorial_visible(show_tutorial);
+
+        *self.last_settings.borrow_mut() = Some(snapshot.clone());
+        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+            mw.on_settings_updated(snapshot);
+        }
 
         if height_changed || theme_changed {
             self.reapply_theme_and_metrics();
@@ -1107,6 +1368,9 @@ impl ShellController {
             .load_from_data(&build_search_window_css(&palette, metrics));
         self.top_bar.update_palette(palette);
         self.card_strip.update_metrics(metrics);
+        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+            mw.on_theme_updated(palette);
+        }
         self.apply_window_size();
         if !self.store.borrow().items().is_empty() {
             self.render_history();
@@ -1114,7 +1378,7 @@ impl ShellController {
     }
 
     fn handle_locale_snapshot(self: &Rc<Self>, snapshot: LocaleSnapshot) {
-        *self.locale_code.borrow_mut() = snapshot.locale;
+        *self.locale_code.borrow_mut() = snapshot.locale.clone();
         let dir = match snapshot.layout_direction {
             LayoutDirection::LeftToRight => gtk4::TextDirection::Ltr,
             LayoutDirection::RightToLeft => gtk4::TextDirection::Rtl,
@@ -1123,6 +1387,12 @@ impl ShellController {
         self.top_bar.refresh_translations();
         self.card_strip.refresh_translations();
         self.refresh_empty_state();
+        if let Some(handle) = self.tray_handle.borrow().as_ref() {
+            handle.update_labels(self.build_tray_labels());
+        }
+        if let Some(mw) = self.main_window.borrow().as_ref().cloned() {
+            mw.on_locale_updated(snapshot.locale);
+        }
         if !self.store.borrow().items().is_empty() {
             self.render_history();
         }
@@ -1535,12 +1805,7 @@ impl ShellController {
             }
             SearchWindowKeyAction::ActivateTag => self.top_bar.activate_highlighted_tag(),
             SearchWindowKeyAction::OpenSettings => {
-                self.show_toast(
-                    &self.translate("settings"),
-                    Some("Settings Main Window arrives in Stage 3."),
-                    NotificationMessageType::Info,
-                    3_000,
-                );
+                self.open_main_window_from_search(MainWindowRoute::Settings);
             }
             SearchWindowKeyAction::FocusSearchInput => {
                 self.set_focus_zone(FocusZone::SearchInput, false);
@@ -2474,6 +2739,38 @@ fn gdk_key_to_logical(key: gdk::Key) -> LogicalKey {
             .map(LogicalKey::Char)
             .unwrap_or(LogicalKey::Other),
     }
+}
+
+fn check_latest_release(
+    current_version: &str,
+    proxy: Option<&str>,
+) -> Result<Option<UpdateCheckEvaluation>, String> {
+    if let Ok(body) = fetch_url_with_curl(UPDATE_METADATA_PROPERTIES_URL, proxy)
+        && let Some(meta) = parse_metadata_properties(&body)
+    {
+        let eval = evaluate_release_metadata(current_version, &meta);
+        return Ok(eval.has_update.then_some(eval));
+    }
+
+    let body = fetch_url_with_curl(UPDATE_VERSION_API_URL, proxy)?;
+    let meta = parse_desktop_version_json(&body)
+        .ok_or_else(|| "Unable to parse release metadata".to_owned())?;
+    let eval = evaluate_release_metadata(current_version, &meta);
+    Ok(eval.has_update.then_some(eval))
+}
+
+fn fetch_url_with_curl(url: &str, proxy: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--max-time", "8"]);
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg(url);
+    let output = cmd.output().map_err(|err| format!("curl failed: {err}"))?;
+    if !output.status.success() {
+        return Err(format!("HTTP check exited with status {}", output.status));
+    }
+    String::from_utf8(output.stdout).map_err(|err| format!("Invalid UTF-8 response: {err}"))
 }
 
 #[cfg(test)]

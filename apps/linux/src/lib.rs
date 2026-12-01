@@ -11,6 +11,7 @@ pub mod launch;
 pub mod layout_metrics;
 pub mod lifecycle;
 pub mod mailbox;
+pub mod main_window_model;
 pub mod paste_action;
 pub mod search_keys;
 pub mod session;
