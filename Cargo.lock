@@ -833,14 +833,17 @@ version = "3.0.0"
 dependencies = [
  "crosspaste-ui-core",
  "encoding_rs",
+ "futures-util",
  "gtk4",
  "image",
  "ksni",
  "libc",
  "qrcodegen",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

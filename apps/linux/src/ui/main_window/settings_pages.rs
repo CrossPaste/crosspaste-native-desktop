@@ -17,8 +17,8 @@ use crate::main_window_model::{
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
 use crate::ui::main_window::widgets::{
-    open_file_chooser, open_folder_chooser, section_header, segmented_control, setting_list_item,
-    setting_section_card, setting_switch_item, show_confirm_dialog, status_pill,
+    open_file_chooser_in_dir, open_folder_chooser, section_header, segmented_control,
+    setting_list_item, setting_section_card, setting_switch_item, show_confirm_dialog, status_pill,
 };
 use crate::ui::paste_card::sanitize_for_gtk_label;
 
@@ -610,12 +610,16 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
         .as_ref()
         .map(|s| s.source_exclusions.clone())
         .unwrap_or_default();
-    let candidates: Vec<String> = ctrl
-        .distinct_sources
-        .borrow()
-        .iter()
-        .filter(|s| !existing.iter().any(|e| e == *s))
-        .cloned()
+    let mut candidate_set = std::collections::BTreeSet::new();
+    for s in ctrl.distinct_sources.borrow().iter() {
+        candidate_set.insert(s.clone());
+    }
+    for s in crate::x11_window::list_running_x11_app_names(std::process::id()) {
+        candidate_set.insert(s);
+    }
+    let candidates: Vec<String> = candidate_set
+        .into_iter()
+        .filter(|s| !existing.iter().any(|e| e == s))
         .collect();
 
     let scroll = gtk4::ScrolledWindow::builder()
@@ -669,21 +673,30 @@ fn show_exclude_app_dialog(ctrl: &Rc<MainWindowController>) {
             let c2 = c.clone();
             let dlg2 = dlg_c.clone();
             let mut next = existing_c.clone();
-            open_file_chooser(
+            open_file_chooser_in_dir(
                 &dlg_c,
                 &c.translate("source_exclusion_add_app"),
                 &c.translate("confirm"),
                 &c.translate("cancel"),
                 Some(("Desktop Entry (*.desktop)", "*.desktop")),
+                Some(std::path::Path::new("/usr/share/applications")),
                 Box::new(move |path| {
-                    if let Some(stem) = std::path::Path::new(&path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if !next.iter().any(|x| x == stem) {
-                            next.push(stem.to_owned());
+                    let path_ref = std::path::Path::new(&path);
+                    let resolved = c2
+                        .lifecycle
+                        .active_host()
+                        .and_then(|host| host.resolve_linux_desktop_source(path_ref))
+                        .or_else(|| {
+                            let file_name = path_ref.file_name()?.to_str()?;
+                            let content = std::fs::read_to_string(path_ref).ok()?;
+                            let name = crosspaste_ui_core::parse_linux_desktop_source_name(
+                                &content, file_name,
+                            );
+                            (!name.trim().is_empty()).then_some(name)
+                        });
+                    if let Some(app_name) = resolved {
+                        if !next.iter().any(|x| x == &app_name) {
+                            next.push(app_name);
                             c2.update_settings_patch(SettingsPatch {
                                 source_exclusions: Some(next),
                                 ..Default::default()

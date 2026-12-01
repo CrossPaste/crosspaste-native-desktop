@@ -798,11 +798,13 @@ pub struct X11HotkeySpec {
     pub watched_release_keycodes: Vec<u8>,
 }
 
-/// Event delivered to the GTK main thread when a global X11 hotkey fires.
+/// Event delivered to the GTK main thread when a global X11 or Wayland portal hotkey fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalHotkeyTrigger {
     pub action: ShortcutAction,
     pub watched_release_keycodes: Vec<u8>,
+    /// Optional Wayland `xdg-activation-v1` token supplied by `GlobalShortcuts.Activated`.
+    pub activation_token: Option<String>,
 }
 
 /// Maps a CrossPaste [`ShortcutKeyViewModel`] modifier to its X11 modifier mask bit.
@@ -1039,6 +1041,7 @@ pub fn match_x11_keypress(
         .map(|s| GlobalHotkeyTrigger {
             action: s.action,
             watched_release_keycodes: s.watched_release_keycodes.clone(),
+            activation_token: None,
         })
 }
 

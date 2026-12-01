@@ -7,3 +7,4 @@
 /.dev-data/
 __pycache__/
 *.pyc
+/apps/linux/dist/

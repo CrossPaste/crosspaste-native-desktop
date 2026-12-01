@@ -5,7 +5,7 @@
 //! extraction reads the largest ARGB32 frame from the active window when an X11 window ID is
 //! available.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, Window};
 use x11rb::rust_connection::RustConnection;
@@ -92,6 +92,23 @@ pub fn read_desktop_icon_png(app_id: &str) -> Option<Vec<u8>> {
     let dirs = data_dirs(|key| std::env::var(key).ok());
     let path = find_icon_png(app_id, &dirs)?;
     std::fs::read(path).ok()
+}
+
+/// Reads the PNG icon bytes referenced by a specific `.desktop` file's `Icon=` entry
+/// across `data_dirs` (matching Kotlin `LinuxDesktopAppIcon.saveAppIconFromDesktopFile`).
+pub fn read_desktop_file_icon_png(desktop_file: &Path, data_dirs: &[PathBuf]) -> Option<Vec<u8>> {
+    let content = std::fs::read_to_string(desktop_file).ok()?;
+    let icon_name = desktop_entry::parse_icon_name(&content)?;
+    let path = find_icon_png_by_name(&icon_name, data_dirs)?;
+    std::fs::read(path).ok()
+}
+
+/// Reads the PNG icon bytes referenced by `desktop_file` using the process's XDG data directories.
+/// Callers persist the returned bytes through `SourceIcon::store` so managed-directory, size, and
+/// atomic-publish invariants stay enforced.
+pub fn read_desktop_file_icon_png_default(desktop_file: &Path) -> Option<Vec<u8>> {
+    let dirs = data_dirs(|key| std::env::var(key).ok());
+    read_desktop_file_icon_png(desktop_file, &dirs)
 }
 
 /// Reads `_NET_WM_ICON` from an X11 window and encodes the largest valid frame as PNG bytes.
@@ -236,5 +253,25 @@ mod tests {
     fn ignores_truncated_net_wm_icon_frame() {
         let words = vec![2, 2, 1, 2]; // claims 4 pixels, only 2 present
         assert!(select_largest_wm_icon_frame(&words).is_none());
+    }
+
+    #[test]
+    fn reads_icon_png_directly_from_desktop_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = dir.path().join("share");
+        let desktop = dir.path().join("custom.desktop");
+        std::fs::write(
+            &desktop,
+            "[Desktop Entry]\nName=Custom\nStartupWMClass=CustomApp\nIcon=custom-app\n",
+        )
+        .unwrap();
+        let icon = share.join("icons/hicolor/128x128/apps/custom-app.png");
+        std::fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        std::fs::write(&icon, b"png-bytes").unwrap();
+
+        assert_eq!(
+            read_desktop_file_icon_png(&desktop, &[share]),
+            Some(b"png-bytes".to_vec())
+        );
     }
 }

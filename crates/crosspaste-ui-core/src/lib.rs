@@ -58,7 +58,7 @@ pub use guide::{
     CROSSPASTE_GUIDE, DESKTOP_GUIDE_KEY_PREFIX, DesktopGuidePasteDataService, GUIDE_GITHUB_URL,
 };
 pub use history::{HistoryListener, SubscriptionHandle};
-pub use host::AppHost;
+pub use host::{AppHost, parse_linux_desktop_source_name};
 pub use i18n::{
     DEFAULT_LOCALE, I18nCatalog, LayoutDirection, LocaleInfo, LocaleListener, LocaleSnapshot,
     LocaleSubscriptionHandle, LocalizationService, TextArg, resolve_supported_locale,

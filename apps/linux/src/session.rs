@@ -84,7 +84,7 @@ impl ShortcutSupport {
         match self {
             Self::X11GlobalGrab => "X11 global key grabs (active for all configured shortcuts)",
             Self::PortalGlobalShortcutsCandidate => {
-                "Manual / WM shortcut on Wayland (xdg-desktop-portal GlobalShortcuts pending)"
+                "xdg-desktop-portal GlobalShortcuts on supporting Wayland compositors (manual / WM shortcut fallback otherwise)"
             }
             Self::LauncherOrManualOnly => "App launcher or desktop-environment shortcut required",
         }
@@ -252,7 +252,7 @@ impl SessionCapabilities {
 
         let paste_back = match display_server {
             DisplayServer::Wayland => PasteBackSupport::CopyAndManualPaste {
-                reason: "XWayland auto-paste when an X11 window holds focus; manual Ctrl+V required for native Wayland apps",
+                reason: "Automatic paste via xdg-desktop-portal RemoteDesktop (native Wayland) or XTEST (XWayland), with manual Ctrl+V fallback",
             },
             DisplayServer::X11 => PasteBackSupport::X11FocusRestoreAndXTest,
             DisplayServer::Unknown => PasteBackSupport::CopyAndManualPaste {

@@ -379,6 +379,29 @@ pub fn open_file_chooser(
     pattern: Option<(&str, &str)>,
     on_selected: Box<dyn FnOnce(String)>,
 ) {
+    open_file_chooser_in_dir(
+        parent,
+        title,
+        confirm_label,
+        cancel_label,
+        pattern,
+        None,
+        on_selected,
+    );
+}
+
+/// Opens a GTK 4.8-compatible native file chooser dialog with optional extension filter and
+/// initial directory (e.g. `/usr/share/applications` for `.desktop` app pickers).
+#[allow(deprecated)]
+pub fn open_file_chooser_in_dir(
+    parent: &gtk4::Window,
+    title: &str,
+    confirm_label: &str,
+    cancel_label: &str,
+    pattern: Option<(&str, &str)>,
+    initial_dir: Option<&std::path::Path>,
+    on_selected: Box<dyn FnOnce(String)>,
+) {
     let chooser = gtk4::FileChooserNative::new(
         Some(title),
         Some(parent),
@@ -386,6 +409,11 @@ pub fn open_file_chooser(
         Some(confirm_label),
         Some(cancel_label),
     );
+    if let Some(dir) = initial_dir
+        && dir.is_dir()
+    {
+        let _ = chooser.set_current_folder(Some(&gtk4::gio::File::for_path(dir)));
+    }
     if let Some((filter_name, glob)) = pattern {
         let filter = gtk4::FileFilter::new();
         filter.set_name(Some(filter_name));
