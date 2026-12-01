@@ -267,6 +267,9 @@
         <!-- Storage Cleanup & Migration Modal Overlay (scrim + centered 360 epx modal card) -->
         <Grid x:Name="StorageModalOverlayHost" />
 
+        <!-- Windows Network / Firewall Discovery Warning Modal Overlay (`NetworkWarningDialogHost`) -->
+        <Grid x:Name="NetworkWarningModalOverlayHost" />
+
         <!-- Update Available & Notification Center Clear Confirmation Modal Overlay -->
         <Grid x:Name="UpdateModalOverlayHost" />
 

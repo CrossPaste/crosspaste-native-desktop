@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
+    private readonly NetworkProfileStore _networkProfileStore;
     private readonly ShortcutsStore _shortcutsStore;
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
@@ -126,6 +127,7 @@ public sealed partial class MainWindow : Window
         _localeStore = new LocaleStore(_dispatcher);
         _settingsStore = new SettingsStore(_dispatcher);
         _devicesStore = new DevicesStore(_dispatcher);
+        _networkProfileStore = new NetworkProfileStore(_dispatcher);
         _shortcutsStore = new ShortcutsStore(_dispatcher);
         _storageStore = new StorageStore(_dispatcher);
         _notificationStore = new NotificationStore(_dispatcher)
@@ -476,6 +478,7 @@ public sealed partial class MainWindow : Window
         _hotKeyManager.Dispose();
         _shortcutsStore.Dispose();
         _storageStore.Dispose();
+        _networkProfileStore.Dispose();
         _devicesStore.Dispose();
         _notificationStore.Dispose();
         _pluginsStore.Dispose();
@@ -1005,6 +1008,7 @@ public sealed partial class MainWindow : Window
             _settingsStore.Attach(host);
             _settingsStore.SeedChangelogVersionIfNeeded();
             _devicesStore.Attach(host);
+            _networkProfileStore.Attach(host);
             _shortcutsStore.Attach(host);
             _notificationStore.Attach(host);
             _storageStore.Attach(host);
@@ -1054,6 +1058,7 @@ public sealed partial class MainWindow : Window
         _notificationStore.Detach();
         _storageStore.Detach();
         _pluginsStore.Detach();
+        _networkProfileStore.Detach();
         _devicesStore.Detach();
         _shortcutsStore.Detach();
         _settingsStore.Detach();
@@ -3706,6 +3711,7 @@ public sealed partial class MainWindow : Window
             localeStore: _localeStore,
             settingsStore: _settingsStore,
             devicesStore: _devicesStore,
+            networkProfileStore: _networkProfileStore,
             shortcutsStore: _shortcutsStore,
             storageStore: _storageStore,
             notificationStore: _notificationStore,

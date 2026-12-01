@@ -146,6 +146,19 @@ public static class ThemePaletteHelper
 
         var neutralPair = new IconColorPair(BgColor: ui.TopBackground, Color: scheme.Primary);
         var semantic = new SemanticColorGroup(scheme.Primary, scheme.OnPrimary, scheme.PrimaryContainer, scheme.OnPrimaryContainer, scheme.Surface);
+        var warning = isDark
+            ? new SemanticColorGroup(
+                Color: 0xFFFB_BF24u,
+                OnColor: 0xFF78_350Fu,
+                Container: 0xFF78_350Fu,
+                OnContainer: 0xFFFE_F3C7u,
+                Surface: 0xFF45_1A03u)
+            : new SemanticColorGroup(
+                Color: 0xFFD9_7706u,
+                OnColor: 0xFFFF_FFFFu,
+                Container: 0xFFFE_F3C7u,
+                OnContainer: 0xFF78_350Fu,
+                Surface: 0xFFFF_FBEBu);
 
         return new ThemePalette(
             IsDark: isDark,
@@ -154,7 +167,7 @@ public static class ThemePaletteHelper
             Success: semantic,
             Info: semantic,
             Neutral: semantic,
-            Warning: semantic,
+            Warning: warning,
             IconColors: new IconColorSet(
                 neutralPair, neutralPair, neutralPair, neutralPair, neutralPair,
                 neutralPair, neutralPair, neutralPair, neutralPair, neutralPair),

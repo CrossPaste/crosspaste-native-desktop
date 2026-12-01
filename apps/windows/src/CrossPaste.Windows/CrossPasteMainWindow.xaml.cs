@@ -30,6 +30,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly LocaleStore _localeStore;
     private readonly SettingsStore _settingsStore;
     private readonly DevicesStore _devicesStore;
+    private readonly NetworkProfileStore _networkProfileStore;
     private readonly ShortcutsStore _shortcutsStore;
     private readonly StorageStore _storageStore;
     private readonly NotificationStore _notificationStore;
@@ -49,6 +50,7 @@ public sealed partial class CrossPasteMainWindow : Window
     private readonly DevicesModalOverlay _devicesModalOverlay;
     private readonly ShortcutsModalOverlay _shortcutsModalOverlay;
     private readonly StorageModalOverlay _storageModalOverlay;
+    private readonly NetworkWarningModalOverlay _networkWarningModalOverlay;
     private readonly UpdateAndNotificationModalOverlay _updateAndNotificationModalOverlay;
     private readonly PluginsModalOverlay _pluginsModalOverlay;
     private readonly TokenPopupOverlay _tokenPopupOverlay;
@@ -85,6 +87,7 @@ public sealed partial class CrossPasteMainWindow : Window
         LocaleStore localeStore,
         SettingsStore settingsStore,
         DevicesStore devicesStore,
+        NetworkProfileStore networkProfileStore,
         ShortcutsStore shortcutsStore,
         StorageStore storageStore,
         NotificationStore notificationStore,
@@ -102,6 +105,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _localeStore = localeStore;
         _settingsStore = settingsStore;
         _devicesStore = devicesStore;
+        _networkProfileStore = networkProfileStore;
         _shortcutsStore = shortcutsStore;
         _storageStore = storageStore;
         _notificationStore = notificationStore;
@@ -122,7 +126,12 @@ public sealed partial class CrossPasteMainWindow : Window
         _palette = ResolveCurrentPalette();
 
         var initialFontUri = _settingsStore.Snapshot.Font;
-        _devicesModalOverlay = new DevicesModalOverlay(_localeStore, _devicesStore, _palette, initialFontUri);
+        _devicesModalOverlay = new DevicesModalOverlay(
+            _localeStore,
+            _devicesStore,
+            _networkProfileStore,
+            _palette,
+            initialFontUri);
         _devicesModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         DevicesModalOverlayHost.Children.Add(_devicesModalOverlay);
 
@@ -144,6 +153,14 @@ public sealed partial class CrossPasteMainWindow : Window
             initialFontUri);
         _storageModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
         StorageModalOverlayHost.Children.Add(_storageModalOverlay);
+
+        _networkWarningModalOverlay = new NetworkWarningModalOverlay(
+            _localeStore,
+            _networkProfileStore,
+            _palette,
+            initialFontUri);
+        _networkWarningModalOverlay.ModalOpenChanged += OnAnyModalOpenChanged;
+        NetworkWarningModalOverlayHost.Children.Add(_networkWarningModalOverlay);
 
         _updateAndNotificationModalOverlay = new UpdateAndNotificationModalOverlay(
             _localeStore,
@@ -176,6 +193,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _settingsStore.ErrorChanged += OnSettingsErrorChanged;
         _devicesStore.DevicesChanged += OnDevicesChanged;
         _devicesStore.ActiveDialogChanged += OnActiveDialogChanged;
+        _networkProfileStore.StateChanged += OnNetworkProfileStateChanged;
         _shortcutsStore.ShortcutsChanged += OnShortcutsChanged;
         _shortcutsStore.RegistrationStateChanged += OnShortcutsRegistrationStateChanged;
         _shortcutsStore.ActiveEditingActionChanged += OnShortcutEditingActionChanged;
@@ -205,6 +223,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.IsModalOpen
         || _shortcutsModalOverlay.IsModalOpen
         || _storageModalOverlay.IsModalOpen
+        || _networkWarningModalOverlay.IsModalOpen
         || _updateAndNotificationModalOverlay.IsModalOpen
         || _pluginsModalOverlay.IsModalOpen;
     public MainWindowRoute CurrentRoute => _router.CurrentRoute;
@@ -250,10 +269,12 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.Refresh();
         _shortcutsModalOverlay.Refresh();
         _storageModalOverlay.Refresh();
+        _networkWarningModalOverlay.Refresh();
         _updateAndNotificationModalOverlay.Refresh();
         _pluginsModalOverlay.Refresh();
         _tokenPopupOverlay.Refresh();
         SyncPairingLifecycle();
+        SyncAttentionState();
 
         if (!routeChanged && _router.CurrentRoute == MainWindowRoute.Devices)
         {
@@ -279,6 +300,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
         SyncPairingLifecycle();
+        SyncAttentionState();
         RunActiveRouteCleanups();
         _onEndSearchWindowHeightPreview();
         Win32Interop.ShowWindow(_hwnd, Win32Interop.SwHide);
@@ -294,16 +316,19 @@ public sealed partial class CrossPasteMainWindow : Window
         _shortcutsStore.EndEditing();
         _pluginsModalOverlay.Dismiss();
         SyncPairingLifecycle();
+        SyncAttentionState();
         RunActiveRouteCleanups();
         _devicesModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _shortcutsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _storageModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
+        _networkWarningModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _updateAndNotificationModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         _pluginsModalOverlay.ModalOpenChanged -= OnAnyModalOpenChanged;
         SplitGrid.GettingFocus -= OnSplitGridGettingFocus;
         _devicesModalOverlay.Detach();
         _shortcutsModalOverlay.Detach();
         _storageModalOverlay.Detach();
+        _networkWarningModalOverlay.Detach();
         _updateAndNotificationModalOverlay.Detach();
         _pluginsModalOverlay.Detach();
         _tokenPopupOverlay.Detach();
@@ -315,6 +340,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _settingsStore.ErrorChanged -= OnSettingsErrorChanged;
         _devicesStore.DevicesChanged -= OnDevicesChanged;
         _devicesStore.ActiveDialogChanged -= OnActiveDialogChanged;
+        _networkProfileStore.StateChanged -= OnNetworkProfileStateChanged;
         _shortcutsStore.ShortcutsChanged -= OnShortcutsChanged;
         _shortcutsStore.RegistrationStateChanged -= OnShortcutsRegistrationStateChanged;
         _shortcutsStore.ActiveEditingActionChanged -= OnShortcutEditingActionChanged;
@@ -372,6 +398,7 @@ public sealed partial class CrossPasteMainWindow : Window
                 {
                     _isMinimized = nextMinimized;
                     SyncPairingLifecycle();
+                    SyncAttentionState();
                 }
             }
         };
@@ -429,6 +456,23 @@ public sealed partial class CrossPasteMainWindow : Window
         var isPairingCode = _router.CurrentRoute == MainWindowRoute.PairingCode;
         _devicesStore.SetLocalPairingAcceptanceActive(_isVisible && _allowLocalPairingAcceptance && isPairingCode);
         _devicesStore.SetPairingQrActive(_isVisible && !_isMinimized && isPairingCode);
+    }
+
+    private void SyncAttentionState()
+    {
+        _networkProfileStore.SetMainWindowVisible(_isVisible && !_isMinimized);
+    }
+
+    private void OnNetworkProfileStateChanged(NetworkProfileSnapshot _)
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+
+        RebuildSidebar();
+        _networkWarningModalOverlay.Refresh();
+        _devicesModalOverlay.RefreshNetworkWarningState();
     }
 
     private void OnRouteChanged()
@@ -546,6 +590,11 @@ public sealed partial class CrossPasteMainWindow : Window
         {
             args.TryCancel();
             _updateAndNotificationModalOverlay.FocusActiveModal();
+        }
+        else if (_networkWarningModalOverlay.IsModalOpen)
+        {
+            args.TryCancel();
+            _networkWarningModalOverlay.FocusActiveModal();
         }
         else if (_storageModalOverlay.IsModalOpen)
         {
@@ -1052,6 +1101,7 @@ public sealed partial class CrossPasteMainWindow : Window
         _devicesModalOverlay.UpdateAppearance(_palette, fontUri);
         _shortcutsModalOverlay.UpdateAppearance(_palette, fontUri);
         _storageModalOverlay.UpdateAppearance(_palette, fontUri);
+        _networkWarningModalOverlay.UpdateAppearance(_palette, fontUri);
         _updateAndNotificationModalOverlay.UpdateAppearance(_palette, fontUri);
         _pluginsModalOverlay.UpdateAppearance(_palette, fontUri);
         _tokenPopupOverlay.UpdateAppearance(_palette, fontUri);
@@ -1105,7 +1155,18 @@ public sealed partial class CrossPasteMainWindow : Window
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Settings, CrossPasteIcon.Settings, compact: false));
         PrimaryNavStack.Children.Add(BuildSidebarRouteRow(MainWindowRoute.Extension, CrossPasteIcon.Extension, compact: false));
 
-        // Bottom secondary group (divider + optional TutorialButton + height 34, icon 16, font 13)
+        // Bottom secondary group (conditional network_warning + divider + optional TutorialButton + height 34, icon 16, font 13)
+        if (_networkProfileStore.IsLikelyBlocking)
+        {
+            SecondaryNavStack.Children.Add(BuildSidebarActionRow(
+                title: _localeStore.T("network_warning"),
+                icon: CrossPasteIcon.Warning,
+                selected: false,
+                compact: false,
+                tintArgb: _palette.Warning.Color,
+                onClick: () => _networkProfileStore.ShowWarning()));
+        }
+
         SecondaryNavStack.Children.Add(new Border
         {
             Height = 1,

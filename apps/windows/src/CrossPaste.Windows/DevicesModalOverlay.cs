@@ -20,6 +20,7 @@ internal sealed partial class DevicesModalOverlay : Grid
 {
     private readonly LocaleStore _localeStore;
     private readonly DevicesStore _devicesStore;
+    private readonly NetworkProfileStore _networkProfileStore;
     private readonly Border _scrim;
     private readonly Grid _cardHost;
 
@@ -30,6 +31,7 @@ internal sealed partial class DevicesModalOverlay : Grid
     private PairingV3DialogController? _activePairingController;
     private DevicesDialog? _renderedActiveDialog;
     private DevicesDialog? _busyAddDeviceDialog;
+    private Border? _addDeviceBlockedBanner;
     private Control? _previouslyFocusedControl;
     private bool _isModalOpen;
     private bool _detached;
@@ -41,11 +43,13 @@ internal sealed partial class DevicesModalOverlay : Grid
     public DevicesModalOverlay(
         LocaleStore localeStore,
         DevicesStore devicesStore,
+        NetworkProfileStore networkProfileStore,
         ThemePalette palette,
         string? fontUri)
     {
         _localeStore = localeStore;
         _devicesStore = devicesStore;
+        _networkProfileStore = networkProfileStore;
         _palette = palette;
         _fontUri = fontUri;
         _appliedLocaleRevision = localeStore.Snapshot.Revision;
@@ -77,6 +81,22 @@ internal sealed partial class DevicesModalOverlay : Grid
 
     public bool IsModalOpen => _isModalOpen;
     public event Action<bool>? ModalOpenChanged;
+
+    /// <summary>
+    /// Live-updates the inline <c>NetworkDiscoveryBlockedNotice</c> banner inside an open
+    /// Add Device dialog without resetting typed IP/port inputs.
+    /// </summary>
+    public void RefreshNetworkWarningState()
+    {
+        if (_detached || _addDeviceBlockedBanner is null)
+        {
+            return;
+        }
+
+        _addDeviceBlockedBanner.Visibility = _networkProfileStore.IsLikelyBlocking
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
 
     public void FocusActiveModal()
     {
@@ -195,6 +215,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         {
             _renderedActiveDialog = null;
             _busyAddDeviceDialog = null;
+            _addDeviceBlockedBanner = null;
             _cardHost.Children.Clear();
             SetModalOpen(false);
             return;
@@ -202,11 +223,13 @@ internal sealed partial class DevicesModalOverlay : Grid
 
         if (ReferenceEquals(_renderedActiveDialog, dialog) && _cardHost.Children.Count > 0)
         {
+            RefreshNetworkWarningState();
             SetModalOpen(true);
             return;
         }
 
         _renderedActiveDialog = dialog;
+        _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _cardHost.Children.Add(BuildDialogCard(dialog));
         SetModalOpen(true);
@@ -224,6 +247,7 @@ internal sealed partial class DevicesModalOverlay : Grid
         TeardownPairingController(cancelActiveSession: true);
         _renderedActiveDialog = null;
         _busyAddDeviceDialog = null;
+        _addDeviceBlockedBanner = null;
         _cardHost.Children.Clear();
         _previouslyFocusedControl = null;
         SetModalOpen(false);
@@ -634,6 +658,9 @@ internal sealed partial class DevicesModalOverlay : Grid
         actions.Children.Add(cancelHandle.Button);
         actions.Children.Add(confirmHandle.Button);
 
+        var blockedNotice = BuildNetworkDiscoveryBlockedNotice(fontFamily);
+        _addDeviceBlockedBanner = blockedNotice;
+
         var fields = new StackPanel { Orientation = Orientation.Vertical, Spacing = 16 };
         fields.Children.Add(ipHandle.Container);
         fields.Children.Add(portHandle.Container);
@@ -648,12 +675,67 @@ internal sealed partial class DevicesModalOverlay : Grid
             Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
         });
+        stack.Children.Add(blockedNotice);
         stack.Children.Add(fields);
         stack.Children.Add(actions);
 
         var card = DialogComponents.CreateModalCard(_palette, stack);
         card.Loaded += (_, _) => _ = ipHandle.Input.Focus(FocusState.Programmatic);
         return card;
+    }
+
+    /// <summary>
+    /// 1:1 port of Kotlin <c>NetworkDiscoveryBlockedNotice</c> (<c>NetworkDiscoveryAdvisor.desktop.kt</c>).
+    /// </summary>
+    private Border BuildNetworkDiscoveryBlockedNotice(FontFamily fontFamily)
+    {
+        var warning = _palette.Warning;
+        var openSettingsButton = new Button
+        {
+            Padding = new Thickness(4, 4, 4, 4),
+            MinWidth = 0,
+            MinHeight = 28,
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Content = new TextBlock
+            {
+                Text = _localeStore.T("open_network_settings"),
+                FontFamily = fontFamily,
+                FontSize = 13,
+                FontWeight = FontWeights.Medium,
+                Foreground = ThemeBrushHelper.BrushFromArgb(warning.Color),
+            },
+        };
+        openSettingsButton.Resources["ButtonBackgroundPointerOver"] = ThemeBrushHelper.BrushFromArgb(warning.Color, 0.08);
+        openSettingsButton.Resources["ButtonBackgroundPressed"] = ThemeBrushHelper.BrushFromArgb(warning.Color, 0.14);
+        openSettingsButton.Click += (_, _) => _networkProfileStore.OpenNetworkSettings();
+
+        var inner = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Spacing = 4,
+        };
+        inner.Children.Add(new TextBlock
+        {
+            Text = _localeStore.T("windows_network_discovery_blocked_warning"),
+            FontFamily = fontFamily,
+            FontSize = 13,
+            LineHeight = 19,
+            Foreground = ThemeBrushHelper.BrushFromArgb(warning.OnContainer),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        inner.Children.Add(openSettingsButton);
+
+        return new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = ThemeBrushHelper.BrushFromArgb(warning.Container),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(12, 8, 12, 8),
+            Visibility = _networkProfileStore.IsLikelyBlocking ? Visibility.Visible : Visibility.Collapsed,
+            Child = inner,
+        };
     }
 
     // =========================================================================

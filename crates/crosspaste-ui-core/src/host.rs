@@ -34,6 +34,10 @@ use crate::network_interfaces::{
     NetworkInterfacesListener, NetworkInterfacesService, NetworkInterfacesSnapshot,
     NetworkInterfacesSubscriptionHandle,
 };
+use crate::network_profile::{
+    NetworkProfileListener, NetworkProfileService, NetworkProfileSnapshot,
+    NetworkProfileSubscriptionHandle,
+};
 use crate::notification_center::{
     NotificationCenterListener, NotificationCenterService, NotificationCenterSnapshot,
     NotificationCenterSubscriptionHandle, handle_universal_clipboard_hint,
@@ -80,6 +84,7 @@ pub struct AppHost {
     notification_center: Arc<NotificationCenterService>,
     settings: Arc<SettingsService>,
     network_interfaces: Mutex<Option<Arc<NetworkInterfacesService>>>,
+    network_profile: Mutex<Option<Arc<NetworkProfileService>>>,
     sync_progress: Mutex<Option<Arc<SyncProgressService>>>,
     shortcuts: Arc<ShortcutsService>,
     devices: Mutex<Option<Arc<DevicesService>>>,
@@ -158,6 +163,12 @@ impl AppHost {
             app.network_interface_service().clone(),
             runtime.clone(),
         ));
+        let network_profile = NetworkProfileService::new(
+            app.config_manager().clone(),
+            notifications.clone(),
+            localization.clone(),
+            runtime.clone(),
+        );
         let sync_progress = Arc::new(SyncProgressService::new(
             app.sync_progress().clone(),
             runtime.clone(),
@@ -179,6 +190,7 @@ impl AppHost {
             app.qr_token_service().clone(),
             localization.clone(),
             notifications.clone(),
+            network_profile.clone(),
             runtime.clone(),
         );
         let plugins = PluginsService::new(
@@ -297,6 +309,7 @@ impl AppHost {
             notification_center,
             settings,
             network_interfaces: Mutex::new(Some(network_interfaces)),
+            network_profile: Mutex::new(Some(network_profile)),
             sync_progress: Mutex::new(Some(sync_progress)),
             shortcuts,
             devices: Mutex::new(Some(devices)),
@@ -483,6 +496,10 @@ impl AppHost {
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
         app.notify_network_change();
+        drop(guard);
+        if let Ok(profile) = self.network_profile_service() {
+            profile.notify_network_environment_changed();
+        }
         Ok(())
     }
 
@@ -496,6 +513,57 @@ impl AppHost {
         let host = guard.as_ref().ok_or(UiError::HostStopped)?;
         let app = host.app().ok_or(UiError::HostStopped)?;
         app.notify_system_wake();
+        drop(guard);
+        if let Ok(profile) = self.network_profile_service() {
+            profile.notify_network_environment_changed();
+        }
+        Ok(())
+    }
+
+    // MARK: - Windows Network / Firewall Diagnosis
+
+    /// Returns the latest Windows network/firewall discovery diagnosis snapshot.
+    pub fn current_network_profile(&self) -> Result<NetworkProfileSnapshot, UiError> {
+        Ok(self.network_profile_service()?.current_snapshot())
+    }
+
+    /// Subscribes to live Windows network/firewall discovery diagnosis updates.
+    pub fn subscribe_network_profile(
+        &self,
+        listener: Arc<dyn NetworkProfileListener>,
+    ) -> Result<NetworkProfileSubscriptionHandle, UiError> {
+        Ok(self.network_profile_service()?.subscribe(listener))
+    }
+
+    /// Triggers an asynchronous re-probe of the active Windows network profile and firewall rules.
+    pub fn refresh_network_profile(&self) -> Result<(), UiError> {
+        self.network_profile_service()?.trigger_refresh();
+        Ok(())
+    }
+
+    /// Updates Main Window visibility (`AttentionSurface.MAIN_WINDOW`) to gate background
+    /// Windows COM network/firewall polling.
+    pub fn set_main_window_visible(&self, visible: bool) -> Result<(), UiError> {
+        self.network_profile_service()?
+            .set_main_window_visible(visible);
+        Ok(())
+    }
+
+    /// Opens the network warning modal dialog when the current diagnosis is blocking.
+    pub fn show_network_warning(&self) -> Result<(), UiError> {
+        self.network_profile_service()?.show_warning();
+        Ok(())
+    }
+
+    /// Hides the network warning modal dialog and persists the dismissed diagnosis fingerprint.
+    pub fn dismiss_network_warning(&self) -> Result<(), UiError> {
+        self.network_profile_service()?.dismiss_warning();
+        Ok(())
+    }
+
+    /// Opens Windows Control Panel Advanced Sharing Settings (Network Discovery toggle).
+    pub fn open_network_settings(&self) -> Result<(), UiError> {
+        self.network_profile_service()?.open_network_settings();
         Ok(())
     }
 
@@ -1946,6 +2014,14 @@ impl AppHost {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        if let Some(network_profile) = self
+            .network_profile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            network_profile.shutdown();
+        }
         if let Some(sync_progress) = self
             .sync_progress
             .lock()
@@ -1981,6 +2057,15 @@ impl AppHost {
 
     fn history_service(&self) -> Result<Arc<HistoryService>, UiError> {
         self.history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or(UiError::HostStopped)
+    }
+
+    fn network_profile_service(&self) -> Result<Arc<NetworkProfileService>, UiError> {
+        self.network_profile
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
@@ -3958,5 +4043,64 @@ mod tests {
             host.current_sync_progress(),
             Err(UiError::HostStopped)
         ));
+    }
+
+    #[test]
+    fn add_device_manually_suppresses_unreachable_toast_when_network_is_blocking() {
+        use crate::network_profile::{NetworkDiagnosis, NetworkProfile};
+        use crate::notifications::{NotificationListener, UiNotification};
+
+        struct CaptureNotifications {
+            items: Mutex<Vec<UiNotification>>,
+        }
+        impl NotificationListener for CaptureNotifications {
+            fn on_notification(&self, notification: UiNotification) {
+                self.items.lock().unwrap().push(notification);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = start_test_host(dir.path(), 0);
+
+        let captured = Arc::new(CaptureNotifications {
+            items: Mutex::new(Vec::new()),
+        });
+        let _notif_sub = host.subscribe_notifications(captured.clone()).unwrap();
+
+        // Reserve an ephemeral localhost port and drop it so connecting immediately refuses.
+        let unused_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        // Non-blocking network: unreachable manual add emits the generic error toast.
+        assert_eq!(
+            host.add_device_manually("127.0.0.1", unused_port).unwrap(),
+            AddDeviceOutcome::Unreachable
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while captured.items.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(captured.items.lock().unwrap().len(), 1);
+        captured.items.lock().unwrap().clear();
+
+        // Blocking network: unreachable manual add suppresses the generic error toast because the
+        // proactive banner inside AddDeviceDialog already explains the cause.
+        host.network_profile_service()
+            .unwrap()
+            .set_diagnosis_for_test(NetworkDiagnosis {
+                profile: NetworkProfile::Public,
+                m_dns_allowed: Some(false),
+            });
+        assert!(host.current_network_profile().unwrap().is_likely_blocking);
+        assert_eq!(
+            host.add_device_manually("127.0.0.1", unused_port).unwrap(),
+            AddDeviceOutcome::Unreachable
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(captured.items.lock().unwrap().is_empty());
+
+        host.shutdown();
     }
 }
