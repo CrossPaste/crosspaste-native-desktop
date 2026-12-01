@@ -1126,7 +1126,7 @@ mod tests {
         let pb = WindowsPasteboard::system();
         let formats = FormatIds::get();
 
-        // 1. ExcludeClipboardContentFromMonitorProcessing
+        // 1. ExcludeClipboardContentFromMonitorProcessing (lock-free)
         let seq = {
             let win = TempMessageWindow::new().unwrap();
             let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
@@ -1138,9 +1138,18 @@ mod tests {
             assert!(set_clipboard_bytes(formats.exclude_from_monitor, &[0u8]));
             i64::from(unsafe { GetClipboardSequenceNumber() })
         };
-        assert!(pb.change(seq - 1).concealed);
+        let excluded_change = pb.change(seq - 1);
+        assert!(excluded_change.concealed);
+        assert!(
+            excluded_change
+                .types
+                .iter()
+                .any(|t| t == "ExcludeClipboardContentFromMonitorProcessing")
+        );
 
-        // 2. CanIncludeInClipboardHistory = DWORD 0 (Bitwarden)
+        // 2. CanIncludeInClipboardHistory = DWORD 0 (Bitwarden): `change()` probes lock-free
+        //    format availability and defers the `OpenClipboard` DWORD read to
+        //    `read_clipboard_dword` so excluded sources never open the clipboard.
         let seq = {
             let win = TempMessageWindow::new().unwrap();
             let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
@@ -1155,7 +1164,18 @@ mod tests {
             ));
             i64::from(unsafe { GetClipboardSequenceNumber() })
         };
-        assert!(pb.change(seq - 1).concealed);
+        let history_zero = pb.change(seq - 1);
+        assert!(!history_zero.concealed);
+        assert!(
+            history_zero
+                .types
+                .iter()
+                .any(|t| t == "CanIncludeInClipboardHistory")
+        );
+        assert_eq!(
+            pb.read_clipboard_dword("CanIncludeInClipboardHistory"),
+            Some(0)
+        );
 
         // 3. CanIncludeInClipboardHistory = DWORD 1 (explicitly allowed)
         let seq = {
@@ -1172,7 +1192,38 @@ mod tests {
             ));
             i64::from(unsafe { GetClipboardSequenceNumber() })
         };
-        assert!(!pb.change(seq - 1).concealed);
+        let history_one = pb.change(seq - 1);
+        assert!(!history_one.concealed);
+        assert!(
+            history_one
+                .types
+                .iter()
+                .any(|t| t == "CanIncludeInClipboardHistory")
+        );
+        assert_eq!(
+            pb.read_clipboard_dword("CanIncludeInClipboardHistory"),
+            Some(1)
+        );
+
+        // 4. RustDesk conflict marker (`dyn.com.rustdesk.owner`, lock-free)
+        let seq = {
+            let win = TempMessageWindow::new().unwrap();
+            let _guard = ClipboardGuard::open(Some(win.hwnd)).unwrap();
+            unsafe { EmptyClipboard() }.unwrap();
+            assert!(set_clipboard_bytes(
+                u32::from(CF_UNICODETEXT.0),
+                &to_utf16le_nul_bytes("remote")
+            ));
+            assert!(set_clipboard_bytes(formats.rustdesk_owner, &[1u8]));
+            i64::from(unsafe { GetClipboardSequenceNumber() })
+        };
+        let rustdesk_change = pb.change(seq - 1);
+        assert!(
+            rustdesk_change
+                .types
+                .iter()
+                .any(|t| t == "dyn.com.rustdesk.owner")
+        );
     }
 
     #[test]
