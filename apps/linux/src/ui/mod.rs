@@ -1980,16 +1980,17 @@ impl ShellController {
                 .unwrap_or_default(),
             _ => RichTextDocument::default(),
         };
+        let buf = text_view.buffer();
         let tag_styles: Rc<HashMap<String, RichTextStyle>> = match session.kind {
-            PasteKind::Html => {
-                Rc::new(populate_rich_text_buffer(&text_view.buffer(), &initial_doc))
-            }
+            PasteKind::Html => Rc::new(populate_rich_text_buffer(&buf, &initial_doc)),
             _ => {
-                text_view.buffer().set_text(&initial_text);
+                buf.begin_irreversible_action();
+                buf.set_text(&initial_text);
+                buf.end_irreversible_action();
                 Rc::new(HashMap::new())
             }
         };
-        text_view.buffer().set_modified(false);
+        buf.set_modified(false);
 
         let scrolled = gtk4::ScrolledWindow::builder()
             .hexpand(true)
@@ -2309,6 +2310,7 @@ fn populate_rich_text_buffer(
     buf: &gtk4::TextBuffer,
     doc: &RichTextDocument,
 ) -> HashMap<String, RichTextStyle> {
+    buf.begin_irreversible_action();
     buf.set_text("");
     let tag_table = buf.tag_table();
     let mut style_to_name: HashMap<RichTextStyle, String> = HashMap::new();
@@ -2364,6 +2366,7 @@ fn populate_rich_text_buffer(
         }
     }
 
+    buf.end_irreversible_action();
     name_to_style
 }
 
