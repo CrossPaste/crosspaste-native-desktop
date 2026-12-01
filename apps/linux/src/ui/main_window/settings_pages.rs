@@ -12,6 +12,7 @@ use gtk4::prelude::*;
 use crate::icons::CrossPasteIcon;
 use crate::main_window_model::{
     MainWindowRoute, compute_discovery_toggle, compute_network_interface_toggle,
+    resolve_font_family_name,
 };
 use crate::ui::icons::icon_image;
 use crate::ui::main_window::MainWindowController;
@@ -198,7 +199,7 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
     let font_entry = gtk4::Entry::new();
     font_entry.set_width_chars(14);
     font_entry.set_placeholder_text(Some(&ctrl.translate("system")));
-    font_entry.set_text(&settings.font);
+    font_entry.set_text(&resolve_font_family_name(&settings.font).unwrap_or_default());
     {
         let c = ctrl.clone();
         font_entry.connect_activate(move |e| {
@@ -259,22 +260,6 @@ pub fn build_appearance_settings_page(ctrl: &Rc<MainWindowController>) -> gtk4::
             v_lbl.set_text(&h.to_string());
             c.preview_search_height(h);
         });
-    }
-    {
-        let c_press = ctrl.clone();
-        let c_rel = ctrl.clone();
-        let sc_ref = scale.clone();
-        let gesture = gtk4::GestureClick::new();
-        gesture.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        gesture.connect_pressed(move |_, _, _, _| {
-            c_press.height_slider_dragging.set(true);
-        });
-        gesture.connect_released(move |_, _, _, _| {
-            c_rel.height_slider_dragging.set(false);
-            let h = sc_ref.value().round() as u32;
-            c_rel.commit_search_height(h);
-        });
-        scale.add_controller(gesture);
     }
 
     slider_row.append(&scale);

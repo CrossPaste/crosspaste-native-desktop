@@ -811,11 +811,15 @@ pub fn should_wake_on_pairing_code_seq(prev: Option<u64>, next: u64) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainWindowDropAction {
     ImportSingle(PathBuf),
+    RejectImport,
     SyncFiles(Vec<PathBuf>),
 }
 
-/// Classifies dropped file paths: only a single `.data` archive (or a single file dropped directly
-/// onto the Import page) enters the import flow; multi-file drops and normal files sync all paths.
+/// Classifies dropped file paths:
+/// - On the Import page, only a single `.data` archive is accepted; multi-file or non-`.data`
+///   drops are rejected rather than synced to clipboard history.
+/// - On other pages, a single `.data` archive routes to import, while all other drops sync all
+///   dropped file paths.
 pub fn classify_dropped_paths(
     paths: Vec<PathBuf>,
     on_import_route: bool,
@@ -823,17 +827,27 @@ pub fn classify_dropped_paths(
     if paths.is_empty() {
         return None;
     }
-    if paths.len() == 1 {
-        let is_data_ext = paths[0]
+    let is_single_data = paths.len() == 1
+        && paths[0]
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("data"));
-        if on_import_route || is_data_ext {
+
+    if on_import_route {
+        if is_single_data {
             return Some(MainWindowDropAction::ImportSingle(
                 paths.into_iter().next().unwrap(),
             ));
         }
+        return Some(MainWindowDropAction::RejectImport);
     }
+
+    if is_single_data {
+        return Some(MainWindowDropAction::ImportSingle(
+            paths.into_iter().next().unwrap(),
+        ));
+    }
+
     Some(MainWindowDropAction::SyncFiles(paths))
 }
 
@@ -861,18 +875,69 @@ pub fn effective_usable_logical_height(
     monitor.height
 }
 
-/// Validates and formats a configured UI font family for GTK CSS (`"Font Name", sans-serif`).
-/// Returns `None` for empty/default/system values or strings containing control characters.
-pub fn format_css_font_family(font: &str) -> Option<String> {
-    let trimmed = font.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("system")
-        || trimmed.eq_ignore_ascii_case("default")
-        || trimmed.chars().any(|c| c.is_control())
+/// Resolves a persisted `font` configuration value (either a Kotlin-compatible `system:<encoded>`
+/// URI or a plain font family name) into a clean font family name, or `None` for default/system
+/// or unsupported URI schemes (`file:`, `resource:`, etc.).
+pub fn resolve_font_family_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("system:") {
+        let encoded = &trimmed[7..];
+        let decoded = percent_decode_utf8(encoded);
+        decoded.trim().to_owned()
+    } else if trimmed.contains(':') {
+        return None;
+    } else {
+        trimmed.to_owned()
+    };
+
+    if candidate.is_empty()
+        || candidate.eq_ignore_ascii_case("system")
+        || candidate.eq_ignore_ascii_case("default")
+        || candidate.chars().any(|c| c.is_control())
     {
         return None;
     }
-    let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+
+    Some(candidate)
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validates and formats a configured UI font family for GTK CSS (`"Font Name", sans-serif`).
+/// Supports both Kotlin `system:` URIs (e.g. `system:DejaVu%20Sans%20Mono`) and plain font names.
+pub fn format_css_font_family(font: &str) -> Option<String> {
+    let family = resolve_font_family_name(font)?;
+    let escaped = family.replace('\\', "\\\\").replace('"', "\\\"");
     Some(format!("\"{escaped}\", sans-serif"))
 }
 
@@ -1079,12 +1144,18 @@ mod tests {
     }
 
     #[test]
-    fn classify_dropped_paths_keeps_all_files_for_multifile_drop() {
+    fn classify_dropped_paths_handles_import_rejection_and_multifile_sync() {
         assert_eq!(classify_dropped_paths(vec![], false), None);
 
         let single_data = vec![PathBuf::from("/tmp/backup.data")];
         assert_eq!(
             classify_dropped_paths(single_data.clone(), false),
+            Some(MainWindowDropAction::ImportSingle(PathBuf::from(
+                "/tmp/backup.data"
+            )))
+        );
+        assert_eq!(
+            classify_dropped_paths(single_data, true),
             Some(MainWindowDropAction::ImportSingle(PathBuf::from(
                 "/tmp/backup.data"
             )))
@@ -1095,10 +1166,20 @@ mod tests {
             classify_dropped_paths(two_files.clone(), false),
             Some(MainWindowDropAction::SyncFiles(two_files.clone()))
         );
-        // Even on ImportData page, dropping multiple files syncs all rather than importing one.
+        // On ImportData page, dropping multiple files or non-.data files must reject rather than sync.
         assert_eq!(
-            classify_dropped_paths(two_files.clone(), true),
-            Some(MainWindowDropAction::SyncFiles(two_files))
+            classify_dropped_paths(two_files, true),
+            Some(MainWindowDropAction::RejectImport)
+        );
+        let two_archives = vec![PathBuf::from("/tmp/1.data"), PathBuf::from("/tmp/2.data")];
+        assert_eq!(
+            classify_dropped_paths(two_archives, true),
+            Some(MainWindowDropAction::RejectImport)
+        );
+        let single_txt = vec![PathBuf::from("/tmp/notes.txt")];
+        assert_eq!(
+            classify_dropped_paths(single_txt, true),
+            Some(MainWindowDropAction::RejectImport)
         );
     }
 
@@ -1132,11 +1213,25 @@ mod tests {
     }
 
     #[test]
-    fn format_css_font_family_sanitizes_and_skips_system_defaults() {
+    fn format_css_font_family_handles_legacy_system_uris_and_plain_names() {
         assert_eq!(format_css_font_family(""), None);
         assert_eq!(format_css_font_family("  System "), None);
         assert_eq!(format_css_font_family("default"), None);
         assert_eq!(format_css_font_family("Bad\nFont"), None);
+        assert_eq!(format_css_font_family("file:///tmp/custom.ttf"), None);
+        assert_eq!(format_css_font_family("resource:fonts/inter.ttf"), None);
+        assert_eq!(
+            resolve_font_family_name("system:DejaVu%20Sans%20Mono"),
+            Some("DejaVu Sans Mono".into())
+        );
+        assert_eq!(
+            format_css_font_family("system:DejaVu%20Sans%20Mono"),
+            Some("\"DejaVu Sans Mono\", sans-serif".into())
+        );
+        assert_eq!(
+            format_css_font_family("SYSTEM:Noto%20Sans%20CJK%20SC"),
+            Some("\"Noto Sans CJK SC\", sans-serif".into())
+        );
         assert_eq!(
             format_css_font_family("Noto Sans CJK SC"),
             Some("\"Noto Sans CJK SC\", sans-serif".into())

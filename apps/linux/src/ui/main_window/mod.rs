@@ -310,7 +310,7 @@ pub struct MainWindowController {
     pairing_countdown_source: RefCell<Option<glib::SourceId>>,
     height_preview_hide_source: RefCell<Option<glib::SourceId>>,
     height_commit_debounce: RefCell<Option<glib::SourceId>>,
-    pub height_slider_dragging: Cell<bool>,
+    pending_search_height: Cell<Option<u32>>,
     previewing_search_height: Cell<bool>,
 }
 
@@ -495,7 +495,7 @@ impl MainWindowController {
             pairing_countdown_source: RefCell::new(None),
             height_preview_hide_source: RefCell::new(None),
             height_commit_debounce: RefCell::new(None),
-            height_slider_dragging: Cell::new(false),
+            pending_search_height: Cell::new(None),
             previewing_search_height: Cell::new(false),
         });
 
@@ -556,6 +556,26 @@ impl MainWindowController {
                 }
             });
         }
+
+        // Capture pointer/touch release at the window level so releasing a Scale drag (even when
+        // the pointer moved outside the Scale widget) commits any pending Search Window height
+        // immediately without fighting GtkScale's internal GestureDrag claim.
+        {
+            let ctrl = self.clone();
+            let legacy = gtk4::EventControllerLegacy::new();
+            legacy.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            legacy.connect_event(move |_, event| {
+                if matches!(
+                    event.event_type(),
+                    gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd
+                ) && let Some(h) = ctrl.pending_search_height.get()
+                {
+                    ctrl.commit_search_height(h);
+                }
+                glib::Propagation::Proceed
+            });
+            self.window.add_controller(legacy);
+        }
     }
 
     fn wire_drop_target(self: &Rc<Self>) {
@@ -602,6 +622,14 @@ impl MainWindowController {
                     MainWindowDropAction::ImportSingle(path) => {
                         ctrl.navigate_and_clear_stack(MainWindowRoute::ImportData, None);
                         ctrl.spawn_import_pastes(path.to_string_lossy().into_owned());
+                    }
+                    MainWindowDropAction::RejectImport => {
+                        ctrl.show_toast(
+                            &ctrl.translate("import_fail"),
+                            Some(&ctrl.translate("drop_import_hint")),
+                            NotificationMessageType::Warning,
+                            3_500,
+                        );
                     }
                     MainWindowDropAction::SyncFiles(file_paths) => {
                         ctrl.spawn_consume_dropped_files(file_paths);
@@ -787,10 +815,10 @@ impl MainWindowController {
         *self.settings.borrow_mut() = Some(snapshot.clone());
         self.render_sidebar();
         let route = self.router.borrow().current_route();
-        // Do not destroy the active Appearance height slider mid-drag when an echoed height-only
-        // snapshot arrives.
+        // Do not destroy the active Appearance height slider mid-preview when an echoed
+        // height-only snapshot arrives.
         if route == MainWindowRoute::AppearanceSettings
-            && (self.height_slider_dragging.get() || self.previewing_search_height.get())
+            && self.previewing_search_height.get()
             && prev.as_ref().is_some_and(|p| {
                 p.theme_mode == snapshot.theme_mode
                     && p.font == snapshot.font
@@ -947,6 +975,7 @@ impl MainWindowController {
 
     pub fn preview_search_height(self: &Rc<Self>, height: u32) {
         self.previewing_search_height.set(true);
+        self.pending_search_height.set(Some(height));
         (self.callbacks.on_preview_search_height)(height);
 
         if let Some(src) = self.height_preview_hide_source.borrow_mut().take() {
@@ -961,8 +990,8 @@ impl MainWindowController {
         });
         *self.height_preview_hide_source.borrow_mut() = Some(id);
 
-        // Schedule a short debounced persist as a fallback (handles keyboard slider adjustments
-        // and any compositor where pointer release occurs outside the Scale widget).
+        // Schedule a debounced persist so keyboard adjustments or drags without a matching
+        // release event still persist reliably.
         if let Some(src) = self.height_commit_debounce.borrow_mut().take() {
             src.remove();
         }
@@ -970,8 +999,8 @@ impl MainWindowController {
         let save_id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
             if let Some(ctrl) = ctrl_save.upgrade() {
                 ctrl.height_commit_debounce.borrow_mut().take();
-                if !ctrl.height_slider_dragging.get() {
-                    ctrl.commit_search_height(height);
+                if let Some(pending) = ctrl.pending_search_height.get() {
+                    ctrl.commit_search_height(pending);
                 }
             }
         });
@@ -979,6 +1008,7 @@ impl MainWindowController {
     }
 
     pub fn commit_search_height(&self, height: u32) {
+        self.pending_search_height.set(None);
         if let Some(src) = self.height_commit_debounce.borrow_mut().take() {
             src.remove();
         }
@@ -997,7 +1027,9 @@ impl MainWindowController {
     }
 
     fn end_search_height_preview(&self) {
-        self.height_slider_dragging.set(false);
+        if let Some(pending) = self.pending_search_height.take() {
+            self.commit_search_height(pending);
+        }
         if let Some(src) = self.height_preview_hide_source.borrow_mut().take() {
             src.remove();
         }
