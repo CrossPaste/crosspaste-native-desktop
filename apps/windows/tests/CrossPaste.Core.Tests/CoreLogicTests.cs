@@ -463,6 +463,7 @@ internal sealed class FakeHost : ICrossPasteHost
             Font = patch.Font ?? current.Font,
             ThemeMode = patch.ThemeMode ?? current.ThemeMode,
             EnableAutoStartUp = patch.EnableAutoStartUp ?? current.EnableAutoStartUp,
+            AutoDownloadUpdate = patch.AutoDownloadUpdate ?? current.AutoDownloadUpdate,
             EnableDebugMode = patch.EnableDebugMode ?? current.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? current.SearchWindowHeight,
             SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? current.SearchWindowCoverTaskbar,
@@ -2874,7 +2875,10 @@ public sealed class CoreLogicTests
         var endpoints = new UpdateEndpoints(
             MetadataPropertiesUrl: "https://example.test/metadata.properties",
             VersionApiUrl: "https://example.test/desktop.json",
-            ReleasesUrl: "https://example.test/releases");
+            ReleasesUrl: "https://example.test/releases",
+            MacosAppcastUrl: "https://example.test/appcast-macos.xml",
+            WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
+            MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
 
         var mode = "primary-update";
         var store = new UpdateCheckStore(
@@ -3038,7 +3042,10 @@ public sealed class CoreLogicTests
         var endpoints = new UpdateEndpoints(
             MetadataPropertiesUrl: "https://example.test/metadata.properties",
             VersionApiUrl: "https://example.test/desktop.json",
-            ReleasesUrl: "https://example.test/releases");
+            ReleasesUrl: "https://example.test/releases",
+            MacosAppcastUrl: "https://example.test/appcast-macos.xml",
+            WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
+            MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
 
         var store = new UpdateCheckStore(
             dispatcher,
@@ -3170,7 +3177,10 @@ public sealed class CoreLogicTests
             var endpoints = new UpdateEndpoints(
                 MetadataPropertiesUrl: $"http://127.0.0.1:{port}/stalled",
                 VersionApiUrl: $"http://127.0.0.1:{port}/fallback",
-                ReleasesUrl: "https://example.test/releases");
+                ReleasesUrl: "https://example.test/releases",
+                MacosAppcastUrl: "https://example.test/appcast-macos.xml",
+                WindowsAppcastUrl: "https://example.test/appcast-windows.xml",
+                MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
             var store = new UpdateCheckStore(
                 dispatcher,
                 _ => { },

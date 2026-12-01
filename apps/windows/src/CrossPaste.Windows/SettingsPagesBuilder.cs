@@ -32,7 +32,8 @@ internal sealed record SettingsPageContext(
     Action OnEndSearchWindowHeightPreview,
     Action OnRebuildCurrentPage,
     Action<Action> RegisterCleanup,
-    string? InitialSourceExclusionPatternDraft = null);
+    string? InitialSourceExclusionPatternDraft = null,
+    bool ShowAutoDownloadUpdateSetting = true);
 
 /// <summary>
 /// Builds NativeAOT-compatible WinUI 3 views for all Main Window routes, matching Kotlin
@@ -99,8 +100,8 @@ internal static class SettingsPagesBuilder
             onClick: null);
         languageRow.Click += (_, _) => ShowLanguageFlyout(ctx, languageRow);
 
-        var generalCard = CreateSectionCard(ctx,
-        [
+        var generalRows = new List<UIElement>
+        {
             languageRow,
             CreateRowDivider(ctx),
             CreateNavRow(
@@ -120,15 +121,30 @@ internal static class SettingsPagesBuilder
                 isSmall: false,
                 isOn: s.EnableAutoStartUp,
                 onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(EnableAutoStartUp: enabled))),
-            CreateRowDivider(ctx),
-            CreateNavRow(
+        };
+        if (ctx.ShowAutoDownloadUpdateSetting)
+        {
+            generalRows.Add(CreateRowDivider(ctx));
+            generalRows.Add(CreateSwitchRow(
                 ctx,
-                title: ctx.LocaleStore.T("about"),
-                subtitle: $"v{s.AppVersion}",
-                icon: CrossPasteIcon.Info,
-                iconColor: ctx.Palette.IconColors.Blue,
-                onClick: () => ctx.Router.Navigate(MainWindowRoute.About)),
-        ]);
+                title: ctx.LocaleStore.T("auto_download_update"),
+                subtitle: null,
+                icon: CrossPasteIcon.Download,
+                iconColor: ctx.Palette.IconColors.Green,
+                isSmall: false,
+                isOn: s.AutoDownloadUpdate,
+                onChange: enabled => ctx.SettingsStore.Update(new SettingsPatch(AutoDownloadUpdate: enabled))));
+        }
+        generalRows.Add(CreateRowDivider(ctx));
+        generalRows.Add(CreateNavRow(
+            ctx,
+            title: ctx.LocaleStore.T("about"),
+            subtitle: $"v{s.AppVersion}",
+            icon: CrossPasteIcon.Info,
+            iconColor: ctx.Palette.IconColors.Blue,
+            onClick: () => ctx.Router.Navigate(MainWindowRoute.About)));
+
+        var generalCard = CreateSectionCard(ctx, generalRows);
         root.Children.Add(generalCard);
 
         root.Children.Add(CreateSectionHeader(ctx, ctx.LocaleStore.T("pasteboard"), topPadding: 16));
