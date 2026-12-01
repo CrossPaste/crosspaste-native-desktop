@@ -791,7 +791,8 @@ internal sealed partial class ExportRoutePageView : Grid
         _ownerHwnd = ownerHwnd;
         _palette = palette;
 
-        _storageStore.SyncDefaultExportLimitIfUnset((int)_settingsStore.Snapshot.MaxSyncFileSizeMib);
+        _storageStore.SyncDefaultExportLimitIfUnset(
+            SyncSettingsSpec.ClampExportLimitMib(_settingsStore.Snapshot.MaxSyncFileSizeMib));
 
         RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });

@@ -26,10 +26,25 @@ public sealed record SyncContentTypeItem(
 public static class SyncSettingsSpec
 {
     /// <summary>
-    /// Minimum allowed <c>maxSyncFileSize</c> (MB), matching Kotlin <c>Counter(rule = { it &gt;= 0 })</c>
-    /// with no artificial UI upper cap so stored/CLI values display verbatim.
+    /// Minimum allowed <c>maxSyncFileSize</c> (MB), matching Kotlin <c>Counter(rule = { it &gt;= 0 })</c>.
     /// </summary>
     public const long MinSyncFileSizeMib = 0;
+
+    /// <summary>
+    /// Safe upper bound for UI-edited <c>maxSyncFileSize</c> (MB): fits cleanly in 32-bit export
+    /// limits (<see cref="int.MaxValue"/>) and avoids 64-bit byte-conversion overflow in Rust's
+    /// <c>max_sync_file_size.wrapping_mul(1024 * 1024)</c> (~2,048 TiB). Stored/CLI values above
+    /// this bound still render verbatim until edited.
+    /// </summary>
+    public const long MaxSyncFileSizeMib = int.MaxValue;
+
+    /// <summary>
+    /// Clamps a persisted <c>maxSyncFileSize</c> (MiB) into the non-negative <see cref="int"/>
+    /// range expected by <see cref="StorageStore.SyncDefaultExportLimitIfUnset"/> without
+    /// wrapping overflowed values to negative/zero.
+    /// </summary>
+    public static int ClampExportLimitMib(long maxSyncFileSizeMib) =>
+        (int)Math.Clamp(maxSyncFileSizeMib, 0L, int.MaxValue);
 
     /// <summary>
     /// Exact order and localization keys from Kotlin <c>NetworkSettingsContentView.kt</c>.

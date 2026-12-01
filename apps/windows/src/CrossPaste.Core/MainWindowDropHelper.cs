@@ -7,6 +7,7 @@ public enum MainWindowDropActionKind
 {
     None,
     SelectImportArchive,
+    RejectImportDrop,
     ConsumePaste,
 }
 
@@ -27,8 +28,10 @@ public static class MainWindowDropHelper
 
     /// <summary>
     /// Decides whether a dropped payload should populate the Import file picker (when on the
-    /// Import route with a single regular <c>.data</c> file) or be ingested into clipboard history
-    /// and synced to paired devices.
+    /// Import route with a single regular <c>.data</c> file), be rejected with the single-archive
+    /// import hint (when on the Import route with multiple files or non-<c>.data</c> content, so
+    /// backup archives are never accidentally recorded and synced to paired devices), or be
+    /// ingested into clipboard history and synced to paired devices.
     /// </summary>
     public static MainWindowDropAction DecideDropAction(
         DroppedPastePayload payload,
@@ -44,6 +47,10 @@ public static class MainWindowDropHelper
                     MainWindowDropActionKind.SelectImportArchive,
                     ImportArchivePath: archivePath);
             }
+
+            return HasAnyContent(payload)
+                ? new MainWindowDropAction(MainWindowDropActionKind.RejectImportDrop)
+                : new MainWindowDropAction(MainWindowDropActionKind.None);
         }
 
         return HasAnyContent(payload)

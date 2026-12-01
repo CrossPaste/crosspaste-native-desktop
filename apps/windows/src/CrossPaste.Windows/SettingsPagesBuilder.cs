@@ -1390,7 +1390,7 @@ internal static class SettingsPagesBuilder
                 iconColor: ctx.Palette.IconColors.Red,
                 value: s.MaxSyncFileSizeMib,
                 min: SyncSettingsSpec.MinSyncFileSizeMib,
-                max: null,
+                max: SyncSettingsSpec.MaxSyncFileSizeMib,
                 step: 1,
                 unit: "MB",
                 onChange: next => ctx.SettingsStore.Update(new SettingsPatch(MaxSyncFileSizeMib: next))));

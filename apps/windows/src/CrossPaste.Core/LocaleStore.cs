@@ -387,7 +387,6 @@ public sealed class LocaleStore : IDisposable
         "no_network_interface_available" => "No network interface available",
         "virtual" => "Virtual",
         "port" => "Port",
-        "unknown" => "Unknown",
         "sync_settings" => "Sync options",
         "sync_content_types" => "Sync content types",
         "sync_text" => "Text",

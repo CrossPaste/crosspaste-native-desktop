@@ -190,6 +190,7 @@ public sealed partial class CrossPasteMainWindow : Window
     public nint Hwnd => _hwnd;
     public bool IsWindowVisible => _isVisible;
     public bool IsMinimized => _isMinimized;
+    public bool IsAlwaysOnTop => _alwaysOnTop;
 
     public void SetFirstLaunchCompleted(bool completed)
     {
@@ -588,7 +589,11 @@ public sealed partial class CrossPasteMainWindow : Window
 
     private void UpdateDragFeedback(DragEventArgs e)
     {
-        if (_storageStore.IsImporting || HasActiveModal || !SupportsAnyDropFormat(e.DataView))
+        var onImportPage = _router.CurrentRoute == MainWindowRoute.ImportData;
+        var supported = onImportPage
+            ? e.DataView.Contains(StandardDataFormats.StorageItems)
+            : SupportsAnyDropFormat(e.DataView);
+        if (_storageStore.IsImporting || HasActiveModal || !supported)
         {
             e.AcceptedOperation = DataPackageOperation.None;
             SetDragTargetOverlayVisible(false);
@@ -596,7 +601,6 @@ public sealed partial class CrossPasteMainWindow : Window
         }
 
         e.AcceptedOperation = DataPackageOperation.Copy;
-        var onImportPage = _router.CurrentRoute == MainWindowRoute.ImportData;
         e.DragUIOverride.IsCaptionVisible = true;
         e.DragUIOverride.Caption = _localeStore.T(onImportPage ? "import" : "copy");
         SetDragTargetOverlayVisible(true);
@@ -870,6 +874,12 @@ public sealed partial class CrossPasteMainWindow : Window
             {
                 case MainWindowDropActionKind.SelectImportArchive when action.ImportArchivePath is not null:
                     _storageStore.SelectImportFile(action.ImportArchivePath);
+                    break;
+
+                case MainWindowDropActionKind.RejectImportDrop:
+                    _notificationStore.PushLocal(
+                        title: _localeStore.T("drop_import_hint"),
+                        messageType: NotificationMessageType.Warning);
                     break;
 
                 case MainWindowDropActionKind.ConsumePaste when action.PastePayload is not null:

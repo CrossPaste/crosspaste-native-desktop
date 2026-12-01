@@ -71,22 +71,50 @@ public sealed class SyncShareDndSoundParityTests
     [Fact]
     public void SyncSettingsSpec_CounterValidationAndStepping_AllowsZeroAndGuardsOverflow()
     {
-        Assert.True(SyncSettingsSpec.TryParseCounterValue("0", SyncSettingsSpec.MinSyncFileSizeMib, null, out var zero));
+        Assert.True(SyncSettingsSpec.TryParseCounterValue(
+            "0",
+            SyncSettingsSpec.MinSyncFileSizeMib,
+            SyncSettingsSpec.MaxSyncFileSizeMib,
+            out var zero));
         Assert.Equal(0, zero);
 
-        Assert.True(SyncSettingsSpec.TryParseCounterValue("9999999", 0, null, out var large));
-        Assert.Equal(9999999, large);
+        Assert.True(SyncSettingsSpec.TryParseCounterValue(
+            int.MaxValue.ToString(),
+            SyncSettingsSpec.MinSyncFileSizeMib,
+            SyncSettingsSpec.MaxSyncFileSizeMib,
+            out var maxSafe));
+        Assert.Equal(int.MaxValue, maxSafe);
 
-        Assert.False(SyncSettingsSpec.TryParseCounterValue("-1", 0, null, out _));
-        Assert.False(SyncSettingsSpec.TryParseCounterValue(" 42", 0, null, out _));
-        Assert.False(SyncSettingsSpec.TryParseCounterValue("42MB", 0, null, out _));
-        Assert.False(SyncSettingsSpec.TryParseCounterValue("99999999999999999999999", 0, null, out _));
+        // Values above MaxSyncFileSizeMib (2_147_483_648 / Int64.MaxValue) must be rejected so
+        // Rust's MiB->bytes multiplication and Export's 32-bit default limit never overflow.
+        Assert.False(SyncSettingsSpec.TryParseCounterValue(
+            "2147483648",
+            SyncSettingsSpec.MinSyncFileSizeMib,
+            SyncSettingsSpec.MaxSyncFileSizeMib,
+            out _));
+        Assert.False(SyncSettingsSpec.TryParseCounterValue(
+            long.MaxValue.ToString(),
+            SyncSettingsSpec.MinSyncFileSizeMib,
+            SyncSettingsSpec.MaxSyncFileSizeMib,
+            out _));
 
+        Assert.False(SyncSettingsSpec.TryParseCounterValue("-1", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
+        Assert.False(SyncSettingsSpec.TryParseCounterValue(" 42", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
+        Assert.False(SyncSettingsSpec.TryParseCounterValue("42MB", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
+        Assert.False(SyncSettingsSpec.TryParseCounterValue("99999999999999999999999", 0, SyncSettingsSpec.MaxSyncFileSizeMib, out _));
+
+        Assert.Equal(int.MaxValue, SyncSettingsSpec.ClampExportLimitMib(2_147_483_648L));
+        Assert.Equal(int.MaxValue, SyncSettingsSpec.ClampExportLimitMib(long.MaxValue));
+        Assert.Equal(0, SyncSettingsSpec.ClampExportLimitMib(-10L));
+        Assert.Equal(512, SyncSettingsSpec.ClampExportLimitMib(512L));
+
+        Assert.Equal(SyncSettingsSpec.MaxSyncFileSizeMib, SyncSettingsSpec.StepCounterValue(SyncSettingsSpec.MaxSyncFileSizeMib, 1, 0, SyncSettingsSpec.MaxSyncFileSizeMib));
         Assert.Equal(long.MaxValue, SyncSettingsSpec.StepCounterValue(long.MaxValue, 1, 0, null));
-        Assert.Equal(0, SyncSettingsSpec.StepCounterValue(0, -1, 0, null));
-        Assert.Equal(513, SyncSettingsSpec.StepCounterValue(512, 1, 0, null));
+        Assert.Equal(0, SyncSettingsSpec.StepCounterValue(0, -1, 0, SyncSettingsSpec.MaxSyncFileSizeMib));
+        Assert.Equal(513, SyncSettingsSpec.StepCounterValue(512, 1, 0, SyncSettingsSpec.MaxSyncFileSizeMib));
         Assert.False(SyncSettingsSpec.CanDecrement(0, 0));
         Assert.True(SyncSettingsSpec.CanDecrement(1, 0));
+        Assert.False(SyncSettingsSpec.CanIncrement(SyncSettingsSpec.MaxSyncFileSizeMib, SyncSettingsSpec.MaxSyncFileSizeMib));
         Assert.False(SyncSettingsSpec.CanIncrement(long.MaxValue, null));
     }
 
@@ -399,12 +427,27 @@ public sealed class SyncShareDndSoundParityTests
         Assert.Equal(MainWindowDropActionKind.SelectImportArchive, importAction.Kind);
         Assert.Equal(@"C:\Exports\backup.data", importAction.ImportArchivePath);
 
-        // On Import page + directory named .data -> falls through to clipboard ingestion
+        // On Import page + multiple .data archives -> reject instead of accidentally syncing backups
+        var multiArchive = new DroppedPastePayload(
+            Source: "Explorer",
+            FilePaths: [@"C:\Exports\backup1.data", @"C:\Exports\backup2.data"],
+            Text: null,
+            Html: null,
+            Rtf: null,
+            Url: null,
+            ImageBytes: null);
+        var multiArchiveAction = MainWindowDropHelper.DecideDropAction(
+            multiArchive,
+            onImportPage: true,
+            isRegularFile: _ => true);
+        Assert.Equal(MainWindowDropActionKind.RejectImportDrop, multiArchiveAction.Kind);
+
+        // On Import page + directory named .data -> reject instead of syncing
         var dirAction = MainWindowDropHelper.DecideDropAction(
             singleArchive,
             onImportPage: true,
             isRegularFile: _ => false);
-        Assert.Equal(MainWindowDropActionKind.ConsumePaste, dirAction.Kind);
+        Assert.Equal(MainWindowDropActionKind.RejectImportDrop, dirAction.Kind);
 
         // Off Import page -> ingests into clipboard & syncs even for .data files
         var otherRouteAction = MainWindowDropHelper.DecideDropAction(
@@ -413,11 +456,14 @@ public sealed class SyncShareDndSoundParityTests
             isRegularFile: _ => true);
         Assert.Equal(MainWindowDropActionKind.ConsumePaste, otherRouteAction.Kind);
 
-        // Empty payload -> None
+        // Empty payload -> None (both on and off Import page)
         var emptyPayload = new DroppedPastePayload(null, Array.Empty<string>(), null, null, null, null, null);
         Assert.Equal(
             MainWindowDropActionKind.None,
             MainWindowDropHelper.DecideDropAction(emptyPayload, onImportPage: false).Kind);
+        Assert.Equal(
+            MainWindowDropActionKind.None,
+            MainWindowDropHelper.DecideDropAction(emptyPayload, onImportPage: true).Kind);
     }
 
     [Fact]

@@ -135,7 +135,8 @@ public sealed partial class MainWindow : Window
             IsInAppOverlayVisible = () =>
                 _isPanelVisible
                 || _pastePanelController.IsPanelVisible
-                || (_managementWindow is { IsWindowVisible: true, IsMinimized: false }),
+                || (_managementWindow is { IsWindowVisible: true, IsMinimized: false } mgmt
+                    && (mgmt.IsAlwaysOnTop || Win32Interop.GetForegroundWindow() == mgmt.Hwnd)),
             SystemNotifier = notification =>
             {
                 if (!_trayIconAdded)
