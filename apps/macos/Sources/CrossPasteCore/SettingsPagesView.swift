@@ -605,6 +605,15 @@ struct SettingsRootView: View {
                         settingsStore.update(SettingsPatch(enableAutoStartUp: enabled))
                     }
                     SettingRowDivider()
+                    SettingSwitchRow(
+                        title: localeStore.t("auto_download_update"),
+                        icon: .download,
+                        iconColor: theme.iconColors.green,
+                        isOn: settingsStore.snapshot.autoDownloadUpdate
+                    ) { enabled in
+                        settingsStore.update(SettingsPatch(autoDownloadUpdate: enabled))
+                    }
+                    SettingRowDivider()
                     SettingNavRow(
                         title: localeStore.t("about"),
                         subtitle: "v\(settingsStore.snapshot.appVersion)",

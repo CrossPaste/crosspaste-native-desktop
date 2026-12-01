@@ -118,6 +118,7 @@ public final class SettingsStore: ObservableObject {
             font: "",
             themeMode: .system,
             enableAutoStartUp: true,
+            autoDownloadUpdate: true,
             enableDebugMode: false,
             searchWindowHeight: UInt32(SearchWindowMetrics.defaultHeight),
             searchWindowCoverTaskbar: false,
@@ -437,6 +438,7 @@ public final class SettingsStore: ObservableObject {
         if let v = patch.font { next.font = v }
         if let v = patch.themeMode { next.themeMode = v }
         if let v = patch.enableAutoStartUp { next.enableAutoStartUp = v }
+        if let v = patch.autoDownloadUpdate { next.autoDownloadUpdate = v }
         if let v = patch.enableDebugMode { next.enableDebugMode = v }
         if let v = patch.searchWindowHeight {
             let clamped = min(max(Int(v), Int(SearchWindowMetrics.minHeight)), Int(SearchWindowMetrics.maxHeight))

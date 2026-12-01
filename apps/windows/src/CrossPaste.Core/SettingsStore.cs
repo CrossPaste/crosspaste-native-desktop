@@ -111,6 +111,7 @@ public sealed class SettingsStore : IDisposable
         Font: string.Empty,
         ThemeMode: ThemeMode.System,
         EnableAutoStartUp: true,
+        AutoDownloadUpdate: true,
         EnableDebugMode: false,
         SearchWindowHeight: (uint)SearchWindowMetrics.DefaultHeight,
         SearchWindowCoverTaskbar: false,
@@ -686,6 +687,7 @@ public sealed class SettingsStore : IDisposable
             Font = patch.Font ?? _snapshot.Font,
             ThemeMode = patch.ThemeMode ?? _snapshot.ThemeMode,
             EnableAutoStartUp = patch.EnableAutoStartUp ?? _snapshot.EnableAutoStartUp,
+            AutoDownloadUpdate = patch.AutoDownloadUpdate ?? _snapshot.AutoDownloadUpdate,
             EnableDebugMode = patch.EnableDebugMode ?? _snapshot.EnableDebugMode,
             SearchWindowHeight = patch.SearchWindowHeight ?? _snapshot.SearchWindowHeight,
             SearchWindowCoverTaskbar = patch.SearchWindowCoverTaskbar ?? _snapshot.SearchWindowCoverTaskbar,
@@ -757,6 +759,7 @@ public sealed class SettingsStore : IDisposable
             && string.Equals(a.Font, b.Font, StringComparison.Ordinal)
             && a.ThemeMode == b.ThemeMode
             && a.EnableAutoStartUp == b.EnableAutoStartUp
+            && a.AutoDownloadUpdate == b.AutoDownloadUpdate
             && a.EnableDebugMode == b.EnableDebugMode
             && a.SearchWindowHeight == b.SearchWindowHeight
             && a.SearchWindowCoverTaskbar == b.SearchWindowCoverTaskbar

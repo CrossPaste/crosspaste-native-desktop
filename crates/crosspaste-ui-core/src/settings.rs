@@ -75,6 +75,7 @@ pub struct SettingsSnapshot {
     pub font: String,
     pub theme_mode: ThemeMode,
     pub enable_auto_start_up: bool,
+    pub auto_download_update: bool,
     pub enable_debug_mode: bool,
     pub search_window_height: u32,
     pub search_window_cover_taskbar: bool,
@@ -136,6 +137,7 @@ pub struct SettingsPatch {
     pub font: Option<String>,
     pub theme_mode: Option<ThemeMode>,
     pub enable_auto_start_up: Option<bool>,
+    pub auto_download_update: Option<bool>,
     pub enable_debug_mode: Option<bool>,
     pub search_window_height: Option<u32>,
     pub search_window_cover_taskbar: Option<bool>,
@@ -272,6 +274,9 @@ impl SettingsService {
         }
         if let Some(enabled) = patch.enable_auto_start_up {
             updates.push(("enableAutoStartUp", ConfigValue::Bool(enabled)));
+        }
+        if let Some(enabled) = patch.auto_download_update {
+            updates.push(("autoDownloadUpdate", ConfigValue::Bool(enabled)));
         }
         if let Some(enabled) = patch.enable_debug_mode {
             updates.push(("enableDebugMode", ConfigValue::Bool(enabled)));
@@ -623,6 +628,7 @@ fn snapshot_from_config(
         font: cfg.font.clone(),
         theme_mode: ThemeMode::from_config(cfg.is_follow_system_theme, cfg.is_dark_theme),
         enable_auto_start_up: cfg.enable_auto_start_up,
+        auto_download_update: cfg.auto_download_update,
         enable_debug_mode: cfg.enable_debug_mode,
         search_window_height,
         search_window_cover_taskbar: cfg.search_window_cover_taskbar,

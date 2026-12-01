@@ -214,7 +214,7 @@ public struct ChangeLogView: View {
                 title: localeStore.t("update_download"),
                 type: .filled
             ) {
-                updateStore.openReleasePage()
+                updateStore.triggerUpdateAction()
             }
         }
         .padding(CrossPasteUISize.medium)

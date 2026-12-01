@@ -163,11 +163,15 @@ public sealed partial class MainWindow : Window
         _bubbleStore = new BubbleEditorStore(_dispatcher);
         _bubbleStore.EditOutcomeReported += OnBubbleEditOutcome;
         _devicesStore.RequestShowMainWindow += OnDevicesRequestShowMainWindow;
+        _storageStore.CanStartMigration = () => !_isQuitting && !_isExitingForUpdate;
         _storageStore.OnRequestRelaunchAfterMigration = RelaunchApplicationAfterMigration;
         _storageStore.OnRecoverAfterMigrationFailure = RecoverFromMigrationFailure;
         _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
         _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
         _updateStore.OnUserCheckError = OnUserCheckError;
+        _updateStore.TryBeginExitForUpdateAsync = TryBeginExitForUpdateAsync;
+        _updateStore.OnAbortExitForUpdate = () => _dispatcher.TryEnqueue(() => _isExitingForUpdate = false);
+        _updateStore.OnRequestExitApplicationForUpdate = RequestExitForUpdateAsync;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: (pasteId, isShiftPressed) => _historyStore.ClickCard(pasteId, isShiftPressed),
@@ -1037,6 +1041,11 @@ public sealed partial class MainWindow : Window
                     }
                 });
             SyncPastePanelSettings();
+            _updateStore.StartPeriodicChecks(
+                settingsProvider: () => _settingsStore.Snapshot,
+                localeStore: _localeStore,
+                notificationStore: _notificationStore,
+                isReadyProvider: () => _settingsStore.IsAttached);
             if (_isPanelVisible)
             {
                 _historyStore.Attach(host);
@@ -3800,14 +3809,57 @@ public sealed partial class MainWindow : Window
         CardStripScrollViewer.ChangeView(0.0, null, null, disableAnimation: false);
     }
 
+    private bool _isExitingForUpdate;
+
+    private Task<bool> TryBeginExitForUpdateAsync()
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            if (_isQuitting || _isExitingForUpdate || _storageStore.IsMigrating)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+
+            _isExitingForUpdate = true;
+            tcs.TrySetResult(true);
+        }))
+        {
+            tcs.TrySetResult(false);
+        }
+        return tcs.Task;
+    }
+
+    private Task RequestExitForUpdateAsync()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            try
+            {
+                QuitApplication();
+            }
+            finally
+            {
+                tcs.TrySetResult();
+            }
+        }))
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
+    }
+
     private void QuitApplication()
     {
-        if (_isQuitting || _storageStore.IsMigrating)
+        if (_isQuitting || (!_isExitingForUpdate && _storageStore.IsMigrating))
         {
             return;
         }
         _isQuitting = true;
 
+        _updateStore.Dispose();
         _pasteController.CancelPendingSequence();
         CancelActiveTagDrag();
         CleanupPlatformHooks();
