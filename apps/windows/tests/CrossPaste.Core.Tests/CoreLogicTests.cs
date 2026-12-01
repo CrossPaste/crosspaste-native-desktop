@@ -90,6 +90,14 @@ internal sealed class FakeNetworkInterfacesSubscriptionHandle : INetworkInterfac
     public void Dispose() => Disposed = true;
 }
 
+internal sealed class FakeNetworkProfileSubscriptionHandle : INetworkProfileSubscriptionHandle, IDisposable
+{
+    public bool Cancelled { get; private set; }
+    public bool Disposed { get; private set; }
+    public void Cancel() => Cancelled = true;
+    public void Dispose() => Disposed = true;
+}
+
 internal sealed class FakeHost : ICrossPasteHost
 {
     public string InstanceId { get; set; } = "win-proto-instance-001";
@@ -119,15 +127,20 @@ internal sealed class FakeHost : ICrossPasteHost
     public LocaleListener? LastLocaleListener { get; private set; }
     public SettingsListener? LastSettingsListener { get; private set; }
     public NetworkInterfacesListener? LastNetworkInterfacesListener { get; private set; }
+    public NetworkProfileListener? LastNetworkProfileListener { get; private set; }
     public NotificationListener? LastNotificationListener { get; private set; }
     public DevicesListener? LastDevicesListener { get; private set; }
     public SyncProgressListener? LastSyncProgressListener { get; private set; }
     public FakeSubscriptionHandle? LastSubscription { get; private set; }
     public FakeSettingsSubscriptionHandle? LastSettingsSubscription { get; private set; }
     public FakeNetworkInterfacesSubscriptionHandle? LastNetworkInterfacesSubscription { get; private set; }
+    public FakeNetworkProfileSubscriptionHandle? LastNetworkProfileSubscription { get; private set; }
     public NetworkInterfacesSnapshot StoredNetworkInterfaces { get; set; } = new(0, Array.Empty<NetworkInterfaceViewModel>());
+    public NetworkProfileSnapshot StoredNetworkProfile { get; set; } = NetworkProfileStore.DefaultSnapshot();
     public int NotifyNetworkChangedCount { get; private set; }
     public int NotifySystemWakeCount { get; private set; }
+    public List<string> RecordedNetworkProfileCommands { get; } = new();
+    public List<bool> RecordedMainWindowVisibility { get; } = new();
     public List<DroppedPastePayload> ConsumedDroppedPayloads { get; } = new();
     public Func<DroppedPastePayload, long?>? OnConsumeDroppedContent { get; set; }
     public FakeNotificationSubscriptionHandle? LastNotificationSubscription { get; private set; }
@@ -524,6 +537,26 @@ internal sealed class FakeHost : ICrossPasteHost
     public void NotifyNetworkChanged() => NotifyNetworkChangedCount++;
 
     public void NotifySystemWake() => NotifySystemWakeCount++;
+
+    public NetworkProfileSnapshot CurrentNetworkProfile() => StoredNetworkProfile;
+
+    public INetworkProfileSubscriptionHandle SubscribeNetworkProfile(NetworkProfileListener listener)
+    {
+        LastNetworkProfileListener = listener;
+        var handle = new FakeNetworkProfileSubscriptionHandle();
+        LastNetworkProfileSubscription = handle;
+        return handle;
+    }
+
+    public void RefreshNetworkProfile() => RecordedNetworkProfileCommands.Add("refresh");
+
+    public void SetMainWindowVisible(bool visible) => RecordedMainWindowVisibility.Add(visible);
+
+    public void ShowNetworkWarning() => RecordedNetworkProfileCommands.Add("show");
+
+    public void DismissNetworkWarning() => RecordedNetworkProfileCommands.Add("dismiss");
+
+    public void OpenNetworkSettings() => RecordedNetworkProfileCommands.Add("open_settings");
 
     public string[] DistinctPasteSources() => DistinctSources.ToArray();
 

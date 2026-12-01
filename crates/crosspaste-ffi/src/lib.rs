@@ -1031,6 +1031,79 @@ impl NetworkInterfacesSubscriptionHandle {
     }
 }
 
+// MARK: - Windows Network / Firewall Diagnosis FFI
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NetworkProfile {
+    Public,
+    Private,
+    DomainAuthenticated,
+    Unknown,
+    NotApplicable,
+}
+
+impl From<ui::NetworkProfile> for NetworkProfile {
+    fn from(profile: ui::NetworkProfile) -> Self {
+        match profile {
+            ui::NetworkProfile::Public => Self::Public,
+            ui::NetworkProfile::Private => Self::Private,
+            ui::NetworkProfile::DomainAuthenticated => Self::DomainAuthenticated,
+            ui::NetworkProfile::Unknown => Self::Unknown,
+            ui::NetworkProfile::NotApplicable => Self::NotApplicable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NetworkProfileSnapshot {
+    pub revision: u64,
+    pub profile: NetworkProfile,
+    pub mdns_allowed: Option<bool>,
+    pub is_likely_blocking: bool,
+    pub is_warning_dismissed: bool,
+    pub is_warning_dialog_visible: bool,
+}
+
+impl From<ui::NetworkProfileSnapshot> for NetworkProfileSnapshot {
+    fn from(snapshot: ui::NetworkProfileSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision,
+            profile: snapshot.profile.into(),
+            mdns_allowed: snapshot.m_dns_allowed,
+            is_likely_blocking: snapshot.is_likely_blocking,
+            is_warning_dismissed: snapshot.is_warning_dismissed,
+            is_warning_dialog_visible: snapshot.is_warning_dialog_visible,
+        }
+    }
+}
+
+#[uniffi::export(with_foreign)]
+pub trait NetworkProfileListener: Send + Sync {
+    fn on_snapshot(&self, snapshot: NetworkProfileSnapshot);
+}
+
+struct NetworkProfileListenerBridge {
+    foreign: Arc<dyn NetworkProfileListener>,
+}
+
+impl ui::NetworkProfileListener for NetworkProfileListenerBridge {
+    fn on_snapshot(&self, snapshot: ui::NetworkProfileSnapshot) {
+        self.foreign.on_snapshot(snapshot.into());
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct NetworkProfileSubscriptionHandle {
+    inner: ui::NetworkProfileSubscriptionHandle,
+}
+
+#[uniffi::export]
+impl NetworkProfileSubscriptionHandle {
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+}
+
 // MARK: - Sync Progress FFI
 
 #[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
@@ -1691,6 +1764,39 @@ impl AppHost {
 
     pub fn notify_system_wake(&self) -> Result<(), CrossPasteError> {
         Ok(self.inner.notify_system_wake()?)
+    }
+
+    pub fn current_network_profile(&self) -> Result<NetworkProfileSnapshot, CrossPasteError> {
+        Ok(self.inner.current_network_profile()?.into())
+    }
+
+    pub fn subscribe_network_profile(
+        &self,
+        listener: Arc<dyn NetworkProfileListener>,
+    ) -> Result<Arc<NetworkProfileSubscriptionHandle>, CrossPasteError> {
+        let bridge = Arc::new(NetworkProfileListenerBridge { foreign: listener });
+        let handle = self.inner.subscribe_network_profile(bridge)?;
+        Ok(Arc::new(NetworkProfileSubscriptionHandle { inner: handle }))
+    }
+
+    pub fn refresh_network_profile(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.refresh_network_profile()?)
+    }
+
+    pub fn set_main_window_visible(&self, visible: bool) -> Result<(), CrossPasteError> {
+        Ok(self.inner.set_main_window_visible(visible)?)
+    }
+
+    pub fn show_network_warning(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.show_network_warning()?)
+    }
+
+    pub fn dismiss_network_warning(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.dismiss_network_warning()?)
+    }
+
+    pub fn open_network_settings(&self) -> Result<(), CrossPasteError> {
+        Ok(self.inner.open_network_settings()?)
     }
 
     pub fn subscribe_notifications(

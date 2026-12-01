@@ -43,6 +43,7 @@ use tokio::sync::watch;
 
 use crate::error::UiError;
 use crate::i18n::LocalizationService;
+use crate::network_profile::NetworkProfileService;
 use crate::notifications::{
     DEFAULT_NOTIFICATION_DURATION_MS, NotificationMessageType, NotificationService,
 };
@@ -534,6 +535,7 @@ pub struct DevicesService {
     qr_token_service: Arc<QrTokenService>,
     localization: Arc<LocalizationService>,
     notifications: Arc<NotificationService>,
+    network_profile: Arc<NetworkProfileService>,
     runtime: Handle,
     revision: AtomicU64,
     snapshot_tx: watch::Sender<DevicesSnapshot>,
@@ -557,6 +559,7 @@ impl DevicesService {
         qr_token_service: Arc<QrTokenService>,
         localization: Arc<LocalizationService>,
         notifications: Arc<NotificationService>,
+        network_profile: Arc<NetworkProfileService>,
         runtime: Handle,
     ) -> Arc<Self> {
         let app_version = app_version.into();
@@ -595,6 +598,7 @@ impl DevicesService {
             qr_token_service,
             localization,
             notifications,
+            network_profile,
             runtime,
             revision: AtomicU64::new(0),
             snapshot_tx,
@@ -1047,18 +1051,23 @@ impl DevicesService {
                 Ok(AddDeviceOutcome::NotDiscoverable)
             }
             Err(_) => {
-                let title = self.localization.translate("add_device_failed", &[]);
-                let check_addr = self.localization.translate("add_device_check_address", &[]);
-                let check_fw = self
-                    .localization
-                    .translate("add_device_check_firewall", &[]);
-                let message = format!("1. {check_addr}\n2. {check_fw}");
-                self.notifications.send(
-                    title,
-                    Some(message),
-                    NotificationMessageType::Error,
-                    Some(DEFAULT_NOTIFICATION_DURATION_MS),
-                );
+                // Match Kotlin `AddDeviceDialog.kt`: the proactive banner already explains a
+                // likely-blocking Windows network, so only fall back to the generic IP/firewall
+                // toast when discovery does not look blocked.
+                if !self.network_profile.is_likely_blocking() {
+                    let title = self.localization.translate("add_device_failed", &[]);
+                    let check_addr = self.localization.translate("add_device_check_address", &[]);
+                    let check_fw = self
+                        .localization
+                        .translate("add_device_check_firewall", &[]);
+                    let message = format!("1. {check_addr}\n2. {check_fw}");
+                    self.notifications.send(
+                        title,
+                        Some(message),
+                        NotificationMessageType::Error,
+                        Some(DEFAULT_NOTIFICATION_DURATION_MS),
+                    );
+                }
                 Ok(AddDeviceOutcome::Unreachable)
             }
         }

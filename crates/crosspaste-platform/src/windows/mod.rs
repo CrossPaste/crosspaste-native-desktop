@@ -7,5 +7,6 @@ pub mod cf_html;
 pub(crate) mod com;
 pub mod dib;
 pub mod image;
+pub(crate) mod network_profile;
 pub mod pasteboard;
 pub(crate) mod process;

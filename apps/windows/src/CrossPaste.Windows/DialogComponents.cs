@@ -445,14 +445,18 @@ internal static class DialogComponents
         return btn;
     }
 
-    public static Border CreateModalCard(ThemePalette palette, UIElement content, double width = StandardDialogWidth)
+    public static Border CreateModalCard(
+        ThemePalette palette,
+        UIElement content,
+        double width = StandardDialogWidth,
+        uint? backgroundArgb = null)
     {
         var card = new Border
         {
             Width = width,
             Padding = new Thickness(20),
             CornerRadius = new CornerRadius(DialogCornerRadius),
-            Background = ThemeBrushHelper.BrushFromArgb(palette.Scheme.Surface),
+            Background = ThemeBrushHelper.BrushFromArgb(backgroundArgb ?? palette.Scheme.Surface),
             BorderBrush = ThemeBrushHelper.BrushFromArgb(palette.Scheme.OutlineVariant, palette.IsDark ? 0.6 : 0.35),
             BorderThickness = new Thickness(1),
             HorizontalAlignment = HorizontalAlignment.Center,

@@ -11,6 +11,7 @@ description = "Shared presentation layer for CrossPaste native desktop shells"
 crosspaste-app = { path = "../crosspaste-app" }
 crosspaste-core = { path = "../crosspaste-core" }
 crosspaste-crypto = { path = "../crosspaste-crypto" }
+crosspaste-platform = { path = "../crosspaste-platform" }
 crosspaste-storage = { path = "../crosspaste-storage" }
 fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
@@ -34,7 +35,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 crosspaste-crypto = { path = "../crosspaste-crypto" }
-crosspaste-platform = { path = "../crosspaste-platform" }
 fluent-syntax = { workspace = true }
 indexmap = { workspace = true }
 tempfile = { workspace = true }

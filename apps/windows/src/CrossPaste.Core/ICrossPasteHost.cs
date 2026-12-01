@@ -59,6 +59,13 @@ public interface ICrossPasteHost : IDisposable
     INetworkInterfacesSubscriptionHandle SubscribeNetworkInterfaces(NetworkInterfacesListener listener);
     void NotifyNetworkChanged();
     void NotifySystemWake();
+    NetworkProfileSnapshot CurrentNetworkProfile();
+    INetworkProfileSubscriptionHandle SubscribeNetworkProfile(NetworkProfileListener listener);
+    void RefreshNetworkProfile();
+    void SetMainWindowVisible(bool visible);
+    void ShowNetworkWarning();
+    void DismissNetworkWarning();
+    void OpenNetworkSettings();
     string[] DistinctPasteSources();
     string? ResolveSourceIconPath(string source);
 
@@ -226,6 +233,21 @@ public sealed class FfiCrossPasteHost : ICrossPasteHost
     public void NotifyNetworkChanged() => _inner.NotifyNetworkChanged();
 
     public void NotifySystemWake() => _inner.NotifySystemWake();
+
+    public NetworkProfileSnapshot CurrentNetworkProfile() => _inner.CurrentNetworkProfile();
+
+    public INetworkProfileSubscriptionHandle SubscribeNetworkProfile(NetworkProfileListener listener)
+        => _inner.SubscribeNetworkProfile(listener);
+
+    public void RefreshNetworkProfile() => _inner.RefreshNetworkProfile();
+
+    public void SetMainWindowVisible(bool visible) => _inner.SetMainWindowVisible(visible);
+
+    public void ShowNetworkWarning() => _inner.ShowNetworkWarning();
+
+    public void DismissNetworkWarning() => _inner.DismissNetworkWarning();
+
+    public void OpenNetworkSettings() => _inner.OpenNetworkSettings();
 
     public string[] DistinctPasteSources() => _inner.DistinctPasteSources();
 

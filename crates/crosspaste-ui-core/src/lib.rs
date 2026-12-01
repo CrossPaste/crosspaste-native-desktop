@@ -20,6 +20,7 @@ pub mod i18n;
 mod image_size;
 mod model;
 pub mod network_interfaces;
+pub mod network_profile;
 pub mod notification_center;
 pub mod notifications;
 pub mod plugins;
@@ -72,6 +73,10 @@ pub use model::{
 pub use network_interfaces::{
     NetworkInterfaceViewModel, NetworkInterfacesListener, NetworkInterfacesService,
     NetworkInterfacesSnapshot, NetworkInterfacesSubscriptionHandle,
+};
+pub use network_profile::{
+    NetworkDiagnosis, NetworkProfile, NetworkProfileListener, NetworkProfileService,
+    NetworkProfileSnapshot, NetworkProfileSubscriptionHandle, OPEN_NETWORK_SETTINGS_COMMAND,
 };
 pub use notification_center::{
     NOTIFICATION_CENTER_FILE_NAME, NotificationCenterListener, NotificationCenterService,
