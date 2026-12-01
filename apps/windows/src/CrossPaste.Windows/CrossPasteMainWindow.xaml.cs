@@ -174,6 +174,7 @@ public sealed partial class CrossPasteMainWindow : Window
 
         _updateAndNotificationModalOverlay = new UpdateAndNotificationModalOverlay(
             _localeStore,
+            _settingsStore,
             _notificationStore,
             _updateStore,
             _palette,
@@ -1607,6 +1608,7 @@ public sealed partial class CrossPasteMainWindow : Window
             var changeLogView = new ChangeLogPageView(
                 _localeStore,
                 _settingsStore,
+                _notificationStore,
                 _updateStore,
                 _palette);
             _activeChangeLogView = changeLogView;
@@ -1730,7 +1732,8 @@ public sealed partial class CrossPasteMainWindow : Window
                 OnEndSearchWindowHeightPreview: _onEndSearchWindowHeightPreview,
                 OnRebuildCurrentPage: RebuildRouteContent,
                 RegisterCleanup: cleanup => _activeRouteCleanups.Add(cleanup),
-                InitialSourceExclusionPatternDraft: savedPatternDraft);
+                InitialSourceExclusionPatternDraft: savedPatternDraft,
+                ShowAutoDownloadUpdateSetting: _updateStore.SupportsAutoDownloadSetting);
 
             nextContent = SettingsPagesBuilder.BuildRouteContent(currentRoute, ctx);
         }

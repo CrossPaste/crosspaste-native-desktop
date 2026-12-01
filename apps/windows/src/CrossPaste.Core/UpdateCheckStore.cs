@@ -15,16 +15,15 @@ public readonly record struct ManualProxyResolution(
     Uri? ProxyUri);
 
 /// <summary>
-/// Native Windows update checker matching Kotlin <c>UpdateMetadataFetcher.kt</c>,
-/// <c>DesktopAppUpdateService.kt</c>, and macOS <c>UpdateCheckStore.swift</c>.
-///
-/// Uses <see cref="SocketsHttpHandler"/> (honoring optional manual HTTP/SOCKS5 proxy settings from
-/// <see cref="SettingsSnapshot"/>) to query <c>metadata.properties</c> first and fall back to
-/// <c>https://crosspaste.com/api/desktop.json</c>, delegating version parsing and semver evaluation
-/// to Rust <c>crosspaste-ui-core</c>.
+/// Native Windows update coordinator powered by <see cref="NetSparkleUpdater.SparkleUpdater"/>
+/// (for unpackaged builds configured with an Ed25519 public key), Microsoft Store deep-linking
+/// (for packaged MSIX Store builds), and Kotlin-parity metadata fallback
+/// (<c>metadata.properties</c> -> <c>https://crosspaste.com/api/desktop.json</c>).
 /// </summary>
-public sealed class UpdateCheckStore
+public sealed class UpdateCheckStore : IDisposable
 {
+    public static readonly TimeSpan DefaultPeriodicCheckInterval = TimeSpan.FromHours(2);
+
     private const int MaxResponseBytes = 256 * 1024;
     private static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(12);
 
@@ -34,11 +33,22 @@ public sealed class UpdateCheckStore
     private readonly Func<SettingsSnapshot, string, CancellationToken, Task<string?>> _fetchTextAsync;
     private readonly Func<string, string, UpdateCheckEvaluation?> _evalMetadataProperties;
     private readonly Func<string, string, UpdateCheckEvaluation?> _evalVersionJson;
+    private readonly INetSparkleUpdateDriver _sparkleDriver;
+    private readonly bool _ownsSparkleDriver;
 
     private bool _isChecking;
     private UpdateCheckEvaluation? _latestEvaluation;
+    private SparkleUpdateCandidate? _activeCandidate;
+    private string? _downloadedFilePath;
+    private string? _downloadedVersion;
+    private UpdateInstallPhase _installPhase = UpdateInstallPhase.Idle;
+    private int _downloadProgressPercent;
+    private string? _failureReasonKey;
     private bool _showUpdateDialog;
     private string? _dismissedVersion;
+    private CancellationTokenSource? _periodicCts;
+    private int _downloadInFlight;
+    private bool _disposed;
 
     public UpdateCheckStore(
         IUiDispatcher dispatcher,
@@ -47,7 +57,8 @@ public sealed class UpdateCheckStore
         Func<SettingsSnapshot, string, CancellationToken, Task<string?>>? fetchTextAsync = null,
         Func<string, string, UpdateCheckEvaluation?>? evalMetadataProperties = null,
         Func<string, string, UpdateCheckEvaluation?>? evalVersionJson = null,
-        TimeSpan? requestTimeout = null)
+        TimeSpan? requestTimeout = null,
+        INetSparkleUpdateDriver? sparkleDriver = null)
     {
         _dispatcher = dispatcher;
         _openUrl = openUrl;
@@ -59,12 +70,22 @@ public sealed class UpdateCheckStore
             ?? ((settings, url, ct) => FetchTextDefaultAsync(settings, url, effectiveTimeout, ct));
         _evalMetadataProperties = evalMetadataProperties ?? CrosspasteFfiMethods.EvaluateUpdateMetadataProperties;
         _evalVersionJson = evalVersionJson ?? CrosspasteFfiMethods.EvaluateUpdateVersionJson;
+        if (sparkleDriver is not null)
+        {
+            _sparkleDriver = sparkleDriver;
+            _ownsSparkleDriver = false;
+        }
+        else
+        {
+            _sparkleDriver = new NetSparkleUpdateDriver();
+            _ownsSparkleDriver = true;
+        }
     }
 
     public event Action? StateChanged;
 
     /// <summary>
-    /// Called when an update is available and the shell should ensure the Main Window is visible.
+    /// Called when an update is available (or ready to install) and the shell should ensure the Main Window is visible.
     /// </summary>
     public Action? OnRequestShowMainWindowForUpdate { get; set; }
 
@@ -78,9 +99,91 @@ public sealed class UpdateCheckStore
     /// </summary>
     public Action<string>? OnUserCheckError { get; set; }
 
+    /// <summary>
+    /// Called by NetSparkleUpdater right before running the downloaded installer so the WinUI shell
+    /// can cleanly dispose platform hooks, shut down Rust services, and exit the process.
+    /// </summary>
+    public Func<Task>? OnRequestExitApplicationForUpdate { get; set; }
+
+    public WindowsUpdateChannel Channel => _sparkleDriver.Channel;
+    public bool UsesSparkleUpdater => _sparkleDriver.IsSparkleActive;
+    public bool SupportsAutoDownloadSetting => Channel != WindowsUpdateChannel.Store;
+
     public bool IsChecking => _isChecking;
     public UpdateCheckEvaluation? LatestEvaluation => _latestEvaluation;
+    public UpdateInstallPhase InstallPhase => _installPhase;
+    public int DownloadProgressPercent => _downloadProgressPercent;
+    public string? FailureReasonKey => _failureReasonKey;
+    public string? DownloadedFilePath => _downloadedFilePath;
     public bool ShowUpdateDialog => _showUpdateDialog;
+    public bool HasReadyInstaller =>
+        _installPhase == UpdateInstallPhase.ReadyToInstall
+        && !string.IsNullOrWhiteSpace(_downloadedFilePath)
+        && _activeCandidate is not null;
+
+    public void StartPeriodicChecks(
+        Func<SettingsSnapshot> settingsProvider,
+        LocaleStore localeStore,
+        NotificationStore notificationStore,
+        TimeSpan? interval = null)
+    {
+        StopPeriodicChecks();
+        if (_disposed)
+        {
+            return;
+        }
+
+        var period = interval is TimeSpan custom && custom >= TimeSpan.FromSeconds(1)
+            ? custom
+            : DefaultPeriodicCheckInterval;
+        var cts = new CancellationTokenSource();
+        _periodicCts = cts;
+
+        _ = Task.Run(async () =>
+        {
+            using var timer = new PeriodicTimer(period);
+            try
+            {
+                await CheckForUpdatesAsync(
+                    settingsProvider(),
+                    localeStore,
+                    notificationStore,
+                    userInitiated: false,
+                    cancellationToken: cts.Token).ConfigureAwait(false);
+
+                while (await timer.WaitForNextTickAsync(cts.Token).ConfigureAwait(false))
+                {
+                    await CheckForUpdatesAsync(
+                        settingsProvider(),
+                        localeStore,
+                        notificationStore,
+                        userInitiated: false,
+                        cancellationToken: cts.Token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected on shutdown.
+            }
+        }, cts.Token);
+    }
+
+    public void StopPeriodicChecks()
+    {
+        var cts = Interlocked.Exchange(ref _periodicCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch
+            {
+                // Ignore cancel races.
+            }
+            cts.Dispose();
+        }
+    }
 
     public void DismissDialog()
     {
@@ -111,6 +214,77 @@ public sealed class UpdateCheckStore
         }
     }
 
+    public void OpenMicrosoftStore()
+    {
+        var uri = _getEndpoints().MicrosoftStoreUri;
+        if (string.IsNullOrWhiteSpace(uri))
+        {
+            uri = "ms-windows-store://pdp?productId=9P6X7D7DMCCR";
+        }
+        _openUrl(uri);
+
+        if (_showUpdateDialog)
+        {
+            _showUpdateDialog = false;
+            StateChanged?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// Executes the primary update action from the modal dialog or ChangeLog banner:
+    /// - Store channel: deep-link to Microsoft Store.
+    /// - NetSparkle ready-to-install: re-verify Ed25519 signature, launch installer, and exit.
+    /// - NetSparkle available/failed: start in-app download + Ed25519 verification.
+    /// - Manual fallback: open GitHub Releases page in the default browser.
+    /// </summary>
+    public Task TriggerPrimaryUpdateActionAsync(
+        SettingsSnapshot settings,
+        LocaleStore localeStore,
+        NotificationStore notificationStore,
+        CancellationToken cancellationToken = default)
+    {
+        if (Channel == WindowsUpdateChannel.Store)
+        {
+            OpenMicrosoftStore();
+            return Task.CompletedTask;
+        }
+
+        if (HasReadyInstaller)
+        {
+            return InstallDownloadedUpdateAsync(localeStore, notificationStore, cancellationToken);
+        }
+
+        if (UsesSparkleUpdater && _activeCandidate is not null)
+        {
+            return DownloadCandidateAsync(
+                settings,
+                _activeCandidate,
+                localeStore,
+                notificationStore,
+                manual: true,
+                cancellationToken: cancellationToken);
+        }
+
+        OpenReleasePage();
+        return Task.CompletedTask;
+    }
+
+    public void TriggerPrimaryUpdateAction(
+        SettingsSnapshot settings,
+        LocaleStore localeStore,
+        NotificationStore notificationStore)
+    {
+        _ = TriggerPrimaryUpdateActionAsync(settings, localeStore, notificationStore);
+    }
+
+    public void CancelActiveDownload()
+    {
+        if (_installPhase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying)
+        {
+            _sparkleDriver.CancelDownload();
+        }
+    }
+
     public void CheckForUpdates(
         SettingsSnapshot settings,
         LocaleStore localeStore,
@@ -127,8 +301,14 @@ public sealed class UpdateCheckStore
         bool userInitiated,
         CancellationToken cancellationToken = default)
     {
-        if (_isChecking)
+        if (_isChecking || _installPhase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying or UpdateInstallPhase.Installing)
         {
+            if (userInitiated && _latestEvaluation is { HasUpdate: true })
+            {
+                _showUpdateDialog = true;
+                StateChanged?.Invoke();
+                OnRequestShowMainWindowForUpdate?.Invoke();
+            }
             return Task.CompletedTask;
         }
 
@@ -149,6 +329,10 @@ public sealed class UpdateCheckStore
         }
 
         _isChecking = true;
+        if (_installPhase == UpdateInstallPhase.Idle)
+        {
+            _installPhase = UpdateInstallPhase.Checking;
+        }
         StateChanged?.Invoke();
 
         var endpoints = _getEndpoints();
@@ -156,19 +340,57 @@ public sealed class UpdateCheckStore
 
         return Task.Run(async () =>
         {
+            SparkleCheckOutcome? sparkleOutcome = null;
             UpdateCheckEvaluation? evaluation = null;
+
             try
             {
-                evaluation = await FetchAndEvaluateAsync(
-                    settings,
-                    endpoints,
-                    currentVersion,
-                    cancellationToken).ConfigureAwait(false);
+                if (UsesSparkleUpdater)
+                {
+                    sparkleOutcome = await _sparkleDriver.CheckForUpdatesAsync(
+                        settings,
+                        endpoints.WindowsAppcastUrl,
+                        endpoints.ReleasesUrl,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (sparkleOutcome.Succeeded)
+                    {
+                        if (sparkleOutcome.HasUpdate && sparkleOutcome.Candidate is SparkleUpdateCandidate candidate)
+                        {
+                            evaluation = new UpdateCheckEvaluation(
+                                HasUpdate: true,
+                                CurrentVersion: currentVersion,
+                                LatestVersion: candidate.Version,
+                                LatestTag: candidate.Tag,
+                                ReleaseUrl: candidate.ReleaseUrl);
+                        }
+                        else
+                        {
+                            evaluation = new UpdateCheckEvaluation(
+                                HasUpdate: false,
+                                CurrentVersion: currentVersion,
+                                LatestVersion: currentVersion,
+                                LatestTag: string.Empty,
+                                ReleaseUrl: endpoints.ReleasesUrl);
+                        }
+                    }
+                }
+
+                if (evaluation is null)
+                {
+                    evaluation = await FetchAndEvaluateAsync(
+                        settings,
+                        endpoints,
+                        currentVersion,
+                        cancellationToken).ConfigureAwait(false);
+                }
             }
             catch
             {
                 evaluation = null;
             }
+
+            Task? followUpDownloadTask = null;
 
             _dispatcher.TryEnqueue(() =>
             {
@@ -176,19 +398,212 @@ public sealed class UpdateCheckStore
 
                 if (evaluation is null)
                 {
-                    StateChanged?.Invoke();
-                    if (userInitiated && !string.IsNullOrWhiteSpace(endpoints.ReleasesUrl))
+                    if (_installPhase == UpdateInstallPhase.Checking)
                     {
-                        _openUrl(endpoints.ReleasesUrl);
+                        _installPhase = UpdateInstallPhase.Idle;
+                    }
+                    StateChanged?.Invoke();
+                    if (userInitiated)
+                    {
+                        if (Channel == WindowsUpdateChannel.Store)
+                        {
+                            OpenMicrosoftStore();
+                        }
+                        else if (!string.IsNullOrWhiteSpace(endpoints.ReleasesUrl))
+                        {
+                            _openUrl(endpoints.ReleasesUrl);
+                        }
                     }
                     return;
                 }
 
                 _latestEvaluation = evaluation;
+                var discoveredCandidate = sparkleOutcome is { Succeeded: true, HasUpdate: true }
+                    ? sparkleOutcome.Candidate
+                    : null;
+
                 if (evaluation.HasUpdate)
                 {
-                    if (userInitiated
-                        || !string.Equals(_dismissedVersion, evaluation.LatestVersion, StringComparison.Ordinal))
+                    _activeCandidate = discoveredCandidate;
+                    var alreadyReadyForThisVersion =
+                        _downloadedVersion is not null
+                        && string.Equals(_downloadedVersion, evaluation.LatestVersion, StringComparison.Ordinal)
+                        && !string.IsNullOrWhiteSpace(_downloadedFilePath)
+                        && File.Exists(_downloadedFilePath);
+
+                    if (alreadyReadyForThisVersion)
+                    {
+                        _installPhase = UpdateInstallPhase.ReadyToInstall;
+                        _downloadProgressPercent = 100;
+                        _failureReasonKey = null;
+                        if (userInitiated
+                            || !string.Equals(_dismissedVersion, evaluation.LatestVersion, StringComparison.Ordinal))
+                        {
+                            _showUpdateDialog = true;
+                            StateChanged?.Invoke();
+                            OnRequestShowMainWindowForUpdate?.Invoke();
+                            return;
+                        }
+                    }
+                    else if (discoveredCandidate is not null && settings.AutoDownloadUpdate)
+                    {
+                        _downloadedFilePath = null;
+                        _downloadedVersion = null;
+                        _failureReasonKey = null;
+                        _installPhase = UpdateInstallPhase.Available;
+                        if (userInitiated)
+                        {
+                            _showUpdateDialog = true;
+                        }
+                        StateChanged?.Invoke();
+                        if (userInitiated)
+                        {
+                            OnRequestShowMainWindowForUpdate?.Invoke();
+                        }
+                        followUpDownloadTask = DownloadCandidateAsync(
+                            settings,
+                            discoveredCandidate,
+                            localeStore,
+                            notificationStore,
+                            manual: userInitiated,
+                            cancellationToken: cancellationToken);
+                        return;
+                    }
+                    else
+                    {
+                        _downloadedFilePath = null;
+                        _downloadedVersion = null;
+                        _failureReasonKey = null;
+                        _installPhase = UpdateInstallPhase.Available;
+                        if (userInitiated
+                            || !string.Equals(_dismissedVersion, evaluation.LatestVersion, StringComparison.Ordinal))
+                        {
+                            _showUpdateDialog = true;
+                            StateChanged?.Invoke();
+                            OnRequestShowMainWindowForUpdate?.Invoke();
+                            return;
+                        }
+                    }
+                }
+                else
+                {
+                    _activeCandidate = null;
+                    _downloadedFilePath = null;
+                    _downloadedVersion = null;
+                    _failureReasonKey = null;
+                    _installPhase = UpdateInstallPhase.Idle;
+                    if (userInitiated)
+                    {
+                        var upToDateText = localeStore.T("no_new_version_available");
+                        notificationStore.PushLocal(
+                            title: upToDateText,
+                            messageType: NotificationMessageType.Info,
+                            durationMs: 3_000);
+                        StateChanged?.Invoke();
+                        OnUserCheckUpToDate?.Invoke(upToDateText);
+                        return;
+                    }
+                }
+
+                StateChanged?.Invoke();
+            });
+
+            if (followUpDownloadTask is not null)
+            {
+                await followUpDownloadTask.ConfigureAwait(false);
+            }
+        }, cancellationToken);
+    }
+
+    private Task DownloadCandidateAsync(
+        SettingsSnapshot settings,
+        SparkleUpdateCandidate candidate,
+        LocaleStore localeStore,
+        NotificationStore notificationStore,
+        bool manual,
+        CancellationToken cancellationToken)
+    {
+        if (!UsesSparkleUpdater)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (Interlocked.CompareExchange(ref _downloadInFlight, 1, 0) != 0)
+        {
+            return Task.CompletedTask;
+        }
+
+        if (_installPhase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying or UpdateInstallPhase.Installing)
+        {
+            Interlocked.Exchange(ref _downloadInFlight, 0);
+            return Task.CompletedTask;
+        }
+
+        var proxyResolution = ResolveManualProxy(settings);
+        if (proxyResolution.Status == ManualProxyResolutionStatus.Invalid)
+        {
+            Interlocked.Exchange(ref _downloadInFlight, 0);
+            if (manual)
+            {
+                var errorText = localeStore.T("add_device_check_address");
+                notificationStore.PushLocal(
+                    title: errorText,
+                    messageType: NotificationMessageType.Error,
+                    durationMs: 4_000);
+                OnUserCheckError?.Invoke(errorText);
+            }
+            return Task.CompletedTask;
+        }
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            _installPhase = UpdateInstallPhase.Downloading;
+            _downloadProgressPercent = 0;
+            _failureReasonKey = null;
+            StateChanged?.Invoke();
+        });
+
+        return Task.Run(async () =>
+        {
+            SparkleDownloadOutcome outcome;
+            try
+            {
+                outcome = await _sparkleDriver.DownloadUpdateAsync(
+                    settings,
+                    candidate,
+                    onProgressPercent: pct =>
+                    {
+                        _dispatcher.TryEnqueue(() =>
+                        {
+                            if (_installPhase == UpdateInstallPhase.Downloading && _downloadProgressPercent != pct)
+                            {
+                                _downloadProgressPercent = pct;
+                                if (pct >= 100)
+                                {
+                                    _installPhase = UpdateInstallPhase.Verifying;
+                                }
+                                StateChanged?.Invoke();
+                            }
+                        });
+                    },
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _downloadInFlight, 0);
+            }
+
+            _dispatcher.TryEnqueue(() =>
+            {
+                if (outcome.Succeeded && !string.IsNullOrWhiteSpace(outcome.DownloadedFilePath))
+                {
+                    _downloadedFilePath = outcome.DownloadedFilePath;
+                    _downloadedVersion = candidate.Version;
+                    _downloadProgressPercent = 100;
+                    _failureReasonKey = null;
+                    _installPhase = UpdateInstallPhase.ReadyToInstall;
+
+                    if (manual || !string.Equals(_dismissedVersion, candidate.Version, StringComparison.Ordinal))
                     {
                         _showUpdateDialog = true;
                         StateChanged?.Invoke();
@@ -196,21 +611,101 @@ public sealed class UpdateCheckStore
                         return;
                     }
                 }
-                else if (userInitiated)
+                else if (outcome.Canceled)
                 {
-                    var upToDateText = localeStore.T("no_new_version_available");
-                    notificationStore.PushLocal(
-                        title: upToDateText,
-                        messageType: NotificationMessageType.Info,
-                        durationMs: 3_000);
-                    StateChanged?.Invoke();
-                    OnUserCheckUpToDate?.Invoke(upToDateText);
-                    return;
+                    _installPhase = UpdateInstallPhase.Available;
+                    _downloadProgressPercent = 0;
+                    _failureReasonKey = null;
+                }
+                else
+                {
+                    _downloadedFilePath = null;
+                    _downloadedVersion = null;
+                    _downloadProgressPercent = 0;
+                    _failureReasonKey = outcome.SignatureInvalid
+                        ? "update_checksum_mismatch"
+                        : "update_download_failed";
+                    _installPhase = UpdateInstallPhase.Failed;
+
+                    if (manual)
+                    {
+                        _showUpdateDialog = true;
+                        StateChanged?.Invoke();
+                        OnRequestShowMainWindowForUpdate?.Invoke();
+                        return;
+                    }
                 }
 
                 StateChanged?.Invoke();
             });
         }, cancellationToken);
+    }
+
+    private Task InstallDownloadedUpdateAsync(
+        LocaleStore localeStore,
+        NotificationStore notificationStore,
+        CancellationToken cancellationToken)
+    {
+        if (!HasReadyInstaller || _activeCandidate is null || string.IsNullOrWhiteSpace(_downloadedFilePath))
+        {
+            return Task.CompletedTask;
+        }
+
+        var candidate = _activeCandidate;
+        var path = _downloadedFilePath;
+
+        _dispatcher.TryEnqueue(() =>
+        {
+            _installPhase = UpdateInstallPhase.Installing;
+            _failureReasonKey = null;
+            StateChanged?.Invoke();
+        });
+
+        return Task.Run(async () =>
+        {
+            var launched = await _sparkleDriver.InstallUpdateAsync(
+                candidate,
+                path,
+                closeApplicationAsync: async () =>
+                {
+                    var exitCallback = OnRequestExitApplicationForUpdate;
+                    if (exitCallback is not null)
+                    {
+                        await exitCallback().ConfigureAwait(false);
+                    }
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (!launched)
+            {
+                _dispatcher.TryEnqueue(() =>
+                {
+                    _installPhase = UpdateInstallPhase.Failed;
+                    _failureReasonKey = "update_apply_failed";
+                    _showUpdateDialog = true;
+                    notificationStore.PushLocal(
+                        title: localeStore.T("update_apply_failed"),
+                        messageType: NotificationMessageType.Error,
+                        durationMs: 4_000);
+                    StateChanged?.Invoke();
+                });
+            }
+        }, cancellationToken);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        StopPeriodicChecks();
+        _sparkleDriver.CancelDownload();
+        if (_ownsSparkleDriver)
+        {
+            _sparkleDriver.Dispose();
+        }
     }
 
     /// <summary>
@@ -250,7 +745,10 @@ public sealed class UpdateCheckStore
             return new UpdateEndpoints(
                 MetadataPropertiesUrl: "https://oss.crosspaste.com/site/metadata.properties",
                 VersionApiUrl: "https://crosspaste.com/api/desktop.json",
-                ReleasesUrl: "https://github.com/CrossPaste/crosspaste-desktop/releases");
+                ReleasesUrl: "https://github.com/CrossPaste/crosspaste-desktop/releases",
+                MacosAppcastUrl: "https://oss.crosspaste.com/site/appcast-macos.xml",
+                WindowsAppcastUrl: "https://oss.crosspaste.com/site/appcast-windows.xml",
+                MicrosoftStoreUri: "ms-windows-store://pdp?productId=9P6X7D7DMCCR");
         }
     }
 

@@ -192,6 +192,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
                 themeMode: next.themeMode,
                 fontURI: next.font
             )
+            self?.updateStore.applySettings(next)
         }
         self.updateStore.onRequestShowMainWindowForUpdate = { [weak self] in
             guard let self else { return }
@@ -306,6 +307,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
         setupMainMenu()
         setupStatusBarItem()
         setupHotKey()
+        updateStore.applySettings(settingsStore.snapshot)
+        updateStore.startPeriodicChecks(
+            settingsProvider: { [weak self] in
+                self?.settingsStore.snapshot ?? SettingsStore.defaultSnapshot()
+            },
+            localeStore: localeStore,
+            notificationStore: notificationStore
+        )
 
         lifecycle.start { [weak self] state in
             self?.handleStartupState(state)
@@ -313,6 +322,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate 
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        updateStore.stopPeriodicChecks()
         networkMonitor.stop()
         removeHideWindowMonitors()
         hotKeyManager?.unregisterAll()

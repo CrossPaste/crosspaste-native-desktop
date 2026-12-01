@@ -4,13 +4,14 @@ import CrossPasteFFI
 import Foundation
 import SwiftUI
 
-/// Native macOS update checker matching Kotlin `UpdateMetadataFetcher.kt` & `DesktopAppUpdateService.kt`.
-///
-/// Uses `URLSession` (with macOS TLS and optional manual HTTP/SOCKS proxy from `SettingsSnapshot`)
-/// to query `metadata.properties` first and fall back to `https://crosspaste.com/api/desktop.json`,
-/// delegating version parsing and semver evaluation to Rust `crosspaste-ui-core`.
+/// Native macOS update store backed by Sparkle 2 (`SPUStandardUpdaterController`) when running
+/// from a signed `.app` bundle with an Ed25519 public key (`SUPublicEDKey`), with automatic
+/// fallback to Kotlin-parity metadata checks (`metadata.properties` -> `desktop.json`) in
+/// unbundled or unsigned development builds.
 @MainActor
 public final class UpdateCheckStore: ObservableObject {
+    public nonisolated static let defaultPeriodicIntervalSeconds: TimeInterval = 7_200
+
     @Published public private(set) var isChecking: Bool = false
     @Published public private(set) var latestEvaluation: UpdateCheckEvaluation?
     @Published public var showUpdateDialog: Bool = false
@@ -20,9 +21,59 @@ public final class UpdateCheckStore: ObservableObject {
     /// Called when a user-initiated check finds no newer version (allows showing HUD if Main Window is hidden).
     public var onUserCheckUpToDate: ((String) -> Void)?
 
+    private let sparkleController: (any SparkleUpdaterControlling)?
     private var dismissedVersion: String?
+    private var periodicCheckTask: Task<Void, Never>?
 
-    public init() {}
+    public init(sparkleController: (any SparkleUpdaterControlling)? = nil) {
+        let resolvedController = sparkleController ?? SparkleUpdaterBridge.makeDefault()
+        self.sparkleController = resolvedController
+        resolvedController.onUpdateAvailabilityChanged = { [weak self] evaluation in
+            guard let self else { return }
+            self.latestEvaluation = evaluation
+        }
+    }
+
+    /// True when Sparkle 2 is actively managing appcast checks, Ed25519 verification,
+    /// delta downloads, and relaunch installation.
+    public var usesSparkleUpdater: Bool {
+        sparkleController?.isActive ?? false
+    }
+
+    public func applySettings(_ settings: SettingsSnapshot) {
+        sparkleController?.setAutomaticallyDownloadsUpdates(settings.autoDownloadUpdate)
+    }
+
+    public func startPeriodicChecks(
+        settingsProvider: @escaping @MainActor () -> SettingsSnapshot,
+        localeStore: LocaleStore,
+        notificationStore: NotificationStore,
+        intervalSeconds: TimeInterval = UpdateCheckStore.defaultPeriodicIntervalSeconds
+    ) {
+        stopPeriodicChecks()
+
+        // When Sparkle 2 is active, its built-in scheduler owns the 2-hour background timer.
+        guard !usesSparkleUpdater else { return }
+
+        let safeInterval = max(60, intervalSeconds)
+        periodicCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                self.checkForUpdates(
+                    settings: settingsProvider(),
+                    localeStore: localeStore,
+                    notificationStore: notificationStore,
+                    userInitiated: false
+                )
+                try? await Task.sleep(nanoseconds: UInt64(safeInterval * 1_000_000_000))
+            }
+        }
+    }
+
+    public func stopPeriodicChecks() {
+        periodicCheckTask?.cancel()
+        periodicCheckTask = nil
+    }
 
     public func dismissDialog() {
         if let latest = latestEvaluation?.latestVersion {
@@ -39,15 +90,37 @@ public final class UpdateCheckStore: ObservableObject {
         showUpdateDialog = false
     }
 
-    /// Triggers an update check. When `userInitiated` is true, reports `"no_new_version_available"`
-    /// when already up to date, opens the update modal if a newer release is found, or falls back
-    /// to opening the GitHub Releases page if both endpoints are unreachable.
+    /// Triggers the primary update action from the ChangeLog banner or update modal.
+    /// Delegates to Sparkle's native download/install UI when active, or opens the release page.
+    public func triggerUpdateAction() {
+        if usesSparkleUpdater {
+            showUpdateDialog = false
+            sparkleController?.checkForUpdates()
+            return
+        }
+        openReleasePage()
+    }
+
+    /// Triggers an update check. When Sparkle 2 is active, delegates interactive checks to
+    /// Sparkle's native updater UI (or background checks quietly). When inactive (e.g. unbundled
+    /// dev runs), falls back to querying `metadata.properties` -> `desktop.json`.
     public func checkForUpdates(
         settings: SettingsSnapshot,
         localeStore: LocaleStore,
         notificationStore: NotificationStore,
         userInitiated: Bool
     ) {
+        applySettings(settings)
+
+        if usesSparkleUpdater {
+            if userInitiated {
+                sparkleController?.checkForUpdates()
+            } else {
+                sparkleController?.checkForUpdatesInBackground()
+            }
+            return
+        }
+
         guard !isChecking else { return }
         isChecking = true
 
@@ -206,7 +279,7 @@ public struct UpdateAvailableModalOverlay: View {
                             title: localeStore.t("update_download"),
                             type: .filled
                         ) {
-                            updateStore.openReleasePage()
+                            updateStore.triggerUpdateAction()
                         }
                     }
                 }

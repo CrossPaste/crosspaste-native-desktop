@@ -103,6 +103,127 @@ final class NotificationChangelogExtensionTests: XCTestCase {
         XCTAssertEqual(socksProxy?[kCFNetworkProxiesSOCKSPort as String] as? Int, 1080)
     }
 
+    func testSparkleLaunchConfigurationGuardsUnbundledTestAndMissingKey() {
+        let validKey = Data(repeating: 0x42, count: 32).base64EncodedString()
+        let endpoints = updateEndpoints()
+        XCTAssertEqual(endpoints.macosAppcastUrl, "https://oss.crosspaste.com/site/appcast-macos.xml")
+
+        let ready = SparkleLaunchConfiguration(
+            isAppBundle: true,
+            isRunningUnderTests: false,
+            feedURLString: endpoints.macosAppcastUrl,
+            publicEDKey: validKey,
+            currentVersion: "3.0.0",
+            releasesPageURL: endpoints.releasesUrl
+        )
+        XCTAssertTrue(ready.shouldStartSparkle)
+
+        let unbundled = SparkleLaunchConfiguration(
+            isAppBundle: false,
+            isRunningUnderTests: false,
+            feedURLString: endpoints.macosAppcastUrl,
+            publicEDKey: validKey,
+            currentVersion: "3.0.0",
+            releasesPageURL: endpoints.releasesUrl
+        )
+        XCTAssertFalse(unbundled.shouldStartSparkle)
+
+        let underTests = SparkleLaunchConfiguration(
+            isAppBundle: true,
+            isRunningUnderTests: true,
+            feedURLString: endpoints.macosAppcastUrl,
+            publicEDKey: validKey,
+            currentVersion: "3.0.0",
+            releasesPageURL: endpoints.releasesUrl
+        )
+        XCTAssertFalse(underTests.shouldStartSparkle)
+
+        let missingKey = SparkleLaunchConfiguration(
+            isAppBundle: true,
+            isRunningUnderTests: false,
+            feedURLString: endpoints.macosAppcastUrl,
+            publicEDKey: "",
+            currentVersion: "3.0.0",
+            releasesPageURL: endpoints.releasesUrl
+        )
+        XCTAssertFalse(missingKey.shouldStartSparkle)
+
+        let badKey = SparkleLaunchConfiguration(
+            isAppBundle: true,
+            isRunningUnderTests: false,
+            feedURLString: endpoints.macosAppcastUrl,
+            publicEDKey: "not-a-32-byte-key",
+            currentVersion: "3.0.0",
+            releasesPageURL: endpoints.releasesUrl
+        )
+        XCTAssertFalse(badKey.shouldStartSparkle)
+    }
+
+    @MainActor
+    func testUpdateCheckStoreDelegatesToActiveSparkleControllerAndSyncsAutoDownload() {
+        final class FakeSparkleController: SparkleUpdaterControlling {
+            var isActive: Bool = true
+            var canCheckForUpdates: Bool = true
+            var interactiveCheckCount = 0
+            var backgroundCheckCount = 0
+            var autoDownloadValues: [Bool] = []
+            var onUpdateAvailabilityChanged: ((UpdateCheckEvaluation?) -> Void)?
+
+            func checkForUpdates() {
+                interactiveCheckCount += 1
+            }
+
+            func checkForUpdatesInBackground() {
+                backgroundCheckCount += 1
+            }
+
+            func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+                autoDownloadValues.append(enabled)
+            }
+        }
+
+        let fake = FakeSparkleController()
+        let store = UpdateCheckStore(sparkleController: fake)
+        let localeStore = LocaleStore()
+        let notificationStore = NotificationStore()
+        var settings = SettingsStore.defaultSnapshot()
+        settings.autoDownloadUpdate = false
+
+        XCTAssertTrue(store.usesSparkleUpdater)
+        store.checkForUpdates(
+            settings: settings,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            userInitiated: true
+        )
+        XCTAssertEqual(fake.interactiveCheckCount, 1)
+        XCTAssertEqual(fake.backgroundCheckCount, 0)
+        XCTAssertEqual(fake.autoDownloadValues.last, false)
+
+        settings.autoDownloadUpdate = true
+        store.checkForUpdates(
+            settings: settings,
+            localeStore: localeStore,
+            notificationStore: notificationStore,
+            userInitiated: false
+        )
+        XCTAssertEqual(fake.backgroundCheckCount, 1)
+        XCTAssertEqual(fake.autoDownloadValues.last, true)
+
+        let discovered = UpdateCheckEvaluation(
+            hasUpdate: true,
+            currentVersion: "3.0.0",
+            latestVersion: "3.1.0",
+            latestTag: "3.1.0.1",
+            releaseUrl: "https://github.com/CrossPaste/crosspaste-desktop/releases/tag/3.1.0.1"
+        )
+        fake.onUpdateAvailabilityChanged?(discovered)
+        XCTAssertEqual(store.latestEvaluation, discovered)
+
+        store.triggerUpdateAction()
+        XCTAssertEqual(fake.interactiveCheckCount, 2)
+    }
+
     // MARK: - Native macOS Vision OCR
 
     func testImageOCRServiceDefaultsToSystemAutomaticLanguageDetection() {

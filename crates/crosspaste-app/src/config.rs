@@ -31,6 +31,10 @@ pub struct AppConfig {
     /// Whether the GUI app registers itself to launch at login (Kotlin `enableAutoStartUp`).
     #[serde(default = "default_true")]
     pub enable_auto_start_up: bool,
+    /// Whether in-app updaters automatically download newer releases in the background
+    /// (Kotlin `autoDownloadUpdate`, default `true`).
+    #[serde(default = "default_true")]
+    pub auto_download_update: bool,
     /// Whether debug UI indicators are shown (Kotlin `enableDebugMode`).
     #[serde(default)]
     pub enable_debug_mode: bool,
@@ -241,6 +245,7 @@ impl Default for AppConfig {
             language: None,
             font: String::new(),
             enable_auto_start_up: true,
+            auto_download_update: true,
             enable_debug_mode: false,
             is_follow_system_theme: true,
             is_dark_theme: false,
@@ -686,6 +691,12 @@ mod tests {
     fn reads_the_auto_startup_switch() {
         assert!(AppConfig::default().enable_auto_start_up);
         assert!(!load(br#"{"enableAutoStartUp":false}"#).enable_auto_start_up);
+    }
+
+    #[test]
+    fn reads_the_auto_download_update_switch() {
+        assert!(AppConfig::default().auto_download_update);
+        assert!(!load(br#"{"autoDownloadUpdate":false}"#).auto_download_update);
     }
 
     #[test]

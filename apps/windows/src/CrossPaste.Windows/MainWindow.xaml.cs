@@ -168,6 +168,7 @@ public sealed partial class MainWindow : Window
         _updateStore.OnRequestShowMainWindowForUpdate = OnUpdateRequestShowMainWindow;
         _updateStore.OnUserCheckUpToDate = OnUserCheckUpToDate;
         _updateStore.OnUserCheckError = OnUserCheckError;
+        _updateStore.OnRequestExitApplicationForUpdate = RequestExitForUpdateAsync;
 
         _cardCallbacks = new PasteCardCallbacks(
             OnSelect: (pasteId, isShiftPressed) => _historyStore.ClickCard(pasteId, isShiftPressed),
@@ -290,6 +291,10 @@ public sealed partial class MainWindow : Window
     public void InitializeHost()
     {
         _lifecycle.Start(OnLifecycleStateChanged);
+        _updateStore.StartPeriodicChecks(
+            settingsProvider: () => _settingsStore.Snapshot,
+            localeStore: _localeStore,
+            notificationStore: _notificationStore);
     }
 
     public void ShowPanel()
@@ -3800,6 +3805,26 @@ public sealed partial class MainWindow : Window
         CardStripScrollViewer.ChangeView(0.0, null, null, disableAnimation: false);
     }
 
+    private Task RequestExitForUpdateAsync()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_dispatcher.TryEnqueue(() =>
+        {
+            try
+            {
+                QuitApplication();
+            }
+            finally
+            {
+                tcs.TrySetResult();
+            }
+        }))
+        {
+            tcs.TrySetResult();
+        }
+        return tcs.Task;
+    }
+
     private void QuitApplication()
     {
         if (_isQuitting || _storageStore.IsMigrating)
@@ -3808,6 +3833,7 @@ public sealed partial class MainWindow : Window
         }
         _isQuitting = true;
 
+        _updateStore.Dispose();
         _pasteController.CancelPendingSequence();
         CancelActiveTagDrag();
         CleanupPlatformHooks();

@@ -20,6 +20,7 @@ namespace CrossPaste.Windows;
 internal sealed partial class UpdateAndNotificationModalOverlay : Grid
 {
     private readonly LocaleStore _localeStore;
+    private readonly SettingsStore _settingsStore;
     private readonly NotificationStore _notificationStore;
     private readonly UpdateCheckStore _updateStore;
 
@@ -32,12 +33,14 @@ internal sealed partial class UpdateAndNotificationModalOverlay : Grid
 
     public UpdateAndNotificationModalOverlay(
         LocaleStore localeStore,
+        SettingsStore settingsStore,
         NotificationStore notificationStore,
         UpdateCheckStore updateStore,
         ThemePalette palette,
         string? fontUri)
     {
         _localeStore = localeStore;
+        _settingsStore = settingsStore;
         _notificationStore = notificationStore;
         _updateStore = updateStore;
         _palette = palette;
@@ -251,9 +254,14 @@ internal sealed partial class UpdateAndNotificationModalOverlay : Grid
             Spacing = 16,
         };
 
+        var phase = _updateStore.InstallPhase;
+        var titleText = phase == UpdateInstallPhase.ReadyToInstall
+            ? _localeStore.T("update_ready")
+            : $"{_localeStore.T("update_available")} v{eval.LatestVersion}";
+
         stack.Children.Add(new TextBlock
         {
-            Text = $"{_localeStore.T("update_available")} v{eval.LatestVersion}",
+            Text = titleText,
             FontFamily = fontFamily,
             FontSize = 18,
             FontWeight = FontWeights.SemiBold,
@@ -261,30 +269,38 @@ internal sealed partial class UpdateAndNotificationModalOverlay : Grid
             TextWrapping = TextWrapping.Wrap,
         });
 
+        var isFailed = phase == UpdateInstallPhase.Failed && !string.IsNullOrWhiteSpace(_updateStore.FailureReasonKey);
+        var descText = phase switch
+        {
+            UpdateInstallPhase.ReadyToInstall => _localeStore.T("update_ready_dialog_desc"),
+            UpdateInstallPhase.Downloading => $"{_localeStore.T("update_downloading")} ({_updateStore.DownloadProgressPercent}%)",
+            UpdateInstallPhase.Verifying => _localeStore.T("update_verifying"),
+            UpdateInstallPhase.Installing => _localeStore.T("update_restarting"),
+            UpdateInstallPhase.Failed when isFailed => _localeStore.T(_updateStore.FailureReasonKey!),
+            _ => _localeStore.T("update_available_dialog_desc"),
+        };
+
         stack.Children.Add(new TextBlock
         {
-            Text = _localeStore.T("update_available_dialog_desc"),
+            Text = descText,
             FontFamily = fontFamily,
             FontSize = 13,
-            Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.OnSurfaceVariant),
+            Foreground = ThemeBrushHelper.BrushFromArgb(
+                isFailed ? _palette.Scheme.Error : _palette.Scheme.OnSurfaceVariant),
             TextWrapping = TextWrapping.Wrap,
         });
 
-        var laterBtn = DialogComponents.CreateDialogButton(
-            _palette,
-            _fontUri,
-            _localeStore.T("later"),
-            CrossPasteDialogButtonType.Text,
-            () => _updateStore.DismissDialog());
-
-        var downloadBtn = DialogComponents.CreateDialogButton(
-            _palette,
-            _fontUri,
-            _localeStore.T("update_download"),
-            CrossPasteDialogButtonType.Filled,
-            () => _updateStore.OpenReleasePage());
-
-        _primaryFocusTarget = downloadBtn.Button;
+        if (phase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying)
+        {
+            stack.Children.Add(new ProgressBar
+            {
+                Minimum = 0,
+                Maximum = 100,
+                Value = _updateStore.DownloadProgressPercent,
+                IsIndeterminate = phase == UpdateInstallPhase.Verifying || _updateStore.DownloadProgressPercent <= 0,
+                Foreground = ThemeBrushHelper.BrushFromArgb(_palette.Scheme.Primary),
+            });
+        }
 
         var actions = new StackPanel
         {
@@ -292,8 +308,64 @@ internal sealed partial class UpdateAndNotificationModalOverlay : Grid
             Spacing = 8,
             HorizontalAlignment = HorizontalAlignment.Right,
         };
-        actions.Children.Add(laterBtn.Button);
-        actions.Children.Add(downloadBtn.Button);
+
+        if (phase is UpdateInstallPhase.Downloading or UpdateInstallPhase.Verifying)
+        {
+            var cancelBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _fontUri,
+                _localeStore.T("cancel"),
+                CrossPasteDialogButtonType.Text,
+                () => _updateStore.CancelActiveDownload());
+            var laterBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _fontUri,
+                _localeStore.T("later"),
+                CrossPasteDialogButtonType.Filled,
+                () => _updateStore.DismissDialog());
+            _primaryFocusTarget = laterBtn.Button;
+            actions.Children.Add(cancelBtn.Button);
+            actions.Children.Add(laterBtn.Button);
+        }
+        else if (phase == UpdateInstallPhase.Installing)
+        {
+            var restartingBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _fontUri,
+                _localeStore.T("update_restarting"),
+                CrossPasteDialogButtonType.Filled,
+                () => { });
+            restartingBtn.Button.IsEnabled = false;
+            actions.Children.Add(restartingBtn.Button);
+        }
+        else
+        {
+            var laterBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _fontUri,
+                _localeStore.T("later"),
+                CrossPasteDialogButtonType.Text,
+                () => _updateStore.DismissDialog());
+
+            var primaryLabelKey = phase == UpdateInstallPhase.ReadyToInstall
+                ? "update_restart_now"
+                : (_updateStore.Channel == WindowsUpdateChannel.Store ? "update_now" : "update_download");
+
+            var primaryBtn = DialogComponents.CreateDialogButton(
+                _palette,
+                _fontUri,
+                _localeStore.T(primaryLabelKey),
+                CrossPasteDialogButtonType.Filled,
+                () => _updateStore.TriggerPrimaryUpdateAction(
+                    _settingsStore.Snapshot,
+                    _localeStore,
+                    _notificationStore));
+
+            _primaryFocusTarget = primaryBtn.Button;
+            actions.Children.Add(laterBtn.Button);
+            actions.Children.Add(primaryBtn.Button);
+        }
+
         stack.Children.Add(actions);
 
         return DialogComponents.CreateModalCard(_palette, stack, width: 360);
