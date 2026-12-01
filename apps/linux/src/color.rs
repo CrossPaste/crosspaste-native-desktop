@@ -41,6 +41,59 @@ impl ArgbColor {
         ((self.a as u32) << 24) | ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
     }
 
+    pub const fn to_argb_i32(self) -> i32 {
+        self.to_u32() as i32
+    }
+
+    /// Converts RGB channels to `(hue_deg: 0..360, saturation: 0..=1, value: 0..=1)`.
+    pub fn to_hsv(self) -> (f64, f64, f64) {
+        let [h, s, v] = rgb_to_hsv(i32::from(self.r), i32::from(self.g), i32::from(self.b));
+        (f64::from(h), f64::from(s), f64::from(v))
+    }
+
+    /// Constructs a color from HSV (`h: 0..360`, `s: 0..=1`, `v: 0..=1`) and 8-bit alpha.
+    pub fn from_hsv(h: f64, s: f64, v: f64, a: u8) -> Self {
+        let h_norm = h.rem_euclid(360.0) as f32;
+        let [r, g, b] = hsv_to_rgb(h_norm, s.clamp(0.0, 1.0) as f32, v.clamp(0.0, 1.0) as f32);
+        Self::new(a, r, g, b)
+    }
+
+    /// Parses `#RRGGBB`, `#RRGGBBAA`, `#RGB`, or `#RGBA` (with optional leading `#`) into an
+    /// [`ArgbColor`], matching macOS `ColorFormatting.parseHexColor` and Kotlin `PasteColor`.
+    pub fn parse_hex(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+        match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                Some(Self::new(0xFF, r, g, b))
+            }
+            4 => {
+                let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+                let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+                let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                let a = u8::from_str_radix(&hex[3..4], 16).ok()? * 17;
+                Some(Self::new(a, r, g, b))
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                Some(Self::new(0xFF, r, g, b))
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                Some(Self::new(a, r, g, b))
+            }
+            _ => None,
+        }
+    }
+
     pub fn with_alpha(self, alpha: f32) -> Self {
         let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
         Self { a, ..self }
@@ -614,5 +667,39 @@ mod tests {
         // Blue channel must dominate after HSV enhancement.
         assert!(color1.b > color1.r);
         assert!(color1.b > color1.g);
+    }
+
+    #[test]
+    fn parse_hex_supports_3_4_6_8_digit_forms_and_rejects_invalid() {
+        assert_eq!(
+            ArgbColor::parse_hex("#1A2B3C"),
+            Some(ArgbColor::new(0xFF, 0x1A, 0x2B, 0x3C))
+        );
+        assert_eq!(
+            ArgbColor::parse_hex("1a2b3c80"),
+            Some(ArgbColor::new(0x80, 0x1A, 0x2B, 0x3C))
+        );
+        assert_eq!(
+            ArgbColor::parse_hex(" #F0A "),
+            Some(ArgbColor::new(0xFF, 0xFF, 0x00, 0xAA))
+        );
+        assert_eq!(
+            ArgbColor::parse_hex("#F0A8"),
+            Some(ArgbColor::new(0x88, 0xFF, 0x00, 0xAA))
+        );
+        assert_eq!(ArgbColor::parse_hex(""), None);
+        assert_eq!(ArgbColor::parse_hex("#12345"), None);
+        assert_eq!(ArgbColor::parse_hex("#GGGGGG"), None);
+    }
+
+    #[test]
+    fn hsv_round_trips_primary_colors() {
+        let orig = ArgbColor::new(0xC0, 0x35, 0x88, 0xFC);
+        let (h, s, v) = orig.to_hsv();
+        let back = ArgbColor::from_hsv(h, s, v, orig.a);
+        assert_eq!(back.a, orig.a);
+        assert!((i32::from(back.r) - i32::from(orig.r)).abs() <= 1);
+        assert!((i32::from(back.g) - i32::from(orig.g)).abs() <= 1);
+        assert!((i32::from(back.b) - i32::from(orig.b)).abs() <= 1);
     }
 }

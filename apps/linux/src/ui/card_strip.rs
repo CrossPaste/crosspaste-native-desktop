@@ -19,6 +19,7 @@ use crate::ui::paste_card::RenderedCardHandle;
 #[derive(Clone)]
 pub struct CardStripCallbacks {
     pub on_need_load_more: Rc<dyn Fn()>,
+    pub on_scrolled: Rc<dyn Fn()>,
     pub translate: Rc<dyn Fn(&str) -> String>,
 }
 
@@ -263,6 +264,25 @@ impl HorizontalCardStrip {
         }
     }
 
+    /// Returns the horizontal center X coordinate (in logical pixels relative to the Search Window
+    /// viewport) of the card matching `paste_id` when it is at least partially visible, or `None`
+    /// if scrolled completely out of view or absent.
+    pub fn card_center_x_in_viewport(&self, paste_id: i64) -> Option<i32> {
+        let handles = self.handles.borrow();
+        let handle = handles.iter().find(|h| h.paste_id == paste_id)?;
+        let bounds = handle.root.compute_bounds(&self.cards_row)?;
+        let hadj = self.scrolled.hadjustment();
+        let view_left = hadj.value();
+        let page = hadj.page_size();
+        let card_left = f64::from(bounds.x());
+        let card_right = card_left + f64::from(bounds.width());
+        if page > 0.0 && (card_right <= view_left || card_left >= view_left + page) {
+            return None;
+        }
+        let center_in_view = (card_left + card_right) / 2.0 - view_left;
+        Some(center_in_view.round() as i32)
+    }
+
     fn scroll_card_into_view(&self, widget: &gtk4::Box) {
         self.pending_scroll_anchor.borrow_mut().take();
         if let Some(bounds) = widget.compute_bounds(&self.cards_row) {
@@ -325,5 +345,7 @@ impl HorizontalCardStrip {
         if total > 0 && total.saturating_sub(last_visible) < visible_count {
             (self.callbacks.on_need_load_more)();
         }
+
+        (self.callbacks.on_scrolled)();
     }
 }

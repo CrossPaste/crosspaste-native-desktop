@@ -1,0 +1,1477 @@
+//! 1:1 GTK4 port of Kotlin `PastePanelButtonWindow.kt`, `PastePanelWindow.kt`,
+//! `PastePanelMenuWindow.kt`, `PastePanelButtonContent.kt`, and `PastePanelContent.kt`.
+//!
+//! Provides:
+//! - Floating circular edge button (`48×48` or `36×36`, CrossPaste brand gradient + white glyph,
+//!   800 ms Linux hover hold, cross-display dragging, 500 ms X11 fullscreen auto-suppression)
+//! - Separate focus-dismissed Linux context menu window (`Show Main`, `Settings`, `Shortcut Keys`,
+//!   `Hide Paste Panel Button`, `Quit`)
+//! - Floating `300×420` opaque square Quick Paste Panel (`44 px` rows, source/type icon,
+//!   live `subscribe_history` + tail pagination, 500 ms repeat-press guard, 1000 ms lingering
+//!   scrollbar, embedded toast overlay).
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crosspaste_ui_core::{
+    AppHost, HistoryListener, HistoryQuery, HistorySnapshot, NotificationMessageType,
+    PasteCardViewModel, PasteKind, PastePanelButtonSize, PasteWriteMode, SubscriptionHandle,
+    ThemePalette, UiError,
+};
+use gtk4::cairo;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::pango;
+use gtk4::prelude::*;
+
+use crate::color::ArgbColor;
+use crate::icons::CrossPasteIcon;
+use crate::layout_metrics::{MonitorGeometry, WindowBounds};
+use crate::mailbox::LatestValueMailbox;
+use crate::main_window_model::MainWindowRoute;
+use crate::paste_action::{PasteActionController, PasteDispatchResult};
+use crate::paste_panel_model::{
+    BRAND_GRADIENT_BOTTOM_RGB, BRAND_GRADIENT_MID_RGB, BRAND_GRADIENT_TOP_RGB, BUTTON_DRAG_SLOP_PX,
+    BUTTON_GLYPH_FRACTION, BUTTON_IDLE_ALPHA, BUTTON_WINDOW_TITLE, FULLSCREEN_POLL_INTERVAL_MS,
+    LINUX_HOVER_HOLD_MS, MENU_GAP, MENU_WINDOW_TITLE, PANEL_HEIGHT, PANEL_ROW_HEIGHT, PANEL_WIDTH,
+    PANEL_WINDOW_TITLE, PASTE_PANEL_LOAD_MORE_THRESHOLD, PASTE_PANEL_PAGE_SIZE,
+    PastePanelButtonMenuEntry, RepeatPressGuard, SCROLLBAR_LINGER_MS, button_size_px,
+    default_button_bounds, format_paste_panel_row_title, is_bounds_on_any_display,
+    menu_position_beside, panel_bounds_beside, resized_button_bounds,
+};
+use crate::session::DisplayServer;
+use crate::ui::icons::icon_image;
+use crate::ui::paste_card::sanitize_for_gtk_label;
+use crate::ui::top_bar::apply_inline_css;
+use crate::x11_window;
+
+enum PanelAsyncEvent {
+    SnapshotReady,
+    TailLoaded {
+        request_id: u64,
+        result: Result<HistorySnapshot, UiError>,
+    },
+    PasteFinished(PasteDispatchResult),
+}
+
+struct PanelEventQueue {
+    events: Mutex<VecDeque<PanelAsyncEvent>>,
+}
+
+impl PanelEventQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn push(&self, event: PanelAsyncEvent) {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_back(event);
+    }
+
+    fn drain(&self) -> Vec<PanelAsyncEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect()
+    }
+}
+
+struct PanelHistoryListener {
+    mailbox: Arc<LatestValueMailbox<HistorySnapshot>>,
+    queue: Arc<PanelEventQueue>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl HistoryListener for PanelHistoryListener {
+    fn on_snapshot(&self, snapshot: HistorySnapshot) {
+        self.mailbox.push(snapshot);
+        self.queue.push(PanelAsyncEvent::SnapshotReady);
+        (self.notify)();
+    }
+}
+
+pub type TranslateWithArgFn = Rc<dyn Fn(&str, &str, &str) -> String>;
+
+/// Callbacks connecting the Floating Paste Panel subsystem back to [`ShellController`].
+#[derive(Clone)]
+pub struct PastePanelCallbacks {
+    pub active_host: Rc<dyn Fn() -> Option<Arc<AppHost>>>,
+    pub on_open_main_route: Rc<dyn Fn(MainWindowRoute)>,
+    pub on_hide_button_setting: Rc<dyn Fn()>,
+    pub on_quit: Rc<dyn Fn()>,
+    pub translate: Rc<dyn Fn(&str) -> String>,
+    pub translate_with_arg: TranslateWithArgFn,
+}
+
+thread_local! {
+    static ACTIVE_PASTE_PANEL: RefCell<Option<Rc<PastePanelController>>> = const { RefCell::new(None) };
+}
+
+fn drain_paste_panel_events_on_main_thread() {
+    ACTIVE_PASTE_PANEL.with(|slot| {
+        if let Some(ctrl) = slot.borrow().as_ref().cloned() {
+            ctrl.drain_async_events();
+        }
+    });
+}
+
+/// Coordinates the Floating Edge Button, Quick Paste Panel, and Linux Context Menu Window.
+pub struct PastePanelController {
+    app: gtk4::Application,
+    display_server: DisplayServer,
+    callbacks: PastePanelCallbacks,
+    paste_controller: Arc<PasteActionController>,
+
+    // Settings-driven visibility & sizing
+    button_enabled: Cell<bool>,
+    button_size: Cell<PastePanelButtonSize>,
+    fullscreen_suppressed: Cell<bool>,
+    panel_open: Cell<bool>,
+    palette: Cell<ThemePalette>,
+    rtl: Cell<bool>,
+
+    // Floating windows (created lazily when enabled)
+    button_window: RefCell<Option<gtk4::Window>>,
+    button_glyph: RefCell<Option<gtk4::Image>>,
+    button_canvas: RefCell<Option<gtk4::DrawingArea>>,
+    button_bounds: Cell<Option<WindowBounds>>,
+    button_hovered: Cell<bool>,
+    hover_reset_source: RefCell<Option<glib::SourceId>>,
+
+    panel_window: RefCell<Option<gtk4::Window>>,
+    panel_scrolled: RefCell<Option<gtk4::ScrolledWindow>>,
+    panel_list_box: RefCell<Option<gtk4::Box>>,
+    panel_empty_label: RefCell<Option<gtk4::Label>>,
+    panel_toast_stack: RefCell<Option<gtk4::Box>>,
+    scrollbar_linger_source: RefCell<Option<glib::SourceId>>,
+
+    menu_window: RefCell<Option<gtk4::Window>>,
+
+    // Live history & pagination state for the Quick Paste Panel
+    history_sub: RefCell<Option<SubscriptionHandle>>,
+    mailbox: Arc<LatestValueMailbox<HistorySnapshot>>,
+    queue: Arc<PanelEventQueue>,
+    items: RefCell<Vec<PasteCardViewModel>>,
+    next_cursor: RefCell<Option<crosspaste_ui_core::HistoryCursor>>,
+    has_more: Cell<bool>,
+    loading_more: Cell<bool>,
+    next_tail_request_id: Cell<u64>,
+    highlighted_id: Cell<Option<i64>>,
+    repeat_guard: RefCell<RepeatPressGuard>,
+    source_icon_cache: RefCell<HashMap<String, Option<gdk::Texture>>>,
+
+    // Fullscreen suppression polling timer (X11 only, 500 ms)
+    fullscreen_poll_source: RefCell<Option<glib::SourceId>>,
+}
+
+impl PastePanelController {
+    pub fn new(
+        app: &gtk4::Application,
+        display_server: DisplayServer,
+        palette: ThemePalette,
+        paste_controller: Arc<PasteActionController>,
+        callbacks: PastePanelCallbacks,
+    ) -> Rc<Self> {
+        let ctrl = Rc::new(Self {
+            app: app.clone(),
+            display_server,
+            callbacks,
+            paste_controller,
+            button_enabled: Cell::new(false),
+            button_size: Cell::new(PastePanelButtonSize::Normal),
+            fullscreen_suppressed: Cell::new(false),
+            panel_open: Cell::new(false),
+            palette: Cell::new(palette),
+            rtl: Cell::new(false),
+            button_window: RefCell::new(None),
+            button_glyph: RefCell::new(None),
+            button_canvas: RefCell::new(None),
+            button_bounds: Cell::new(None),
+            button_hovered: Cell::new(false),
+            hover_reset_source: RefCell::new(None),
+            panel_window: RefCell::new(None),
+            panel_scrolled: RefCell::new(None),
+            panel_list_box: RefCell::new(None),
+            panel_empty_label: RefCell::new(None),
+            panel_toast_stack: RefCell::new(None),
+            scrollbar_linger_source: RefCell::new(None),
+            menu_window: RefCell::new(None),
+            history_sub: RefCell::new(None),
+            mailbox: LatestValueMailbox::new(),
+            queue: PanelEventQueue::new(),
+            items: RefCell::new(Vec::new()),
+            next_cursor: RefCell::new(None),
+            has_more: Cell::new(false),
+            loading_more: Cell::new(false),
+            next_tail_request_id: Cell::new(1),
+            highlighted_id: Cell::new(None),
+            repeat_guard: RefCell::new(RepeatPressGuard::new()),
+            source_icon_cache: RefCell::new(HashMap::new()),
+            fullscreen_poll_source: RefCell::new(None),
+        });
+
+        ACTIVE_PASTE_PANEL.with(|slot| {
+            *slot.borrow_mut() = Some(ctrl.clone());
+        });
+
+        ctrl
+    }
+
+    /// Synchronizes floating button visibility and size with `SettingsSnapshot`.
+    pub fn apply_settings(self: &Rc<Self>, show_button: bool, size: PastePanelButtonSize) {
+        let size_changed = self.button_size.replace(size) != size;
+        let enabled_changed = self.button_enabled.replace(show_button) != show_button;
+
+        if !show_button {
+            self.stop_fullscreen_polling();
+            self.fullscreen_suppressed.set(false);
+            self.hide_menu();
+            self.hide_panel();
+            if let Some(btn) = self.button_window.borrow().as_ref() {
+                btn.set_visible(false);
+            }
+            return;
+        }
+
+        self.ensure_button_window();
+        if size_changed {
+            self.resize_button(size);
+        }
+        if enabled_changed {
+            self.ensure_button_bounds_on_display();
+            self.start_fullscreen_polling();
+        }
+        self.sync_button_visibility();
+    }
+
+    /// Toggles the Quick Paste Panel open/closed (used by button click or future global hotkey).
+    pub fn toggle_panel(self: &Rc<Self>) {
+        if self.panel_open.get() {
+            self.hide_panel();
+        } else {
+            self.show_panel();
+        }
+    }
+
+    /// Updates theme colors and re-renders visible rows.
+    pub fn update_theme(self: &Rc<Self>, palette: ThemePalette) {
+        self.palette.set(palette);
+        if self.panel_open.get() {
+            self.render_panel_rows();
+        }
+    }
+
+    /// Updates locale strings and text direction across the panel and button.
+    pub fn update_locale(self: &Rc<Self>, is_rtl: bool) {
+        self.rtl.set(is_rtl);
+        let dir = if is_rtl {
+            gtk4::TextDirection::Rtl
+        } else {
+            gtk4::TextDirection::Ltr
+        };
+        if let Some(panel) = self.panel_window.borrow().as_ref() {
+            panel.set_direction(dir);
+        }
+        if let Some(lbl) = self.panel_empty_label.borrow().as_ref() {
+            lbl.set_text(&(self.callbacks.translate)(
+                "no_pasteboard_activity_detected_yet",
+            ));
+        }
+        if let Some(btn) = self.button_window.borrow().as_ref() {
+            btn.set_tooltip_text(Some(&(self.callbacks.translate)("paste_panel")));
+        }
+        if self.panel_open.get() {
+            self.render_panel_rows();
+        }
+    }
+
+    /// Returns `true` when the floating button or panel is currently visible (used for keep-alive).
+    pub fn is_any_window_visible(&self) -> bool {
+        self.button_window
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.is_visible())
+            || self
+                .panel_window
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| w.is_visible())
+    }
+
+    /// Cancels timers, detaches subscriptions, and destroys all floating windows on shutdown.
+    pub fn shutdown(&self) {
+        self.stop_fullscreen_polling();
+        if let Some(src) = self.hover_reset_source.borrow_mut().take() {
+            src.remove();
+        }
+        if let Some(src) = self.scrollbar_linger_source.borrow_mut().take() {
+            src.remove();
+        }
+        self.mailbox.close();
+        self.detach_history();
+        self.hide_menu();
+        if let Some(panel) = self.panel_window.borrow_mut().take() {
+            panel.close();
+        }
+        if let Some(btn) = self.button_window.borrow_mut().take() {
+            btn.close();
+        }
+        ACTIVE_PASTE_PANEL.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+
+    // ========================================================================
+    // Floating Edge Button (`PastePanelButtonWindow.kt`)
+    // ========================================================================
+
+    fn ensure_button_window(self: &Rc<Self>) {
+        if self.button_window.borrow().is_some() {
+            return;
+        }
+        let size = button_size_px(self.button_size.get());
+        let bounds = self.resolve_button_bounds(size);
+
+        let win = gtk4::Window::builder()
+            .application(&self.app)
+            .decorated(false)
+            .resizable(false)
+            .title(BUTTON_WINDOW_TITLE)
+            .default_width(size)
+            .default_height(size)
+            .build();
+        win.add_css_class("cp-paste-panel-button-window");
+        win.set_size_request(size, size);
+        win.set_tooltip_text(Some(&(self.callbacks.translate)("paste_panel")));
+        win.set_opacity(BUTTON_IDLE_ALPHA);
+
+        let overlay = gtk4::Overlay::new();
+        overlay.set_size_request(size, size);
+
+        // Circular brand gradient background (`CrossPasteBrand.gradient`).
+        let canvas = gtk4::DrawingArea::new();
+        canvas.set_content_width(size);
+        canvas.set_content_height(size);
+        canvas.set_draw_func(move |_, cr, w, h| {
+            draw_button_circle(cr, f64::from(w), f64::from(h));
+        });
+        overlay.set_child(Some(&canvas));
+
+        // Centered white CrossPaste glyph (`55%` of button size).
+        let glyph_px = ((f64::from(size) * BUTTON_GLYPH_FRACTION).round() as i32).max(16);
+        let glyph = icon_image(CrossPasteIcon::AppLogo, glyph_px);
+        glyph.add_css_class("cp-paste-panel-button-glyph");
+        glyph.set_halign(gtk4::Align::Center);
+        glyph.set_valign(gtk4::Align::Center);
+        glyph.set_can_target(false);
+        overlay.add_overlay(&glyph);
+
+        win.set_child(Some(&overlay));
+
+        // Linux pointer hover hold (`800 ms`, cleared immediately on Leave).
+        {
+            let ctrl = self.clone();
+            let motion = gtk4::EventControllerMotion::new();
+            let ctrl_enter = ctrl.clone();
+            motion.connect_enter(move |_, _, _| {
+                ctrl_enter.record_button_pointer_activity();
+            });
+            let ctrl_move = ctrl.clone();
+            motion.connect_motion(move |_, _, _| {
+                ctrl_move.record_button_pointer_activity();
+            });
+            motion.connect_leave(move |_| {
+                ctrl.clear_button_hover();
+            });
+            win.add_controller(motion);
+        }
+
+        // Primary press: drag past 4 px moves the button across displays; shorter press toggles panel.
+        {
+            let ctrl = self.clone();
+            let drag = gtk4::GestureDrag::new();
+            drag.set_button(1);
+            let drag_start_ptr: Rc<Cell<Option<(i32, i32)>>> = Rc::new(Cell::new(None));
+            let drag_start_bounds: Rc<Cell<Option<WindowBounds>>> = Rc::new(Cell::new(None));
+            let is_dragging = Rc::new(Cell::new(false));
+
+            {
+                let ctrl_b = ctrl.clone();
+                let start_ptr = drag_start_ptr.clone();
+                let start_bounds = drag_start_bounds.clone();
+                let dragging = is_dragging.clone();
+                drag.connect_drag_begin(move |_, _, _| {
+                    dragging.set(false);
+                    ctrl_b.record_button_pointer_activity();
+                    let ptr = if ctrl_b.display_server == DisplayServer::X11 {
+                        x11_window::query_x11_pointer_position()
+                    } else {
+                        None
+                    };
+                    start_ptr.set(ptr);
+                    start_bounds.set(Some(
+                        ctrl_b.resolve_button_bounds(button_size_px(ctrl_b.button_size.get())),
+                    ));
+                });
+            }
+
+            {
+                let ctrl_u = ctrl.clone();
+                let start_ptr = drag_start_ptr.clone();
+                let start_bounds = drag_start_bounds.clone();
+                let dragging = is_dragging.clone();
+                drag.connect_drag_update(move |_, dx, dy| {
+                    ctrl_u.record_button_pointer_activity();
+                    let moved_enough = if let (Some((sx, sy)), Some((px, py))) = (
+                        start_ptr.get(),
+                        if ctrl_u.display_server == DisplayServer::X11 {
+                            x11_window::query_x11_pointer_position()
+                        } else {
+                            None
+                        },
+                    ) {
+                        let ddx = f64::from(px - sx);
+                        let ddy = f64::from(py - sy);
+                        (ddx * ddx + ddy * ddy).sqrt() > BUTTON_DRAG_SLOP_PX
+                    } else {
+                        (dx * dx + dy * dy).sqrt() > BUTTON_DRAG_SLOP_PX
+                    };
+
+                    if !dragging.get() && moved_enough {
+                        dragging.set(true);
+                        ctrl_u.hide_menu();
+                    }
+
+                    if dragging.get()
+                        && ctrl_u.display_server == DisplayServer::X11
+                        && let (Some((sx, sy)), Some(orig), Some((px, py))) = (
+                            start_ptr.get(),
+                            start_bounds.get(),
+                            x11_window::query_x11_pointer_position(),
+                        )
+                    {
+                        let scale = ctrl_u.scale_factor_for_bounds(orig);
+                        let delta_x = (px - sx) / scale;
+                        let delta_y = (py - sy) / scale;
+                        let next = WindowBounds {
+                            x: orig.x + delta_x,
+                            y: orig.y + delta_y,
+                            width: orig.width,
+                            height: orig.height,
+                        };
+                        ctrl_u.button_bounds.set(Some(next));
+                        ctrl_u.apply_button_x11_bounds(next);
+                        if ctrl_u.panel_open.get() {
+                            ctrl_u.reposition_panel();
+                        }
+                    }
+                });
+            }
+
+            {
+                let ctrl_e = ctrl.clone();
+                let dragging = is_dragging;
+                drag.connect_drag_end(move |_, _, _| {
+                    if !dragging.replace(false) {
+                        ctrl_e.hide_menu();
+                        ctrl_e.toggle_panel();
+                    }
+                });
+            }
+
+            win.add_controller(drag);
+        }
+
+        // Secondary click (right-click): closes panel and toggles the Linux context menu window.
+        {
+            let ctrl = self.clone();
+            let right_click = gtk4::GestureClick::new();
+            right_click.set_button(3);
+            right_click.connect_released(move |gesture, _, _, _| {
+                gesture.set_state(gtk4::EventSequenceState::Claimed);
+                ctrl.hide_panel();
+                ctrl.toggle_menu();
+            });
+            win.add_controller(right_click);
+        }
+
+        // Position on X11 when mapped.
+        {
+            let ctrl = self.clone();
+            win.connect_map(move |_| {
+                let b = ctrl.resolve_button_bounds(button_size_px(ctrl.button_size.get()));
+                ctrl.apply_button_x11_bounds(b);
+            });
+        }
+
+        // Prevent user Alt+F4 from permanently destroying the floating button; hide via setting.
+        {
+            let ctrl = self.clone();
+            win.connect_close_request(move |w| {
+                if ctrl.button_enabled.get() {
+                    w.set_visible(false);
+                    ctrl.hide_panel();
+                    ctrl.hide_menu();
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
+            });
+        }
+
+        *self.button_window.borrow_mut() = Some(win);
+        *self.button_glyph.borrow_mut() = Some(glyph);
+        *self.button_canvas.borrow_mut() = Some(canvas);
+        self.button_bounds.set(Some(bounds));
+    }
+
+    fn resize_button(&self, size: PastePanelButtonSize) {
+        let px = button_size_px(size);
+        let current = self.resolve_button_bounds(px);
+        let next = resized_button_bounds(current, px);
+        self.button_bounds.set(Some(next));
+
+        if let Some(win) = self.button_window.borrow().as_ref() {
+            win.set_default_size(px, px);
+            win.set_size_request(px, px);
+        }
+        if let Some(canvas) = self.button_canvas.borrow().as_ref() {
+            canvas.set_content_width(px);
+            canvas.set_content_height(px);
+            canvas.queue_draw();
+        }
+        if let Some(glyph) = self.button_glyph.borrow().as_ref() {
+            let glyph_px = ((f64::from(px) * BUTTON_GLYPH_FRACTION).round() as i32).max(16);
+            glyph.set_pixel_size(glyph_px);
+        }
+        self.apply_button_x11_bounds(next);
+        if self.panel_open.get() {
+            self.reposition_panel();
+        }
+    }
+
+    fn record_button_pointer_activity(self: &Rc<Self>) {
+        self.button_hovered.set(true);
+        self.update_button_opacity();
+        if let Some(prev) = self.hover_reset_source.borrow_mut().take() {
+            prev.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let src =
+            glib::timeout_add_local_once(Duration::from_millis(LINUX_HOVER_HOLD_MS), move || {
+                if let Some(ctrl) = weak.upgrade() {
+                    ctrl.hover_reset_source.borrow_mut().take();
+                    ctrl.button_hovered.set(false);
+                    ctrl.update_button_opacity();
+                }
+            });
+        *self.hover_reset_source.borrow_mut() = Some(src);
+    }
+
+    fn clear_button_hover(&self) {
+        if let Some(prev) = self.hover_reset_source.borrow_mut().take() {
+            prev.remove();
+        }
+        self.button_hovered.set(false);
+        self.update_button_opacity();
+    }
+
+    fn update_button_opacity(&self) {
+        if let Some(win) = self.button_window.borrow().as_ref() {
+            let alpha = if self.button_hovered.get() || self.panel_open.get() {
+                1.0
+            } else {
+                BUTTON_IDLE_ALPHA
+            };
+            win.set_opacity(alpha);
+        }
+    }
+
+    fn sync_button_visibility(&self) {
+        let should_show = self.button_enabled.get() && !self.fullscreen_suppressed.get();
+        if let Some(win) = self.button_window.borrow().as_ref() {
+            if should_show {
+                if !win.is_visible() {
+                    win.set_visible(true);
+                    win.present();
+                    let b = self.resolve_button_bounds(button_size_px(self.button_size.get()));
+                    self.apply_button_x11_bounds(b);
+                }
+            } else {
+                win.set_visible(false);
+            }
+        }
+    }
+
+    fn apply_button_x11_bounds(&self, logical: WindowBounds) {
+        if self.display_server != DisplayServer::X11 {
+            return;
+        }
+        let pid = std::process::id();
+        let phys = logical.scaled(self.scale_factor_for_bounds(logical));
+        let apply = move || {
+            x11_window::configure_x11_floating_window(BUTTON_WINDOW_TITLE, pid, phys, true);
+        };
+        apply();
+        glib::idle_add_local_once(apply);
+    }
+
+    // ========================================================================
+    // Fullscreen Suppression Polling (X11, 500 ms)
+    // ========================================================================
+
+    fn start_fullscreen_polling(self: &Rc<Self>) {
+        if self.display_server != DisplayServer::X11
+            || self.fullscreen_poll_source.borrow().is_some()
+        {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let src = glib::timeout_add_local(
+            Duration::from_millis(FULLSCREEN_POLL_INTERVAL_MS),
+            move || {
+                let Some(ctrl) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !ctrl.button_enabled.get() {
+                    ctrl.fullscreen_poll_source.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
+                let size = button_size_px(ctrl.button_size.get());
+                let logical = ctrl.resolve_button_bounds(size);
+                let phys = logical.scaled(ctrl.scale_factor_for_bounds(logical));
+                let suppressed = x11_window::is_x11_fullscreen_over(phys, std::process::id());
+                if ctrl.fullscreen_suppressed.replace(suppressed) != suppressed {
+                    if suppressed {
+                        ctrl.hide_menu();
+                        ctrl.hide_panel();
+                    }
+                    ctrl.sync_button_visibility();
+                }
+                glib::ControlFlow::Continue
+            },
+        );
+        *self.fullscreen_poll_source.borrow_mut() = Some(src);
+    }
+
+    fn stop_fullscreen_polling(&self) {
+        if let Some(src) = self.fullscreen_poll_source.borrow_mut().take() {
+            src.remove();
+        }
+    }
+
+    // ========================================================================
+    // Linux Button Context Menu Window (`PastePanelMenuWindow.kt`)
+    // ========================================================================
+
+    fn toggle_menu(self: &Rc<Self>) {
+        if self.menu_window.borrow().is_some() {
+            self.hide_menu();
+        } else {
+            self.show_menu();
+        }
+    }
+
+    fn hide_menu(&self) {
+        if let Some(win) = self.menu_window.borrow_mut().take() {
+            win.close();
+        }
+    }
+
+    fn show_menu(self: &Rc<Self>) {
+        self.hide_menu();
+        let size = button_size_px(self.button_size.get());
+        let anchor = self.resolve_button_bounds(size);
+        let usable = self.usable_screen_for_bounds(anchor);
+        let (init_x, init_y) = menu_position_beside(anchor, 190, 210, usable, MENU_GAP);
+
+        let win = gtk4::Window::builder()
+            .application(&self.app)
+            .decorated(false)
+            .resizable(false)
+            .title(MENU_WINDOW_TITLE)
+            .build();
+        win.add_css_class("cp-paste-panel-menu-window");
+        if self.rtl.get() {
+            win.set_direction(gtk4::TextDirection::Rtl);
+        }
+
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        card.add_css_class("cp-paste-panel-menu-card");
+
+        for &entry in PastePanelButtonMenuEntry::ORDERED {
+            match entry {
+                PastePanelButtonMenuEntry::Separator => {
+                    let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                    sep.add_css_class("cp-paste-panel-menu-sep");
+                    card.append(&sep);
+                }
+                _ => {
+                    let key = entry.localization_key().unwrap_or("");
+                    let label = (self.callbacks.translate)(key);
+                    let btn = gtk4::Button::with_label(&label);
+                    btn.add_css_class("cp-paste-panel-menu-item");
+                    if let Some(child) = btn.child().and_then(|c| c.downcast::<gtk4::Label>().ok())
+                    {
+                        child.set_xalign(0.0);
+                    }
+                    let ctrl = self.clone();
+                    btn.connect_clicked(move |_| {
+                        ctrl.hide_menu();
+                        match entry {
+                            PastePanelButtonMenuEntry::ShowMain => {
+                                (ctrl.callbacks.on_open_main_route)(MainWindowRoute::Devices);
+                            }
+                            PastePanelButtonMenuEntry::Settings => {
+                                (ctrl.callbacks.on_open_main_route)(MainWindowRoute::Settings);
+                            }
+                            PastePanelButtonMenuEntry::ShortcutKeys => {
+                                (ctrl.callbacks.on_open_main_route)(MainWindowRoute::ShortcutKeys);
+                            }
+                            PastePanelButtonMenuEntry::HidePastePanelButton => {
+                                (ctrl.callbacks.on_hide_button_setting)();
+                            }
+                            PastePanelButtonMenuEntry::Quit => {
+                                (ctrl.callbacks.on_quit)();
+                            }
+                            PastePanelButtonMenuEntry::Separator => {}
+                        }
+                    });
+                    card.append(&btn);
+                }
+            }
+        }
+
+        win.set_child(Some(&card));
+
+        // Esc dismisses menu.
+        {
+            let ctrl = self.clone();
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    ctrl.hide_menu();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            win.add_controller(key_ctrl);
+        }
+
+        // Focus-loss dismissal after 300 ms startup grace period (`PastePanelMenuWindow.kt`).
+        let ignore_focus_loss = Rc::new(Cell::new(true));
+        {
+            let ctrl = self.clone();
+            let ignore = ignore_focus_loss.clone();
+            win.connect_is_active_notify(move |w| {
+                if !w.is_active() && !ignore.get() {
+                    ctrl.hide_menu();
+                }
+            });
+        }
+        {
+            let ignore = ignore_focus_loss;
+            let win_weak = win.downgrade();
+            let ctrl_weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(300), move || {
+                ignore.set(false);
+                if let Some(w) = win_weak.upgrade()
+                    && !w.is_active()
+                    && let Some(ctrl) = ctrl_weak.upgrade()
+                {
+                    ctrl.hide_menu();
+                }
+            });
+        }
+
+        {
+            let ctrl = self.clone();
+            let scale = self.scale_factor_for_bounds(anchor);
+            win.connect_map(move |w| {
+                if ctrl.display_server == DisplayServer::X11 {
+                    let mw = w.width().max(180);
+                    let mh = w.height().max(160);
+                    let (mx, my) = menu_position_beside(anchor, mw, mh, usable, MENU_GAP);
+                    let phys = WindowBounds {
+                        x: mx,
+                        y: my,
+                        width: mw,
+                        height: mh,
+                    }
+                    .scaled(scale);
+                    let pid = std::process::id();
+                    x11_window::configure_x11_floating_window(MENU_WINDOW_TITLE, pid, phys, false);
+                    x11_window::raise_x11_window(MENU_WINDOW_TITLE, pid, true);
+                }
+            });
+        }
+
+        *self.menu_window.borrow_mut() = Some(win.clone());
+        win.present();
+        if self.display_server == DisplayServer::X11 {
+            let scale = self.scale_factor_for_bounds(anchor);
+            let phys = WindowBounds {
+                x: init_x,
+                y: init_y,
+                width: 190,
+                height: 210,
+            }
+            .scaled(scale);
+            let pid = std::process::id();
+            x11_window::configure_x11_floating_window(MENU_WINDOW_TITLE, pid, phys, false);
+            x11_window::raise_x11_window(MENU_WINDOW_TITLE, pid, true);
+        }
+    }
+
+    // ========================================================================
+    // Quick Paste Panel (`PastePanelWindow.kt`, `PastePanelContent.kt`)
+    // ========================================================================
+
+    fn ensure_panel_window(self: &Rc<Self>) {
+        if self.panel_window.borrow().is_some() {
+            return;
+        }
+        let win = gtk4::Window::builder()
+            .application(&self.app)
+            .decorated(false)
+            .resizable(false)
+            .title(PANEL_WINDOW_TITLE)
+            .default_width(PANEL_WIDTH)
+            .default_height(PANEL_HEIGHT)
+            .build();
+        win.add_css_class("cp-paste-panel-window");
+        win.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
+        if self.rtl.get() {
+            win.set_direction(gtk4::TextDirection::Rtl);
+        }
+
+        let overlay = gtk4::Overlay::new();
+        overlay.set_size_request(PANEL_WIDTH, PANEL_HEIGHT);
+
+        let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        list_box.set_hexpand(true);
+
+        let scrolled = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .overlay_scrolling(true)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&list_box)
+            .build();
+        scrolled.add_css_class("cp-paste-panel-scroll");
+        overlay.set_child(Some(&scrolled));
+
+        // Empty state label (`PasteEmptyScreenView`).
+        let empty_lbl = gtk4::Label::new(Some(&(self.callbacks.translate)(
+            "no_pasteboard_activity_detected_yet",
+        )));
+        empty_lbl.add_css_class("cp-empty-tips");
+        empty_lbl.set_wrap(true);
+        empty_lbl.set_justify(gtk4::Justification::Center);
+        empty_lbl.set_halign(gtk4::Align::Center);
+        empty_lbl.set_valign(gtk4::Align::Center);
+        empty_lbl.set_margin_start(20);
+        empty_lbl.set_margin_end(20);
+        empty_lbl.set_can_target(false);
+        empty_lbl.set_visible(false);
+        overlay.add_overlay(&empty_lbl);
+
+        // Embedded NotificationHost toast stack.
+        let toast_stack = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        toast_stack.set_halign(gtk4::Align::Center);
+        toast_stack.set_valign(gtk4::Align::Start);
+        toast_stack.set_margin_top(10);
+        toast_stack.set_can_target(false);
+        overlay.add_overlay(&toast_stack);
+
+        win.set_child(Some(&overlay));
+
+        // Scrollbar 1000 ms linger + tail auto-pagination (`last >= total - 5`).
+        {
+            let ctrl = self.clone();
+            let vadj = scrolled.vadjustment();
+            vadj.connect_value_changed(move |adj| {
+                ctrl.mark_panel_scrolling();
+                let remaining = adj.upper() - (adj.value() + adj.page_size());
+                if remaining <= f64::from(PANEL_ROW_HEIGHT * PASTE_PANEL_LOAD_MORE_THRESHOLD as i32)
+                {
+                    ctrl.maybe_load_more();
+                }
+            });
+        }
+
+        // Esc closes panel if it ever receives focus.
+        {
+            let ctrl = self.clone();
+            let key_ctrl = gtk4::EventControllerKey::new();
+            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    ctrl.hide_panel();
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            win.add_controller(key_ctrl);
+        }
+
+        // Position beside the floating button on X11 map.
+        {
+            let ctrl = self.clone();
+            win.connect_map(move |_| {
+                ctrl.reposition_panel();
+            });
+        }
+
+        {
+            let ctrl = self.clone();
+            win.connect_close_request(move |_| {
+                ctrl.hide_panel();
+                glib::Propagation::Stop
+            });
+        }
+
+        *self.panel_window.borrow_mut() = Some(win);
+        *self.panel_scrolled.borrow_mut() = Some(scrolled);
+        *self.panel_list_box.borrow_mut() = Some(list_box);
+        *self.panel_empty_label.borrow_mut() = Some(empty_lbl);
+        *self.panel_toast_stack.borrow_mut() = Some(toast_stack);
+    }
+
+    fn show_panel(self: &Rc<Self>) {
+        self.ensure_panel_window();
+        self.panel_open.set(true);
+        self.highlighted_id.set(None);
+        self.repeat_guard.borrow_mut().reset();
+        self.update_button_opacity();
+        self.attach_history();
+
+        if let Some(win) = self.panel_window.borrow().as_ref() {
+            win.set_visible(true);
+            win.present();
+        }
+        self.reposition_panel();
+    }
+
+    fn hide_panel(&self) {
+        if !self.panel_open.replace(false) {
+            return;
+        }
+        self.detach_history();
+        self.update_button_opacity();
+        if let Some(win) = self.panel_window.borrow().as_ref() {
+            win.set_visible(false);
+        }
+    }
+
+    fn reposition_panel(&self) {
+        if self.display_server != DisplayServer::X11 {
+            return;
+        }
+        let size = button_size_px(self.button_size.get());
+        let btn_bounds = self.resolve_button_bounds(size);
+        let usable = self.usable_screen_for_bounds(btn_bounds);
+        let logical = panel_bounds_beside(btn_bounds, usable);
+        let phys = logical.scaled(self.scale_factor_for_bounds(btn_bounds));
+        let pid = std::process::id();
+        let apply = move || {
+            x11_window::configure_x11_floating_window(PANEL_WINDOW_TITLE, pid, phys, true);
+        };
+        apply();
+        glib::idle_add_local_once(apply);
+    }
+
+    fn mark_panel_scrolling(self: &Rc<Self>) {
+        if let Some(sc) = self.panel_scrolled.borrow().as_ref() {
+            sc.add_css_class("scrolling");
+        }
+        if let Some(prev) = self.scrollbar_linger_source.borrow_mut().take() {
+            prev.remove();
+        }
+        let weak = Rc::downgrade(self);
+        let src =
+            glib::timeout_add_local_once(Duration::from_millis(SCROLLBAR_LINGER_MS), move || {
+                if let Some(ctrl) = weak.upgrade() {
+                    ctrl.scrollbar_linger_source.borrow_mut().take();
+                    if let Some(sc) = ctrl.panel_scrolled.borrow().as_ref() {
+                        sc.remove_css_class("scrolling");
+                    }
+                }
+            });
+        *self.scrollbar_linger_source.borrow_mut() = Some(src);
+    }
+
+    // ========================================================================
+    // History Subscription, Pagination & Row Rendering
+    // ========================================================================
+
+    fn attach_history(&self) {
+        self.detach_history();
+        let Some(host) = (self.callbacks.active_host)() else {
+            return;
+        };
+        let query = HistoryQuery {
+            generation: 1,
+            limit: PASTE_PANEL_PAGE_SIZE,
+            ..Default::default()
+        };
+        let listener = Arc::new(PanelHistoryListener {
+            mailbox: self.mailbox.clone(),
+            queue: self.queue.clone(),
+            notify: Arc::new(|| {
+                glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);
+            }),
+        });
+        if let Ok(handle) = host.subscribe_history(query, listener) {
+            *self.history_sub.borrow_mut() = Some(handle);
+        }
+    }
+
+    fn detach_history(&self) {
+        if let Some(sub) = self.history_sub.borrow_mut().take() {
+            sub.cancel();
+        }
+        let _ = self.mailbox.take_latest();
+        self.loading_more.set(false);
+    }
+
+    fn maybe_load_more(&self) {
+        if !self.has_more.get() || self.loading_more.get() {
+            return;
+        }
+        let Some(cursor) = *self.next_cursor.borrow() else {
+            return;
+        };
+        let Some(host) = (self.callbacks.active_host)() else {
+            return;
+        };
+        self.loading_more.set(true);
+        let request_id = self.next_tail_request_id.get().wrapping_add(1).max(1);
+        self.next_tail_request_id.set(request_id);
+        let queue = self.queue.clone();
+
+        std::thread::Builder::new()
+            .name("crosspaste-panel-tail".into())
+            .spawn(move || {
+                let query = HistoryQuery {
+                    generation: 1,
+                    limit: PASTE_PANEL_PAGE_SIZE,
+                    after: Some(cursor),
+                    ..Default::default()
+                };
+                let result = host.query_history_page(query);
+                queue.push(PanelAsyncEvent::TailLoaded { request_id, result });
+                glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);
+            })
+            .ok();
+    }
+
+    fn drain_async_events(self: &Rc<Self>) {
+        for event in self.queue.drain() {
+            match event {
+                PanelAsyncEvent::SnapshotReady => {
+                    if let Some(snapshot) = self.mailbox.take_latest() {
+                        *self.items.borrow_mut() = snapshot.items;
+                        *self.next_cursor.borrow_mut() = snapshot.next_cursor;
+                        self.has_more.set(snapshot.has_more);
+                        self.loading_more.set(false);
+                        if self.panel_open.get() {
+                            self.render_panel_rows();
+                        }
+                    }
+                }
+                PanelAsyncEvent::TailLoaded { request_id, result } => {
+                    if request_id != self.next_tail_request_id.get() {
+                        continue;
+                    }
+                    self.loading_more.set(false);
+                    if let Ok(page) = result {
+                        let mut list = self.items.borrow_mut();
+                        let existing_ids: std::collections::HashSet<i64> =
+                            list.iter().map(|c| c.id).collect();
+                        for item in page.items {
+                            if !existing_ids.contains(&item.id) {
+                                list.push(item);
+                            }
+                        }
+                        *self.next_cursor.borrow_mut() = page.next_cursor;
+                        self.has_more.set(page.has_more);
+                        drop(list);
+                        if self.panel_open.get() {
+                            self.render_panel_rows();
+                        }
+                    }
+                }
+                PanelAsyncEvent::PasteFinished(result) => match result {
+                    PasteDispatchResult::CopiedManualPasteRequired { .. } => {
+                        self.show_panel_toast(
+                            &(self.callbacks.translate)("copied"),
+                            Some("Press Ctrl+V to paste"),
+                            NotificationMessageType::Info,
+                            2_200,
+                        );
+                    }
+                    PasteDispatchResult::PasteboardUnavailable { message }
+                    | PasteDispatchResult::Failed { message } => {
+                        self.show_panel_toast(
+                            &message,
+                            None,
+                            NotificationMessageType::Warning,
+                            3_000,
+                        );
+                    }
+                },
+            }
+        }
+    }
+
+    fn render_panel_rows(self: &Rc<Self>) {
+        let Some(list_box) = self.panel_list_box.borrow().clone() else {
+            return;
+        };
+        while let Some(child) = list_box.first_child() {
+            list_box.remove(&child);
+        }
+
+        let items = self.items.borrow().clone();
+        if let Some(empty_lbl) = self.panel_empty_label.borrow().as_ref() {
+            empty_lbl.set_visible(items.is_empty());
+        }
+
+        let palette = self.palette.get();
+        let highlighted_id = self.highlighted_id.get();
+
+        for card in items {
+            let is_highlighted = highlighted_id == Some(card.id);
+            let row_btn = gtk4::Button::new();
+            row_btn.add_css_class("cp-paste-panel-row");
+            if is_highlighted {
+                row_btn.add_css_class("highlighted");
+            }
+            row_btn.set_focusable(false);
+            row_btn.set_size_request(-1, PANEL_ROW_HEIGHT);
+
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row_box.set_margin_start(16);
+            row_box.set_margin_end(16);
+            row_box.set_valign(gtk4::Align::Center);
+
+            // Left 24×24 source app icon or typed fallback icon.
+            let icon_widget = self.build_row_icon(&card, palette);
+            row_box.append(&icon_widget);
+
+            // Right single-line ellipsized title.
+            let type_name = (self.callbacks.translate)(paste_kind_type_key(card.kind));
+            let title = format_paste_panel_row_title(&card, &type_name);
+            let lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(&title).as_ref()));
+            lbl.add_css_class("cp-paste-panel-row-label");
+            lbl.set_xalign(0.0);
+            lbl.set_hexpand(true);
+            lbl.set_ellipsize(pango::EllipsizeMode::End);
+            lbl.set_single_line_mode(true);
+            row_box.append(&lbl);
+
+            row_btn.set_child(Some(&row_box));
+
+            let ctrl = self.clone();
+            let paste_id = card.id;
+            row_btn.connect_clicked(move |_| {
+                ctrl.on_row_clicked(paste_id);
+            });
+
+            list_box.append(&row_btn);
+        }
+    }
+
+    fn build_row_icon(&self, card: &PasteCardViewModel, palette: ThemePalette) -> gtk4::Widget {
+        if let Some(path) = card.source_icon_path.as_deref()
+            && let Some(tex) = self.load_cached_source_icon(path)
+        {
+            let pic = gtk4::Picture::for_paintable(&tex);
+            pic.set_size_request(24, 24);
+            pic.set_can_shrink(true);
+            #[allow(deprecated)]
+            pic.set_keep_aspect_ratio(true);
+            return pic.upcast();
+        }
+
+        let icon = paste_kind_icon(card.kind);
+        let pair = palette.paste_type_icons.for_kind(card.kind);
+        let img = icon_image(icon, 20);
+        img.set_size_request(24, 24);
+        apply_inline_css(
+            &img,
+            &format!(
+                "image {{ color: {}; }}",
+                ArgbColor::from_u32(pair.color).to_css_rgba()
+            ),
+        );
+        img.upcast()
+    }
+
+    fn load_cached_source_icon(&self, path: &str) -> Option<gdk::Texture> {
+        if let Some(cached) = self.source_icon_cache.borrow().get(path) {
+            return cached.clone();
+        }
+        let loaded = gdk::Texture::from_filename(path).ok();
+        self.source_icon_cache
+            .borrow_mut()
+            .insert(path.to_owned(), loaded.clone());
+        loaded
+    }
+
+    fn on_row_clicked(self: &Rc<Self>, paste_id: i64) {
+        if !self
+            .repeat_guard
+            .borrow_mut()
+            .allow(paste_id, Instant::now())
+        {
+            return;
+        }
+        self.highlighted_id.set(Some(paste_id));
+        self.render_panel_rows();
+
+        let Some(host) = (self.callbacks.active_host)() else {
+            return;
+        };
+        let queue = self.queue.clone();
+        let started = self.paste_controller.perform_paste(
+            host,
+            paste_id,
+            PasteWriteMode::Default,
+            move |res| {
+                queue.push(PanelAsyncEvent::PasteFinished(res));
+                glib::MainContext::default().invoke(drain_paste_panel_events_on_main_thread);
+            },
+        );
+        if !started {
+            let msg = (self.callbacks.translate_with_arg)("paste_in_progress", "count", "1");
+            self.show_panel_toast(&msg, None, NotificationMessageType::Info, 1_500);
+        }
+    }
+
+    fn show_panel_toast(
+        &self,
+        title: &str,
+        message: Option<&str>,
+        kind: NotificationMessageType,
+        duration_ms: u64,
+    ) {
+        let Some(stack) = self.panel_toast_stack.borrow().clone() else {
+            return;
+        };
+        let toast = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let css_class = match kind {
+            NotificationMessageType::Success => "cp-toast-success",
+            NotificationMessageType::Warning => "cp-toast-warn",
+            NotificationMessageType::Error => "cp-toast-error",
+            NotificationMessageType::Info => "cp-toast-info",
+        };
+        toast.add_css_class(css_class);
+
+        let title_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(title).as_ref()));
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_wrap(true);
+        title_lbl.set_max_width_chars(30);
+        toast.append(&title_lbl);
+
+        if let Some(msg) = message.filter(|m| !m.trim().is_empty()) {
+            let msg_lbl = gtk4::Label::new(Some(sanitize_for_gtk_label(msg).as_ref()));
+            msg_lbl.set_xalign(0.0);
+            msg_lbl.set_wrap(true);
+            msg_lbl.set_max_width_chars(30);
+            msg_lbl.set_opacity(0.85);
+            toast.append(&msg_lbl);
+        }
+
+        stack.append(&toast);
+        let stack_weak = stack.downgrade();
+        let toast_weak = toast.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(duration_ms.max(800)), move || {
+            if let (Some(s), Some(node)) = (stack_weak.upgrade(), toast_weak.upgrade()) {
+                s.remove(&node);
+            }
+        });
+    }
+
+    // ========================================================================
+    // Multi-Monitor Geometry Helpers
+    // ========================================================================
+
+    fn list_monitors(&self) -> Vec<MonitorGeometry> {
+        let mut out = Vec::new();
+        if let Some(display) = gdk::Display::default() {
+            let monitors = display.monitors();
+            for idx in 0..monitors.n_items() {
+                if let Some(mon) = monitors
+                    .item(idx)
+                    .and_then(|o| o.downcast::<gdk::Monitor>().ok())
+                {
+                    let g = mon.geometry();
+                    if g.width() > 0 && g.height() > 0 {
+                        out.push(MonitorGeometry {
+                            x: g.x(),
+                            y: g.y(),
+                            width: g.width(),
+                            height: g.height(),
+                            scale_factor: mon.scale_factor().max(1),
+                        });
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(MonitorGeometry {
+                x: 0,
+                y: 0,
+                width: 1440,
+                height: 900,
+                scale_factor: 1,
+            });
+        }
+        out
+    }
+
+    fn ensure_button_bounds_on_display(&self) {
+        let monitors = self.list_monitors();
+        let displays: Vec<WindowBounds> = monitors
+            .iter()
+            .map(|m| WindowBounds {
+                x: m.x,
+                y: m.y,
+                width: m.width,
+                height: m.height,
+            })
+            .collect();
+        let size = button_size_px(self.button_size.get());
+        if let Some(cur) = self.button_bounds.get()
+            && is_bounds_on_any_display(cur, &displays)
+        {
+            return;
+        }
+        let usable = displays[0];
+        self.button_bounds
+            .set(Some(default_button_bounds(usable, size)));
+    }
+
+    fn resolve_button_bounds(&self, size: i32) -> WindowBounds {
+        if let Some(cur) = self.button_bounds.get() {
+            return WindowBounds {
+                x: cur.x,
+                y: cur.y,
+                width: size,
+                height: size,
+            };
+        }
+        self.ensure_button_bounds_on_display();
+        self.button_bounds.get().unwrap_or_else(|| {
+            default_button_bounds(
+                WindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1440,
+                    height: 900,
+                },
+                size,
+            )
+        })
+    }
+
+    fn usable_screen_for_bounds(&self, bounds: WindowBounds) -> WindowBounds {
+        let monitors = self.list_monitors();
+        let cx = bounds.x + bounds.width / 2;
+        let cy = bounds.y + bounds.height / 2;
+        let mon = monitors
+            .iter()
+            .copied()
+            .find(|m| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
+            .unwrap_or(monitors[0]);
+        WindowBounds {
+            x: mon.x,
+            y: mon.y,
+            width: mon.width,
+            height: mon.height,
+        }
+    }
+
+    fn scale_factor_for_bounds(&self, bounds: WindowBounds) -> i32 {
+        let monitors = self.list_monitors();
+        let cx = bounds.x + bounds.width / 2;
+        let cy = bounds.y + bounds.height / 2;
+        monitors
+            .iter()
+            .find(|m| cx >= m.x && cx < m.x + m.width && cy >= m.y && cy < m.y + m.height)
+            .map(|m| m.scale_factor.max(1))
+            .unwrap_or(1)
+    }
+}
+
+/// Paints the circular button with CrossPaste's vertical blue brand gradient (`CrossPasteBrand.kt`).
+fn draw_button_circle(cr: &cairo::Context, w: f64, h: f64) {
+    cr.set_operator(cairo::Operator::Source);
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+    let _ = cr.paint();
+    cr.set_operator(cairo::Operator::Over);
+
+    let r = (w.min(h) / 2.0 - 0.5).max(1.0);
+    let cx = w / 2.0;
+    let cy = h / 2.0;
+
+    let grad = cairo::LinearGradient::new(0.0, 0.0, 0.0, h);
+    grad.add_color_stop_rgb(
+        0.0,
+        BRAND_GRADIENT_TOP_RGB.0,
+        BRAND_GRADIENT_TOP_RGB.1,
+        BRAND_GRADIENT_TOP_RGB.2,
+    );
+    grad.add_color_stop_rgb(
+        0.5,
+        BRAND_GRADIENT_MID_RGB.0,
+        BRAND_GRADIENT_MID_RGB.1,
+        BRAND_GRADIENT_MID_RGB.2,
+    );
+    grad.add_color_stop_rgb(
+        1.0,
+        BRAND_GRADIENT_BOTTOM_RGB.0,
+        BRAND_GRADIENT_BOTTOM_RGB.1,
+        BRAND_GRADIENT_BOTTOM_RGB.2,
+    );
+
+    cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+    let _ = cr.set_source(&grad);
+    let _ = cr.fill();
+}
+
+fn paste_kind_icon(kind: PasteKind) -> CrossPasteIcon {
+    match kind {
+        PasteKind::Text => CrossPasteIcon::Title,
+        PasteKind::Url => CrossPasteIcon::Link,
+        PasteKind::Html => CrossPasteIcon::Code,
+        PasteKind::Rtf => CrossPasteIcon::Article,
+        PasteKind::Image => CrossPasteIcon::Image,
+        PasteKind::File => CrossPasteIcon::Docs,
+        PasteKind::Color => CrossPasteIcon::Palette,
+        PasteKind::Unknown => CrossPasteIcon::Category,
+    }
+}
+
+fn paste_kind_type_key(kind: PasteKind) -> &'static str {
+    match kind {
+        PasteKind::Text => "text",
+        PasteKind::Url => "url",
+        PasteKind::Html => "html",
+        PasteKind::Rtf => "rtf",
+        PasteKind::Image => "image",
+        PasteKind::File => "file",
+        PasteKind::Color => "color",
+        PasteKind::Unknown => "text",
+    }
+}
